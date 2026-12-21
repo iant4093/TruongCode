@@ -4540,6 +4540,14 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   background: rgba(255, 255, 255, 0.035);
 }
 
+/* Keep the keyboard focus outline visible at both viewport edges. */
+.home-project-row,
+.session-result-row,
+.home-search-input,
+.search-field-input[data-result-input] {
+  scroll-margin-block: 6px;
+}
+
 .home-project-row:focus-visible {
   outline: 2px solid #aaa;
   outline-offset: 2px;
@@ -27218,6 +27226,36 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   min-width: 0;
   color: var(--text-secondary);
   user-select: none;
+}
+
+.session-row[data-pin-move] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.session-row[data-pin-move] .session-row-pin {
+  cursor: grab;
+  touch-action: none;
+}
+
+.session-list[data-pin-dragging="move"] { cursor: grabbing; }
+.session-list[data-pin-dragging="none"] { cursor: no-drop; }
+.session-row-wrap[data-moving-pin] { opacity: 0.55; }
+.session-row-wrap[data-pin-drop]::before {
+  position: absolute;
+  z-index: 1;
+  inset-inline: 4px;
+  top: -1px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--text-primary);
+  content: '';
+  pointer-events: none;
+}
+
+.session-row-wrap[data-pin-drop="below"]::before {
+  top: auto;
+  bottom: -1px;
 }
 
 .pin-folder-members {

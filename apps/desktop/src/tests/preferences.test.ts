@@ -26,6 +26,7 @@ import {
   questionSubmitKeyOptions,
   reduceMotionDescription,
   savePreferences,
+  saveBackgroundTabs,
   toggleFavouriteModel,
   setProviderModelsVisible,
   toggleHiddenModel,
@@ -562,6 +563,37 @@ describe('preference validation', () => {
       notifyQuestions: true,
       soundByEvent: { questions: 'pack' },
     });
+  });
+});
+
+describe('background tab persistence', () => {
+  const active = { id: 'first', sessionId: 'one', lastUsedAt: 7 };
+  const other = { id: 'new', sessionId: 'two', lastUsedAt: 8 };
+  const before = parsePreferences({ openTabs: [active], activeTabId: active.id });
+
+  it('merges a tab into the latest settings without copying extra data into persistence', () => {
+    const raw = { ...before, autoAcceptPermissions: true, zoom: 120, extra: 'untouched' };
+    const storage = memoryStorage({ [PREFS_STORAGE_KEY]: JSON.stringify(raw) });
+    const added = { ...other, title: 'Private', workspace: '/secret' };
+    expect(saveBackgroundTabs(before, [added, active], storage)).toBe(true);
+    expect(JSON.parse(storage.getItem(PREFS_STORAGE_KEY)!)).toEqual({ ...raw, openTabs: [other, active] });
+  });
+
+  it('rejects stale strips, settings, replacement, malformed records and concurrent writes', () => {
+    for (const patch of [{ openTabs: [] }, { openTabs: [{ ...active, lastUsedAt: 9 }] },
+      { openTabs: [active, other] }, { openTabs: [active, null] }, { activeTabId: null },
+      { interfaceLayout: 'top' }, { snoozeTabs: true }]) {
+      const raw = JSON.stringify({ ...before, ...patch });
+      const storage = memoryStorage({ [PREFS_STORAGE_KEY]: raw });
+      expect(saveBackgroundTabs(before, [active, other], storage)).toBe(false);
+      expect(storage.getItem(PREFS_STORAGE_KEY)).toBe(raw);
+    }
+    const storage = memoryStorage({ [PREFS_STORAGE_KEY]: JSON.stringify(before) });
+    expect(saveBackgroundTabs(before, [other], storage)).toBe(false);
+    expect(saveBackgroundTabs(before, [{ ...active, sessionId: 'changed' }, other], storage)).toBe(false);
+    vi.spyOn(storage, 'getItem').mockReturnValueOnce(JSON.stringify(before)).mockReturnValueOnce(null);
+    expect(saveBackgroundTabs(before, [active, other], storage)).toBe(false);
+    expect(saveBackgroundTabs(before, [active, other], null)).toBe(false);
   });
 });
 

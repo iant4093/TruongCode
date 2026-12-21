@@ -19,6 +19,7 @@ import { Archive, Eye, Search, X } from 'lucide-react';
 import type { HomeSession, SessionSearchHit } from '../contract';
 import { searchSessionTranscripts } from '../contract';
 import { describeError } from '../lib/format';
+import { useResultKeys } from '../lib/sessionResultKeys';
 import { searchHomeSessions } from '../lib/home';
 import {
   SEARCH_DEBOUNCE_MS,
@@ -32,7 +33,7 @@ import {
 } from '../lib/search';
 import { excludeArchived, excludeHidden } from '../lib/sessionState';
 import type { ContextMenuPoint } from '../lib/contextMenu';
-import { SessionResultRow } from './SessionResultRow';
+import { SessionResultRow, type BackgroundOpen } from './SessionResultRow';
 import { Spinner } from './ui';
 
 type SearchOutcome =
@@ -61,6 +62,7 @@ export function SearchView({
   hiddenIds = [],
   pendingDeletedIds = [],
   onOpenSession,
+  onBackground,
   onUnarchive,
   onUnhide,
   onRetry,
@@ -91,6 +93,7 @@ export function SearchView({
   /** T31: pending-delete ids — always omitted until the undo window settles. */
   pendingDeletedIds?: readonly string[];
   onOpenSession: (sessionId: string) => void;
+  onBackground?: BackgroundOpen;
   /** Restore an archived session from a "Show archived" result row. */
   onUnarchive: (sessionId: string) => void;
   /** Restore a hidden session from a "Show hidden" result row (T31). */
@@ -113,6 +116,7 @@ export function SearchView({
   const [search, setSearch] = useState<SearchState>({ status: 'idle' });
   const [retryNonce, setRetryNonce] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const resultKeys = useResultKeys();
   const appliedSignal = useRef<number | null>(null);
   // Monotonic request id: only the response for the latest request may land.
   const searchSeq = useRef(0);
@@ -230,6 +234,7 @@ export function SearchView({
       }),
     [rawHits, archivedIds, hiddenIds, pinnedIds, showArchived, showHidden],
   );
+  const hasResults = (filtering ? visibleHits : recents).some((row) => row.id !== pendingSessionId);
   const initialLoading = loading && sessions.length === 0 && queryState === 'empty';
   const allSessionsPending =
     sessions.length > 0 && sessions.every((session) => pendingSet.has(session.id));
@@ -300,7 +305,7 @@ export function SearchView({
 
   return (
     <div className="content-viewport search-viewport">
-      <div className="view-content search-content">
+      <div className="view-content search-content" {...resultKeys}>
         <header className="search-head">
           <h1 className="search-title">Search sessions</h1>
         </header>
@@ -311,6 +316,9 @@ export function SearchView({
             ref={inputRef}
             type="search"
             className="search-field-input"
+            data-result-input=""
+            aria-keyshortcuts={hasResults ? 'ArrowDown' : undefined}
+            aria-description={hasResults ? 'Press Down Arrow to focus results.' : undefined}
             placeholder="Search sessions…"
             aria-label="Search sessions"
             value={query}
@@ -416,6 +424,7 @@ export function SearchView({
                         running={runningIdSet.has(session.id)}
                         hidden={hiddenSet.has(session.id)}
                         onOpen={onOpenSession}
+                        onBackground={onBackground}
                         onUnarchive={onUnarchive}
                         onUnhide={onUnhide}
                         onOpenMenu={onOpenSessionMenu}
@@ -516,6 +525,7 @@ export function SearchView({
                       hidden={hiddenSet.has(hit.id)}
                       search={hit}
                       onOpen={onOpenSession}
+                      onBackground={onBackground}
                       onUnarchive={onUnarchive}
                       onUnhide={onUnhide}
                       onOpenMenu={onOpenSessionMenu}

@@ -20,6 +20,9 @@ import {
   MessageSquare,
   Pin,
 } from 'lucide-react';
+import type { MouseEvent } from 'react';
+import { RESULT_KEYS } from '../lib/sessionResultKeys';
+import { backgroundGesture } from '../lib/tabBackground';
 import type { HomeSession, SessionSearchHit } from '../contract';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
@@ -31,6 +34,8 @@ import {
   sourceLabel,
   type HighlightSegment,
 } from '../lib/search';
+
+export type BackgroundOpen = (session: HomeSession, anchor: HTMLButtonElement) => void;
 
 function SnippetText({
   text,
@@ -67,6 +72,7 @@ export function SessionResultRow({
   hidden = false,
   search,
   onOpen,
+  onBackground,
   onUnarchive,
   onUnhide,
   onOpenMenu,
@@ -87,6 +93,7 @@ export function SessionResultRow({
   /** T24 full-text hit: match count + snippets rendered under the title line. */
   search?: Pick<SessionSearchHit, 'match_count' | 'snippets'>;
   onOpen: (sessionId: string) => void;
+  onBackground?: BackgroundOpen;
   /** Present on Search rows when the session is archived (Unarchive button). */
   onUnarchive?: (sessionId: string) => void;
   /** Present on Search rows when the session is hidden (Unhide button, T31). */
@@ -100,6 +107,21 @@ export function SessionResultRow({
   const matchLabel = search ? matchCountLabel(search.match_count) : '';
   const snippets = search?.snippets ?? [];
   const hasSnippets = snippets.length > 0;
+  const mac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent);
+  const hint = onBackground && !hidden && !archived && session.parent_id === null
+    ? `Open in background tab with ${mac ? '⌘' : 'Ctrl'}-click, middle-click, or the action menu (Shift+F10).`
+    : undefined;
+
+  function choose(event: MouseEvent<HTMLButtonElement>) {
+    if (event.defaultPrevented) return;
+    if (onBackground && backgroundGesture(event, mac)) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (hint) onBackground(session, event.currentTarget);
+    } else if (event.button === 0 && event.type === 'click') {
+      onOpen(session.id);
+    }
+  }
   return (
     <div
       className={`session-result-wrap${archived ? ' is-archived' : ''}${
@@ -121,6 +143,8 @@ export function SessionResultRow({
       }
     >
       <button
+        // A pending metadata check may only complete on the original row.
+        key={JSON.stringify([session.id, session.workspace_path, session.created_at, session.parent_id, archived, hidden])}
         type="button"
         className={`session-result-row${archived ? ' is-archived' : ''}${
           hidden ? ' is-hidden' : ''
@@ -131,7 +155,15 @@ export function SessionResultRow({
         data-muted={muted ? 'true' : undefined}
         data-hidden={hidden ? 'true' : undefined}
         data-running={running ? 'true' : undefined}
-        onClick={() => onOpen(session.id)}
+        data-result-item=""
+        aria-keyshortcuts={RESULT_KEYS}
+        aria-description={hint}
+        onMouseDown={(event) => {
+          // Keep the search caret and suppress native middle-button scrolling.
+          if (onBackground && backgroundGesture(event, mac)) event.preventDefault();
+        }}
+        onAuxClick={choose}
+        onClick={choose}
         onKeyDown={(event) => {
           if (
             onOpenMenu &&
@@ -147,7 +179,7 @@ export function SessionResultRow({
           archived ? ' · Archived' : ''
         }${hidden ? ' · Hidden' : ''}${unread ? ' · Unread' : ''}${
           muted ? ' · Muted' : ''
-        }${running ? ' · Running' : ''}${search ? ` · ${matchLabel}` : ''}`}
+        }${running ? ' · Running' : ''}${search ? ` · ${matchLabel}` : ''}${hint ? '\n' + hint : ''}`}
         aria-label={`${title} — ${meta}${archived ? ' — Archived' : ''}${
           hidden ? ' — Hidden' : ''
         }${unread ? ' — Unread' : ''}${muted ? ' — Muted' : ''}${

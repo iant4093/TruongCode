@@ -1,5 +1,6 @@
 import { sessionDescendants } from './sessionTree';
-import { parsePinFolders, samePin, withoutUnpinned, type PinFolder } from './pinFolders';
+import { parsePinFolders, samePin, withoutUnpinned, type PinFolder, type PinOwner } from './pinFolders';
+import { readPinOrder, samePinOrder } from './pinOrder';
 
 // Presentation-only local session state (T20 + T31): pinned, archived, unread,
 // muted and hidden session ids.
@@ -21,6 +22,7 @@ import { parsePinFolders, samePin, withoutUnpinned, type PinFolder } from './pin
 export interface SessionUiState {
   pinned: string[];
   pinFolders?: PinFolder[];
+  pinOrder?: PinOwner[];
   archived: string[];
   /** Manual "Mark as unread" marks (T31); cleared when the thread is opened. */
   unread: string[];
@@ -69,9 +71,11 @@ export function parseSessionState(raw: unknown): SessionUiState {
   if (!isRecord(raw)) return emptySessionUiState();
   const pinned = normalizeIds(raw.pinned);
   const folders = parsePinFolders(raw.pinFolders, pinned);
+  const order = readPinOrder(raw.pinOrder, pinned, MAX_SESSION_STATE_IDS);
   return {
     pinned,
     ...(folders.length ? { pinFolders: folders } : {}),
+    ...(order.length ? { pinOrder: order } : {}),
     archived: normalizeIds(raw.archived),
     unread: normalizeIds(raw.unread),
     muted: normalizeIds(raw.muted),
@@ -137,9 +141,23 @@ export function withPinFolders(state: SessionUiState, folders: PinFolder[]): Ses
   return next;
 }
 
+export function withPinOrder(state: SessionUiState, order: PinOwner[]) {
+  const next = { ...state };
+  if (order.length) next.pinOrder = order;
+  else delete next.pinOrder;
+  return next;
+}
+
+function retainPins(previous: SessionUiState, next: SessionUiState) {
+  const folders = withoutUnpinned(previous.pinFolders ?? [], next.pinned);
+  const pins = new Set(next.pinned);
+  return withPinOrder(withPinFolders(next, folders), previous.pinOrder?.filter((member) => pins.has(member.id)) ?? []);
+}
+
 export function samePinLayout(a: SessionUiState, b: SessionUiState) {
   if (a.pinned !== b.pinned && (a.pinned.length !== b.pinned.length ||
       a.pinned.some((id, i) => id !== b.pinned[i]))) return false;
+  if (!samePinOrder(a.pinOrder, b.pinOrder)) return false;
   if (a.pinFolders === b.pinFolders) return true;
   const left = a.pinFolders ?? [];
   const right = b.pinFolders ?? [];
@@ -154,7 +172,7 @@ export function samePinLayout(a: SessionUiState, b: SessionUiState) {
 
 export function adoptPinLayout(state: SessionUiState, source: SessionUiState) {
   return samePinLayout(state, source) ? state
-    : withPinFolders({ ...state, pinned: source.pinned }, source.pinFolders ?? []);
+    : withPinOrder(withPinFolders({ ...state, pinned: source.pinned }, source.pinFolders ?? []), source.pinOrder ?? []);
 }
 
 /** One guarded write for both pin order and folder membership. Other
@@ -175,6 +193,10 @@ export function saveSessionUpdate(
       output.pinned = next.pinned;
       if (next.pinFolders) output.pinFolders = next.pinFolders;
       else delete output.pinFolders;
+      if (!samePinOrder(before.pinOrder, next.pinOrder)) {
+        if (next.pinOrder) output.pinOrder = next.pinOrder;
+        else delete output.pinOrder;
+      }
     }
     for (const field of ['archived', 'unread', 'muted', 'hidden'] as const) {
       if (before[field] !== next[field]) output[field] = next[field];
@@ -202,7 +224,7 @@ function toggleId(ids: readonly string[], id: string): string[] {
 /** Add/remove one pinned id; returns a new state and never mutates the input. */
 export function togglePinned(state: SessionUiState, id: string): SessionUiState {
   const pinned = toggleId(state.pinned, id);
-  return withPinFolders({ ...state, pinned }, withoutUnpinned(state.pinFolders ?? [], pinned));
+  return retainPins(state, { ...state, pinned });
 }
 
 /** Add/remove one archived id; returns a new state and never mutates the input. */
@@ -297,13 +319,13 @@ export function forgetSessions(
   ) {
     return state;
   }
-  return withPinFolders({
+  return retainPins(state, {
     pinned: [...pinned],
     archived: [...archived],
     unread: [...unread],
     muted: [...muted],
     hidden: [...hidden],
-  }, withoutUnpinned(state.pinFolders ?? [], pinned));
+  });
 }
 
 /**

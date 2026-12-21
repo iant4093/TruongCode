@@ -13,9 +13,12 @@ import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AppWindow,
+  PanelsTopLeft,
   Archive,
   ArchiveRestore,
   ArrowUpRight,
+  ArrowDown,
+  ArrowUp,
   Bell,
   BellOff,
   Eye,
@@ -32,6 +35,7 @@ import {
   Pencil,
   Pin,
   PinOff,
+  RotateCcw,
   ShieldCheck,
   Square,
   Trash2,
@@ -44,6 +48,7 @@ import {
   CROSS_PROJECT_MENU_NOTE,
   sessionMenuSections,
   type SessionActionId,
+  type SessionMenuOptions,
 } from '../lib/sessionActions';
 import { sessionTitle } from '../lib/sessions';
 import { sessionMeta } from '../lib/view';
@@ -52,6 +57,7 @@ export const SESSION_MENU_ID = 'session-actions-menu';
 
 const ACTION_ICONS: Record<SessionActionId, typeof Pencil> = {
   open: ArrowUpRight,
+  'background-tab': PanelsTopLeft,
   'chat-window': AppWindow,
   stop: Square,
   rename: Pencil,
@@ -60,6 +66,9 @@ const ACTION_ICONS: Record<SessionActionId, typeof Pencil> = {
   pin: Pin,
   section: FolderPlus,
   'pin-folder': FolderPlus,
+  'pin-up': ArrowUp,
+  'pin-down': ArrowDown,
+  'pin-newest': RotateCcw,
   archive: Archive,
   unread: Mail,
   mute: BellOff,
@@ -94,6 +103,7 @@ function actionIcon(id: SessionActionId, state: ToggleStates) {
 export function SessionMenu({
   sectionLabel,
   pinFolder,
+  pinMove,
   anchor,
   point,
   session,
@@ -104,6 +114,7 @@ export function SessionMenu({
   muted,
   hidden,
   chatWindow,
+  backgroundTab,
   crossProject = false,
   running = false,
   stopping = false,
@@ -118,6 +129,7 @@ export function SessionMenu({
   session: SessionDto;
   sectionLabel?: string;
   pinFolder?: boolean;
+  pinMove?: SessionMenuOptions['pinMove'];
   chatWindow?: { blocked?: string };
   isActive: boolean;
   /** True when the session is currently pinned (label flips to Unpin from top). */
@@ -133,6 +145,7 @@ export function SessionMenu({
   /** T62: the row lives in another project (not the active workspace board);
    *  adds `Open session` first and the open-first note for backend actions. */
   crossProject?: boolean;
+  backgroundTab?: boolean;
   /** T78: the session owns a running/starting turn, so the menu offers Stop. */
   running?: boolean;
   /** T78: a targeted Stop is in flight; the Stop item reads `Stopping…`. */
@@ -150,6 +163,7 @@ export function SessionMenu({
   const sections = sessionMenuSections({
     sectionLabel,
     pinFolder,
+    pinMove,
     chatWindow: isActive ? chatWindow : undefined,
     pinned,
     archived,
@@ -158,6 +172,7 @@ export function SessionMenu({
     hidden,
     isChild: session.parent_id !== null,
     crossProject,
+    backgroundTab,
     running,
     stopping,
   });

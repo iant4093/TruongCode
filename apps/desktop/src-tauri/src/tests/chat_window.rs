@@ -77,6 +77,7 @@ async fn detached_chat_is_bound_to_one_primary_and_never_invokes_workbench_comma
         "delete_session",
         "open_chat_window",
         "terminal_open",
+        "terminal_attach",
         "get_settings_overview",
         "subscribe_settings_window",
         "read_image_attachment",

@@ -19,7 +19,8 @@
 //!
 //! Commands (all async, so the webview never blocks on a slow PTY write):
 //!
-//! * `terminal_open(cwd?, cols, rows, shell?, expectedWorkspace) -> TerminalInfo`
+//! * `terminal_open(cwd?, cols, rows, shell?, expectedWorkspace, deferOutput?) -> TerminalInfo`
+//! * `terminal_attach(id, expectedWorkspace)` releases a deferred reader.
 //! * `terminal_write(id, data)`
 //! * `terminal_resize(id, cols, rows)`
 //! * `terminal_list() -> TerminalInfo[]`
@@ -61,7 +62,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -69,7 +70,7 @@ use portable_pty::{
     native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtyPair, PtySize,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
 use crate::app::AppRuntime;
@@ -311,6 +312,10 @@ struct ManagerState {
 
 struct Session {
     info: TerminalInfo,
+    // Drop the one-shot sender before releasing the PTY. ConPTY shutdown can
+    // itself wait for its reader to drain. The OS pipe provides backpressure
+    // while the workbench installs the exact terminal id in its event router.
+    pending: Option<(String, mpsc::Sender<()>)>,
     /// Close the entire console job before releasing the ConPTY master.
     #[cfg(windows)]
     _job: Option<opencode_tools::bash::ProcessTree>,
@@ -430,7 +435,37 @@ impl TerminalManager {
         env: &ShellEnvironment,
     ) -> Result<TerminalInfo, String> {
         let launch = resolve_shell_choice(shell, self.options.shell.as_ref(), env)?;
-        self.open_with_launch(cwd, cols, rows, launch)
+        self.open_with_launch(cwd, cols, rows, launch, None)
+    }
+
+    pub(crate) fn open_deferred(
+        &self,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+        shell: Option<&str>,
+        workspace: &str,
+        timeout: Duration,
+    ) -> Result<TerminalInfo, String> {
+        let launch = resolve_shell_choice(
+            shell,
+            self.options.shell.as_ref(),
+            &ShellEnvironment::from_process(),
+        )?;
+        self.open_with_launch(cwd, cols, rows, launch, Some((workspace, timeout)))
+    }
+
+    pub(crate) fn attach(&self, id: &str, workspace: &str) -> Result<(), String> {
+        let mut state = self.shared.lock_state();
+        let (_, ready) = state
+            .sessions
+            .iter_mut()
+            .find(|session| session.info.id == id)
+            .and_then(|session| session.pending.take_if(|(owner, _)| owner == workspace))
+            .ok_or("Terminal is no longer waiting for this project.")?;
+        ready
+            .send(())
+            .map_err(|_| "Terminal startup timed out.".to_owned())
     }
 
     fn open_with_launch(
@@ -439,6 +474,7 @@ impl TerminalManager {
         cols: u16,
         rows: u16,
         launch: ShellLaunch,
+        deferred: Option<(&str, Duration)>,
     ) -> Result<TerminalInfo, String> {
         let cwd = canonicalize_terminal_cwd(cwd)?;
         let directory = opencode_core::background_shells::BackgroundShells::global()
@@ -527,7 +563,15 @@ impl TerminalManager {
             cwd: cwd_display,
             shell: launch.name,
         };
+        let (pending, barrier) = match deferred {
+            Some((workspace, timeout)) => {
+                let (ready, wait) = mpsc::channel();
+                (Some((workspace.to_owned(), ready)), Some((wait, timeout)))
+            }
+            None => (None, None),
+        };
         state.sessions.push(Session {
+            pending,
             #[cfg(windows)]
             _job: job,
             info: info.clone(),
@@ -546,6 +590,18 @@ impl TerminalManager {
         let spawn_result = thread::Builder::new()
             .name(format!("tc-terminal-{id}"))
             .spawn(move || {
+                if let Some((wait, timeout)) = barrier {
+                    // Never hold the registry or a PTY lock while waiting.
+                    // A lost webview must not leave an unreachable shell or
+                    // keep a directory reservation indefinitely.
+                    let result = wait.recv_timeout(timeout);
+                    drop(wait);
+                    if matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) {
+                        reader_stop.store(true, Ordering::SeqCst);
+                        kill_group(process_group);
+                        let _ = child.kill();
+                    }
+                }
                 // Close removes a tab before the shell actually exits. Keep
                 // its directory claimed until the reader has reaped it.
                 run_reader(
@@ -586,7 +642,7 @@ impl TerminalManager {
             state
                 .sessions
                 .iter()
-                .find(|session| session.info.id == id)
+                .find(|session| session.info.id == id && session.pending.is_none())
                 .map(|session| Arc::clone(&session.writer))
                 .ok_or_else(|| format!("terminal `{id}` is not running"))?
         };
@@ -607,7 +663,7 @@ impl TerminalManager {
             state
                 .sessions
                 .iter()
-                .find(|session| session.info.id == id)
+                .find(|session| session.info.id == id && session.pending.is_none())
                 .map(|session| Arc::clone(&session.master))
                 .ok_or_else(|| format!("terminal `{id}` is not running"))?
         };
@@ -1363,6 +1419,7 @@ fn wait_for_child(
 /// they ignore the hangup.
 fn terminate_session(mut session: Session) {
     session.stop.store(true, Ordering::SeqCst);
+    drop(session.pending.take());
     let foreground = foreground_group(&session.master);
     #[cfg(unix)]
     {
@@ -1571,19 +1628,48 @@ pub(crate) fn checked_terminal_cwd(
 /// `PATH`; anything else returns `invalid shell` before a PTY or process is
 /// created.
 #[tauri::command]
-pub async fn terminal_open(
-    runtime: State<'_, Arc<AppRuntime>>,
-    terminals: State<'_, Arc<TerminalManager>>,
+pub async fn terminal_open<R: tauri::Runtime>(
+    app: AppHandle<R>,
     cwd: Option<String>,
     cols: u16,
     rows: u16,
     shell: Option<String>,
     expected_workspace: String,
+    defer_output: Option<bool>,
 ) -> Result<TerminalInfo, String> {
+    let runtime = app
+        .try_state::<Arc<AppRuntime>>()
+        .ok_or("Runtime is unavailable.")?;
+    let terminals = app
+        .try_state::<Arc<TerminalManager>>()
+        .ok_or("Terminal is unavailable.")?;
     let workspace = runtime.workspace_root().await?;
     let target = checked_terminal_cwd(&workspace, &expected_workspace, cwd.as_deref())?;
-    let manager = Arc::clone(terminals.inner());
-    manager.open_with_shell(&target, cols, rows, shell.as_deref())
+    if defer_output == Some(true) {
+        terminals.open_deferred(
+            &target,
+            cols,
+            rows,
+            shell.as_deref(),
+            &expected_workspace,
+            Duration::from_secs(15),
+        )
+    } else {
+        terminals.open_with_shell(&target, cols, rows, shell.as_deref())
+    }
+}
+
+/// Release the reader only after the workbench can route its first event.
+#[tauri::command]
+pub async fn terminal_attach(
+    runtime: State<'_, Arc<AppRuntime>>,
+    terminals: State<'_, Arc<TerminalManager>>,
+    id: String,
+    expected_workspace: String,
+) -> Result<(), String> {
+    let workspace = runtime.workspace_root().await?;
+    checked_terminal_cwd(&workspace, &expected_workspace, None)?;
+    terminals.attach(&id, &expected_workspace)
 }
 
 /// List the selectable terminal shells (`default` + curated names) with

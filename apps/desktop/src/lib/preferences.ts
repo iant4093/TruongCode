@@ -665,6 +665,38 @@ export function saveShortcutEdit(
   }
 }
 
+/** Background opens wait for a native owner check. Keep every current tab
+ * and its recency, and merge only the strip into the latest settings. */
+export function saveBackgroundTabs(
+  before: UiPreferences, tabs: OpenTab[], storage: PreferenceStorage | null = defaultStorage(),
+): boolean {
+  if (!storage || tabs.length !== before.openTabs.length + 1 || tabs.length > HARD_MAX_OPEN_TABS) return false;
+  const same = (a: OpenTab, b?: OpenTab) =>
+    a.id === b?.id && a.sessionId === b.sessionId && a.lastUsedAt === b.lastUsedAt;
+  const openTabs = normalizeOpenTabs(tabs);
+  if (openTabs.length !== tabs.length ||
+      before.openTabs.some((old) => !openTabs.some((tab) => same(old, tab))) ||
+      before.snoozedTabs.some((saved) => openTabs.some((tab) => saved.id === tab.id))) return false;
+  try {
+    const raw = storage.getItem(PREFS_STORAGE_KEY);
+    const record: unknown = raw === null ? {} : JSON.parse(raw);
+    if (!isRecord(record)) return false;
+    const current = parsePreferences(record);
+    if ((record.openTabs !== undefined &&
+          (!Array.isArray(record.openTabs) || record.openTabs.length !== current.openTabs.length)) ||
+        current.interfaceLayout !== before.interfaceLayout || current.activeTabId !== before.activeTabId ||
+        current.snoozeTabs !== before.snoozeTabs ||
+        JSON.stringify(current.snoozedTabs) !== JSON.stringify(before.snoozedTabs) ||
+        current.openTabs.length !== before.openTabs.length ||
+        current.openTabs.some((tab, i) => !same(tab, before.openTabs[i])) ||
+        storage.getItem(PREFS_STORAGE_KEY) !== raw) return false;
+    storage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ ...record, openTabs }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Persist preferences; returns false when storage is unavailable or throws. */
 export function savePreferences(
   prefs: UiPreferences,

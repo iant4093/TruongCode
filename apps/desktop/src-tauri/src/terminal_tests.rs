@@ -1245,6 +1245,32 @@ async fn terminal_ipc_commands_and_events_work_end_to_end() {
         .expect("second terminal_close IPC ok");
     assert_eq!(closed_again, json!(false));
 
+    // A deferred shell accepts neither input nor an attach from the wrong
+    // workspace, and a correct attach consumes exactly one pending id.
+    let deferred = invoke_ipc(
+        &webview,
+        "terminal_open",
+        json!({"expectedWorkspace":expected_workspace,"deferOutput":true,"cols":80,"rows":24}),
+    )
+    .unwrap();
+    let held = deferred["id"].as_str().unwrap();
+    invoke_ipc(
+        &webview,
+        "terminal_attach",
+        json!({"expectedWorkspace":"stale","id":held}),
+    )
+    .expect_err("wrong project cannot attach");
+    invoke_ipc(
+        &webview,
+        "terminal_write",
+        json!({"id":held,"data":"exit 4"}),
+    )
+    .expect_err("input cannot race attach");
+    let request = json!({"expectedWorkspace":expected_workspace,"id":held});
+    invoke_ipc(&webview, "terminal_attach", request.clone()).unwrap();
+    invoke_ipc(&webview, "terminal_attach", request).expect_err("single use");
+    assert!(terminals.close(held));
+
     // `terminal_close_all` clears everything that is left.
     invoke_ipc(
         &webview,
@@ -1516,4 +1542,100 @@ fn terminal_requires_the_exact_active_workspace_even_for_a_nested_checkout() {
         crate::terminal::checked_terminal_cwd(&root, &key, Some("child")).unwrap(),
         child.canonicalize().unwrap()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn delayed_attach_preserves_first_bytes_and_fast_exit_under_one_identity() {
+    let sink = Arc::new(RecordingSink::default());
+    let manager = TerminalManager::new_with_options(
+        sink.clone(),
+        TerminalOptions {
+            limits: TerminalLimits::default(),
+            shell: Some(ShellLaunch::new(
+                "/bin/sh",
+                &["-c", "printf 'TC_FIRST_🌊'; echo ready > marker; exit 7"],
+                "sh",
+            )),
+        },
+    );
+    let (_dir, workspace) = temp_workspace();
+    let info = manager
+        .open_deferred(&workspace, 90, 24, None, "owner", WAIT)
+        .unwrap();
+    assert!(wait_until(|| workspace.join("marker").is_file(), WAIT));
+    assert!(sink.output_events().is_empty());
+    assert!(sink.exit_events().is_empty());
+    assert!(manager.attach("wrong", "owner").is_err());
+    assert!(manager.attach(&info.id, "foreign").is_err());
+    assert!(manager.resize(&info.id, 85, 23).is_err());
+    assert!(manager.write(&info.id, "unexpected").is_err());
+    manager.attach(&info.id, "owner").unwrap();
+    assert!(manager.attach(&info.id, "owner").is_err());
+    assert_eq!(sink.wait_for_exit(&info.id, WAIT).code, Some(7));
+    assert_eq!(sink.output_text(), "TC_FIRST_🌊");
+    assert!(sink.output_events().iter().all(|event| event.id == info.id));
+    assert!(manager.wait_until_idle(WAIT));
+    assert_eq!(sink.exit_events().len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn delayed_attach_preserves_conpty_output_and_exit() {
+    let sink = Arc::new(RecordingSink::default());
+    let manager = TerminalManager::new(sink.clone());
+    let (_dir, workspace) = temp_workspace();
+    let info = manager
+        .open_deferred(&workspace, 90, 24, Some("cmd"), "owner", WAIT)
+        .unwrap();
+    assert!(manager.attach(&info.id, "foreign").is_err());
+    assert!(manager.write(&info.id, "exit\r").is_err());
+    assert!(sink.output_events().is_empty());
+    manager.attach(&info.id, "owner").unwrap();
+    assert!(manager.attach(&info.id, "owner").is_err());
+    manager.write(&info.id, "set /a 44109+17\r").unwrap();
+    sink.wait_for_output("44126", WAIT);
+    manager.write(&info.id, "exit 7\r").unwrap();
+    assert_eq!(sink.wait_for_exit(&info.id, WAIT).code, Some(7));
+    assert!(manager.wait_until_idle(WAIT));
+    assert_eq!(sink.exit_events().len(), 1);
+}
+
+#[test]
+fn deferred_reader_does_not_block_close_or_leave_an_unclaimed_shell() {
+    #[cfg(unix)]
+    let shell = "sh";
+    #[cfg(windows)]
+    let shell = "cmd";
+    let sink = Arc::new(RecordingSink::default());
+    let manager = TerminalManager::new(sink.clone());
+    let (_dir, workspace) = temp_workspace();
+    let info = manager
+        .open_deferred(
+            &workspace,
+            80,
+            24,
+            Some(shell),
+            "owner",
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert!(manager.close(&info.id));
+    assert!(manager.wait_until_idle(WAIT));
+    assert!(manager.attach(&info.id, "owner").is_err());
+    let abandoned = manager
+        .open_deferred(
+            &workspace,
+            80,
+            24,
+            Some(shell),
+            "owner",
+            Duration::from_millis(20),
+        )
+        .unwrap();
+    assert!(manager.wait_until_idle(WAIT));
+    assert!(manager.list().is_empty());
+    assert!(manager.attach(&abandoned.id, "owner").is_err());
+    assert!(sink.output_events().is_empty());
+    assert_eq!(sink.exit_events().len(), 2);
 }

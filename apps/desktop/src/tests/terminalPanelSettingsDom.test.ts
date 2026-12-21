@@ -81,6 +81,7 @@ const xterm = vi.hoisted(() => {
 
 const contractMock = vi.hoisted(() => ({
   openTerminal: vi.fn(),
+  attachTerminal: vi.fn(),
   resizeTerminal: vi.fn(),
   writeTerminal: vi.fn(),
   closeTerminal: vi.fn(),
@@ -131,6 +132,7 @@ beforeEach(() => {
   xterm.scrollCalls.length = 0;
   for (const mock of Object.values(contractMock)) mock.mockReset();
   contractMock.openTerminal.mockImplementation(defaultOpen);
+  contractMock.attachTerminal.mockResolvedValue(undefined);
   contractMock.resizeTerminal.mockResolvedValue(undefined);
   contractMock.writeTerminal.mockResolvedValue(undefined);
   contractMock.closeTerminal.mockResolvedValue(true);

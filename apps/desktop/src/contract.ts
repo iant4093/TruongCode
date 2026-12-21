@@ -3752,8 +3752,16 @@ export function openTerminal(
   cwd: string | null,
   shell: string | null,
   expectedWorkspace: string,
+  deferOutput = false,
 ): Promise<TerminalInfo> {
-  return invoke<TerminalInfo>('terminal_open', { cwd, cols, rows, shell, expectedWorkspace });
+  return invoke<TerminalInfo>('terminal_open', {
+    cwd, cols, rows, shell, expectedWorkspace, ...(deferOutput ? { deferOutput } : {}),
+  });
+}
+
+/** Release a deferred shell only after both listeners can route its id. */
+export function attachTerminal(id: string, expectedWorkspace: string): Promise<void> {
+  return invoke<void>('terminal_attach', { id, expectedWorkspace });
 }
 
 /** Send raw input (keystrokes, paste data) to a terminal's PTY. */

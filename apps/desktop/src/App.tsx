@@ -310,12 +310,16 @@ import { RenameSessionModal } from './components/RenameSessionModal';
 import { RewindConfirmModal } from './components/RewindConfirmModal';
 import { ReviewPanel, SettingsView, SetupView, TerminalPanel } from './components/DeferredPanels';
 import { PinFolderDialog, type PinControls, type PinDialog } from './components/PinFolders';
+import { movePin, type PinDestination, type PinGesture, type PinTarget } from './lib/pinOrder';
 import { editPinFolders, samePin, type PinEdit, type PinFolder, type PinOwner } from './lib/pinFolders';
 import { SearchView } from './components/SearchView';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
 import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
 import { TabSnoozeDialog, returnTime, type SnoozeChoice } from './components/TabMenu';
 import { retainTabFailures, tabFailure, waitingTabs, type TabFailure, type WaitingOwners } from './lib/tabActivity';
+import {
+  backgroundOwner, backgroundPlan, unavailableBackground, verifyBackground, type BackgroundTab,
+} from './lib/tabBackground';
 import { KeyboardTabLoad, requestedTab, sameDestination, type TabDestination, type TabPick } from './lib/tabNavigation';
 import { renameFromTabMenu, type TabRenameAction } from './lib/sessionTabs';
 import {
@@ -550,6 +554,7 @@ import {
   applyPreferencesToDocument,
   loadPreferences,
   PREFS_STORAGE_KEY,
+  saveBackgroundTabs,
   savePreferences,
   saveShortcutEdit,
   type SaveShortcuts,
@@ -669,6 +674,7 @@ import {
   adoptPinLayout,
   saveSessionUpdate,
   withPinFolders,
+  withPinOrder,
   shouldMarkUnreadOnTurnFinish,
   toggleHidden,
   toggleMuted,
@@ -1052,6 +1058,7 @@ interface AppState {
     sectionWorkspace?: string;
     pinned: boolean;
     pinOwner?: PinOwner;
+    pinMove?: PinGesture;
   } | null;
   /** Target of the destructive delete confirmation (T6.2). */
   deleteTarget: { id: string; title: string } | null;
@@ -1074,6 +1081,7 @@ interface AppState {
   stoppingSessionIds: string[];
   /** Current window's verified failed unread turns, bounded by open tabs. */
   tabFailures: readonly TabFailure[];
+  backgroundTabs: readonly BackgroundTab[];
   /** T36: turn waiting for the rewind confirmation modal (null when closed). */
   rewindTarget: { sessionId: string; messageId: string } | null;
   rewinding: boolean;
@@ -1303,7 +1311,8 @@ function workerFamilyFor(s: AppState) {
 }
 
 function sectionOwnersFor(s: AppState) {
-  return sectionOwners(s.board.workspacePath, s.board.sessions, s.board.activeSession, s.overview?.sessions ?? [],
+  return sectionOwners(s.board.workspacePath, s.board.sessions, s.board.activeSession,
+    s.backgroundTabs.length ? [...s.backgroundTabs, ...(s.overview?.sessions ?? [])] : s.overview?.sessions ?? [],
     [...s.sessionUi.pinned, ...(s.pendingDelete?.hiddenIds ?? [])]);
 }
 
@@ -1643,6 +1652,7 @@ function initialAppState(): AppState {
     forkingMessageId: null,
     stoppingSessionIds: [],
     tabFailures: [],
+    backgroundTabs: [],
     rewindTarget: null,
     rewinding: false,
     rewindError: null,
@@ -1947,7 +1957,8 @@ export function App() {
       next = { ...next, snoozeDialog: null };
     }
     if (prior.sessionUi.pinned !== next.sessionUi.pinned ||
-        prior.sessionUi.pinFolders !== next.sessionUi.pinFolders) pinRevision.current++;
+        prior.sessionUi.pinFolders !== next.sessionUi.pinFolders ||
+        prior.sessionUi.pinOrder !== next.sessionUi.pinOrder) pinRevision.current++;
     if (next.pinFolderDialog && (changedOwner || prior.view !== next.view ||
         sectionActionBlocked({ ...next, pinFolderDialog: null }) || !pinDialogCurrent(next, next.pinFolderDialog))) {
       next = { ...next, pinFolderDialog: null };
@@ -1990,6 +2001,12 @@ export function App() {
         previous.resyncing && !next.resyncing ? settlingFailures.current : undefined,
       );
       if (kept !== next.tabFailures) next = { ...next, tabFailures: kept };
+    }
+    if (next.backgroundTabs.length && (next.preferences.openTabs !== previous.preferences.openTabs ||
+        next.board.activeSessionId !== previous.board.activeSessionId)) {
+      const waiting = next.backgroundTabs.filter((row) => row.id !== next.board.activeSessionId &&
+        next.preferences.openTabs.some((tab) => tab.id === row.tabId && tab.sessionId === row.id));
+      if (waiting.length !== next.backgroundTabs.length) next = { ...next, backgroundTabs: waiting };
     }
     next = reconcileChatDock(previous, next);
     // A transient blocker or edit can disappear before the native reply.
@@ -7235,7 +7252,7 @@ export function App() {
     sessionId: string,
     anchor: HTMLElement,
     point?: ContextMenuPoint,
-    override?: { session?: SessionDto; workspacePath?: string },
+    override?: { session?: SessionDto; workspacePath?: string; pinMove?: PinGesture },
   ) {
     const cur = ref.current;
     if (
@@ -7285,6 +7302,7 @@ export function App() {
         sectionWorkspace,
         pinned: cur.sessionUi.pinned.includes(sessionId),
         pinOwner: currentPin(cur, sessionId),
+        pinMove: override?.pinMove,
         ...(point ? { point } : {}),
         ...(override?.session ? { session: override.session } : {}),
         ...(override?.workspacePath ? { workspacePath: override.workspacePath } : {}),
@@ -7315,6 +7333,13 @@ export function App() {
   function handleSessionAction(action: SessionActionId) {
     const menu = ref.current.sessionMenu;
     if (menu === null) return;
+    if (action === 'background-tab') {
+      closeSessionMenu(true);
+      if (menu.session?.id === menu.sessionId && menu.workspacePath) {
+        void openBackgroundTab({ ...menu.session, workspace_path: menu.workspacePath }, menu.anchor);
+      }
+      return;
+    }
     if (action === 'chat-window') {
       void launchChatWindow('menu');
       return;
@@ -7353,6 +7378,17 @@ export function App() {
         if (menu.sectionWorkspace) {
           organizeTabs({ workspace: menu.sectionWorkspace, ids: [sessionId] }, menu.anchor);
         }
+        return;
+      }
+      case 'pin-up':
+      case 'pin-down':
+      case 'pin-newest': {
+        const gesture = menu.pinMove;
+        if (!gesture || !ownsPin(ref.current, menu.pinOwner) || !gesture.current()) return;
+        const { siblings, index } = gesture.target;
+        if (siblings[index]?.id !== sessionId || siblings[index]?.createdAt !== session?.created_at) return;
+        const destination = action === 'pin-newest' ? 'newest' : index + (action === 'pin-up' ? -1 : 1);
+        if (gesture.commit(destination)) menu.anchor.focus({ preventScroll: true });
         return;
       }
       case 'pin-folder': {
@@ -7547,10 +7583,14 @@ export function App() {
       // overview, a project switch, or a failed move proves nothing.
       const pin = currentPin(cur, target.sessionId);
       const live = ref.current.sessionUi;
-      if (pin && live.pinFolders && live.pinFolders === cur.sessionUi.pinFolders &&
+      if (pin && live.pinFolders === cur.sessionUi.pinFolders && live.pinOrder === cur.sessionUi.pinOrder &&
           !sameProjectPath(pin.workspace, targetPath)) {
-        const folders = editPinFolders(live.pinFolders, { kind: 'assign', owner: pin, folder: null });
-        if (folders !== live.pinFolders) commitSessionUi(withPinFolders(live, folders), true);
+        const prior = live.pinFolders ?? [];
+        const folders = editPinFolders(prior, { kind: 'assign', owner: pin, folder: null });
+        const order = live.pinOrder?.filter((entry) => entry.workspace !== pin.workspace || !samePin(pin, entry));
+        if (folders !== prior || order?.length !== live.pinOrder?.length) {
+          commitSessionUi(withPinOrder(withPinFolders(live, folders), order ?? []), true);
+        }
       }
       pushToast('success', moveSuccessToast(target.title, targetPath));
     } catch (reason) {
@@ -7580,6 +7620,18 @@ export function App() {
         ...s, sessionUi, sessionMenu: null, pinFolderDialog: null,
       };
     });
+  }
+
+  function commitPinMove(target: PinTarget, destination: PinDestination, revision: number, owner: number) {
+    const cur = ref.current;
+    if (pinRevision.current !== revision || owner !== cur.composerOwner || sectionActionBlocked(cur) ||
+        cur.tabSectionDialog || cur.tabSelection || cur.preferences.interfaceLayout !== 'side' ||
+        target.workspace !== normalizeProjectPath(cur.board.workspacePath)) return false;
+    const owners = projectPinOwners(cur);
+    if (target.siblings.some((member) => owners.get(member.id) !== member.createdAt)) return false;
+    const next = movePin(cur.sessionUi.pinOrder ?? [], target, destination);
+    if (!next) return false;
+    return commitSessionUi(withPinOrder(cur.sessionUi, next), true);
   }
 
   function changePins(edit: PinEdit) {
@@ -8795,6 +8847,53 @@ export function App() {
   }
 
   // --- Home / Search navigation (T5.1) ------------------------------------
+  const backgroundLookups = useRef(new WeakSet<HTMLElement>());
+
+  // Only the owner metadata crosses IPC. Never load a transcript, switch
+  // runtimes, evict an existing tab, or change the current display here.
+  async function openBackgroundTab(row: HomeSession, anchor: HTMLElement) {
+    const before = ref.current;
+    function ready(s: AppState) {
+      return (s.view === 'home' || s.view === 'search') && s.view === before.view &&
+        s.composerOwner === before.composerOwner && s.preferences.activeTabId === before.preferences.activeTabId &&
+        s.preferences.interfaceLayout === before.preferences.interfaceLayout &&
+        !s.sessionMenu && !s.tabSectionDialog && !sectionActionBlocked(s) &&
+        !document.hidden && anchor.isConnected && anchor.matches('button.session-result-row:enabled');
+    }
+    if (!ready(before) || backgroundLookups.current.has(anchor)) return;
+    const intent = backgroundPlan(before, row);
+    if (typeof intent === 'string') {
+      pushToast('info', intent);
+      return;
+    }
+    backgroundLookups.current.add(anchor);
+    const verified = await verifyBackground(intent, closedChatOwners);
+    backgroundLookups.current.delete(anchor);
+    const cur = ref.current;
+    if (!ready(cur)) return;
+    // Two gestures can resolve in either order. Append against the latest
+    // strip after checking capacity, duplicates and ownership again.
+    const plan = backgroundPlan(cur, row);
+    if (!verified || typeof plan === 'string' || plan.tabId !== intent.tabId) {
+      pushToast('info', verified && typeof plan === 'string' ? plan : unavailableBackground);
+      return;
+    }
+    const newTab = { id: plan.tabId, sessionId: plan.id, lastUsedAt: Date.now() };
+    const backgroundTabs = [...cur.backgroundTabs, plan];
+    const owners = sectionOwnersFor({ ...cur, backgroundTabs });
+    const openTabs = orderedSectionTabs([...cur.preferences.openTabs, newTab], cur.tabSections, owners);
+    const latest = loadSessionState();
+    if (latest.archived.includes(plan.id) || latest.hidden.includes(plan.id) ||
+        !saveBackgroundTabs(cur.preferences, openTabs)) {
+      pushToast('warning', 'Could not save the background tab.');
+      return;
+    }
+    update((s) => ({ ...s, backgroundTabs, preferences: { ...s.preferences, openTabs } }));
+    const owner = owners.get(plan.id);
+    const folded = owner && sectionFor(cur.tabSections, owner)?.folded;
+    pushToast('info', folded ? 'Opened in a collapsed tab section.' : 'Opened in a background tab.');
+  }
+
   // Open the cross-workspace session from Home/Search: the host switches the
   // runtime to the session's project when needed and returns the ready
   // snapshot, so workspace, sessions, models and transcript land together.
@@ -8808,6 +8907,7 @@ export function App() {
       restoreArchived?: boolean;
       fromHistory?: boolean;
       restoredTab?: ClosedTab;
+      backgroundTab?: BackgroundTab;
     } = {},
   ) {
     const fromMention = options.fromMention === true;
@@ -8839,7 +8939,10 @@ export function App() {
       cur = ref.current;
       if (cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy) return;
     }
-    const expected = restored && restoredOwner(cur, restored);
+    const background = options.backgroundTab;
+    const expected = background ? backgroundOwner(cur, background) : restored && restoredOwner(cur, restored);
+    if (background && (!expected || cur.composerOwner !== originOwner || background.id !== sessionId ||
+        !cur.backgroundTabs.includes(background))) return;
     if (restored && (!expected || cur.composerOwner !== originOwner || restored.sessionId !== sessionId ||
         !cur.closedTabs.includes(restored))) return;
     if (options.fromHistory && (!sameComposerOrigin(cur.board, origin) || settingsActionLocked(cur) ||
@@ -8864,6 +8967,9 @@ export function App() {
       const snapshot = await openSessionAnywhere(sessionId, expected && {
         expectedWorkspace: expected.workspace, expectedCreatedAt: expected.createdAt,
       });
+      if (background && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) {
+        throw new Error('This chat has moved or changed.');
+      }
       if (restored && expected) {
         const latest = ref.current;
         if (latest.pendingSessionId !== sessionId) return;
@@ -9743,6 +9849,11 @@ export function App() {
     ) {
       return;
     }
+    const backgroundTab = cur.backgroundTabs.find((row) => row.tabId === tab.id && row.id === tab.sessionId);
+    if (backgroundTab && !backgroundOwner(cur, backgroundTab)) {
+      pushToast('info', unavailableBackground);
+      return;
+    }
     const priorActive = prefs.activeTabId;
     // T73: touching the target tab makes it most-recently-used before the
     // session switch; the sync effect keeps it active once the board lands.
@@ -9756,7 +9867,7 @@ export function App() {
       cur.board.activeSessionId === tab.sessionId ||
       cur.board.sessions.some((entry) => entry.id === tab.sessionId);
     if (inBoard) await handleSelectSession(tab.sessionId, { focusComposer: localFocus, localOnly: !!localFocus, localTab });
-    else if (!localFocus) await handleOpenSession(tab.sessionId);
+    else if (!localFocus) await handleOpenSession(tab.sessionId, { backgroundTab });
     const after = ref.current;
     if (localTab && (after.board.workspacePath !== localTab.workspace ||
         after.preferences.activeTabId !== tab.id || after.pendingSessionId !== null)) return;
@@ -13908,7 +14019,7 @@ export function App() {
     openWorktreeMenu(anchor);
   }, []);
   const onOpenSessionMenuStable = useCallback(
-    (sessionId: string, anchor: HTMLElement, point?: ContextMenuPoint) => {
+    (sessionId: string, anchor: HTMLElement, point?: ContextMenuPoint, pinMove?: PinGesture) => {
       // T62: a cross-project row carries its overview DTO + workspace path so
       // the menu header/copy actions name the right project and backend
       // actions (rename/fork/export/delete) open that project first. Local
@@ -13920,7 +14031,7 @@ export function App() {
         overviewSessions: cur.overview?.sessions,
       });
       if (target.inBoard || target.session === null) {
-        openSessionMenu(sessionId, anchor, point);
+        openSessionMenu(sessionId, anchor, point, { pinMove });
         return;
       }
       openSessionMenu(sessionId, anchor, point, {
@@ -14356,6 +14467,9 @@ export function App() {
         !state.closedMetadataReady) return;
     const cur = ref.current;
     const known = new Set(cur.emptySessionIds);
+    for (const row of cur.backgroundTabs) {
+      if (backgroundOwner(cur, row)) known.add(row.id);
+    }
     // Keep the route back to locally held work even when neither listing
     // contains the owner. The host still verifies it on navigation.
     for (const id of draftSessionIdsFromDrafts(draftsRef.current)) known.add(id);
@@ -14790,11 +14904,13 @@ export function App() {
   // when hidden; pinned sessions carry a pin mark; hidden finishes stay unread.
   const runningTabIds = runningSessionIdsForTabs(state.board);
   const tabDetailsFor = useMemo(
-    () => indexSessionTabs(board.workspacePath, board.sessions, state.overview?.sessions),
-    [board.workspacePath, board.sessions, state.overview?.sessions],
+    () => indexSessionTabs(board.workspacePath, board.sessions, state.backgroundTabs.length
+      ? [...(state.overview?.sessions ?? []), ...state.backgroundTabs] : state.overview?.sessions),
+    [board.workspacePath, board.sessions, state.overview?.sessions, state.backgroundTabs],
   );
   const tabOwners = useMemo(() => sectionOwnersFor(state), [
     board.workspacePath, board.sessions, board.activeSession, state.overview?.sessions, state.sessionUi.pinned,
+    state.backgroundTabs,
     state.pendingDelete,
   ]);
   const sectionsBlocked = !!sectionActionBlocked(state) || !!state.tabSectionDialog;
@@ -14806,14 +14922,16 @@ export function App() {
     return () => window.removeEventListener('storage', receive);
   }, [update]);
   const pinControls = useMemo<PinControls | undefined>(() => {
-    if (!state.sessionUi.pinFolders?.length || state.preferences.interfaceLayout !== 'side') return;
+    if (!state.sessionUi.pinned.length || state.preferences.interfaceLayout !== 'side') return;
     return {
-      workspace: normalizeProjectPath(board.workspacePath), folders: state.sessionUi.pinFolders,
+      workspace: normalizeProjectPath(board.workspacePath), folders: state.sessionUi.pinFolders ?? [],
+      order: state.sessionUi.pinOrder ?? [], owner: state.composerOwner,
+      revision: pinRevision.current, move: commitPinMove,
       owners: projectPinOwners(state), blocked: sectionsBlocked || !!state.tabSelection,
       toggle: (folder) => changePins({ kind: 'collapse', folder }),
       menu: pinFolderMenu,
     };
-  }, [state.sessionUi, state.preferences.interfaceLayout, board.workspacePath, board.activeSession, board.sessions,
+  }, [state.sessionUi, state.composerOwner, state.preferences.interfaceLayout, board.workspacePath, board.activeSession, board.sessions,
     state.overview?.sessions, state.pendingDelete, sectionsBlocked, state.tabSelection]);
   // Physical Ctrl+G remains Stop during a turn. Cmd+G is distinct on macOS.
   const groupKey = (IS_MAC_PLATFORM || !board.busy) && !state.findOpen;
@@ -16828,6 +16946,7 @@ export function App() {
       onOpenProject={handleSelectProject}
       onOpenFolder={openWorkspaceDialog}
       onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
+      onBackground={openBackgroundTab}
       onSearch={handleOpenSearch}
       onRetry={() => void refreshHomeOverview(true)}
       pinnedIds={state.sessionUi.pinned}
@@ -16861,6 +16980,7 @@ export function App() {
       hiddenIds={state.sessionUi.hidden}
       pendingDeletedIds={pendingDeletedIds}
       onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
+      onBackground={openBackgroundTab}
       onUnarchive={handleUnarchiveSession}
       onUnhide={handleUnhideSession}
       onRetry={() => void refreshHomeOverview(true)}
@@ -17219,6 +17339,11 @@ export function App() {
           pinFolder={state.preferences.interfaceLayout === 'side' && !sectionsBlocked &&
             state.sessionMenu.pinOwner?.createdAt === sessionMenuSession.created_at &&
             ownsPin(state, state.sessionMenu.pinOwner)}
+          pinMove={state.sessionMenu.pinMove && !sectionsBlocked ? {
+            index: state.sessionMenu.pinMove.target.index,
+            count: state.sessionMenu.pinMove.target.siblings.length,
+            custom: state.sessionMenu.pinMove.target.custom,
+          } : undefined}
           sectionLabel={state.sessionMenu.sectionWorkspace && !sectionsBlocked &&
             tabOwners.get(sessionMenuSession.id)?.workspace === state.sessionMenu.sectionWorkspace
             ? organizeLabel(state, state.sessionMenu.sectionWorkspace) : undefined}
@@ -17229,6 +17354,9 @@ export function App() {
           muted={isSessionMuted(state.sessionUi, sessionMenuSession.id)}
           hidden={isSessionHidden(state.sessionUi, sessionMenuSession.id)}
           crossProject={sessionMenuCrossProject}
+          backgroundTab={(state.view === 'home' || state.view === 'search') &&
+            state.preferences.interfaceLayout !== 'inbox' && state.sessionMenu.anchor.matches('button.session-result-row') &&
+            !state.preferences.openTabs.some((tab) => tab.sessionId === sessionMenuSession.id)}
           chatWindow={state.chatWindowOrigin?.sessionId === sessionMenuSession.id
             ? { blocked: chatWindowBlocked(state) } : undefined}
           running={sessionMenuRunning}

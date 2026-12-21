@@ -16,6 +16,13 @@ const MAX_MEMBERS = 500;
 const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/;
 const valid = (s: unknown, max: number): s is string =>
   typeof s === 'string' && !!s.trim() && s.length <= max && !UNSAFE.test(s);
+export function validPinOwner(value: unknown): value is PinOwner {
+  if (!value || typeof value !== 'object') return false;
+  const { workspace, id, createdAt } = value as PinOwner;
+  return valid(workspace, 4096) && normalizeProjectPath(workspace) === workspace && valid(id, 256) &&
+    Number.isSafeInteger(createdAt) && createdAt >= 0;
+}
+
 const nameKey = (name: string) => name.trim().normalize('NFC').toLowerCase();
 
 export function folderNameIssue(folders: readonly PinFolder[], workspace: string, name: string, except?: string) {

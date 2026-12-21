@@ -4,12 +4,17 @@ import type { ContextMenuPoint } from '../lib/contextMenu';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { pointFromElement } from '../lib/fieldEdit';
 import { folderFor, folderNameIssue, type PinEdit, type PinFolder, type PinOwner } from '../lib/pinFolders';
+import type { PinDestination, PinTarget } from '../lib/pinOrder';
 import { getContextMenuRequest } from './ContextMenu';
 
 export interface PinControls {
   workspace: string;
   folders: PinFolder[];
   owners: ReadonlyMap<string, number>;
+  order: PinOwner[];
+  revision: number;
+  owner: number;
+  move: (target: PinTarget, destination: PinDestination, revision: number, owner: number) => boolean;
   blocked: boolean;
   toggle: (folder: PinFolder) => void;
   menu: (folder: PinFolder, anchor: HTMLElement, point: ContextMenuPoint) => void;

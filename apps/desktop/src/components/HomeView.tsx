@@ -9,12 +9,13 @@ import type { FormEvent } from 'react';
 import { FileUp, Folder, FolderOpen, Plus, Search } from 'lucide-react';
 import type { HomeOverview, HomeSession, ProjectDto } from '../contract';
 import { groupSessionRecents } from '../lib/home';
+import { RESULT_KEYS, useResultKeys } from '../lib/sessionResultKeys';
 import { sameProjectPath } from '../lib/projects';
 import { excludeArchived, excludeHidden } from '../lib/sessionState';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
 import type { ShortcutAria } from '../lib/view';
-import { SessionResultRow } from './SessionResultRow';
+import { SessionResultRow, type BackgroundOpen } from './SessionResultRow';
 import { Spinner } from './ui';
 
 /** Row identity passed to the project context menu (Home project list rows). */
@@ -34,6 +35,7 @@ export function HomeView({
   onOpenProject,
   onOpenFolder,
   onOpenSession,
+  onBackground,
   onSearch,
   onRetry,
   pinnedIds = [],
@@ -62,6 +64,7 @@ export function HomeView({
   onOpenProject: (path: string) => void;
   onOpenFolder: () => void;
   onOpenSession: (sessionId: string) => void;
+  onBackground?: BackgroundOpen;
   /** Open the dedicated Search sessions view with this query. */
   onSearch: (query: string) => void;
   onRetry: () => void;
@@ -118,6 +121,8 @@ export function HomeView({
       groupSessionRecents(sessions, now, 8, pinnedIds).filter((group) => group.sessions.length > 0),
     [sessions, now, pinnedIds],
   );
+  const resultKeys = useResultKeys();
+  const hasResults = groups.some(({ sessions }) => sessions.some((row) => row.id !== pendingSessionId));
   const initialLoading = loading && overview === null;
 
   function submitSearch(event: FormEvent<HTMLFormElement>) {
@@ -163,7 +168,7 @@ export function HomeView({
               {projects.length === 0 ? (
                 <p className="home-empty">No projects yet.</p>
               ) : (
-                <ul className="home-project-list">
+                <ul className="home-project-list" {...resultKeys}>
                   {projects.map((project) => {
                     const isCurrent = sameProjectPath(project.path, current);
                     return (
@@ -171,6 +176,8 @@ export function HomeView({
                         <button
                           type="button"
                           className={`home-project-row${isCurrent ? ' is-current' : ''}`}
+                          data-result-item=""
+                          aria-keyshortcuts={RESULT_KEYS}
                           onClick={() => onOpenProject(project.path)}
                           onContextMenu={
                             onProjectMenu
@@ -219,13 +226,16 @@ export function HomeView({
               )}
             </aside>
 
-            <section className="home-recents" aria-labelledby="home-recents-title">
+            <section className="home-recents" aria-labelledby="home-recents-title" {...resultKeys}>
               <div className="home-recents-head">
                 <form className="home-search" role="search" onSubmit={submitSearch}>
                   <Search size={15} className="home-search-icon" aria-hidden="true" />
                   <input
                     type="search"
                     className="home-search-input"
+                    data-result-input=""
+                    aria-keyshortcuts={hasResults ? 'ArrowDown' : undefined}
+                    aria-description={hasResults ? 'Press Down Arrow to focus recent sessions.' : undefined}
                     placeholder="Search sessions"
                     aria-label="Search sessions"
                     value={query}
@@ -308,6 +318,7 @@ export function HomeView({
                           muted={mutedIds.includes(session.id)}
                           running={runningIdSet.has(session.id)}
                           onOpen={onOpenSession}
+                          onBackground={onBackground}
                           onOpenMenu={onOpenSessionMenu}
                         />
                       ))}

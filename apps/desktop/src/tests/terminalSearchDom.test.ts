@@ -76,7 +76,8 @@ const xterm = vi.hoisted(() => {
     attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean): void {
       this.keyHandler = handler;
     }
-    write(): void {}
+    output: number[] = [];
+    write(bytes: Uint8Array): void { this.output.push(...bytes); }
     dispose(): void {
       this.disposed = true;
     }
@@ -185,6 +186,7 @@ const xterm = vi.hoisted(() => {
 
 const contractMock = vi.hoisted(() => ({
   openTerminal: vi.fn(),
+  attachTerminal: vi.fn(),
   resizeTerminal: vi.fn(),
   writeTerminal: vi.fn(),
   closeTerminal: vi.fn(),
@@ -244,6 +246,7 @@ beforeEach(() => {
   listeners.output = null;
   for (const mock of Object.values(contractMock)) mock.mockReset();
   contractMock.openTerminal.mockImplementation(defaultOpen);
+  contractMock.attachTerminal.mockResolvedValue(undefined);
   contractMock.resizeTerminal.mockResolvedValue(undefined);
   contractMock.writeTerminal.mockResolvedValue(undefined);
   contractMock.closeTerminal.mockResolvedValue(true);
@@ -1356,6 +1359,89 @@ describe('TerminalPanel — T103 terminal search', () => {
 });
 
 describe('terminal ownership and delayed launch', () => {
+  it('installs the host id before releasing the first bytes and keeps a fast exit through a late ack', async () => {
+    let release!: () => void;
+    contractMock.attachTerminal.mockImplementationOnce((id: string) => new Promise<void>((resolve) => {
+      listeners.output?.({ id, data_base64: btoa('first ') });
+      listeners.output?.({ id, data_base64: btoa('bytes') });
+      listeners.output?.({ id: 'foreign', data_base64: btoa('other') });
+      release = resolve;
+    }));
+    render();
+    await flush();
+    expect(terminal().output).toEqual(Array.from(new TextEncoder().encode('first bytes')));
+    terminal().dataCb?.('unsent');
+    act(() => listeners.exit?.({ id: 'term-1', code: 7, signal: null }));
+    await flush();
+    expect(byTestId('terminal-exit-overlay')?.textContent).toContain('7');
+    release();
+    await flush();
+    expect(byTestId('terminal-exit-overlay')?.textContent).toContain('7');
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('queues input once and in order until the exact deferred shell is attached', async () => {
+    let release!: () => void;
+    contractMock.attachTerminal.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+    render();
+    await flush();
+    terminal().dataCb?.('echo ');
+    terminal().dataCb?.('🌊\r');
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    release();
+    await flush();
+    expect(contractMock.writeTerminal.mock.calls).toEqual([['term-1', 'echo 🌊\r']]);
+    terminal().dataCb?.('next');
+    expect(contractMock.writeTerminal.mock.calls[1]).toEqual(['term-1', 'next']);
+  });
+
+  it('does not send an executable prefix of an over-limit multibyte startup paste', async () => {
+    let release!: () => void;
+    contractMock.attachTerminal.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+    render();
+    await flush();
+    terminal().dataCb?.('first\r');
+    terminal().dataCb?.('🌊'.repeat(300_000));
+    release();
+    await flush();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(byTestId('terminal-notice')?.textContent).toContain('No input was sent');
+  });
+
+  it('closes a rejected attach without sending a stale draft or routing further output to it', async () => {
+    contractMock.attachTerminal.mockRejectedValueOnce(new Error('start refused'));
+    render();
+    await flush();
+    expect(contractMock.closeTerminal.mock.calls).toEqual([['term-1']]);
+    expect(byTestId('terminal-error-overlay')?.textContent).toContain('start refused');
+    act(() => listeners.output?.({ id: 'term-1', data_base64: btoa('stale') }));
+    expect(terminal().output).toEqual([]);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('never applies a late attach after a project switch or sends old input into the new project', async () => {
+    let release!: () => void;
+    contractMock.attachTerminal.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+    render();
+    await flush();
+    terminal().dataCb?.('old');
+    render({ workspacePath: '/new' });
+    await flush();
+    expect(contractMock.closeAllTerminals).toHaveBeenCalledWith(['term-1']);
+    expect(contractMock.attachTerminal.mock.calls).toEqual([['term-1', '/work/project'], ['term-2', '/new']]);
+    release();
+    await flush();
+    act(() => {
+      listeners.output?.({ id: 'term-1', data_base64: btoa('stale') });
+      listeners.exit?.({ id: 'term-1', code: 1, signal: null });
+    });
+    expect(terminal(1).output).toEqual([]);
+    expect(byTestId('terminal-exit-overlay')).toBeNull();
+    terminal(1).dataCb?.('new');
+    expect(contractMock.writeTerminal.mock.calls).toEqual([['term-2', 'new']]);
+  });
+
   it('opens one tab per warm request with matching workspace, active shell, hints and tab limit', async () => {
     const newTabRef = { current: null as ((workspace: string) => void) | null };
     const opts = { newTabRef, newTabShortcut: 'Ctrl+Alt+T', newTabAria: 'Control+Alt+T',
@@ -1364,7 +1450,8 @@ describe('terminal ownership and delayed launch', () => {
     act(() => newTabRef.current?.('/work/project'));
     await flush();
     expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
-    expect(contractMock.openTerminal.mock.calls[0].slice(2)).toEqual([null, 'sh', '/work/project']);
+    expect(contractMock.openTerminal.mock.calls[0].slice(2)).toEqual([null, 'sh', '/work/project', true]);
+    expect(contractMock.attachTerminal).toHaveBeenCalledWith('term-1', '/work/project');
     expect(byTestId('terminal-new-tab')?.getAttribute('aria-keyshortcuts')).toBe('Control+Alt+T');
     const key = { key: 't', code: 'KeyT', ctrlKey: true, altKey: true };
     expect(terminal().keyHandler?.(new KeyboardEvent('keydown', key))).toBe(false);

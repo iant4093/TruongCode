@@ -88,6 +88,7 @@ import {
 } from 'lucide-react';
 
 import {
+  attachTerminal,
   closeAllTerminals,
   closeTerminal,
   listenTerminalExit,
@@ -228,8 +229,8 @@ interface TerminalRuntime {
   /** `SearchAddon.onDidChangeResults` subscription (disposed with the terminal). */
   searchResults: { dispose(): void };
   container: HTMLDivElement;
-  /** Input typed before `terminal_open` resolved, flushed once the id exists. */
-  pendingInput: string[];
+  /** Unsent input until the PTY is attached. Null rejects an oversized batch. */
+  pendingInput: string | null;
   nativePasteFallback: boolean;
   launch: number;
 }
@@ -255,6 +256,10 @@ interface TerminalSearchUiState extends TerminalSearchFlags {
   open: boolean;
   query: string;
 }
+
+// The host accepts at most one MiB per write. A deferred launch buffers
+// exactly one bounded input, so no prefix of a rejected paste can execute.
+const MAX_START_INPUT = 1024 * 1024;
 
 const DEFAULT_SEARCH_UI_STATE: TerminalSearchUiState = {
   open: false,
@@ -619,9 +624,12 @@ function TerminalPanelImpl({
     const tab = tabsRef.current.find((candidate) => candidate.key === key);
     if (tab === undefined) return;
     if (tab.status === 'exited' || tab.status === 'error') return;
-    if (tab.id === null) {
+    if (tab.id === null || tab.status === 'starting') {
       const runtime = runtimesRef.current.get(key);
-      runtime?.pendingInput.push(data);
+      if (runtime && runtime.pendingInput !== null) {
+        runtime.pendingInput = runtime.pendingInput.length + data.length > MAX_START_INPUT
+          ? null : runtime.pendingInput + data;
+      }
       return;
     }
     void writeTerminal(tab.id, data).catch(() => undefined);
@@ -678,7 +686,7 @@ function TerminalPanelImpl({
         search,
         searchResults: { dispose: () => undefined },
         container,
-        pendingInput: [],
+        pendingInput: '',
         launch: 0,
         nativePasteFallback: false,
       };
@@ -749,10 +757,10 @@ function TerminalPanelImpl({
       const runtime = runtimesRef.current.get(key);
       if (!runtime || startingRef.current.has(runtime)) return;
       const workspace = workspaceRef.current;
+      const launch = ++runtime.launch;
       const ownsLaunch = () => mountedRef.current && workspaceRef.current === workspace &&
-        runtimesRef.current.get(key) === runtime;
+        runtimesRef.current.get(key) === runtime && runtime.launch === launch;
       startingRef.current.add(runtime);
-      runtime.launch += 1;
       runtime.nativePasteFallback = false;
       try {
         fitRuntime(key);
@@ -774,9 +782,10 @@ function TerminalPanelImpl({
         );
         let info: TerminalInfo;
         try {
-          info = await openTerminal(cols, rows, null, effectiveShellRef.current, workspace);
+          info = await openTerminal(cols, rows, null, effectiveShellRef.current, workspace, true);
         } catch (reason) {
           if (ownsLaunch()) {
+            runtime.pendingInput = '';
             updateTabs((current) =>
               applyTerminalFailure(current, key, terminalErrorMessage(reason)),
             );
@@ -788,12 +797,38 @@ function TerminalPanelImpl({
           void closeTerminal(info.id).catch(() => undefined);
           return;
         }
+        // updateTabs publishes to the listener refs synchronously. The first
+        // prompt and a fast exit may both arrive before attach resolves.
+        updateTabs((current) => current.map((tab) =>
+          tab.key === key ? { ...applyTerminalInfo(tab, info), status: 'starting' as const } : tab,
+        ));
+        const stillStarting = () => ownsLaunch() && tabsRef.current.some((tab) =>
+          tab.key === key && tab.id === info.id && tab.status === 'starting');
+        // An exit can enable Restart immediately. A late acknowledgement
+        // must neither undo that exit nor affect the next launch.
+        startingRef.current.delete(runtime);
+        try {
+          await attachTerminal(info.id, workspace);
+        } catch (reason) {
+          if (stillStarting()) {
+            runtime.pendingInput = '';
+            void closeTerminal(info.id).catch(() => undefined);
+            updateTabs((current) => applyTerminalFailure(current, key, terminalErrorMessage(reason)));
+          }
+          return;
+        }
+        if (!stillStarting()) return;
         updateTabs((current) =>
           current.map((tab) => (tab.key === key ? applyTerminalInfo(tab, info) : tab)),
         );
-        const pending = runtime.pendingInput.splice(0);
-        for (const chunk of pending) {
-          void writeTerminal(info.id, chunk).catch(() => undefined);
+        const pending = runtime.pendingInput;
+        runtime.pendingInput = '';
+        if (pending === null || (pending && new TextEncoder().encode(pending).length > MAX_START_INPUT)) {
+          setNotice('Startup input exceeded 1 MiB. No input was sent.');
+        } else if (pending) {
+          void writeTerminal(info.id, pending).catch(() => {
+            if (ownsLaunch()) setNotice('Could not send terminal startup input.');
+          });
         }
         if (activeKeyRef.current === key && openRef.current && visibleRef.current) {
           requestAnimationFrame(() => {
@@ -806,10 +841,10 @@ function TerminalPanelImpl({
           });
         }
       } finally {
-        startingRef.current.delete(runtime);
+        if (runtime.launch === launch) startingRef.current.delete(runtime);
       }
     },
-    [fitRuntime, focusRuntime, updateTabs],
+    [fitRuntime, focusRuntime, setNotice, updateTabs],
   );
 
   // T103: dispose the search addon + its result subscription together with the
@@ -930,7 +965,7 @@ function TerminalPanelImpl({
     (key: number) => {
       const runtime = runtimesRef.current.get(key);
       if (!runtime) return;
-      runtime.pendingInput.length = 0;
+      runtime.pendingInput = '';
       // T103: a restarted shell gets a fresh buffer — clear search decorations
       // and (when this is the searched tab) re-run the query against it.
       const searchWasOpen = searchRef.current.open && activeKeyRef.current === key;
@@ -1140,9 +1175,12 @@ function TerminalPanelImpl({
       if (bytes.length > 0) runtime.term.write(bytes);
     };
     const onExit = (event: TerminalExitEvent) => {
-      const exitedKey = tabsRef.current.find((tab) => tab.id === event.id)?.key;
+      const tab = tabsRef.current.find((item) => item.id === event.id);
+      if (!tab || tab.status === 'exited') return;
+      const runtime = runtimesRef.current.get(tab.key);
+      if (runtime) runtime.pendingInput = '';
       updateTabs((current) => applyTerminalExit(current, event));
-      if (exitedKey !== undefined && menuValueRef.current?.key === exitedKey) setMenu(null);
+      if (menuValueRef.current?.key === tab.key) setMenu(null);
     };
     // A cold panel can mount with open=true. Wait for both subscriptions
     // before creating a PTY so a slow event bridge cannot miss its output.

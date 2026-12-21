@@ -60,7 +60,8 @@ import type { HomeOverview, ProjectDto, SessionDto } from '../contract';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { GroupSelected, sectionRecent, type SectionRowProps, type TabSectionControls } from './TabSections';
 import { PinFolderHeader, type PinControls } from './PinFolders';
-import { pinBlocks } from '../lib/pinFolders';
+import { pinLayout, type PinGesture } from '../lib/pinOrder';
+import { usePinDrag } from './PinDrag';
 import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
 import { layoutSessions, sessionTitle } from '../lib/sessions';
 import {
@@ -278,7 +279,7 @@ function SidebarImpl({
   sessionMenuId: string | null;
   /** Open the row action menu anchored to its ⋯ button, or at a right-click
    *  pointer (same menu items + handlers as the ⋯ menu). */
-  onOpenSessionMenu: (sessionId: string, anchor: HTMLElement, point?: ContextMenuPoint) => void;
+  onOpenSessionMenu: (sessionId: string, anchor: HTMLElement, point?: ContextMenuPoint, pinMove?: PinGesture) => void;
   /** T62: retry a failed cross-workspace overview load (All-projects scope). */
   onRetryOverview?: () => void;
   /** T27: open the project-switcher context menu at the pointer. */
@@ -432,6 +433,10 @@ function SidebarImpl({
   const isAllScope = !inboxMode && scope === 'all';
   const pending = pendingSessionId !== null || resyncing;
   const ready = phase === 'ready';
+  const pins = useMemo(() => pinControls && !inboxMode && rows.length
+    ? pinLayout(rows, pinControls.workspace, pinControls.owners, pinControls.folders, pinControls.order) : undefined,
+  [rows, pinControls, inboxMode]);
+  const pinDrag = usePinDrag(pinControls, pins?.targets, !ready || pending || locked, !!sessionMenuId);
   const scopeLabel = sidebarScopeLabel(scope, model.projects, workspacePath);
   const canSwitchProject =
     ready && !projectDisabled && (workspacePath.trim().length > 0 || isAllScope);
@@ -660,11 +665,11 @@ function SidebarImpl({
     const keep = (row: SidebarSessionRow) => row.session.id === activeSessionId || runningIdSet.has(row.session.id);
     const unread = (row: SidebarSessionRow) => unreadIds.includes(row.session.id) && !mutedIds.includes(row.session.id);
     const render = (list: readonly SidebarSessionRow[]) => sectionRecent(list, tabSections, keep, unread, renderRow);
-    if (!pinControls) return render(entries);
-    const blocks = pinBlocks(entries, pinControls.workspace, pinControls.folders, pinControls.owners);
-    if (!blocks) return render(entries);
-    return blocks.map(({ folder, rows: members }) => {
-      if (!folder) return <Fragment key={'loose:' + members[0]!.session.id}>{render(members)}</Fragment>;
+    if (!pinControls || !pins || entries !== rows) return render(entries);
+    const { blocks } = pins;
+    if (blocks.length === 1 && !blocks[0]!.folder) return render(blocks[0]!.rows);
+    return blocks.map(({ folder, rows: members }, index) => {
+      if (!folder) return <Fragment key={'loose:' + index}>{render(members)}</Fragment>;
       // Retain complete families for active, pending and running workers.
       const shown = new Set(members.filter((row) => keep(row) || row.session.id === pendingSessionId)
         .map((row) => row.rootId));
@@ -686,6 +691,14 @@ function SidebarImpl({
     const title = sessionTitle(row.session);
     const menuOpen = sessionMenuId === row.session.id;
     const pinned = !row.isChild && pinnedIds.includes(row.session.id);
+    const movable = pinned && ready && !pending && !locked && !pinControls?.blocked &&
+      row.workspacePath === pinControls?.workspace && pins?.targets.has(row.session.id);
+    const openMenu = (anchor: HTMLElement, point?: ContextMenuPoint) => {
+      const gesture = movable && pinDrag.prepare(row.session.id, anchor);
+      if (gesture) onOpenSessionMenu(row.session.id, anchor, point, gesture);
+      else if (point) onOpenSessionMenu(row.session.id, anchor, point);
+      else onOpenSessionMenu(row.session.id, anchor);
+    };
     const muted = mutedIds.includes(row.session.id);
     const unread = !row.isChild && unreadIds.includes(row.session.id) && !muted;
     const running = runningIdSet.has(row.session.id);
@@ -698,12 +711,13 @@ function SidebarImpl({
         className={`session-row-wrap${menuOpen ? ' is-menu-open' : ''}`}
         data-session-id={row.session.id}
         data-project-path={row.workspacePath}
+        {...pinDrag.rowProps(row.session.id)}
         onContextMenu={(event) => {
           event.preventDefault();
           event.stopPropagation();
           const rowButton =
             event.currentTarget.querySelector<HTMLElement>('.session-row') ?? event.currentTarget;
-          onOpenSessionMenu(row.session.id, rowButton, {
+          openMenu(rowButton, {
             x: event.clientX,
             y: event.clientY,
           });
@@ -718,6 +732,7 @@ function SidebarImpl({
           }${running ? ' is-running' : ''}${stopping ? ' is-stopping' : ''}`}
           aria-current={active ? 'true' : undefined}
           data-worker-depth={row.isChild ? row.depth : undefined}
+          data-pin-move={movable || undefined}
           data-session-id={row.session.id}
           data-project-path={row.workspacePath}
           data-unread={unread ? 'true' : undefined}
@@ -737,7 +752,7 @@ function SidebarImpl({
             if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
               event.preventDefault();
               event.stopPropagation();
-              onOpenSessionMenu(row.session.id, event.currentTarget, pointFromElement(event.currentTarget));
+              openMenu(event.currentTarget, pointFromElement(event.currentTarget));
             }
           }}
         >
@@ -779,7 +794,8 @@ function SidebarImpl({
           {pick.mark}
           <span className="session-row-title">{title}</span>
           {pinned && (
-            <span className="session-row-pin" aria-hidden="true" title="Pinned">
+            <span className="session-row-pin" aria-hidden="true"
+              title={movable ? 'Drag to reorder, or move this pin from Session actions' : 'Pinned'}>
               <Pin size={11} strokeWidth={1.8} />
             </span>
           )}
@@ -805,7 +821,7 @@ function SidebarImpl({
           disabled={!ready || pending || locked}
           onClick={(event) => {
             event.stopPropagation();
-            onOpenSessionMenu(row.session.id, event.currentTarget);
+            openMenu(event.currentTarget);
           }}
         >
           <MoreHorizontal size={14} aria-hidden="true" />
@@ -1018,9 +1034,11 @@ function SidebarImpl({
         ) : (
         <div
           className="session-list"
+          {...pinDrag.listProps}
           aria-label={isAllScope ? 'Sessions across all projects' : 'Current project sessions'}
           aria-busy={isAllScope && overviewLoading && overview !== null ? 'true' : undefined}
         >
+          <span className="sr-only" aria-live="polite" aria-atomic="true">{pinDrag.announcement}</span>
           {renderNewThreadDraftRow()}
           <GroupSelected controls={tabSections} surface="recent" />
           {isAllScope ? (

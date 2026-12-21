@@ -386,3 +386,235 @@ describe('grouped pins in the recent sidebar', () => {
     expect(forbidden()).toEqual([]);
   });
 });
+
+const sidebarRows = () => [...document.querySelectorAll<HTMLElement>('.session-list .session-row')];
+const sidebarIds = () => sidebarRows().map((row) => row.dataset.sessionId);
+const storedOrder = () => loadSessionState().pinOrder?.map((entry) => entry.id);
+
+function placePins() {
+  const list = node('.session-list');
+  list.getBoundingClientRect = () => new DOMRect(0, 0, 180, 300);
+  for (const row of sidebarRows()) {
+    row.getBoundingClientRect = () => new DOMRect(4, sidebarRows().indexOf(row) * 30, 160, 28);
+  }
+  return list;
+}
+
+function pinPointer(target: EventTarget, type: string, y: number, options: PointerEventInit = {}) {
+  return act(async () => {
+    const event = new MouseEvent(type, {
+      bubbles: true, cancelable: true, buttons: type === 'pointerup' ? 0 : 1, clientX: 30, clientY: y, ...options,
+    });
+    Object.assign(event, { pointerId: options.pointerId ?? 1, isPrimary: true, pointerType: options.pointerType ?? 'mouse' });
+    target.dispatchEvent(event);
+  });
+}
+
+const syntheticClick = (el: HTMLElement) => act(async () => {
+  el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
+});
+
+describe('sidebar pin gestures', () => {
+  it('moves a running pin from the keyboard menu, restores focus, persists and resets to newest first', async () => {
+    await mount({ running: 1 });
+    const before = names();
+    expect(storedOrder()).toBeUndefined();
+    await key(recent(0), 'F10', { shiftKey: true });
+    expect(action('pin-up').matches(':disabled')).toBe(true);
+    expect(document.querySelector('[data-session-action=pin-newest]')).toBeNull();
+    await click(action('pin-down'));
+    expect(document.activeElement).toBe(recent(0));
+    expect(sidebarIds()).toEqual([id(1), id(0), id(2), id(3)]);
+    expect(storedOrder()).toEqual(sidebarIds());
+    expect(loadSessionState().pinned).toEqual(pinned);
+    expect(recent(1).dataset.running).toBe('true');
+    expect(recent(1).dataset.muted).toBe('true');
+    expect(recent(2).dataset.unread).toBe('true');
+    expect(node('.session-list [aria-live=polite]').textContent).toContain('position 2 of 4');
+    await reload();
+    expect(storedOrder()).toEqual(sidebarIds());
+    await click(node('.session-row-wrap[data-session-id="' + id(3) + '"] .session-row-actions'));
+    expect(action('pin-down').matches(':disabled')).toBe(true);
+    await click(action('pin-up'));
+    expect(sidebarIds()).toEqual([id(1), id(0), id(3), id(2)]);
+    await context(recent(0));
+    await click(action('pin-newest'));
+    expect(sidebarIds()).toEqual([id(0), id(1), id(2), id(3)]);
+    expect(storedOrder()).toBeUndefined();
+    expect(loadSessionState().pinned).toEqual(pinned);
+    expect(names()).toEqual(before);
+    expect(draft()).toBe('Keep my draft');
+    expect(forbidden()).toEqual([]);
+  });
+
+  it('requires a deliberate drag, commits only on release, and consumes one pointer click without losing the draft', async () => {
+    await mount({ running: 1 });
+    const list = placePins();
+    const input = node<HTMLTextAreaElement>('textarea');
+    await act(async () => { input.focus(); input.setSelectionRange(2, 7); });
+    const before = names();
+    await pinPointer(recent(1), 'pointerdown', 44);
+    await pinPointer(list, 'pointermove', 47);
+    expect(list.dataset.pinDragging).toBeUndefined();
+    await pinPointer(list, 'pointermove', 101);
+    expect(list.dataset.pinDragging).toBe('move');
+    expect(recent(1).parentElement?.dataset.movingPin).toBe('true');
+    expect(recent(3).parentElement?.dataset.pinDrop).toBe('below');
+    expect(storedOrder()).toBeUndefined();
+    expect(sidebarIds()).toEqual([id(0), id(1), id(2), id(3)]);
+    await pinPointer(list, 'pointerup', 101);
+    await syntheticClick(recent(1));
+    expect(sidebarIds()).toEqual([id(0), id(2), id(3), id(1)]);
+    expect(storedOrder()).toEqual(sidebarIds());
+    expect(names()).toEqual(before);
+    expect(document.activeElement).toBe(input);
+    expect([input.selectionStart, input.selectionEnd]).toEqual([2, 7]);
+    expect(draft()).toBe('Keep my draft');
+    expect(forbidden()).toEqual([]);
+    await key(recent(1), 'ContextMenu');
+    expect(action('pin-down').matches(':disabled')).toBe(true);
+  });
+
+  it('reorders inside the folder, keeping an active worker chain intact and refusing a folder boundary', async () => {
+    const { worker, leaf } = await mount({ folders: [group], worker: true });
+    const list = placePins();
+    expect(recent(3).dataset.pinMove).toBeUndefined();
+    expect(sidebarRows()[2]?.dataset.pinMove).toBeUndefined();
+    await pinPointer(recent(0), 'pointerdown', 14);
+    await pinPointer(list, 'pointermove', 164);
+    expect(list.dataset.pinDragging).toBe('none');
+    await pinPointer(list, 'pointerup', 164);
+    expect(storedOrder()).toBeUndefined();
+    await pinPointer(recent(0), 'pointerdown', 14);
+    await pinPointer(list, 'pointermove', 44);
+    expect(sidebarRows()[3]?.parentElement?.dataset.pinDrop).toBe('below');
+    await pinPointer(list, 'pointerup', 44);
+    expect(visible()).toEqual([id(1), worker.id, leaf.id, id(0), id(2)]);
+    expect(storedOrder()).toEqual([id(1), id(0), id(2)]);
+    expect(folders()).toEqual([group]);
+    await click(toggle());
+    expect(visible()).toEqual([id(1), worker.id, leaf.id, id(0)]);
+    await context(recent(0));
+    expect(document.querySelector('[data-session-action=pin-up]')).toBeNull();
+    await key(action('pin-folder'), 'Escape');
+    await click(toggle());
+    expect(visible()).toEqual([id(1), worker.id, leaf.id, id(0), id(2)]);
+    expect(forbidden()).toEqual([]);
+  });
+
+  it.each(['escape', 'blur', 'outside', 'removed', 'pointercancel', 'lostpointercapture', 'modifier', 'menu'])(
+    'cancels an interrupted gesture and does not open the underlying chat (%s)', async (reason) => {
+      await mount();
+      const list = placePins();
+      await pinPointer(recent(1), 'pointerdown', 45);
+      await pinPointer(list, 'pointermove', 105);
+      expect(list.dataset.pinDragging).toBe('move');
+      if (reason === 'escape') await key(window, 'Escape');
+      if (reason === 'blur') await act(async () => { window.dispatchEvent(new Event('blur')); });
+      if (reason === 'pointercancel' || reason === 'lostpointercapture') await pinPointer(list, reason, 105);
+      if (reason === 'modifier') await pinPointer(list, 'pointermove', 105, { shiftKey: true });
+      if (reason === 'menu') await context(recent(2));
+      if (reason === 'removed') {
+        localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ pinned: [id(0), id(1), id(3)] }));
+        await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY })); });
+      }
+      await pinPointer(list, 'pointerup', 105, { clientX: reason === 'outside' ? 300 : 40 });
+      await syntheticClick(recent(1));
+      expect(list.dataset.pinDragging).toBeUndefined();
+      expect(document.querySelector('[data-moving-pin],[data-pin-drop]')).toBeNull();
+      expect(storedOrder()).toBeUndefined();
+      expect(loadSessionState().pinned).toEqual(reason === 'removed' ? [id(0), id(1), id(3)] : pinned);
+      expect(forbidden()).toEqual([]);
+    },
+  );
+
+  it('leaves row scrolling and modifiers alone, with a separate touch threshold on the pin handle', async () => {
+    await mount();
+    const list = placePins();
+    const touch = { pointerType: 'touch' };
+    for (const ignored of [touch, { metaKey: true }, { shiftKey: true }, { ctrlKey: true }, { altKey: true },
+      { button: 1 }, { button: 2 }]) {
+      await pinPointer(recent(2), 'pointerdown', 72, ignored);
+      await pinPointer(list, 'pointermove', 14);
+      expect(list.dataset.pinDragging).toBeUndefined();
+      await pinPointer(list, 'pointerup', 14);
+    }
+    expect(storedOrder()).toBeUndefined();
+    await pinPointer(recent(2).querySelector('.session-row-pin')!, 'pointerdown', 72, touch);
+    await pinPointer(list, 'pointermove', 65, touch);
+    expect(list.dataset.pinDragging).toBeUndefined();
+    await pinPointer(list, 'pointermove', 14, touch);
+    expect(recent(0).parentElement?.dataset.pinDrop).toBe('above');
+    await pinPointer(list, 'pointerup', 14, touch);
+    expect(sidebarIds()).toEqual([id(2), id(0), id(1), id(3)]);
+    expect(forbidden()).toEqual([]);
+  });
+
+  it('never commits over a newer order written between lift and release', async () => {
+    await mount();
+    const list = placePins();
+    await pinPointer(recent(1), 'pointerdown', 45);
+    await pinPointer(list, 'pointermove', 105);
+    const external = [2, 0, 3, 1].map((i) => ({ workspace, ...member(i) }));
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ pinned, pinOrder: external }));
+    await pinPointer(list, 'pointerup', 105);
+    expect(loadSessionState().pinOrder).toEqual(external);
+    expect(sidebarIds()).toEqual(external.map((entry) => entry.id));
+    expect(document.body.textContent).toContain('Pins changed in another window');
+    expect(forbidden()).toEqual([]);
+  });
+
+  it('retains the previous order on storage failure or temporarily hidden folder members', async () => {
+    await mount({ folders: [group], partial: true });
+    expect(recent(0).dataset.pinMove).toBeUndefined();
+    await context(recent(0));
+    expect(document.querySelector('[data-session-action=pin-down]')).toBeNull();
+    await key(action('pin-folder'), 'Escape');
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ pinned }));
+    await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY })); });
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (key === SESSION_STATE_STORAGE_KEY) throw new Error('quota');
+      setItem.call(this, key, value);
+    });
+    await context(recent(3));
+    await click(action('pin-up'));
+    expect(storedOrder()).toBeUndefined();
+    expect(sidebarIds()).toEqual([id(0), id(2), id(3)]);
+    expect(document.body.textContent).toContain('Could not save pinned chats');
+    expect(forbidden()).toEqual([]);
+  });
+});
+
+describe('pin order ownership after navigation', () => {
+  it.each(['accept', 'reject', 'changed'] as const)('handles a background move without touching unrelated ranks (%s)', async (move) => {
+    await mount({ move });
+    await context(recent(1));
+    await click(action('pin-down'));
+    const ordered = [id(0), id(2), id(1), id(3)];
+    expect(storedOrder()).toEqual(ordered);
+    await context(recent(1));
+    await click(action('move'));
+    await click(node('[data-testid="move-session-confirm"]'));
+    expect(storedOrder()).toEqual(move === 'accept' ? ordered.filter((value) => value !== id(1)) :
+      move === 'reject' ? ordered : undefined);
+    expect(loadSessionState().pinned).toEqual(pinned);
+    expect(forbidden()).toEqual([]);
+  });
+
+  it('does not move an inactive project or a pin with an older creation timestamp', async () => {
+    await mount();
+    const foreign = [2, 1].map((i) => ({ ...member(i), workspace: '/other' }));
+    const stale = { ...member(1), workspace, createdAt: NOW - 1 };
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ pinned, pinOrder: [stale, ...foreign] }));
+    await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY })); });
+    await context(recent(1));
+    expect(document.querySelector('[data-session-action=pin-up]')).toBeNull();
+    await key(action('pin'), 'Escape');
+    await context(recent(2));
+    await click(action('pin-down'));
+    expect(sidebarIds()).toEqual([id(0), id(1), id(3), id(2)]);
+    expect(loadSessionState().pinOrder).toEqual([stale, ...foreign, { ...member(3), workspace }, { ...member(2), workspace }]);
+    expect(forbidden()).toEqual([]);
+  });
+});

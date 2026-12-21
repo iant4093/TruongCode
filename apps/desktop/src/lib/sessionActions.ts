@@ -7,6 +7,7 @@ import { DELETE_UNDO_SECONDS } from './pendingDelete';
 
 export type SessionActionId =
   | 'open'
+  | 'background-tab'
   | 'chat-window'
   | 'stop'
   | 'rename'
@@ -14,6 +15,9 @@ export type SessionActionId =
   | 'move'
   | 'pin'
   | 'pin-folder'
+  | 'pin-up'
+  | 'pin-down'
+  | 'pin-newest'
   | 'section'
   | 'archive'
   | 'unread'
@@ -52,6 +56,7 @@ export interface SessionMenuSection {
 export interface SessionMenuOptions {
   sectionLabel?: string;
   pinFolder?: boolean;
+  pinMove?: { index: number; count: number; custom: boolean };
   chatWindow?: { blocked?: string };
   /** True when the row is currently pinned (toggles the Pin label). */
   pinned: boolean;
@@ -79,6 +84,7 @@ export interface SessionMenuOptions {
    * the active workspace.
    */
   crossProject?: boolean;
+  backgroundTab?: boolean;
   /** T78: the session owns a running/starting turn, so the menu offers Stop. */
   running?: boolean;
   /** T78: a targeted Stop was requested and the turn is still winding down. */
@@ -123,6 +129,13 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
             description: 'Switch to this session’s project and open the thread',
           },
         ]
+      : []),
+    ...(options.backgroundTab && !options.isChild && !options.archived && !options.hidden
+      ? [{
+          id: 'background-tab' as const,
+          label: 'Open in background tab',
+          description: 'Keep this page open',
+        }]
       : []),
     ...(options.chatWindow && !options.crossProject && !options.isChild && !options.archived && !options.hidden
       ? [{
@@ -183,6 +196,7 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
   // T31: local state actions taken from OpenCode's session menu (Mark as
   // unread/read, Mute/Unmute, Hide/Unhide). Top-level threads only: children
   // are not listed in Recent/Home/Search and are not notified on their own.
+  const move = options.pinned && !options.crossProject && !options.archived && !options.hidden && options.pinMove;
   const organize: SessionActionItem[] = options.isChild
     ? []
     : [
@@ -190,6 +204,14 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
           id: 'pin-folder' as const, label: 'Organize pin…',
           description: 'Choose a pin folder in this project',
         }] : []),
+        ...(move && move.count > 1 ? [
+          { id: 'pin-up' as const, label: 'Move pin up', description: 'Move above the previous pin',
+            disabled: move.index === 0 },
+          { id: 'pin-down' as const, label: 'Move pin down', description: 'Move below the next pin',
+            disabled: move.index === move.count - 1 },
+          ...(move.custom ? [{ id: 'pin-newest' as const, label: 'Newest pins first',
+            description: 'Restore newest-first order for these pins' }] : []),
+        ] : []),
         ...(options.sectionLabel && !options.pinned ? [{
           id: 'section' as const, label: options.sectionLabel,
           description: 'Organize related chats in this workspace',
