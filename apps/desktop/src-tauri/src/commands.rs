@@ -1382,6 +1382,25 @@ pub async fn open_workspace(
     state.inner().open_workspace(&path).await
 }
 
+/// Capture the exact checkout at the root of the active workspace.
+#[tauri::command]
+pub async fn draft_checkout(
+    state: State<'_, Arc<AppRuntime>>,
+    expected_workspace: String,
+) -> Result<crate::worktrees::DraftCheckout, String> {
+    state.inner().draft_checkout(&expected_workspace).await
+}
+
+/// Reuse a previously selected checkout for a still-empty new draft.
+#[tauri::command]
+pub async fn restore_draft_checkout(
+    state: State<'_, Arc<AppRuntime>>,
+    source: crate::worktrees::DraftCheckout,
+    target: crate::worktrees::DraftCheckout,
+) -> Result<WorkspaceSnapshot, String> {
+    state.inner().restore_draft_checkout(source, target).await
+}
+
 /// T37: worktrees of the Git repository containing the active workspace.
 #[tauri::command]
 pub async fn list_worktrees(state: State<'_, Arc<AppRuntime>>) -> Result<WorktreeList, String> {

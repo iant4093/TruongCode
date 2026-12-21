@@ -110,3 +110,15 @@ describe('model and primary selection', () => {
     expect(applySelection(live, agent, { ...custom, model_id: 'another' })).toBe(live);
   });
 });
+
+it('binds a picker selection to its displayed provider across catalog changes and a delayed reply', () => {
+  const pending: ModelSelection = {
+    ...choice, request: { kind: 'model', model: 'override', provider: 'anthropic' },
+  };
+  const replacement = model({ id: 'override', provider: 'replacement' });
+  expect(ownsSelection(board, pending)).toBe(true);
+  expect(ownsSelection({ ...board, models: [replacement] }, pending)).toBe(false);
+  expect(applySelection(board, pending, { ...changed, models: [replacement] })).toBe(board);
+  expect(applySelection(board, pending, { ...changed, models: [] })).toBe(board);
+  expect(applySelection(board, pending, changed).agent).toBe('build');
+});

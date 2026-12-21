@@ -12,7 +12,13 @@ use crate::{
     worktrees::WorkspaceDirectory,
 };
 use opencode_core::{secret_redaction::Redactor, PermissionAction, ToolContext};
-use opencode_storage::{git_review::review_git_changes_guarded, review::ReviewSource};
+use opencode_storage::{
+    git_review::{
+        git_base_commands_allowed, review_git_bases_guarded, review_git_changes_guarded,
+        GitReviewBase,
+    },
+    review::ReviewSource,
+};
 use opencode_tools::path_guard::{guard_workspace_path, DenyFilter, GuardedPath};
 use std::{path::Path, sync::Arc};
 use uuid::Uuid;
@@ -23,7 +29,12 @@ pub(super) struct Reply {
     session: SessionRecord,
     agent: Option<String>,
     pin: WorkspaceDirectory,
-    changes: Option<GitChanges>,
+    payload: Option<Payload>,
+}
+
+enum Payload {
+    Changes(GitChanges),
+    Bases(Vec<GitReviewBase>),
 }
 
 struct Access {
@@ -124,6 +135,56 @@ impl Access {
                 .all(|cmd| self.permitted(PermissionAction::Shell, cmd)))
     }
 
+    fn allow_bases(&self, selected: Option<&GitReviewBase>) -> bool {
+        self.reference(".")
+            && git_base_commands_allowed(selected, |cmd| {
+                self.permitted(PermissionAction::Shell, cmd)
+            })
+    }
+    // Refuse redirected metadata in a local checkout. For a linked worktree
+    // the .git marker is a regular file, and Git owns indirection to its
+    // administrative directory.
+    fn metadata_current(&self) -> bool {
+        let direct = |path: &str| {
+            guard_workspace_path(&self.ctx, path).is_ok_and(|guarded| {
+                guarded.logical == self.ctx.workspace_root.join(path)
+                    && crate::runtime::strip_verbatim_prefix(guarded.canonical) == guarded.logical
+            })
+        };
+        direct(".git")
+            && (!self.ctx.workspace_root.join(".git").is_dir()
+                || [
+                    ".git/config",
+                    ".git/HEAD",
+                    ".git/objects",
+                    ".git/refs",
+                    ".git/packed-refs",
+                    ".git/refs/heads",
+                    ".git/refs/remotes",
+                ]
+                .into_iter()
+                .all(direct))
+    }
+
+    fn reference(&self, name: &str) -> bool {
+        if name == "." {
+            return self.root()
+                && self.metadata_current()
+                && [".git/packed-refs", ".git/refs/heads", ".git/refs/remotes"]
+                    .into_iter()
+                    .all(|path| self.path_allowed(path));
+        }
+        let Some(short) = name
+            .strip_prefix("refs/heads/")
+            .or_else(|| name.strip_prefix("refs/remotes/"))
+        else {
+            return false;
+        };
+        self.path_allowed(&format!(".git/{name}"))
+            && git_path(short, &self.protected, &self.redactor)
+            && git_path(name, &self.protected, &self.redactor)
+    }
+
     fn file(&self, path: &str) -> bool {
         if !git_path(path, &self.protected, &self.redactor) || !self.path_allowed(path) {
             return false;
@@ -222,33 +283,63 @@ impl Host {
         let Overlay::Diff(menu) = &mut self.state.overlay else {
             return;
         };
+        let listing = menu.bases.is_some();
+        let selected = if listing { None } else { menu.base.clone() };
+        if (listing || selected.is_some())
+            && !access.allow_bases(selected.as_ref().map(|item| &item.value))
+        {
+            return self.git_unavailable();
+        }
+        if selected.as_ref().is_some_and(|base| {
+            source != ReviewSource::Branch || !base.current(&session, &self.active_agent, &pin)
+        }) {
+            return self.git_unavailable();
+        }
         menu.pending = None;
         let cancel = Arc::downgrade(menu.loading.insert(Arc::new(ticket)));
         let sender = self.bg_tx.clone();
         let agent = self.active_agent.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let changes = review_git_changes_guarded(
-                &access.ctx.workspace_root,
-                session.id,
-                source,
-                None,
-                |path| {
-                    if cancel.strong_count() == 0 || access.ctx.cancel.is_cancelled() {
-                        return false;
-                    }
-                    if path == "." {
+            let active = || cancel.strong_count() != 0 && !access.ctx.cancel.is_cancelled();
+            let allow_ref = |name: &str| {
+                active() && (name != "." || pin.is_current()) && access.reference(name)
+            };
+            let allow_file = |path: &str| {
+                active()
+                    && if path == "." {
                         pin.is_current() && access.root()
                     } else {
                         access.file(path)
                     }
-                },
-            )
-            .ok()
-            .filter(|review| {
-                review.session_id == session.id && review.source == source && review.is_git
-            })
-            .map(|review| GitChanges::read(review, &access.protected, &access.redactor));
+            };
+            let workspace = &access.ctx.workspace_root;
+            let payload = if listing {
+                review_git_bases_guarded(workspace, allow_ref)
+                    .ok()
+                    .map(Payload::Bases)
+            } else {
+                let review = match selected {
+                    Some(base) => base
+                        .value
+                        .review_guarded(workspace, session.id, allow_ref, allow_file),
+                    None => {
+                        review_git_changes_guarded(workspace, session.id, source, None, allow_file)
+                    }
+                };
+                review
+                    .ok()
+                    .filter(|review| {
+                        review.session_id == session.id && review.source == source && review.is_git
+                    })
+                    .map(|review| {
+                        Payload::Changes(GitChanges::read(
+                            review,
+                            &access.protected,
+                            &access.redactor,
+                        ))
+                    })
+            };
             if cancel.strong_count() != 0 {
                 let _ = sender.send(Background::GitDiff(Box::new(Reply {
                     ticket,
@@ -256,7 +347,7 @@ impl Host {
                     session,
                     agent,
                     pin,
-                    changes,
+                    payload,
                 })));
             }
         });
@@ -264,7 +355,7 @@ impl Host {
 
     pub(super) fn finish_git_diff(&mut self, reply: Reply) {
         if !matches!(&self.state.overlay, Overlay::Diff(menu)
-            if menu.loading.as_deref() == Some(&reply.ticket) && menu.source == reply.source)
+            if menu.loading.as_deref() == Some(&reply.ticket) && menu.requested_source() == reply.source)
         {
             return;
         }
@@ -275,7 +366,7 @@ impl Host {
         {
             return self.git_unavailable();
         }
-        let Some(changes) = reply.changes else {
+        let Some(payload) = reply.payload else {
             return self.git_unavailable();
         };
         let Some(access) = reference_protection(&self.runtime, &self.secret_store)
@@ -285,9 +376,27 @@ impl Host {
             return self.git_unavailable();
         };
         if let Overlay::Diff(menu) = &mut self.state.overlay {
-            changes.install(menu, &access.protected, &access.redactor, |path| {
-                access.file(path)
-            });
+            match payload {
+                Payload::Bases(mut bases) if menu.bases.is_some() && access.allow_bases(None) => {
+                    bases.retain(|value| {
+                        value.permitted(|name| name == "." || access.reference(name))
+                    });
+                    menu.install_bases(reply.session, reply.agent, reply.pin, bases);
+                }
+                Payload::Changes(changes)
+                    if menu.bases.is_none()
+                        && menu.base.as_ref().is_none_or(|base| {
+                            base.current(&reply.session, &reply.agent, &reply.pin)
+                                && access.allow_bases(Some(&base.value))
+                                && base.value.permitted(|name| access.reference(name))
+                        }) =>
+                {
+                    changes.install(menu, &access.protected, &access.redactor, |path| {
+                        access.file(path)
+                    });
+                }
+                _ => self.git_unavailable(),
+            }
         }
     }
 }

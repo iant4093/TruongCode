@@ -793,6 +793,10 @@ impl HelpScroll {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PermissionViewport {
     pub id: Uuid,
+    /// Track the continuous prefix actually painted for a one-shot chat action.
+    pub reviewed: usize,
+    pub width: u16,
+    pub review_complete: bool,
     pub offset: usize,
     pub max: usize,
     pub page: usize,

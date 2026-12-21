@@ -1264,6 +1264,8 @@ impl AppState {
             .as_mut()
             .filter(|v| v.id == modal.request.id);
         let hidden = hidden
+            || (super::render::session_action(&modal.request)
+                && visible.as_ref().is_none_or(|view| !view.review_complete))
             || (super::render::file_proposal(&modal.request) && visible.is_none())
             || (jobs && visible.as_ref().is_none_or(|view| view.max != 0));
         if let Some(view) = visible {
@@ -1494,6 +1496,9 @@ impl AppState {
             return self.switch_activity();
         }
         if matches!(self.overlay, Overlay::Diff(_)) {
+            if let Some(effects) = self.diff_base_key(key) {
+                return effects;
+            }
             if key.kind == KeyEventKind::Press
                 && key.code == KeyCode::Enter
                 && key.modifiers.is_empty()

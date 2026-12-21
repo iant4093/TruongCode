@@ -1698,14 +1698,18 @@ export function ModelsPanel({
         <div className="card settings-models-empty">
           <div className="card-body stack-sm">
             <div className="settings-card-title">
-              No models match &ldquo;{query.trim()}&rdquo;
+              {filtering ? 'No models match “' + query.trim() + '”' : 'No models available'}
             </div>
-            <p className="muted settings-card-description">Try a name, id or provider.</p>
-            <div>
-              <button type="button" className="button" onClick={() => setQuery('')}>
-                Clear search
-              </button>
-            </div>
+            <p className="muted settings-card-description">
+              {filtering ? 'Try a model name, version or provider.' : 'Connect a provider to load models.'}
+            </p>
+            {filtering && (
+              <div>
+                <button type="button" className="button" onClick={() => setQuery('')}>
+                  Clear search
+                </button>
+              </div>
+            )}
           </div>
         </div>
       ) : (

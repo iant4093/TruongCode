@@ -3079,6 +3079,22 @@ export function listWorktrees(): Promise<WorktreeList> {
   return invoke<WorktreeList>('list_worktrees');
 }
 
+/** Host-verified physical checkout. Paths alone can be reused after removal. */
+export interface DraftCheckout {
+  repo_root: string;
+  path: string;
+  project_id: string;
+  checkout_id: string;
+}
+
+export function draftCheckout(expectedWorkspace: string): Promise<DraftCheckout> {
+  return invoke<DraftCheckout>('draft_checkout', { expectedWorkspace });
+}
+
+export function restoreDraftCheckout(source: DraftCheckout, target: DraftCheckout): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('restore_draft_checkout', { source, target });
+}
+
 /**
  * Create worktree `name` (branch `truongcode/<name>`) in the app data folder.
  * `base` is `null`/blank for the active checkout's HEAD or an existing local

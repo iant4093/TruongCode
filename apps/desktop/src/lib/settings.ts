@@ -21,7 +21,8 @@ import type {
   SetupProvider,
 } from '../contract';
 import { modelDisplayName } from './format';
-import { modelDisplayLabel, providerLabel } from './view';
+import { providerLabel } from './view';
+import { matchModels } from './modelSearch';
 
 export type SettingsTabId =
   | 'preferences'
@@ -107,17 +108,10 @@ export function groupModelsByProvider(
   models: readonly ModelDto[],
   query: string,
 ): ModelGroupsResult {
-  const needle = query.trim().toLowerCase();
+  const { matches } = matchModels(models, query);
   const groups: ModelGroup[] = [];
-  let matching = 0;
-  for (const model of models) {
+  for (const model of matches) {
     const pLabel = providerLabel(model.provider);
-    const mLabel = modelDisplayLabel(models, model.id);
-    if (needle.length > 0) {
-      const haystack = `${mLabel} ${model.id} ${pLabel} ${model.provider}`.toLowerCase();
-      if (!haystack.includes(needle)) continue;
-    }
-    matching += 1;
     let group = groups.find((entry) => entry.providerId === model.provider);
     if (group === undefined) {
       group = { providerId: model.provider, providerLabel: pLabel, models: [] };
@@ -125,7 +119,7 @@ export function groupModelsByProvider(
     }
     group.models.push(model);
   }
-  return { groups, matching, total: models.length };
+  return { groups, matching: matches.length, total: models.length };
 }
 
 // ---------------------------------------------------------------------------

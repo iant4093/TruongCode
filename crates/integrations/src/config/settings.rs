@@ -202,6 +202,9 @@ pub struct Config {
     pub subagent_depth: u8,
     /// Allow individually reviewed handoffs between local desktop sessions.
     pub session_control: bool,
+    /// Trusted global opt-in for individually reviewed terminal chat actions.
+    /// This is separate from the desktop's session control preference.
+    pub terminal_session_control: bool,
     /// T48: project-level worktree preferences. Only the project
     /// (`opencode.toml`) `[worktree] startup` value is loaded; the global
     /// `[worktree]` table is ignored (worktree startup is per project, like
@@ -236,6 +239,7 @@ impl Default for Config {
             openai_decisions: false,
             subagent_depth: 1,
             session_control: false,
+            terminal_session_control: false,
             worktree: WorktreeConfig::default(),
             websearch_provider: WebsearchProviderSetting::Auto,
         }
@@ -389,6 +393,7 @@ struct RawConfig {
     openai_decisions: Option<toml::Value>,
     experimental: Option<toml::Value>,
     session_control: Option<toml::Value>,
+    terminal_session_control: Option<toml::Value>,
     /// Raw value so a non-table `worktree` or non-string `startup` is ignored
     /// tolerantly instead of failing the whole config load.
     worktree: Option<toml::Value>,
@@ -442,6 +447,7 @@ struct ConfigLayer {
     openai_decisions: Option<bool>,
     subagent_depth: Option<u8>,
     session_control: Option<bool>,
+    terminal_session_control: Option<bool>,
     formatter: Option<toml::Value>,
     lsp: Option<toml::Value>,
     worktree: WorktreeConfig,
@@ -471,6 +477,7 @@ fn load_layer(
             openai_decisions: None,
             subagent_depth: None,
             session_control: None,
+            terminal_session_control: None,
             worktree: WorktreeConfig::default(),
             websearch_provider: WebsearchProviderSetting::Auto,
         });
@@ -618,6 +625,10 @@ fn parse_layer(
             .experimental
             .as_ref()
             .and_then(subagent_depth_from_value),
+        terminal_session_control: raw
+            .terminal_session_control
+            .as_ref()
+            .map(|value| value.as_bool() == Some(true)),
         session_control: raw
             .session_control
             .as_ref()
@@ -847,6 +858,9 @@ fn merge_layers(
             .subagent_depth
             .unwrap_or(1)
             .min(project.subagent_depth.unwrap_or(2)),
+        terminal_session_control: global.terminal_session_control == Some(true)
+            && project.terminal_session_control != Some(false)
+            && project.session_control != Some(false),
         session_control: global.session_control == Some(true)
             && project.session_control != Some(false),
         worktree,
@@ -988,6 +1002,20 @@ mod worktree_config_tests {
         std::fs::write(&paths.global_config, global).expect("write global config");
         std::fs::write(&paths.project_config, project).expect("write project config");
         load_config(&paths).expect("config loads")
+    }
+
+    #[test]
+    fn terminal_chat_actions_need_their_own_global_consent_and_honor_project_vetoes() {
+        let yes = "terminal_session_control = true";
+        let no = "terminal_session_control = false";
+        assert!(!load("", yes).terminal_session_control);
+        assert!(!load("session_control = true", yes).terminal_session_control);
+        assert!(!load(no, yes).terminal_session_control);
+        assert!(load(yes, "").terminal_session_control);
+        assert!(!load(yes, "").session_control);
+        assert!(!load(yes, no).terminal_session_control);
+        assert!(!load(yes, "session_control = false").terminal_session_control);
+        assert!(!load(yes, "terminal_session_control = 'yes'").terminal_session_control);
     }
 
     #[test]

@@ -589,6 +589,8 @@ pub struct Runtime {
     /// `notifications/*/list_changed` refresh takes effect on the next turn
     /// without a runtime rebuild.
     mcp_managed_tool_names: BTreeSet<String>,
+    // Installed only by a full-screen Host. Never clone another tab's route.
+    pub(crate) terminal_session_tool: Option<Arc<dyn Tool>>,
     tool_output_dir: PathBuf,
     /// T107: env-secret resolver bound to this runtime's workspace. Shell tools
     /// receive it at build; [`Runtime::live_tools`] wraps every tool in a
@@ -686,6 +688,7 @@ impl Runtime {
             mcp: self.mcp.clone(),
             mcp_outcomes: self.mcp_outcomes.clone(),
             mcp_managed_tool_names: self.mcp_managed_tool_names.clone(),
+            terminal_session_tool: None,
             tool_output_dir: self.tool_output_dir.clone(),
             env_secret_provider: self.env_secret_provider.clone(),
         })
@@ -1106,6 +1109,7 @@ impl Runtime {
             mcp,
             mcp_outcomes,
             mcp_managed_tool_names,
+            terminal_session_tool: None,
             tool_output_dir,
             env_secret_provider: Some(env_secret_provider),
         })
@@ -1616,11 +1620,21 @@ impl Runtime {
                     && row.workspace_path == self.workspace_key
             })
             .map(|row| row.mode);
-        let live_tools = if root_mode.is_some() {
+        let mut live_tools = if root_mode.is_some() {
             self.tool_inventory(Some(active))
         } else {
             self.worker_tools()
         };
+        if self.loaded.config.terminal_session_control
+            && root_mode == Some(AgentMode::Build)
+            && session.mode == AgentMode::Build
+            && agent.is_none()
+            && runtime_override.is_none()
+        {
+            if let Some(tool) = &self.terminal_session_tool {
+                live_tools.push(Arc::clone(tool));
+            }
+        }
         let with_mcp = |prompt: String| -> String {
             match &mcp_section {
                 Some(section) => compose_system_prompt(&prompt, section),

@@ -7386,6 +7386,93 @@ impl AppRuntime {
         self.snapshot().await
     }
 
+    /// Identify the active checkout without extending a subfolder's scope.
+    pub async fn draft_checkout(
+        &self,
+        expected_workspace: &str,
+    ) -> Result<crate::worktrees::DraftCheckout, String> {
+        let display = self.require_runtime().await?;
+        if display.workspace_key != expected_workspace {
+            return Err("The workspace changed.".into());
+        }
+        let root = display.workspace_root.clone();
+        let key = display.workspace_key.clone();
+        let data_dir = self.paths_for(&root)?.data_dir;
+        let checkout = run_worktree_task(move || {
+            crate::worktrees::current_draft_checkout(&root, &key, &data_dir)
+        })
+        .await?;
+        if !Arc::ptr_eq(&display, &self.require_runtime().await?) {
+            return Err("The workspace changed.".into());
+        }
+        Ok(checkout)
+    }
+
+    /// Restore only an idle, unsent draft. Unlike an explicit Open Folder,
+    /// this must never stop a turn, a terminal or a background shell.
+    pub async fn restore_draft_checkout(
+        &self,
+        source: crate::worktrees::DraftCheckout,
+        target: crate::worktrees::DraftCheckout,
+    ) -> Result<WorkspaceSnapshot, String> {
+        const CHANGED: &str = "The draft or its checkout changed.";
+        let (display, mode) = {
+            let mut state = self.inner.lock().await;
+            let display = state.runtime.as_ref().cloned().ok_or(CHANGED)?;
+            if display.workspace_key != source.path
+                || state.session.is_some()
+                || !state.running.is_empty()
+                || !state.pending_turns.is_empty()
+                || state
+                    .pending_handoffs
+                    .iter()
+                    .any(|(_, owner)| owner.strong_count() > 0)
+                || state.user_shell.is_some()
+                || state.draft_effort.is_some()
+                || state.agent != DEFAULT_AGENT_ID
+            {
+                return Err(CHANGED.into());
+            }
+            Self::claim_idle_transition(&mut state, &[], CHANGED)?;
+            (display, state.mode)
+        };
+        let result: Result<WorkspaceSnapshot, String> = async {
+            let root = &display.workspace_root;
+            // Exclusive workdir reservation refuses existing jobs (including
+            // PTY starts) and prevents new ones until the display swap ends.
+            let _guard = BackgroundShells::global()
+                .reserve_worktree_removal(root)
+                .ok_or(CHANGED)?;
+            let data_dir = self.paths_for(root)?.data_dir;
+            let verify = || {
+                let root = root.clone();
+                let data_dir = data_dir.clone();
+                let (source, target) = (source.clone(), target.clone());
+                run_worktree_task(move || {
+                    crate::worktrees::check_draft_checkout(&root, &data_dir, &source, &target)
+                })
+            };
+            verify().await?;
+            let path = canonicalize_workspace(Path::new(&target.path)).map_err(|_| CHANGED)?;
+            let built = self
+                .build_preferred(&path, Some(display.model.id.clone()), mode)
+                .await?;
+            if let Err(error) = verify().await {
+                built.shutdown().await;
+                return Err(error);
+            }
+            if built.workspace_key != target.path {
+                built.shutdown().await;
+                return Err(CHANGED.into());
+            }
+            self.replace_display_runtime(built, false).await?;
+            self.snapshot().await
+        }
+        .await;
+        self.end_transition().await;
+        result
+    }
+
     /// T37: worktrees of the Git repository that contains the active workspace.
     ///
     /// The repository is discovered from the live runtime workspace (never from
@@ -8845,6 +8932,14 @@ impl AppRuntime {
     /// caller must hold the transition flag (`begin_transition`) so display
     /// lifecycle commands cannot race the swap; background turns keep running.
     async fn install_runtime(&self, runtime: Runtime) -> Result<(), String> {
+        self.replace_display_runtime(runtime, true).await
+    }
+
+    async fn replace_display_runtime(
+        &self,
+        runtime: Runtime,
+        stop_old_shells: bool,
+    ) -> Result<(), String> {
         let (new_runtime, new_bridge) = self.adopt_display_runtime(runtime);
         // T90: keep the live auto-resume flag in sync with the (possibly
         // retried/reloaded) global config; `set_auto_resume` already updated
@@ -8874,7 +8969,7 @@ impl AppRuntime {
         // old workspace, while same-workspace runtime rebuilds (model/config
         // changes) keep them alive. `AppRuntime::shutdown` covers app exit.
         if let Some(old) = &old_runtime {
-            if old.workspace_root != new_runtime.workspace_root {
+            if stop_old_shells && old.workspace_root != new_runtime.workspace_root {
                 let _ = opencode_core::background_shells::global()
                     .shutdown_workspace(
                         &old.workspace_root,

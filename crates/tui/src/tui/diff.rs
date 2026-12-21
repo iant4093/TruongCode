@@ -11,6 +11,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use opencode_storage::review::ReviewSource;
 use uuid::Uuid;
 
+#[path = "diff/bases.rs"]
+pub(in crate::tui) mod bases;
+#[path = "diff/files.rs"]
+pub(in crate::tui) mod files;
 #[path = "diff/parse.rs"]
 mod parse;
 pub(in crate::tui) use parse::git::{git_path, GitChanges};
@@ -105,6 +109,11 @@ pub struct Menu {
     pub(in crate::tui) layout: DiffLayout,
     pub(in crate::tui) tree: bool,
     pub(in crate::tui) continuous: bool,
+    pub(in crate::tui) filter: Option<files::Filter>,
+    pub(in crate::tui) bases: Option<bases::Picker>,
+    pub(in crate::tui) base: Option<bases::Base>,
+    pub(in crate::tui) painted: files::Painted,
+    pub(in crate::tui) confirm: Option<usize>,
     pub(in crate::tui) choice: Option<ReviewSource>,
     pub(in crate::tui) visible_choice: Option<ReviewSource>,
     pub(in crate::tui) help: bool,
@@ -131,7 +140,11 @@ impl Menu {
     /// The file header is a physical row between files, never a cursor
     /// target. Empty changes such as a rename still have one selectable row.
     pub(in crate::tui) fn scroll(&mut self, down: bool, mut distance: usize) {
-        if self.help || self.choice.is_some() || self.current().is_none() {
+        if self.scroll_files(down, distance)
+            || self.help
+            || self.choice.is_some()
+            || self.current().is_none()
+        {
             return;
         }
         let split = self.side_by_side;
@@ -425,6 +438,11 @@ impl AppState {
             layout: self.view.diff_layout,
             tree: self.view.diff_tree,
             continuous: self.view.diff_continuous,
+            filter: None,
+            bases: None,
+            base: None,
+            painted: Default::default(),
+            confirm: None,
             choice: None,
             visible_choice: None,
             side_by_side: false,
@@ -443,7 +461,7 @@ impl AppState {
             && self.workspace_root == menu.origin.workspace
             && self.worker_parent.is_none()
             && !self.view.hide_tool_details
-            && (menu.source == ReviewSource::Session || self.tab_idle())
+            && (menu.requested_source() == ReviewSource::Session || self.tab_idle())
             && self.prompt_available())
         .then_some(menu)
     }
@@ -467,6 +485,17 @@ impl AppState {
             menu.visible_choice = None;
             return Vec::new();
         }
+        self.change_diff_source(source, None)
+    }
+
+    fn change_diff_source(
+        &mut self,
+        source: ReviewSource,
+        base: Option<bases::Base>,
+    ) -> Vec<Effect> {
+        let Some(menu) = self.displayed_diff() else {
+            return Vec::new();
+        };
         let view = (menu.layout, menu.tree, menu.continuous);
         if !self.tab_idle() || !self.native_diff("/diff") {
             return Vec::new();
@@ -475,6 +504,7 @@ impl AppState {
         let effects = self.request_diff_source(false, source);
         if let Overlay::Diff(menu) = &mut self.overlay {
             (menu.layout, menu.tree, menu.continuous) = view;
+            menu.base = base;
         }
         effects
     }
@@ -488,6 +518,13 @@ impl AppState {
         self.suppress_repeat = hide || close;
         if (close || hide) && key.kind != KeyEventKind::Press {
             return;
+        }
+        if !hide && (!close || plain) && self.displayed_diff().is_some() {
+            if let Overlay::Diff(menu) = &mut self.overlay {
+                if menu.file_key(key) {
+                    return;
+                }
+            }
         }
         if close
             && plain

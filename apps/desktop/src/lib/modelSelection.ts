@@ -45,7 +45,7 @@ export function matchesReply(snapshot: WorkspaceSnapshot, target: EffortTarget, 
 }
 
 export type SelectionRequest =
-  | { kind: 'model'; model: string; preset?: ModelPreset }
+  | { kind: 'model'; model: string; provider?: string; preset?: ModelPreset }
   | { kind: 'agent'; agent: string }
   | { kind: 'restore'; selection: NewThreadSelection };
 
@@ -111,8 +111,9 @@ export function ownsSelection(board: WorkbenchState, pending: ModelSelection): b
   // Picking the shown model explicitly resets a custom primary to Build.
   if (board.agent === 'build' && board.modelId === model &&
       (!preset || board.reasoningEffort === preset.effort)) return false;
-  return board.models.some((row) => row.id === model &&
-    (!preset || (preset.modelId === model && row.provider === preset.provider)));
+  const row = board.models.find((entry) => entry.id === model);
+  return !!row && (request.provider === undefined || row.provider === request.provider) &&
+    (!preset || (preset.modelId === model && row.provider === preset.provider));
 }
 
 /** Reconcile only model-owned fields. In particular, a snapshot cannot
@@ -135,6 +136,8 @@ export function applySelection(
       (snapshot.model_id !== base && snapshot.model_id !== override) ||
       (snapshot.session && snapshot.session.model_id !== base) ||
       (snapshot.base_model_id !== undefined && snapshot.base_model_id !== base)) return board;
+  if (request.kind === 'model' && request.provider !== undefined &&
+      snapshot.models.find((row) => row.id === base)?.provider !== request.provider) return board;
   if (request.kind === 'model' && request.preset) {
     const { effort, provider } = request.preset;
     if (snapshot.reasoning_effort !== effort ||

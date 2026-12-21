@@ -12,6 +12,7 @@
 // keeps showing the active label; the picker simply omits the row).
 
 import type { ModelDto } from '../contract';
+import { matchModels } from './modelSearch';
 import { mediaSearchTerms } from './inputMedia';
 import { formatContextWindow, modelDisplayName } from './format';
 import { providerLabel } from './view';
@@ -50,6 +51,8 @@ export interface ModelPickerModel {
   matched: number;
   /** Unique non-hidden models in the catalog, before searching. */
   visible: number;
+  /** Strongest query match before lifting favourites into their own group. */
+  preferred?: string;
   /** Trimmed current query. */
   query: string;
 }
@@ -72,10 +75,7 @@ export function isFreeModel(
     provider?: string;
   },
 ): boolean {
-  if (model.provider === 'opencode') return false;
-  const input = Number.isFinite(model.input_cost_per_mtok) ? model.input_cost_per_mtok : 0;
-  const output = Number.isFinite(model.output_cost_per_mtok) ? model.output_cost_per_mtok : 0;
-  return input <= 0 && output <= 0;
+  return model.provider !== 'opencode' && model.input_cost_per_mtok === 0 && model.output_cost_per_mtok === 0;
 }
 
 /** Search terms: whitespace-separated, lower-cased tokens (all must match). */
@@ -100,10 +100,6 @@ export function modelSearchHaystack(model: Pick<ModelDto, 'id' | 'provider' | 'i
     .toLowerCase();
 }
 
-function matchesTokens(haystack: string, tokens: readonly string[]): boolean {
-  return tokens.every((token) => haystack.includes(token));
-}
-
 /**
  * Build the picker sections + flat navigation rows for the current query.
  * Deduplicates repeated catalog ids (first wins), drops hidden ids, searches
@@ -116,17 +112,15 @@ export function buildModelPicker(
 ): ModelPickerModel {
   const hidden = new Set(input.hiddenIds);
   const favourites = new Set(input.favouriteIds);
-  const tokens = modelSearchTokens(input.query);
   const seen = new Set<string>();
   const visibleModels: ModelDto[] = [];
-  const matchedModels: ModelDto[] = [];
 
   for (const model of models) {
     if (hidden.has(model.id) || seen.has(model.id)) continue;
     seen.add(model.id);
     visibleModels.push(model);
-    if (matchesTokens(modelSearchHaystack(model), tokens)) matchedModels.push(model);
   }
+  const { matches: matchedModels, preferred } = matchModels(visibleModels, input.query);
 
   const makeRow = (model: ModelDto): ModelPickerRow => ({
     id: model.id,
@@ -178,6 +172,7 @@ export function buildModelPicker(
     groups,
     rows: groups.flatMap((group) => group.models),
     matched: matchedModels.length,
+    preferred,
     visible: visibleModels.length,
     query: input.query.trim(),
   };

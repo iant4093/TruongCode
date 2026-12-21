@@ -101,6 +101,8 @@ mod model_host;
 mod pins_host;
 #[path = "search_host.rs"]
 mod search_host;
+#[path = "session_control.rs"]
+mod session_control;
 #[path = "stash_host.rs"]
 mod stash_host;
 #[path = "tab_host.rs"]
@@ -150,6 +152,7 @@ struct SubtaskOutcome {
 
 /// Results sent back from background turn / compaction tasks.
 enum Background {
+    SessionControl(Box<session_control::Request>),
     GitDiff(Box<git_diff_host::Reply>),
     McpPrompt {
         ticket: Uuid,
@@ -459,6 +462,8 @@ impl Host {
         )));
         let secret_store = EnvSecretStore::from_paths(&runtime.loaded.paths);
         runtime.attach_request_secret_tool(Arc::clone(&secrets), secret_store.clone());
+        let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+        session_control::attach(&mut runtime, &options, &bg_tx);
         let events = runtime.events.subscribe();
         let mcp_changes = runtime.mcp.subscribe_changes();
         let runner_mcp_generation = runtime.mcp.tool_generation();
@@ -520,7 +525,6 @@ impl Host {
         if let Some(message) = runtime.model.retirement_notice() {
             state.push_notice(NoticeKind::Warning, message);
         }
-        let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         // T90: listen for background-shell completions in this workspace and
         // wake the host after the shared debounce window. The handler only
         // starts a turn when the displayed session is idle and a notice is
@@ -968,6 +972,10 @@ impl Host {
                     && matches!(key.code, crossterm::event::KeyCode::Char('r' | 'R'));
                 let local = self.state.session_id == Some(self.session_id)
                     && self.state.workspace_root == self.runtime.workspace_root;
+                if !local && matches!(self.state.overlay, Overlay::Diff(_)) {
+                    self.state.close_overlay();
+                    return true;
+                }
                 let effects = self.state.handle_key_with_recall(key, Instant::now(), || {
                     if !local {
                         return Err("This chat is no longer active. Your draft was kept.");
@@ -1014,24 +1022,49 @@ impl Host {
                     "Paste a single command without line breaks.",
                 );
             }
+            Event::Paste(text)
+                if self
+                    .state
+                    .displayed_diff()
+                    .is_some_and(|menu| menu.filter.is_some() || menu.bases.is_some()) =>
+            {
+                let text = zeroize::Zeroizing::new(text);
+                if !clipboard
+                    && self.state.session_id == Some(self.session_id)
+                    && self.state.workspace_root == self.runtime.workspace_root
+                {
+                    if let Overlay::Diff(menu) = &mut self.state.overlay {
+                        menu.filter_paste(&text);
+                    }
+                }
+            }
             Event::Paste(text) => self.state.handle_paste(&zeroize::Zeroizing::new(text)),
             Event::Mouse(mouse) => {
+                let wheel = matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                );
+                let blocked = clipboard
+                    || self.quitting
+                    || self.terminal_action.is_some()
+                    || self.state.session_id != Some(self.session_id)
+                    || self.state.workspace_root != self.runtime.workspace_root;
+                let review = self.state.displayed_diff().is_some();
+                if let Overlay::Diff(menu) = &mut self.state.overlay {
+                    if blocked || !self.state.view.mouse_capture || !review {
+                        menu.invalidate_files();
+                        return false;
+                    }
+                    if !wheel {
+                        return menu.file_pointer(mouse);
+                    }
+                }
                 if !self.state.view.mouse_capture {
                     self.state.scrollbar_input = None;
                     return false;
                 }
-                if self.state.overlay.is_none()
-                    && !matches!(
-                        mouse.kind,
-                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                    )
-                {
-                    if clipboard
-                        || self.quitting
-                        || self.terminal_action.is_some()
-                        || self.state.session_id != Some(self.session_id)
-                        || self.state.workspace_root != self.runtime.workspace_root
-                    {
+                if self.state.overlay.is_none() && !wheel {
+                    if blocked {
                         self.state.scrollbar_input = None;
                         return clipboard && self.active_clipboard.is_none();
                     }
@@ -1041,6 +1074,9 @@ impl Host {
                 self.start_preview();
             }
             Event::Resize(_, _) => {
+                if let Overlay::Diff(menu) = &mut self.state.overlay {
+                    menu.invalidate_files();
+                }
                 if let Overlay::SavedDrafts(panel) = &mut self.state.overlay {
                     panel.disarm();
                 }
@@ -1420,25 +1456,7 @@ impl Host {
             }
             Effect::SendCommand(invocation) => self.start_command_turn(invocation),
             Effect::SetAgent(agent) => self.switch_agent(agent),
-            Effect::CancelTurn => {
-                self.state.interrupt_queue();
-                self.state.followups.pause();
-                // T98: command/subtask turns run on their own runner; cancel
-                // whichever runner is actually active.
-                if let Some(runner) = &self.turn_runner {
-                    runner.cancel();
-                } else {
-                    self.runner.cancel();
-                }
-                // T101: resolve every waiting question as cancelled at once so
-                // the tool future (and turn) winds down and no stale form stays.
-                self.questions.cancel_all();
-                self.state.clear_questions();
-                // T111: same for any masked secret prompt; the typed value is
-                // dropped with the modal.
-                self.secrets.cancel_all();
-                self.state.clear_secret_requests();
-            }
+            Effect::CancelTurn => self.cancel_turn(),
             Effect::Quit => {
                 self.cancel_live_tabs();
                 self.questions.cancel_all();
@@ -1574,6 +1592,19 @@ impl Host {
                 // A delayed approval may belong to a previous modal. Never
                 // apply it to an unread or obscured file selection.
                 let decision = match &self.state.overlay {
+                    _ if decision != PermissionDecision::Deny
+                        && self.state.pending_permission.as_ref().is_some_and(|modal| {
+                            super::render::session_action(&modal.request)
+                                && (modal.request.id != request_id
+                                    || decision != PermissionDecision::Allow
+                                    || modal.answered != Some(decision)
+                                    || !self.state.permission_view.is_some_and(|view| {
+                                        view.id == request_id && view.review_complete
+                                    }))
+                        }) =>
+                    {
+                        PermissionDecision::Deny
+                    }
                     Overlay::Jobs(menu)
                         if decision != PermissionDecision::Deny
                             && (decision != PermissionDecision::Allow
@@ -2445,6 +2476,7 @@ impl Host {
         // long-lived broker and T107 store.
         new_runtime
             .attach_request_secret_tool(Arc::clone(&self.secrets), self.secret_store.clone());
+        session_control::attach(&mut new_runtime, &self.options, &self.bg_tx);
         let new_events = new_runtime.events.subscribe();
         self.variant_base = None;
         let old_runtime = std::mem::replace(&mut self.runtime, new_runtime);
@@ -2499,6 +2531,26 @@ impl Host {
 
     /// Cancel whichever turn/subtask is active and drop the per-turn runner
     /// handles (used before creating or switching sessions).
+    fn cancel_turn(&mut self) {
+        self.state.interrupt_queue();
+        self.state.followups.pause();
+        // T98: command/subtask turns run on their own runner; cancel
+        // whichever runner is actually active.
+        if let Some(runner) = &self.turn_runner {
+            runner.cancel();
+        } else {
+            self.runner.cancel();
+        }
+        // T101: resolve every waiting question as cancelled at once so
+        // the tool future (and turn) winds down and no stale form stays.
+        self.questions.cancel_all();
+        self.state.clear_questions();
+        // T111: same for any masked secret prompt; the typed value is
+        // dropped with the modal.
+        self.secrets.cancel_all();
+        self.state.clear_secret_requests();
+    }
+
     fn cancel_active_work(&mut self) {
         self.state.prompt_images = None;
         self.bells = Default::default();
@@ -3176,6 +3228,7 @@ impl Host {
             Background::McpPrompt { ticket, reply } => self.finish_mcp_prompt(ticket, reply),
             Background::Mcp { ticket, outcome } => self.finish_mcp(ticket, *outcome),
             Background::Files { id, result } => self.file_results(id, result),
+            Background::SessionControl(request) => request.handle(self),
             Background::GitDiff(reply) => self.finish_git_diff(*reply),
             Background::Stats { id, report } => {
                 self.state
@@ -3516,6 +3569,7 @@ mod tests {
     mod recall;
     mod saved_drafts;
     mod scrollbar;
+    mod session_control;
     mod sidebar;
     mod stats;
     mod tabs;
@@ -5794,6 +5848,7 @@ mod tests {
             Background::McpPrompt { .. } | Background::Mcp { .. } => {
                 panic!("expected a turn result, got MCP")
             }
+            Background::SessionControl(_) => panic!("unexpected terminal session control"),
             Background::GitDiff(_) => panic!("unexpected Git review"),
             Background::Stats { .. } => panic!("expected a turn result, got statistics"),
             Background::Files { .. } => panic!("expected a turn result, got file names"),
@@ -5827,6 +5882,7 @@ mod tests {
             Background::McpPrompt { .. } | Background::Mcp { .. } => {
                 panic!("expected a subtask result, got MCP")
             }
+            Background::SessionControl(_) => panic!("unexpected terminal session control"),
             Background::GitDiff(_) => panic!("unexpected Git review"),
             Background::Stats { .. } => panic!("expected a subtask result, got statistics"),
             Background::Files { .. } => panic!("expected a subtask result, got file names"),

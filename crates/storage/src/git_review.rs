@@ -41,7 +41,9 @@
 //! output-capped as well; a cut list sets `totals.truncated`.
 
 mod guarded;
-pub use guarded::review_git_changes_guarded;
+pub use guarded::{
+    git_base_commands_allowed, review_git_bases_guarded, review_git_changes_guarded, GitReviewBase,
+};
 mod isolation;
 mod untracked;
 
@@ -463,10 +465,22 @@ fn run_review(
     let deadline = Instant::now() + MAX_REVIEW_GIT_TIME;
     let repo = detect_repo(workspace_root, deadline)?
         .ok_or_else(|| SnapshotError::Other("Not a git repository.".to_owned()))?;
+    review_in_repo(&repo, session_id, source, base, options, policy)
+}
+
+// Reuse the exact checkout and deadline for a pinned base comparison.
+fn review_in_repo(
+    repo: &RepoContext,
+    session_id: Uuid,
+    source: ReviewSource,
+    base: Option<&str>,
+    options: GitReviewOptions,
+    policy: guarded::Policy<'_>,
+) -> Result<SessionReview, SnapshotError> {
     let runner = &repo.runner;
-    // The guarded worktree view never exposes branch metadata. It only
-    // needs HEAD, so avoid enumerating refs and remotes for this source.
-    let info = if policy.is_some() && source == ReviewSource::Uncommitted {
+    // Guarded worktree and explicit-base reviews need no discovery of
+    // remotes or other branch names.
+    let info = if policy.is_some() && (source == ReviewSource::Uncommitted || base.is_some()) {
         ReviewGitInfo::default()
     } else {
         inspect_repo(runner)
@@ -487,14 +501,14 @@ fn run_review(
                 Some(_) => {
                     let tracked = collect_tracked(runner, "HEAD", ignore_whitespace, policy)?;
                     let (untracked, untracked_truncated) =
-                        collect_worktree_paths(runner, &repo, true, policy)?;
+                        collect_worktree_paths(runner, repo, true, policy)?;
                     let pending = merge_pending(tracked.entries, &tracked.stats, untracked);
                     let truncated = tracked.truncated || untracked_truncated;
                     (pending, truncated, Some("HEAD".to_owned()))
                 }
                 None => {
                     let (paths, mut truncated) =
-                        collect_worktree_paths(runner, &repo, false, policy)?;
+                        collect_worktree_paths(runner, repo, false, policy)?;
                     // There is no baseline commit: a file exists "since the
                     // empty tree" only while it is still on disk. A path that
                     // was staged and then removed again has no net change.
@@ -526,7 +540,7 @@ fn run_review(
             review.label = Some(format!("vs {label}"));
             let tracked = collect_tracked(runner, &merge_base, ignore_whitespace, policy)?;
             let (untracked, untracked_truncated) =
-                collect_worktree_paths(runner, &repo, true, policy)?;
+                collect_worktree_paths(runner, repo, true, policy)?;
             let pending = merge_pending(tracked.entries, &tracked.stats, untracked);
             let truncated = tracked.truncated || untracked_truncated;
             (pending, truncated, Some(merge_base))
@@ -540,7 +554,7 @@ fn run_review(
 
     let (files, any_truncated) = assemble_files(
         runner,
-        &repo,
+        repo,
         diff_ref.as_deref(),
         pending,
         truncated,
@@ -1485,6 +1499,7 @@ fn upstream_branch(runner: &GitRunner) -> Option<String> {
 // ===========================================================================
 #[cfg(test)]
 mod tests {
+    mod base_tests;
     mod isolation_tests;
     use super::*;
     use tempfile::TempDir;

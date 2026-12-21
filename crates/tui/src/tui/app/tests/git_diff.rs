@@ -467,3 +467,219 @@ async fn diff_source_picker_rechecks_git_access_and_rejects_cancelled_reads() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+async fn browse_bases(host: &mut Host) -> String {
+    fork_picker::draw(host, 108, 26);
+    host_key_plain(host, KeyCode::Char('B')).await;
+    assert!(fork_picker::draw(host, 108, 26).contains("Reading bases"));
+    let reply = response(host).await;
+    host.handle_background(reply).await;
+    let list = fork_picker::draw(host, 108, 26);
+    assert!(list.contains("Compare base"), "{list}");
+    list
+}
+
+#[tokio::test]
+async fn base_picker_displays_only_authorized_refs_and_compares_a_painted_selection() {
+    use opencode_storage::review::ReviewSource;
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("[permissions]\nread = { '**/.git/refs/heads/private' = 'deny', '**/denied.txt' = 'deny' }\n");
+    init(&f, &f.read_workspace_file("opencode.toml"));
+    git(&f, &["checkout", "-qb", "release"]);
+    f.write_workspace_file("earlier.txt", "earlier release\n");
+    git(&f, &["add", "earlier.txt"]);
+    git(&f, &["commit", "-qm", "earlier"]);
+    git(&f, &["update-ref", "refs/remotes/origin/release", "HEAD"]);
+    git(
+        &f,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/release",
+        ],
+    );
+    git(&f, &["checkout", "-qb", "feature"]);
+    f.write_workspace_file("new.txt", "feature work\n");
+    git(&f, &["add", "new.txt"]);
+    git(&f, &["commit", "-qm", "feature"]);
+    for branch in ["private", "tui-test-key", "version2"] {
+        git(&f, &["branch", branch]);
+    }
+    f.write_workspace_file("draft.txt", "uncommitted row\n");
+    f.write_workspace_file("denied.txt", "refused contents\n");
+    let before = git(&f, &["status", "--porcelain"]);
+    let mut host = test_host(&f).await;
+    open(&mut host, "/diff worktree").await;
+    assert!(fork_picker::draw(&mut host, 110, 26).contains("B Base"));
+    host_key_plain(&mut host, KeyCode::Char('m')).await;
+    host_key_plain(&mut host, KeyCode::Char('d')).await;
+    let list = browse_bases(&mut host).await;
+    for label in [
+        "Local · main",
+        "Local · release",
+        "Remote · origin/release",
+        "Automatic",
+        "Switch clears marks",
+    ] {
+        assert!(list.contains(label), "{label}: {list}");
+    }
+    for name in [
+        "private",
+        "tui-test-key",
+        "origin/HEAD",
+        "feature",
+        "draft.txt",
+        "uncommitted row",
+        "refused contents",
+    ] {
+        assert!(!list.contains(name), "{name}: {list}");
+    }
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(fork_picker::draw(&mut host, 110, 26).contains("Change diff source"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(panel(&host).files[0].reviewed);
+    browse_bases(&mut host).await;
+    host.handle_terminal_event(Event::Paste("remote release".into()))
+        .await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(panel(&host).bases.is_some() && panel(&host).loading.is_none());
+    assert!(fork_picker::draw(&mut host, 24, 9).contains("Widen to compare"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(panel(&host).loading.is_none());
+    let filtered = fork_picker::draw(&mut host, 110, 26);
+    assert!(
+        filtered.contains("› Remote · origin/release") && !filtered.contains("Local · release")
+    );
+    host.handle_terminal_event(Event::Resize(19, 6)).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(panel(&host).loading.is_none());
+    fork_picker::draw(&mut host, 110, 26);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let reply = response(&mut host).await;
+    host.handle_background(reply).await;
+    let selected = fork_picker::draw(&mut host, 110, 26);
+    assert!(
+        selected.contains("Base · Remote · origin/release"),
+        "{selected}"
+    );
+    assert_eq!(panel(&host).source, ReviewSource::Branch);
+    let paths = panel(&host)
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["draft.txt", "new.txt"]);
+    assert!(panel(&host).files.iter().all(|f| !f.reviewed));
+    let reopened = browse_bases(&mut host).await;
+    assert!(reopened.contains("› Remote · origin/release"), "{reopened}");
+    host_key_plain(&mut host, KeyCode::Home).await;
+    assert!(fork_picker::draw(&mut host, 110, 26).contains("› Automatic"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let reply = response(&mut host).await;
+    host.handle_background(reply).await;
+    assert!(panel(&host).base.is_none());
+    assert_eq!(panel(&host).source, ReviewSource::Branch);
+    assert_eq!(git(&f, &["status", "--porcelain"]), before);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn base_picker_ignores_cancelled_metadata_and_refuses_a_moved_ref_and_switched_owner() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    init(&f, &f.read_workspace_file("opencode.toml"));
+    git(&f, &["checkout", "-qb", "topic"]);
+    f.write_workspace_file("stale.txt", "stale data\n");
+    git(&f, &["add", "stale.txt"]);
+    git(&f, &["commit", "-qm", "topic"]);
+    let mut host = test_host(&f).await;
+    submit_draft(&mut host, "/diff").await;
+    fork_picker::draw(&mut host, 100, 25);
+    host_key_plain(&mut host, KeyCode::Char('B')).await;
+    let stale = response(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.handle_background(stale).await;
+    assert!(panel(&host).bases.is_none() && panel(&host).loading.is_none());
+    let ready = browse_bases(&mut host).await;
+    assert!(!ready.contains("stale.txt") && !ready.contains("stale data"));
+    host_key_plain(&mut host, KeyCode::Down).await;
+    assert!(fork_picker::draw(&mut host, 100, 25).contains("› Local · main"));
+    git(&f, &["branch", "-f", "main", "topic"]);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let reply = response(&mut host).await;
+    host.handle_background(reply).await;
+    assert!(host.state.overlay.is_none());
+    let warning = rendered_screen(&host.state);
+    assert!(
+        warning.contains("Git review unavailable") && !warning.contains("stale.txt"),
+        "{warning}"
+    );
+    submit_draft(&mut host, "/diff").await;
+    browse_bases(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Down).await;
+    fork_picker::draw(&mut host, 100, 25);
+    host.state.session_id = Some(Uuid::new_v4());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(host.state.overlay.is_none() && host.bg_rx.try_recv().is_err());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn base_picker_requires_an_idle_painted_review_and_respects_metadata_and_shell_denials() {
+    let provider = MockAnthropic::start().await;
+    for rule in [
+        "shell = { 'git for-each-ref *' = 'deny' }",
+        "read = { '**/.git/refs/heads' = 'deny' }",
+        "glob = { '**/.git/packed-refs' = 'deny' }",
+    ] {
+        let f = TuiFixture::new(&provider.base_url);
+        f.write_global_config(&format!("[permissions]\n{rule}\n"));
+        init(&f, &f.read_workspace_file("opencode.toml"));
+        let mut host = test_host(&f).await;
+        submit_draft(&mut host, "/diff").await;
+        host_key_plain(&mut host, KeyCode::Char('B')).await;
+        assert!(panel(&host).bases.is_none());
+        host.state.busy = true;
+        fork_picker::draw(&mut host, 100, 25);
+        host_key_plain(&mut host, KeyCode::Char('B')).await;
+        assert!(panel(&host).bases.is_none() && host.bg_rx.try_recv().is_err());
+        host.state.busy = false;
+        fork_picker::draw(&mut host, 100, 25);
+        host_key_plain(&mut host, KeyCode::Char('B')).await;
+        assert_eq!(host.git_reviews.available_permits(), 2, "{rule}");
+        assert!(host.bg_rx.try_recv().is_err());
+        assert!(host.state.overlay.is_none(), "{rule}");
+        assert!(
+            rendered_screen(&host.state).contains("Git review unavailable"),
+            "{rule}"
+        );
+        assert!(host.state.pending_permission.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn base_picker_rejects_symlinked_metadata_before_listing_names() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    init(&f, &f.read_workspace_file("opencode.toml"));
+    let mut host = test_host(&f).await;
+    let refs = f.workspace.join(".git/refs/heads");
+    let outside = tempfile::tempdir().unwrap();
+    let moved = outside.path().join("heads");
+    std::fs::rename(&refs, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &refs).unwrap();
+    submit_draft(&mut host, "/diff").await;
+    fork_picker::draw(&mut host, 110, 26);
+    host_key_plain(&mut host, KeyCode::Char('B')).await;
+    assert_eq!(host.git_reviews.available_permits(), 2);
+    assert!(host.state.overlay.is_none() && host.bg_rx.try_recv().is_err());
+    assert!(rendered_screen(&host.state).contains("Git review unavailable"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

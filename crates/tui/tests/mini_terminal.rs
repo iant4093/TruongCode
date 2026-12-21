@@ -1152,3 +1152,69 @@ fn mini_pty_shell_cancel_can_return_by_f12_without_logging_output() {
         assert!(!public.contains(private), "{private:?}");
     }
 }
+
+#[test]
+fn mini_pty_diff_file_navigation_keeps_clicks_and_filter_results_private() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);
+    term.wait("Scrollback on");
+    let project = root.path().join("project");
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "greeting.txt", "opencode.toml"],
+        &["commit", "-qm", "fixture"],
+        &["branch", "SYNTHETIC_BASE"],
+    ] {
+        let status = Command::new("git")
+            .current_dir(&project)
+            .env_clear()
+            .env("HOME", root.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    for (dir, content) in [("left", "alpha\n"), ("right", "ZULU\n")] {
+        fs::create_dir(project.join(dir)).unwrap();
+        fs::write(project.join(dir).join("input.rs"), content).unwrap();
+    }
+    term.send(b"/diff worktree\r");
+    term.wait("Git worktree changes");
+    term.wait("alpha");
+    // SGR mouse left down/up on the second visible file, one-based.
+    term.send(b"\x1b[<0;3;6M\x1b[<0;3;6m");
+    term.wait("ZULU");
+    term.send(b"B");
+    term.wait("Compare base");
+    term.wait("SYNTHETIC_BASE");
+    term.send(b"\x1b");
+    term.wait("ZULU");
+    term.send(b"/");
+    term.wait("Find file");
+    term.send(b"left\r");
+    term.wait("alpha");
+    term.send(b"q");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    for private in [
+        "worktree",
+        "input.rs",
+        "alpha",
+        "ZULU",
+        "Find file",
+        "Compare base",
+        "SYNTHETIC_BASE",
+    ] {
+        assert!(!public.contains(private), "{private}");
+    }
+}

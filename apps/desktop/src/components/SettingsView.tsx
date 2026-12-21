@@ -7,7 +7,7 @@
 // preferences, model visibility, projects, providers, links and updates.
 // T18: the active tab is controlled by App so the model picker's Manage models
 // / Connect provider footer actions can deep-link to Models / Providers.
-import { useEffect, useReducer, useRef } from 'react';
+import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import { SettingsSearch } from './SettingsSearch';
 import type { SettingHit } from '../lib/settingsSearch';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
@@ -62,7 +62,7 @@ import { CommandsPanel } from './CommandsPanel';
 import { AgentsPanel } from './AgentsPanel';
 import { SkillsPanel } from './SkillsPanel';
 import { McpPanel, PermissionsPanel, ShortcutsPanel } from './SettingsPanels';
-import { WorktreesPanel } from './WorktreesPanel';
+import { WorktreesPanel, type WorktreesPanelProps } from './WorktreesPanel';
 import { SecretsPanel } from './SecretsPanel';
 import {
   AboutPanel,
@@ -195,6 +195,7 @@ export function SettingsView({
   onRemoteTailscaleEnable,
   onRemoteTailscaleDisable,
   worktrees,
+  checkoutPreference,
   worktreesLoading,
   worktreesError,
   worktreeBusy,
@@ -342,6 +343,7 @@ export function SettingsView({
   onRemoteTailscaleDisable: () => void;
   /** T37 worktrees: inventory, load/action state and handlers for the page. */
   worktrees: WorktreeList | null;
+  checkoutPreference?: WorktreesPanelProps['checkoutPreference'];
   worktreesLoading: boolean;
   worktreesError: string | null;
   worktreeBusy: string | null;
@@ -368,6 +370,41 @@ export function SettingsView({
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  // Use the actual pane width after the project rail and UI zoom. Keep
+  // the same tab nodes mounted so a resize cannot drop keyboard focus.
+  const [compact, setCompact] = useState(false);
+  useLayoutEffect(() => {
+    const view = rootRef.current;
+    if (!view) return;
+    const measure = () => setCompact(view.clientWidth > 0 && view.clientWidth < 560);
+    measure();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    observer?.observe(view);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!compact) return;
+    const selected = tabRefs.current[SETTINGS_TABS.findIndex((tab) => tab.id === activeTab)];
+    const rail = selected?.parentElement;
+    if (!selected || !rail) return;
+    // Only scroll the tablist. A Settings search may already have revealed
+    // a field much farther down the page.
+    const revealTab = () => {
+      if (selected.offsetLeft < rail.scrollLeft) rail.scrollLeft = selected.offsetLeft - 4;
+      const right = selected.offsetLeft + selected.offsetWidth + 4;
+      if (right > rail.scrollLeft + rail.clientWidth) rail.scrollLeft = right - rail.clientWidth;
+    };
+    revealTab();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(revealTab);
+    observer?.observe(rail);
+    return () => observer?.disconnect();
+  }, [activeTab, compact]);
+
   const current = versionLabel(appVersion);
   const inFlight = isUpdateInFlight(update.phase);
   const canChangeSetup = phase === 'ready' && !board.busy && !inFlight;
@@ -401,11 +438,13 @@ export function SettingsView({
     if (next < 0) return;
     event.preventDefault();
     selectTab(SETTINGS_TABS[next]!.id);
-    requestAnimationFrame(() => tabRefs.current[next]?.focus());
+    // The buttons are stable. Move focus before the next key event, even
+    // when several navigation keys arrive in one animation frame.
+    tabRefs.current[next]?.focus();
   }
 
   return (
-    <div className="settings-view settings-layout" ref={rootRef}>
+    <div className={compact ? 'settings-view settings-layout is-compact' : 'settings-view settings-layout'} ref={rootRef}>
       <aside className="settings-nav" aria-label="Settings navigation">
         <button
           type="button"
@@ -433,7 +472,7 @@ export function SettingsView({
           className="settings-tabs"
           role="tablist"
           aria-label="Settings sections"
-          aria-orientation="vertical"
+          aria-orientation={compact ? 'horizontal' : 'vertical'}
         >
           {SETTINGS_TABS.map((tab, index) => {
             const selected = tab.id === activeTab;
@@ -700,6 +739,7 @@ export function SettingsView({
             <WorktreesPanel
               key={board.workspacePath}
               worktrees={worktrees}
+              checkoutPreference={checkoutPreference}
               loading={worktreesLoading}
               error={worktreesError}
               busy={worktreeBusy}

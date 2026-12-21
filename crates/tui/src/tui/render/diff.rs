@@ -6,7 +6,10 @@ use super::{
 };
 use crate::tui::{
     display::DiffLayout,
-    state::diff::{File, Kind, Menu, Row},
+    state::diff::{
+        files::{Filter, Painted},
+        File, Kind, Menu, Row,
+    },
 };
 use opencode_storage::review::ReviewSource;
 
@@ -109,7 +112,38 @@ fn marker(file: &File) -> &'static str {
     }
 }
 
-fn sidebar(menu: &Menu, line: usize, width: usize, theme: &Theme) -> Span<'static> {
+/// Adjacent paths in reversed component order determine the shortest
+/// unambiguous parent suffix. Never inspect a file outside this review.
+fn shared_names(menu: &Menu) -> Vec<usize> {
+    let mut order: Vec<_> = (0..menu.files.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        menu.files[a]
+            .path
+            .rsplit('/')
+            .cmp(menu.files[b].path.rsplit('/'))
+    });
+    let mut count = vec![0; order.len()];
+    for pair in order.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let common = menu.files[a]
+            .path
+            .rsplit('/')
+            .zip(menu.files[b].path.rsplit('/'))
+            .take_while(|(left, right)| left == right)
+            .count();
+        count[a] = count[a].max(common);
+        count[b] = count[b].max(common);
+    }
+    count
+}
+
+fn sidebar(
+    menu: &Menu,
+    line: usize,
+    width: usize,
+    shared: &[usize],
+    theme: &Theme,
+) -> Span<'static> {
     let mut text = String::new();
     let mut style = theme.muted_style();
     if let Some(file) = menu.files.get(line) {
@@ -121,7 +155,12 @@ fn sidebar(menu: &Menu, line: usize, width: usize, theme: &Theme) -> Span<'stati
                 .add_modifier(Modifier::BOLD);
         }
         let prefix = if selected { "›" } else { " " };
-        let label = file.path.rsplit('/').next().unwrap_or(&file.path);
+        let depth = shared[line];
+        let suffix = file
+            .path
+            .rmatch_indices('/')
+            .nth(depth)
+            .map_or(file.path.as_str(), |(offset, _)| &file.path[offset + 1..]);
         let counts =
             if menu.source != ReviewSource::Session && (file.added != 0 || file.removed != 0) {
                 let counts = format!(" +{} -{}", file.added, file.removed);
@@ -133,11 +172,15 @@ fn sidebar(menu: &Menu, line: usize, width: usize, theme: &Theme) -> Span<'stati
             } else {
                 String::new()
             };
-        text = format!(
-            "{prefix}{} {}",
-            marker(file),
-            window(label, 0, width.saturating_sub(7 + counts.len()))
-        );
+        let available = width.saturating_sub(7 + counts.len());
+        let label = if depth != 0
+            && (depth > file.path.matches('/').count() || Span::raw(suffix).width() > available)
+        {
+            format!("{} {suffix}", line + 1)
+        } else {
+            suffix.to_owned()
+        };
+        text = format!("{prefix}{} {}", marker(file), window(&label, 0, available));
         if !counts.is_empty() {
             text.push_str(
                 &" ".repeat(width.saturating_sub(2 + counts.len() + Span::raw(&text).width())),
@@ -187,12 +230,18 @@ fn viewport(
 fn body(
     menu: &Menu,
     file: &File,
-    width: usize,
-    split: bool,
-    page: usize,
-    tree: usize,
+    inner: Rect,
+    layout: (bool, usize, usize),
     theme: &Theme,
+    painted: &mut Painted,
 ) -> Vec<Line<'static>> {
+    let (split, tree, page) = layout;
+    let width = usize::from(inner.width);
+    let shared = if tree != 0 {
+        shared_names(menu)
+    } else {
+        Vec::new()
+    };
     let current = file.position(split, menu.cursor);
     let mut rows = viewport(menu, split, current, page);
     let first = menu
@@ -203,8 +252,15 @@ fn body(
     let mut lines = Vec::with_capacity(page);
     for i in 0..page {
         let mut spans = vec![];
+        let y = inner.y + 3 + i as u16;
         if tree != 0 {
-            spans.push(sidebar(menu, first + i, tree, theme));
+            let section = first + i;
+            spans.push(sidebar(menu, section, tree, &shared, theme));
+            if section < menu.files.len() {
+                painted
+                    .rows
+                    .push((Rect::new(inner.x, y, tree as u16 - 1, 1), section));
+            }
         }
         let Some((section, index)) = rows.next() else {
             lines.push(Line::from(spans));
@@ -221,10 +277,15 @@ fn body(
                 file.source,
                 file.path
             );
-            spans.push(Span::styled(
+            let label = Span::styled(
                 window(&title, 0, content + 2),
                 Style::new().fg(theme.secondary).bold(),
+            );
+            painted.rows.push((
+                Rect::new(inner.x + tree as u16, y, label.width() as u16, 1),
+                section,
             ));
+            spans.push(label);
             lines.push(Line::from(spans));
             continue;
         };
@@ -291,8 +352,9 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
         "v                 Split or unified · narrow windows use unified",
         "b                 File list · save defaults in /settings diff",
         "s                 Single file / all files",
-        "d                 Choose session, worktree or branch",
-        "m                 Toggle reviewed for this change until close",
+        "d                 Choose source · B to compare with a branch",
+        "/                 Find files · click a file to jump",
+        "m                 Review · M or right-click for a menu",
         "F7                Hide tool details and close",
         "? or Esc          Back to changes",
         if git {
@@ -314,11 +376,11 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
     ];
     let compact = [
         "Keys · Esc Back",
-        "n p   Next / previous file",
+        "n p Files  / Find",
         "[ ]   Prev / next hunk",
-        "m     Mark reviewed",
+        "m Review  M Menu",
         "v b   Layout / list",
-        "s One/all  d Source",
+        "s All d Source B Base",
         "↑↓ Move  ←→ Pan  F7 Hide",
     ];
     let rows = if usize::from(inner.height) < lines.len() || inner.width < 44 {
@@ -386,11 +448,122 @@ fn sources(
         "↑↓ Move  Enter Open",
         Style::new().fg(theme.accent_soft),
     ));
-    lines.push(Line::styled("Esc Back", Style::new().fg(theme.accent_soft)));
+    lines.push(Line::styled(
+        "Esc Back  B Base",
+        Style::new().fg(theme.accent_soft),
+    ));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme, idle: bool) {
+fn filtered_list(
+    frame: &mut Frame,
+    inner: Rect,
+    menu: &Menu,
+    filter: &Filter,
+    theme: &Theme,
+) -> Painted {
+    let mut painted = Painted::default();
+    let bases = menu.bases.as_ref();
+    let page = usize::from(
+        inner
+            .height
+            .saturating_sub(if bases.is_some() { 5 } else { 4 }),
+    );
+    let total = filter.matches.len();
+    let start = filter
+        .cursor
+        .saturating_sub(page / 2)
+        .min(total.saturating_sub(page));
+    let mut query = filter.query.as_str();
+    let width = usize::from(inner.width).saturating_sub(3);
+    while Span::raw(query).width() > width {
+        let next = Span::raw(query)
+            .styled_graphemes(Style::new())
+            .next()
+            .map_or(query.len(), |g| g.symbol.len());
+        query = &query[next..];
+    }
+    let prefix = if query.len() == filter.query.len() {
+        "/ "
+    } else {
+        "/ …"
+    };
+    let mut lines = vec![
+        Line::styled(
+            if let Some(picker) = bases {
+                format!("Compare base · {total}/{}", picker.items.len())
+            } else {
+                format!("Find file · {total}/{}", menu.files.len())
+            },
+            Style::new().fg(theme.accent).bold(),
+        ),
+        Line::styled(format!("{prefix}{query}"), theme.base()),
+    ];
+    for (i, &index) in filter.matches.iter().skip(start).take(page).enumerate() {
+        let selected = start + i == filter.cursor;
+        let prefix = if selected { "›" } else { " " };
+        let label = if let Some(picker) = bases {
+            format!("{prefix} {}", picker.items[index].label)
+        } else {
+            let file = &menu.files[index];
+            format!("{prefix} {} {} {}", index + 1, marker(file), file.path)
+        };
+        let text = window(&label, 0, usize::from(inner.width));
+        if bases.is_none() {
+            painted.rows.push((
+                Rect::new(
+                    inner.x,
+                    inner.y + 2 + i as u16,
+                    Span::raw(&text).width() as u16,
+                    1,
+                ),
+                index,
+            ));
+        }
+        if selected && (bases.is_none() || text == label) {
+            painted.selected = Some(index);
+        }
+        lines.push(Line::styled(
+            text,
+            if selected {
+                Style::new().fg(theme.accent).bg(theme.selection_bg).bold()
+            } else {
+                theme.base()
+            },
+        ));
+    }
+    if total == 0 {
+        lines.push(Line::styled(
+            if bases.is_some() {
+                "No matching bases"
+            } else {
+                "No matching files"
+            },
+            theme.muted_style(),
+        ));
+    }
+    lines.resize_with(page + 2, Line::default);
+    if bases.is_some() {
+        let note = if total != 0 && painted.selected.is_none() {
+            "Widen to compare"
+        } else if menu.files.iter().any(|f| f.reviewed) {
+            "Switch clears marks"
+        } else {
+            "Local refs · no fetch"
+        };
+        lines.push(Line::styled(note, theme.muted_style()));
+    }
+    lines.push(Line::styled(
+        "↑↓ Move  Enter Open",
+        Style::new().fg(theme.accent_soft),
+    ));
+    lines.push(Line::styled("Esc Back  Ctrl+U Clear", theme.muted_style()));
+    frame.render_widget(Paragraph::new(lines), inner);
+    painted
+}
+
+pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme, idle: bool) -> Painted {
+    let mut painted = Painted::default();
     let area = frame.area();
     frame.render_widget(Clear, area);
     frame.render_widget(Block::new().style(theme.base()), area);
@@ -419,17 +592,29 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme, idle: bool) {
     let width = usize::from(inner.width);
     if page == 0 {
         frame.render_widget(Paragraph::new("Enlarge window · Esc"), inner);
-        return;
+        return painted;
+    }
+    if let Some(picker) = &menu.bases {
+        if menu.loading.is_some() || menu.pending.is_some() {
+            frame.render_widget(Paragraph::new("Reading bases… · Esc"), inner);
+            return painted;
+        }
+        return filtered_list(frame, inner, menu, &picker.filter, theme);
     }
     if let Some(choice) = menu.choice {
-        return sources(frame, inner, menu, choice, idle, theme);
+        sources(frame, inner, menu, choice, idle, theme);
+        return painted;
     }
     if menu.help {
-        return help(frame, inner, theme, git);
+        help(frame, inner, theme, git);
+        return painted;
     }
     if git && (menu.pending.is_some() || menu.loading.is_some()) {
         frame.render_widget(Paragraph::new("Reading Git changes… · Esc Cancel"), inner);
-        return;
+        return painted;
+    }
+    if let Some(filter) = &menu.filter {
+        return filtered_list(frame, inner, menu, filter, theme);
     }
     let mode = if split {
         "Split · before / after"
@@ -447,6 +632,11 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme, idle: bool) {
         format!("{count} {noun} · +{added} -{removed} · {summary}")
     } else {
         summary.to_owned()
+    };
+    let summary = if let Some(base) = &menu.base {
+        format!("Base · {} · {summary}", base.label())
+    } else {
+        summary
     };
     let mut content = vec![Line::styled(summary, theme.muted_style())];
     let mut issues = vec![];
@@ -489,7 +679,40 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme, idle: bool) {
             ),
             Style::new().fg(theme.secondary),
         ));
-        content.extend(body(menu, file, width, split, page, tree, theme));
+        content.extend(body(
+            menu,
+            file,
+            inner,
+            (split, tree, page),
+            theme,
+            &mut painted,
+        ));
+        if menu.confirm == Some(menu.selected) {
+            painted.rows.clear();
+            let label = if file.reviewed {
+                "Mark incomplete"
+            } else {
+                "Mark reviewed"
+            };
+            let visible = file.hidden == 0 && Span::raw(&file.path).width() <= width;
+            if visible {
+                content[1] = Line::styled(file.path.clone(), active);
+                painted.action = Some((
+                    Rect::new(inner.x, inner.bottom() - 2, label.len() as u16, 1),
+                    menu.selected,
+                ));
+                content.push(Line::styled(label, active.bg(theme.selection_bg)));
+                content.push(Line::styled("Enter Apply  Esc Back", theme.muted_style()));
+            } else {
+                content.push(Line::styled(
+                    "Widen to review",
+                    Style::new().fg(theme.warning),
+                ));
+                content.push(Line::styled("Esc Back", theme.muted_style()));
+            }
+            frame.render_widget(Paragraph::new(content), inner);
+            return painted;
+        }
         if file.hidden != 0 {
             issues.insert(
                 0,
@@ -520,12 +743,13 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme, idle: bool) {
     };
     content.push(status);
     let hint = if width < 45 {
-        "Esc ? s One/all d Menu"
+        "Esc ? / Find d B Base"
     } else if width < 85 {
-        "Esc Close  ? Help  s One/all  d Source  n p File"
+        "Esc ? / Find s One/all d Source B Base"
     } else {
-        "n p File  [ ] Hunk  s One/all  d Source  v View  m Review  b List  ? Help  Esc Close"
+        "/ Find  n p File  [ ] Hunk  s One/all  d Source  B Base  v View  m Review  ? Esc"
     };
     content.push(Line::styled(hint, Style::new().fg(theme.accent_soft)));
     frame.render_widget(Paragraph::new(content), inner);
+    painted
 }

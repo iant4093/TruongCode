@@ -259,11 +259,11 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
         let idle = state.tab_idle();
         if let Overlay::Diff(menu) = &mut state.overlay {
             diff::prepare(area, menu, idle);
-            diff::draw(frame, menu, &Theme::default(), idle);
+            menu.painted = diff::draw(frame, menu, &Theme::default(), idle);
             return;
         }
     } else if let Overlay::Diff(menu) = &mut state.overlay {
-        menu.visible_choice = None;
+        menu.invalidate_files();
     }
     if let Overlay::Workers(menu) = &mut state.overlay {
         workers::prepare(
@@ -1605,6 +1605,13 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         }
         if matches!(&state.overlay,Overlay::Excerpt(review) if review.grant_visible.is_none()) {
             add_key_hint(&mut spans, "Esc", "deny · enlarge to review", theme);
+            return Line::from(spans);
+        }
+        if session_action(&modal.request) {
+            // The footer is drawn before any permission viewport. The modal
+            // itself advertises Y only after the entire action has appeared.
+            add_key_hint(&mut spans, "PgDn", "review", theme);
+            add_key_hint(&mut spans, "Esc", "deny", theme);
             return Line::from(spans);
         }
         add_key_hint(&mut spans, "y", "allow once", theme);
@@ -4166,7 +4173,11 @@ fn render_permission_modal(
     let split = content.len().saturating_sub(buttons);
     let max = split.saturating_sub(rows);
     let id = modal.request.id;
-    let offset = state.permission_view.filter(|v| v.id == id).map_or(0, |v| {
+    let session_action = session_action(&modal.request);
+    let previous = state
+        .permission_view
+        .filter(|v| v.id == id && (!session_action || v.width == inner.width));
+    let offset = previous.map_or(0, |v| {
         // Keep the end of the review anchored across a narrower resize.
         if v.max > 0 && v.offset == v.max {
             max
@@ -4182,7 +4193,24 @@ fn render_permission_modal(
     }
     frame.render_widget(block, rect);
     let mut lines = content;
-    let controls = lines.split_off(split);
+    let mut controls = lines.split_off(split);
+    // Scrolling to the end can skip a page. Count contiguous painted rows,
+    // never a requested offset or an obscured/old layout.
+    let mut reviewed = previous.map_or(0, |v| v.reviewed);
+    if offset <= reviewed {
+        reviewed = reviewed.max(offset.saturating_add(rows));
+    }
+    let review_complete = !session_action || reviewed >= split;
+    if !review_complete && modal.answered.is_none() {
+        if let Some(allow) = controls.first_mut() {
+            let hint = if offset > reviewed {
+                "Home to review"
+            } else {
+                "PgDn to review"
+            };
+            *allow = Line::styled(hint, Style::new().fg(theme.warning));
+        }
+    }
     let visible = lines
         .into_iter()
         .skip(offset)
@@ -4192,10 +4220,17 @@ fn render_permission_modal(
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);
     Some(PermissionViewport {
         id,
+        width: inner.width,
+        reviewed,
+        review_complete,
         offset,
         max,
         page: rows.saturating_sub(1).max(1),
     })
+}
+
+pub(super) fn session_action(request: &PermissionRequest) -> bool {
+    request.action == PermissionAction::Subagent && request.target.starts_with("session://")
 }
 
 pub(super) fn file_proposal(request: &PermissionRequest) -> bool {

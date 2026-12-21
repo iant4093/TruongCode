@@ -1,0 +1,210 @@
+// @vitest-environment jsdom
+import { act, createElement, type ComponentProps } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { ModelPickerDialog } from '../components/ModelPickerDialog';
+import { model } from './fixtures';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const alias = model({ id: 'openai/gpt-6.3-sol', provider: 'openrouter',
+  input_media: { images: ['image/png', 'image/jpeg'], pdf: 'gateway' }, supports_fast: true,
+  input_cost_per_mtok: 0.125, output_cost_per_mtok: 2 });
+const exact = model({ id: 'gpt-6.3-sol', provider: 'openai', input_media: { pdf: 'native' } });
+const other = model({ id: 'claude-opus-4-6' });
+const models = [alias, other, exact];
+const select = vi.fn();
+const star = vi.fn();
+const dismiss = vi.fn();
+const apply = vi.fn();
+const manage = vi.fn();
+let root: Root;
+let host: HTMLDivElement;
+const scroll = vi.fn<Element['scrollIntoView']>();
+const oldScroll = Element.prototype.scrollIntoView;
+const slot = (n: number) => '[data-preset-slot="' + n + '"] .preset-use';
+const search = () => host.querySelector<HTMLInputElement>('[role="combobox"]')!;
+const active = () => host.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')?.dataset.modelId;
+const details = () => host.querySelector<HTMLElement>('.model-details-content')!;
+const button = (selector: string) => host.querySelector<HTMLButtonElement>(selector)!;
+
+function show(overrides: Partial<ComponentProps<typeof ModelPickerDialog>> = {}) {
+  act(() => root.render(createElement(ModelPickerDialog, {
+    models, currentModelId: alias.id, currentEffort: 'high',
+    favouriteIds: [alias.id], hiddenModelIds: [], onSelect: select, onToggleFavourite: star,
+    onDismiss: dismiss, onManageModels: manage, onConnectProvider: vi.fn(),
+    presets: {
+      currentLabel: 'GPT-6.3 Sol · high', canSave: true, save: vi.fn(), apply, remove: vi.fn(),
+      shortcut: (id) => 'Alt+' + id,
+      choices: [
+        { preset: { slot: 1, modelId: alias.id, provider: alias.provider, effort: 'low' },
+          label: 'Alias · low', shortcut: 'Alt+1' },
+        { preset: { slot: 3, modelId: exact.id, provider: 'unavailable', effort: null },
+          label: 'Prior route', shortcut: 'Alt+3' },
+        { preset: { slot: 5, modelId: other.id, provider: other.provider, effort: 'max' },
+          label: 'Opus · max', shortcut: 'Alt+5' },
+        { preset: { slot: 9, modelId: exact.id, provider: exact.provider, effort: 'persistent' },
+          label: 'Saved · persistent', shortcut: 'Alt+9' },
+      ],
+    },
+    ...overrides,
+  })));
+}
+
+function key(key: string, options: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
+  act(() => { document.activeElement?.dispatchEvent(event); });
+  return event;
+}
+
+function type(query: string) {
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search(), query);
+    search().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function hover(selector: string, x: number) {
+  act(() => {
+    host.querySelector(selector)!.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: x }));
+  });
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  Element.prototype.scrollIntoView = scroll;
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+});
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  Element.prototype.scrollIntoView = oldScroll;
+});
+
+it('keeps the serving provider on favourites, separates route costs and uses actual effort and media metadata', () => {
+  show();
+  expect(document.activeElement).toBe(search());
+  expect(active()).toBe(alias.id);
+  expect(host.querySelector('.model-picker-provider')?.textContent).toContain('OpenRouter');
+  expect(details().textContent).toContain('Served byOpenRouter');
+  expect(details().textContent).toContain('$0.125');
+  expect(details().textContent).toContain('200,000 tokens');
+  expect(details().textContent).toContain('16,384 tokens');
+  expect(details().textContent).toContain('Gateway PDF');
+  expect(details().textContent).toContain('Fast mode');
+  expect(details().querySelector('li[aria-current]')?.textContent).toBe('High');
+  type('gpt-6.3-sol');
+  expect(active()).toBe(exact.id);
+  expect(host.querySelector('[role="option"]')?.getAttribute('data-model-id')).toBe(alias.id);
+  expect(details().textContent).toContain('Served byOpenAI');
+  expect(details().textContent).toContain('Native PDF');
+  expect(details().textContent).not.toContain('Fast mode');
+  expect(details().querySelector('li[aria-current]')).toBeNull();
+  key('Enter', { isComposing: true });
+  expect(select).not.toHaveBeenCalled();
+  key('Enter');
+  expect(select).toHaveBeenCalledExactlyOnceWith(exact.id);
+});
+
+it('keeps the cursor visible across keyboard and favourite changes and ignores a stationary pointer', () => {
+  show();
+  type('sol6');
+  hover('[data-model-id="' + alias.id + '"]', 5);
+  key('End');
+  expect(active()).toBe(exact.id);
+  hover('[data-model-id="' + alias.id + '"]', 5);
+  expect(active()).toBe(exact.id);
+  expect(key('f', { ctrlKey: true }).defaultPrevented).toBe(true);
+  expect(star).toHaveBeenCalledExactlyOnceWith(exact.id);
+  show({ favouriteIds: [exact.id] });
+  expect(active()).toBe(exact.id);
+  expect(document.getElementById(search().getAttribute('aria-activedescendant')!)?.dataset.modelId).toBe(exact.id);
+  key('PageDown');
+  expect(active()).toBe(alias.id);
+  key('PageUp');
+  expect(active()).toBe(exact.id);
+  expect(scroll).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
+  expect(select).not.toHaveBeenCalled();
+  key('Escape');
+  expect(dismiss).toHaveBeenCalledOnce();
+});
+
+it('requires a fresh highlighted choice after removal or reassignment while filtering', () => {
+  show();
+  type('sol6');
+  key('End');
+  expect(active()).toBe(exact.id);
+  show({ models: [alias, { ...exact, provider: 'another' }] });
+  expect(active()).toBeUndefined();
+  expect(search().getAttribute('aria-activedescendant')).toBeNull();
+  expect(details().textContent).toContain('Choose another result');
+  key('Enter');
+  expect(select).not.toHaveBeenCalled();
+  key('ArrowUp');
+  expect(details().textContent).toContain('Another');
+  show({ models: [alias] });
+  key('Enter');
+  expect(select).not.toHaveBeenCalled();
+  key('ArrowDown');
+  key('Enter');
+  expect(select).toHaveBeenCalledExactlyOnceWith(alias.id);
+});
+
+it('skips disabled presets, compares their real routes and restores the model search on Back', () => {
+  show();
+  type('opus46');
+  act(() => button('.model-picker-action').click());
+  expect(document.activeElement).toBe(button('[aria-label="Back to models"]'));
+  expect(host.querySelector('.preset-current')?.textContent).toContain('OpenRouter / GPT-6.3 Sol · high');
+  expect(button(slot(3)).disabled).toBe(true);
+  expect(button(slot(9)).disabled).toBe(true);
+  key('ArrowDown');
+  expect(document.activeElement).toBe(button(slot(1)));
+  expect(details().querySelector('li[aria-current]')?.textContent).toBe('Low');
+  key('ArrowDown');
+  expect(document.activeElement).toBe(button(slot(5)));
+  expect(details().querySelector('li[aria-current]')?.textContent).toBe('Max');
+  hover('[data-preset-slot="3"]', 42);
+  expect(details().textContent).toContain('Model or provider unavailable');
+  expect(details().textContent).not.toContain('Served by');
+  act(() => button(slot(3)).click());
+  expect(apply).not.toHaveBeenCalled();
+  show({ models: [alias, exact] });
+  expect(button(slot(5)).disabled).toBe(true);
+  key('End');
+  expect(document.activeElement).toBe(button(slot(1)));
+  act(() => button(slot(1)).click());
+  expect(apply).toHaveBeenCalledExactlyOnceWith(1);
+  act(() => button('[aria-label="Back to models"]').click());
+  expect(document.activeElement).toBe(search());
+  expect(search().value).toBe('opus46');
+  expect(active()).toBeUndefined();
+  expect(host.querySelector('.model-picker-empty')).not.toBeNull();
+});
+
+it('distinguishes no results from hidden or missing models without inventing plan prices', () => {
+  const plan = model({ id: 'big-pickle', provider: 'opencode', input_cost_per_mtok: 0, output_cost_per_mtok: 0,
+    reasoning_variants: [], supports_caching: false, supports_thinking: false });
+  show({ models: [plan] });
+  expect(details().textContent).not.toContain('/ 1M');
+  expect(details().textContent).not.toContain('Thinking');
+  expect(details().textContent).not.toContain('PDF');
+  expect(details().textContent).not.toContain('Reasoning effort');
+  type('unavailable unknown');
+  key('Enter');
+  expect(select).not.toHaveBeenCalled();
+  expect(host.querySelector('.model-picker-empty-title')?.textContent).toContain('No models match');
+  act(() => button('.model-picker-empty-clear').click());
+  expect(search().value).toBe('');
+  expect(document.activeElement).toBe(search());
+  show({ models: [plan], hiddenModelIds: [plan.id] });
+  expect(host.querySelector('.model-picker-empty-hint')?.textContent).toContain('All models are hidden');
+  act(() => button('.model-picker-empty-clear').click());
+  expect(manage).toHaveBeenCalledOnce();
+  const connect = vi.fn();
+  show({ models: [], onConnectProvider: connect });
+  expect(host.querySelector('.model-picker-empty-hint')?.textContent).toContain('Connect a provider');
+  act(() => button('.model-picker-empty-clear').click());
+  expect(connect).toHaveBeenCalledOnce();
+});

@@ -27,7 +27,7 @@ impl Host {
         if let Some(source) = self
             .state
             .displayed_diff()
-            .map(|menu| menu.source)
+            .map(|menu| menu.requested_source())
             .filter(|source| *source != opencode_storage::review::ReviewSource::Session)
         {
             return self.open_git_diff(ticket, source, protected);

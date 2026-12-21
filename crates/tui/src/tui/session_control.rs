@@ -1,0 +1,340 @@
+//! Full-screen terminal chat actions. The model can propose an operation.
+//! The displayed host resolves it twice, around an individual user decision.
+//! A parked host discards these requests without performing any action.
+
+use super::{excerpt_host, Background, Host, Runtime, SessionRecord, TuiOptions};
+use opencode_core::{
+    permission::PermissionAction, AgentEvent, AgentMode, Tool, ToolContext, ToolDefinition,
+    ToolError, ToolOutput,
+};
+use opencode_integrations::config::load_config;
+use opencode_storage::repository::NewSession;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+#[path = "session_control/live.rs"]
+mod live;
+
+const STALE: &str = "The chat, project or permission changed. No action was taken.";
+const PRIVATE: &str = "The proposed chat action cannot be shown safely.";
+const TITLE_LIMIT: usize = 120;
+
+fn stale() -> ToolError {
+    ToolError::InvalidInput(STALE.into())
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    Create {
+        title: String,
+    },
+    Rename {
+        session_id: Option<Uuid>,
+        title: String,
+    },
+    Prompt {
+        session_id: Uuid,
+        text: String,
+    },
+    Interrupt {
+        session_id: Uuid,
+    },
+}
+
+#[derive(PartialEq)]
+struct Review {
+    job: u64,
+    owner_created_at: i64,
+    action: Action,
+    target: Option<SessionRecord>,
+    work: Option<live::Work>,
+    resource: String,
+    description: String,
+}
+
+pub(super) struct Request {
+    ctx: ToolContext,
+    step: Step,
+}
+
+enum Step {
+    Prepare(Action, oneshot::Sender<Result<Review, ToolError>>),
+    Apply(Box<Review>, oneshot::Sender<Result<ToolOutput, ToolError>>),
+}
+
+impl Request {
+    pub(super) fn handle(self, host: &mut Host) {
+        match self.step {
+            Step::Prepare(action, tx) => {
+                if !tx.is_closed() {
+                    let _ = tx.send(prepare(host, &self.ctx, action));
+                }
+            }
+            Step::Apply(review, tx) => {
+                if !tx.is_closed() {
+                    let _ = tx.send(apply(host, &self.ctx, *review));
+                }
+            }
+        }
+    }
+}
+
+struct SessionTool(mpsc::UnboundedSender<Background>);
+
+pub(super) fn attach(
+    runtime: &mut Runtime,
+    options: &TuiOptions,
+    tx: &mpsc::UnboundedSender<Background>,
+) {
+    runtime.terminal_session_tool = None;
+    if options.mini_replay.is_none()
+        && !options.mini_scrollback
+        && runtime.loaded.config.terminal_session_control
+    {
+        runtime.terminal_session_tool = Some(Arc::new(SessionTool(tx.clone())));
+    }
+}
+
+impl SessionTool {
+    async fn exchange<T>(
+        &self,
+        ctx: &ToolContext,
+        step: impl FnOnce(oneshot::Sender<Result<T, ToolError>>) -> Step,
+    ) -> Result<T, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .send(Background::SessionControl(Box::new(Request {
+                ctx: ctx.clone(),
+                step: step(tx),
+            })))
+            .map_err(|_| stale())?;
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+            result = rx => result.map_err(|_|stale())?,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for SessionTool {
+    fn name(&self) -> &str {
+        "session_control"
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(self.name(),
+            "Only when the user asks, propose an action on a primary chat in this project. Create makes an empty Build chat. Create and rename require a title. Omit session_id only to rename this chat or create one. Prompt steers another live tab with text and does not collect its reply. Interrupt stops the reviewed tab's current turn, workers and active background commands. Both require its exact session_id. Each action requires individual approval. Never include credentials.",
+            json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
+                "action":{"type":"string","enum":["create","rename","prompt","interrupt"]},
+                "session_id":{"type":"string","format":"uuid"},
+                "title":{"type":"string","minLength":1,"maxLength":TITLE_LIMIT},
+                "text":{"type":"string","minLength":1,"maxLength":live::MAX_TEXT}
+            }}))
+    }
+
+    fn permission_action(&self) -> Option<PermissionAction> {
+        Some(PermissionAction::Subagent)
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        ctx.ensure_writable()?;
+        // Never echo free-form input (including an invalid session ID) into the transcript.
+        let action: Action = serde_json::from_value(args).map_err(|_| ToolError::InvalidArguments(
+            "Invalid arguments: use a short title for create or rename, session_id and text for prompt, or session_id for interrupt.".into()))?;
+        let review = self
+            .exchange(ctx, |reply| Step::Prepare(action, reply))
+            .await?;
+        ctx.check_permission_with_description(
+            PermissionAction::Subagent,
+            review.resource.clone(),
+            Some(review.description.clone()),
+        )
+        .await?;
+        self.exchange(ctx, |reply| Step::Apply(Box::new(review), reply))
+            .await
+    }
+}
+
+fn safe_text(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= max
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(c,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' |
+            '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+}
+
+fn primary(runtime: &Runtime, id: Uuid) -> Result<SessionRecord, ToolError> {
+    let repo = &runtime.repository;
+    let row = repo
+        .get_session(id)
+        .map_err(|_| stale())?
+        .ok_or_else(stale)?;
+    if row.parent_id.is_some()
+        || row.workspace_path != runtime.workspace_key
+        || repo
+            .unarchived_session_owners(&[id], false)
+            .map_err(|_| stale())?
+            .is_empty()
+    {
+        return Err(stale());
+    }
+    Ok(row)
+}
+
+fn prepare(host: &Host, ctx: &ToolContext, action: Action) -> Result<Review, ToolError> {
+    let runtime = &host.runtime;
+    let job = host.active_job.ok_or_else(stale)?;
+    let runner = host.active_parent(ctx.session_id).ok_or_else(stale)?;
+    if host.state.live_tab_job != Some(job)
+        || host.options.mini_replay.is_some()
+        || host.options.mini_scrollback
+        || host.quitting
+        || runner.is_cancelled()
+        || ctx.cancel.is_cancelled()
+        || ctx.agent_mode != AgentMode::Build
+        || runner.mode() != AgentMode::Build
+        || !Arc::ptr_eq(
+            &ctx.permission_requester,
+            &runner.config().permission_requester,
+        )
+        || ctx.workspace_root != runtime.workspace_root
+        || !runtime.loaded.config.terminal_session_control
+        || !load_config(&runtime.loaded.paths).is_ok_and(|cfg| {
+            cfg.terminal_session_control && cfg.permissions == runtime.loaded.config.permissions
+        })
+    {
+        return Err(stale());
+    }
+    let owner = primary(runtime, ctx.session_id)?;
+    if !host.tab_owner_matches(&owner)
+        || !host
+            .state
+            .tabs
+            .find(owner.id)
+            .is_some_and(|tab| tab.owns(&owner))
+    {
+        return Err(stale());
+    }
+    let protected =
+        excerpt_host::reference_protection(runtime, &host.secret_store).map_err(|_| stale())?;
+    let safe = |s: &str, limit| safe_text(s, limit) && !protected.contains(s);
+    let workspace = &runtime.workspace_key;
+    if !safe(workspace, 4096) {
+        return Err(ToolError::InvalidInput(PRIVATE.into()));
+    }
+    let title = match &action {
+        Action::Create { title } | Action::Rename { title, .. } if safe(title, TITLE_LIMIT) => {
+            title
+        }
+        Action::Create { .. } | Action::Rename { .. } => {
+            return Err(ToolError::InvalidInput(PRIVATE.into()))
+        }
+        Action::Prompt { session_id, text } => {
+            return live::review(host, &owner, job, *session_id, Some(text), &protected)
+        }
+        Action::Interrupt { session_id } => {
+            return live::review(host, &owner, job, *session_id, None, &protected)
+        }
+    };
+    let (target, resource, details) = match &action {
+        Action::Create { .. } => {
+            if !safe(&runtime.model.id, 256) {
+                return Err(stale());
+            }
+            (
+                None,
+                "session://create".into(),
+                format!(
+                    "Create an empty Build chat. No prompt will be sent.\nTitle: {}\nModel: {}",
+                    json!(title),
+                    json!(runtime.model.id)
+                ),
+            )
+        }
+        Action::Rename { session_id, .. } => {
+            let id = session_id.unwrap_or(owner.id);
+            let row = primary(runtime, id)?;
+            if !row.title.is_empty() && !safe(&row.title, TITLE_LIMIT) {
+                return Err(ToolError::InvalidInput(PRIVATE.into()));
+            }
+            if row.title == *title {
+                return Err(ToolError::InvalidInput(
+                    "This chat already has that title.".into(),
+                ));
+            }
+            let details = format!(
+                "Rename chat {id}\nCurrent title: {}\nNew title: {}",
+                json!(row.title),
+                json!(title)
+            );
+            (Some(row), format!("session://rename/{id}"), details)
+        }
+        _ => return Err(stale()),
+    };
+    let description = format!("Workspace: {}\n{details}", json!(workspace));
+    if protected.contains(&description) || !runtime.can_forward_verbatim(&description) {
+        return Err(ToolError::InvalidInput(PRIVATE.into()));
+    }
+    Ok(Review {
+        job,
+        owner_created_at: owner.created_at,
+        action,
+        target,
+        work: None,
+        resource,
+        description,
+    })
+}
+
+fn apply(host: &mut Host, ctx: &ToolContext, review: Review) -> Result<ToolOutput, ToolError> {
+    if prepare(host, ctx, review.action.clone())? != review || ctx.cancel.is_cancelled() {
+        return Err(stale());
+    }
+    if let Some(work) = review.work {
+        return work.apply(host, &review.action, ctx);
+    }
+    let runtime = &host.runtime;
+    let row = match review.action {
+        Action::Create { title } => {
+            let new = NewSession::new(&runtime.workspace_key, &runtime.model.id).with_title(title);
+            runtime
+                .repository
+                .create_session(&new)
+                .map_err(|_| stale())?
+        }
+        Action::Rename { title, .. } => {
+            let row = review.target.as_ref().ok_or_else(stale)?;
+            runtime
+                .repository
+                .rename_reviewed_session(row, &title)
+                .map_err(|_| stale())?
+                .ok_or_else(stale)?
+        }
+        _ => return Err(stale()),
+    };
+    runtime.events.publish(AgentEvent::SessionUpdated {
+        session_id: row.id,
+        title: Some(row.title.clone()),
+        updated_at: row.updated_at,
+    });
+    let verb = if review.target.is_some() {
+        "Renamed"
+    } else {
+        "Created"
+    };
+    let mut output = ToolOutput::text(format!("{verb} chat {}.", row.id));
+    output.metadata = json!({"session_id":row.id});
+    Ok(output)
+}

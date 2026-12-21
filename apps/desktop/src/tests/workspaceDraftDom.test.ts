@@ -3,7 +3,8 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import type { AgentEvent, NewThreadSelection, WorkspaceSnapshot, WorktreeCreateResult, WorktreeList } from '../contract';
+import type { AgentEvent, DraftCheckout, NewThreadSelection, WorkspaceSnapshot, WorktreeCreateResult, WorktreeList } from '../contract';
+import { CHECKOUT_CHOICES_KEY, checkoutChoices, saveCheckoutChoice } from '../lib/worktreeChoice';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { ACCESS_MODE_STORAGE_KEY, loadAccessModes } from '../lib/accessMode';
 import { DRAFTS_STORAGE_KEY, loadDrafts } from '../lib/drafts';
@@ -477,6 +478,218 @@ describe('Git draft workspace commands', () => {
     await act(async () => { await vi.dynamicImportSettled(); });
     await click('#settings-tab-worktrees');
   }
+
+  describe('remembered checkout for new chats', () => {
+    const first = { repo_root: alpha, path: alpha, project_id: '1-2', checkout_id: '1-2' };
+    const second = { ...first, path: bravo, checkout_id: '3-4' };
+    const ask = () => key({ key: 'n', code: 'KeyN', ctrlKey: true }, window);
+    const save = (value = second) => saveCheckoutChoice(alpha, undefined, value);
+    const noImplicitActions = () => {
+      expectNoSideEffects();
+      for (const name of ['open_workspace', 'create_worktree', 'remove_worktree', 'move_session']) {
+        expect(calls(name)).toEqual([]);
+      }
+    };
+    function checked() {
+      const host = git();
+      host.list.mockImplementation(async () => {
+        const list = inventory();
+        for (const row of list.worktrees) row.is_current = row.path === displayed.workspace_path;
+        return list;
+      });
+      const app = bridge.invoke.getMockImplementation()!;
+      const identify = vi.fn(async (path: string) => path === alpha ? first : second);
+      const recall = vi.fn(async (target: DraftCheckout) => {
+        displayed = pending(target.path);
+        return displayed;
+      });
+      bridge.invoke.mockImplementation(async (command, args) => {
+        if (command === 'draft_checkout') return identify(args.expectedWorkspace);
+        if (command === 'restore_draft_checkout') return recall(args.target);
+        return app(command, args);
+      });
+      return { ...host, identify, recall };
+    }
+
+    it('keeps the selected Settings tab focused through narrow layout, rapid navigation and resize', async () => {
+      checked();
+      await mount();
+      await openSettings();
+      const view = container.querySelector<HTMLElement>('.settings-view')!;
+      const rail = view.querySelector('[role="tablist"]')!;
+      const tab = view.querySelector<HTMLElement>('#settings-tab-worktrees')!;
+      tab.focus();
+      const resize = async (width: number) => {
+        Object.defineProperty(view, 'clientWidth', { configurable: true, value: width });
+        await act(async () => { window.dispatchEvent(new Event('resize')); });
+      };
+      await resize(295);
+      expect(rail.getAttribute('aria-orientation')).toBe('horizontal');
+      expect(document.activeElement).toBe(tab);
+      await key({ key: 'ArrowLeft' });
+      expect(document.activeElement?.id).toBe('settings-tab-projects');
+      await key({ key: 'ArrowRight' });
+      expect(document.activeElement).toBe(tab);
+      expect(tab.getAttribute('aria-selected')).toBe('true');
+      await resize(730);
+      expect(rail.getAttribute('aria-orientation')).toBe('vertical');
+      expect(document.activeElement).toBe(tab);
+      noImplicitActions();
+    });
+
+    it('opts in explicitly, remembers linked and main choices, and returns to Current checkout', async () => {
+      const host = checked();
+      await mount();
+      await ask();
+      expect(host.identify).not.toHaveBeenCalled();
+      await openSettings();
+      const mode = () => container.querySelector('[data-checkout-preference] [aria-pressed="true"]')?.textContent;
+      expect(mode()).toBe('Current checkout');
+      await button('Last used');
+      expect(mode()).toBe('Last used');
+      expect(checkoutChoices()).toEqual([first]);
+      await click('[aria-label="Open worktree bravo"]');
+      expect(checkoutChoices()).toEqual([second]);
+      await key(location, input());
+      await act(async () => menu()!.querySelector<HTMLButtonElement>('[aria-label="Open worktree alpha"]')!.click());
+      expect(checkoutChoices()).toEqual([first]);
+      await openSettings();
+      await button('Current checkout');
+      expect(mode()).toBe('Current checkout');
+      expect(checkoutChoices()).toEqual([]);
+      expect(host.recall).not.toHaveBeenCalled();
+      expectNoSideEffects();
+    });
+
+    it('replaces a stale default with the current checkout without opening it or losing the draft', async () => {
+      save();
+      const host = checked();
+      await mount();
+      await type('Stay here');
+      await key(location, input());
+      await button('Use this checkout for new chats');
+      expect(checkoutChoices()).toEqual([first]);
+      expect(input().value).toBe('Stay here');
+      expect(menu()).toBeNull();
+      expect(host.recall).not.toHaveBeenCalled();
+      noImplicitActions();
+    });
+
+    it.each([true, false])('restores an existing checkout only on an untouched New session (main=%s)', async (main) => {
+      const from = main ? second : first;
+      const to = main ? first : second;
+      displayed = pending(from.path, { session: session(), sessions: [session()] });
+      save(to);
+      const host = checked();
+      await mount();
+      expect(host.recall).not.toHaveBeenCalled();
+      expect(await ask()).toBe(true);
+      expect(calls('begin_new_thread')).toHaveLength(1);
+      expect(calls('restore_draft_checkout')).toEqual([['restore_draft_checkout', { source: from, target: to }]]);
+      expect(displayed.workspace_path).toBe(to.path);
+      expect(input().value).toBe('');
+      expect(checkoutChoices()).toEqual([to]);
+      await ask();
+      expect(host.recall).toHaveBeenCalledTimes(1);
+      noImplicitActions();
+    });
+
+    it.each(['absent', 'prunable', 'replaced', 'refused'] as const)('falls back to the focused checkout for a %s target', async (reason) => {
+      const host = checked();
+      save();
+      await mount();
+      const list = inventory();
+      if (reason === 'absent') list.worktrees.pop();
+      if (reason === 'prunable') list.worktrees.at(-1)!.prunable = true;
+      if (reason === 'replaced') host.identify.mockResolvedValueOnce({ ...first, checkout_id: '71-8', project_id: '71-8' });
+      if (reason === 'refused') host.recall.mockRejectedValueOnce(new Error('changed'));
+      host.list.mockResolvedValueOnce(list);
+      await ask();
+      expect(host.recall).toHaveBeenCalledTimes(reason === 'refused' ? 1 : 0);
+      expect(displayed.workspace_path).toBe(alpha);
+      expect(input().disabled).toBe(false);
+      expect(checkoutChoices()).toEqual([second]);
+      noImplicitActions();
+    });
+
+    it.each(['typed', 'erased', 'escape', 'other window', 'new destination draft', 'other project'] as const)(
+      'ignores a late checkout check after %s', async (interaction) => {
+        save();
+        const host = checked();
+        await mount();
+        let finish!: (value: DraftCheckout) => void;
+        host.identify.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+        await ask();
+        expect(host.identify).toHaveBeenCalledTimes(1);
+        if (interaction === 'typed' || interaction === 'erased') await type('My new draft');
+        if (interaction === 'erased') await type('');
+        if (interaction === 'escape') await key({ key: 'Escape' });
+        if (interaction === 'other window') {
+          saveCheckoutChoice(alpha, second, first);
+          await act(async () => window.dispatchEvent(new StorageEvent('storage', { key: CHECKOUT_CHOICES_KEY })));
+        }
+        if (interaction === 'new destination draft') saveWorkspaceDrafts({ entries: [{ workspace: bravo, text: 'Mine' }] });
+        if (interaction === 'other project') await project(bravo);
+        await act(async () => finish(first));
+        expect(host.recall).not.toHaveBeenCalled();
+        expect(displayed.workspace_path).toBe(interaction === 'other project' ? bravo : alpha);
+        expect(input().value).toBe(interaction === 'typed' ? 'My new draft' : '');
+        expectNoSideEffects();
+      },
+    );
+
+    it('lets the newest New session request win when two inventories return out of order', async () => {
+      save();
+      const host = checked();
+      await mount();
+      let finish!: (value: WorktreeList) => void;
+      host.list.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+      await ask();
+      await ask();
+      expect(displayed.workspace_path).toBe(bravo);
+      await act(async () => finish(inventory()));
+      expect(host.recall).toHaveBeenCalledTimes(1);
+      expect(displayed.workspace_path).toBe(bravo);
+      noImplicitActions();
+    });
+
+    it.each([alpha, bravo])('leaves saved prompts and queued turns in %s untouched', async (workspace) => {
+      save();
+      saveWorkspaceDrafts({ entries: [{ workspace, text: 'Keep draft', queue, held: true }] });
+      const host = checked();
+      await mount();
+      await ask();
+      expect(input().value).toBe(workspace === alpha ? 'Keep draft' : '');
+      expect(host.recall).not.toHaveBeenCalled();
+      expect(draftAt(loadWorkspaceDrafts(), workspace)?.queue).toEqual(queue);
+      noImplicitActions();
+    });
+
+    it.each(['confirmed', 'failed', 'switched'] as const)('records only the confirmed first chat owner after send (%s)', async (result) => {
+      save();
+      const host = checked();
+      if (result === 'switched') {
+        // A queued command allows a project switch while admission is pending.
+        const command = { id: 'before', text: 'Send in alpha', createdAt: 1,
+          overrides: { agent: 'general', subtask: true, model: null } };
+        saveWorkspaceDrafts({ entries: [{ workspace: alpha, queue: [command], held: true }] });
+      }
+      await mount();
+      let finish!: (result: object) => void;
+      bridge.send.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+      if (result === 'switched') await click('[aria-label="Send next queued prompt"]');
+      else {
+        await type('Send in alpha');
+        await enter();
+      }
+      expect(checkoutChoices()).toEqual([second]);
+      if (result === 'switched') await project(bravo);
+      await act(async () => finish({ session_id: SESSION_ID, created_workspace: result === 'failed' ? '/elsewhere' : alpha }));
+      expect(checkoutChoices()).toEqual([result === 'confirmed' ? first : second]);
+      expect(host.recall).not.toHaveBeenCalled();
+      expect(bridge.send).toHaveBeenCalledTimes(1);
+    });
+  });
 
   it('drops the old Settings form across an external workspace switch even with the same branch names', async () => {
     displayed = pending(alpha, { session: session(), sessions: [session()] });

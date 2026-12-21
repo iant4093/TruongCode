@@ -2543,9 +2543,9 @@ function ComposerImpl({
               aria-expanded={modelPickerOpen}
               aria-label={`Model: ${modelDisplayLabel(models, modelId)}`}
               aria-keyshortcuts={ariaShortcuts?.pickModel}
-              title={modelId || 'No model selected'}
+              title={modelId ? modelDisplayLabel(models, modelId) + ' · ' + modelId : 'No model selected'}
               data-testid="composer-model-button"
-              disabled={!!selectionBlocked || selectionBusy || cancelling || modelBusy || locked || visibleModels.length === 0}
+              disabled={!!selectionBlocked || selectionBusy || cancelling || modelBusy || locked}
               onClick={onOpenModelPicker}
             >
               <Cpu className="composer-compact-icon" size={15} aria-hidden="true" />

@@ -86,7 +86,7 @@ impl Menu {
     }
 }
 
-fn unsafe_text(value: &str) -> bool {
+pub(super) fn unsafe_text(value: &str) -> bool {
     value.chars().any(|c| {
         unsafe_character(c)
             || matches!(

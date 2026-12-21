@@ -47,7 +47,7 @@ import {
 } from '../lib/worktrees';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { Badge, type BadgeTone } from './ui';
-import { Spinner } from './ui';
+import { SegmentedControl, Spinner } from './ui';
 import { WorktreeBase, useWorktreeBase } from './WorktreeBase';
 
 const BADGE_TONES: Record<string, BadgeTone> = {
@@ -60,6 +60,7 @@ const BADGE_TONES: Record<string, BadgeTone> = {
 
 export interface WorktreesPanelProps {
   worktrees: WorktreeList | null;
+  checkoutPreference?: { enabled: boolean; saving: boolean; onChange: (enabled: boolean) => void };
   loading: boolean;
   /** Load error; `Not a git repository.` is the non-Git empty state. */
   error: string | null;
@@ -262,6 +263,7 @@ function StartupRunReport({
 
 export function WorktreesPanel({
   worktrees,
+  checkoutPreference,
   loading,
   error,
   busy,
@@ -429,6 +431,28 @@ export function WorktreesPanel({
               </span>
             )}
           </div>
+
+          {checkoutPreference && (
+            <div className="card" data-checkout-preference>
+              <div className="card-body settings-worktree-startup-body">
+                <div className="settings-card-title">New chats in this project</div>
+                <p className="muted settings-card-description">
+                  Last used remembers the checkout you chose or started a chat in.
+                  Saved drafts stay in their own checkout.
+                </p>
+                <div>
+                  <SegmentedControl
+                    label="Checkout for new chats"
+                    value={checkoutPreference.enabled ? 'last' : 'current'}
+                    options={[['current', 'Current checkout'], ['last', 'Last used']]}
+                    disabled={checkoutPreference.saving || loading || !!error || switchLocked || !!busy}
+                    onChange={(value) => checkoutPreference.onChange(value === 'last')}
+                  />
+                  {checkoutPreference.saving && <Spinner />}
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="card settings-worktrees-card">
             <ul className="settings-worktree-list" aria-label="Worktrees">

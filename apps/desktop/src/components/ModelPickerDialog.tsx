@@ -6,11 +6,14 @@
 // click-away dismiss, and footer actions that jump to Settings → Models /
 // Settings → Providers. The App owns open state, focus restoration and the
 // model change (`set_model`); this component is a thin, controlled view.
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ArrowLeft, Boxes, Check, ListOrdered, Plug, Search, Star, X } from 'lucide-react';
-import { MODEL_SLOTS, type ModelPresetChoice, type ModelSlot } from '../lib/modelPresets';
-import type { ModelDto } from '../contract';
+import { incompatiblePreset, MODEL_SLOTS, type ModelPresetChoice, type ModelSlot } from '../lib/modelPresets';
+import type { ModelDto, ReasoningEffort } from '../contract';
+import { truncate } from '../lib/format';
+import { providerLabel } from '../lib/view';
+import { ModelDetails } from './ModelDetails';
 import { mediaConflict, mediaLabel, type StagedMedia } from '../lib/inputMedia';
 import {
   buildModelPicker,
@@ -32,13 +35,15 @@ function focusableIn(root: HTMLElement): HTMLElement[] {
     root.querySelectorAll<HTMLElement>(
       'input:not([disabled]), button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
     ),
-  ).filter((element) => element.getAttribute('aria-hidden') !== 'true');
+  ).filter((element) => element.tabIndex >= 0 && element.getAttribute('aria-hidden') !== 'true' &&
+    !element.matches(':disabled') && getComputedStyle(element).display !== 'none');
 }
 
 export function ModelPickerDialog({
   models,
   staged,
   currentModelId,
+  currentEffort,
   favouriteIds,
   hiddenModelIds,
   onSelect,
@@ -51,6 +56,7 @@ export function ModelPickerDialog({
   models: readonly ModelDto[];
   staged?: StagedMedia;
   currentModelId: string;
+  currentEffort?: ReasoningEffort | null;
   favouriteIds: readonly string[];
   hiddenModelIds: readonly string[];
   /** Choose a model: App calls `set_model` and closes the dialog. */
@@ -76,7 +82,9 @@ export function ModelPickerDialog({
   const [showPresets, setShowPresets] = useState(false);
   const presetBack = useRef<HTMLButtonElement>(null);
   const [query, setQuery] = useState('');
-  const [activeId, setActiveId] = useState<string | null>(currentModelId);
+  const [cursor, setCursor] = useState<Pick<ModelPickerRow, 'id' | 'provider'> | null>(null);
+  const [presetSlot, setPresetSlot] = useState<ModelSlot | null>(null);
+  const pointer = useRef<{ x: number; y: number } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -98,16 +106,24 @@ export function ModelPickerDialog({
     return map;
   }, [rows]);
 
-  // Resolve the active row by model id so starring/unstarring keeps the same
-  // model highlighted when it moves into or out of the Favourites section.
-  // `null` means "first row" (fresh query).
-  const activeIndex = useMemo(() => {
-    if (rows.length === 0) return -1;
-    if (activeId === null) return 0;
-    const found = rows.findIndex((row) => row.id === activeId);
-    return found >= 0 ? found : 0;
-  }, [rows, activeId]);
-  const activeRow = activeIndex >= 0 ? rows[activeIndex] : undefined;
+  // Freeze both parts of the cursor after the first match. A disappearing
+  // route or a provider change must never redirect Enter to another row.
+  const initial = result.query ? result.preferred : currentModelId;
+  const activeIndex = cursor
+    ? rows.findIndex((row) => row.id === cursor.id && row.provider === cursor.provider)
+    : (initial ? rowIndexById.get(initial) : undefined) ?? (rows.length ? 0 : -1);
+  const activeRow = rows[activeIndex];
+  useLayoutEffect(() => {
+    if (!cursor && activeRow) setCursor({ id: activeRow.id, provider: activeRow.provider });
+  }, [activeRow, cursor]);
+  const activeModel = activeRow && models.find((model) =>
+    model.id === activeRow.id && model.provider === activeRow.provider);
+  const currentModel = models.find((model) => model.id === currentModelId);
+  function moved(event: React.MouseEvent) {
+    if (pointer.current?.x === event.clientX && pointer.current.y === event.clientY) return false;
+    pointer.current = { x: event.clientX, y: event.clientY };
+    return true;
+  }
   const activeOptionId = activeIndex >= 0 ? optionDomId(activeIndex) : undefined;
   const countLabel = modelPickerCountLabel(result);
   const favouriteSignature = favouriteIds.join('\u0000');
@@ -127,8 +143,8 @@ export function ModelPickerDialog({
   // current model on open (the initial cursor starts on the current row).
   useEffect(() => {
     if (activeOptionId === undefined) return;
-    const element = document.getElementById(activeOptionId);
-    element?.scrollIntoView?.({ block: 'nearest' });
+    const element = listRef.current?.querySelector('#' + activeOptionId);
+    element?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [activeOptionId, query, favouriteSignature, showPresets]);
 
   useEffect(() => {
@@ -143,19 +159,21 @@ export function ModelPickerDialog({
 
   function clearSearch() {
     setQuery('');
-    setActiveId(null);
+    setCursor(null);
     inputRef.current?.focus();
   }
 
   function focusRow(index: number) {
     if (index < 0 || index >= rows.length) return;
-    setActiveId(rows[index]?.id ?? null);
+    const { id, provider } = rows[index];
+    setCursor({ id, provider });
   }
 
   function handlePanelKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
     const target = event.target as HTMLElement;
     const isInput = target === inputRef.current || target.tagName === 'INPUT';
     const onButton = target.tagName === 'BUTTON';
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
 
     if (event.key === 'Escape') {
       event.preventDefault();
@@ -187,11 +205,39 @@ export function ModelPickerDialog({
       return;
     }
 
-    if (showPresets) return;
+    if (target.closest('.model-details')) return;
     // Arrow/Home/End navigation ignores modifier chords (word/selection
     // movement inside the search field keeps normal behaviour).
     const plain =
       !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
+    if (showPresets) {
+      if (!plain || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      const buttons = Array.from(panelRef.current?.querySelectorAll<HTMLButtonElement>('.preset-use:enabled') ?? []);
+      if (!buttons.length) return;
+      event.preventDefault();
+      const index = buttons.findIndex((button) => button.closest('.preset-row')?.contains(target));
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+        : moveModelPickerIndex(index, buttons.length, event.key === 'ArrowDown' ? 1 : -1);
+      const button = buttons[next];
+      button?.focus({ preventScroll: true });
+      button?.closest('.preset-row')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      return;
+    }
+    if (event.key.toLowerCase() === 'f' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (activeRow) onToggleFavourite(activeRow.id);
+      inputRef.current?.focus();
+      return;
+    }
+    if (plain && (event.key === 'PageDown' || event.key === 'PageUp') && rows.length) {
+      event.preventDefault();
+      const height = listRef.current?.querySelector<HTMLElement>('.model-picker-row')?.offsetHeight || 44;
+      const count = Math.max(1, Math.floor((listRef.current?.clientHeight ?? 0) / height) - 1);
+      focusRow(Math.min(rows.length - 1, Math.max(0, activeIndex + (event.key === 'PageDown' ? count : -count))));
+      inputRef.current?.focus();
+      return;
+    }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       if (!plain || rows.length === 0) return;
       event.preventDefault();
@@ -210,7 +256,7 @@ export function ModelPickerDialog({
     if (event.key === 'Enter') {
       // Buttons keep their native Enter activation (close, star, footer
       // actions); Enter anywhere else selects the highlighted model.
-      if (onButton) return;
+      if (onButton || !plain) return;
       event.preventDefault();
       selectRow(activeRow);
     }
@@ -220,6 +266,19 @@ export function ModelPickerDialog({
   const noRows = rows.length === 0;
 
   if (presets && showPresets) {
+    const currentLabel = currentModel && presets.canSave
+      ? providerLabel(currentModel.provider) + ' / ' + presets.currentLabel
+      : presets.currentLabel;
+    const slots = MODEL_SLOTS.map((slot) => {
+      const item = presets.choices.find((row) => row.preset.slot === slot);
+      const reason = item && (item.disabledReason ?? incompatiblePreset(item.preset, models, hiddenModelIds));
+      return { slot, item, reason };
+    });
+    const chosen = slots.find((row) => row.slot === presetSlot) ??
+      slots.find((row) => row.item && !row.reason) ?? slots.find((row) => row.item);
+    const saved = chosen?.item?.preset;
+    const model = saved ? models.find((entry) => entry.id === saved.modelId && entry.provider === saved.provider)
+      : currentModel;
     return (
       <div className="model-picker-backdrop" onMouseDown={(e) => {
         if (e.target === e.currentTarget) onDismiss();
@@ -236,34 +295,40 @@ export function ModelPickerDialog({
               <X size={15} aria-hidden="true" />
             </button>
           </div>
-          <div className="model-picker-list">
-            <p className="preset-note">Save the current model and effort in a numbered slot.</p>
-            <p className="preset-current" title={presets.currentLabel}>{presets.currentLabel}</p>
-            {MODEL_SLOTS.map((slot) => {
-              const item = presets.choices.find((row) => row.preset.slot === slot);
-              const label = item?.label ?? 'Empty';
-              return (
-                <div className="preset-row" key={slot} data-preset-slot={slot}>
-                  <span className="preset-number">{slot}</span>
-                  <button type="button" className="preset-use" disabled={!item || !!item.disabledReason}
-                    aria-label={'Use preset ' + slot + ' · ' + label}
-                    title={item?.disabledReason ?? item?.preset.modelId}
-                    onClick={() => presets.apply(slot)}>
-                    <span>{label}</span>
-                    {item && <small>{item.disabledReason ?? item.preset.provider}</small>}
-                  </button>
-                  <kbd className="preset-shortcut">{presets.shortcut(slot)}</kbd>
-                  <button type="button" className="button button-quiet" disabled={!presets.canSave}
-                    aria-label={(item ? 'Replace preset ' : 'Save preset ') + slot}
-                    title={'Save ' + presets.currentLabel + ' in slot ' + slot}
-                    onClick={() => presets.save(slot)}>{item ? 'Replace' : 'Save'}</button>
-                  <button type="button" className="icon-button" disabled={!item}
-                    aria-label={'Clear preset ' + slot} onClick={() => presets.remove(slot)}>
-                    <X size={13} aria-hidden="true" />
-                  </button>
-                </div>
-              );
-            })}
+            <div className="model-picker-content">
+            <div className="model-picker-list">
+              <p className="preset-note">Save the current model and effort in a numbered slot.</p>
+              <p className="preset-current" title={currentLabel}>{currentLabel}</p>
+              {slots.map(({ slot, item, reason }) => {
+                const label = item?.label ?? 'Empty';
+                return (
+                  <div className="preset-row" key={slot} data-preset-slot={slot}
+                    data-active={chosen?.slot === slot || undefined}
+                    onFocusCapture={() => setPresetSlot(slot)}
+                    onMouseMove={(event) => { if (moved(event)) setPresetSlot(slot); }}>
+                    <span className="preset-number">{slot}</span>
+                    <button type="button" className="preset-use" disabled={!item || !!reason}
+                      aria-label={'Use preset ' + slot + ' · ' + label}
+                      title={reason ?? item?.preset.modelId}
+                      onClick={() => { if (item && !reason) presets.apply(slot); }}>
+                      <span>{label}</span>
+                      {item && <small>{reason ?? providerLabel(item.preset.provider)}</small>}
+                    </button>
+                    <kbd className="preset-shortcut">{presets.shortcut(slot)}</kbd>
+                    <button type="button" className="button button-quiet" disabled={!presets.canSave}
+                      aria-label={(item ? 'Replace preset ' : 'Save preset ') + slot}
+                      title={'Save ' + currentLabel + ' in slot ' + slot}
+                      onClick={() => presets.save(slot)}>{item ? 'Replace' : 'Save'}</button>
+                    <button type="button" className="icon-button" disabled={!item}
+                      aria-label={'Clear preset ' + slot} onClick={() => presets.remove(slot)}>
+                      <X size={13} aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+            <ModelDetails model={model} effort={saved ? saved.effort : currentEffort} staged={staged}
+              unavailable={chosen?.reason ?? (!model ? 'No current model available' : undefined)} />
           </div>
         </div>
       </div>
@@ -301,11 +366,12 @@ export function ModelPickerDialog({
             aria-controls={MODEL_PICKER_LIST_ID}
             aria-activedescendant={activeOptionId}
             placeholder="Search models…"
+            maxLength={512}
             value={query}
             onChange={(event) => {
               setQuery(event.target.value);
               // A new query always starts from its first match.
-              setActiveId(null);
+              setCursor(null);
             }}
             autoComplete="off"
             autoCorrect="off"
@@ -354,144 +420,158 @@ export function ModelPickerDialog({
           </span>
         </div>
 
-        <div
-          ref={listRef}
-          className="model-picker-list"
-          id={MODEL_PICKER_LIST_ID}
-          role="listbox"
-          aria-labelledby="model-picker-heading"
-          aria-label="Models"
-        >
-          {noRows ? (
-            <div className="model-picker-empty" role="status" data-testid="model-picker-empty">
-              {hasQuery ? (
-                <>
-                  <p className="model-picker-empty-title">No models match “{result.query}”</p>
-                  <p className="model-picker-empty-hint">
-                    Try a name, id or provider.
-                  </p>
-                  <button
-                    type="button"
-                    className="button model-picker-empty-clear"
-                    onClick={clearSearch}
+          <div className="model-picker-content">
+          <div
+            ref={listRef}
+            className="model-picker-list"
+            id={MODEL_PICKER_LIST_ID}
+            role="listbox"
+            aria-labelledby="model-picker-heading"
+            aria-label="Models"
+          >
+            {noRows ? (
+              <div className="model-picker-empty" role="status" data-testid="model-picker-empty">
+                {hasQuery ? (
+                  <>
+                    <p className="model-picker-empty-title">No models match “{truncate(result.query, 64)}”</p>
+                    <p className="model-picker-empty-hint">
+                      Try a model name, version or provider.
+                    </p>
+                    <button
+                      type="button"
+                      className="button model-picker-empty-clear"
+                      onClick={clearSearch}
+                    >
+                      Clear search
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <p className="model-picker-empty-title">No models available</p>
+                    <p className="model-picker-empty-hint">
+                      {models.length ? 'All models are hidden. Show one in Settings.' : 'Connect a provider to load models.'}
+                    </p>
+                    <button
+                      type="button"
+                      className="button model-picker-empty-clear"
+                      onClick={models.length ? onManageModels : onConnectProvider}
+                    >
+                      {models.length ? 'Manage models' : 'Connect provider'}
+                    </button>
+                  </>
+                )}
+              </div>
+            ) : (
+              result.groups.map((group, groupIndex) => {
+                const headingId = `model-picker-group-${groupIndex}`;
+                return (
+                  <div
+                    key={group.id}
+                    className={`model-picker-group model-picker-group--${group.kind}`}
+                    role="group"
+                    aria-labelledby={headingId}
+                    data-group={group.kind === 'favourites' ? 'favourites' : group.title}
                   >
-                    Clear search
-                  </button>
-                </>
-              ) : (
-                <>
-                  <p className="model-picker-empty-title">No models available</p>
-                  <p className="model-picker-empty-hint">
-                    No visible or connected models.
-                  </p>
-                  <button
-                    type="button"
-                    className="button model-picker-empty-clear"
-                    onClick={onManageModels}
-                  >
-                    Manage models
-                  </button>
-                </>
-              )}
-            </div>
-          ) : (
-            result.groups.map((group, groupIndex) => {
-              const headingId = `model-picker-group-${groupIndex}`;
-              return (
-                <div
-                  key={group.id}
-                  className={`model-picker-group model-picker-group--${group.kind}`}
-                  role="group"
-                  aria-labelledby={headingId}
-                  data-group={group.kind === 'favourites' ? 'favourites' : group.title}
-                >
-                  <div className="model-picker-group-title" id={headingId}>
-                    {group.kind === 'favourites' && (
-                      <Star size={11} aria-hidden="true" className="model-picker-group-star" />
-                    )}
-                    <span>{group.title}</span>
-                    <span className="model-picker-group-count">{group.models.length}</span>
+                    <div className="model-picker-group-title" id={headingId}>
+                      {group.kind === 'favourites' && (
+                        <Star size={11} aria-hidden="true" className="model-picker-group-star" />
+                      )}
+                      <span>{group.title}</span>
+                      <span className="model-picker-group-count">{group.models.length}</span>
+                    </div>
+                    {group.models.map((row) => {
+                      const index = rowIndexById.get(row.id) ?? -1;
+                      const active = index === activeIndex;
+                      const optionId = optionDomId(index);
+                      const conflict = staged ? mediaConflict(row.input_media, staged) : null;
+                      const media = mediaLabel(row.input_media);
+                      const description = conflict ? 'Incompatible files · ' + conflict : media;
+                      return (
+                        <div
+                          key={row.id}
+                          id={optionId}
+                          role="option"
+                          aria-selected={active}
+                          aria-label={`${row.name} — ${providerLabel(row.provider)} — ${row.id}${row.free ? ' — Free' : ''}${
+                            row.current ? ' — current model' : ''
+                          }${description ? ' — ' + description : ''}`}
+                          className={`model-picker-row${active ? ' is-active' : ''}${
+                            row.current ? ' is-current' : ''
+                          }`}
+                          data-model-id={row.id}
+                          title={providerLabel(row.provider) + ' / ' + row.id}
+                          onMouseMove={(event) => {
+                            if (moved(event) && !active) focusRow(index);
+                          }}
+                          onClick={() => selectRow(row)}
+                        >
+                          <span className="model-picker-row-main">
+                            <span className="model-picker-row-name">{row.name}</span>
+                            <span className="model-picker-row-id mono">
+                              {row.favourite && <span className="model-picker-provider">{providerLabel(row.provider)} · </span>}
+                              {row.id}
+                            </span>
+                            {description && <span className="model-media-label" data-conflict={!!conflict || undefined}
+                              title={conflict ? description + ' ' + media : media}>{description}</span>}
+                          </span>
+                          <span className="model-picker-row-meta">
+                            {row.free && (
+                              <span className="badge model-picker-free" data-free="true">
+                                Free
+                              </span>
+                            )}
+                            {row.contextLabel.length > 0 && (
+                              <span className="model-picker-context">{row.contextLabel} context</span>
+                            )}
+                            {row.current && (
+                              <span className="model-picker-current" data-current="true">
+                                <Check size={14} strokeWidth={2.2} aria-hidden="true" />
+                                <span className="sr-only">Current model</span>
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              className={`model-picker-star${row.favourite ? ' is-on' : ''}`}
+                              aria-pressed={row.favourite}
+                              tabIndex={active ? 0 : -1}
+                              aria-keyshortcuts={active ? 'Control+F Meta+F' : undefined}
+                              aria-label={
+                                row.favourite
+                                  ? `Remove ${row.name} from favourites`
+                                  : `Add ${row.name} to favourites`
+                              }
+                              title={
+                                row.favourite
+                                  ? 'Remove from favourites'
+                                  : 'Add to favourites'
+                              }
+                              data-favourite-for={row.id}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                focusRow(index);
+                                onToggleFavourite(row.id);
+                                inputRef.current?.focus({ preventScroll: true });
+                              }}
+                            >
+                              <Star
+                                size={14}
+                                fill={row.favourite ? 'currentColor' : 'none'}
+                                aria-hidden="true"
+                              />
+                            </button>
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
-                  {group.models.map((row) => {
-                    const index = rowIndexById.get(row.id) ?? -1;
-                    const active = index === activeIndex;
-                    const optionId = optionDomId(index);
-                    const conflict = staged ? mediaConflict(row.input_media, staged) : null;
-                    const media = mediaLabel(row.input_media);
-                    const description = conflict ? 'Incompatible files · ' + conflict : media;
-                    return (
-                      <div
-                        key={row.id}
-                        id={optionId}
-                        role="option"
-                        aria-selected={active}
-                        aria-label={`${row.name} — ${row.id}${row.free ? ' — Free' : ''}${
-                          row.current ? ' — current model' : ''
-                        }${description ? ' — ' + description : ''}`}
-                        className={`model-picker-row${active ? ' is-active' : ''}${
-                          row.current ? ' is-current' : ''
-                        }`}
-                        data-model-id={row.id}
-                        onMouseMove={() => {
-                          if (activeId !== row.id) setActiveId(row.id);
-                        }}
-                        onClick={() => selectRow(row)}
-                      >
-                        <span className="model-picker-row-main">
-                          <span className="model-picker-row-name">{row.name}</span>
-                          <span className="model-picker-row-id mono">{row.id}</span>
-                          {description && <span className="model-media-label" data-conflict={!!conflict || undefined}
-                            title={conflict ? description + ' ' + media : media}>{description}</span>}
-                        </span>
-                        <span className="model-picker-row-meta">
-                          {row.free && (
-                            <span className="badge model-picker-free" data-free="true">
-                              Free
-                            </span>
-                          )}
-                          {row.contextLabel.length > 0 && (
-                            <span className="model-picker-context">{row.contextLabel} context</span>
-                          )}
-                          {row.current && (
-                            <span className="model-picker-current" data-current="true">
-                              <Check size={14} strokeWidth={2.2} aria-hidden="true" />
-                              <span className="sr-only">Current model</span>
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            className={`model-picker-star${row.favourite ? ' is-on' : ''}`}
-                            aria-pressed={row.favourite}
-                            aria-label={
-                              row.favourite
-                                ? `Remove ${row.name} from favourites`
-                                : `Add ${row.name} to favourites`
-                            }
-                            title={
-                              row.favourite
-                                ? 'Remove from favourites'
-                                : 'Add to favourites'
-                            }
-                            data-favourite-for={row.id}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              onToggleFavourite(row.id);
-                            }}
-                          >
-                            <Star
-                              size={14}
-                              fill={row.favourite ? 'currentColor' : 'none'}
-                              aria-hidden="true"
-                            />
-                          </button>
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              );
-            })
-          )}
+                );
+              })
+            )}
+          </div>
+
+          {!noRows && <ModelDetails model={activeModel} staged={staged}
+            effort={activeRow?.current ? currentEffort : undefined}
+            unavailable={activeRow ? undefined : 'This model changed. Choose another result.'} />}
         </div>
 
         <div className="model-picker-footer">

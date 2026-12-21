@@ -53,14 +53,24 @@ async fn key(host: &mut Host, ch: char) {
 }
 
 fn screen(host: &mut Host) -> String {
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
+    screen_at(host, 120, 24)
+}
+
+fn screen_at(host: &mut Host, width: u16, height: u16) -> String {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
     terminal
         .draw(|frame| render::draw_interactive(frame, &mut host.state))
         .unwrap();
     // Skip continuation cells occupied by a preceding wide glyph, preserving
     // the actual row breaks for assertions about split layout.
     let mut out = String::new();
-    for row in terminal.backend().buffer().content().chunks(120) {
+    for row in terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(usize::from(width))
+    {
         let mut skip = 0;
         for cell in row {
             if skip != 0 {
@@ -660,6 +670,265 @@ async fn continuous_diff_filters_neighboring_files_and_yields_to_a_permission_re
         .answered
         .is_none());
     assert!(host.bg_rx.try_recv().is_err());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+fn text_location(screen: &str, needle: &str) -> (u16, u16) {
+    screen
+        .lines()
+        .enumerate()
+        .find_map(|(row, text)| {
+            let (before, _) = text.split_once(needle)?;
+            Some((ratatui::text::Span::raw(before).width() as u16, row as u16))
+        })
+        .unwrap_or_else(|| panic!("Missing {needle:?} in {screen}"))
+}
+
+async fn file_pointer(
+    host: &mut Host,
+    kind: crossterm::event::MouseEventKind,
+    (column, row): (u16, u16),
+) -> bool {
+    host.handle_terminal_event(Event::Mouse(crossterm::event::MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn file_navigation_uses_painted_tree_and_header_hits_and_confirms_each_review_mark() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let left = MouseEventKind::Down(MouseButton::Left);
+    let right = MouseEventKind::Down(MouseButton::Right);
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    change(&mut host, "apply_patch", PATCH);
+    submit_draft(&mut host, "/diff").await;
+    let text = screen(&mut host);
+    let empty = text_location(&text, "[ ] empty.txt");
+    let removed = text_location(&text, "[ ] removed.txt");
+    assert!(!file_pointer(&mut host, left, text_location(&text, "old value")).await);
+    assert!(!file_pointer(&mut host, left, (2, 19)).await);
+    assert!(file_pointer(&mut host, left, empty).await);
+    assert_eq!(panel(&host).selected, 1);
+    assert!(!file_pointer(&mut host, right, removed).await);
+    assert!(screen(&mut host).contains("Empty file"));
+    assert!(file_pointer(&mut host, right, removed).await);
+    assert_eq!(panel(&host).confirm, Some(2));
+    let menu = screen(&mut host);
+    let mark = text_location(&menu, "Mark reviewed");
+    assert!(menu.contains("retired"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(panel(&host).confirm.is_none() && !panel(&host).files[2].reviewed);
+    assert!(!file_pointer(&mut host, left, mark).await);
+    screen(&mut host);
+    assert!(file_pointer(&mut host, right, removed).await);
+    assert!(file_pointer(&mut host, left, mark).await);
+    assert!(!panel(&host).files[2].reviewed);
+    screen(&mut host);
+    assert!(file_pointer(&mut host, right, removed).await);
+    let mark = text_location(&screen(&mut host), "Mark reviewed");
+    assert!(file_pointer(&mut host, left, mark).await);
+    assert!(panel(&host).files[2].reviewed);
+    assert!(!file_pointer(&mut host, left, mark).await);
+    screen(&mut host);
+    key(&mut host, 'M').await;
+    assert!(screen(&mut host).contains("Mark incomplete"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(!panel(&host).files[2].reviewed);
+    key(&mut host, 's').await;
+    key(&mut host, 'b').await;
+    let all = screen(&mut host);
+    let first = text_location(&all, "1/3 [ ] apply_patch");
+    assert!(file_pointer(&mut host, left, first).await);
+    assert_eq!(panel(&host).selected, 0);
+    let second = text_location(&screen(&mut host), "2/3 [ ] apply_patch");
+    assert!(file_pointer(&mut host, left, second).await);
+    assert_eq!(panel(&host).selected, 1);
+    assert!(host.bg_rx.try_recv().is_err());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn file_navigation_disambiguates_shared_names_and_filters_only_the_current_review() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let left = MouseEventKind::Down(MouseButton::Left);
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    for i in 0..32 {
+        change(
+            &mut host,
+            "edit",
+            &EDIT.replace("file.rs", &format!("area{i:02}/src/lib.rs")),
+        );
+    }
+    host.state.composer.set_text("keep unfinished comment");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    let [Effect::Diff(id)] = host.state.request_diff(false)[..] else {
+        panic!("ticket")
+    };
+    host.open_diff(id);
+    let text = screen(&mut host);
+    for label in ["[ ] area31/src/lib.rs", "[ ] area30/src/lib.rs", "/ Find"] {
+        assert!(text.contains(label), "{text}");
+    }
+    key(&mut host, '/').await;
+    let list = screen(&mut host);
+    let obsolete = text_location(&list, "area30/src/lib.rs");
+    assert!(list.contains("32/32"));
+    host_key_plain(&mut host, KeyCode::End).await;
+    assert!(!file_pointer(&mut host, left, obsolete).await);
+    assert!(screen(&mut host).contains("area00/src/lib.rs"));
+    host.handle_terminal_event(Event::Paste("area05 LIB".into()))
+        .await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(panel(&host).filter.is_some());
+    let filtered = screen(&mut host);
+    assert!(
+        filtered.contains("1/32")
+            && filtered.contains("area05/src/lib.rs")
+            && !filtered.contains("area04/"),
+        "{filtered}"
+    );
+    host.handle_terminal_event(Event::Paste("unsafe\nquery".into()))
+        .await;
+    assert!(!screen(&mut host).contains("unsafe"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(panel(&host).current().unwrap().path, "area05/src/lib.rs");
+    key(&mut host, '/').await;
+    key(&mut host, 'q').await;
+    assert!(screen(&mut host).contains("No matching files"));
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    let reset = screen(&mut host);
+    assert!(reset.contains("32/32"));
+    let chosen = text_location(&reset, "area27/src/lib.rs");
+    assert!(file_pointer(&mut host, left, chosen).await);
+    assert_eq!(panel(&host).current().unwrap().path, "area27/src/lib.rs");
+    key(&mut host, '/').await;
+    key(&mut host, 'x').await;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(panel(&host).filter.is_none());
+    assert_eq!(panel(&host).current().unwrap().path, "area27/src/lib.rs");
+    key(&mut host, 'q').await;
+    assert_eq!(host.state.composer.text(), "keep unfinished comment");
+    assert_eq!(host.state.composer.cursor(), cursor);
+    assert!(host.bg_rx.try_recv().is_err());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn file_navigation_rejects_stale_resized_hidden_and_obscured_targets() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let right = MouseEventKind::Down(MouseButton::Right);
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    change(&mut host, "edit", &EDIT.replace("+after", "+tui-test-key"));
+    change(&mut host, "apply_patch", PATCH);
+    submit_draft(&mut host, "/diff").await;
+    let text = screen(&mut host);
+    let hidden = text_location(&text, "[!] file.rs");
+    let other = text_location(&text, "[ ] removed.txt");
+    assert!(file_pointer(&mut host, right, hidden).await);
+    assert!(panel(&host).confirm.is_none() && !panel(&host).files[3].reviewed);
+    screen(&mut host);
+    host.state.view.mouse_capture = false;
+    assert!(!file_pointer(&mut host, right, other).await);
+    host.state.view.mouse_capture = true;
+    assert!(!file_pointer(&mut host, right, other).await);
+    screen(&mut host);
+    file_pointer(&mut host, MouseEventKind::ScrollDown, other).await;
+    assert!(!file_pointer(&mut host, right, other).await);
+    assert_eq!(panel(&host).selected, 0);
+    screen(&mut host);
+    host.handle_terminal_event(Event::Resize(69, 15)).await;
+    assert!(!file_pointer(&mut host, right, other).await);
+    fork_picker::draw(&mut host, 69, 15);
+    assert!(!file_pointer(&mut host, right, other).await);
+    screen(&mut host);
+    key(&mut host, '?').await;
+    screen(&mut host);
+    assert!(!file_pointer(&mut host, right, other).await);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    screen(&mut host);
+    key(&mut host, 'd').await;
+    screen(&mut host);
+    assert!(!file_pointer(&mut host, right, other).await);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    screen(&mut host);
+    assert!(file_pointer(&mut host, right, other).await);
+    let mark = text_location(&screen(&mut host), "Mark reviewed");
+    host.handle_terminal_event(Event::Resize(90, 21)).await;
+    assert!(!file_pointer(&mut host, MouseEventKind::Down(MouseButton::Left), mark).await);
+    assert!(!panel(&host).files[2].reviewed);
+    screen(&mut host);
+    let id = host.session_id;
+    host.session_id = Uuid::new_v4();
+    assert!(!file_pointer(&mut host, right, other).await);
+    host.session_id = id;
+    assert!(!file_pointer(&mut host, right, other).await);
+    screen(&mut host);
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: host.session_id,
+        action: PermissionAction::Read,
+        target: "waiting".into(),
+        description: None,
+    });
+    assert!(!file_pointer(&mut host, right, other).await);
+    assert!(host
+        .state
+        .pending_permission
+        .as_ref()
+        .unwrap()
+        .answered
+        .is_none());
+    assert!(host.bg_rx.try_recv().is_err());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn file_navigation_cannot_mark_a_truncated_path_or_log_a_private_filter() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    change(
+        &mut host,
+        "edit",
+        &EDIT.replace("file.rs", "some/really/long/folder/name/a-file.rs"),
+    );
+    submit_draft(&mut host, "/diff").await;
+    fork_picker::draw(&mut host, 27, 10);
+    host_key(&mut host, KeyCode::Char('m'), KeyModifiers::SHIFT).await;
+    assert!(fork_picker::draw(&mut host, 27, 10).contains("Widen to review"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(!panel(&host).files[0].reviewed);
+    key(&mut host, '/').await;
+    host.handle_terminal_event(Event::Paste("private-filter-".repeat(7) + "終わり"))
+        .await;
+    let filtered = screen_at(&mut host, 30, 10);
+    assert!(
+        filtered.contains("…") && filtered.contains("終わり"),
+        "{filtered}"
+    );
+    let before = panel(&host).filter.as_ref().unwrap().query.clone();
+    host.handle_terminal_event(Event::Paste("x".repeat(129)))
+        .await;
+    assert_eq!(panel(&host).filter.as_ref().unwrap().query, before);
+    assert!(!format!("{:?}", host.state.overlay).contains("private-filter"));
+    host_key_plain(&mut host, KeyCode::F(7)).await;
+    assert!(host.state.overlay.is_none() && host.state.view.hide_tool_details);
+    assert!(host.state.composer.history().is_empty());
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }

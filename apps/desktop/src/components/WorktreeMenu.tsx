@@ -52,6 +52,7 @@ export function WorktreeMenu({
   startupConfigured,
   onRefresh,
   onOpen,
+  onRememberCurrent,
   onCreate,
   onClose,
 }: {
@@ -72,6 +73,7 @@ export function WorktreeMenu({
   startupConfigured: boolean;
   onRefresh: () => void;
   onOpen: (path: string) => void;
+  onRememberCurrent?: () => void;
   onCreate: (name: string, base: string) => Promise<boolean>;
   onClose: () => void;
 }) {
@@ -361,6 +363,13 @@ export function WorktreeMenu({
               );
             })}
           </div>
+
+          {onRememberCurrent && (
+            <button type="button" className="button button-quiet worktree-menu-remember"
+              disabled={loading || switchLocked || !!busy} onClick={onRememberCurrent}>
+              Use this checkout for new chats
+            </button>
+          )}
 
           <div className="project-menu-separator" role="separator" />
 

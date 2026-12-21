@@ -36515,4 +36515,5 @@ mod settings_window;
 mod stats;
 mod worker_activity;
 mod worker_guards;
+mod worktree_draft;
 mod worktree_removal;
