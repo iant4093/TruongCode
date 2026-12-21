@@ -15,6 +15,8 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+#[path = "session_control/idle.rs"]
+mod idle;
 #[path = "session_control/live.rs"]
 mod live;
 
@@ -46,12 +48,21 @@ enum Action {
 }
 
 #[derive(PartialEq)]
+enum Dispatch {
+    Metadata,
+    Live(live::Work),
+    Idle(idle::Start),
+}
+
+type Reply = oneshot::Sender<Result<ToolOutput, ToolError>>;
+
+#[derive(PartialEq)]
 struct Review {
     job: u64,
     owner_created_at: i64,
     action: Action,
     target: Option<SessionRecord>,
-    work: Option<live::Work>,
+    dispatch: Dispatch,
     resource: String,
     description: String,
 }
@@ -63,7 +74,7 @@ pub(super) struct Request {
 
 enum Step {
     Prepare(Action, oneshot::Sender<Result<Review, ToolError>>),
-    Apply(Box<Review>, oneshot::Sender<Result<ToolOutput, ToolError>>),
+    Apply(Box<Review>, Reply),
 }
 
 impl Request {
@@ -76,7 +87,7 @@ impl Request {
             }
             Step::Apply(review, tx) => {
                 if !tx.is_closed() {
-                    let _ = tx.send(apply(host, &self.ctx, *review));
+                    apply(host, &self.ctx, *review, tx);
                 }
             }
         }
@@ -131,7 +142,7 @@ impl Tool for SessionTool {
 
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(self.name(),
-            "Only when the user asks, propose an action on a primary chat in this project. Create makes an empty Build chat. Create and rename require a title. Omit session_id only to rename this chat or create one. Prompt steers another live tab with text and does not collect its reply. Interrupt stops the reviewed tab's current turn, workers and active background commands. Both require its exact session_id. Each action requires individual approval. Never include credentials.",
+            "Only when the user asks, propose an action on a primary chat in this project. Create makes an empty Build chat. Create and rename require a title. Omit session_id only to rename this chat or create one. Prompt forwards text to another open tab without collecting its reply. It steers a live turn or starts a new billed turn in an idle tab. Interrupt stops the reviewed tab's current turn, workers and active background commands. Both require its exact session_id. Each action requires individual approval. Never include credentials.",
             json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
                 "action":{"type":"string","enum":["create","rename","prompt","interrupt"]},
                 "session_id":{"type":"string","format":"uuid"},
@@ -292,21 +303,36 @@ fn prepare(host: &Host, ctx: &ToolContext, action: Action) -> Result<Review, Too
         owner_created_at: owner.created_at,
         action,
         target,
-        work: None,
+        dispatch: Dispatch::Metadata,
         resource,
         description,
     })
 }
 
-fn apply(host: &mut Host, ctx: &ToolContext, review: Review) -> Result<ToolOutput, ToolError> {
-    if prepare(host, ctx, review.action.clone())? != review || ctx.cancel.is_cancelled() {
-        return Err(stale());
+fn apply(host: &mut Host, ctx: &ToolContext, review: Review, reply: Reply) {
+    if ctx.cancel.is_cancelled()
+        || !prepare(host, ctx, review.action.clone()).is_ok_and(|current| current == review)
+    {
+        let _ = reply.send(Err(stale()));
+        return;
     }
-    if let Some(work) = review.work {
-        return work.apply(host, &review.action, ctx);
-    }
+    let result = match review.dispatch {
+        Dispatch::Live(work) => work.apply(host, &review.action, ctx),
+        Dispatch::Idle(start) => {
+            return start.launch(host, ctx, review.action, review.target, reply)
+        }
+        Dispatch::Metadata => metadata(host, review.action, review.target),
+    };
+    let _ = reply.send(result);
+}
+
+fn metadata(
+    host: &mut Host,
+    action: Action,
+    target: Option<SessionRecord>,
+) -> Result<ToolOutput, ToolError> {
     let runtime = &host.runtime;
-    let row = match review.action {
+    let row = match action {
         Action::Create { title } => {
             let new = NewSession::new(&runtime.workspace_key, &runtime.model.id).with_title(title);
             runtime
@@ -315,7 +341,7 @@ fn apply(host: &mut Host, ctx: &ToolContext, review: Review) -> Result<ToolOutpu
                 .map_err(|_| stale())?
         }
         Action::Rename { title, .. } => {
-            let row = review.target.as_ref().ok_or_else(stale)?;
+            let row = target.as_ref().ok_or_else(stale)?;
             runtime
                 .repository
                 .rename_reviewed_session(row, &title)
@@ -329,7 +355,7 @@ fn apply(host: &mut Host, ctx: &ToolContext, review: Review) -> Result<ToolOutpu
         title: Some(row.title.clone()),
         updated_at: row.updated_at,
     });
-    let verb = if review.target.is_some() {
+    let verb = if target.is_some() {
         "Renamed"
     } else {
         "Created"

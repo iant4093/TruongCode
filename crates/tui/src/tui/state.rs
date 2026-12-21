@@ -664,6 +664,7 @@ mod edit;
 #[path = "jobs.rs"]
 pub(super) mod jobs;
 mod marks;
+mod permission;
 #[path = "pins.rs"]
 pub(super) mod pins;
 mod recall;
@@ -1474,6 +1475,7 @@ pub struct AppState {
     /// Permission modal currently shown.
     pub pending_permission: Option<PermissionModal>,
     pub(super) permission_view: Option<PermissionViewport>,
+    permission_layout: Option<permission::Layout>,
     /// Permission requests queued behind the modal (engine is FIFO; normally empty).
     pub permission_backlog: VecDeque<PermissionRequest>,
     /// T101: active ask-user question form, if the model is waiting for an answer.
@@ -1631,6 +1633,7 @@ impl AppState {
             overlay: Overlay::None,
             pending_permission: None,
             permission_view: None,
+            permission_layout: None,
             permission_backlog: VecDeque::new(),
             pending_question: None,
             question_backlog: VecDeque::new(),
@@ -1867,6 +1870,7 @@ impl AppState {
         self.selected_tool = None;
         self.overlay = Overlay::None;
         self.pending_permission = None;
+        self.bind_permission();
         self.permission_backlog.clear();
         self.pending_question = None;
         self.question_backlog.clear();
@@ -2129,7 +2133,7 @@ impl AppState {
                 }
             }
             // A desktop-originated send must never adopt a different local tab.
-            AgentEvent::SessionHandoff { .. } | AgentEvent::ExternalPrompt { .. } => {}
+            AgentEvent::SessionHandoff { .. } => {}
             AgentEvent::SessionUpdated {
                 session_id,
                 title,
@@ -2367,8 +2371,19 @@ impl AppState {
                 };
                 self.push_notice(kind, text);
             }
-            // Accepted steers are displayed only when actually persisted
-            // at the next step boundary, including those sent with Ctrl+S.
+            // Display forwarded prompts and steers only when persisted.
+            // Neither belongs in the user's draft or recall list.
+            AgentEvent::ExternalPrompt {
+                text,
+                workspace_path,
+                ..
+            } if self.busy
+                && *workspace_path == opencode_core::normalize_path(&self.workspace_root) =>
+            {
+                self.transcript
+                    .push(TranscriptEntry::User { text: text.clone() });
+            }
+            AgentEvent::ExternalPrompt { .. } => {}
             AgentEvent::SteerInjected { text, .. } => {
                 self.transcript
                     .push(TranscriptEntry::User { text: text.clone() });
@@ -2470,12 +2485,14 @@ impl AppState {
 
     fn promote_permission_backlog(&mut self) {
         if self.pending_permission.is_none() {
-            if let Some(next) = self.permission_backlog.pop_front() {
-                self.pending_permission = Some(PermissionModal {
-                    request: next,
-                    answered: None,
-                });
-            }
+            self.pending_permission =
+                self.permission_backlog
+                    .pop_front()
+                    .map(|request| PermissionModal {
+                        request,
+                        answered: None,
+                    });
+            self.bind_permission();
         }
     }
 
@@ -3592,6 +3609,7 @@ impl AppState {
                 request,
                 answered: None,
             });
+            self.bind_permission();
         } else {
             self.permission_backlog.push_back(request);
         }
@@ -3600,6 +3618,7 @@ impl AppState {
     /// T101: open an announced ask-user form (or queue it behind the active
     /// one). Called by the host when the broker emits `QuestionEvent::Asked`.
     pub fn present_question(&mut self, pending: PendingQuestion) {
+        self.invalidate_permission_frame();
         self.interrupt_review();
         if self.pending_question.is_none() {
             self.pending_question = Some(QuestionModal::open(pending));
@@ -3670,6 +3689,7 @@ impl AppState {
     /// active one). Called by the host when the broker emits
     /// `SecretRequestEvent::Requested`.
     pub fn present_secret_request(&mut self, pending: PendingSecretRequest) {
+        self.invalidate_permission_frame();
         self.interrupt_review();
         if self.pending_secret.is_none() {
             self.pending_secret = Some(SecretModal::open(pending));

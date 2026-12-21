@@ -125,6 +125,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
 }
 
 fn draw_chat(frame: &mut Frame, state: &mut AppState) {
+    state.prepare_permission_frame();
     // A very small viewport falls back to a borderless prompt at full width.
     let area = frame.area();
     let borderless = area.width < 4
@@ -233,6 +234,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
                 && state.pending_secret.is_none(),
         );
     }
+    let bounds = permission_bounds(frame.area(), state.permission_fullscreen());
     if let Overlay::Excerpt(review) = &mut state.overlay {
         let clear = state.pending_question.is_none() && state.pending_secret.is_none();
         excerpt::prepare(
@@ -245,7 +247,6 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
             .as_ref()
             .filter(|modal| {
                 let area = frame.area();
-                let width = area.width.saturating_sub(6).clamp(40, 82).min(area.width);
                 clear
                     && matches!(review.phase, super::excerpt::Phase::Reading)
                     && modal.request.action == PermissionAction::Read
@@ -256,12 +257,12 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
                     && permission_content(
                         &modal.request,
                         None,
-                        usize::from(width.saturating_sub(2)),
+                        usize::from(bounds.width.saturating_sub(2)),
                         false,
                         &Theme::default(),
                     )
                     .len()
-                        <= usize::from(area.height.saturating_sub(4))
+                        <= usize::from(bounds.height.saturating_sub(2))
             })
             .map(|modal| modal.request.id);
     }
@@ -370,6 +371,20 @@ fn draw_frame(
     }
     frame.render_widget(Block::new().style(theme.base()), area);
 
+    if let Some(modal) = state.pending_permission.as_ref().filter(|_| {
+        state.permission_fullscreen()
+            && state.pending_question.is_none()
+            && state.pending_secret.is_none()
+    }) {
+        // Do not paint the transcript, drafts or thumbnails behind this view.
+        return (
+            None,
+            ModalLayout {
+                permission: render_permission_modal(frame, area, modal, state, &theme),
+                help: None,
+            },
+        );
+    }
     let status_height = 1u16.min(area.height);
     let tabs_height = u16::from(
         state.view.tabs_visible(state.tabs.open.len())
@@ -4128,6 +4143,41 @@ fn render_help(
     })
 }
 
+fn permission_bounds(area: Rect, expanded: bool) -> Rect {
+    if expanded {
+        area
+    } else {
+        centered_rect(
+            area,
+            area.width.saturating_sub(6).clamp(40, 82),
+            area.height.saturating_sub(2).max(5),
+        )
+    }
+}
+
+fn permission_shortcuts(width: u16, expanded: bool, offset: usize, max: usize) -> Line<'static> {
+    let toggle = if expanded {
+        "Ctrl+F Restore"
+    } else {
+        "Ctrl+F Full screen"
+    };
+    let available = usize::from(width.saturating_sub(2));
+    if max > 0 {
+        let range = format!("{}/{}", offset + 1, max + 1);
+        for hint in [
+            format!(" ↑↓ PgUp/Dn {range} · {toggle} "),
+            format!(" PgUp/Dn {range} · Ctrl+F "),
+            String::from(" PgUp/Dn · Ctrl+F "),
+        ] {
+            let line = Line::raw(hint);
+            if line.width() <= available {
+                return line;
+            }
+        }
+    }
+    Line::raw(format!(" {toggle} "))
+}
+
 fn render_permission_modal(
     frame: &mut Frame,
     area: Rect,
@@ -4135,15 +4185,27 @@ fn render_permission_modal(
     state: &AppState,
     theme: &Theme,
 ) -> Option<PermissionViewport> {
+    if state.pending_question.is_some() || state.pending_secret.is_some() {
+        return None;
+    }
     let jobs = matches!(state.overlay, Overlay::Jobs(_));
     let too_small = area.width < 26 || area.height < 8;
-    if too_small && !jobs {
+    if !state.permission_current() || (too_small && !jobs) {
+        frame.render_widget(Clear, area);
+        let hint = if too_small {
+            "Resize to review · Esc denies"
+        } else {
+            "Permission changed · Esc denies"
+        };
+        frame.render_widget(Paragraph::new(hint).style(theme.base()), area);
         return None;
     }
     let delegated = state.session_id != Some(modal.request.session_id);
     let allow_always = state.user_shell != UserShell::Running
         && !matches!(state.overlay, Overlay::Excerpt(_) | Overlay::Jobs(_));
-    let width = area.width.saturating_sub(6).clamp(40, 82).min(area.width);
+    let expanded = state.permission_fullscreen();
+    let bounds = permission_bounds(area, expanded);
+    let width = bounds.width;
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
     let content = permission_content(
         &modal.request,
@@ -4152,18 +4214,25 @@ fn render_permission_modal(
         allow_always,
         theme,
     );
-    if jobs && (too_small || content.len() > usize::from(area.height.saturating_sub(4))) {
+    if jobs && (too_small || content.len() > usize::from(bounds.height.saturating_sub(2))) {
         frame.render_widget(Clear, area);
         frame.render_widget(
-            Paragraph::new("Enlarge to review shell permission. Esc denies.").style(theme.base()),
+            Paragraph::new(if expanded {
+                "Enlarge to review shell permission. Esc denies."
+            } else {
+                "Enlarge to review shell permission. Esc denies. Ctrl+F Full screen"
+            })
+            .style(theme.base()),
             area,
         );
         return None;
     }
-    let max_height = area.height.saturating_sub(2).max(5);
     let desired = u16::try_from(content.len() + 2).unwrap_or(u16::MAX);
-    let height = desired.min(max_height).max(5);
-    let rect = centered_rect(area, width, height);
+    let rect = if expanded {
+        bounds
+    } else {
+        centered_rect(area, width, desired.min(bounds.height).max(5))
+    };
     frame.render_widget(Clear, rect);
     let title = if delegated {
         format!(
@@ -4195,19 +4264,26 @@ fn render_permission_modal(
     let previous = state
         .permission_view
         .filter(|v| v.id == id && (!session_action || v.width == inner.width));
-    let offset = previous.map_or(0, |v| {
-        // Keep the end of the review anchored across a narrower resize.
-        if v.max > 0 && v.offset == v.max {
-            max
+    let anchor = previous.map(|v| (v.offset, v.max)).or_else(|| {
+        if session_action {
+            None
         } else {
-            v.offset.min(max)
+            state.permission_anchor()
         }
     });
-    if max > 0 {
-        block = block.title_bottom(Line::styled(
-            format!(" ↑↓ PgUp/Dn {}/{} ", offset + 1, max + 1),
-            Style::new().fg(theme.warning),
-        ));
+    let offset = anchor.map_or(0, |(offset, limit)| {
+        // Keep the end of the review anchored across a narrower resize.
+        if limit > 0 && offset == limit {
+            max
+        } else {
+            offset.min(max)
+        }
+    });
+    if modal.answered.is_none() {
+        block = block.title_bottom(
+            permission_shortcuts(rect.width, expanded, offset, max)
+                .style(Style::new().fg(theme.warning)),
+        );
     }
     frame.render_widget(block, rect);
     let mut lines = content;
@@ -4229,12 +4305,14 @@ fn render_permission_modal(
             *allow = Line::styled(hint, Style::new().fg(theme.warning));
         }
     }
-    let visible = lines
+    let mut visible = lines
         .into_iter()
         .skip(offset)
         .take(rows)
-        .chain(controls)
         .collect::<Vec<_>>();
+    // Keep the approval keys anchored at the foot of the expanded view.
+    visible.resize_with(rows, Line::default);
+    visible.extend(controls);
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);
     Some(PermissionViewport {
         id,

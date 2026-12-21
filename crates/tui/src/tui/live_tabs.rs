@@ -136,13 +136,12 @@ impl Host {
             && self.workspace_identity_matches()
     }
 
-    fn new_tab_host(&self, target: Option<&SessionRecord>) -> Result<Box<Self>, &'static str> {
+    pub(super) fn new_tab_runtime(&self, mode: AgentMode) -> Result<super::Runtime, &'static str> {
         if self.live_tabs.len() >= LIMIT - 1 {
             return Err(
                 "Four chats are open for live work. Return to one or wait for it to finish.",
             );
         }
-        let mode = target.map_or(self.state.mode, |row| row.mode);
         let mut runtime = self.runtime.for_terminal_tab(mode).map_err(|_| INVALID)?;
         // A temporary override (including Persistent) belongs to the current
         // chat. Match restore_variant on normal idle navigation.
@@ -159,6 +158,14 @@ impl Host {
             Some(VariantDefaults::Saved { explicit }) => runtime.explicit_variant = explicit,
             None => {}
         }
+        Ok(runtime)
+    }
+
+    pub(super) fn new_tab_host(
+        &self,
+        target: Option<&SessionRecord>,
+    ) -> Result<Box<Self>, &'static str> {
+        let runtime = self.new_tab_runtime(target.map_or(self.state.mode, |row| row.mode))?;
         let host = Host::open(runtime, self.options.clone(), target.cloned(), None)
             .map_err(|_| "Could not open a second chat. The original turn is still running.")?;
         Ok(Box::new(host))
@@ -263,7 +270,7 @@ impl Host {
         Ok(())
     }
 
-    fn activity(&self) -> Activity {
+    pub(super) fn activity(&self) -> Activity {
         Activity {
             waiting: self.state.pending_permission.is_some()
                 || self.state.pending_secret.is_some()

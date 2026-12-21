@@ -15,7 +15,7 @@ use opencode_tui::runtime::ReviewedDirectory;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
 use uuid::Uuid;
@@ -175,8 +175,11 @@ impl Origin {
     }
 
     fn current(&self, state: &Inner) -> bool {
-        self.live(state)
-            && self.runtime.loaded.config.session_control
+        self.live(state) && self.authorized()
+    }
+
+    fn authorized(&self) -> bool {
+        self.runtime.loaded.config.session_control
             && load_config(&self.runtime.loaded.paths).is_ok_and(|cfg| {
                 cfg.session_control && cfg.permissions == self.runtime.loaded.config.permissions
             })
@@ -327,7 +330,7 @@ pub(super) struct Permit {
     destination: SessionRecord,
     route: Route,
     directory: Option<String>,
-    prompt: String,
+    revision: Uuid,
 }
 
 impl Permit {
@@ -340,6 +343,7 @@ impl Permit {
         state: &Inner,
         runtime: &Runtime,
         row: Option<&SessionRecord>,
+        text: &str,
     ) -> bool {
         let id = self.destination.id;
         self.origin.current(state)
@@ -353,7 +357,19 @@ impl Permit {
                 .repository
                 .session_directory(id, &runtime.workspace_key)
                 .is_ok_and(|dir| dir == self.directory)
-            && runtime.can_forward_verbatim(&self.prompt)
+            && runtime.can_forward_verbatim(text)
+            && runtime
+                .repository
+                .chat_window_review_matches(id, self.revision)
+                .unwrap_or(false)
+    }
+    pub(super) fn revision(&self) -> Option<Uuid> {
+        let runner = self.origin.runner.upgrade()?;
+        (self.origin.authorized()
+            && self.origin.call.strong_count() != 0
+            && runner.mode() == AgentMode::Build
+            && !runner.is_cancelled())
+        .then_some(self.revision)
     }
     pub(super) fn matches_runner(
         &self,
@@ -364,18 +380,18 @@ impl Permit {
         self.route
             .matches_runner(&self.destination, agent, mode, runner)
     }
-    async fn deliver(self, app: Arc<AppRuntime>) -> Result<ToolOutput, ToolError> {
+    async fn deliver(self, app: Arc<AppRuntime>, prompt: String) -> Result<ToolOutput, ToolError> {
         let id = self.destination.id;
         // Keep reservation cleanup alive if the calling provider is
         // cancelled while the destination's runtime is being built.
         tokio::spawn(async move {
             app.start_guarded_turn(
                 Some(id),
-                Some(&self.prompt),
+                Some(&prompt),
                 vec![],
                 None,
                 None,
-                Some(super::ExplicitPrompt::Handoff(&self)),
+                Some(super::ExplicitPrompt::Handoff(Box::new(self))),
             )
             .await
         })
@@ -621,7 +637,7 @@ async fn create(
         prompt.as_deref(),
     );
     origin.approve(ctx, "create", details.clone()).await?;
-    let row = {
+    let (row, initial) = {
         let state = app.inner.lock().await;
         if !origin.current(&state)
             || !origin.runtime.can_forward_verbatim(&details)
@@ -646,20 +662,30 @@ async fn create(
             )
         }
         .map_err(|_| refused("Could not create the new chat."))?;
-        announce(&origin.runtime, &row, origin.id, None);
-        row
+        let initial = if let Some(text) = prompt {
+            // Check emptiness before announcing a newly created, named target.
+            // A raced insert may be invisible in a text-only transcript.
+            let revision = repo.review_empty_prompt(&row).ok().flatten().ok_or_else(|| {
+                refused(&format!("Created chat {}, but could not confirm it was empty. Check the chat before retrying.", row.id))
+            })?;
+            Some((text, revision))
+        } else {
+            announce(&origin.runtime, &row, origin.id, None);
+            None
+        };
+        (row, initial)
     };
     let id = row.id;
-    if let Some(prompt) = prompt {
+    if let Some((prompt, revision)) = initial {
         let permit = Permit {
             source_id: origin.id,
             origin,
             destination: row,
             route,
             directory: relative,
-            prompt,
+            revision,
         };
-        return match permit.deliver(app).await {
+        return match permit.deliver(app, prompt).await {
             Ok(_)=>Ok(ToolOutput::text(format!("Created chat {id} and started its initial turn."))),
             Err(_)=>Err(refused(&format!("Created chat {id}, but could not start its initial turn. Check the chat before retrying."))),
         };
@@ -735,6 +761,26 @@ impl Target {
     }
 }
 
+// Queued requests may observe genuine progress while their approved job
+// runs. Seal its final revision on completion, before the host's state lock
+// is released. Even a second turn that starts and finishes between two polls
+// must invalidate the queued prompt.
+pub(super) fn finish_queued_review(turn: &super::RunningTurn) {
+    let Some(review) = turn.queued_review.upgrade() else {
+        return;
+    };
+    if turn.runner.is_cancelled() {
+        return;
+    }
+    let runtime = &turn.runtime;
+    let Ok(row) = primary(runtime, turn.session_id) else {
+        return;
+    };
+    if let Ok(Some(revision)) = runtime.repository.review_prompt(&row) {
+        let _ = review.set(revision);
+    }
+}
+
 async fn send(
     app: Arc<AppRuntime>,
     origin: Origin,
@@ -743,14 +789,31 @@ async fn send(
     text: String,
     queue: bool,
 ) -> Result<ToolOutput, ToolError> {
-    let target = {
+    let (target, review) = {
         let mut state = app.inner.lock().await;
         let target = Target::capture(&state, &origin, id)?;
+        let review = match state.running.get_mut(&id) {
+            Some(turn) if queue => {
+                let wait = turn.queued_review.upgrade().unwrap_or_default();
+                turn.queued_review = Arc::downgrade(&wait);
+                Some(wait)
+            }
+            Some(_) => None, // live steering does not start another turn
+            None => {
+                let stamp = origin
+                    .runtime
+                    .repository
+                    .review_prompt(&target.row)
+                    .map_err(|_| changed())?
+                    .ok_or_else(changed)?;
+                Some(Arc::new(OnceLock::from(stamp)))
+            }
+        };
         state
             .pending_handoffs
             .retain(|(_, call)| call.strong_count() != 0);
         state.pending_handoffs.push((id, origin.call.clone()));
-        target
+        (target, review)
     };
     let event = match (&target.active, queue) {
         (None, _) => "Start a new turn in chat",
@@ -822,9 +885,11 @@ async fn send(
         destination: reviewed.row,
         route: reviewed.route,
         directory: reviewed.directory,
-        prompt,
+        revision: review
+            .and_then(|value| value.get().copied())
+            .ok_or_else(changed)?,
     }
-    .deliver(app)
+    .deliver(app, prompt)
     .await
 }
 

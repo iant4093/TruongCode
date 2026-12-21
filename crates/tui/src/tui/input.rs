@@ -178,6 +178,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F12 in mini --scrollback", "Switch views in the starting chat · terminal retains replies"),
     ("F9 / Shift+F9 / F10", "Stash / restore / browse drafts · S saves a copy · Tab lists saved"),
     ("Ctrl+F", "Find messages in this chat"),
+    ("Ctrl+F in a permission prompt", "Toggle full screen · PgUp / PgDn or wheel to read"),
     ("Alt+↑ / ↓", "Previous or next prompt"),
     ("Super+Alt+[ / ]", "Previous or next prompt in enhanced terminals"),
     ("Alt+PgUp / PgDn", "Previous or next message"),
@@ -1049,10 +1050,15 @@ impl AppState {
     /// host routes coordinate-bearing scrollbar gestures separately.
     pub fn handle_mouse(&mut self, kind: MouseEventKind) {
         self.scrollbar_input = None;
+        if self.pending_permission.is_some() {
+            if self.view.mouse_capture {
+                self.scroll_permission(kind);
+            }
+            return;
+        }
         if !self.view.mouse_capture
             || matches!(self.overlay, Overlay::Credentials(_) | Overlay::Handoffs(_))
             || self.pending_question.is_some()
-            || self.pending_permission.is_some()
             || self.pending_secret.is_some()
         {
             return;
@@ -1246,8 +1252,15 @@ impl AppState {
 
     fn handle_permission_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('f' | 'F')) {
+            if key.kind == KeyEventKind::Press {
+                self.toggle_permission_fullscreen();
+            }
+            return Vec::new();
+        }
         let excerpt = matches!(self.overlay, Overlay::Excerpt(_));
-        let hidden = matches!(&self.overlay,Overlay::Excerpt(review)
+        let hidden = !self.permission_ready()
+            || matches!(&self.overlay,Overlay::Excerpt(review)
             if review.grant_visible != self.pending_permission.as_ref().map(|modal| modal.request.id));
         let jobs = matches!(self.overlay, Overlay::Jobs(_));
         let cancel = (excerpt || jobs)

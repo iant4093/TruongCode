@@ -45,11 +45,11 @@ impl PartialEq for Work {
     }
 }
 
-fn message(source: Uuid, text: &str) -> String {
+pub(super) fn message(source: Uuid, text: &str) -> String {
     format!("[Forwarded from chat {source}. Respond here. Do not send a reply back unless asked.]\n\n{text}")
 }
 
-fn prompt_text(text: &str) -> bool {
+pub(super) fn prompt_text(text: &str) -> bool {
     if text.is_empty()
         || text.trim() != text
         || text.chars().count() > MAX_TEXT
@@ -69,6 +69,11 @@ pub(super) fn review(
     protected: &ProtectedValues,
 ) -> Result<Review, ToolError> {
     let runtime = &host.runtime;
+    if id != source.id && !host.live_tabs.contains_key(&id) {
+        if let Some(text) = text {
+            return super::idle::review(host, source, job, id, text, protected);
+        }
+    }
     let Some(peer) = host.live_tabs.get(&id).filter(|_| id != source.id) else {
         return Err(ToolError::InvalidInput(
             "Choose a different running primary tab here.".into(),
@@ -190,7 +195,7 @@ pub(super) fn review(
         resource: format!("session://{key}/{id}"),
         target: Some(row),
         description,
-        work: Some(work),
+        dispatch: super::Dispatch::Live(work),
     })
 }
 

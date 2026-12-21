@@ -21,12 +21,36 @@ impl SqliteRepository {
     /// reading any of its messages into the proposing chat. An existing
     /// review from another window can share this revision until a write.
     pub fn review_prompt(&self, expected: &SessionRecord) -> Result<Option<Uuid>, StorageError> {
+        self.review_primary_prompt(expected, false)
+    }
+
+    /// Bind an initial send only while a newly created chat is still empty.
+    /// A named chat is eligible. Hidden and non-text messages count as history.
+    pub fn review_empty_prompt(
+        &self,
+        expected: &SessionRecord,
+    ) -> Result<Option<Uuid>, StorageError> {
+        self.review_primary_prompt(expected, true)
+    }
+
+    fn review_primary_prompt(
+        &self,
+        expected: &SessionRecord,
+        require_empty: bool,
+    ) -> Result<Option<Uuid>, StorageError> {
         let mut db = self.lock()?;
         if db.is_readonly(rusqlite::MAIN_DB)? {
             return Ok(None);
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !primary(&tx, expected)? {
+        if !primary(&tx, expected)?
+            || (require_empty
+                && !tx.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1)",
+                    [expected.id.to_string()],
+                    |row| row.get::<_, bool>(0),
+                )?)
+        {
             return Ok(None);
         }
         let stamp = revision::review(&tx, expected.id)?;
@@ -72,6 +96,32 @@ mod tests {
 
     fn prompt(id: Uuid) -> Message {
         Message::text(id, Role::User, "approved", 22)
+    }
+
+    #[test]
+    fn empty_prompt_accepts_named_chats_and_rejects_intervening_nontext_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let other = SqliteRepository::open(&path).unwrap();
+        let row = repo
+            .create_session(&NewSession::new("/work", "model").with_title("Named"))
+            .unwrap();
+        let stamp = repo.review_empty_prompt(&row).unwrap().unwrap();
+        let hidden = Message::new(
+            row.id,
+            Role::Assistant,
+            vec![MessagePart::reasoning("private", None)],
+            row.created_at,
+        );
+        other.append_message(&hidden).unwrap();
+        let current = other.get_session(row.id).unwrap().unwrap();
+        assert_eq!(repo.review_empty_prompt(&current).unwrap(), None);
+        assert!(!repo
+            .append_reviewed_prompt(&current, stamp, &prompt(row.id))
+            .unwrap());
+        assert!(repo.review_prompt(&current).unwrap().is_some());
+        assert_eq!(repo.load_messages(row.id).unwrap(), vec![hidden]);
     }
 
     #[test]

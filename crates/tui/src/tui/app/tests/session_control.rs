@@ -482,3 +482,254 @@ async fn control_sequences_and_encoded_payloads_never_enter_chat_review() {
         provider.shutdown();
     }
 }
+
+const FORWARD: &str = "/new\n!echo literal request";
+
+async fn idle_handoff() -> (TuiFixture, MockAnthropic, Host, Uuid) {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ON);
+    let mut host = test_host(&fixture).await;
+    let left = host.session_id;
+    host.rename_session(left, "Idle target".into());
+    submit_draft(&mut host, "left prior history").await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    host.drain_events();
+    fixture.write_workspace_file("private.pdf", "%PDF-1.7\nprivate attachment\n%%EOF");
+    submit_draft(&mut host, "/attach private.pdf").await;
+    host.state.composer.set_text("left private draft");
+    let right = super::live_turns::new_tab(&mut host).await;
+    assert!(host.state.tab_has_draft(left));
+    assert!(!host.live_tabs.contains_key(&left));
+    host.rename_session(right, "Original sender".into());
+    provider.queue(tool_use_sse(
+        "forward",
+        "session_control",
+        &json!({
+            "action":"prompt","session_id":left,"text":FORWARD
+        }),
+    ));
+    submit_draft(&mut host, "right prior request").await;
+    host.state.composer.set_text("right private draft");
+    request(&mut host).await;
+    (fixture, provider, host, left)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_chat_prompt_is_billed_once_only_after_review_and_keeps_history_and_drafts_separate() {
+    let (_fixture, provider, mut host, left) = idle_handoff().await;
+    let right = host.session_id;
+    super::excerpt::approval(&mut host).await;
+    let view = paint(&mut host, 130, 48);
+    for label in [
+        "Start a new paid turn",
+        "draft stays unsent",
+        "Idle target",
+        "/new\\n!echo literal request",
+        &left.to_string(),
+        &right.to_string(),
+    ] {
+        assert!(view.contains(label), "{label}: {view}");
+    }
+    assert!(!view.contains("left private draft") && !view.contains("private.pdf"));
+    assert_eq!(provider.turn_requests().len(), 2);
+    // Either request may reach the provider first. Both sessions must
+    // keep their own question broker and foreground keyboard ownership.
+    for name in ["first", "second"] {
+        provider.queue(tool_use_sse(name, "question", &question_args_one()));
+    }
+    provider.queue(text_sse("right complete"));
+    provider.queue(text_sse("left complete"));
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    request(&mut host).await;
+    assert_eq!(host.session_id, right);
+    assert!(host.live_tabs.contains_key(&left));
+    let question = next_question_modal(&mut host).await;
+    assert_eq!(question.session_id, right);
+    super::live_turns::wait_for_tab(&mut host, left, true).await;
+    assert!(host.live_tabs[&left].state.pending_question.is_some());
+    assert_eq!(
+        host.live_tabs[&left]
+            .state
+            .transcript
+            .iter()
+            .filter(|t| matches!(t,TranscriptEntry::User{text} if text.contains(FORWARD)))
+            .count(),
+        1
+    );
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    host.drain_events();
+    assert_eq!(host.state.composer.text(), "right private draft");
+    host_key(&mut host, KeyCode::Tab, KeyModifiers::CONTROL).await;
+    assert_eq!(host.session_id, left);
+    assert!(host.state.pending_question.is_some());
+    assert_eq!(host.state.composer.text(), "left private draft");
+    assert_eq!(host.state.composer.history(), ["left prior history"]);
+    assert_eq!(
+        host.state.file_labels().next(),
+        Some(("PDF", "private.pdf"))
+    );
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    let requests = provider.turn_requests();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.contains("Started a new turn in chat"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.contains("Forwarded from chat"))
+            .count(),
+        2
+    );
+    for body in &requests {
+        assert!(
+            !body.contains("private draft")
+                && !body.contains("private.pdf")
+                && !body.contains("application/pdf")
+        );
+        if body.contains("Forwarded from chat") {
+            assert!(body.contains(&right.to_string()) && body.contains("left prior history"));
+            assert!(
+                body.contains("/new\\n!echo literal request")
+                    && !body.contains("right prior request")
+            );
+        } else {
+            assert!(!body.contains("right prior request") || !body.contains("left prior history"));
+        }
+    }
+    let transcript = host.runtime.repository.load_messages(left).unwrap();
+    assert_eq!(
+        transcript
+            .iter()
+            .filter(|m| m.role == Role::User
+                && matches!(m.parts.as_slice(),[MessagePart::Text{text}] if text.contains(FORWARD)))
+            .count(),
+        1
+    );
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn changed_idle_target_cannot_inherit_consent_or_drain_a_pending_queue() {
+    for change in [
+        "history",
+        "agent",
+        "directory",
+        "closed",
+        "queue",
+        "archived",
+        "permission",
+    ] {
+        let (fixture, provider, mut host, left) = idle_handoff().await;
+        let repo = host.runtime.repository.clone();
+        super::excerpt::approval(&mut host).await;
+        let _ = paint(&mut host, 130, 48);
+        match change {
+            "history" => {
+                let mut message = repo.load_messages(left).unwrap().remove(0);
+                message.parts = vec![MessagePart::Text {
+                    text: "modified by another window".into(),
+                }];
+                repo.save_message(&message).unwrap();
+            }
+            "agent" => {
+                repo.set_session_agent(left, Some("replacement")).unwrap();
+                repo.set_session_agent(left, None).unwrap();
+            }
+            "directory" => {
+                let key = &host.runtime.workspace_key;
+                assert!(repo.set_manual_directory(left, key, ".").unwrap());
+            }
+            "closed" => host.state.tabs.close(left),
+            "queue" => {
+                let mut state = AppState::new(&host.runtime.workspace_root);
+                state.session_id = Some(left);
+                state.followups.begin(left, 1, false);
+                state.composer.set_text("pending queue entry");
+                state.queue_draft(left, 1);
+                state.followups.pause();
+                state
+                    .followups
+                    .transfer_paused(None, &mut host.state.followups);
+                assert!(host.state.followups.waiting(left));
+            }
+            "archived" => repo.set_session_archived(left, true).unwrap(),
+            _ => fixture.write_global_config("terminal_session_control=false"),
+        }
+        host_key_plain(&mut host, KeyCode::Char('y')).await;
+        request(&mut host).await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        assert!(host.live_tabs.is_empty(), "{change}");
+        assert!(!host.state.tabs.running.contains_key(&left));
+        assert_eq!(provider.turn_requests().len(), 3, "{change}");
+        assert!(!provider.turn_requests()[2].contains("Started a new turn in chat"));
+        assert_eq!(repo.load_messages(left).unwrap().len(), 2, "{change}");
+        provider.shutdown();
+    }
+}
+#[tokio::test]
+async fn idle_chat_history_change_after_launch_before_commit_causes_no_receipt_or_charge() {
+    let (_fixture, provider, mut host, left) = idle_handoff().await;
+    approve(&mut host).await;
+    // This is a single-threaded executor. The approved host has spawned
+    // the turn, but the new task has not had a chance to load history yet.
+    let peer = &host.live_tabs[&left];
+    assert!(peer.state.busy);
+    let repo = host.runtime.repository.clone();
+    let newer = Message::text(
+        left,
+        Role::User,
+        "concurrent message",
+        opencode_core::now_millis(),
+    );
+    repo.append_message(&newer).unwrap();
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    super::live_turns::wait_for_tab(&mut host, left, false).await;
+    let requests = provider.turn_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[2].contains("Started a new turn in chat"));
+    assert!(requests
+        .iter()
+        .all(|r| !r.contains("Forwarded from chat") && !r.contains("concurrent message")));
+    let history = repo.load_messages(left).unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[2].id, newer.id);
+    assert!(host.state.tab_has_draft(left));
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn uncommitted_idle_prompt_rechecks_source_opt_in_and_private_values() {
+    for change in ["configuration", "credentials", "origin"] {
+        let (fixture, provider, mut host, left) = idle_handoff().await;
+        approve(&mut host).await;
+        let repo = host.runtime.repository.clone();
+        match change {
+            "configuration" => fixture.write_global_config("terminal_session_control=false"),
+            "credentials" => {
+                fixture
+                    .paths
+                    .auth_store()
+                    .save_api_key("anthropic", "literal request")
+                    .unwrap();
+            }
+            _ => repo.set_session_archived(host.session_id, true).unwrap(),
+        }
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        super::live_turns::wait_for_tab(&mut host, left, false).await;
+        assert_eq!(provider.turn_requests().len(), 3, "{change}");
+        assert!(
+            !provider.turn_requests()[2].contains("Started a new turn in chat"),
+            "{change}"
+        );
+        assert_eq!(repo.load_messages(left).unwrap().len(), 2);
+        provider.shutdown();
+    }
+}

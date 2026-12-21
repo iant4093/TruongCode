@@ -6,8 +6,7 @@ use super::{
 };
 use crate::chat_window::{Owner, Snapshot, UNAVAILABLE};
 use opencode_storage::repository::ChatWindowMessage;
-use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::oneshot;
+use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
 /// Setup commands may contain credentials. Never pass them through a
@@ -76,27 +75,14 @@ impl Review {
     }
 }
 
-/// The UI can discard its draft only after the durable message exists.
-/// Dropping a rejected or cancelled turn closes the channel instead.
-#[derive(Clone)]
-pub(super) struct Acknowledgement(Arc<Mutex<Option<oneshot::Sender<()>>>>);
-impl Acknowledgement {
-    pub(super) fn recorded(&self) {
-        if let Some(tx) = self.0.lock().ok().and_then(|mut slot| slot.take()) {
-            let _ = tx.send(());
-        }
-    }
-}
-
 pub(super) struct WindowPermit {
     review: Review,
     lifetime: Weak<()>,
-    ack: Acknowledgement,
 }
 
 impl WindowPermit {
-    pub(super) fn acknowledgement(&self) -> Acknowledgement {
-        self.ack.clone()
+    pub(super) fn revision(&self) -> Option<Uuid> {
+        self.lifetime.upgrade().map(|_| self.review.revision)
     }
     pub(super) fn agent(&self) -> String {
         self.review.route.agent().to_owned()
@@ -201,24 +187,18 @@ impl AppRuntime {
         let id = review.session.id;
         // The native send owns reservation cleanup even if the child closes.
         tokio::spawn(async move {
-            let (tx, rx) = oneshot::channel();
-            let guard = WindowPermit {
-                review,
-                lifetime,
-                ack: Acknowledgement(Arc::new(Mutex::new(Some(tx)))),
-            };
+            let guard = WindowPermit { review, lifetime };
             app.start_guarded_turn(
                 Some(id),
                 Some(&text),
                 vec![],
                 None,
                 None,
-                Some(ExplicitPrompt::Window(&guard)),
+                Some(ExplicitPrompt::Window(Box::new(guard))),
             )
             .await
-            .map_err(|_| UNAVAILABLE)?;
-            drop(guard);
-            rx.await.map_err(|_| UNAVAILABLE)
+            .map(|_| ())
+            .map_err(|_| UNAVAILABLE)
         })
         .await
         .map_err(|_| UNAVAILABLE)?

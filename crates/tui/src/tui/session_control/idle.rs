@@ -1,0 +1,221 @@
+//! A new paid turn and a steer are different grants. A tab that becomes
+//! idle after a steer was reviewed must never inherit that grant.
+use super::{
+    live::{message, prompt_text},
+    primary, safe_text, stale, Action, Dispatch, Host, Reply, Review, SessionRecord, ToolContext,
+    ToolError, ToolOutput, PRIVATE, TITLE_LIMIT,
+};
+use crate::tui::{
+    app::{workspace_host::directory_id, TurnSource},
+    editor::ProtectedValues,
+    workspace::DirectoryId,
+};
+use opencode_core::{
+    agent::AgentError, normalize_path, permission::engine::PermissionMode, AgentEvent, MessagePart,
+    ReasoningEffort,
+};
+use serde_json::json;
+use std::sync::Mutex;
+use uuid::Uuid;
+
+#[derive(PartialEq)]
+pub(super) struct Start {
+    stamp: Uuid,
+    origin_created_at: i64,
+    directory: DirectoryId,
+    generation: u64,
+    effort: Option<ReasoningEffort>,
+}
+
+pub(super) fn review(
+    host: &Host,
+    source: &SessionRecord,
+    job: u64,
+    id: Uuid,
+    text: &str,
+    protected: &ProtectedValues,
+) -> Result<Review, ToolError> {
+    let runtime = &host.runtime;
+    let row = primary(runtime, id)?;
+    if id == source.id
+        || runtime.permission_engine.mode() != PermissionMode::Interactive
+        || !host.idle_tab_target(&row)
+        || !host.state.tabs.find(id).is_some_and(|t| t.owns(&row))
+        || host.state.tabs.running.contains_key(&id)
+        || host.state.followups.waiting(id)
+        || runtime.model.retirement_notice().is_some()
+    {
+        return Err(ToolError::InvalidInput(
+            "Choose another open primary chat here with no pending queue.".into(),
+        ));
+    }
+    let repo = &runtime.repository;
+    let stamp = repo
+        .review_prompt(&row)
+        .map_err(|_| stale())?
+        .ok_or_else(stale)?;
+    let path =
+        crate::runtime::cd::current(repo, id, &runtime.workspace_root, &runtime.workspace_root)?;
+    let directory = normalize_path(&path);
+    let next = host.new_tab_runtime(row.mode).map_err(|_| stale())?;
+    let model = &next.model;
+    let effort = next.chat_effort(Some(&row), "build", model);
+    let payload = message(source.id, text);
+    let safe = |s: &str, limit| {
+        safe_text(s, limit) && !protected.contains(s) && runtime.can_forward_verbatim(s)
+    };
+    if !prompt_text(text)
+        || protected.contains(&payload)
+        || !runtime.can_forward_verbatim(&payload)
+        || !safe(&model.id, 256)
+        || !safe(&model.provider, 256)
+        || !safe(&directory, 4096)
+        || !row.title.is_empty() && !safe(&row.title, TITLE_LIMIT)
+    {
+        return Err(ToolError::InvalidInput(PRIVATE.into()));
+    }
+    let label = effort.map_or_else(|| "provider default".into(), |e| format!("{e:?}"));
+    let description = format!(
+        "Workspace: {}\nFrom chat {}\nTo idle chat {} {}\nModel: {} / {} ({:?}, effort: {label})\nWorking directory: {}\nStart a new paid turn in that tab? It can use its existing history and permitted tools. Any draft stays unsent.\nForward this text?\n{}",
+        json!(runtime.workspace_key),
+        source.id, id, json!(row.title),
+        json!(model.provider), json!(model.id), row.mode,
+        json!(directory),json!(payload),
+    );
+    if protected.contains(&description) || !runtime.can_forward_verbatim(&description) {
+        return Err(ToolError::InvalidInput(PRIVATE.into()));
+    }
+    if !repo.chat_window_review_matches(id, stamp).unwrap_or(false) {
+        return Err(stale());
+    }
+    Ok(Review {
+        job,
+        owner_created_at: source.created_at,
+        action: Action::Prompt {
+            session_id: id,
+            text: text.to_owned(),
+        },
+        resource: format!("session://start/{id}"),
+        target: Some(row),
+        description,
+        dispatch: Dispatch::Idle(Start {
+            stamp,
+            origin_created_at: source.created_at,
+            directory: directory_id(&path).map_err(|_| stale())?,
+            generation: runtime.mcp.tool_generation(),
+            effort,
+        }),
+    })
+}
+
+impl Start {
+    fn open(&self, host: &Host, row: &SessionRecord) -> Result<Box<Host>, ToolError> {
+        let peer = host.new_tab_host(Some(row)).map_err(|_| stale())?;
+        if !peer.tab_owner_matches(row)
+            || !peer.state.tab_idle()
+            || peer.state.has_files()
+            || peer.mcp_runner_stale()
+            || peer.runner_mcp_generation != self.generation
+            || peer.runtime.permission_engine.mode() != PermissionMode::Interactive
+            || peer.runner.config().reasoning_effort != self.effort
+            || peer.runner.config().model != host.runtime.model
+            || primary(&peer.runtime, row.id)? != *row
+            || !peer
+                .runtime
+                .repository
+                .chat_window_review_matches(row.id, self.stamp)
+                .unwrap_or(false)
+        {
+            return Err(stale());
+        }
+        Ok(peer)
+    }
+
+    pub(super) fn launch(
+        self,
+        host: &mut Host,
+        ctx: &ToolContext,
+        action: Action,
+        target: Option<SessionRecord>,
+        reply: Reply,
+    ) {
+        let (
+            Action::Prompt {
+                session_id: id,
+                text,
+            },
+            Some(row),
+        ) = (action, target)
+        else {
+            let _ = reply.send(Err(stale()));
+            return;
+        };
+        let Ok(mut peer) = self.open(host, &row) else {
+            let _ = reply.send(Err(stale()));
+            return;
+        };
+        let payload = message(ctx.session_id, &text);
+        let cancelled = ctx.cancel.clone();
+        let runtime = &peer.runtime;
+        let repo = runtime.repository.clone();
+        let root = runtime.workspace_root.clone();
+        let mcp = runtime.mcp.clone();
+        let events = runtime.events.clone();
+        let history = runtime.snapshot_history.clone();
+        let manager = runtime.snapshot_manager.clone();
+        let source_id = host.session_id;
+        let secret_store = peer.secret_store.clone();
+        let reply = Mutex::new(Some((reply, runtime.loaded.clone())));
+        // The caller only gets a success receipt for a persisted prompt.
+        // Closing the caller first cancels the proposal. After persistence,
+        // the two running chats have fully independent cancellation.
+        let source = TurnSource::Reviewed(Box::new(move |prompt| {
+            let failed = || {
+                AgentError::Storage("The chat changed before delivery. No prompt was sent.".into())
+            };
+            let (tx, loaded) = reply
+                .lock()
+                .map_err(|_| failed())?
+                .take()
+                .ok_or_else(failed)?;
+            let [MessagePart::Text { text }] = prompt.parts.as_slice() else {
+                return Err(failed());
+            };
+            // Another process can disable handoffs, archive the origin
+            // or rotate a secret while a long transcript is loading.
+            let config = super::load_config(&loaded.paths).map_err(|_| failed())?;
+            let secrets = secret_store.redaction_values(&root).map_err(|_| failed())?;
+            let protected =
+                crate::tui::editor::protected_values(&loaded, secrets).map_err(|_| failed())?;
+            let path =
+                crate::runtime::cd::current(&repo, id, &root, &root).map_err(|_| failed())?;
+            if !config.terminal_session_control
+                || config.permissions!=loaded.config.permissions
+                || protected.contains(text)
+                || !repo.unarchived_session_owners(&[source_id],false).is_ok_and(|owners| {
+                    matches!(owners.as_slice(), [(owner,path,created)] if *owner==source_id && path==&row.workspace_path && *created==self.origin_created_at)
+                })
+                || directory_id(&path).ok()!=Some(self.directory)
+                || mcp.tool_generation()!=self.generation
+                || cancelled.is_cancelled()
+                || tx.is_closed()
+                || !repo.append_reviewed_prompt(&row,self.stamp,prompt).map_err(|_|failed())? {
+                return Err(failed());
+            }
+            history.invalidate_redo(&manager, id);
+            events.publish(AgentEvent::ExternalPrompt {
+                session_id: id,
+                message_id: prompt.id,
+                workspace_path: row.workspace_path.clone(),
+                text: text.clone(),
+            });
+            let _ = tx.send(Ok(ToolOutput::text(format!(
+                "Started a new turn in chat {id}."
+            ))));
+            Ok(())
+        }));
+        peer.start_turn(payload, source);
+        host.state.tabs.running.insert(id, peer.activity());
+        host.live_tabs.insert(id, peer);
+    }
+}

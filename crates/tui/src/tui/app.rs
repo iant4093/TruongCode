@@ -132,9 +132,12 @@ struct ActiveSubtask {
     child_session_id: Uuid,
 }
 
+/// An idle tab may start only after a one-time, transactional prompt write.
+type ReviewedPrompt = Box<dyn Fn(&Message) -> Result<(), AgentError> + Send + Sync>;
+
 /// A paid request is deliberately disjoint from automatic queue drains.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum TurnSource {
+    Reviewed(ReviewedPrompt),
     Prompt,
     Queue,
     ConfirmedFast,
@@ -1058,6 +1061,13 @@ impl Host {
                     || self.terminal_action.is_some()
                     || self.state.session_id != Some(self.session_id)
                     || self.state.workspace_root != self.runtime.workspace_root;
+                if self.state.pending_permission.is_some() {
+                    if blocked || !self.state.view.mouse_capture || !wheel {
+                        return false;
+                    }
+                    self.state.handle_mouse(mouse.kind);
+                    return true;
+                }
                 let review = self.state.displayed_diff().is_some();
                 if let Overlay::Diff(menu) = &mut self.state.overlay {
                     if blocked || !self.state.view.mouse_capture || !review {
@@ -1083,6 +1093,7 @@ impl Host {
                 self.start_preview();
             }
             Event::Resize(_, _) => {
+                self.state.invalidate_permission_frame();
                 if let Overlay::Handoffs(menu) = &mut self.state.overlay {
                     menu.disarm();
                 }
@@ -1107,7 +1118,6 @@ impl Host {
                 }
                 if let Overlay::Jobs(menu) = &mut self.state.overlay {
                     menu.interrupt();
-                    self.state.permission_view = None;
                 }
             }
             _ => {}
@@ -1615,6 +1625,18 @@ impl Host {
                 // apply it to an unread or obscured file selection.
                 let decision = match &self.state.overlay {
                     _ if decision != PermissionDecision::Deny
+                        && (self.state.session_id != Some(self.session_id)
+                            || !self.workspace_identity_matches()
+                            || !self.state.permission_ready()
+                            || self
+                                .state
+                                .pending_permission
+                                .as_ref()
+                                .is_none_or(|modal| modal.request.id != request_id)) =>
+                    {
+                        PermissionDecision::Deny
+                    }
+                    _ if decision != PermissionDecision::Deny
                         && self.state.pending_permission.as_ref().is_some_and(|modal| {
                             super::render::session_action(&modal.request)
                                 && (modal.request.id != request_id
@@ -1823,16 +1845,20 @@ impl Host {
         self.turn_children.clear();
         // A cancelled runner has a spent cancellation token; rebuild it before
         // starting the next turn so it can actually run.
-        if source != TurnSource::ConfirmedFast
+        if !matches!(source, TurnSource::ConfirmedFast | TurnSource::Reviewed(_))
             && (self.runner.is_cancelled() || self.mcp_runner_stale())
         {
             self.rebuild_runner();
         }
         // T58: accepting a new turn invalidates any pending redo (OpenCode
         // semantics: new work commits the undone state); undo history stays.
-        self.runtime
-            .snapshot_history
-            .invalidate_redo(&self.runtime.snapshot_manager, self.session_id);
+        // A rejected handoff must not discard the other tab's redo. Its
+        // commit closure invalidates redo after the prompt is persisted.
+        if !matches!(source, TurnSource::Reviewed(_)) {
+            self.runtime
+                .snapshot_history
+                .invalidate_redo(&self.runtime.snapshot_manager, self.session_id);
+        }
         self.state.busy = true;
         self.state.cancelling = false;
         self.state.last_error = None;
@@ -1850,7 +1876,7 @@ impl Host {
         .then_some(job_id);
         self.state
             .followups
-            .begin(self.session_id, job_id, source == TurnSource::Queue);
+            .begin(self.session_id, job_id, matches!(source, TurnSource::Queue));
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
         let runner = self.runner.clone();
         self.begin_shell_turn(job_id);
@@ -1861,6 +1887,9 @@ impl Host {
         let files = self.state.pending_files.take();
         tokio::spawn(async move {
             let result = match source {
+                TurnSource::Reviewed(commit) => {
+                    runner.run_reviewed_turn(&prompt, commit.as_ref()).await
+                }
                 TurnSource::ConfirmedFast => runner.run_turn_with_fast_mode(&prompt, files).await,
                 TurnSource::Prompt | TurnSource::Queue => {
                     runner.run_turn_with_attachments(&prompt, files).await
@@ -3590,6 +3619,7 @@ mod tests {
     mod new_worktree;
     mod open_chat;
     mod palette;
+    mod permission_view;
     mod pins;
     mod queue;
     mod recall;

@@ -1218,3 +1218,36 @@ fn mini_pty_diff_file_navigation_keeps_clicks_and_filter_results_private() {
         assert!(!public.contains(private), "{private}");
     }
 }
+
+#[test]
+fn mini_pty_enlarges_shell_permission_without_printing_it_to_scrollback() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"!printf 'PRIVATE_FULLSCREEN_%s\\n' TEST\r");
+    term.wait("permission required");
+    term.wait("Full screen");
+    let opening = term.mark;
+    term.send(b"\x06");
+    term.wait("Restore");
+    term.resize(34, 118);
+    term.wait("Restore");
+    term.send(b"\x06");
+    term.wait("Full screen");
+    assert!(!String::from_utf8_lossy(&term.bytes[opening..term.mark]).contains(LEAVE));
+    term.send(b"y");
+    term.wait("PRIVATE_FULLSCREEN_TEST");
+    term.wait("F12");
+    term.send(F12);
+    term.wait(LEAVE);
+    term.wait("Type to edit");
+    let public = term.quit();
+    for private in [
+        "PRIVATE_FULLSCREEN",
+        "permission required",
+        "Full screen",
+        "Restore",
+    ] {
+        assert!(!public.contains(private));
+    }
+}

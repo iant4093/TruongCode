@@ -50,6 +50,15 @@ function show(overrides: Partial<ComponentProps<typeof ModelPickerDialog>> = {})
   })));
 }
 
+const serving = () => host.querySelector<HTMLSelectElement>('#model-serving-provider')!;
+function filterBy(provider: string) {
+  act(() => {
+    serving().focus();
+    serving().value = provider;
+    serving().dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
 function key(key: string, options: KeyboardEventInit = {}) {
   const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
   act(() => { document.activeElement?.dispatchEvent(event); });
@@ -128,6 +137,99 @@ it('keeps the cursor visible across keyboard and favourite changes and ignores a
   expect(select).not.toHaveBeenCalled();
   key('Escape');
   expect(dismiss).toHaveBeenCalledOnce();
+});
+
+it('combines a serving provider with text and resets the controls independently', () => {
+  show();
+  type('gpt-6.3-sol');
+  expect(active()).toBe(exact.id);
+  filterBy('openrouter');
+  expect(search().value).toBe('gpt-6.3-sol');
+  expect(active()).toBe(alias.id);
+  expect(host.querySelectorAll('[role="option"]')).toHaveLength(1);
+  expect(details().textContent).toContain('Served byOpenRouter');
+  expect(details().querySelector('li[aria-current]')?.textContent).toBe('High');
+  expect(select).not.toHaveBeenCalled();
+  act(() => button('[aria-label="Clear model search"]').click());
+  expect(serving().value).toBe('openrouter');
+  type('opus46');
+  expect(active()).toBeUndefined();
+  expect(host.querySelector('.model-picker-empty-hint')?.textContent).toContain('served by OpenRouter');
+  key('Enter');
+  expect(select).not.toHaveBeenCalled();
+  act(() => button('[aria-label="Clear provider filter"]').click());
+  expect(document.activeElement).toBe(search());
+  expect(search().value).toBe('opus46');
+  expect(serving().value).toBe('');
+  expect(active()).toBe(other.id);
+  key('Enter');
+  expect(select).toHaveBeenCalledExactlyOnceWith(other.id);
+});
+
+it('keeps the provider scoped through star changes and a catalog with only hidden routes left', () => {
+  show();
+  filterBy('openrouter');
+  act(() => search().focus());
+  key('f', { ctrlKey: true });
+  expect(star).toHaveBeenCalledExactlyOnceWith(alias.id);
+  show({ favouriteIds: [] });
+  expect(serving().value).toBe('openrouter');
+  expect(active()).toBe(alias.id);
+  expect(host.querySelector('[data-group="OpenRouter"]')).not.toBeNull();
+  show({ hiddenModelIds: [alias.id, other.id, exact.id] });
+  expect(serving().value).toBe('openrouter');
+  expect(active()).toBeUndefined();
+  key('Enter');
+  expect(select).not.toHaveBeenCalled();
+  filterBy('');
+  expect(serving()).toBeNull();
+  expect(document.activeElement).toBe(search());
+  expect(host.querySelector('.model-picker-empty-hint')?.textContent).toContain('All models are hidden');
+});
+
+it('lets the native provider menu handle keyboard and IME inside the focus trap', () => {
+  show();
+  button('.model-picker-close').focus();
+  key('Tab');
+  expect(document.activeElement).toBe(serving());
+  filterBy('openai');
+  for (const keyName of ['Enter', 'Home', 'End', 'ArrowUp', 'ArrowDown', 'PageDown']) {
+    expect(key(keyName).defaultPrevented).toBe(false);
+  }
+  key('f', { ctrlKey: true });
+  key('Escape', { isComposing: true });
+  expect(dismiss).not.toHaveBeenCalled();
+  expect(star).not.toHaveBeenCalled();
+  expect(select).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(serving());
+  key('Tab', { shiftKey: true });
+  expect(document.activeElement).toBe(button('.model-picker-close'));
+  key('Escape');
+  expect(dismiss).toHaveBeenCalledOnce();
+});
+
+it('keeps an unavailable provider selected until explicitly reset, even after a preset visit', () => {
+  show();
+  filterBy('openai');
+  type('gpt-6.3-sol');
+  act(() => button('.model-picker-action').click());
+  act(() => button('[aria-label="Back to models"]').click());
+  expect(serving().value).toBe('openai');
+  expect(search().value).toBe('gpt-6.3-sol');
+  expect(active()).toBe(exact.id);
+  show({ models: [alias, { ...exact, provider: 'replacement' }] });
+  expect(serving().value).toBe('openai');
+  expect(serving().selectedOptions[0]?.disabled).toBe(true);
+  expect(active()).toBeUndefined();
+  expect(host.querySelector('.model-picker-empty-title')?.textContent).toContain('No visible models from OpenAI');
+  key('Enter');
+  expect(select).not.toHaveBeenCalled();
+  act(() => button('.model-picker-empty-clear').click());
+  expect(document.activeElement).toBe(search());
+  expect(search().value).toBe('gpt-6.3-sol');
+  expect(active()).toBe(exact.id);
+  expect(details().textContent).toContain('Served byReplacement');
+  expect(select).not.toHaveBeenCalled();
 });
 
 it('requires a fresh highlighted choice after removal or reassignment while filtering', () => {

@@ -177,37 +177,85 @@ enum DisplayedPrompt {
 
 /// Non-displayed turns for which the submitter saw one exact destination.
 /// A chat window never carries an agent's cross-session permission.
-#[derive(Clone, Copy)]
-enum ExplicitPrompt<'a> {
-    Handoff(&'a session_control::Permit),
-    Window(&'a chat_window::WindowPermit),
+enum ExplicitPrompt {
+    Handoff(Box<session_control::Permit>),
+    Window(Box<chat_window::WindowPermit>),
 }
 
-impl ExplicitPrompt<'_> {
-    fn agent(self) -> String {
+impl ExplicitPrompt {
+    fn agent(&self) -> String {
         match self {
             Self::Handoff(p) => p.agent(),
             Self::Window(p) => p.agent(),
         }
     }
     fn matches(
-        self,
+        &self,
         state: &Inner,
         runtime: &Runtime,
         row: Option<&SessionRecord>,
         text: &str,
     ) -> bool {
         match self {
-            Self::Handoff(p) => p.matches(state, runtime, row),
+            Self::Handoff(p) => p.matches(state, runtime, row, text),
             Self::Window(p) => p.matches(state, runtime, row, text),
         }
     }
-    fn matches_runner(self, agent: &str, mode: AgentMode, runner: &AgentRunner) -> bool {
+    fn matches_runner(&self, agent: &str, mode: AgentMode, runner: &AgentRunner) -> bool {
         match self {
             Self::Handoff(p) => p.matches_runner(agent, mode, runner),
             Self::Window(p) => p.matches_runner(agent, mode, runner),
         }
     }
+
+    // This callback runs after replay has loaded. Check the submitter again,
+    // then compare and append under one write transaction. Only a durable
+    // prompt can produce a receipt, even on a late SQLite failure.
+    fn commit(
+        &self,
+        runtime: &Runtime,
+        row: &SessionRecord,
+        message: &opencode_core::Message,
+        text: &str,
+        runner: &AgentRunner,
+    ) -> Result<(), opencode_core::agent::AgentError> {
+        let revision = match self {
+            Self::Handoff(p) => p.revision(),
+            Self::Window(p) => p.revision(),
+        };
+        if runner.is_cancelled()
+            || !revision.is_some_and(|stamp| {
+                matches!(
+                    runtime
+                        .repository
+                        .append_reviewed_prompt(row, stamp, message),
+                    Ok(true)
+                )
+            })
+        {
+            return Err(opencode_core::agent::AgentError::Storage(
+                session_control::CHANGED.into(),
+            ));
+        }
+        match self {
+            Self::Handoff(p) => {
+                session_control::announce(runtime, row, p.source_id, Some((message.id, text)))
+            }
+            Self::Window(_) => announce_external_prompt(runtime, row, message.id, text),
+        }
+        Ok(())
+    }
+}
+
+fn announce_external_prompt(runtime: &Runtime, row: &SessionRecord, message_id: Uuid, text: &str) {
+    runtime
+        .events
+        .publish(opencode_core::event::AgentEvent::ExternalPrompt {
+            session_id: row.id,
+            message_id,
+            workspace_path: row.workspace_path.clone(),
+            text: text.to_owned(),
+        });
 }
 
 pub(crate) const PAIRED_PROMPT_CHANGED: &str =
@@ -790,6 +838,9 @@ const TURN_RETIRE_GRACE: std::time::Duration = std::time::Duration::from_millis(
 struct RunningTurn {
     // In-memory identity for this run only, never a session or message ID.
     id: Uuid,
+    // Only queued handoffs hold this token. Stamp the final history of
+    // this exact job before another turn can claim the same chat.
+    queued_review: std::sync::Weak<std::sync::OnceLock<Uuid>>,
     // Acquired before reserving the pending turn, including draft sends.
     _directory: Arc<PathBuf>,
     session_id: Uuid,
@@ -2268,7 +2319,7 @@ impl AppRuntime {
         attachments: Vec<AttachmentInput>,
         overrides: Option<CommandOverridesDto>,
         displayed: Option<DisplayedPrompt>,
-        explicit: Option<ExplicitPrompt<'_>>,
+        explicit: Option<ExplicitPrompt>,
     ) -> Result<SendPromptResult, String> {
         let (fast, paired) = match displayed {
             Some(DisplayedPrompt::Fast(choice)) => (Some(choice), None),
@@ -2379,7 +2430,7 @@ impl AppRuntime {
             // Covers displayed sends, explicit session queue drains, custom
             // commands, attachment-only prompts and shell auto-resume.
             require_primary(existing.as_ref())?;
-            if let Some(permit) = explicit {
+            if let Some(permit) = &explicit {
                 if !permit.matches(&state, &runtime, existing.as_ref(), prompt_text) {
                     return Err(session_control::CHANGED.into());
                 }
@@ -2558,6 +2609,7 @@ impl AppRuntime {
                 // selection can clear stale definitions. A rejected handoff
                 // or paired prompt must leave the saved agent intact.
                 let session_agent = explicit
+                    .as_ref()
                     .map(ExplicitPrompt::agent)
                     .or_else(|| paired.as_ref().map(|(owner, _)| owner.agent.clone()))
                     .unwrap_or_else(|| persisted_agent(&turn_runtime, &session));
@@ -2765,6 +2817,7 @@ impl AppRuntime {
                 child_session.id,
                 RunningTurn {
                     id: Uuid::new_v4(),
+                    queued_review: Default::default(),
                     _directory: directory,
                     session_id: child_session.id,
                     command_parent: Some(session.id),
@@ -2886,7 +2939,7 @@ impl AppRuntime {
                 );
             }
         };
-        if let Some(permit) = explicit {
+        if let Some(permit) = &explicit {
             if !permit.matches(&state, &turn_runtime, Some(&session), prompt_text)
                 || !permit.matches_runner(&agent, turn_mode, &runner)
             {
@@ -2984,6 +3037,7 @@ impl AppRuntime {
             session.id,
             RunningTurn {
                 id: Uuid::new_v4(),
+                queued_review: Default::default(),
                 _directory: directory,
                 session_id: session.id,
                 command_parent: None,
@@ -2997,15 +3051,18 @@ impl AppRuntime {
         }
         state.sync_running_summary();
         self.sink.refresh_session(session.id);
-        let receipt = match explicit {
-            Some(ExplicitPrompt::Handoff(permit)) => Some(Some(permit.source_id)),
-            Some(ExplicitPrompt::Window(_)) => Some(None),
-            None => paired.as_ref().map(|_| None),
-        }
-        .map(|source| (source, session.clone(), turn_runtime));
-        let recorded = match explicit {
-            Some(ExplicitPrompt::Window(permit)) => Some(permit.acknowledgement()),
-            _ => None,
+        // A reviewed tool handoff and a child window both need an honest
+        // answer when the chat changes after the runtime was prepared.
+        let (reviewed, acknowledgement) = if let Some(permit) = explicit {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some((permit, std::sync::Mutex::new(Some(tx)))), Some(rx))
+        } else {
+            (None, None)
+        };
+        let paired = paired.is_some();
+        let result = SendPromptResult {
+            session_id: session.id,
+            created_workspace: created_new.then(|| session.workspace_path.clone()),
         };
         let inner = Arc::clone(&self.inner);
         let turn_runner = Arc::clone(&runner);
@@ -3013,30 +3070,30 @@ impl AppRuntime {
         let turn_prompt = prompt.map(str::to_owned);
         let handle = tokio::spawn(async move {
             // The runner emits `Error`/`TurnFinished` itself on every path.
-            let result = match (turn_prompt, receipt) {
-                (Some(prompt), Some((source, row, runtime))) => {
+            let result = match (turn_prompt, reviewed) {
+                (Some(prompt), Some((permit, recorded))) => {
+                    turn_runner
+                        .run_reviewed_turn(&prompt, &|message| {
+                            permit.commit(
+                                &turn_runtime,
+                                &session,
+                                message,
+                                &prompt,
+                                &turn_runner,
+                            )?;
+                            if let Some(sender) =
+                                recorded.lock().ok().and_then(|mut slot| slot.take())
+                            {
+                                let _ = sender.send(());
+                            }
+                            Ok(())
+                        })
+                        .await
+                }
+                (Some(prompt), None) if paired => {
                     turn_runner
                         .run_turn_with_receipt(&prompt, &|message_id| {
-                            if let Some(source) = source {
-                                session_control::announce(
-                                    &runtime,
-                                    &row,
-                                    source,
-                                    Some((message_id, &prompt)),
-                                );
-                            } else {
-                                if let Some(ack) = &recorded {
-                                    ack.recorded();
-                                }
-                                runtime.events.publish(
-                                    opencode_core::event::AgentEvent::ExternalPrompt {
-                                        session_id: row.id,
-                                        message_id,
-                                        workspace_path: row.workspace_path.clone(),
-                                        text: prompt.clone(),
-                                    },
-                                );
-                            }
+                            announce_external_prompt(&turn_runtime, &session, message_id, &prompt);
                         })
                         .await
                 }
@@ -3058,11 +3115,12 @@ impl AppRuntime {
             finish_running_turn(&inner, turn_session_id, &turn_runner).await;
             drop(finish);
         });
-        state.turn_tasks.insert(session.id, handle);
-        Ok(SendPromptResult {
-            session_id: session.id,
-            created_workspace: created_new.then_some(session.workspace_path),
-        })
+        state.turn_tasks.insert(turn_session_id, handle);
+        drop(state);
+        if let Some(rx) = acknowledgement {
+            rx.await.map_err(|_| session_control::CHANGED.to_owned())?;
+        }
+        Ok(result)
     }
 
     /// T55/T70: steer the running turn of the **displayed** session.
@@ -10634,6 +10692,9 @@ async fn finish_running_turn(
         return;
     }
     let turn = state.running.remove(&session_id);
+    if let Some(turn) = turn.as_ref() {
+        session_control::finish_queued_review(turn);
+    }
     state.turn_tasks.remove(&session_id);
     state.auto_resumed.remove(&session_id);
     // Make sure the displayed session has a usable idle runner for its next

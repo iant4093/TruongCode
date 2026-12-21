@@ -33,7 +33,7 @@ function optionDomId(index: number): string {
 function focusableIn(root: HTMLElement): HTMLElement[] {
   return Array.from(
     root.querySelectorAll<HTMLElement>(
-      'input:not([disabled]), button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      'input:enabled, select:enabled, button:enabled, [href], [tabindex]:not([tabindex="-1"])',
     ),
   ).filter((element) => element.tabIndex >= 0 && element.getAttribute('aria-hidden') !== 'true' &&
     !element.matches(':disabled') && getComputedStyle(element).display !== 'none');
@@ -82,6 +82,7 @@ export function ModelPickerDialog({
   const [showPresets, setShowPresets] = useState(false);
   const presetBack = useRef<HTMLButtonElement>(null);
   const [query, setQuery] = useState('');
+  const [providerFilter, setProviderFilter] = useState<string | null>(null);
   const [cursor, setCursor] = useState<Pick<ModelPickerRow, 'id' | 'provider'> | null>(null);
   const [presetSlot, setPresetSlot] = useState<ModelSlot | null>(null);
   const pointer = useRef<{ x: number; y: number } | null>(null);
@@ -95,9 +96,10 @@ export function ModelPickerDialog({
         currentModelId,
         favouriteIds,
         hiddenIds: hiddenModelIds,
+        providerFilter,
         query,
       }),
-    [models, currentModelId, favouriteIds, hiddenModelIds, query],
+    [models, currentModelId, favouriteIds, hiddenModelIds, providerFilter, query],
   );
   const rows = result.rows;
   const rowIndexById = useMemo(() => {
@@ -145,7 +147,7 @@ export function ModelPickerDialog({
     if (activeOptionId === undefined) return;
     const element = listRef.current?.querySelector('#' + activeOptionId);
     element?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-  }, [activeOptionId, query, favouriteSignature, showPresets]);
+  }, [activeOptionId, providerFilter, query, favouriteSignature, showPresets]);
 
   useEffect(() => {
     if (showPresets) presetBack.current?.focus();
@@ -160,6 +162,17 @@ export function ModelPickerDialog({
   function clearSearch() {
     setQuery('');
     setCursor(null);
+    inputRef.current?.focus();
+  }
+
+  function filterProvider(provider: string | null) {
+    setProviderFilter(provider);
+    setCursor(null);
+    if (provider === null && result.providers.length < 2) inputRef.current?.focus();
+  }
+
+  function clearProvider() {
+    filterProvider(null);
     inputRef.current?.focus();
   }
 
@@ -205,7 +218,9 @@ export function ModelPickerDialog({
       return;
     }
 
-    if (target.closest('.model-details')) return;
+    // The native provider menu owns its arrows, typing and confirmation.
+    // None of these keys should pick a model or toggle a favourite.
+    if (target instanceof HTMLSelectElement || target.closest('.model-details')) return;
     // Arrow/Home/End navigation ignores modifier chords (word/selection
     // movement inside the search field keeps normal behaviour).
     const plain =
@@ -264,6 +279,8 @@ export function ModelPickerDialog({
 
   const hasQuery = result.query.length > 0;
   const noRows = rows.length === 0;
+  const provider = result.providers.find((entry) => entry.id === providerFilter);
+  const unavailable = providerFilter !== null && !provider;
 
   if (presets && showPresets) {
     const currentLabel = currentModel && presets.canSave
@@ -410,6 +427,29 @@ export function ModelPickerDialog({
           <span className="model-picker-heading" id="model-picker-heading">
             Models
           </span>
+          {(providerFilter !== null || result.providers.length > 1) && (
+            <div className="model-provider-filter">
+              <label htmlFor="model-serving-provider">Served by</label>
+              <select className="settings-select" id="model-serving-provider" aria-label="Filter by serving provider"
+                aria-controls={MODEL_PICKER_LIST_ID} value={providerFilter ?? ''}
+                title={providerFilter !== null ? 'Served by ' + providerFilter : 'Show models from all providers'}
+                onChange={(event) => filterProvider(event.currentTarget.value || null)}>
+                <option value="">All providers</option>
+                {unavailable && (
+                  <option disabled value={providerFilter}>{providerLabel(providerFilter)} (unavailable)</option>
+                )}
+                {result.providers.map(({ id, label, count }) => (
+                  <option key={id} value={id}>{label} ({count})</option>
+                ))}
+              </select>
+              {providerFilter !== null && (
+                <button type="button" className="model-picker-clear" aria-label="Clear provider filter"
+                  title="Show all providers" onClick={clearProvider}>
+                  <X size={13} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
           <span
             className="model-picker-count"
             role="status"
@@ -420,7 +460,7 @@ export function ModelPickerDialog({
           </span>
         </div>
 
-          <div className="model-picker-content">
+        <div className="model-picker-content">
           <div
             ref={listRef}
             className="model-picker-list"
@@ -431,11 +471,20 @@ export function ModelPickerDialog({
           >
             {noRows ? (
               <div className="model-picker-empty" role="status" data-testid="model-picker-empty">
-                {hasQuery ? (
+                {unavailable ? (
+                  <>
+                    <p className="model-picker-empty-title">No visible models from {providerLabel(providerFilter)}</p>
+                    <p className="model-picker-empty-hint">This provider is unavailable or its models are hidden.</p>
+                    <button type="button" className="button model-picker-empty-clear" onClick={clearProvider}>
+                      Show all providers
+                    </button>
+                  </>
+                ) : hasQuery ? (
                   <>
                     <p className="model-picker-empty-title">No models match “{truncate(result.query, 64)}”</p>
                     <p className="model-picker-empty-hint">
-                      Try a model name, version or provider.
+                      {provider ? 'Searching models served by ' + provider.label + '.'
+                        : 'Try a model name, version or provider.'}
                     </p>
                     <button
                       type="button"
@@ -476,7 +525,7 @@ export function ModelPickerDialog({
                       {group.kind === 'favourites' && (
                         <Star size={11} aria-hidden="true" className="model-picker-group-star" />
                       )}
-                      <span>{group.title}</span>
+                      <span className="model-picker-group-name" title={group.title}>{group.title}</span>
                       <span className="model-picker-group-count">{group.models.length}</span>
                     </div>
                     {group.models.map((row) => {

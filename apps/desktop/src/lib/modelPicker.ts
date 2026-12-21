@@ -49,8 +49,10 @@ export interface ModelPickerModel {
   rows: ModelPickerRow[];
   /** Unique models matching the current search (and not hidden). */
   matched: number;
-  /** Unique non-hidden models in the catalog, before searching. */
+  /** Non-hidden models within the selected provider, before text search. */
   visible: number;
+  /** All visible serving providers before either filter, in catalog order. */
+  providers: { id: string; label: string; count: number }[];
   /** Strongest query match before lifting favourites into their own group. */
   preferred?: string;
   /** Trimmed current query. */
@@ -62,6 +64,8 @@ export interface ModelPickerInput {
   favouriteIds: readonly string[];
   /** Ids hidden in Settings → Models; never shown in the picker. */
   hiddenIds: readonly string[];
+  /** Exact serving route. A vendor prefix in a model id is not a route. */
+  providerFilter?: string | null;
   query: string;
 }
 
@@ -114,11 +118,25 @@ export function buildModelPicker(
   const favourites = new Set(input.favouriteIds);
   const seen = new Set<string>();
   const visibleModels: ModelDto[] = [];
+  const counts = new Map<string, number>();
 
   for (const model of models) {
     if (hidden.has(model.id) || seen.has(model.id)) continue;
+    // The host switches by model id. Deduplicate before filtering so a
+    // duplicate id on a second provider cannot route a click to the first.
     seen.add(model.id);
-    visibleModels.push(model);
+    counts.set(model.provider, (counts.get(model.provider) ?? 0) + 1);
+    if (input.providerFilter == null || model.provider === input.providerFilter) visibleModels.push(model);
+  }
+  const providers = Array.from(counts, ([id, count]) => ({ id, label: providerLabel(id), count }));
+  const labels = new Set<string>();
+  const duplicateLabels = new Set<string>();
+  for (const { label } of providers) {
+    if (labels.has(label)) duplicateLabels.add(label);
+    labels.add(label);
+  }
+  for (const entry of providers) {
+    if (duplicateLabels.has(entry.label)) entry.label += ' · ' + entry.id;
   }
   const { matches: matchedModels, preferred } = matchModels(visibleModels, input.query);
 
@@ -174,14 +192,16 @@ export function buildModelPicker(
     matched: matchedModels.length,
     preferred,
     visible: visibleModels.length,
+    providers,
     query: input.query.trim(),
   };
 }
 
-/** `N models`, or `N of M models` while searching (simple, plural-free `models`). */
+/** Counts are scoped to the selected provider before applying text search. */
 export function modelPickerCountLabel(result: Pick<ModelPickerModel, 'matched' | 'visible' | 'query'>): string {
-  if (result.query.length > 0) return `${result.matched} of ${result.visible} models`;
-  return `${result.visible} models`;
+  const label = result.visible === 1 ? 'model' : 'models';
+  if (result.query.length > 0) return `${result.matched} of ${result.visible} ${label}`;
+  return `${result.visible} ${label}`;
 }
 
 /** Index of the initial active row: the current model when it is listed, else the first row. */
