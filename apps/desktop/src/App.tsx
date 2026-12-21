@@ -7649,7 +7649,7 @@ export function App() {
     const revision = pinRevision.current;
     const affected = 'owner' in edit ? [edit.owner] : edit.folder.members;
     const message = edit.kind === 'dissolve' ? 'Folder removed. Chats kept pinned.'
-      : edit.kind === 'rename' ? 'Pin folder renamed.' : edit.kind === 'create' ? 'Pin folder created.' : 'Pin moved.';
+      : edit.kind === 'rename' ? 'Pin folder updated.' : edit.kind === 'create' ? 'Pin folder created.' : 'Pin moved.';
     const toast = pushToast('info', message, {
       action: { label: 'Undo', onClick: () => {
         dismissToast(toast);
@@ -7698,7 +7698,7 @@ export function App() {
       ...at, anchor, label: 'Pin folder actions', header: { title: folder.name }, menuId: 'pin-folder-menu',
       width: 238, estimatedHeight: 158,
       sections: [{ id: 'folder', items: [
-        { id: 'pin-rename', label: 'Rename folder…', icon: Pencil, enabled, onSelect: () => {
+        { id: 'pin-rename', label: 'Edit folder…', description: 'Change name or color', icon: Pencil, enabled, onSelect: () => {
           if (current()) openPinDialog({ kind: 'name', workspace: folder.workspace, anchor, folder,
             folders: cur.sessionUi.pinFolders });
         } },
@@ -14921,18 +14921,6 @@ export function App() {
     window.addEventListener('storage', receive);
     return () => window.removeEventListener('storage', receive);
   }, [update]);
-  const pinControls = useMemo<PinControls | undefined>(() => {
-    if (!state.sessionUi.pinned.length || state.preferences.interfaceLayout !== 'side') return;
-    return {
-      workspace: normalizeProjectPath(board.workspacePath), folders: state.sessionUi.pinFolders ?? [],
-      order: state.sessionUi.pinOrder ?? [], owner: state.composerOwner,
-      revision: pinRevision.current, move: commitPinMove,
-      owners: projectPinOwners(state), blocked: sectionsBlocked || !!state.tabSelection,
-      toggle: (folder) => changePins({ kind: 'collapse', folder }),
-      menu: pinFolderMenu,
-    };
-  }, [state.sessionUi, state.composerOwner, state.preferences.interfaceLayout, board.workspacePath, board.activeSession, board.sessions,
-    state.overview?.sessions, state.pendingDelete, sectionsBlocked, state.tabSelection]);
   // Physical Ctrl+G remains Stop during a turn. Cmd+G is distinct on macOS.
   const groupKey = (IS_MAC_PLATFORM || !board.busy) && !state.findOpen;
   const tabSectionControls = useMemo<TabSectionControls>(() => ({
@@ -14986,6 +14974,19 @@ export function App() {
       state.pendingDelete, state.sessionUi, state.preferences.openTabs],
   );
   useLayoutEffect(() => { waitingOwners.current = waitingByTab?.owners; }, [waitingByTab]);
+  const pinControls = useMemo<PinControls | undefined>(() => {
+    if (!state.sessionUi.pinned.length || state.preferences.interfaceLayout !== 'side') return;
+    return {
+      workspace: normalizeProjectPath(board.workspacePath), folders: state.sessionUi.pinFolders ?? [],
+      waiting: waitingByTab?.waiting, failures: state.tabFailures,
+      order: state.sessionUi.pinOrder ?? [], owner: state.composerOwner,
+      revision: pinRevision.current, move: commitPinMove,
+      owners: projectPinOwners(state), blocked: sectionsBlocked || !!state.tabSelection,
+      toggle: (folder) => changePins({ kind: 'collapse', folder }),
+      menu: pinFolderMenu,
+    };
+  }, [state.sessionUi, state.composerOwner, state.preferences.interfaceLayout, board.workspacePath, board.activeSession, board.sessions,
+    state.overview?.sessions, state.pendingDelete, sectionsBlocked, state.tabSelection, waitingByTab, state.tabFailures]);
   const tabViews: SessionPreviewTab[] = state.preferences.openTabs.map((tab) => {
     const active = tab.id === state.preferences.activeTabId;
     const muted = state.sessionUi.muted.includes(tab.sessionId);
@@ -15417,6 +15418,7 @@ export function App() {
     () => state.findOpen && state.findQuery.trim() ? createTranscriptScanner(state.findQuery) : null,
     [state.findOpen, state.findQuery, state.composerOwner],
   );
+  const navigateFind = useRef<(() => void) | null>(null);
   const hasTranscript = turns.length > 0 || workerParent !== null;
   useLayoutEffect(() => {
     const content = scrollContentRef.current;
@@ -15427,18 +15429,28 @@ export function App() {
       }
       return;
     }
-    const refresh = () => {
+    let measured = -1;
+    let frame = 0;
+    const refresh = (navigate = false) => {
       const cur = ref.current;
       if (cur.composerOwner !== state.composerOwner || !cur.findOpen ||
-          cur.findQuery !== state.findQuery || content !== scrollContentRef.current) return;
-      const scan = findScan(content, scroller, cur.findIndex, cur.preferences.findPreviews);
+          cur.findQuery !== state.findQuery || content !== scrollContentRef.current ||
+          (navigate && measured === cur.findIndex)) return;
+      // A stream edit can land in the same task as Next, before the
+      // observer callback. Drain those records before trusting the index.
+      const reuse = navigate && !frame && !mutations.takeRecords().length;
+      if (frame) {
+        cancelAnimationFrame(frame);
+        frame = 0;
+      }
+      const scan = findScan(content, scroller, cur.findIndex, cur.preferences.findPreviews,
+        reuse ? 'navigate' : 'refresh');
+      measured = Math.max(0, Math.min(scan.total - 1, cur.findIndex));
       update((s) => ({
         ...s, findTotal: scan.total, findRects: scan.rects, findPreviewRows: scan.previews,
-        findIndex: Math.max(0, Math.min(scan.total - 1, s.findIndex)),
+        findIndex: measured,
       }));
     };
-    refresh();
-    let frame = 0;
     const schedule = () => {
       if (frame) return;
       frame = requestAnimationFrame(() => { frame = 0; refresh(); });
@@ -15446,20 +15458,26 @@ export function App() {
     const mutations = new MutationObserver(schedule);
     mutations.observe(content, {
       childList: true, subtree: true, characterData: true, attributes: true,
-      attributeFilter: ['hidden', 'aria-hidden', 'open'],
+      attributeFilter: ['hidden', 'aria-hidden', 'open', 'class', 'style'],
     });
     const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
     resize?.observe(scroller);
     resize?.observe(content);
     window.addEventListener('resize', schedule);
+    content.addEventListener('scroll', schedule, true);
+    navigateFind.current = () => refresh(true);
+    refresh();
     return () => {
+      navigateFind.current = null;
       mutations.disconnect();
       resize?.disconnect();
+      content.removeEventListener('scroll', schedule, true);
       window.removeEventListener('resize', schedule);
       cancelAnimationFrame(frame);
     };
-  }, [findScan, hasTranscript, state.findIndex, state.preferences.findPreviews, state.preferences.zoom,
+  }, [findScan, hasTranscript, state.preferences.findPreviews, state.preferences.zoom,
     state.workspaceDock, update]);
+  useLayoutEffect(() => { navigateFind.current?.(); }, [state.findIndex]);
 
   // Bring the active match into view (centered in the transcript scroller).
   const centeredFind = useRef<string | null>(null);

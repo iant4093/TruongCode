@@ -204,6 +204,7 @@ impl Row {
                             | Diagnostics
                             | Queue
                             | Workers
+                            | Jobs
                             | Status
                             | Stats
                             | Debug
@@ -244,8 +245,8 @@ impl Row {
             return Some("Available in a primary chat.");
         }
         match self.action {
-            Action::Native(Jobs) if state.mode.is_read_only() => {
-                return Some("Switch to Build mode to review jobs.")
+            Action::Native(Jobs) if !state.jobs_available() => {
+                return Some("Use Build mode when idle or during a regular parent turn.")
             }
             Action::Custom(index)
                 if state.commands.get(index).is_none_or(|entry| {

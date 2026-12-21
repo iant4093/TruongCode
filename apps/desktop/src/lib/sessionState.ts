@@ -164,7 +164,7 @@ export function samePinLayout(a: SessionUiState, b: SessionUiState) {
   return left.length === right.length && left.every((folder, index) => {
     const other = right[index]!;
     return folder === other || (folder.id === other.id && folder.workspace === other.workspace &&
-      folder.name === other.name && folder.collapsed === other.collapsed &&
+      folder.name === other.name && folder.color === other.color && folder.collapsed === other.collapsed &&
       folder.members.length === other.members.length &&
       folder.members.every((member, i) => samePin(member, other.members[i]!)));
   });

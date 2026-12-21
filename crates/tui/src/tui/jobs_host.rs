@@ -23,6 +23,7 @@ const UNAVAILABLE: &str = "Shell tool unavailable in this agent.";
 
 pub(super) struct Active {
     op: Pending,
+    turn: Option<u64>,
     ctx: ToolContext,
     started: i64,
     jobs: Vec<Key>,
@@ -75,20 +76,80 @@ enum Change {
 }
 
 impl Host {
+    /// Bound only by the ordinary primary turn launch and the same runner's
+    /// shell-resume path. A command override, compaction, independent worker
+    /// or custom agent never inherits this capability.
+    pub(super) fn begin_shell_turn(&mut self, job: u64) {
+        self.state.shell_turn = (self.state.mode == AgentMode::Build
+            && self.runner.mode() == AgentMode::Build
+            && self.active_agent.is_none()
+            && self.state.active_agent.is_none()
+            && self.state.worker_parent.is_none()
+            && self.session_id == self.runner.session_id()
+            && self.state.session_id == Some(self.session_id))
+        .then_some(job);
+    }
+
+    pub(super) fn jobs_origin(&self, session: Uuid, turn: Option<u64>) -> bool {
+        if self.session_id != session
+            || self.state.session_id != Some(session)
+            || self.state.shell_turn != turn
+            || self.active_job != turn
+            || self.subtask.is_some()
+            || self.state.worker_parent.is_some()
+            || self.state.cancelling
+            || self.quitting
+            || self.state.mode != AgentMode::Build
+            || self.runner.mode() != AgentMode::Build
+            || self.state.workspace_root != self.runtime.workspace_root
+            || self.active_agent != self.state.active_agent
+        {
+            return false;
+        }
+        let Some(_) = turn else {
+            return !self.state.busy && self.turn_runner.is_none();
+        };
+        let Some(runner) = self.turn_runner.as_ref() else {
+            return false;
+        };
+        let primary = self.runner.config();
+        let live = runner.config();
+        self.state.busy
+            && !self.state.turn_finished_seen
+            && self.active_agent.is_none()
+            && !runner.is_cancelled()
+            && runner.mode() == AgentMode::Build
+            && live.session_id == session
+            && live.workspace_root == self.runtime.workspace_root
+            && live.model == primary.model
+            && live.model.id == self.state.model_id
+            && Arc::ptr_eq(&primary.permission_requester, &live.permission_requester)
+            && live.tools.len() == primary.tools.len()
+            && primary
+                .tools
+                .iter()
+                .zip(&live.tools)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
     fn jobs_context(
         &self,
         session: Uuid,
+        turn: Option<u64>,
         op: &Pending,
     ) -> Result<(ToolContext, i64), &'static str> {
+        if !self.jobs_origin(session, turn) {
+            return Err(STALE);
+        }
         let row = self.prompt_owner(session).ok_or(STALE)?;
-        let config = self.runner.config();
-        if self.active_job.is_some()
-            || self.active_excerpt.is_some()
+        let runner = match turn {
+            Some(_) => self.active_parent(session).ok_or(STALE)?,
+            None => &self.runner,
+        };
+        let config = runner.config();
+        if self.active_excerpt.is_some()
             || self.runner.is_cancelled()
-            || self.state.mode != AgentMode::Build
-            || self.runner.mode() != AgentMode::Build
             || row.mode != AgentMode::Build
-            || self.active_agent != self.state.active_agent
             || self
                 .runtime
                 .repository
@@ -96,7 +157,6 @@ impl Host {
                 .map_err(|_| STALE)?
                 != self.active_agent
             || row.model_id != self.state.model_id
-            || self.state.workspace_root != self.runtime.workspace_root
         {
             return Err(STALE);
         }
@@ -112,7 +172,7 @@ impl Host {
             return Err(UNAVAILABLE);
         }
         Ok((
-            workspace_context(&self.runner, format!("jobs-{}", op.id)),
+            workspace_context(runner, format!("jobs-{}", op.id)),
             row.created_at,
         ))
     }
@@ -149,10 +209,15 @@ impl Host {
             return;
         }
         let session = menu.session;
-        if self.active_job.is_none() && self.runner.is_cancelled() && op.action == Action::List {
+        let turn = menu.turn;
+        if turn.is_none()
+            && self.active_job.is_none()
+            && self.runner.is_cancelled()
+            && op.action == Action::List
+        {
             self.rebuild_runner();
         }
-        let (ctx, started) = match self.jobs_context(session, &op) {
+        let (ctx, started) = match self.jobs_context(session, turn, &op) {
             Ok(value) => value,
             Err(message) => return self.fail_jobs(id, message),
         };
@@ -216,6 +281,7 @@ impl Host {
         });
         self.job_review = Some(Box::new(Active {
             op,
+            turn,
             ctx,
             started,
             jobs,
@@ -225,7 +291,7 @@ impl Host {
 
     fn apply_jobs(&self, active: &Active) -> Result<Change, &'static str> {
         let session = active.ctx.session_id;
-        let (ctx, started) = self.jobs_context(session, &active.op)?;
+        let (ctx, started) = self.jobs_context(session, active.turn, &active.op)?;
         if started != active.started
             || active.ctx.cancel.is_cancelled()
             || active.ctx.workspace_root != ctx.workspace_root
@@ -286,6 +352,7 @@ impl Host {
             return;
         };
         if menu.session != active.ctx.session_id
+            || menu.turn != active.turn
             || menu.pending.as_ref() != Some(&active.op)
             || match &active.op.action {
                 Action::List => false,
@@ -328,7 +395,85 @@ impl Host {
         }
     }
 
+    /// Down never probes for a shell under an Ask or Deny. Unapproved
+    /// inventories look identical to an empty one. Explicit tab changes can
+    /// still ask the user, and every real list goes through authorize_jobs.
+    pub(super) fn prefer_running_shells(&self) -> bool {
+        let Overlay::Workers(menu) = &self.state.overlay else {
+            return false;
+        };
+        if menu.session != self.session_id
+            || menu.truncated
+            || menu.rows.iter().any(|row| row.active)
+            || !self.state.activity_has_jobs()
+            || self.active_agent.is_some()
+        {
+            return false;
+        }
+        let list = Pending {
+            id: Uuid::new_v4(),
+            action: Action::List,
+            checks: Vec::new(),
+        };
+        let Ok((ctx, _)) = self.jobs_context(self.session_id, self.state.shell_turn, &list) else {
+            return false;
+        };
+        let allowed = |target: &str| {
+            self.runtime
+                .permission_engine
+                .evaluate(PermissionAction::Shell, target)
+                == PermissionEffect::Allow
+                && !ctx
+                    .permission_requester
+                    .is_explicitly_denied(PermissionAction::Shell, target)
+        };
+        if !allowed("bash_output list") {
+            return false;
+        }
+        let mut running = false;
+        for entry in BackgroundShells::global().list(ctx.session_id) {
+            if entry.session_id() != ctx.session_id
+                || entry.workspace_root() != ctx.workspace_root
+                || entry.notice_claimed()
+            {
+                continue;
+            }
+            if !allowed(&format!("bash_output {}", entry.id())) {
+                return false;
+            }
+            running |= entry.status().is_running();
+        }
+        running
+    }
+
     pub(super) fn sync_jobs(&mut self) {
+        if self.state.shell_turn.is_some()
+            && !self.jobs_origin(self.session_id, self.state.shell_turn)
+        {
+            self.state.shell_turn = None;
+        }
+        let expired = matches!(&self.state.overlay, Overlay::Jobs(menu) if !self.jobs_origin(menu.session,menu.turn));
+        if expired {
+            // Dropping the request guard withdraws any queued approval. A
+            // visible one stays denial-only until the resolver acknowledges
+            // cancellation, even if a replacement turn has already started.
+            self.job_review = None;
+            if let (Overlay::Jobs(menu), Some(modal)) =
+                (&mut self.state.overlay, &mut self.state.pending_permission)
+            {
+                if menu.owns(&modal.request) {
+                    menu.disarm();
+                    menu.rows.clear();
+                    menu.output = None;
+                    modal.answered = Some(PermissionDecision::Deny);
+                    return;
+                }
+            }
+            self.state.close_overlay();
+            if self.state.prompt_available() {
+                self.state.refresh_completion_overlay();
+            }
+        }
         if self.job_review.as_ref().is_some_and(|active| {
             !matches!(&self.state.overlay,Overlay::Jobs(menu)
             if menu.pending.as_ref()==Some(&active.op) && menu.session==active.ctx.session_id)

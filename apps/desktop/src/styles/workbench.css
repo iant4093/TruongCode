@@ -27269,6 +27269,17 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   gap: 4px;
 }
 
+[data-pin-color="blue"] .pin-folder-icon { color: var(--info-text); }
+[data-pin-color="green"] .pin-folder-icon { color: var(--ok); }
+[data-pin-color="amber"] .pin-folder-icon { color: var(--warn-text); }
+[data-pin-color="rose"] .pin-folder-icon { color: var(--danger-text); }
+.pin-folder-heading [data-pin-status] { color: var(--warn-text); }
+.pin-folder-heading [data-pin-status="failed"] { color: var(--danger-text); }
+
+/* Keep the signal legible while its decision dialog disables navigation. */
+.pin-folder-heading .tab-section-toggle:disabled:has([data-pin-status]) { opacity: 1; }
+.pin-folder-heading .tab-section-toggle:disabled:has([data-pin-status]) > :not([data-pin-status]) { opacity: .5; }
+
 .tab-section-heading.is-tabs {
   flex: 0 0 auto;
   max-width: 174px;
@@ -27462,6 +27473,40 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
 #tab-section-error,
 #pin-folder-error { color: var(--danger-text); }
 .pin-folder-dialog label { grid-template-columns: minmax(0, 1fr); }
+.pin-color-picker {
+  min-width: 0;
+  margin: 0 0 16px;
+  padding: 0;
+  border: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.pin-color-picker legend { margin-bottom: 6px; padding: 0; }
+.pin-color-picker > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(66px, 1fr));
+  gap: 6px;
+}
+.pin-folder-dialog .pin-color-picker label {
+  position: relative;
+  justify-items: center;
+  margin: 0;
+  padding: 8px 2px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.pin-color-picker label:hover { background: var(--surface-input); }
+.pin-color-picker label:has(input:checked) {
+  border-color: var(--text-secondary);
+  background: var(--surface-input);
+  color: var(--text-primary);
+}
+.pin-color-picker label:has(input:focus-visible) {
+  outline: 2px solid var(--text-primary);
+  outline-offset: 1px;
+}
+.pin-color-check { position: absolute; top: 4px; inset-inline-end: 4px; }
 .tab-section-dialog .dialog-actions {
   display: flex;
   justify-content: flex-end;

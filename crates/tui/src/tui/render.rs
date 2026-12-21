@@ -1671,6 +1671,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 add_key_hint(&mut spans, "Ctrl+Y", "request stop", theme);
             } else {
                 add_key_hint(&mut spans, "↑↓", "select", theme);
+                if state.activity_switch_available() {
+                    add_key_hint(&mut spans, "← →", "jobs", theme);
+                }
                 add_key_hint(&mut spans, "Ctrl+A", "filter", theme);
                 add_key_hint(&mut spans, "F5", "refresh", theme);
                 if menu.row().is_some_and(|row| row.cancel) {
@@ -1696,6 +1699,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                         theme,
                     );
                     if menu.output.is_none() {
+                        if state.activity_switch_available() {
+                            add_key_hint(&mut spans, "← →", "workers", theme);
+                        }
                         add_key_hint(&mut spans, "Enter", "output", theme);
                     }
                     add_key_hint(&mut spans, "F5", "refresh", theme);

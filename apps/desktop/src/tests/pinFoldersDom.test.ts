@@ -618,3 +618,85 @@ describe('pin order ownership after navigation', () => {
     expect(forbidden()).toEqual([]);
   });
 });
+
+describe('choosing pin folder colors', () => {
+  const radio = (color: string) => node<HTMLInputElement>('.pin-color-picker [value="' + color + '"]');
+  const edit = async () => {
+    await key(toggle(), 'F10', { shiftKey: true });
+    await click(item('pin-rename'));
+  };
+
+  it('creates with an optional named choice, cancels safely and restores the default with one reversible edit', async () => {
+    await mount();
+    await organize(1);
+    expect(node('.pin-color-picker legend').textContent).toBe('Folder color');
+    expect(radio('neutral').checked).toBe(true);
+    expect(document.querySelectorAll('.pin-color-picker label')).toHaveLength(5);
+    await setName('Review');
+    await click(radio('blue'));
+    expect(radio('blue').checked).toBe(true);
+    await click(confirm());
+    expect(folders()?.[0]).toMatchObject({ name: 'Review', color: 'blue' });
+    expect(toggle().getAttribute('aria-description')).toContain('Blue folder');
+    await reload();
+    await edit();
+    expect(radio('blue').checked).toBe(true);
+    expect(confirm().disabled).toBe(true);
+    await click(radio('amber'));
+    expect(confirm().disabled).toBe(false);
+    await key(radio('amber'), 'Escape');
+    expect(folders()?.[0]?.color).toBe('blue');
+    await edit();
+    await click(radio('neutral'));
+    await click(confirm());
+    expect(folders()?.[0]).not.toHaveProperty('color');
+    expect(toggle().parentElement?.dataset.pinColor).toBeUndefined();
+    await click(undo());
+    expect(toggle().parentElement?.dataset.pinColor).toBe('blue');
+    expect(draft()).toBe('Keep my draft');
+    expect(forbidden()).toEqual([]);
+  });
+
+  it('preserves customized order, duplicate tabs and membership across a combined rename and color edit', async () => {
+    await mount({ folders: [group] });
+    await context(recent(0));
+    await click(action('pin-down'));
+    const order = storedOrder();
+    const views = names();
+    await edit();
+    await setName('Final');
+    await click(radio('green'));
+    await key(field(), 'Enter');
+    expect(folders()).toEqual([{ ...group, name: 'Final', color: 'green' }]);
+    expect(toggle().parentElement?.dataset.pinColor).toBe('green');
+    expect(storedOrder()).toEqual(order);
+    await click(undo());
+    expect(folders()).toEqual([group]);
+    expect(storedOrder()).toEqual(order);
+    expect(names()).toEqual(views);
+    expect(forbidden()).toEqual([]);
+  });
+
+  it('will not overwrite another window’s color-only edit or replay its obsolete Undo', async () => {
+    await mount({ folders: [group] });
+    await edit();
+    await click(radio('amber'));
+    const elsewhere = { ...group, color: 'rose' };
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ pinned, pinFolders: [elsewhere] }));
+    await click(confirm());
+    expect(folders()).toEqual([elsewhere]);
+    expect(toggle().parentElement?.dataset.pinColor).toBe('rose');
+    expect(document.body.textContent).toContain('Pins changed in another window');
+    await edit();
+    await click(radio('blue'));
+    await click(confirm());
+    const external = { ...group, color: 'green' };
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ pinned, pinFolders: [external] }));
+    await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY })); });
+    await click(undo());
+    expect(folders()).toEqual([external]);
+    expect(toggle().parentElement?.dataset.pinColor).toBe('green');
+    expect(document.body.textContent).toContain('Undo is unavailable');
+    expect(forbidden()).toEqual([]);
+  });
+});

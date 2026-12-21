@@ -60,6 +60,7 @@ import type { HomeOverview, ProjectDto, SessionDto } from '../contract';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { GroupSelected, sectionRecent, type SectionRowProps, type TabSectionControls } from './TabSections';
 import { PinFolderHeader, type PinControls } from './PinFolders';
+import { pinActivity } from '../lib/pinActivity';
 import { pinLayout, type PinGesture } from '../lib/pinOrder';
 import { usePinDrag } from './PinDrag';
 import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
@@ -674,12 +675,16 @@ function SidebarImpl({
       const shown = new Set(members.filter((row) => keep(row) || row.session.id === pendingSessionId)
         .map((row) => row.rootId));
       const visible = folder.collapsed ? members.filter((row) => shown.has(row.rootId)) : members;
+      const status = pinActivity(folder, members, {
+        owners: pinControls.owners, active: activeSessionId, running: runningIdSet, stopping: stoppingIdSet,
+        muted: mutedIds, unread: unreadIds, waiting: pinControls.waiting, failures: pinControls.failures,
+      });
       return <Fragment key={'pins:' + folder.id}>
         <PinFolderHeader controls={pinControls} folder={folder}
           count={members.filter((row) => !row.isChild).length}
           active={members.some((row) => row.session.id === activeSessionId)}
           running={members.filter((row) => runningIdSet.has(row.session.id)).length}
-          unread={members.filter((row) => !row.isChild && unread(row)).length} />
+          unread={status.unread} mark={status.mark} />
         {visible.length > 0 && <div className="pin-folder-members">{render(visible)}</div>}
       </Fragment>;
     });

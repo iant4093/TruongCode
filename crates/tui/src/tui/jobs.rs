@@ -60,6 +60,7 @@ pub(in crate::tui) struct Tail {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Menu {
     pub(in crate::tui) session: Uuid,
+    pub(in crate::tui) turn: Option<u64>,
     pub(in crate::tui) rows: Vec<Row>,
     pub(in crate::tui) selected: usize,
     pub(in crate::tui) pending: Option<Pending>,
@@ -82,9 +83,10 @@ impl fmt::Debug for Menu {
 }
 
 impl Menu {
-    fn new(session: Uuid) -> Self {
+    fn new(session: Uuid, turn: Option<u64>) -> Self {
         Self {
             session,
+            turn,
             rows: Vec::new(),
             selected: 0,
             pending: None,
@@ -179,14 +181,10 @@ impl AppState {
             return Vec::new();
         };
         self.suppress_repeat = true;
-        if !self.tab_idle()
-            || self.worker_parent.is_some()
-            || self.mode.is_read_only()
-            || self.overlay.is_modal()
-        {
+        if !self.jobs_available() || self.overlay.is_modal() {
             self.push_notice(
                 NoticeKind::Warning,
-                "Review background jobs while the primary chat is idle in Build mode.",
+                "Review jobs in the primary chat when idle or during a regular Build turn.",
             );
             return Vec::new();
         }
@@ -204,7 +202,7 @@ impl AppState {
             }
             self.composer.clear();
         }
-        let mut menu = Box::new(Menu::new(session));
+        let mut menu = Box::new(Menu::new(session, self.shell_turn));
         let effects = menu.begin(Action::List);
         self.overlay = Overlay::Jobs(menu);
         effects

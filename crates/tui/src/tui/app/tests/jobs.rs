@@ -1,5 +1,7 @@
 use super::*;
 
+mod activity;
+
 use crate::tui::state::jobs::Menu;
 use opencode_core::background_shells::KillReason;
 

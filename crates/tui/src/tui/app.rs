@@ -1364,6 +1364,7 @@ impl Host {
                     Overlay::Jobs(menu)
                         if decision != PermissionDecision::Deny
                             && (decision != PermissionDecision::Allow
+                                || !self.jobs_origin(menu.session, menu.turn)
                                 || !self.state.permission_view.is_some_and(|view| {
                                     view.id == request_id && view.max == 0
                                 })
@@ -1578,6 +1579,7 @@ impl Host {
             .begin(self.session_id, job_id, source == TurnSource::Queue);
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
         let runner = self.runner.clone();
+        self.begin_shell_turn(job_id);
         self.state.begin_mini_turn(job_id, &runner);
         self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
@@ -1668,6 +1670,7 @@ impl Host {
         self.state.debug.start();
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
         let runner = self.runner.clone();
+        self.begin_shell_turn(job_id);
         self.state.begin_mini_turn(job_id, &runner);
         self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
@@ -2257,6 +2260,7 @@ impl Host {
     /// Cancel whichever turn/subtask is active and drop the per-turn runner
     /// handles (used before creating or switching sessions).
     fn cancel_active_work(&mut self) {
+        self.state.shell_turn = None;
         self.file_index.cancel();
         self.state.file_menu.reset();
         self.active_excerpt = None;
@@ -2983,6 +2987,7 @@ impl Host {
                     })
                     && matches!(&result, Ok(outcome) if outcome.reason == TurnStopReason::Completed && outcome.session_id == self.session_id);
                 self.active_job = None;
+                self.state.shell_turn = None;
                 self.turn_runner = None;
                 self.subtask = None;
                 self.turn_children.clear();
@@ -3049,6 +3054,7 @@ impl Host {
                     return;
                 }
                 self.active_job = None;
+                self.state.shell_turn = None;
                 self.turn_runner = None;
                 self.turn_children.clear();
                 self.state.clear_questions();
@@ -3153,6 +3159,7 @@ impl Host {
                     return;
                 }
                 self.active_job = None;
+                self.state.shell_turn = None;
                 self.turn_runner = None;
                 self.subtask = None;
                 self.turn_children.clear();

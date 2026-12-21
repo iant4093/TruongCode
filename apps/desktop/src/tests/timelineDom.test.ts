@@ -67,14 +67,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function mount(prefs: Partial<UiPreferences> = {}, { busy = false, worker = false, text = request } = {}) {
+async function mount(prefs: Partial<UiPreferences> = {}, { busy = false, worker = false, text = request, reply = response } = {}) {
   const active = worker ? session({ id: CHILD_SESSION_ID, parent_id: SESSION_ID }) : session();
   displayed = snapshot({
     session: active, sessions: worker ? [session(), active] : [active],
     busy, running_session_id: busy ? active.id : null, running_session_ids: busy ? [active.id] : [],
     messages: [
       userMessage('question', text, 1, active.id),
-      assistantMessage('answer', [textPart(response)], 2, active.id),
+      assistantMessage('answer', [textPart(reply)], 2, active.id),
     ],
   });
   localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
@@ -353,4 +353,29 @@ it('resumes following after a normal send by default', async () => {
   await key('Enter', {}, get('.composer-input'));
   expect(scroll.scrollTop).toBe(1000);
   expect(get('.jump-latest')).toBeNull();
+});
+
+it('finds formatted reply text and refreshes immediately when the next key follows a DOM change', async () => {
+  await mount({ findPreviews: true }, { text: 'subject', reply: 'Run **cargo** test. Run `cargo` test.' });
+  await key('f', { code: 'KeyF', ctrlKey: true });
+  const input = get('.find-input');
+  await type('.find-input', 'run cargo test');
+  expect(get('[data-find-status]').textContent).toBe('1 of 2');
+  const emphasized = get('.turn-feed strong');
+  expect(emphasized.textContent).toBe('cargo');
+  const check = vi.spyOn(emphasized, 'matches');
+  await key('Enter', {}, input);
+  expect(get('[data-find-status]').textContent).toBe('2 of 2');
+  expect(check).not.toHaveBeenCalled();
+  await act(async () => {
+    emphasized.firstChild!.textContent = 'other';
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  });
+  expect(check).toHaveBeenCalled();
+  expect(get('[data-find-status]').textContent).toBe('1 of 1');
+  check.mockRestore();
+  await click('.find-preview-trigger');
+  expect(get('.find-previews mark').textContent).toBe('Run cargo test');
+  expect(container.querySelectorAll('.find-previews mark')).toHaveLength(1);
+  expect(get('.find-previews [role=option] span[dir]').textContent).toBe('Run other test. Run cargo test.');
 });

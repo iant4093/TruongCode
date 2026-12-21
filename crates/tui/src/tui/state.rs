@@ -614,6 +614,8 @@ pub fn format_tokens(tokens: u64) -> String {
     }
 }
 
+#[path = "activity.rs"]
+mod activity;
 mod edit;
 #[path = "jobs.rs"]
 pub(super) mod jobs;
@@ -1265,6 +1267,8 @@ struct VariantRequest {
 pub struct AppState {
     /// Affects display only. The runner and fork paths use stored history.
     pub(crate) mini_replay: Option<usize>,
+    /// Only a regular, unmodified primary Build turn may inspect live shells.
+    pub(super) shell_turn: Option<u64>,
     pub(super) mini_turn: Option<super::mini::summary::Measurement>,
     /// Changes when a restored transcript replaces the visible entries.
     pub(super) transcript_epoch: u64,
@@ -1432,6 +1436,7 @@ impl AppState {
             .unwrap_or_else(|| workspace_root.display().to_string());
         Self {
             mini_replay: None,
+            shell_turn: None,
             mini_turn: None,
             transcript_epoch: 0,
             variant_request: None,

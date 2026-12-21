@@ -289,11 +289,17 @@ impl Host {
             return;
         };
         let parent = menu.session;
+        let prefer_busy = std::mem::take(&mut menu.prefer_busy);
         menu.pending = None;
         if let Err(message) = self.run_worker_action(parent, action).await {
             self.worker_review = None;
             if let Overlay::Workers(menu) = &mut self.state.overlay {
                 menu.invalidate(message);
+            }
+        } else if prefer_busy && self.prefer_running_shells() {
+            self.worker_review = None;
+            if let [super::Effect::Jobs(id)] = self.state.switch_activity().as_slice() {
+                self.authorize_jobs(*id);
             }
         }
     }

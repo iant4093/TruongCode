@@ -6,17 +6,24 @@ import type { OpenTab } from './tabs';
 type Scope = Parameters<typeof closedOwner>[0] & {
   preferences: { openTabs: readonly OpenTab[] };
   pendingDelete: { hiddenIds: readonly string[] } | null;
-  sessionUi: Pick<SessionUiState, 'archived' | 'hidden' | 'unread'>;
+  sessionUi: Pick<SessionUiState, 'archived' | 'hidden' | 'unread'> &
+    Partial<Pick<SessionUiState, 'pinned' | 'pinFolders'>>;
 };
 type Root = { root: string; workspace: string };
 
 export type TabFailure = ClosedOwner & { sessionId: string };
 
 function visibleOwner(s: Scope, id: string) {
-  if (!s.preferences.openTabs.some((tab) => tab.sessionId === id) ||
-      s.pendingDelete?.hiddenIds.includes(id) || s.sessionUi.archived.includes(id) ||
+  if (s.pendingDelete?.hiddenIds.includes(id) || s.sessionUi.archived.includes(id) ||
       s.sessionUi.hidden.includes(id)) return;
-  return closedOwner(s, id);
+  if (s.preferences.openTabs.some((tab) => tab.sessionId === id)) return closedOwner(s, id);
+  // A grouped pin remains visible when its last tab is closed. Home alone
+  // cannot establish a closed pin's owner in the active project.
+  if (!s.sessionUi.pinned?.includes(id) || !s.sessionUi.pinFolders?.length) return;
+  const owner = closedOwner(s, id);
+  if (owner?.workspace === s.board.workspacePath && s.sessionUi.pinFolders.some((folder) =>
+    folder.workspace === owner.workspace &&
+    folder.members.some((member) => member.id === id && member.createdAt === owner.createdAt))) return owner;
 }
 
 /** Window-local only. The ordinary unread flag is persisted separately.

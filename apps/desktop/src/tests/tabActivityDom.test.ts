@@ -209,3 +209,113 @@ describe('live tab activity', () => {
     status('Unread');
   });
 });
+
+const folderToggle = () => document.querySelector<HTMLButtonElement>('.pin-folder-heading button')!;
+const folderSignal = () => document.querySelector<HTMLElement>('.pin-folder-heading [data-pin-status]')?.dataset.pinStatus;
+const groupedSessions = [first, task, second];
+async function mountFolder(options: { muted?: string[]; unread?: string[]; closed?: boolean } = {}) {
+  const members = groupedSessions.map((row) => ({ id: row.id, createdAt: row.created_at }));
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({
+    pinned: groupedSessions.map((row) => row.id), muted: options.muted, unread: options.unread,
+    pinFolders: [{ id: 'group', workspace: '/work/demo', name: 'Build', color: 'green', collapsed: true, members }],
+  }));
+  if (!options.closed) return mount();
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    openTabs: [{ id: 'first', sessionId: first.id }, { id: 'second', sessionId: second.id }],
+    activeTabId: 'first', interfaceLayout: 'side',
+  }));
+  saveDrafts({ [draftStorageKey(first.id)]: 'Keep this draft' });
+  await act(async () => root.render(createElement(App)));
+  expect(tab('task')).toBeNull();
+}
+const checkFolderPrivacy = () => {
+  expect(folderToggle().outerHTML.toLowerCase()).not.toContain('private');
+  expect(folderToggle().outerHTML).not.toContain(task.id);
+  expect(folderToggle().outerHTML).not.toContain(worker.id);
+  expect(folderToggle().outerHTML).not.toContain(nested.id);
+  expect(records().toLowerCase()).not.toContain('private');
+  expect(records()).not.toContain('tabFailures');
+  expect(records()).not.toContain('failure');
+  expect(composer().value).toBe('Keep this draft');
+  expect(tab('first').getAttribute('aria-selected')).toBe('true');
+};
+
+describe('pin folder activity in the workbench', () => {
+  it.each([false, true])('aggregates worker questions, approvals and masked requests for muted pins without leaking details (closed=%s)', async (closed) => {
+    running = [task.id];
+    await mountFolder({ closed, muted: [task.id], unread: [second.id] });
+    expect(folderSignal()).toBe('unread');
+    expect(folderToggle().getAttribute('aria-description')).toContain('Green folder');
+    await emit(ask, 'question-asked');
+    expect(folderSignal()).toBe('question');
+    expect(folderToggle().getAttribute('aria-description')).toContain('Needs input');
+    checkFolderPrivacy();
+    await emit(permission);
+    expect(folderSignal()).toBe('approval');
+    expect(folderToggle().getAttribute('aria-description')).toContain('Needs approval');
+    expect(folderToggle().querySelector('.tab-unread-dot')).toBeNull();
+    checkFolderPrivacy();
+    await emit({ type: 'permission_resolved', request_id: 'approval', decision: 'deny' });
+    expect(folderSignal()).toBe('question');
+    await emit({ id: request.id, status: 'skipped' }, 'question-resolved');
+    expect(folderSignal()).toBe('unread');
+    await emit(secret, 'secret-requested');
+    expect(folderSignal()).toBe('question');
+    checkFolderPrivacy();
+    await emit({ ...secret, status: 'skipped' }, 'secret-resolved');
+    expect(folderSignal()).toBe('unread');
+    running = [];
+    await finish('error');
+    expect(folderSignal()).toBe('unread');
+    expect(folderToggle().title).not.toContain('Turn failed');
+    checkFolderPrivacy();
+  });
+
+  it.each([false, true])('keeps only a generic failure until read and returns to the ordinary unread mark across reload (closed=%s)', async (closed) => {
+    running = [task.id];
+    await mountFolder({ closed, unread: [second.id] });
+    running = [];
+    await finish('error');
+    expect(folderSignal()).toBe('failed');
+    expect(folderToggle().getAttribute('aria-description')).toContain('Turn failed');
+    expect(folderToggle().getAttribute('aria-description')).toContain('2 unread');
+    expect(records()).not.toContain('failed');
+    checkFolderPrivacy();
+    await act(async () => folderToggle().click());
+    expect(folderSignal()).toBeUndefined();
+    expect(folderToggle().title).not.toContain('Turn failed');
+    await act(async () => folderToggle().click());
+    expect(folderSignal()).toBe('failed');
+    await act(async () => root.render(null));
+    await mount();
+    expect(folderSignal()).toBe('unread');
+    expect(folderToggle().getAttribute('aria-description')).toContain('2 unread');
+    expect(folderToggle().title).not.toContain('Turn failed');
+    checkFolderPrivacy();
+  });
+
+  it('removes a failure when the exact chat opens and never promotes a duplicate to a separate owner', async () => {
+    await mountFolder();
+    running = [second.id];
+    await finish('error');
+    expect(folderSignal()).toBe('failed');
+    expect(folderToggle().title).toContain('1 unread');
+    expect(folderToggle().title).toContain('3 pinned chats');
+    await act(async () => tab('copy').click());
+    expect(folderSignal()).toBeUndefined();
+    expect(folderToggle().title).not.toContain('unread');
+    expect(folderToggle().title).not.toContain('Turn failed');
+    expect(marker('task')).toBeNull();
+    expect(marker('copy')).toBeNull();
+  });
+
+  it('drops unverified membership after replacement even if the prior chat finishes late', async () => {
+    await mountFolder();
+    running = [second.id];
+    sessions = [first, { ...task, created_at: task.created_at + 1 }, second];
+    await finish('error');
+    expect(folderToggle().title).toContain('2 pinned chats');
+    expect(folderSignal()).toBeUndefined();
+    checkFolderPrivacy();
+  });
+});

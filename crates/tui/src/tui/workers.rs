@@ -29,6 +29,7 @@ pub(in crate::tui) struct Row {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Menu {
     pub(in crate::tui) session: Uuid,
+    pub(in crate::tui) prefer_busy: bool,
     pub(in crate::tui) ticket: Uuid,
     pub(in crate::tui) rows: Vec<Row>,
     pub(in crate::tui) active: bool,
@@ -151,6 +152,7 @@ impl AppState {
         let mut menu = Box::new(Menu {
             session,
             ticket: Uuid::new_v4(),
+            prefer_busy: false,
             rows: Vec::new(),
             active: true,
             truncated: false,

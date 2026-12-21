@@ -105,6 +105,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+T", "Cycle reasoning effort, including Default"),
     ("Ctrl+B", "Move running bash commands to the background"),
     ("/jobs", "Review shells in this chat · Ctrl+D to review stop"),
+    ("Down · ← / →", "Activity when unclaimed · switch workers and jobs"),
     ("/workers", "Worker activity · Ctrl+A switches active / inactive"),
     (
         "Enter",
@@ -908,6 +909,13 @@ impl AppState {
             }
             KeyCode::Up | KeyCode::Down => {
                 let down = key.code == KeyCode::Down;
+                if down
+                    && key.kind == KeyEventKind::Press
+                    && key.modifiers.is_empty()
+                    && self.down_opens_activity()
+                {
+                    return self.open_activity();
+                }
                 if self.composer.is_empty() && (down || self.tool_count() > 0) {
                     if down {
                         self.select_next_tool();
@@ -1413,6 +1421,13 @@ impl AppState {
         if matches!(self.overlay, Overlay::Diagnostics(_)) {
             self.handle_diagnostic_key(key);
             return Vec::new();
+        }
+        if key.kind == KeyEventKind::Press
+            && key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Left | KeyCode::Right)
+            && self.activity_switch_available()
+        {
+            return self.switch_activity();
         }
         if matches!(self.overlay, Overlay::Workers(_)) {
             return self.handle_workers_key(key);

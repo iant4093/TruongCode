@@ -79,3 +79,62 @@ it('keeps dense-search counts and late navigation exact with bounded layout and 
   expect(result.previews.at(-1)?.before).toBe('…' + 'X'.repeat(44));
   expect(result.previews.at(-1)?.after).toBe('');
 });
+
+it('matches phrases across emphasis, links and code spans with DOM ranges in source UTF-16 units', () => {
+  content.innerHTML = '<div class="turn-feed"><p>💡 A <b>bold</b> <a href="#">link</a> and <code>syntax</code>.</p>' +
+    '<pre><span>let </span><span>x</span> = <span>42</span>;</pre></div>';
+  const before = content.innerHTML;
+  const words = createTranscriptScanner('a bold link and syntax')(content, scroller, 0, true);
+  expect(words.total).toBe(1);
+  expect(words.previews).toEqual([{
+    index: 0, source: 'Reply', before: '💡 ', match: 'A bold link and syntax', after: '.',
+  }]);
+  expect(measured).toHaveBeenCalledExactlyOnceWith('A bold link and syntax');
+  const code = createTranscriptScanner('let x = 42')(content, scroller, 0, true);
+  expect(code.total).toBe(1);
+  expect(measured).toHaveBeenLastCalledWith('let x = 42');
+  expect(content.innerHTML).toBe(before);
+});
+
+it('folds complete graphemes split by formatting, including a trailing combining mark', () => {
+  content.innerHTML = '<p><b>Str</b>a<i>ß</i>e <em>cafe</em>\u0301!</p>';
+  const result = createTranscriptScanner('strasse cafe')(content, scroller, 0, true);
+  expect(result.previews[0]?.match).toBe('Straße cafe\u0301');
+  expect(measured).toHaveBeenCalledExactlyOnceWith('Straße cafe\u0301');
+});
+
+it('does not invent a phrase across controls, hidden fragments, paragraphs or collapsed details', () => {
+  const scan = createTranscriptScanner('left right');
+  for (const boundary of [
+    '<br>', '<button>ignored</button>', '<img alt="ignored">', '<span hidden>secret</span>',
+    '<span style="display:none">secret</span>', '<i aria-hidden="true">secret</i>',
+    '<span class="sr-only">secret</span>', '<details>secret</details>', '</div><div>',
+  ]) {
+    content.innerHTML = '<div>left ' + boundary + 'right</div>';
+    expect(scan(content, scroller, 0, true).total, boundary).toBe(0);
+  }
+  content.innerHTML = '<details><summary>left <b>right</b></summary>left <b>right</b></details>';
+  expect(scan(content, scroller, 0, true).total).toBe(1);
+  content.querySelector('details')!.open = true;
+  expect(scan(content, scroller, 0, true).total).toBe(2);
+});
+
+it('does no empty-query work and reuses the text index only for clean movement in this root', () => {
+  content.innerHTML = '<p>one <b>needle</b></p><p>two needle</p>';
+  const matches = vi.spyOn(content.firstElementChild!, 'matches');
+  expect(createTranscriptScanner('   ')(content, scroller, 0, true).total).toBe(0);
+  expect(matches).not.toHaveBeenCalled();
+  const scan = createTranscriptScanner('needle');
+  const first = scan(content, scroller, 0, true);
+  expect(first.total).toBe(2);
+  expect(matches).toHaveBeenCalledOnce();
+  matches.mockClear();
+  scroller.getBoundingClientRect = () => new DOMRect(20, 10, 300, 500);
+  const moved = scan(content, scroller, 1, true, 'navigate');
+  expect(matches).not.toHaveBeenCalled();
+  expect(moved.rects[1].top).not.toBe(first.rects[1].top);
+  const replacement = document.createElement('div');
+  replacement.textContent = 'other';
+  expect(scan(replacement, scroller, 0, true, 'navigate').total).toBe(0);
+  matches.mockRestore();
+});

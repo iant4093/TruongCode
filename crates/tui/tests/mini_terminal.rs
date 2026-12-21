@@ -713,3 +713,38 @@ fn mini_pty_keeps_workers_off_primary_screen_and_returns_to_scrollback() {
         assert!(!public.contains(private));
     }
 }
+
+#[test]
+fn mini_pty_activity_switching_keeps_both_panels_and_permissions_private() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"\x1b[B");
+    term.wait(ENTER);
+    term.wait("Workers");
+    term.wait("Active (0)");
+    term.wait("Recorded");
+    term.send(b"\x1b[C");
+    term.wait("permission required");
+    term.wait("bash_output list");
+    term.send(b"n");
+    term.wait("denied");
+    term.send(b"\x1b[D");
+    // The diff renderer skips unchanged spaces in the status line.
+    term.wait("Ctrl+A");
+    term.wait("filter");
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    for private in [
+        "Workers",
+        "Active (0)",
+        "Ctrl+A",
+        "Recorded",
+        "bash_output list",
+        "permission required",
+        "denied",
+    ] {
+        assert!(!public.contains(private));
+    }
+}

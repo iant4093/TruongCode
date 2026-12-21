@@ -1,12 +1,20 @@
 import { normalizeProjectPath } from './projects';
 import type { SidebarSessionRow } from './sidebarProjects';
 
+export const PIN_COLORS = ['blue', 'green', 'amber', 'rose'] as const;
+export type PinColor = (typeof PIN_COLORS)[number];
+
+function pinColor(value: unknown) {
+  return PIN_COLORS.find((color) => value === color);
+}
+
 export interface PinMember { id: string; createdAt: number }
 export interface PinOwner extends PinMember { workspace: string }
 export interface PinFolder {
   id: string;
   workspace: string;
   name: string;
+  color?: PinColor;
   collapsed: boolean;
   members: PinMember[];
 }
@@ -67,7 +75,10 @@ export function parsePinFolders(input: unknown, pinned: readonly string[]): PinF
       kept.push({ id: member.id, createdAt: member.createdAt });
       count++;
     }
-    if (kept.length) result.push({ id, workspace, name: name.trim(), collapsed: row.collapsed === true, members: kept });
+    const color = pinColor(row.color);
+    if (kept.length) result.push({
+      id, workspace, name: name.trim(), ...(color && { color }), collapsed: row.collapsed === true, members: kept,
+    });
   }
   return result;
 }
@@ -81,10 +92,10 @@ export function withoutUnpinned(folders: readonly PinFolder[], pinned: readonly 
 }
 
 export type PinEdit =
-  | { kind: 'rename'; folder: PinFolder; name: string }
+  | { kind: 'rename'; folder: PinFolder; name: string; color?: PinColor | null }
   | { kind: 'collapse'; folder: PinFolder }
   | { kind: 'dissolve'; folder: PinFolder }
-  | { kind: 'create'; owner: PinOwner; name: string }
+  | { kind: 'create'; owner: PinOwner; name: string; color?: PinColor | null }
   | { kind: 'assign'; owner: PinOwner; folder: PinFolder | null };
 
 export function editPinFolders(folders: PinFolder[], edit: PinEdit): PinFolder[] {
@@ -93,8 +104,14 @@ export function editPinFolders(folders: PinFolder[], edit: PinEdit): PinFolder[]
     if (!folders.includes(folder)) return folders;
     if (edit.kind === 'dissolve') return folders.filter((f) => f !== folder);
     if (edit.kind === 'collapse') return folders.map((f) => f === folder ? { ...f, collapsed: !f.collapsed } : f);
-    if (folder.name === edit.name.trim() || folderNameIssue(folders, folder.workspace, edit.name, folder.id)) return folders;
-    return folders.map((f) => f === folder ? { ...f, name: edit.name.trim() } : f);
+    const color = edit.color === undefined ? folder.color : pinColor(edit.color);
+    const name = edit.name.trim();
+    if ((folder.name === name && folder.color === color) ||
+        folderNameIssue(folders, folder.workspace, edit.name, folder.id)) return folders;
+    const next = { ...folder, name };
+    if (color) next.color = color;
+    else delete next.color;
+    return folders.map((f) => f === folder ? next : f);
   }
   const { owner } = edit;
   const prior = folderFor(folders, owner);
@@ -116,7 +133,9 @@ export function editPinFolders(folders: PinFolder[], edit: PinEdit): PinFolder[]
   if (edit.kind === 'create') {
     let n = 1;
     while (folders.some((f) => f.id === 'pins-' + n)) n++;
-    next.push({ id: 'pins-' + n, workspace: owner.workspace, name: edit.name.trim(), collapsed: false, members: [member] });
+    const color = pinColor(edit.color);
+    next.push({ id: 'pins-' + n, workspace: owner.workspace, name: edit.name.trim(),
+      ...(color && { color }), collapsed: false, members: [member] });
   }
   return next;
 }
