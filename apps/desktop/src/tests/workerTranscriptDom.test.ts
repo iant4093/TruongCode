@@ -174,6 +174,62 @@ async function enterDraft(altKey = false) {
   });
 }
 
+describe('MCP prompt delivery identity', () => {
+  const initial: ComposerMcpPrompt = {
+    connection: 'first-client', name: 'review', server: 'peer.one', command: 'peer_one:review',
+    title: null, hint: null, description: 'Review',
+    arguments: [{ name: 'topic', required: true, description: null }],
+  };
+  async function change(prompts: ComposerMcpPrompt[]) {
+    bridge.prompts = prompts;
+    vi.useFakeTimers();
+    try {
+      bridge.catalog!({ payload: { change: 'prompts', server: 'peer.one', generation: 2 } });
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it.each(['send', 'queue', 'steer'])('keeps a removed prompt out of %s and preserves the draft', async (action) => {
+    bridge.prompts = [initial];
+    await mount(action === 'steer', false, 'build');
+    const draft = await typeDraft('/peer_one:review private');
+    await change([]);
+    await enterDraft(action === 'queue');
+    expect(draft.value).toBe('/peer_one:review private');
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'invoke_mcp_prompt')).toBe(false);
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it.each([
+    { ...initial, server: 'peer/one', connection: 'second-client' },
+    { ...initial, connection: 'second-client' },
+    { ...initial, name: 'review-renamed' },
+    { ...initial, arguments: [{ name: 'other', required: true, description: null }] },
+  ])('requires a fresh selection when the same alias changes its target or schema ($server, $name)', async (next) => {
+    bridge.prompts = [initial];
+    await mount(false, false, 'build');
+    await typeDraft('/peer_one:review private');
+    await change([next]);
+    const draft = await typeDraft('/peer_one:review private2');
+    await enterDraft();
+    expect(draft.value).toBe('/peer_one:review private2');
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'invoke_mcp_prompt')).toBe(false);
+    expectNoSubmissions();
+    expect(JSON.stringify(localStorage)).not.toContain('first-client');
+    await typeDraft('ordinary prompt');
+    await typeDraft('/peer_one:review updated');
+    await enterDraft();
+    expect(bridge.invoke).toHaveBeenCalledWith('invoke_mcp_prompt', {
+      expectedWorkspace: '/work/demo', expected: next, arguments: { [next.arguments[0]!.name]: 'updated' },
+    });
+    expect(draft.value).toBe('/peer_one:review updated');
+    expectNoSubmissions();
+  });
+});
+
 describe('Draft permission ownership', () => {
   const fresh = '10000000-1000-4000-8000-100000000003';
   const unrelated = '10000000-1000-4000-8000-100000000004';
@@ -1172,7 +1228,7 @@ describe('Selecting source in the active chat', () => {
 
   it.each(['send', 'queue', 'steer'])('rejects stale %s expansion after a quote edit', async (delivery) => {
     bridge.prompts = [{
-      name: 'review', server: 'demo', command: 'demo:review', title: null, hint: null,
+      name: 'review', server: 'demo', connection: 'first-client', command: 'demo:review', title: null, hint: null,
       description: 'Review', arguments: [{ name: 'topic', required: true, description: null }],
     }];
     await mount(delivery === 'steer', false, 'build');
@@ -1399,7 +1455,7 @@ describe('Selecting source in the active chat', () => {
 
   it.each(['send', 'queue', 'steer'])('rejects stale %s expansion when a PDF read starts', async (delivery) => {
     bridge.prompts = [{
-      name: 'review', server: 'demo', command: 'demo:review', title: null, hint: null,
+      name: 'review', server: 'demo', connection: 'first-client', command: 'demo:review', title: null, hint: null,
       description: 'Review', arguments: [{ name: 'topic', required: true, description: null }],
     }];
     await mount(delivery === 'steer', false, 'build');
@@ -1441,7 +1497,7 @@ describe('Selecting source in the active chat', () => {
   it('leaves the priority draft untouched when its target turn ends during MCP expansion', async () => {
     priorityKeys();
     bridge.prompts = [{
-      name: 'review', server: 'demo', command: 'demo:review', title: null, hint: null,
+      name: 'review', server: 'demo', connection: 'first-client', command: 'demo:review', title: null, hint: null,
       description: 'Review', arguments: [{ name: 'topic', required: true, description: null }],
     }];
     await mount(true, false, 'build');
@@ -2155,7 +2211,7 @@ describe('Desktop back and forward navigation', () => {
 
   it.each(['menu', 'prompts'])('keeps the newer prompt result when a stale %s read finishes last', async (stale) => {
     const prompt = {
-      name: 'review', server: 'demo', command: 'demo:review', title: null, hint: null,
+      name: 'review', server: 'demo', connection: 'first-client', command: 'demo:review', title: null, hint: null,
       description: 'Review', arguments: [{ name: 'topic', required: true, description: null }],
     };
     bridge.prompts = [prompt];
@@ -2194,7 +2250,7 @@ describe('Desktop back and forward navigation', () => {
 
   it('updates MCP prompt hints in place without rescanning files, sending, or losing input', async () => {
     const prompt = {
-      name: 'review', server: 'demo', command: 'demo:review', title: null, hint: null,
+      name: 'review', server: 'demo', connection: 'first-client', command: 'demo:review', title: null, hint: null,
       description: 'Review', arguments: [{ name: 'topic', required: true, description: null }],
     };
     await mount(false, false, 'build');

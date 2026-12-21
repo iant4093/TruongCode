@@ -42,7 +42,9 @@ function checkedRows(request: Request, data: HomeOverview): Result {
 
 /** Load only a project underrepresented in Home. The response is local to
  * the current Search view, never a replacement for the global overview. */
-export function useSearchRecents(source: HomeOverview | undefined, workspace: string, loading: boolean, retry: number) {
+export function useSearchRecents(
+  source: HomeOverview | undefined, workspace: string, loading: boolean, retry: number, cacheOnly = false,
+) {
   const selection = useMemo(() => selectProject(source, workspace, retry), [source, workspace, retry]);
   const request = selection?.status === 'missing' ? selection : null;
   const [result, setResult] = useState<Result | null>(null);
@@ -51,6 +53,9 @@ export function useSearchRecents(source: HomeOverview | undefined, workspace: st
       setResult(null);
       return;
     }
+    // While filtering, use only a response already shown for this exact
+    // source and project. Cancel pending reads and never start a new one.
+    if (cacheOnly) return;
     let current = true;
     void getHomeOverview(request.workspace).then((data) => {
       if (current) setResult(checkedRows(request, data));
@@ -58,7 +63,8 @@ export function useSearchRecents(source: HomeOverview | undefined, workspace: st
       if (current) setResult({ request, status: 'error' });
     });
     return () => { current = false; };
-  }, [request, loading]);
+  }, [request, loading, cacheOnly]);
   if (!selection || selection.status === 'ready') return selection;
+  if (cacheOnly) return !loading && result?.request === request && result.status === 'ready' ? result : null;
   return !loading && result?.request === request ? result : { status: 'pending' as const };
 }

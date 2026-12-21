@@ -363,7 +363,7 @@ describe('custom command template expansion (T79)', () => {
     const commands: ComposerCommand[] = [
       composerCommand({ name: 'review', builtin: true, template: null }),
       composerCommand({ name: 'mcp', builtin: true, template: null }),
-      composerCommand({ name: 'demo:review', builtin: false, template: null, mcp: { command: 'demo:review', server: 'demo', name: 'review', title: null, description: 'MCP', arguments: [], hint: null } }),
+      composerCommand({ name: 'demo:review', builtin: false, template: null, mcp: { connection: 'first-client', command: 'demo:review', server: 'demo', name: 'review', title: null, description: 'MCP', arguments: [], hint: null } }),
       composerCommand({ name: 'review2' }),
       composerCommand({ name: 'standup', template: 'Summarize today.\n\n$ARGUMENTS' }),
     ];

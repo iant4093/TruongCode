@@ -1,0 +1,59 @@
+import type { HomeOverview, HomeSession } from '../contract';
+import { closedOwner } from './closedTabHistory';
+import { searchHomeSessions } from './home';
+import type { HomeBoard } from './homeQuick';
+import { normalizeSessionId, SESSION_MENTION_PREFIX } from './sessionMentions';
+import { validAccessWorkspace } from './workspaceAccess';
+
+export interface ReferenceInventory {
+  board: HomeBoard;
+  source?: HomeOverview;
+  loading: boolean;
+  error: boolean;
+  hidden: readonly string[];
+  archived: readonly string[];
+  pending: readonly string[];
+}
+
+// Only a complete copied ID or composer token is a direct reference. A
+// fragment, path, or sentence containing one remains an ordinary text query.
+export function parseSessionReference(query: string): string | null {
+  const raw = query.trim();
+  const token = raw.startsWith(SESSION_MENTION_PREFIX) ? raw.slice(SESSION_MENTION_PREFIX.length) : raw;
+  if (token.length !== 36) return null;
+  const id = normalizeSessionId(token);
+  return id === '00000000-0000-0000-0000-000000000000' ? null : id;
+}
+
+/** Home and scoped project rows already passed quickCandidates. For the
+ * merged switcher and Search lists also check the original inventories,
+ * before de-duplication could have hidden a conflicting owner. */
+export function referenceMatch(
+  rows: readonly HomeSession[],
+  query: string,
+  inventory?: ReferenceInventory,
+): HomeSession | null {
+  const id = parseSessionReference(query);
+  if (!id) return null;
+  const matches = rows.filter((row) => row.id === id);
+  const row = matches[0];
+  if (matches.length !== 1 || !row || row.parent_id !== null || !validAccessWorkspace(row.workspace_path) ||
+      !Number.isSafeInteger(row.created_at) || row.created_at <= 0) return null;
+  if (!inventory) return row;
+  const { board, source, loading, error, hidden, archived, pending } = inventory;
+  if (!source || loading || error || source.workspace_path !== board.workspacePath ||
+      !validAccessWorkspace(board.workspacePath) || hidden.includes(id) || archived.includes(id) || pending.includes(id) ||
+      source.projects.filter((project) => project.path === row.workspace_path).length !== 1 ||
+      source.sessions.filter((item) => item.id === id).length > 1 ||
+      board.sessions.filter((item) => item.id === id).length > 1) return null;
+  const owner = closedOwner({ board, overview: source }, id);
+  return owner?.workspace === row.workspace_path && owner.createdAt === row.created_at ? row : null;
+}
+
+export function referenceFirst(matches: HomeSession[], row: HomeSession | null): HomeSession[] {
+  return row ? [row, ...matches.filter((item) => item.id !== row.id)] : matches;
+}
+
+export function matchSessionTitles(rows: readonly HomeSession[], query: string, pinned: readonly string[]) {
+  return referenceFirst(searchHomeSessions(rows, query, pinned), referenceMatch(rows, query));
+}

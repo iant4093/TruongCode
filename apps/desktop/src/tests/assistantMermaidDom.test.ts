@@ -897,4 +897,83 @@ describe('native text selection during streaming', () => {
     expect(remove).toHaveBeenCalledWith('selectionchange', listener);
     expect(maybe('.md-streaming')).toBeNull();
   });
+
+  it('waits for a raw selection, then formats only completed paragraphs and preserves a later selection', async () => {
+    const render = (text: string, status: TurnView['status'] = 'streaming') =>
+      renderTurn(makeTurn({ status, blocks: [textBlock('a', 0, text)] }));
+    const start = 'Check **first** case';
+    const complete = start + '\n\nCheck _second_ case';
+    const extended = complete + '\n\nThird **pending**';
+    render(start);
+    const raw = q('.md-streaming').firstChild!;
+    const selection = select(raw, 8, 13);
+    render(complete);
+    expect(selection.toString()).toBe('first');
+    expect(q('.md-streaming').firstChild).toBe(raw);
+    expect(maybe('.md-streaming strong')).toBeNull();
+    act(() => {
+      selection.removeAllRanges();
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    const first = q('.md-streaming strong');
+    expect(first.textContent).toBe('first');
+    expect(q('.md-streaming').lastChild).toBe(raw);
+    expect(maybe('.md-streaming em')).toBeNull();
+    const scan = createTranscriptScanner('Check first case');
+    expect(scan(container, container, 0, true).previews[0]?.source).toBe('Reply');
+    select(first.firstChild!, 5, 0);
+    render(extended);
+    expect(q('.md-streaming strong')).toBe(first);
+    expect(selection.toString()).toBe('first');
+    expect(q('.md-streaming em').textContent).toBe('second');
+    expect(q('.md-streaming').lastChild?.textContent).toBe('Third **pending**');
+    expect(scan(container, container, 0, true).total).toBe(1);
+    render(extended, 'completed');
+    expect(q('.md-streaming strong')).toBe(first);
+    expect(selection.toString()).toBe('first');
+    await click(q('.turn-copy-button'));
+    expect(copyToClipboard).toHaveBeenCalledWith(extended);
+    select(first.firstChild!, 1, 1);
+    expect(maybe('.md-streaming')).toBeNull();
+    expect(container.querySelectorAll('.turn-feed p')).toHaveLength(3);
+    expect(container.querySelectorAll('.turn-feed strong')).toHaveLength(2);
+    expect(scan(container, container, 0, true).total).toBe(1);
+  });
+
+  it('keeps fences and later prose raw past the safe prefix, even with a selection across both', async () => {
+    const render = (text: string, status: TurnView['status'] = 'streaming') =>
+      renderTurn(makeTurn({ status, blocks: [textBlock('a', 0, text)] }));
+    const start = 'A **stable** paragraph\n\nWatch this.';
+    const source = start + '\n\n~~~mermaid\n' + FLOW + '\n~~~\n\n**After**\n\nMore';
+    render(start);
+    const prefix = q('.md-streaming strong').firstChild!;
+    const tail = q('.md-streaming').lastChild!;
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(prefix, 2, tail, 5);
+    render(source);
+    expect(selection.anchorNode).toBe(prefix);
+    expect(selection.focusNode).toBe(tail);
+    expect(renderMermaidDiagram).not.toHaveBeenCalled();
+    select(tail, 0, 0);
+    expect(q('.md-streaming').lastChild?.textContent).toBe(source.slice(start.indexOf('Watch')));
+    expect(container.querySelectorAll('.md-streaming strong')).toHaveLength(1);
+    expect(renderMermaidDiagram).not.toHaveBeenCalled();
+    render(source, 'completed');
+    await flush();
+    expect(renderMermaidDiagram).toHaveBeenCalledTimes(1);
+    expect(container.querySelectorAll('.turn-feed strong')).toHaveLength(2);
+  });
+
+  it('discards formatted nodes and pending state on a corrective rewrite', () => {
+    const render = (text: string) =>
+      renderTurn(makeTurn({ status: 'streaming', blocks: [textBlock('a', 0, text)] }));
+    render('Earlier **answer**\n\nMore');
+    const prior = q('.md-streaming strong');
+    const selection = select(prior.firstChild!, 0, 4);
+    render('Another **answer**\n\nCorrection');
+    expect(selection.toString()).toBe('');
+    expect(prior.isConnected).toBe(false);
+    expect(q('.md-streaming strong')).not.toBe(prior);
+    expect(q('.md-streaming').lastChild?.textContent).toBe('Correction');
+  });
 });

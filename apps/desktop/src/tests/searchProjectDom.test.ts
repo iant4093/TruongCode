@@ -93,6 +93,68 @@ afterEach(() => {
 });
 
 describe('project-scoped session search', () => {
+  const historyOverview = { workspace_path: here, projects, sessions };
+  const historyBoard = { workspacePath: here, sessions: [a!], activeSession: a! };
+  const references = { historyOverview, historyBoard, initialQuery: '@session:' + b!.id };
+
+  it('keeps one exact reference ahead of pinned text hits with snippets and verified opening', async () => {
+    const onPickReference = vi.fn();
+    const onOpenSession = vi.fn();
+    await show({ ...references, pinnedIds: [a!.id], onPickReference, onOpenSession });
+    expect(titles()).toEqual(['Away']);
+    expect(searchCalls()).toEqual([]);
+    await settle();
+    expect(searchCalls()).toEqual([{ query: references.initialQuery, limit: SEARCH_RESULT_LIMIT }]);
+    expect(titles()).toEqual(['Away', 'Here']);
+    expect(document.querySelector('.session-result-row')?.textContent).toContain('A match');
+    await click('.session-result-row');
+    expect(onPickReference).toHaveBeenCalledWith(b, historyOverview);
+    expect(onOpenSession).not.toHaveBeenCalled();
+    await change(here);
+    expect(titles()).toEqual([]);
+    await settle();
+    expect(titles()).toEqual(['Here']);
+    await click('.session-result-row');
+    expect(onOpenSession).toHaveBeenCalledWith(a!.id);
+  });
+
+  it('retains a visible ID while text search fails and retries, then drops it on stale or hidden inventory', async () => {
+    const options = { ...references, onPickReference: vi.fn(), initialQuery: b!.id, initialWorkspace: other };
+    find.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([]);
+    await show(options);
+    await settle();
+    expect(titles()).toEqual(['Away']);
+    expect(document.querySelector('[role=alert]')?.textContent).toContain('offline');
+    await click('.search-error button');
+    expect(titles()).toEqual(['Away']);
+    await settle();
+    expect(titles()).toEqual(['Away']);
+    expect(document.querySelector('[role=alert]')).toBeNull();
+    expect(searchCalls()).toEqual(Array(2).fill({ workspace: other, query: b!.id, limit: SEARCH_RESULT_LIMIT }));
+    for (const overlay of [{ hiddenIds: [b!.id] }, { archivedIds: [b!.id] }, { pendingDeletedIds: [b!.id] },
+      { hiddenEmptyIds: [b!.id] }, { historyBoard: { ...historyBoard, activeSession: b! } },
+      { historyOverview: { ...historyOverview, sessions: [b!, b!] } }, { projects: [projects[0]!] }]) {
+      await show({ ...options, ...overlay });
+      expect(titles()).toEqual([]);
+    }
+  });
+
+  it('does not associate a duplicate or re-created ID with an existing result or its focused button', async () => {
+    const options = { ...references, onPickReference: vi.fn() };
+    find.mockResolvedValueOnce([a, { ...b, created_at: NOW + 1 }]).mockResolvedValueOnce([b, b, a]);
+    await show(options);
+    const button = document.querySelector<HTMLButtonElement>('.session-result-row')!;
+    button.focus();
+    expect(button).toBe(document.activeElement);
+    await settle();
+    expect(titles()).toEqual(['Here']);
+    expect(button.isConnected).toBe(false);
+    await show({ ...options, initialQuery: b!.id, focusSignal: 2 });
+    await settle();
+    expect(titles()).toEqual(['Here']);
+    expect(options.onPickReference).not.toHaveBeenCalled();
+  });
+
   it('filters recents and their hidden and archived counts without a new search', async () => {
     await show();
     expect([...scope().options].map((option) => option.textContent)).toEqual(['All projects', here, other]);
@@ -208,6 +270,31 @@ describe('a project outside the Home recents limit', () => {
   const source = { workspace_path: here, projects: scopedProjects, sessions: [a!] };
   const props = { historyOverview: source, projects: scopedProjects, sessions: source.sessions, initialWorkspace: other };
   const reply = { workspace_path: here, projects: [scopedProjects[1]!], sessions: [b!, hidden!, archived!] };
+
+  it('keeps the selected project’s verified recent ID while filtering and retrying without another metadata scan', async () => {
+    invoke.mockResolvedValueOnce(reply);
+    const options = { ...props, historyBoard: { workspacePath: here, sessions: [a!], activeSession: a! },
+      onPickReference: vi.fn() };
+    find.mockRejectedValueOnce(new Error('offline')).mockResolvedValue([]);
+    await show(options);
+    expect(titles()).toEqual(['Away']);
+    const typing = { ...options, initialQuery: b!.id, focusSignal: 2 };
+    await show(typing);
+    await settle();
+    expect(titles()).toEqual(['Away']);
+    await click('.search-error button');
+    await settle();
+    expect(titles()).toEqual(['Away']);
+    await click('.session-result-row');
+    expect(options.onPickReference).toHaveBeenCalledWith(b, source);
+    await show({ ...typing, historyOverview: { ...source } });
+    expect(titles()).toEqual([]);
+    await change(here);
+    await settle();
+    expect(titles()).toEqual([]);
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === 'get_home_overview'))
+      .toEqual([['get_home_overview', { workspace: other }]]);
+  });
 
   it('gets only missing primary metadata after Home settles, then applies visibility and pending changes locally', async () => {
     invoke.mockResolvedValueOnce(reply);

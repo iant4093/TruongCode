@@ -89,6 +89,49 @@ afterEach(() => {
 });
 
 describe('project chat browsing in the desktop switcher', () => {
+  it.each(['quick', 'all'] as const)('routes exact %s picks through the guarded owner and never reassigns stale Enter', async (mode) => {
+    const onOpenSession = vi.fn();
+    const note = { ...visible, title: 'See @session:' + local.id };
+    const options = { mode, sessions: [note, local], onOpenSession, pinnedIds: [note.id] };
+    await render(options);
+    await type('@session:' + local.id);
+    expect(titles()).toEqual(['Local', note.title]);
+    expect(active()?.textContent).toContain('ID match');
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(files).not.toHaveBeenCalled();
+    await key('Enter');
+    expect(pick).toHaveBeenCalledWith(local, source);
+    await render({ ...options, sessions: [note], inventory: { ...inventory, hidden: [local.id] } });
+    expect(titles()).toEqual([note.title]);
+    expect(active()).toBeNull();
+    await key('Enter');
+    expect(onOpenSession).not.toHaveBeenCalled();
+    expect(pick).toHaveBeenCalledTimes(1);
+    await key('ArrowDown');
+    await key('Enter');
+    expect(onOpenSession).toHaveBeenCalledWith(note.id);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('finds only the exact selected project’s visible chats, without another request', async () => {
+    await render();
+    await drill();
+    for (const text of [local.id, rows[3]!.id, rows[4]!.id, rows[5]!.id, visible.id.slice(0, 8)]) {
+      await type(text);
+      expect(titles()).toEqual([]);
+    }
+    await type(visible.id);
+    expect(titles()).toEqual(['Visible']);
+    await type('@session:' + muted.id);
+    expect(titles()).toEqual(['Muted']);
+    await key('Enter');
+    expect(pick).toHaveBeenCalledWith(muted, source);
+    expect(invoke.mock.calls).toEqual([['get_home_overview', { workspace: other }]]);
+    expect(files).not.toHaveBeenCalled();
+    await render({ inventory: { ...inventory, source: { ...source, sessions: [muted, muted] } } });
+    expect(titles()).toEqual([]);
+  });
+
   it('preserves normal Enter, returns to the query and exact duplicate name, and filters only visible titles', async () => {
     await render();
     await type('app');

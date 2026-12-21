@@ -5327,3 +5327,188 @@ async fn live_notification_targets_the_connected_client_even_for_duplicate_displ
     assert!(names.contains("peer_2_pong") && !names.contains("peer_pong"));
     manager.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bound_prompt_rejects_reconnected_client_and_changed_or_invalid_arguments_before_dispatch()
+{
+    let first = HttpMock::start(HttpMode::Extras).await;
+    let second = HttpMock::start(HttpMode::Extras).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    manager.connect(&first.config("demo")).await.unwrap();
+    let bound = manager.bound_prompts();
+    assert_eq!(
+        bound
+            .iter()
+            .map(|(_, info)| info.clone())
+            .collect::<Vec<_>>(),
+        manager.prompts()
+    );
+    let (id, review) = bound
+        .into_iter()
+        .find(|(_, prompt)| prompt.command == "demo:review")
+        .unwrap();
+    let args = BTreeMap::from([("topic".to_owned(), "private_argument".to_owned())]);
+    let gets = |mock: &HttpMock| {
+        mock.recorded()
+            .iter()
+            .filter(|request| request.rpc_method() == Some("prompts/get"))
+            .count()
+    };
+
+    for change in [
+        "command",
+        "argument order",
+        "required",
+        "name",
+        "description",
+    ] {
+        let mut changed = review.clone();
+        match change {
+            "command" => changed.command.push_str("_2"),
+            "argument order" => changed.arguments.swap(0, 1),
+            "required" => changed.arguments[0].required = false,
+            "name" => changed.name = "ping".into(),
+            "description" => changed.description = None,
+            _ => unreachable!(),
+        }
+        let error = manager
+            .get_prompt_if_current(&changed, id, &args)
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("private_argument"));
+    }
+    assert!(matches!(
+        manager
+            .get_prompt_if_current(&review, id, &BTreeMap::new())
+            .await,
+        Err(McpError::InvalidPromptArguments { .. })
+    ));
+    assert_eq!(gets(&first), 0);
+    assert!(manager.disconnect("demo").await);
+    assert!(manager
+        .get_prompt_if_current(&review, id, &args)
+        .await
+        .is_err());
+    manager.connect(&second.config("demo")).await.unwrap();
+    let (new_id, current) = manager
+        .bound_prompts()
+        .into_iter()
+        .find(|(_, info)| info == &review)
+        .unwrap();
+    assert_ne!(id, new_id);
+    assert!(manager
+        .get_prompt_if_current(&review, id, &args)
+        .await
+        .is_err());
+    assert_eq!(gets(&first), 0);
+    assert_eq!(gets(&second), 0);
+    let result = manager
+        .get_prompt_if_current(&current, new_id, &args)
+        .await
+        .unwrap();
+    assert!(result.text.contains("private_argument"));
+    assert_eq!(gets(&second), 1);
+    manager.shutdown().await;
+    first.stop().await;
+    second.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bound_prompt_collision_reassignment_requires_the_exact_current_command_and_client() {
+    let first = HttpMock::start(HttpMode::Extras).await;
+    let second = HttpMock::start(HttpMode::Extras).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    manager.connect(&first.config("demo/one")).await.unwrap();
+    let (id, old) = manager
+        .bound_prompts()
+        .into_iter()
+        .find(|(_, p)| p.command == "demo_one:review")
+        .unwrap();
+    manager.connect(&second.config("demo.one")).await.unwrap();
+    let bound = manager.bound_prompts();
+    let (other_id, other) = bound
+        .iter()
+        .find(|(_, p)| p.command == old.command)
+        .unwrap();
+    let (same_id, renamed) = bound
+        .iter()
+        .find(|(_, p)| p.command == "demo_one:review_2")
+        .unwrap();
+    assert_eq!(*same_id, id);
+    assert_ne!(*other_id, id);
+    assert_eq!(other.server, "demo.one");
+    assert_eq!(renamed.server, "demo/one");
+    let args = BTreeMap::from([("topic".to_owned(), "reviewed".to_owned())]);
+    assert!(manager
+        .get_prompt_if_current(&old, id, &args)
+        .await
+        .is_err());
+    assert!(manager
+        .get_prompt_if_current(other, id, &args)
+        .await
+        .is_err());
+    assert!(manager
+        .get_prompt_if_current(renamed, *other_id, &args)
+        .await
+        .is_err());
+    for mock in [&first, &second] {
+        assert!(!mock
+            .recorded()
+            .iter()
+            .any(|request| request.rpc_method() == Some("prompts/get")));
+    }
+    let result = manager
+        .get_prompt_if_current(renamed, id, &args)
+        .await
+        .unwrap();
+    assert!(result.text.contains("reviewed"));
+    assert_eq!(
+        first
+            .recorded()
+            .iter()
+            .filter(|req| req.rpc_method() == Some("prompts/get"))
+            .count(),
+        1
+    );
+    assert!(!second
+        .recorded()
+        .iter()
+        .any(|request| request.rpc_method() == Some("prompts/get")));
+    manager.shutdown().await;
+    first.stop().await;
+    second.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bound_prompt_duplicate_display_names_are_resolved_by_client_id() {
+    let first = HttpMock::start(HttpMode::Extras).await;
+    let second = HttpMock::start(HttpMode::Extras).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    manager.connect(&first.config("example")).await.unwrap();
+    manager.connect(&second.config("example")).await.unwrap();
+    let rows = manager.bound_prompts();
+    let (id, review) = rows
+        .iter()
+        .find(|(_, p)| p.command == "example:review_2")
+        .unwrap();
+    let args = BTreeMap::from([("topic".to_owned(), "second only".to_owned())]);
+    manager
+        .get_prompt_if_current(review, *id, &args)
+        .await
+        .unwrap();
+    assert!(!first
+        .recorded()
+        .iter()
+        .any(|request| request.rpc_method() == Some("prompts/get")));
+    assert_eq!(
+        second
+            .recorded()
+            .iter()
+            .filter(|request| request.rpc_method() == Some("prompts/get"))
+            .count(),
+        1
+    );
+    manager.shutdown().await;
+    first.stop().await;
+    second.stop().await;
+}

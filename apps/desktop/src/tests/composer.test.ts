@@ -889,7 +889,7 @@ describe('session mention helpers (T44)', () => {
 // ---------------------------------------------------------------------------
 
 const mcpPrompt = (overrides: Partial<ComposerMcpPrompt> = {}): ComposerMcpPrompt => ({
-  command: 'demo:review',
+  connection: 'first-client', command: 'demo:review',
   server: 'demo',
   name: 'review',
   title: 'Code Review',

@@ -1054,13 +1054,13 @@ pub async fn delete_custom_skill(
 #[tauri::command]
 pub async fn invoke_mcp_prompt(
     state: State<'_, Arc<AppRuntime>>,
-    server: String,
-    prompt: String,
+    expected_workspace: String,
+    expected: crate::dto::ComposerMcpPrompt,
     arguments: std::collections::BTreeMap<String, String>,
 ) -> Result<McpPromptResultDto, String> {
     state
         .inner()
-        .invoke_mcp_prompt(&server, &prompt, arguments)
+        .invoke_mcp_prompt(&expected_workspace, &expected, arguments)
         .await
 }
 

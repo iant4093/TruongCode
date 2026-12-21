@@ -401,7 +401,6 @@ import {
   buildMcpPromptArguments,
   commandPrefill,
   directoryArgument,
-  matchMcpPromptDraft,
   mcpPromptUsage,
 } from './lib/composer';
 import {
@@ -658,6 +657,7 @@ import {
 } from './lib/sendRecovery';
 import { reviewMedia, stagedMedia } from './lib/inputMedia';
 import { mcpCatalogRefresh } from './lib/mcpCatalog';
+import { bindMcpDraft, resolveMcpDraft } from './lib/mcpDraft';
 import type { DirectSubmit, QueueIntent } from './lib/composerKeys';
 import {
   defaultSessionExportPath,
@@ -999,6 +999,7 @@ interface AppState {
   renameError: string | null;
   /** Host slash commands + workspace files for the composer popups. */
   composerMenu: ComposerMenu | null;
+  mcpBinding: ReturnType<typeof bindMcpDraft>;
   /** Recent projects from session history for the shared project switcher. */
   projects: ProjectDto[];
   /** Trigger element of the open recent-project menu (null when closed). */
@@ -1619,6 +1620,7 @@ function initialAppState(): AppState {
     renameBusy: false,
     renameError: null,
     composerMenu: null,
+    mcpBinding: null,
     projects: [],
     projectMenuAnchor: null,
     worktrees: null,
@@ -1935,6 +1937,11 @@ export function App() {
         pendingAttachments: [], quotes: [], worktreeMenuAnchor: null,
         renameOpen: false, renameTarget: null, renameSuggest: false, renameBusy: false,
       };
+    }
+    if (changedOwner || next.draft !== previous.draft || next.composerMenu !== previous.composerMenu) {
+      const binding = bindMcpDraft(changedOwner ? null : previous.mcpBinding,
+        next.draft, next.composerMenu?.mcp_prompts ?? []);
+      if (binding !== next.mcpBinding) next = { ...next, mcpBinding: binding };
     }
     // Draft replacements outside the editor have no trustworthy edit range.
     // A rejected send restores its own immutable media snapshot separately.
@@ -3599,8 +3606,9 @@ export function App() {
       if (desktopAction(text)) return { error: 'Run a local command directly, outside a template.' };
       return { text, overrides: commandOverridesForMatch(customMatch) };
     }
-    const match = matchMcpPromptDraft(rawDraft, ref.current.composerMenu?.mcp_prompts ?? []);
-    if (match === null) return null;
+    const current = ref.current;
+    const match = resolveMcpDraft(current.mcpBinding, rawDraft, current.composerMenu?.mcp_prompts ?? []);
+    if (match === null || 'error' in match) return match;
     // A second Enter while the first `prompts/get` is in flight is ignored
     // silently (the first submit owns the draft) — never send raw command text.
     if (mcpPromptBusyRef.current) return { busy: true };
@@ -3615,8 +3623,8 @@ export function App() {
     mcpPromptBusyRef.current = true;
     try {
       const result = await invokeMcpPrompt(
-        match.prompt.server,
-        match.prompt.name,
+        current.board.workspacePath,
+        match.prompt,
         validated.arguments,
       );
       return { text: result.text, overrides: null };
@@ -14903,7 +14911,8 @@ export function App() {
   );
   const closedHistory = state.paletteOpen && state.paletteMode === 'closed' ? closedSearchFor(state) : null;
   const paletteInventory = useMemo<PaletteInventory | undefined>(() => {
-    if (!state.paletteOpen || (state.paletteMode !== 'quick' && state.paletteMode !== 'projects')) return;
+    if (!state.paletteOpen || (state.paletteMode !== 'quick' && state.paletteMode !== 'projects' &&
+        state.paletteMode !== 'all')) return;
     return {
       board: { workspacePath: board.workspacePath, sessions: board.sessions, activeSession: board.activeSession },
       source: state.overview ?? undefined, loading: state.overviewLoading, error: !!state.overviewError,
@@ -15508,15 +15517,15 @@ export function App() {
   // prompt name, usage line and any positional-argument validation error under
   // the textarea (the send boundary re-validates and never sends raw args).
   const mcpPromptHint = useMemo(() => {
-    const match = matchMcpPromptDraft(state.draft, state.composerMenu?.mcp_prompts ?? []);
-    if (match === null) return null;
+    const match = resolveMcpDraft(state.mcpBinding, state.draft, state.composerMenu?.mcp_prompts ?? []);
+    if (match === null || 'error' in match) return null;
     const validated = buildMcpPromptArguments(match.prompt, match.args);
     return {
       title: `${match.prompt.server}/${match.prompt.name}`,
       usage: mcpPromptUsage(match.prompt),
       error: validated.error,
     };
-  }, [state.draft, state.composerMenu]);
+  }, [state.draft, state.composerMenu, state.mcpBinding]);
   const composerFiles = state.composerMenu?.files ?? NO_FILES;
   const composerSkills = state.composerMenu?.skills ?? NO_SKILLS;
 
@@ -17178,6 +17187,13 @@ export function App() {
       sessions={visibleOverview?.sessions ?? NO_SESSIONS}
       projects={visibleOverview?.workspace_path === board.workspacePath ? visibleOverview.projects : undefined}
       historyOverview={state.overview?.workspace_path === board.workspacePath ? state.overview : undefined}
+      historyBoard={board}
+      onPickReference={(row, source) => {
+        const cur = ref.current;
+        if (cur.view !== 'search' || cur.searchFocusSignal !== state.searchFocusSignal ||
+            cur.composerOwner !== state.composerOwner || cur.overview !== source) return;
+        void handleOpenSession(row.id, { projectResult: { row, source } });
+      }}
       hiddenEmptyIds={hiddenEmptyIds}
       initialWorkspace={state.searchInitialWorkspace}
       loading={state.overviewLoading}

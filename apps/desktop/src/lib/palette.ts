@@ -10,6 +10,7 @@ import type { WorkerChoice, WorkerFamily } from './workerTranscript';
 import { sessionDescendants } from './sessionTree';
 import { closedSearchRows, type ClosedSearch, type ClosedHit } from './closedTabs';
 import { homeSessionProject, homeSessionTitle, sortHomeSessions } from './home';
+import { parseSessionReference, referenceFirst, referenceMatch, type ReferenceInventory } from './sessionReference';
 import { orderPinnedFirst } from './sessionState';
 import type { SidebarProject } from './sidebarProjects';
 import type { ShortcutHints } from './view';
@@ -715,17 +716,22 @@ export function filterPaletteCommands(
  * Filter recent sessions by title or project name (trimmed, case-insensitive,
  * newest first). Empty queries return the newest `limit` sessions; matching
  * queries return up to `limit` hits. Subagent child rows are never listed.
- * Pinned threads (T20) sort first before the limit is applied; callers filter
- * out archived sessions before calling.
+ * An exact reference ranks ahead of pinned threads before the limit is
+ * applied. Callers supply only visible rows. Archive mode searches text only.
  */
 export function filterPaletteSessions(
   sessions: readonly HomeSession[],
   query: string,
   limit: number = PALETTE_SESSION_LIMIT,
   pinned: readonly string[] = [],
+  scope?: ReferenceInventory | 'archived',
 ): HomeSession[] {
   const needle = query.trim().toLowerCase();
-  const sorted = sortHomeSessions(sessions.filter((session) => session.parent_id === null));
+  // A stale or ambiguous reference cannot re-enter as a same-ID literal
+  // title match. Keep other chats mentioning the token searchable.
+  const id = scope === 'archived' ? null : parseSessionReference(query);
+  const reference = id && scope !== 'archived' ? referenceMatch(sessions, id, scope) : null;
+  const sorted = sortHomeSessions(sessions.filter((session) => session.parent_id === null && session.id !== id));
   const matched =
     needle.length === 0
       ? sorted
@@ -734,7 +740,7 @@ export function filterPaletteSessions(
           const project = homeSessionProject(session).toLowerCase();
           return title.includes(needle) || project.includes(needle);
         });
-  return orderPinnedFirst(matched, pinned).slice(0, Math.max(0, Math.trunc(limit)));
+  return referenceFirst(orderPinnedFirst(matched, pinned), reference).slice(0, Math.max(0, Math.trunc(limit)));
 }
 
 export type PaletteEntry =
@@ -744,7 +750,7 @@ export type PaletteEntry =
   | { kind: 'setting'; setting: SettingHit; disabledReason?: string }
   | { kind: 'project'; project: SidebarProject; disabledReason?: string }
   | { kind: 'command'; command: PaletteCommand }
-  | { kind: 'session'; session: HomeSession; scoped?: boolean }
+  | { kind: 'session'; session: HomeSession; scoped?: boolean; reference?: boolean }
   | { kind: 'file'; file: WorkspaceFileMatch };
 
 /** Stable React key / aria option id for an entry. */
@@ -755,6 +761,9 @@ export function paletteEntryKey(entry: PaletteEntry): string {
   if (entry.kind === 'setting') return 'setting:' + entry.setting.tab + ':' + entry.setting.label;
   if (entry.kind === 'project') return `project:${entry.project.path}`;
   if (entry.kind === 'command') return `command:${entry.command.id}`;
+  if (entry.kind === 'session' && entry.reference) {
+    return `reference:${entry.session.id}:${entry.session.created_at}:${entry.session.workspace_path}`;
+  }
   if (entry.kind === 'session') return entry.scoped
     ? `project-session:${entry.session.id}:${entry.session.created_at}`
     : `session:${entry.session.id}`;
@@ -781,6 +790,7 @@ export function boundPaletteFiles(
 }
 
 export interface PaletteScope {
+  inventory?: ReferenceInventory;
   workers?: readonly WorkerChoice[];
   workerBlocked?: string;
   closedSearch?: ClosedSearch;
@@ -855,12 +865,15 @@ export function paletteResults(
     : mode === 'archived' ? [] : commands;
   const matchedCommands = filterPaletteCommands(available, query);
   const matchedSessions = mode === 'commands' || mode === 'projects' ? []
-    : mode === 'archived' ? filterPaletteSessions(scope.archived ?? [], query, Number.MAX_SAFE_INTEGER)
-    : filterPaletteSessions(sessions, query, mode === 'quick' && needle ? Number.MAX_SAFE_INTEGER : PALETTE_SESSION_LIMIT, pinned);
+    : mode === 'archived' ? filterPaletteSessions(scope.archived ?? [], query, Number.MAX_SAFE_INTEGER, [], 'archived')
+    : filterPaletteSessions(sessions, query, mode === 'quick' && needle ? Number.MAX_SAFE_INTEGER : PALETTE_SESSION_LIMIT, pinned, scope.inventory);
+  const reference = (mode === 'all' || mode === 'quick') && matchedSessions[0]?.id === parseSessionReference(query)
+    ? matchedSessions[0] : null;
   const matchedFiles = mode === 'all' || mode === 'quick'
     ? (needle ? boundPaletteFiles(files) : boundPaletteFiles(scope.recentFiles ?? [], 5))
     : [];
-  const sessionEntries = matchedSessions.map((session) => ({ kind: 'session' as const, session }));
+  const sessionEntries = matchedSessions.map((session): PaletteEntry => session === reference
+    ? { kind: 'session', session, reference: true } : { kind: 'session', session });
   const fileEntries = matchedFiles.map((file) => ({ kind: 'file' as const, file }));
   const settingEntries = needle && scope.includeSettings && (mode === 'all' || mode === 'quick')
     ? paletteSettings(query).map((setting) => ({ kind: 'setting' as const, setting, disabledReason: scope.settingsBlocked }))
@@ -869,6 +882,7 @@ export function paletteResults(
   const order: PaletteGroup[] = mode === 'quick' || mode === 'projects'
     ? ['project', 'session', 'setting', 'file', 'command']
     : ['command', 'setting', 'file', 'session'];
+  if (reference) order.unshift(...order.splice(order.indexOf('session'), 1));
   const groups = { command: commandEntries, file: fileEntries, project: projects, session: sessionEntries,
     setting: settingEntries, closed: [], recent: [], worker: [] };
   return {

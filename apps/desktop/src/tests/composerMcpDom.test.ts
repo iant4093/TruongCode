@@ -13,7 +13,7 @@ import { buildDesktopCommands } from '../lib/composer';
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const MCP_PROMPT: ComposerMcpPrompt = {
-  command: 'demo:review',
+  connection: 'first-client', command: 'demo:review',
   server: 'demo',
   name: 'review',
   title: 'Code Review',

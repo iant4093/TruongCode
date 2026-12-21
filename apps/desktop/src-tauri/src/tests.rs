@@ -7882,6 +7882,7 @@ async fn mcp_prompts_composer_menu_invoke_capability_summary_and_instructions() 
     let mock = MockMcpHttp::start().await;
     let (runtime, _sink) = start_runtime(&fixture).await;
 
+    let workspace = runtime.bootstrap().await.expect("workspace").workspace_path;
     // No MCP server: no fake prompt commands, empty mcp_prompts.
     let empty_menu = runtime.composer_menu().await.expect("menu before MCP");
     assert!(empty_menu.mcp_prompts.is_empty());
@@ -7937,7 +7938,7 @@ async fn mcp_prompts_composer_menu_invoke_capability_summary_and_instructions() 
     args.insert("style".to_owned(), "brief".to_owned());
     let before = mock.count("prompts/get");
     let result = runtime
-        .invoke_mcp_prompt("demo", "review", args)
+        .invoke_mcp_prompt(&workspace, review, args)
         .await
         .expect("invoke MCP prompt");
     assert_eq!(result.server, "demo");
@@ -7963,7 +7964,7 @@ async fn mcp_prompts_composer_menu_invoke_capability_summary_and_instructions() 
     // Missing / unknown arguments are clean errors and never reach the server.
     let before = mock.count("prompts/get");
     let missing = runtime
-        .invoke_mcp_prompt("demo", "review", BTreeMap::new())
+        .invoke_mcp_prompt(&workspace, review, BTreeMap::new())
         .await
         .expect_err("missing required args");
     assert!(
@@ -7977,7 +7978,7 @@ async fn mcp_prompts_composer_menu_invoke_capability_summary_and_instructions() 
     let mut bad = BTreeMap::new();
     bad.insert("bogus".to_owned(), "x".to_owned());
     let unknown_arg = runtime
-        .invoke_mcp_prompt("demo", "review", bad)
+        .invoke_mcp_prompt(&workspace, review, bad)
         .await
         .expect_err("unknown argument");
     assert!(
@@ -7990,7 +7991,14 @@ async fn mcp_prompts_composer_menu_invoke_capability_summary_and_instructions() 
         "invalid arguments never reach the server"
     );
     let unknown_prompt = runtime
-        .invoke_mcp_prompt("demo", "nope", BTreeMap::new())
+        .invoke_mcp_prompt(
+            &workspace,
+            &crate::dto::ComposerMcpPrompt {
+                name: "nope".to_owned(),
+                ..review.clone()
+            },
+            BTreeMap::new(),
+        )
         .await
         .expect_err("unknown prompt");
     assert!(
@@ -7998,7 +8006,14 @@ async fn mcp_prompts_composer_menu_invoke_capability_summary_and_instructions() 
         "{unknown_prompt}"
     );
     let unknown_server = runtime
-        .invoke_mcp_prompt("ghost", "review", BTreeMap::new())
+        .invoke_mcp_prompt(
+            &workspace,
+            &crate::dto::ComposerMcpPrompt {
+                server: "ghost".to_owned(),
+                ..review.clone()
+            },
+            BTreeMap::new(),
+        )
         .await
         .expect_err("unknown server");
     assert!(
@@ -8119,10 +8134,36 @@ async fn composer_menu_and_invoke_mcp_prompt_ipc_round_trip() {
         json!({"name": "style", "description": "short or long", "required": false})
     );
 
+    assert!(review["connection"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .is_some());
+    let before = mock.count("prompts/get");
+    let valid = json!({"expectedWorkspace": workspace, "expected": review, "arguments": {"topic": "private"}});
+    let mut missing = valid.clone();
+    missing.as_object_mut().unwrap().remove("expectedWorkspace");
+    let mut foreign = valid.clone();
+    foreign["expectedWorkspace"] = json!("wrong");
+    let mut reused_alias = valid.clone();
+    reused_alias["expected"]["command"] = json!("demo:review_2");
+    let mut replaced = valid.clone();
+    replaced["expected"]["connection"] = json!(Uuid::new_v4());
+    let mut reordered = valid.clone();
+    reordered["expected"]["arguments"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    for input in [missing, foreign, reused_alias, replaced, reordered] {
+        let error =
+            invoke_ipc(&webview, "invoke_mcp_prompt", input).expect_err("stale MCP command");
+        assert!(!error.to_string().contains("private"));
+    }
+    assert_eq!(before, mock.count("prompts/get"));
+
     let invoked = invoke_ipc(
         &webview,
         "invoke_mcp_prompt",
-        json!({"server": "demo", "prompt": "review", "arguments": {"topic": "ipc topic"}}),
+        json!({"expectedWorkspace": workspace, "expected": review, "arguments": {"topic": "ipc topic"}}),
     )
     .expect("invoke_mcp_prompt IPC");
     assert_eq!(invoked["server"], "demo");
@@ -8141,7 +8182,7 @@ async fn composer_menu_and_invoke_mcp_prompt_ipc_round_trip() {
     let missing = invoke_ipc(
         &webview,
         "invoke_mcp_prompt",
-        json!({"server": "demo", "prompt": "review", "arguments": {}}),
+        json!({"expectedWorkspace": workspace, "expected": review, "arguments": {}}),
     )
     .expect_err("missing required args IPC");
     let message = missing.as_str().expect("error string");
@@ -8153,10 +8194,12 @@ async fn composer_menu_and_invoke_mcp_prompt_ipc_round_trip() {
         message.contains("Usage: /demo:review <topic> [style]"),
         "{message}"
     );
+    let mut ghost_row = review.clone();
+    ghost_row["server"] = json!("ghost");
     let ghost = invoke_ipc(
         &webview,
         "invoke_mcp_prompt",
-        json!({"server": "ghost", "prompt": "review", "arguments": {}}),
+        json!({"expectedWorkspace":workspace, "expected":ghost_row, "arguments": {}}),
     )
     .expect_err("unknown server IPC");
     assert!(ghost

@@ -77,6 +77,27 @@ afterEach(() => {
 });
 
 describe('Home title matches', () => {
+  it('resolves full copied IDs and mention tokens without searching transcript bodies, respecting visibility', async () => {
+    await render({ hiddenIds: [rows[2]!.id], archivedIds: [rows[3]!.id], pendingDeletedIds: [rows[4]!.id] });
+    for (const text of [other.id.slice(0, -1), rows[2]!.id, '@session:' + rows[3]!.id, rows[4]!.id]) {
+      await type(text);
+      expect(choices()).toHaveLength(0);
+    }
+    await type(other.id);
+    expect(choices()).toHaveLength(1);
+    expect(active()).toBeNull();
+    expect(key('Enter')).toBe(false);
+    await type('@session:' + other.id);
+    expect(key('ArrowDown')).toBe(true);
+    expect(active()?.textContent).toContain(other.title);
+    expect(key('Enter')).toBe(true);
+    expect(pick).toHaveBeenCalledWith(other);
+    expect(invoke).not.toHaveBeenCalled();
+    await type(first.id);
+    await render({ quickBoard: { ...board, sessions: [first, first] } });
+    expect(choices()).toHaveLength(0);
+  });
+
   it('shows bounded visible roots and distinct project paths, keeping Enter for global Search until a pick', async () => {
     const excluded = { archivedIds: [rows[2]!.id], hiddenIds: [rows[3]!.id], pendingDeletedIds: [rows[4]!.id] };
     const worker = { ...rows[5]!, parent_id: other.id };

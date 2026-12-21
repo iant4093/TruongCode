@@ -152,7 +152,7 @@ export function HomeSearch({
 
   const backgroundHint = onBackground ? ` ${mac ? 'Command' : 'Control'} Enter opens in a background tab.` : '';
   const description = open
-    ? 'Enter searches all sessions. Use the arrow keys and Enter to open a recent title.' + backgroundHint
+    ? 'Enter searches all sessions. Use the arrow keys and Enter to open a recent chat by title or ID.' + backgroundHint
     : hasResults && !query ? 'Press Down Arrow to focus recent sessions.' : undefined;
   return (
     <form ref={form} className="home-search" role="search" onSubmit={(event) => {
@@ -196,9 +196,9 @@ export function HomeSearch({
       {open && (
         <>
           <span className="sr-only" role="status">
-            {rows.length ? `${rows.length} recent title match${rows.length === 1 ? '' : 'es'}` : 'No recent titles match'}
+            {rows.length ? `${rows.length} recent chat match${rows.length === 1 ? '' : 'es'}` : 'No recent titles match'}
           </span>
-          <div ref={list} id={id} role="listbox" aria-label="Recent title matches" className="home-quick">
+          <div ref={list} id={id} role="listbox" aria-label="Recent chats by title or ID" className="home-quick">
             {rows.length === 0 && <div className="home-quick-empty" role="option" aria-disabled="true">No recent titles match</div>}
             {rows.map((row, i) => (
               <button

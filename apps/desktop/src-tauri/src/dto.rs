@@ -1268,6 +1268,8 @@ pub struct ComposerMcpPromptArgument {
 /// fetched on submit, never cached in the webview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComposerMcpPrompt {
+    /// Opaque identity of this live connection. Never save it with a draft.
+    pub connection: uuid::Uuid,
     /// Slash command name without the leading `/`, e.g. `demo:review`.
     pub command: String,
     /// Configured MCP server name (lookup key for `invoke_mcp_prompt`).

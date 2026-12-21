@@ -1,6 +1,6 @@
 import type { HomeOverview, HomeSession, SessionDto } from '../contract';
 import { canonicalTabId } from './closedTabHistory';
-import { searchHomeSessions } from './home';
+import { matchSessionTitles } from './sessionReference';
 import { validAccessWorkspace } from './workspaceAccess';
 
 export interface HomeBoard {
@@ -32,7 +32,10 @@ export function quickCandidates(
       available.delete(item.id);
     } else local.add(item.id);
   };
-  board.sessions.forEach(visit);
+  for (const item of board.sessions) {
+    if (local.has(item.id)) available.delete(item.id);
+    else visit(item);
+  }
   if (board.activeSession) visit(board.activeSession);
   return visible.filter((row) => available.get(row.id) === row && row.parent_id === null &&
     canonicalTabId('tab:' + row.id, row.id) && Number.isSafeInteger(row.created_at) && row.created_at > 0 &&
@@ -41,5 +44,5 @@ export function quickCandidates(
 }
 
 export function quickTitleMatches(rows: readonly HomeSession[], query: string, pinned: readonly string[]) {
-  return query.trim() ? searchHomeSessions(rows, query, pinned).slice(0, QUICK_TITLE_LIMIT) : [];
+  return query.trim() ? matchSessionTitles(rows, query, pinned).slice(0, QUICK_TITLE_LIMIT) : [];
 }

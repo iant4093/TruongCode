@@ -22,6 +22,8 @@ import { describeError } from '../lib/format';
 import { useSearchRecents } from '../lib/searchRecents';
 import { useResultKeys } from '../lib/sessionResultKeys';
 import { searchHomeSessions } from '../lib/home';
+import type { HomeBoard } from '../lib/homeQuick';
+import { parseSessionReference, referenceMatch } from '../lib/sessionReference';
 import {
   SEARCH_DEBOUNCE_MS,
   SEARCH_QUERY_MAX_CHARS,
@@ -53,6 +55,8 @@ export function SearchView({
   sessions: recent,
   projects = NO_PROJECTS,
   historyOverview,
+  historyBoard,
+  onPickReference,
   hiddenEmptyIds = [],
   initialWorkspace = '',
   loading,
@@ -80,6 +84,8 @@ export function SearchView({
   projects?: readonly ProjectDto[];
   /** Unfiltered Home snapshot for detecting when other projects filled the list. */
   historyOverview?: HomeOverview;
+  historyBoard?: HomeBoard;
+  onPickReference?: (row: HomeSession, source: HomeOverview) => void;
   hiddenEmptyIds?: readonly string[];
   initialWorkspace?: string;
   loading: boolean;
@@ -132,6 +138,7 @@ export function SearchView({
   const [now] = useState(() => Date.now());
   const [search, setSearch] = useState<SearchState>({ status: 'idle' });
   const [retryNonce, setRetryNonce] = useState(0);
+  const [historyRetry, setHistoryRetry] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const resultKeys = useResultKeys();
   const appliedSignal = useRef<number | null>(null);
@@ -157,7 +164,7 @@ export function SearchView({
   const queryState = searchQueryState(query);
   const filtering = queryState !== 'empty';
   const searching = !unavailable && queryState === 'ready';
-  const history = useSearchRecents(historyOverview, filtering || unavailable ? '' : workspace, loading, retryNonce);
+  const history = useSearchRecents(historyOverview, unavailable ? '' : workspace, loading, historyRetry, filtering);
   const sessions = useMemo(() => {
     if (history) return history.status === 'ready' ? history.sessions : [];
     return recent.filter((row) => row.parent_id === null && (!workspace || row.workspace_path === workspace));
@@ -253,7 +260,7 @@ export function SearchView({
     () => searchHomeSessions(candidates, '', pinnedIds),
     [candidates, pinnedIds],
   );
-  const visibleHits = useMemo(
+  const textHits = useMemo(
     () =>
       visibleSearchHits(rawHits, {
         archivedIds,
@@ -264,6 +271,29 @@ export function SearchView({
       }),
     [rawHits, archivedIds, hiddenIds, pinnedIds, showArchived, showHidden],
   );
+  // An exact copied ID is available immediately from visible metadata.
+  // Keep full-text matches (including snippets for that chat), with no
+  // second request and no reliance on the success of the first one.
+  const id = searching ? parseSessionReference(trimmed) : null;
+  const direct = useMemo(() => {
+    if (!id || !historyBoard || !historyOverview || !onPickReference || pendingSet.has(id)) return null;
+    const scoped = history?.status === 'ready' && history.sessions.find((row) => row.id === id);
+    // An older project may have been outside the global 200-row cutoff.
+    // Its owner-checked recents are valid only for the selected project.
+    const source = scoped && scoped.workspace_path === workspace && !historyOverview.sessions.some((r) => r.id === id)
+      ? { ...historyOverview, sessions: [...historyOverview.sessions, scoped] } : historyOverview;
+    return referenceMatch(sessions, id, {
+      board: historyBoard, source, loading, error: !!error,
+      archived: archivedIds, hidden: hiddenIds, pending: pendingDeletedIds,
+    });
+  }, [id, sessions, history, workspace, historyOverview, historyBoard, onPickReference, loading, error,
+    archivedIds, hiddenIds, pendingDeletedIds, pendingSet]);
+  const sameId = direct ? searchReady?.hits.filter((hit) => hit.id === direct.id) : undefined;
+  const hit = sameId?.[0];
+  const reference = !hit ? direct : sameId?.length === 1 && hit.parent_id === null &&
+    hit.workspace_path === direct?.workspace_path && hit.created_at === direct.created_at ? hit : null;
+  const visibleHits: (HomeSession | SessionSearchHit)[] = direct
+    ? [...(reference ? [reference] : []), ...textHits.filter((row) => row.id !== direct.id)] : textHits;
   const hasResults = !unavailable && (filtering ? visibleHits : recents).some((row) => row.id !== pendingSessionId);
   const initialLoading = loading && sessions.length === 0 && queryState === 'empty';
   const allSessionsPending =
@@ -300,6 +330,8 @@ export function SearchView({
       showArchived && overviewArchivedCount > 0 ? ' · incl. archived' : ''
     }${showHidden && overviewHiddenCount > 0 ? ' · incl. hidden' : ''}`;
     if (history?.status === 'ready' && history.truncated) summary += ' · most recent 200';
+  } else if (reference) {
+    summary = `${sessionCountLabel(visibleHits.length)} · exact ID first${searchLoading ? ' · searching…' : ''}`;
   } else if (searchReady !== null) {
     summary =
       visibleHits.length === 0 ? 'No matches' : sessionCountLabel(visibleHits.length);
@@ -419,7 +451,7 @@ export function SearchView({
           <div className="search-error error-banner" role="alert">
             <span>Could not load recent sessions for this project.</span>
             <button type="button" className="button button-quiet home-retry"
-              onClick={() => setRetryNonce((current) => current + 1)}>
+              onClick={() => setHistoryRetry((current) => current + 1)}>
               Retry
             </button>
           </div>
@@ -505,32 +537,27 @@ export function SearchView({
               Type at least 2 characters.
             </p>
           </>
-        ) : searchError !== null ? (
-          <>
-            <div className="search-error error-banner" role="alert">
-              <span>Could not search sessions: {searchError.message}</span>
-              <button
-                type="button"
-                className="button button-quiet home-retry"
-                onClick={() => setRetryNonce((current) => current + 1)}
-              >
-                Retry
-              </button>
-            </div>
-            <div className="search-tools">
-              <div className="search-summary" role="status" aria-live="polite" />
-              {filterToggles}
-            </div>
-          </>
         ) : (
           <>
+            {searchError && (
+              <div className="search-error error-banner" role="alert">
+                <span>Could not search sessions: {searchError.message}</span>
+                <button
+                  type="button"
+                  className="button button-quiet home-retry"
+                  onClick={() => setRetryNonce((current) => current + 1)}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
             <div className="search-tools">
               <div className="search-summary" role="status" aria-live="polite">
                 {summary}
               </div>
               {filterToggles}
             </div>
-            {searchLoading || searchReady === null ? (
+            {searchError && !reference ? null : !reference && searchReady === null ? (
               <div className="search-loading" role="status">
                 <Spinner size={15} />
                 <span>Searching…</span>
@@ -572,7 +599,7 @@ export function SearchView({
             ) : (
               <div key={workspace} className="search-results" role="list" aria-label="Search results">
                 {visibleHits.map((hit) => (
-                  <div role="listitem" key={hit.id}>
+                  <div role="listitem" key={JSON.stringify([hit.id, hit.workspace_path, hit.created_at])}>
                     <SessionResultRow
                       session={hit}
                       now={now}
@@ -583,8 +610,9 @@ export function SearchView({
                       muted={mutedIds.includes(hit.id)}
                       running={runningIdSet.has(hit.id)}
                       hidden={hiddenSet.has(hit.id)}
-                      search={hit}
-                      onOpen={onOpenSession}
+                      search={'match_count' in hit ? hit : undefined}
+                      onOpen={hit === reference && historyOverview && onPickReference
+                        ? () => onPickReference(hit, historyOverview) : onOpenSession}
                       onBackground={onBackground}
                       onUnarchive={onUnarchive}
                       onUnhide={onUnhide}

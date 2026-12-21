@@ -10,6 +10,7 @@ use std::time::Duration;
 use opencode_core::tool::Tool;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 use super::client::{McpClient, ServerCapabilities};
 use super::http::HttpTransport;
@@ -199,6 +200,8 @@ impl McpServerOutcome {
 }
 
 struct ServerEntry {
+    // Never reuse an identity when the same configured name reconnects.
+    connection: Uuid,
     info: McpServerInfo,
     client: Arc<McpClient>,
     tools: Vec<Arc<dyn Tool>>,
@@ -226,6 +229,56 @@ struct ManagerState {
 }
 
 impl ManagerState {
+    fn bound_prompts(&self) -> Vec<(Uuid, McpPromptInfo)> {
+        let mut rows: Vec<_> = self
+            .entries
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .prompts
+                    .iter()
+                    .map(move |prompt| (entry.connection, prompt))
+            })
+            .collect();
+        // Keep registration order for duplicate display names, just as in
+        // the legacy catalog. Assign suffixes across all connected servers.
+        rows.sort_by(|(_, a), (_, b)| a.server.cmp(&b.server).then_with(|| a.name.cmp(&b.name)));
+        let mut definitions: Vec<_> = rows.iter().map(|(_, info)| (*info).clone()).collect();
+        prompts::assign_unique_commands(&mut definitions);
+        rows.into_iter()
+            .map(|(id, _)| id)
+            .zip(definitions)
+            .collect()
+    }
+
+    fn prompt_client(
+        &self,
+        expected: &McpPromptInfo,
+        connection: Uuid,
+    ) -> Result<Arc<McpClient>, McpError> {
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.connection == connection && entry.info.name == expected.server)
+        else {
+            return Err(McpError::ServerNotConnected {
+                server: expected.server.clone(),
+            });
+        };
+        if !self
+            .bound_prompts()
+            .iter()
+            .any(|(id, prompt)| *id == connection && prompt == expected)
+        {
+            return Err(McpError::Operation {
+                server: expected.server.clone(),
+                operation: "prompts/get",
+                message: "the selected prompt changed. Review it again".to_owned(),
+            });
+        }
+        Ok(Arc::clone(&entry.client))
+    }
+
     fn park(&mut self, index: usize) -> ServerEntry {
         let entry = self.entries.remove(index);
         self.tool_generation = self.tool_generation.wrapping_add(1);
@@ -646,19 +699,30 @@ impl McpManager {
     /// Cached prompt definitions across every connected server, sorted by server then prompt
     /// name, with unique composer command names assigned.
     pub fn prompts(&self) -> Vec<McpPromptInfo> {
-        let state = self.lock_state();
-        let mut prompts: Vec<McpPromptInfo> = state
-            .entries
-            .iter()
-            .flat_map(|entry| entry.prompts.iter().cloned())
-            .collect();
-        prompts.sort_by(|left, right| {
-            left.server
-                .cmp(&right.server)
-                .then_with(|| left.name.cmp(&right.name))
-        });
-        prompts::assign_unique_commands(&mut prompts);
-        prompts
+        self.bound_prompts()
+            .into_iter()
+            .map(|(_, prompt)| prompt)
+            .collect()
+    }
+
+    /// Return the same catalog as [`Self::prompts`] plus each live client's
+    /// opaque identity. Keep this pair together while reviewing a command.
+    pub fn bound_prompts(&self) -> Vec<(Uuid, McpPromptInfo)> {
+        self.lock_state().bound_prompts()
+    }
+
+    /// Resolve an explicitly reviewed prompt only on the original client.
+    /// Check the entire definition, including the assigned command and
+    /// argument order, under the lock used to capture that client. A refresh
+    /// or reconnect cannot silently transfer arguments to another command.
+    pub async fn get_prompt_if_current(
+        &self,
+        expected: &McpPromptInfo,
+        connection: Uuid,
+        arguments: &BTreeMap<String, String>,
+    ) -> Result<McpPromptResult, McpError> {
+        let client = self.lock_state().prompt_client(expected, connection)?;
+        self.fetch_prompt(client, expected, arguments).await
     }
 
     /// Fetch one prompt live with `prompts/get`, validating the declared arguments first.
@@ -703,7 +767,18 @@ impl McpManager {
             };
             (Arc::clone(&entry.client), definition)
         };
-        if let Err(message) = prompts::validate_prompt_arguments(&definition, arguments) {
+        self.fetch_prompt(client, &definition, arguments).await
+    }
+
+    async fn fetch_prompt(
+        &self,
+        client: Arc<McpClient>,
+        definition: &McpPromptInfo,
+        arguments: &BTreeMap<String, String>,
+    ) -> Result<McpPromptResult, McpError> {
+        let server = definition.server.as_str();
+        let prompt_name = definition.name.as_str();
+        if let Err(message) = prompts::validate_prompt_arguments(definition, arguments) {
             return Err(McpError::InvalidPromptArguments {
                 server: server.to_owned(),
                 prompt: prompt_name.to_owned(),
@@ -1239,6 +1314,7 @@ impl McpManager {
         }
         state.tool_generation = state.tool_generation.wrapping_add(1);
         state.entries.push(ServerEntry {
+            connection: Uuid::new_v4(),
             info: info.clone(),
             client,
             tools,

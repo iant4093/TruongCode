@@ -75,7 +75,7 @@ use opencode_integrations::env_secrets::{
 };
 use opencode_integrations::mcp::{
     revoke_stored_tokens, McpAuthState, McpAuthStatus, McpCatalogChangeKind, McpManager,
-    McpOAuthFlow, McpPromptRole, McpServerConfig, McpServerOutcome, McpTransport,
+    McpOAuthFlow, McpPromptInfo, McpPromptRole, McpServerConfig, McpServerOutcome, McpTransport,
     OAuthBrowserOpener, OAuthTokenStore, RevocationOutcome, REVOCATION_TIMEOUT,
 };
 use opencode_storage::history::HistoryError;
@@ -7680,30 +7680,33 @@ impl AppRuntime {
     fn prompt_catalog(runtime: &Runtime) -> Vec<ComposerMcpPrompt> {
         runtime
             .mcp
-            .prompts()
+            .bound_prompts()
             .into_iter()
-            .map(|prompt| {
-                let hint = prompt.argument_hint();
-                let description = prompt.display_description();
-                ComposerMcpPrompt {
-                    command: prompt.command,
-                    server: prompt.server,
-                    name: prompt.name,
-                    title: prompt.title,
-                    description,
-                    arguments: prompt
-                        .arguments
-                        .into_iter()
-                        .map(|argument| ComposerMcpPromptArgument {
-                            name: argument.name,
-                            description: argument.description,
-                            required: argument.required,
-                        })
-                        .collect(),
-                    hint: if hint.is_empty() { None } else { Some(hint) },
-                }
-            })
+            .map(|(connection, prompt)| Self::prompt_row(connection, prompt))
             .collect()
+    }
+
+    fn prompt_row(connection: Uuid, prompt: McpPromptInfo) -> ComposerMcpPrompt {
+        let hint = prompt.argument_hint();
+        let description = prompt.display_description();
+        ComposerMcpPrompt {
+            connection,
+            command: prompt.command,
+            server: prompt.server,
+            name: prompt.name,
+            title: prompt.title,
+            description,
+            arguments: prompt
+                .arguments
+                .into_iter()
+                .map(|argument| ComposerMcpPromptArgument {
+                    name: argument.name,
+                    description: argument.description,
+                    required: argument.required,
+                })
+                .collect(),
+            hint: if hint.is_empty() { None } else { Some(hint) },
+        }
     }
 
     /// T79: create or edit one custom slash-command Markdown file.
@@ -8004,28 +8007,44 @@ impl AppRuntime {
     /// this method, and the returned text carries a `MCP prompt · server/prompt` marker.
     pub async fn invoke_mcp_prompt(
         &self,
-        server: &str,
-        prompt: &str,
+        expected_workspace: &str,
+        expected: &ComposerMcpPrompt,
         arguments: BTreeMap<String, String>,
     ) -> Result<McpPromptResultDto, String> {
         let runtime = self.require_runtime().await?;
-        let server = server.trim();
-        let prompt = prompt.trim();
-        let title = runtime
+        if runtime.workspace_key != expected_workspace {
+            return Err("The project changed. Reopen the prompt menu.".to_owned());
+        }
+        let (connection, definition) = runtime
             .mcp
-            .prompts()
+            .bound_prompts()
             .into_iter()
-            .find(|definition| definition.server == server && definition.name == prompt)
-            .and_then(|definition| definition.title);
+            .find(|(connection, definition)| {
+                *connection == expected.connection
+                    && definition.server == expected.server
+                    && definition.name == expected.name
+            })
+            .ok_or_else(|| {
+                if runtime.mcp.connected_servers().contains(&expected.server) {
+                    "This prompt is not offered by this server.".to_owned()
+                } else {
+                    "The MCP server is not connected.".to_owned()
+                }
+            })?;
+        // Aliases can be reassigned when a server drops or reconnects. The
+        // UI must have selected the same row, including its argument order.
+        if Self::prompt_row(connection, definition.clone()) != *expected {
+            return Err("The MCP prompt changed. Choose the command again.".to_owned());
+        }
         let result = runtime
             .mcp
-            .get_prompt(server, prompt, &arguments)
+            .get_prompt_if_current(&definition, connection, &arguments)
             .await
             .map_err(|error| error.to_string())?;
         Ok(McpPromptResultDto {
             server: result.server.clone(),
             name: result.name.clone(),
-            title,
+            title: definition.title,
             text: result.submission_text(),
             messages: result
                 .messages

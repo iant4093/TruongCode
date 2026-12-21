@@ -891,6 +891,8 @@ export interface ComposerMcpPromptArgument {
  * `arguments` and `invoke_mcp_prompt` fetches the rendered prompt on submit.
  */
 export interface ComposerMcpPrompt {
+  /** Live client ID assigned by the host. Never persisted with the draft. */
+  connection: string;
   /** Slash command name without the leading `/`, e.g. `demo:review`. */
   command: string;
   /** Configured MCP server name (lookup key for `invoke_mcp_prompt`). */
@@ -3137,11 +3139,11 @@ export function listMcpPrompts(expectedWorkspace: string): Promise<ComposerMcpPr
  * unknown prompts/servers and transport failures reject with clean error strings.
  */
 export function invokeMcpPrompt(
-  server: string,
-  prompt: string,
+  expectedWorkspace: string,
+  expected: ComposerMcpPrompt,
   args: Record<string, string>,
 ): Promise<McpPromptResult> {
-  return invoke<McpPromptResult>('invoke_mcp_prompt', { server, prompt, arguments: args });
+  return invoke<McpPromptResult>('invoke_mcp_prompt', { expectedWorkspace, expected, arguments: args });
 }
 
 /**

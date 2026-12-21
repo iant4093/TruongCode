@@ -530,7 +530,14 @@ async fn mcp_catalog_notifications_refresh_display_menu_overview_and_next_turn_t
         .max()
         .unwrap();
     assert!(runtime
-        .invoke_mcp_prompt("live", "summary", Default::default())
+        .invoke_mcp_prompt(
+            &bootstrap.workspace_path,
+            prompts
+                .iter()
+                .find(|prompt| prompt.name == "summary")
+                .expect("summary prompt"),
+            Default::default()
+        )
         .await
         .is_err());
     mcp_sink

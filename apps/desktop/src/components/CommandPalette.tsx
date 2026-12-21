@@ -92,6 +92,8 @@ import { formatRelativeTime } from '../lib/format';
 import { fileQueryTarget } from '../lib/files';
 import type { SettingHit } from '../lib/settingsSearch';
 import { homeSessionProject, homeSessionTitle } from '../lib/home';
+import { parseSessionReference } from '../lib/sessionReference';
+import { SESSION_MENTION_PREFIX } from '../lib/sessionMentions';
 import type { ClosedHit } from '../lib/closedTabs';
 import type { WorkerChoice } from '../lib/workerTranscript';
 
@@ -304,14 +306,15 @@ export function CommandPalette({
     !projects?.some((project) => project.path === drill.path));
   const chats = useProjectChats(inventory, drill, blocked, retry, query, pinnedIds);
   const display = drill ? {
-    title: 'Project chats', hint: 'Search chat titles', empty: 'Try another title or go back to projects.',
+    title: 'Project chats', hint: 'Search by chat title or ID', empty: 'Try another title or ID, or go back to projects.',
   } : MODES[currentMode];
   const includeSettings = !drill && !!onOpenSetting && (currentMode === 'all' || currentMode === 'quick');
   const hint = !includeSettings ? display.hint : currentMode === 'quick'
     ? 'Search projects, sessions, files and settings' : 'Search commands, files, sessions and settings';
   const trimmedQuery = commandsOnly ? query.trimStart().slice(1).trim() : query.trim();
+  const mention = trimmedQuery.startsWith(SESSION_MENTION_PREFIX) && parseSessionReference(trimmedQuery);
   const { query: fileQuery, line } = fileQueryTarget(
-    !drill && (currentMode === 'all' || currentMode === 'quick') ? trimmedQuery : '',
+    !drill && !mention && (currentMode === 'all' || currentMode === 'quick') ? trimmedQuery : '',
   );
 
   // T69: ask the host only when there is a query; debounce typing and ignore
@@ -355,10 +358,10 @@ export function CommandPalette({
         pinnedIds,
         fileQuery ? fileResults : [],
         { mode: currentMode, projects, projectBlocked, archived, recentFiles, closedSearch, workers, workerBlocked,
-          includeSettings, settingsBlocked },
+          includeSettings, settingsBlocked, inventory },
       ),
     [chats.results, commands, sessions, pinnedIds, trimmedQuery, fileQuery, fileResults, currentMode, projects, projectBlocked,
-      archived, recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked],
+      archived, recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked, inventory],
   );
   const entries = results.entries;
   const checkingClosed = currentMode === 'closed' && closedSearch?.checking === true;
@@ -372,7 +375,7 @@ export function CommandPalette({
       if (found >= 0 && isPaletteEntrySelectable(entries[found]!)) return found;
       // Never send Enter to a different tab after a background refresh.
       // Arrow keys still select a fresh row from the updated list.
-      if (currentMode === 'closed' || drill || (canBrowse && activeKey.startsWith('project:'))) return -1;
+      if (currentMode === 'closed' || drill || activeKey.startsWith('reference:') || (canBrowse && activeKey.startsWith('project:'))) return -1;
     }
     // A recent chat must not receive Enter while the most recently
     // closed view is awaiting verification. Explicit selections work.
@@ -387,7 +390,9 @@ export function CommandPalette({
   // Keep the selected chat's identity even if a refresh removes it. Never
   // transfer Enter to the next row until a fresh selection or query.
   useLayoutEffect(() => {
-    if (drill && !activeKey && activeEntry) setActiveKey(paletteEntryKey(activeEntry));
+    if (!activeKey && activeEntry && (drill || (activeEntry.kind === 'session' && activeEntry.reference))) {
+      setActiveKey(paletteEntryKey(activeEntry));
+    }
     const origin = restore.current;
     if (drill || !origin) return;
     restore.current = null;
@@ -471,6 +476,8 @@ export function CommandPalette({
     } else if (entry.kind === 'file') {
       if (line === undefined) onOpenFile(entry.file.path);
       else onOpenFile(entry.file.path, line);
+    } else if (entry.reference && inventory) {
+      if (inventory.source && entries.includes(entry)) onPickProjectChat?.(entry.session, inventory.source);
     } else {
       onOpenSession(entry.session.id);
     }
@@ -677,7 +684,7 @@ export function CommandPalette({
       <div key={key} {...common} title={`${title} — ${session.workspace_path} · ${relative}`}>
         <span className="palette-row-icon" aria-hidden="true"><MessageSquare size={15} strokeWidth={1.7} /></span>
         <span className="palette-row-label">{title}</span>
-        <span className="palette-row-meta">{homeSessionProject(session)} · {relative}</span>
+        <span className="palette-row-meta">{entry.reference && 'ID match · '}{homeSessionProject(session)} · {relative}</span>
       </div>
     );
   }

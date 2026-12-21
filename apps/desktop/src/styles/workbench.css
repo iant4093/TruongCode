@@ -1376,8 +1376,8 @@
 }
 
 /* ---------------------------------------------------------------- markdown -- */
-/* In-progress assistant prose: plain text until the block completes, then the
-   sanitized MarkdownView renders the final answer once (no per-token re-parse). */
+/* The growing tail preserves source whitespace. Settled paragraphs share
+   the final Markdown typography and normal whitespace collapsing. */
 .md-streaming {
   min-width: 0;
   color: var(--text-primary);
@@ -1385,6 +1385,11 @@
   line-height: 1.65;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.md-streaming > .md-body {
+  white-space: normal;
+  margin-bottom: 10px;
 }
 
 .md-body {
