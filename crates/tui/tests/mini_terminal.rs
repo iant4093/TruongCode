@@ -1425,6 +1425,23 @@ async fn mini_pty_quiet_answers_once_without_hiding_permission_or_enabling_scrol
             .json()
             .to_string()
             .contains("TOOL_CHAT_HIDDEN"));
+        // Searching a hidden reply must not reveal even a fragment or
+        // count it as a match. Query only its suffix so a leaked prefix
+        // would be distinguishable from echo on the private prompt.
+        term.send(b"\x06");
+        if native {
+            term.wait(ENTER);
+        }
+        term.wait("Find");
+        term.send(b"\x1b[200~before reading\x1b[201~");
+        term.wait("No matching messages");
+        assert!(!String::from_utf8_lossy(&term.bytes[..term.mark]).contains("TOOL_CHAT_HIDDEN"));
+        term.send(b"\x1b");
+        if native {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("Ctrl+P");
+        }
         // Inspection requires explicit F12. The original transcript remains intact.
         term.send(F12);
         term.wait("TOOL_CHAT_HIDDEN");
@@ -1444,6 +1461,8 @@ async fn mini_pty_quiet_answers_once_without_hiding_permission_or_enabling_scrol
         assert_eq!(public.matches("greeting.txt").count(), usize::from(native));
         for private in [
             "TOOL_CHAT_HIDDEN",
+            "before reading",
+            "No matching messages",
             "MY_PRIVATE_QUESTION",
             "permission required",
             "Tools used",

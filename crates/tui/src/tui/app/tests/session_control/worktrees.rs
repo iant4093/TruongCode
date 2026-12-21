@@ -605,3 +605,232 @@ async fn terminal_managed_removal_rechecks_presence_revision_and_policy_after_ap
         provider.shutdown();
     }
 }
+
+async fn start_current_move(
+    policy: &str,
+    action: Option<Value>,
+) -> (TuiFixture, MockAnthropic, Host, PathBuf) {
+    let provider = MockAnthropic::start_scripted(Vec::new()).await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config(&format!("{ON}[permissions]\nsubagent='allow'\n{policy}"));
+    let config = std::fs::read_to_string(f.workspace.join("opencode.toml")).unwrap();
+    init(
+        &f,
+        &format!("{config}\n[worktree]\nstartup='echo unsafe > startup-ran'\n"),
+    );
+    let mut h = test_host(&f).await;
+    h.rename_session(h.session_id, "Review my current chat".into());
+    let create = crate::worktrees::review_worktree_create(
+        &h.runtime.workspace_root,
+        &f.paths.data_dir,
+        "move-to",
+    )
+    .unwrap();
+    let dest = PathBuf::from(create.destination());
+    create.create(|| true).unwrap();
+    let input = action.unwrap_or_else(|| json!({"action":"move","current":true,"name":"move-to"}));
+    provider.queue(tool_use_sse("move", "session_control", &input));
+    provider.queue(text_sse("I requested the review."));
+    submit_draft(&mut h, "Please move this chat").await;
+    (f, provider, h, dest)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_current_move_waits_for_a_clean_finish_and_a_separate_visible_confirmation() {
+    let (_f, provider, mut h, dest) = start_current_move("", None).await;
+    let source = h.runtime.workspace_root.clone();
+    let id = h.session_id;
+    let db = h.runtime.repository.clone();
+    let child = saved_session(&h, "Existing worker", Some(id));
+    let screen = preview(&mut h).await;
+    assert!(
+        screen.contains("Review moving this chat")
+            && screen.contains("move-to")
+            && screen.contains("Nothing moves"),
+        "{screen}"
+    );
+    host_key_plain(&mut h, KeyCode::Char('y')).await;
+    request(&mut h).await;
+    assert!(h.proposed_move.is_some());
+    assert_eq!(h.runtime.workspace_root, source);
+    let (error, output) = finish(&mut h).await;
+    assert!(!error && output.contains("unchanged"), "{output}");
+    assert!(h.proposed_move.is_none());
+    assert_eq!(h.runtime.workspace_root, source);
+    assert!(matches!(h.state.overlay, Overlay::Workspaces(_)));
+    let screen = paint(&mut h, 156, 48);
+    assert!(
+        screen.contains("Move this chat?")
+            && screen.contains("move-to")
+            && screen.contains("Workers moving with this chat · 1"),
+        "{screen}"
+    );
+    let messages = db.load_messages(id).unwrap();
+    host_key_plain(&mut h, KeyCode::Char('y')).await;
+    assert_eq!(h.session_id, id);
+    assert_eq!(h.runtime.workspace_root, dest);
+    for chat in [id, child.id] {
+        assert_eq!(
+            db.get_session(chat).unwrap().unwrap().workspace_path,
+            opencode_core::normalize_path(&dest)
+        );
+    }
+    assert_eq!(db.load_messages(id).unwrap(), messages);
+    assert_eq!(provider.turn_requests().len(), 2);
+    assert!(!dest.join("startup-ran").exists() && !source.join("startup-ran").exists());
+    h.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_current_move_rejects_ambiguous_targets_and_editor_denials_before_review() {
+    for (policy, args) in [
+        ("edit='deny'", None),
+        ("", Some(json!({"action":"move","name":"move-to"}))),
+        (
+            "",
+            Some(
+                json!({"action":"move","name":"move-to","current":true,"session_id":Uuid::new_v4()}),
+            ),
+        ),
+        (
+            "",
+            Some(json!({"action":"move","name":"../move-to","current":true})),
+        ),
+    ] {
+        let (_f, provider, mut h, dest) = start_current_move(policy, args).await;
+        let (error, output) = finish(&mut h).await;
+        assert!(error, "{output}");
+        assert!(h.proposed_move.is_none() && h.state.pending_permission.is_none());
+        assert!(!matches!(h.state.overlay, Overlay::Workspaces(_)));
+        assert_ne!(h.runtime.workspace_root, dest);
+        provider.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_current_move_cannot_survive_denial_replacement_draft_policy_or_history_changes() {
+    for change in [
+        "deny", "revoke", "draft", "source", "dismiss", "history", "lock", "policy",
+    ] {
+        let (f, provider, mut h, dest) = start_current_move("", None).await;
+        let id = h.session_id;
+        let original = h.runtime.workspace_key.clone();
+        let db = h.runtime.repository.clone();
+        preview(&mut h).await;
+        host_key_plain(
+            &mut h,
+            if change == "deny" {
+                KeyCode::Esc
+            } else {
+                KeyCode::Char('y')
+            },
+        )
+        .await;
+        if change != "deny" {
+            request(&mut h).await;
+            assert!(h.proposed_move.is_some());
+        }
+        match change {
+            "revoke" => h.checkout_owner = Arc::new(()),
+            "draft" => {
+                h.drain_events();
+                host_key_plain(&mut h, KeyCode::Char('a')).await;
+                assert_eq!(h.state.composer.text(), "a");
+            }
+            "source" => f.write_workspace_file("opencode.toml", "terminal_session_control=false"),
+            _ => {}
+        }
+        let (error, _) = finish(&mut h).await;
+        assert_eq!(error, change == "deny", "{change}");
+        assert!(h.proposed_move.is_none());
+        if matches!(change, "deny" | "revoke" | "draft" | "source") {
+            assert!(
+                !matches!(h.state.overlay, Overlay::Workspaces(_)),
+                "{change}"
+            );
+        } else {
+            let screen = paint(&mut h, 156, 48);
+            assert!(screen.contains("Move this chat?"), "{change}: {screen}");
+            match change {
+                "history" => {
+                    db.append_message(&Message::text(id, Role::User, "changed while reviewing", 3))
+                        .unwrap();
+                }
+                "lock" => {
+                    git(&f, &["worktree", "lock", "--", dest.to_str().unwrap()]);
+                }
+                "policy" => {
+                    f.write_workspace_file("opencode.toml", "terminal_session_control=false")
+                }
+                _ => {}
+            }
+            host_key_plain(
+                &mut h,
+                if change == "dismiss" {
+                    KeyCode::Esc
+                } else {
+                    KeyCode::Char('y')
+                },
+            )
+            .await;
+        }
+        assert_eq!(
+            db.get_session(id).unwrap().unwrap().workspace_path,
+            original,
+            "{change}"
+        );
+        assert_eq!(h.runtime.workspace_key, original);
+        assert!(!dest.join("startup-ran").exists());
+        provider.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_current_move_drops_consent_on_late_stop_or_an_incomplete_turn() {
+    for stop in [
+        TurnStopReason::Cancelled,
+        TurnStopReason::MaxSteps,
+        TurnStopReason::Error,
+    ] {
+        let (_f, provider, mut h, dest) = start_current_move("", None).await;
+        let id = h.session_id;
+        preview(&mut h).await;
+        host_key_plain(&mut h, KeyCode::Char('y')).await;
+        request(&mut h).await;
+        assert!(h.proposed_move.is_some());
+        let mut event = tokio::time::timeout(Duration::from_secs(12), h.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Exercise disagreement with a completed event already on the
+        // broadcast channel. The final job receipt must also be clean.
+        let Background::Turn {
+            result: Ok(outcome),
+            ..
+        } = &mut event
+        else {
+            panic!("expected turn receipt")
+        };
+        outcome.reason = stop;
+        if stop == TurnStopReason::Cancelled {
+            h.cancel_turn();
+        }
+        h.handle_background(event).await;
+        assert_eq!(h.session_id, id);
+        assert!(h.proposed_move.is_none());
+        assert!(!matches!(h.state.overlay, Overlay::Workspaces(_)));
+        assert_ne!(h.runtime.workspace_root, dest);
+        assert_eq!(
+            h.runtime
+                .repository
+                .get_session(id)
+                .unwrap()
+                .unwrap()
+                .workspace_path,
+            h.runtime.workspace_key
+        );
+        assert!(!dest.join("startup-ran").exists());
+        provider.shutdown();
+    }
+}

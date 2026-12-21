@@ -266,7 +266,7 @@ fn missing(path: &Path) -> Result<bool, WorktreeError> {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 struct Scope {
     active: PathBuf,
     data: PathBuf,
@@ -716,13 +716,20 @@ fn check_mapping(
 
 /// An exact managed checkout with its source, destination and Git metadata
 /// pinned during a review. No file from a moved conversation is copied here.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 pub struct ReviewedWorktreeMove {
     scope: Scope,
     checkout: Pin,
     admin: Pin,
     entry: ManagedWorktree,
     destination: String,
+}
+
+impl std::fmt::Debug for ReviewedWorktreeMove {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReviewedWorktreeMove")
+            .finish_non_exhaustive()
+    }
 }
 
 fn reviewed_target(

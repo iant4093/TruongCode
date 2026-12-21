@@ -12,6 +12,7 @@ interface BrowserAddressProps {
   page: BrowserState;
   enabled: boolean;
   scope?: string;
+  shortcut?: string;
   value: string;
   invalid: boolean;
   editing: boolean;
@@ -21,7 +22,7 @@ interface BrowserAddressProps {
 }
 
 export function BrowserAddress({
-  input, current, page, enabled, scope, value, invalid, editing, edit, revert, notice,
+  input, current, page, enabled, scope, shortcut, value, invalid, editing, edit, revert, notice,
 }: BrowserAddressProps) {
   const go = useRef<HTMLButtonElement>(null);
   const lease = useRef(0);
@@ -140,6 +141,7 @@ export function BrowserAddress({
           }}
           placeholder="https://example.com or localhost:3000"
           aria-label="Browser URL"
+          aria-keyshortcuts={shortcut}
           aria-invalid={invalid}
           spellCheck={false}
           autoComplete="off"

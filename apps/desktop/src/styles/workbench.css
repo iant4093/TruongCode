@@ -2468,6 +2468,15 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   box-shadow: none;
 }
 
+/* A history placeholder can contain an entire prompt. Sizing it like an
+   edit can displace the history picker or push Send outside the card. */
+.composer-input[data-native-size]:not(:placeholder-shown) {
+  field-sizing: content;
+  height: auto;
+  min-height: 46px;
+  overflow-y: auto;
+}
+
 .composer-input:focus,
 .composer-input:focus-visible {
   outline: none;
@@ -20072,6 +20081,13 @@ html[data-resolved-scheme='light'] .settings-worktree-startup-output > pre {
     overflow-y: auto !important;
   }
 
+  /* Match the usual one-line height in a compact window. Keep the lower
+     floor above for cards that need to share space with other controls. */
+  .composer-card:not(:has(.composer-stop, .dictation-status, .composer-attachments,
+                          .composer-quotes, .composer-mcp-hint)) > .composer-input[data-native-size] {
+    min-height: 46px;
+  }
+
   .composer-card > .composer-attachments,
   .composer-card > .composer-quotes {
     min-height: 0;
@@ -22419,16 +22435,23 @@ html[data-resolved-scheme='light'] .composer-quotes-clear:hover:not(:disabled) {
    T45 — Browser tab strip (above the URL bar; horizontally scrollable).
    ========================================================================== */
 
-.browser-tabs {
+.browser-tab-row {
   flex: none;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 4px;
   padding: 6px 10px 0;
-  overflow-x: auto;
-  overflow-y: hidden;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--surface-inspector);
+}
+
+.browser-tabs {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
   scrollbar-width: thin;
 }
 

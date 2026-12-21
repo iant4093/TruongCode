@@ -185,7 +185,28 @@ it('keeps a new-thread row live on the side rail and routes Home and Search thro
   expect(one(row).textContent).toContain('Retain the latest text');
 });
 
+it('leaves measurement to native field sizing on edits and streaming updates', async () => {
+  vi.stubGlobal('CSS', { supports: (name: string, value: string) => name === 'field-sizing' && value === 'content' });
+  await mount();
+  const input = field();
+  const height = vi.fn(() => 35);
+  Object.defineProperty(input, 'scrollHeight', { configurable: true, get: height });
+  expect(input.hasAttribute('data-native-size')).toBe(true);
+  for (const prompt of ['Short', 'wrapped '.repeat(100), 'line\n'.repeat(30), 'Short again']) {
+    await edit(prompt);
+    expect(input.value).toBe(prompt);
+    expect(input.style.height).toBe('');
+    expect(input.style.overflowY).toBe('');
+    expect(height).not.toHaveBeenCalled();
+  }
+  input.setSelectionRange(1, 4);
+  await delta('Still streaming');
+  expect([input.selectionStart, input.selectionEnd]).toEqual([1, 4]);
+  expect(height).not.toHaveBeenCalled();
+});
+
 it('measures one scroll height per edit, including wrapping, overflow and shrinking back to one line', async () => {
+  vi.stubGlobal('CSS', { supports: () => false });
   await mount();
   const input = field();
   const height = vi.fn(() => 35);

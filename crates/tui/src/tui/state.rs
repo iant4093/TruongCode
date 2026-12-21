@@ -1347,6 +1347,8 @@ pub enum Overlay {
     },
     /// Search the displayed conversation, newest first.
     Navigation {
+        /// Search never follows a replaced transcript or tab.
+        owner: (Option<Uuid>, u64),
         /// Restrict results to submitted prompts.
         prompts_only: bool,
         /// Single-line literal query.
@@ -1540,6 +1542,7 @@ pub struct AppState {
     /// Whether the transcript sticks to the latest line.
     pub follow_latest: bool,
     /// Resolve a logical message against the next frame's wrapped lines.
+    pub(super) transcript_width: usize,
     pub(super) pending_jump: Option<usize>,
     pub(super) navigation_cursor: Option<usize>,
     /// First entry in the rendered viewport, used after manual scrolling.
@@ -1716,6 +1719,7 @@ impl AppState {
             transcript: Vec::new(),
             restored_rows: HashSet::new(),
             follow_latest: true,
+            transcript_width: 1,
             pending_jump: None,
             navigation_cursor: None,
             viewport_entry: None,
@@ -4162,10 +4166,24 @@ impl AppState {
                 self.switch_agent(&agent.id)
             }
             Overlay::Navigation {
-                selected, matches, ..
+                owner,
+                prompts_only,
+                query,
+                selected,
+                matches,
             } => {
-                if let Some(&index) = matches.get(selected) {
-                    self.jump_to_entry(index);
+                if owner != (self.session_id, self.transcript_epoch) {
+                    self.close_overlay();
+                } else if let Some(&index) = matches.get(selected) {
+                    // Streaming or a new tool call can hide a former reply
+                    // between the last frame and the key event.
+                    let hits =
+                        super::find::search(self, prompts_only, &query, self.transcript_width);
+                    if hits.iter().any(|hit| hit.index == index) {
+                        self.jump_to_entry(index);
+                    } else {
+                        super::find::Selection::new(&hits, None).apply(self);
+                    }
                 }
                 Vec::new()
             }

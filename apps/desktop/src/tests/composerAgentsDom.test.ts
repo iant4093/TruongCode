@@ -173,6 +173,90 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
     return { onAgent, onChange, onSend, onQueue, onSteer };
   }
 
+  it('lets supported engines fit a prompt without forced layout during edits, IME and resize', () => {
+    const supports = vi.fn(() => true);
+    vi.stubGlobal('CSS', { supports });
+    try {
+      render({ value: 'One' });
+      const input = container.querySelector('textarea')!;
+      const measured = vi.fn(() => 75);
+      Object.defineProperty(input, 'scrollHeight', { get: measured });
+      input.focus();
+      act(() => { input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+      const { onSend } = render({ value: 'One\n日本語\nThree', canSend: true });
+      input.setSelectionRange(4, 7, 'backward');
+      act(() => {
+        window.dispatchEvent(new Event('resize'));
+        input.dispatchEvent(new KeyboardEvent('keydown', {
+          bubbles: true, key: 'Enter', isComposing: true, cancelable: true,
+        }));
+        input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      });
+      expect(supports).toHaveBeenCalledWith('field-sizing', 'content');
+      expect(input.hasAttribute('data-native-size')).toBe(true);
+      expect(input.style.height).toBe('');
+      expect(input.style.overflowY).toBe('');
+      expect(measured).not.toHaveBeenCalled();
+      expect(input.value).toBe('One\n日本語\nThree');
+      expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([4, 7, 'backward']);
+      expect(document.activeElement).toBe(input);
+      expect(onSend).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('fits and shrinks older WebView fields when the dock changes width, ignoring height-only notifications', () => {
+    let changeWidth!: (width: number) => void;
+    const disconnected = vi.fn();
+    class Resize {
+      constructor(private callback: ResizeObserverCallback) {}
+      observe(target: Element) {
+        if (target.classList.contains('composer-card')) {
+          changeWidth = (width) => {
+            const entry = { target, contentRect: new DOMRect(0, 0, width, 200) } as ResizeObserverEntry;
+            this.callback([entry], this);
+          };
+        }
+      }
+      unobserve() {}
+      disconnect() { disconnected(); }
+    }
+    vi.stubGlobal('CSS', { supports: () => false });
+    vi.stubGlobal('ResizeObserver', Resize);
+    try {
+      render({ value: 'Short' });
+      const input = container.querySelector('textarea')!;
+      expect(input.style.height).toBe('46px');
+      expect(input.hasAttribute('data-native-size')).toBe(false);
+      const measured = vi.fn(() => 96);
+      Object.defineProperty(input, 'scrollHeight', { get: measured });
+      input.focus();
+      input.setSelectionRange(1, 4);
+      act(() => changeWidth(430));
+      expect(input.style.height).toBe('96px');
+      expect(input.style.overflowY).toBe('hidden');
+      act(() => changeWidth(430));
+      expect(measured).toHaveBeenCalledOnce();
+      measured.mockReturnValue(500);
+      act(() => changeWidth(240));
+      expect(input.style.height).toBe('192px');
+      expect(input.style.overflowY).toBe('auto');
+      expect([input.selectionStart, input.selectionEnd]).toEqual([1, 4]);
+      measured.mockReturnValue(34);
+      render({ value: 'S' });
+      expect(input.style.height).toBe('46px');
+      expect(input.style.overflowY).toBe('hidden');
+      measured.mockReturnValue(73);
+      act(() => { window.dispatchEvent(new Event('resize')); });
+      expect(input.style.height).toBe('73px');
+      act(() => root.render(null));
+      expect(disconnected).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   const trigger = () =>
     container.querySelector<HTMLButtonElement>('[data-testid="composer-agent-trigger"]');
   const menu = () => container.querySelector<HTMLElement>('[role="menu"][aria-label="Agent"]');

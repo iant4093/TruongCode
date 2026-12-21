@@ -69,7 +69,43 @@ impl ManagedWorktree {
     }
 }
 
+fn safe(value: &str, limit: usize) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && value.chars().count() <= limit
+        && !value.chars().any(|c| {
+            c.is_control()
+                || matches!(c,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' |
+            '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+}
+
 impl super::ReviewedWorktreeMove {
+    /// Consent to offer a second review for the requesting chat. During
+    /// the turn the original workspace remains active and untouched.
+    pub fn current_chat_proposal(&self, id: uuid::Uuid, workspace: &str) -> Option<String> {
+        let entry = self.entry();
+        if workspace == self.destination()
+            || ![
+                workspace,
+                self.repo_root(),
+                self.destination(),
+                &entry.name,
+                &entry.branch,
+                &entry.head,
+            ]
+            .into_iter()
+            .all(|text| safe(text, 4096))
+        {
+            return None;
+        }
+        Some(format!(
+            "Review moving this chat after the turn?\nChat {id}\nWorktree {}\nRepository {}\nBranch {}\nDestination {}\nCommit {}\nThis only opens a review after a successful turn. Nothing moves until you confirm there. Moving includes child chats and clears undo, redo, goals, working directories, effort overrides, worker names and completed shell logs. Files stay in place.",
+            entry.name, self.repo_root(), entry.branch, self.destination(), entry.head
+        ))
+    }
+
     /// Apply the same Git and destination policy on every host.
     pub fn permitted(&self, engine: &PermissionEngine) -> bool {
         WorktreeAccess::Move {
@@ -87,17 +123,6 @@ impl super::ReviewedWorktreeMove {
         workspace: &str,
         family: &opencode_storage::repository::SessionMoveReview,
     ) -> Option<String> {
-        fn safe(value: &str, limit: usize) -> bool {
-            !value.is_empty()
-                && value.trim() == value
-                && value.chars().count() <= limit
-                && !value.chars().any(|c| {
-                    c.is_control()
-                        || matches!(c,
-                    '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' |
-                    '\u{2060}'..='\u{206f}' | '\u{feff}')
-                })
-        }
         fn title(value: &str) -> Option<&str> {
             if value.is_empty() {
                 Some("(untitled)")

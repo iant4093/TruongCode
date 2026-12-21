@@ -18657,6 +18657,7 @@ export function App() {
         <BrowserPanel
           open={browserDockActive}
           active={browserActive}
+          keymap={currentKeymap}
           quoteScope={browserQuoteScope}
           onQuote={handleBrowserQuote}
           onClose={onCloseBrowserStable}

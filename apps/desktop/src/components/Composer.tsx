@@ -936,7 +936,12 @@ function ComposerImpl({
     return () => document.removeEventListener('pointerdown', dismiss, true);
   }, [popupOpen]);
 
+  // Native field sizing tracks wraps, fonts, IME edits and dock width without
+  // synchronously laying out a long transcript to read scrollHeight per key.
+  const nativeSize = useMemo(() =>
+    typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content') === true, []);
   const resize = useCallback(() => {
+    if (nativeSize) return;
     const textarea = textareaRef.current;
     if (!textarea) return;
     // At minimum height the current scrollHeight is already sufficient to
@@ -946,7 +951,7 @@ function ComposerImpl({
     const next = Math.min(Math.max(content, MIN_HEIGHT), MAX_HEIGHT);
     textarea.style.height = next + 'px';
     textarea.style.overflowY = content > MAX_HEIGHT ? 'auto' : 'hidden';
-  }, []);
+  }, [nativeSize]);
 
   useLayoutEffect(() => {
     resize();
@@ -965,10 +970,23 @@ function ComposerImpl({
   }, [value]);
 
   useEffect(() => {
-    const onResize = () => resize();
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [resize]);
+    if (nativeSize) return;
+    // Older WebViews need remeasurement after changes to the sidebar or dock
+    // as well. Ignore block-size changes from the measurement itself.
+    const card = textareaRef.current?.parentElement;
+    let width: number | undefined;
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(([entry]) => {
+      if (!entry || entry.contentRect.width === width) return;
+      width = entry.contentRect.width;
+      resize();
+    });
+    if (card) observer?.observe(card);
+    window.addEventListener('resize', resize);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', resize);
+    };
+  }, [nativeSize, resize]);
 
   useEffect(() => {
     if (focusSignal === appliedSignal.current) return;
@@ -2331,6 +2349,7 @@ function ComposerImpl({
         <textarea
           ref={textareaRef}
           className="composer-input"
+          data-native-size={nativeSize || undefined}
           aria-describedby={media?.blocked || media?.warning ? mediaId : undefined}
           rows={1}
           // Preview only in the placeholder. The DOM value, draft, send

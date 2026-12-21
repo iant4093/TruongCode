@@ -7,21 +7,6 @@ use super::{
 
 const QUERY_LIMIT: usize = 256;
 
-impl TranscriptEntry {
-    pub(super) fn searchable_text(&self) -> (&'static str, &str) {
-        match self {
-            Self::User { text } => ("You", text),
-            Self::Assistant { text, .. } => ("Reply", text),
-            Self::Reasoning { text, .. } => ("Thought", text),
-            Self::Compaction { summary } => ("Summary", summary),
-            Self::TurnSummary(_) => ("", ""),
-            Self::Notice { text, .. } => ("Notice", text),
-            // Never include raw arguments, binary attachments, or hidden output.
-            Self::Tool(card) => ("Tool", &card.name),
-        }
-    }
-}
-
 impl AppState {
     pub(super) fn local_alias(&self, name: &str) -> Option<&'static str> {
         let mapped = match name.to_ascii_lowercase().as_str() {
@@ -291,32 +276,13 @@ impl AppState {
     pub(super) fn open_navigation(&mut self, prompts_only: bool, query: &str) {
         let query: String = query
             .chars()
-            .filter(|ch| !ch.is_control())
+            .filter(|&ch| super::find::safe_character(ch))
             .take(QUERY_LIMIT)
             .collect();
-        let needle = query.to_lowercase();
-        let matches = self
-            .transcript
-            .iter()
-            .enumerate()
-            .rev()
-            .filter_map(|(index, entry)| {
-                if matches!(entry, TranscriptEntry::TurnSummary(_))
-                    || (!self.view.thought_visible()
-                        && matches!(entry, TranscriptEntry::Reasoning { .. }))
-                    || (matches!(entry, TranscriptEntry::Compaction { .. })
-                        && self.summary_folded(index))
-                {
-                    return None;
-                }
-                if prompts_only && !matches!(entry, TranscriptEntry::User { .. }) {
-                    return None;
-                }
-                (needle.is_empty() || entry.searchable_text().1.to_lowercase().contains(&needle))
-                    .then_some(index)
-            })
-            .collect();
+        let hits = super::find::search(self, prompts_only, &query, self.transcript_width);
+        let matches = hits.into_iter().map(|hit| hit.index).collect();
         self.overlay = Overlay::Navigation {
+            owner: (self.session_id, self.transcript_epoch),
             prompts_only,
             query,
             matches,
@@ -325,6 +291,11 @@ impl AppState {
     }
 
     pub(super) fn edit_navigation(&mut self, input: Option<&str>) {
+        if matches!(&self.overlay, Overlay::Navigation{owner,..} if *owner!=(self.session_id,self.transcript_epoch))
+        {
+            self.close_overlay();
+            return;
+        }
         let query = match &mut self.overlay {
             Overlay::Navigation { query, .. } | Overlay::Skills { query, .. } => query,
             _ => return,

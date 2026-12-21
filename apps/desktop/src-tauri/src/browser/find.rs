@@ -30,9 +30,6 @@ type Order = (u64, u64);
 
 #[derive(Default)]
 pub(super) struct FindCursor {
-    /// Posted panel snapshots from before an intervening tab switch are
-    /// no longer a valid source of new searches, even after switching back.
-    pub(super) last_inactive: u64,
     order: Order,
     live: bool,
 }
@@ -57,8 +54,9 @@ impl BrowserFindRequest {
         if !self.searchable(inner) {
             return false;
         }
-        let cursor = &mut inner.tabs[inner.active].find;
-        if self.sequence <= cursor.last_inactive || self.order() <= cursor.order {
+        let tab = &mut inner.tabs[inner.active];
+        let cursor = &mut tab.find;
+        if self.sequence <= tab.last_inactive || self.order() <= cursor.order {
             return false;
         }
         cursor.order = self.order();

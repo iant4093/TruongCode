@@ -92,7 +92,10 @@ pub use find::BrowserFindRequest;
 mod frame;
 use capture::BrowserCapture;
 mod target;
+mod toolbar;
 pub(crate) use target::BrowserTarget;
+pub use toolbar::BrowserControl;
+use toolbar::{Action as ToolbarAction, Navigation, Page};
 
 /// Tauri event carrying every [`BrowserState`] change (tabs + active page) to
 /// the main webview. Deduplicated: identical consecutive states emit once.
@@ -624,6 +627,8 @@ struct BrowserTab {
     /// A temporary full-page viewport only suppresses sizing for this document.
     capture: Option<frame::CaptureFrame>,
     find: find::FindCursor,
+    /// Ignore controls from before a tab switch, even after switching back.
+    last_inactive: u64,
 }
 
 impl BrowserTab {
@@ -736,6 +741,7 @@ impl BrowserInner {
             nav_generation: 0,
             capture: None,
             find: find::FindCursor::default(),
+            last_inactive: 0,
         });
         id
     }
@@ -748,11 +754,22 @@ impl BrowserInner {
         self.tabs.get(self.active)
     }
 
+    // Two switches may complete between publish events. Invalidate tickets
+    // from the old selection before releasing the same lock as the switch.
+    fn leaving_active_tab(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.last_inactive = self.panel_sequence;
+            // Also issue a fresh stamp when a failed open rolls back to
+            // an otherwise identical snapshot or two switches overlap.
+            self.last_navigation = None;
+        }
+    }
+
     fn ordered(&mut self, state: BrowserState) -> BrowserPanelState {
         self.panel_sequence = self.panel_sequence.saturating_add(1);
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             if index != self.active {
-                tab.find.last_inactive = self.panel_sequence;
+                tab.last_inactive = self.panel_sequence;
             }
         }
         BrowserPanelState {
@@ -1301,16 +1318,28 @@ impl BrowserManager {
     }
 
     fn open_tab_id(&self, url: Option<&str>) -> Result<String, String> {
+        self.open_tab_guarded(url, None)
+    }
+
+    fn open_tab_guarded(
+        &self,
+        url: Option<&str>,
+        owner: Option<&BrowserControl>,
+    ) -> Result<String, String> {
         let parsed = match url.map(str::trim).filter(|raw| !raw.is_empty()) {
             Some(raw) => Some(validate_browser_url(raw).map_err(|error| error.to_string())?),
             None => None,
         };
         let (tab_id, previous_active) = {
             let mut inner = lock_inner(&self.inner);
+            if let Some(owner) = owner {
+                owner.verify_tabs(&inner)?;
+            }
             if inner.tabs.len() >= MAX_BROWSER_TABS {
                 return Err(TOO_MANY_TABS_ERROR.to_owned());
             }
             let previous_active = inner.active_tab().map(|tab| tab.id.clone());
+            inner.leaving_active_tab();
             let id = inner.new_tab();
             inner.active = inner.tabs.len() - 1;
             (id, previous_active)
@@ -1363,13 +1392,25 @@ impl BrowserManager {
     /// T53: switching tabs clears the in-page find highlight/selection on the
     /// tab being left. The frontend keeps each tab's query in memory.
     pub fn focus_tab(&self, tab_id: &str) -> Result<BrowserState, String> {
+        self.focus_tab_guarded(tab_id, None)
+    }
+
+    fn focus_tab_guarded(
+        &self,
+        tab_id: &str,
+        owner: Option<&BrowserControl>,
+    ) -> Result<BrowserState, String> {
         let outgoing_find = {
             let mut inner = lock_inner(&self.inner);
+            if let Some(owner) = owner {
+                owner.verify_tabs(&inner)?;
+            }
             let Some(index) = inner.tab_index(tab_id) else {
                 return Err(UNKNOWN_TAB_ERROR.to_owned());
             };
             let changed = inner.active != index;
             let previous = if changed {
+                inner.leaving_active_tab();
                 let active = inner.active;
                 inner.tabs.get_mut(active).and_then(BrowserTab::retire_find)
             } else {
@@ -1388,6 +1429,10 @@ impl BrowserManager {
     /// is `in`, `out` or `reset`; steps are browser-style stops in
     /// [`BROWSER_ZOOM_STEPS`]. Returns the new state (tab `zoom` included).
     pub fn zoom(&self, action: &str) -> Result<BrowserState, String> {
+        self.zoom_page(Page::Tab(None), action)
+    }
+
+    fn zoom_page(&self, page: Page<'_>, action: &str) -> Result<BrowserState, String> {
         let action = action.trim();
         let direction = match action {
             "in" => 1,
@@ -1401,7 +1446,7 @@ impl BrowserManager {
         };
         let (webview, tab_id, new_zoom) = {
             let inner = lock_inner(&self.inner);
-            let index = resolve_page_index(&inner, None)?;
+            let index = page.index(&inner)?;
             let tab = &inner.tabs[index];
             let new_zoom = next_browser_zoom(tab.state.zoom, direction);
             let Some(webview) = tab.webview.clone() else {
@@ -1505,8 +1550,19 @@ impl BrowserManager {
     /// neighbour, or the previous tab when the last tab was closed. Closing the
     /// last remaining tab leaves one fresh blank tab (the panel stays open).
     pub fn close_tab(&self, tab_id: &str) -> Result<BrowserState, String> {
+        self.close_tab_guarded(tab_id, None)
+    }
+
+    fn close_tab_guarded(
+        &self,
+        tab_id: &str,
+        owner: Option<&BrowserControl>,
+    ) -> Result<BrowserState, String> {
         let removed = {
             let mut inner = lock_inner(&self.inner);
+            if let Some(owner) = owner {
+                owner.verify_tabs(&inner)?;
+            }
             let Some(index) = inner.tab_index(tab_id) else {
                 return Err(UNKNOWN_TAB_ERROR.to_owned());
             };
@@ -1562,14 +1618,14 @@ impl BrowserManager {
         &self,
         tab_id: Option<&str>,
         raw: &str,
-        expected: Option<&BrowserTarget>,
+        expected: Option<Navigation<'_>>,
     ) -> Result<String, String> {
         let url = validate_browser_url(raw).map_err(|error| error.to_string())?;
         let url_string = url.as_str().to_owned();
         let (id, created) = {
             let mut inner = lock_inner(&self.inner);
             if let Some(expected) = expected {
-                expected.verify(&inner, true)?;
+                expected.verify(&inner)?;
             }
             match tab_id {
                 Some(id) => (id.to_owned(), false),
@@ -1602,14 +1658,14 @@ impl BrowserManager {
         tab_id: &str,
         url: Url,
         url_string: String,
-        expected: Option<&BrowserTarget>,
+        expected: Option<Navigation<'_>>,
     ) -> Result<BrowserState, String> {
         // Existing page: record history, update this tab's state synchronously,
         // then ask the platform webview to load the URL.
         let existing = {
             let mut inner = lock_inner(&self.inner);
             if let Some(expected) = expected {
-                expected.verify(&inner, true)?;
+                expected.verify(&inner)?;
             }
             let index = inner
                 .tab_index(tab_id)
@@ -1660,7 +1716,7 @@ impl BrowserManager {
         tab_id: &str,
         url: Url,
         url_string: String,
-        expected: Option<&BrowserTarget>,
+        expected: Option<Navigation<'_>>,
     ) -> Result<BrowserState, String> {
         let Some(app) = self.app.clone() else {
             return Err(NO_WINDOW_ERROR.to_owned());
@@ -1677,7 +1733,7 @@ impl BrowserManager {
         let (label, bounds, already_exists) = {
             let mut inner = lock_inner(&self.inner);
             if let Some(expected) = expected {
-                expected.verify(&inner, true)?;
+                expected.verify(&inner)?;
             }
             let Some(index) = inner.tab_index(tab_id) else {
                 return Err("The browser tab was closed.".to_owned());
@@ -1705,7 +1761,7 @@ impl BrowserManager {
         if already_exists {
             // Another command created the webview while we waited for the guard.
             drop(_creation);
-            return self.navigate_in(Some(tab_id), url.as_str());
+            return self.navigate_tab(tab_id, url, url_string, expected);
         }
 
         let app_nav = app.clone();
@@ -1895,26 +1951,26 @@ impl BrowserManager {
 
     /// Navigate one entry back in the active tab.
     pub fn back(&self) -> Result<BrowserState, String> {
-        self.move_history(None, true)
+        self.move_history(Page::Tab(None), true)
     }
 
     /// Navigate one entry forward in the active tab.
     pub fn forward(&self) -> Result<BrowserState, String> {
-        self.move_history(None, false)
+        self.move_history(Page::Tab(None), false)
     }
 
     pub fn back_in(&self, tab_id: Option<&str>) -> Result<BrowserState, String> {
-        self.move_history(tab_id, true)
+        self.move_history(Page::Tab(tab_id), true)
     }
 
     pub fn forward_in(&self, tab_id: Option<&str>) -> Result<BrowserState, String> {
-        self.move_history(tab_id, false)
+        self.move_history(Page::Tab(tab_id), false)
     }
 
-    fn move_history(&self, tab_id: Option<&str>, going_back: bool) -> Result<BrowserState, String> {
+    fn move_history(&self, page: Page<'_>, going_back: bool) -> Result<BrowserState, String> {
         let (webview, target, resolved_id) = {
             let mut inner = lock_inner(&self.inner);
-            let index = resolve_page_index(&inner, tab_id)?;
+            let index = page.index(&inner)?;
             let tab = &mut inner.tabs[index];
             let target = if going_back {
                 tab.history.back()
@@ -2004,9 +2060,13 @@ impl BrowserManager {
     }
 
     pub fn reload_in(&self, tab_id: Option<&str>) -> Result<BrowserState, String> {
+        self.reload_page(Page::Tab(tab_id))
+    }
+
+    fn reload_page(&self, page: Page<'_>) -> Result<BrowserState, String> {
         let (webview, resolved_id) = {
             let mut inner = lock_inner(&self.inner);
-            let index = resolve_page_index(&inner, tab_id)?;
+            let index = page.index(&inner)?;
             let tab = &mut inner.tabs[index];
             tab.state.loading = true;
             tab.nav_generation = tab.nav_generation.wrapping_add(1);
@@ -2037,9 +2097,13 @@ impl BrowserManager {
     }
 
     pub fn stop_in(&self, tab_id: Option<&str>) -> Result<BrowserState, String> {
+        self.stop_page(Page::Tab(tab_id))
+    }
+
+    fn stop_page(&self, page: Page<'_>) -> Result<BrowserState, String> {
         let (webview, resolved_id) = {
             let inner = lock_inner(&self.inner);
-            let index = resolve_page_index(&inner, tab_id)?;
+            let index = page.index(&inner)?;
             let tab = &inner.tabs[index];
             let Some(webview) = tab.webview.clone() else {
                 return Err(NO_PAGE_ERROR.to_owned());
@@ -2203,48 +2267,48 @@ pub async fn browser_set_bounds(
     }
 }
 
-/// Validate + navigate the active tab (creates a blank tab first when none
-/// exist; creates the native webview on the tab's first navigation). Invalid
-/// URLs are rejected before any side effect.
+/// Navigate the exact tab and document that owned the address bar. Invalid
+/// URLs and stale navigation requests are rejected before any side effect.
 #[tauri::command]
 pub async fn browser_navigate(
     manager: State<'_, Arc<BrowserManager>>,
     url: String,
+    owner: Option<BrowserControl>,
 ) -> Result<BrowserPanelState, String> {
-    manager.navigate(&url)?;
+    manager.toolbar_navigate(owner.as_ref(), &url)?;
     Ok(manager.panel_state())
 }
 
 #[tauri::command]
 pub async fn browser_back(
     manager: State<'_, Arc<BrowserManager>>,
+    owner: Option<BrowserControl>,
 ) -> Result<BrowserPanelState, String> {
-    manager.back()?;
-    Ok(manager.panel_state())
+    manager.toolbar_action(owner, ToolbarAction::Back).await
 }
 
 #[tauri::command]
 pub async fn browser_forward(
     manager: State<'_, Arc<BrowserManager>>,
+    owner: Option<BrowserControl>,
 ) -> Result<BrowserPanelState, String> {
-    manager.forward()?;
-    Ok(manager.panel_state())
+    manager.toolbar_action(owner, ToolbarAction::Forward).await
 }
 
 #[tauri::command]
 pub async fn browser_reload(
     manager: State<'_, Arc<BrowserManager>>,
+    owner: Option<BrowserControl>,
 ) -> Result<BrowserPanelState, String> {
-    manager.reload()?;
-    Ok(manager.panel_state())
+    manager.toolbar_action(owner, ToolbarAction::Reload).await
 }
 
 #[tauri::command]
 pub async fn browser_stop(
     manager: State<'_, Arc<BrowserManager>>,
+    owner: Option<BrowserControl>,
 ) -> Result<BrowserPanelState, String> {
-    manager.stop()?;
-    Ok(manager.panel_state())
+    manager.toolbar_action(owner, ToolbarAction::Stop).await
 }
 
 /// Focus the active tab's native page (after user-driven URL-bar/toolbar
@@ -2297,8 +2361,9 @@ pub async fn browser_open_external(url: String) -> Result<(), String> {
 pub async fn browser_tabs_open(
     manager: State<'_, Arc<BrowserManager>>,
     url: Option<String>,
+    owner: Option<BrowserControl>,
 ) -> Result<BrowserPanelState, String> {
-    manager.open_tab(url.as_deref())?;
+    manager.open_tab_guarded(url.as_deref(), owner.as_ref())?;
     Ok(manager.panel_state())
 }
 
@@ -2308,8 +2373,9 @@ pub async fn browser_tabs_open(
 pub async fn browser_tabs_focus(
     manager: State<'_, Arc<BrowserManager>>,
     tab_id: String,
+    owner: Option<BrowserControl>,
 ) -> Result<BrowserPanelState, String> {
-    manager.focus_tab(&tab_id)?;
+    manager.focus_tab_guarded(&tab_id, owner.as_ref())?;
     Ok(manager.panel_state())
 }
 
@@ -2320,8 +2386,9 @@ pub async fn browser_tabs_focus(
 pub async fn browser_tabs_close(
     manager: State<'_, Arc<BrowserManager>>,
     tab_id: String,
+    owner: Option<BrowserControl>,
 ) -> Result<BrowserPanelState, String> {
-    manager.close_tab(&tab_id)?;
+    manager.close_tab_guarded(&tab_id, owner.as_ref())?;
     Ok(manager.panel_state())
 }
 
@@ -2364,9 +2431,11 @@ pub async fn browser_find_clear(
 pub async fn browser_zoom(
     manager: State<'_, Arc<BrowserManager>>,
     action: String,
+    owner: Option<BrowserControl>,
 ) -> Result<BrowserPanelState, String> {
-    manager.zoom(&action)?;
-    Ok(manager.panel_state())
+    manager
+        .toolbar_action(owner, ToolbarAction::Zoom(action))
+        .await
 }
 
 /// T53: read the active page's selected text (window.getSelection) plus its
@@ -2775,7 +2844,11 @@ impl BrowserManager {
         expected: &BrowserTarget,
         raw: &str,
     ) -> Result<String, BrowserToolError> {
-        self.tool_show_tab(self.navigate_bound(expected.id(), raw, Some(expected)))
+        self.tool_show_tab(self.navigate_bound(
+            expected.id(),
+            raw,
+            Some(Navigation::Agent(expected)),
+        ))
     }
 
     fn tool_show_tab(&self, result: Result<String, String>) -> Result<String, BrowserToolError> {

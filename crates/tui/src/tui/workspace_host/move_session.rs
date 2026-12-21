@@ -2,7 +2,7 @@
 //! a fresh runtime, while all parked input and access choices stay local.
 use super::*;
 use crate::tui::workspace::MoveReview;
-use crate::worktrees::WorkspaceDirectory;
+use crate::worktrees::{ReviewedWorktreeMove, WorkspaceDirectory};
 use std::sync::Arc;
 
 const DRAFT: &str = "Stash or clear drafts and finish queued prompts before moving this chat.";
@@ -14,7 +14,62 @@ impl Host {
         session: Uuid,
         destination: WorkspaceTarget,
     ) -> Result<()> {
+        self.review_selected_move(session, destination, None).await
+    }
+
+    pub(in crate::tui::app) async fn propose_current_move(
+        &mut self,
+        session: Uuid,
+        proposal: Arc<ReviewedWorktreeMove>,
+    ) -> Result<()> {
+        self.check_workspace_owner(session)?;
+        let destination = self
+            .workspace_rows(&WorkspaceList::Move)
+            .await?
+            .into_iter()
+            .map(|row| row.target)
+            .find(|target| {
+                target.repository.as_deref() == Some(proposal.repo_root())
+                    && target.path == Path::new(proposal.destination())
+            })
+            .ok_or(STALE)?;
+        self.review_selected_move(session, destination, Some(proposal))
+            .await
+    }
+
+    async fn verify_proposal(&self, proposal: &Arc<ReviewedWorktreeMove>) -> Result<()> {
+        let target = Arc::clone(proposal);
+        tokio::task::spawn_blocking(move || target.recheck())
+            .await
+            .map_err(|_| STALE)?
+            .map_err(|_| STALE)?;
+        let runtime = &self.runtime;
+        let config =
+            opencode_integrations::config::load_config(&runtime.loaded.paths).map_err(|_| STALE)?;
+        if !config.terminal_session_control
+            || !runtime.loaded.config.terminal_session_control
+            || self.active_agent.is_some()
+            || self.options.auto_approve
+            || !self.live_tabs.is_empty()
+            || config.permissions != runtime.loaded.config.permissions
+            || !proposal.permitted(&runtime.permission_engine)
+            || !proposal.is_current()
+        {
+            return Err(STALE);
+        }
+        Ok(())
+    }
+
+    async fn review_selected_move(
+        &mut self,
+        session: Uuid,
+        destination: WorkspaceTarget,
+        proposal: Option<Arc<ReviewedWorktreeMove>>,
+    ) -> Result<()> {
         let selected = self.check_workspace_owner(session)?;
+        if let Some(proposal) = &proposal {
+            self.verify_proposal(proposal).await?;
+        }
         if destination.path == self.runtime.workspace_root
             || (destination.session.is_none() && destination.repository.is_none())
             || destination
@@ -31,7 +86,10 @@ impl Host {
             .repository
             .review_session_move(session)
             .map_err(|_| STORAGE)?;
-        if family.root() != &selected || !pin.is_current() {
+        if family.root() != &selected
+            || !pin.is_current()
+            || (proposal.is_some() && !family.is_independent())
+        {
             return Err(STALE);
         }
         if family
@@ -42,6 +100,7 @@ impl Host {
         }
         let review = MoveReview {
             visible: false,
+            proposal,
             family,
             destination,
             directory: Arc::new(pin),
@@ -64,6 +123,9 @@ impl Host {
             return Err(MODIFIED);
         }
         self.validate_target(&review.destination).await?;
+        if let Some(proposal) = &review.proposal {
+            self.verify_proposal(proposal).await?;
+        }
         if !review.directory.is_current()
             || self
                 .runtime
@@ -126,6 +188,7 @@ impl Host {
                 .repository
                 .move_session_if_current_and(&review.family, &selected.workspace_path, || {
                     review.directory.is_current()
+                        && review.proposal.as_ref().is_none_or(|to| to.is_current())
                 })
                 .map_err(|_| MODIFIED)?;
             Ok((next, outcome))

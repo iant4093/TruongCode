@@ -383,7 +383,11 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
     if let Some(help) = modals.help {
         state.help_scroll = help;
     }
+    if let Some(navigation) = modals.navigation {
+        navigation.apply(state);
+    }
     if let Some(viewport) = viewport {
+        state.transcript_width = viewport.width;
         state.viewport_rows = viewport.height;
         state.viewport_entry = viewport.entry;
         state.viewport_line = viewport.line;
@@ -394,6 +398,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
 
 struct Viewport {
     track: Option<Track>,
+    width: usize,
     height: usize,
     offset: usize,
     entry: Option<usize>,
@@ -402,6 +407,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    navigation: Option<super::find::Selection>,
     tabs: Option<tab_strip::Projection>,
     permission: Option<PermissionViewport>,
     help: Option<HelpScroll>,
@@ -429,6 +435,7 @@ fn draw_frame(
             None,
             ModalLayout {
                 tabs: None,
+                navigation: None,
                 permission: render_permission_modal(frame, area, modal, state, &theme),
                 help: None,
             },
@@ -487,7 +494,8 @@ fn draw_frame(
     render_composer(frame, composer_area, state, &theme, images);
     render_footer(frame, footer_area, state, &theme);
     render_completion_popups(frame, area, composer_area, state, &theme);
-    let mut modals = render_modal_overlays(frame, area, state, &theme);
+    let width = offset.as_ref().map_or(1, |view| view.width);
+    let mut modals = render_modal_overlays(frame, area, state, &theme, width);
     modals.tabs = tabs;
     (offset, modals)
 }
@@ -838,6 +846,7 @@ fn render_transcript(
     let entry = starts.partition_point(|&start| start <= top).checked_sub(1);
     Some(Viewport {
         track,
+        width,
         height,
         offset: total.saturating_sub(height.saturating_add(top)),
         entry,
@@ -854,6 +863,55 @@ pub fn transcript_lines(
     theme: &Theme,
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     transcript_layout(state, width, theme, &mut Vec::new())
+}
+
+fn message_body(state: &AppState, text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    if state.view.markdown_source {
+        render_text_block(text, width, theme.base(), &[])
+    } else {
+        render_markdown_with(text, width, theme, state.view.diff_wrap)
+    }
+}
+
+/// Neither a summary preview nor a clipped diff may match or quote
+/// an undisplayed tail. Use the same body geometry as the transcript.
+pub(super) fn search_body<'a>(
+    state: &AppState,
+    text: &'a str,
+    width: usize,
+    summary: Option<usize>,
+) -> std::borrow::Cow<'a, str> {
+    let preview = summary.is_some_and(|index| state.summary_preview(index));
+    let clipped_diff = !state.view.markdown_source
+        && state.view.diff_wrap == super::display::DiffWrap::Off
+        && (text.contains("```") || text.contains("~~~"));
+    if !preview && !clipped_diff {
+        return text.into();
+    }
+    let width = if summary.is_none() && state.mini_replay.is_some() {
+        width.saturating_sub(2).max(1)
+    } else {
+        width
+    };
+    let body = message_body(state, text, width, &Theme::default());
+    if !clipped_diff && body.len() <= MAX_COMPACTION_LINES {
+        return text.into();
+    }
+    let limit = if preview {
+        MAX_COMPACTION_LINES
+    } else {
+        body.len()
+    };
+    let mut shown = String::new();
+    for line in body.iter().take(limit) {
+        if !shown.is_empty() {
+            shown.push(' ');
+        }
+        for span in &line.spans {
+            shown.push_str(&span.content);
+        }
+    }
+    shown.into()
 }
 
 fn transcript_layout(
@@ -882,13 +940,7 @@ fn transcript_layout(
     let total_entries = state.transcript.len();
     let quiet = state.quiet_mini();
     let hidden = quiet.then(|| super::mini::quiet::hidden(state, 0, total_entries));
-    let body_lines = |text: &str, width| {
-        if state.view.markdown_source {
-            render_text_block(text, width, theme.base(), &[])
-        } else {
-            render_markdown_with(text, width, theme, state.view.diff_wrap)
-        }
-    };
+    let body_lines = |text: &str, width| message_body(state, text, width, theme);
     let mut index = 0;
     while index < total_entries {
         let entry_index = index;
@@ -2695,8 +2747,10 @@ fn render_modal_overlays(
     area: Rect,
     state: &AppState,
     theme: &Theme,
+    width: usize,
 ) -> ModalLayout {
     let mut help = None;
+    let mut navigation = None;
     match &state.overlay {
         Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
@@ -2728,7 +2782,7 @@ fn render_modal_overlays(
         Overlay::Fast(review) => render_fast_review(frame, area, review, theme),
         Overlay::Agent { selected } => render_agent_picker(frame, area, state, *selected, theme),
         Overlay::Skills { .. } | Overlay::Navigation { .. } => {
-            render_navigation(frame, area, state, theme)
+            navigation = render_navigation(frame, area, state, theme, width)
         }
         Overlay::SavedDrafts(panel)
             if state.tab_idle()
@@ -2803,6 +2857,7 @@ fn render_modal_overlays(
         render_question_modal(frame, area, modal, theme);
     }
     ModalLayout {
+        navigation,
         tabs: None,
         permission: permission
             .filter(|_| state.pending_secret.is_none() && state.pending_question.is_none()),
@@ -4099,20 +4154,37 @@ fn render_workspaces(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_navigation(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+fn render_navigation(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    transcript_width: usize,
+) -> Option<super::find::Selection> {
+    let mut hits = Vec::new();
+    let mut projection = None;
     let (title, query, matches, selected, skills) = match &state.overlay {
         Overlay::Navigation {
+            owner,
             prompts_only,
             query,
             matches,
             selected,
         } => {
+            if *owner != (state.session_id, state.transcript_epoch) || !state.prompt_available() {
+                return None;
+            }
             let name = if *prompts_only { "Timeline" } else { "Find" };
+            hits = super::find::search(state, *prompts_only, query, transcript_width);
+            let current = projection.insert(super::find::Selection::new(
+                &hits,
+                matches.get(*selected).copied(),
+            ));
             (
-                format!("{name} · {} results · newest first", matches.len()),
+                format!("{name} · {} results · newest first", current.matches.len()),
                 query,
-                matches,
-                selected,
+                &current.matches,
+                &current.selected,
                 None,
             )
         }
@@ -4128,7 +4200,7 @@ fn render_navigation(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
             selected,
             Some(rows),
         ),
-        _ => return,
+        _ => return None,
     };
     let rect = centered_rect(
         area,
@@ -4141,7 +4213,7 @@ fn render_navigation(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     frame.render_widget(block, rect);
     let width = usize::from(inner.width);
     let mut lines = vec![Line::styled(
-        format!("› {query}▌"),
+        format!("› {}▌", tail_display(query, width.saturating_sub(3))),
         Style::new().fg(theme.accent),
     )];
     if matches.is_empty() {
@@ -4161,25 +4233,17 @@ fn render_navigation(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         } else {
             Style::new().fg(theme.text)
         };
-        let row = if let Some(rows) = skills {
-            let Some((id, label)) = rows.get(index) else {
-                continue;
-            };
-            format!("{marker} @{id}  {label}")
-        } else {
-            let Some(entry) = state.transcript.get(index) else {
-                continue;
-            };
-            let (role, text) = entry.searchable_text();
-            let text = markdown::sanitize(text)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!("{marker} {:>3} {role:<7} {text}", index + 1)
-        };
-        lines.push(Line::styled(truncate_display(&row, width), style));
+        if let Some(rows) = skills {
+            if let Some((id, label)) = rows.get(index) {
+                let row = format!("{marker} @{id}  {label}");
+                lines.push(Line::styled(truncate_display(&row, width), style));
+            }
+        } else if let Some(hit) = hits.get(pos) {
+            lines.push(hit.line(pos == *selected, width, theme));
+        }
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+    projection
 }
 
 // Pair short rows on wide screens. Long descriptions always get their own

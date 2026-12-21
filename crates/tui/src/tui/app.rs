@@ -242,6 +242,8 @@ pub(crate) struct Host {
     // A live target can report the end of its own turn once. The source
     // tool owns the prompt and consent. Neither is stored in this host.
     handoff_wait: Option<session_control::Handoff>,
+    // A one-turn request for the existing Move dialog. Never persisted.
+    proposed_move: Option<Box<session_control::CurrentMove>>,
     saved_drafts: Option<stash_host::store::Store>,
     variant_base: Option<local_commands::VariantDefaults>,
     options: TuiOptions,
@@ -583,6 +585,7 @@ impl Host {
             live_checked: None,
             checkout_owner: Arc::new(()),
             handoff_wait: None,
+            proposed_move: None,
             workspaces: workspace_host::Workspaces::new(&runtime.workspace_root),
             saved_drafts: stash_host::store::Store::new(&runtime),
             runtime,
@@ -2743,6 +2746,7 @@ impl Host {
     fn cancel_turn(&mut self) {
         self.checkout_owner = Arc::new(());
         self.handoff_wait = None;
+        self.proposed_move = None;
         self.state.abort_aside_turn();
         self.state.interrupt_queue();
         self.state.followups.pause();
@@ -2766,6 +2770,7 @@ impl Host {
     fn cancel_active_work(&mut self) {
         self.checkout_owner = Arc::new(());
         self.handoff_wait = None;
+        self.proposed_move = None;
         self.state.abort_aside_turn();
         self.state.prompt_images = None;
         self.bells = Default::default();
@@ -3601,7 +3606,6 @@ impl Host {
                 }
                 let can_continue = !self.quitting
                     && !self.state.cancelling
-                    && self.state.pending_permission.is_none()
                     && self.state.pending_secret.is_none()
                     && self.state.pending_question.is_none()
                     && self.subtask.is_none()
@@ -3627,6 +3631,12 @@ impl Host {
                 // `TurnFinished` is published before `run_turn` returns; pull
                 // any events still queued so the reducer sees them first.
                 self.drain_events();
+                // The mailbox can deliver the finished turn before the last
+                // accepted PermissionResolved event. Use the drained state,
+                // while retaining the pre-finish cancellation checks above.
+                let can_continue = can_continue
+                    && self.state.pending_permission.is_none()
+                    && self.state.permission_backlog.is_empty();
                 self.state.debug.finish();
                 let denied =
                     self.runtime.permission_tracker.is_denied() && !self.denied_at_turn_start;
@@ -3657,6 +3667,19 @@ impl Host {
                 self.finish_goal(job_id);
                 self.state
                     .finish_aside_turn(job_id, can_continue && !denied);
+                if let Some(proposal) = self.proposed_move.take() {
+                    if can_continue
+                        && !denied
+                        && self.state.last_exit_code == 0
+                        && self.state.last_stop == Some(TurnStopReason::Completed)
+                        && self.state.queued().is_none()
+                        && self.handoff_wait.is_none()
+                        && !proposal.offer(self, job_id).await
+                    {
+                        self.state.push_notice(NoticeKind::Warning,
+                            "Could not review the proposed move. Your chat stayed here. Use /move when ready.");
+                    }
+                }
                 if let Some(waiter) = self.handoff_wait.take() {
                     if can_continue && !denied && self.state.queued().is_none() {
                         waiter.complete(self, job_id);

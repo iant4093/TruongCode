@@ -14,8 +14,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(PartialEq)]
 pub(super) struct Scope {
-    job: u64,
-    owner_created_at: i64,
+    pub(super) job: u64,
+    pub(super) owner_created_at: i64,
     pub(super) root: PathBuf,
     pub(super) data: PathBuf,
     workspace: WorkspaceDirectory,

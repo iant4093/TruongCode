@@ -17,6 +17,9 @@ use uuid::Uuid;
 
 #[path = "session_control/create.rs"]
 mod create;
+#[path = "session_control/current_move.rs"]
+mod current_move;
+pub(super) use current_move::CurrentMove;
 #[path = "session_control/idle.rs"]
 mod idle;
 #[path = "session_control/live.rs"]
@@ -43,7 +46,9 @@ fn stale() -> ToolError {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Move {
-        session_id: Uuid,
+        session_id: Option<Uuid>,
+        #[serde(default)]
+        current: bool,
         name: String,
     },
     WorktreeList {},
@@ -106,6 +111,11 @@ enum Step {
         oneshot::Sender<Result<move_chat::Review, ToolError>>,
     ),
     ApplyMove(Box<move_chat::Review>, Reply),
+    CheckCurrent(
+        Box<CurrentMove>,
+        oneshot::Sender<Result<Box<CurrentMove>, ToolError>>,
+    ),
+    OfferCurrent(Box<CurrentMove>, Reply),
     Worktree(
         Option<Arc<worktrees::Preview>>,
         oneshot::Sender<Result<worktrees::Scope, ToolError>>,
@@ -135,6 +145,22 @@ impl Request {
             Step::ApplyMove(review, tx) => {
                 if !tx.is_closed() {
                     let _ = tx.send(review.apply(host, &self.ctx));
+                }
+            }
+            Step::CheckCurrent(mut proposal, tx) => {
+                if !tx.is_closed() {
+                    let _ = tx.send(proposal.check(host, &self.ctx).map(|()| proposal));
+                }
+            }
+            Step::OfferCurrent(mut proposal, tx) => {
+                if !tx.is_closed() {
+                    let result = proposal.check(host, &self.ctx).map(|()| {
+                        ToolOutput::text("Requested a move review after this turn. The workspace is unchanged. Finish this turn and wait for the user to confirm before doing any work in the destination.")
+                    });
+                    let accepted = result.is_ok();
+                    if tx.send(result).is_ok() && accepted {
+                        host.proposed_move = Some(proposal);
+                    }
                 }
             }
             Step::Worktree(preview, tx) => {
@@ -205,10 +231,11 @@ impl Tool for SessionTool {
 
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(self.name(),
-            "Only when the user asks, propose an action on a primary chat in this project. Create starts an empty chat unless prompt is supplied for a new paid turn in a separate tab. Optional fields are title, initial prompt, existing directory in this project, primary agent and model (catalog ID or provider/ID, optionally #variant or #default). Rename requires a title. Omit session_id for this chat, new chats and worktree actions. Prompt forwards text to another open tab without collecting its reply. It starts a new billed turn in an idle tab. In a running tab it steers immediately unless queue is true. Queue waits up to 90 seconds for that turn to finish successfully, then starts one new billed turn. Interrupt stops the reviewed tab's current turn, workers and active background commands. Both require its exact session_id. Use worktree_list for managed checkouts and worktree_create with a short name to create one at the current commit without startup scripts or switching chats. Use worktree_remove only on explicit request to remove a clean, unused checkout by name. Its branch and commits are kept. Move takes another idle, unopened primary session_id and managed worktree name. The chat and its children move together, leaving files in place and clearing local history and saved goals. Each action requires individual approval. Never include credentials.",
+            "Only when the user asks, propose an action on a primary chat in this project. Create starts an empty chat unless prompt is supplied for a new paid turn in a separate tab. Optional fields are title, initial prompt, existing directory in this project, primary agent and model (catalog ID or provider/ID, optionally #variant or #default). Rename requires a title. Omit session_id for this chat, new chats and worktree actions. Prompt forwards text to another open tab without collecting its reply. It starts a new billed turn in an idle tab. In a running tab it steers immediately unless queue is true. Queue waits up to 90 seconds for that turn to finish successfully, then starts one new billed turn. Interrupt stops the reviewed tab's current turn, workers and active background commands. Both require its exact session_id. Use worktree_list for managed checkouts and worktree_create with a short name to create one at the current commit without startup scripts or switching chats. Use worktree_remove only on explicit request to remove a clean, unused checkout by name. Its branch and commits are kept. Move takes a managed worktree name. Specify another idle, unopened primary session_id, or set current true without session_id to propose moving this chat. For current, finish the turn and wait for the user to confirm before destination work. The chat and its children move together, leaving files in place and clearing local history and saved goals. Each action requires individual approval. Never include credentials.",
             json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
                 "action":{"type":"string","enum":["create","rename","prompt","interrupt","worktree_list","worktree_create","worktree_remove","move"]},
                 "session_id":{"type":"string","format":"uuid"},
+                "current":{"type":"boolean","description":"Move only. True to request a review for this chat after the turn. Omit session_id."},
                 "title":{"type":"string","minLength":1,"maxLength":TITLE_LIMIT},
                 "prompt":{"type":"string","minLength":1,"maxLength":live::MAX_TEXT,"description":"Create only. Initial message for a new Build, Plan or custom primary tab with an available model."},
                 "agent":{"type":"string","minLength":1,"maxLength":64,"description":"Create only. build, plan, explore or a configured primary agent."},
@@ -228,12 +255,21 @@ impl Tool for SessionTool {
         ctx.ensure_writable()?;
         // Never echo free-form input (including an invalid session ID) into the transcript.
         let mut action: Action = serde_json::from_value(args).map_err(|_| ToolError::InvalidArguments(
-            "Invalid arguments: use an optional title, model, agent, directory and prompt for create, a short title for rename, session_id and text for prompt, session_id for interrupt, no arguments for worktree_list, a name for worktree_create or worktree_remove, or session_id and name for move.".into()))?;
+            "Invalid arguments: use an optional title, model, agent, directory and prompt for create, a short title for rename, session_id and text for prompt, session_id for interrupt, no arguments for worktree_list, a name for worktree_create or worktree_remove, or name and either session_id or current=true for move.".into()))?;
         match action {
             Action::Create(ref mut input) => input.resolve(self, ctx).await?,
-            Action::Move { session_id, name } => {
-                return move_chat::execute(self, ctx, session_id, name).await
-            }
+            Action::Move {
+                session_id,
+                current,
+                name,
+            } => return match (session_id, current) {
+                (None, true) => current_move::execute(self, ctx, name).await,
+                (Some(id), false) => move_chat::execute(self, ctx, id, name).await,
+                _ => Err(ToolError::InvalidArguments(
+                    "Invalid arguments: move requires exactly one of session_id or current=true."
+                        .into(),
+                )),
+            },
             Action::WorktreeList {} => return worktrees::execute(self, ctx, None).await,
             Action::WorktreeRemove { name } => return remove::execute(self, ctx, name).await,
             Action::WorktreeCreate { name } => {

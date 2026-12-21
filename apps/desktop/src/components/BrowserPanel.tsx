@@ -24,6 +24,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -32,6 +33,8 @@ import {
 } from 'react';
 import { BrowserAddress } from './BrowserAddress';
 import { useBrowserFind } from '../lib/browserFind';
+import { browserControl, browserEditingKey, browserShortcuts, revealBrowserTab } from '../lib/browserShortcuts';
+import { effectiveKeymap, type EffectiveKeymap } from '../lib/keymap';
 import { isMacPlatform } from '../lib/contextMenu';
 import { useWindowVisible, windowVisible } from '../lib/visibility';
 import {
@@ -56,6 +59,7 @@ import {
 } from 'lucide-react';
 import {
   EMPTY_BROWSER_DOWNLOADS,
+  MAX_BROWSER_TABS,
   browserBack,
   buildBrowserHar,
   clearBrowserDownloads,
@@ -137,17 +141,20 @@ export interface BrowserPanelProps {
   onQuote?: (draft: QuoteDraft) => void | boolean;
   /** A workspace/chat/draft change retires a pending page selection. */
   quoteScope?: string;
+  keymap?: EffectiveKeymap;
   onClose: () => void;
 }
 
 export const BrowserPanel = memo(function BrowserPanel({
-  open, active, onQuote, quoteScope, onClose, session, interrupted,
+  open, active, onQuote, quoteScope, keymap, onClose, session, interrupted,
 }: BrowserPanelProps & { session: BrowserSession; interrupted: RefObject<boolean> }) {
   const {
     frames, browser, browserRef, commit, tabsLoaded, draft, setDraft, error, setError, selectionTicket, editingRef,
     downloadList, setDownloadList, downloadsOpenRef, downloadsSeqRef, downloadsNotice, setDownloadsNotice,
     downloadsNoticeError, setDownloadsNoticeError,
   } = session;
+  const keys = useMemo(() => keymap ?? effectiveKeymap({}, isMacPlatform()), [keymap]);
+  const shortcuts = useMemo(() => browserShortcuts(keys), [keys]);
   const [editing, setEditing] = useState(false);
   const [dismissedError, setDismissedError] = useState<string | null>(null);
   const [domBlocked, setDomBlocked] = useState(false);
@@ -202,6 +209,23 @@ export const BrowserPanel = memo(function BrowserPanel({
   const domBlockedRef = useRef(false);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const strip = useRef<HTMLDivElement>(null);
+  const composing = useRef<EventTarget | null>(null);
+  useLayoutEffect(() => {
+    const node = strip.current;
+    if (!node || !canPoll || domBlocked) return;
+    revealBrowserTab(node, browser.active_tab_id);
+    if (typeof ResizeObserver === 'undefined') return;
+    const resize = new ResizeObserver(() => {
+      const focus = node.contains(document.activeElement) && document.activeElement instanceof HTMLElement
+        ? document.activeElement.closest<HTMLElement>('[data-browser-tab-item]')?.dataset.browserTabItem
+        : null;
+      revealBrowserTab(node, focus ?? browser.active_tab_id);
+    });
+    resize.observe(node);
+    return () => resize.disconnect();
+  }, [browser.active_tab_id, canPoll, domBlocked]);
 
   const controlTicket = useRef(0);
   useLayoutEffect(() => {
@@ -574,22 +598,30 @@ export const BrowserPanel = memo(function BrowserPanel({
   // A late reply may carry newer native state, but it must never reclaim
   // focus, replace a fresh address edit or report an old page's error.
   const beginControl = useCallback(() => {
+    // Bind to the control as rendered. An event may already have changed
+    // the current page while React is still committing the new toolbar.
+    const before = browser;
+    const owner = browserControl(before);
+    if (!owner || browserRef.current !== before || !canPollRef.current || domBlockedRef.current ||
+        !windowVisible() || domOverlayOpen(document)) return null;
     const ticket = ++controlTicket.current;
-    const before = browserRef.current;
     selectionTicket.current += 1;
     return {
-      before,
+      before, owner,
       active: () => ticket === controlTicket.current && canPollRef.current && !domBlockedRef.current &&
         windowVisible() && !domOverlayOpen(document),
       samePage: () => ticket === controlTicket.current &&
         before.active_tab_id === browserRef.current.active_tab_id &&
         before.navigation === browserRef.current.navigation,
     };
-  }, []);
+  }, [browser]);
 
   const submitUrl = useCallback(
     async (event?: FormEvent) => {
       event?.preventDefault();
+      if (composing.current) return;
+      const control = beginControl();
+      if (!control) return;
       const result = normalizeBrowserUrl(draft);
       if (!result.ok) {
         setError(result.error);
@@ -600,9 +632,8 @@ export const BrowserPanel = memo(function BrowserPanel({
       setDismissedError(null);
       editingRef.current = false;
       setEditing(false);
-      const control = beginControl();
       try {
-        const next = await navigateBrowser(result.url);
+        const next = await navigateBrowser(result.url, control.owner);
         if (!commit(next) || !control.active() || next.active_tab_id !== control.before.active_tab_id) return;
         setDraft(next.url.length > 0 ? next.url : result.url);
         focusPage(next);
@@ -620,18 +651,19 @@ export const BrowserPanel = memo(function BrowserPanel({
 
   const runControl = useCallback(
     async (action: 'back' | 'forward' | 'reload' | 'stop') => {
+      const control = beginControl();
+      if (!control) return;
       setError('');
       setDismissedError(null);
-      const control = beginControl();
       try {
         const next =
           action === 'back'
-            ? await browserBack()
+            ? await browserBack(control.owner)
             : action === 'forward'
-              ? await browserForward()
+              ? await browserForward(control.owner)
               : action === 'reload'
-                ? await browserReload()
-                : await browserStop();
+                ? await browserReload(control.owner)
+                : await browserStop(control.owner);
         if (!commit(next) || !control.active() || next.active_tab_id !== control.before.active_tab_id) return;
         if (action !== 'stop') focusPage(next);
       } catch (reason: unknown) {
@@ -656,77 +688,102 @@ export const BrowserPanel = memo(function BrowserPanel({
   // T45 tab strip actions. Switching preserves every tab's page (backend hides
   // the old webview and shows the active one); closing the active tab makes
   // its neighbour active; closing the last tab leaves a fresh blank tab.
+  const focusTab = useCallback((next: BrowserState, stayInStrip: boolean) => {
+    editingRef.current = false;
+    setEditing(false);
+    setDraft(next.url);
+    if (stayInStrip && next.page_open) revealBrowserTab(strip.current, next.active_tab_id, true);
+    else if (next.page_open) focusPage(next);
+    else inputRef.current?.focus();
+  }, [focusPage]);
+
   const selectTab = useCallback(
-    async (tabId: string) => {
-      if (tabId === browserRef.current.active_tab_id) return;
+    async (tabId: string, stayInStrip = false) => {
+      const control = beginControl();
+      if (!control) return;
       setError('');
       setDismissedError(null);
-      const control = beginControl();
       try {
-        const next = await focusBrowserTab(tabId);
+        if (control.before.active_tab_id === tabId) {
+          if (!stayInStrip) focusTab(control.before, false);
+          return;
+        }
+        const next = await focusBrowserTab(tabId, control.owner);
         if (!commit(next) || !control.active() || next.active_tab_id !== tabId) return;
-        if (next.page_open) focusPage(next);
-        else inputRef.current?.focus();
+        focusTab(next, stayInStrip);
       } catch (reason: unknown) {
         if (!control.samePage()) return;
         setError(describeBrowserError(reason));
       }
     },
-    [beginControl, commit, focusPage],
+    [beginControl, commit, focusTab],
   );
 
   const closeTab = useCallback(
-    async (tabId: string) => {
+    async (tabId: string, stayInStrip = false) => {
+      const control = beginControl();
+      if (!control) return;
       setError('');
       setDismissedError(null);
-      const control = beginControl();
       try {
-        const next = await closeBrowserTab(tabId);
-        if (!commit(next) || !control.active() || control.before.active_tab_id !== tabId) return;
+        const next = await closeBrowserTab(tabId, control.owner);
+        if (!commit(next) || !control.active()) return;
         // Only hand off to the expected neighbour of the closing active tab.
         const tabs = control.before.tabs;
         const index = tabs.findIndex((item) => item.id === tabId);
         const neighbor = tabs[index + 1] ?? tabs[index - 1];
-        if (index < 0 || (neighbor ? next.active_tab_id !== neighbor.id : next.page_open)) return;
-        if (next.page_open) focusPage(next);
-        else inputRef.current?.focus();
+        if (index < 0) return;
+        if (control.before.active_tab_id !== tabId) {
+          if (stayInStrip && neighbor && next.active_tab_id === control.before.active_tab_id) {
+            revealBrowserTab(strip.current, neighbor.id, true);
+          }
+          return;
+        }
+        if (neighbor ? next.active_tab_id !== neighbor.id : next.page_open) return;
+        focusTab(next, stayInStrip);
       } catch (reason: unknown) {
         if (!control.samePage()) return;
         setError(describeBrowserError(reason));
       }
     },
-    [beginControl, commit, focusPage],
+    [beginControl, commit, focusTab],
   );
 
   const addTab = useCallback(async () => {
+    const control = beginControl();
+    if (!control) return;
+    if (control.before.tabs.length >= MAX_BROWSER_TABS) {
+      setNotice('Close a tab before opening another one.');
+      return;
+    }
     setError('');
     setDismissedError(null);
-    const control = beginControl();
     try {
-      const next = await openBrowserTab();
+      const next = await openBrowserTab(null, control.owner);
       if (!commit(next) || !control.active() || next.page_open ||
           control.before.tabs.some((tab) => tab.id === next.active_tab_id)) return;
-      setDraft(next.url);
-      inputRef.current?.focus();
+      focusTab(next, false);
     } catch (reason: unknown) {
       if (!control.samePage()) return;
       setError(describeBrowserError(reason));
     }
-  }, [beginControl, commit]);
+  }, [beginControl, commit, focusTab]);
 
   // T53: native page zoom on the active tab (backend steps 50%..=200% via
   // Tauri's `Webview::set_zoom`; the tab keeps its own zoom across switches).
   const runZoom = useCallback(
     async (action: 'in' | 'out' | 'reset') => {
+      const control = beginControl();
+      if (!control) return;
       setNotice('');
       try {
-        const next = await browserZoom(action);
+        const next = await browserZoom(action, control.owner);
         commit(next);
       } catch (reason: unknown) {
-        setNotice(describeBrowserError(reason));
+        if (control.samePage()) setNotice(describeBrowserError(reason));
       }
     },
-    [commit],
+    [beginControl, commit],
   );
 
   // T53: quote the page's current selection. Empty → short inline notice
@@ -776,58 +833,90 @@ export const BrowserPanel = memo(function BrowserPanel({
     setError('');
   }, []);
 
-  const onPanelKeyDown = useCallback(
-    (event: ReactKeyboardEvent<HTMLElement>) => {
-      const target = event.target;
-      const inField =
-        target instanceof HTMLElement &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
-      if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 ||
-          find.composing.current || event.getModifierState('AltGraph')) return;
-      // Keep these shortcuts local to the browser chrome. The transcript has
-      // its own Find command and the native page has no app capabilities.
-      const primary = (event.metaKey || event.ctrlKey) && !event.altKey;
-      if (primary && !event.shiftKey && event.key.toLowerCase() === 'f') {
-        event.preventDefault();
-        event.stopPropagation();
-        find.show();
-        return;
-      }
-      if (find.open && ((primary && event.key.toLowerCase() === 'g') ||
-          (event.key === 'F3' && !event.metaKey && !event.ctrlKey && !event.altKey))) {
-        event.preventDefault();
-        event.stopPropagation();
-        find.step(event.shiftKey ? 'prev' : 'next');
-        return;
-      }
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
+  function onPanelKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
+    const target = event.target;
+    if (!(target instanceof HTMLElement) || !target.isConnected || !event.currentTarget.contains(target) ||
+        event.defaultPrevented || !canPollRef.current || domBlockedRef.current || !windowVisible() ||
+        domOverlayOpen(document)) return;
+    const eat = () => { event.preventDefault(); event.stopPropagation(); };
+    const inField = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || composing.current === target ||
+        find.composing.current || event.getModifierState('AltGraph') ||
+        /^(Dead|Process|Unidentified|Compose)$/.test(event.key) ||
+        (inField && browserEditingKey(event.nativeEvent, keys.isMac))) {
+      event.stopPropagation();
+      return;
+    }
+    if (event.key === 'Escape') {
       if (find.open) {
-        event.preventDefault();
-        event.stopPropagation();
+        eat();
         find.close();
-        return;
-      }
-      if (diagnosticsOpenRef.current) {
-        event.preventDefault();
-        event.stopPropagation();
+      } else if (diagnosticsOpenRef.current) {
+        eat();
         setDiagnosticsOpen(false);
         setDiagError('');
         diagToggleRef.current?.focus();
-        return;
-      }
-      if (downloadsOpenRef.current) {
-        event.preventDefault();
-        event.stopPropagation();
+      } else if (downloadsOpenRef.current) {
+        eat();
         closeDownloads();
+      } else if (!inField) {
+        eat();
+        onClose();
+      }
+      return;
+    }
+
+    if (target !== document.activeElement) return;
+    // Arrows explore the strip. Enter or Space on a button opens it.
+    const tab = target.dataset.browserTab;
+    const tabs = browser.tabs;
+    if (tab && !event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+      const index = tabs.findIndex((item) => item.id === tab);
+      if (index < 0) return;
+      if (event.key === 'Delete') {
+        eat();
+        if (!event.repeat) void closeTab(tab, true);
         return;
       }
-      if (inField) return; // the URL input handles its own Escape (revert + blur)
-      event.preventDefault();
-      event.stopPropagation();
-      onClose();
-    },
-    [closeDownloads, find, onClose],
-  );
+      const to = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+        event.key === 'ArrowLeft' ? (index + tabs.length - 1) % tabs.length :
+        event.key === 'ArrowRight' ? (index + 1) % tabs.length : null;
+      if (to !== null) {
+        eat();
+        revealBrowserTab(strip.current, tabs[to].id, true);
+        return;
+      }
+    }
+    const action = shortcuts.resolve(event.nativeEvent, find.open);
+    if (action === null) return;
+    eat();
+    if (event.repeat || browser !== browserRef.current) return;
+    const activeId = browser.active_tab_id;
+    if (typeof action === 'number' || action === 'nextTab' || action === 'prevTab') {
+      const index = tabs.findIndex((item) => item.id === activeId);
+      if (index < 0) return;
+      const to = action === 'prevTab' ? (index + tabs.length - 1) % tabs.length :
+        action === 'nextTab' ? (index + 1) % tabs.length :
+        action === 8 ? tabs.length - 1 : action;
+      if (tabs[to]) void selectTab(tabs[to].id, true);
+    } else if (action === 'newTab') {
+      void addTab();
+    } else if (action === 'closeTab') {
+      if (activeId) void closeTab(activeId, true);
+    } else if (action === 'address') {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    } else if (action === 'reload' || action === 'back' || action === 'forward') {
+      if (action === 'back' ? browser.can_go_back : action === 'forward' ? browser.can_go_forward :
+          browser.page_open && !browser.loading) void runControl(action);
+    } else if (action === 'find') {
+      find.show();
+    } else if (action === 'findNext' || action === 'findPrevious') {
+      find.step(action === 'findPrevious' ? 'prev' : 'next');
+    } else if (browser.page_open && (action === 'reset' || canZoomBrowser(browser.zoom, action))) {
+      void runZoom(action);
+    }
+  }
 
   // Keep the host listeners and initial hidden bounds live, but skip creating
   // the offscreen controls until first use. Preserve their DOM thereafter.
@@ -862,58 +951,79 @@ export const BrowserPanel = memo(function BrowserPanel({
       aria-labelledby="dock-tab-browser"
       hidden={!open}
       inert={!open}
+      onCompositionStartCapture={(event) => { composing.current = event.target; }}
+      onCompositionEndCapture={() => { composing.current = null; }}
+      onBlurCapture={() => { composing.current = null; }}
+      onKeyDownCapture={(event) => {
+        if (composing.current === event.target || !canPollRef.current || domBlockedRef.current ||
+            !windowVisible() || domOverlayOpen(document)) event.stopPropagation();
+      }}
       onKeyDown={onPanelKeyDown}
       data-browser-panel
       data-dock-panel="browser"
     >
 
-        <div className="browser-tabs" role="group" aria-label="Browser tabs" data-browser-tabs>
-          {browser.tabs.map((tab) => {
-            const isActive = tab.id === browser.active_tab_id;
-            const label = browserTabLabel(tab);
-            return (
-              <div
-                key={tab.id}
-                className={`browser-tab${isActive ? ' is-active' : ''}`}
-                data-browser-tab-item={tab.id}
-              >
-                <button
-                  type="button"
-                  className="browser-tab-select"
-                  aria-pressed={isActive}
-                  aria-label={`Switch to tab: ${label}`}
-                  title={tab.url.length > 0 ? `${label} — ${tab.url}` : label}
-                  onClick={() => void selectTab(tab.id)}
-                  data-browser-tab={tab.id}
-                >
-                  {tab.loading ? (
-                    <Loader2 size={11} className="spin" aria-hidden="true" />
-                  ) : (
-                    <Globe2 size={11} aria-hidden="true" />
-                  )}
-                  <span className="browser-tab-label">{label}</span>
-                </button>
-                <button
-                  type="button"
-                  className="browser-tab-close"
-                  aria-label={`Close tab: ${label}`}
-                  title={`Close tab: ${label}`}
-                  onMouseDown={(event) => {
-                    if (!isActive && event.button === 0) event.preventDefault();
+        <div className="browser-tab-row" role="group" aria-label="Browser tabs">
+          <div ref={strip} className="browser-tabs" data-browser-tabs>
+            {browser.tabs.map((tab) => {
+              const isActive = tab.id === browser.active_tab_id;
+              const label = browserTabLabel(tab);
+              return (
+                <div
+                  key={tab.id}
+                  className={`browser-tab${isActive ? ' is-active' : ''}`}
+                  data-browser-tab-item={tab.id}
+                  onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
+                  onAuxClick={(event) => {
+                    if (event.button !== 1) return;
+                    event.preventDefault();
+                    void closeTab(tab.id);
                   }}
-                  onClick={() => void closeTab(tab.id)}
-                  data-browser-tab-close={tab.id}
                 >
-                  <X size={11} aria-hidden="true" />
-                </button>
-              </div>
-            );
-          })}
+                  <button
+                    type="button"
+                    className="browser-tab-select"
+                    aria-pressed={isActive}
+                    aria-keyshortcuts="ArrowLeft ArrowRight Home End Delete"
+                    onFocus={() => revealBrowserTab(strip.current, tab.id)}
+                    aria-label={`Switch to tab: ${label}`}
+                    title={tab.url.length > 0 ? `${label} — ${tab.url}` : label}
+                    onClick={() => void selectTab(tab.id)}
+                    data-browser-tab={tab.id}
+                  >
+                    {tab.loading ? (
+                      <Loader2 size={11} className="spin" aria-hidden="true" />
+                    ) : (
+                      <Globe2 size={11} aria-hidden="true" />
+                    )}
+                    <span className="browser-tab-label">{label}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="browser-tab-close"
+                    aria-label={`Close tab: ${label}`}
+                    title={isActive ? shortcuts.title('closeTab', `Close tab: ${label}`) : `Close tab: ${label}`}
+                    aria-keyshortcuts={isActive ? shortcuts.aria('closeTab') : undefined}
+                    onMouseDown={(event) => {
+                      if (!isActive && event.button === 0) event.preventDefault();
+                    }}
+                    onClick={(event) => void closeTab(tab.id, event.detail === 0 && event.currentTarget === document.activeElement)}
+                    data-browser-tab-close={tab.id}
+                  >
+                    <X size={11} aria-hidden="true" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
           <button
             type="button"
             className="icon-button browser-action browser-tab-add"
             aria-label="New tab"
-            title="New tab"
+            disabled={browser.tabs.length >= MAX_BROWSER_TABS}
+            title={browser.tabs.length >= MAX_BROWSER_TABS
+              ? 'Close a tab before opening another one.' : shortcuts.title('newTab', 'New tab')}
+            aria-keyshortcuts={shortcuts.aria('newTab')}
             onClick={() => void addTab()}
             data-browser-new-tab
           >
@@ -926,7 +1036,8 @@ export const BrowserPanel = memo(function BrowserPanel({
             type="button"
             className="icon-button browser-action"
             aria-label="Back"
-            title="Back"
+            title={shortcuts.title('back', 'Back')}
+            aria-keyshortcuts={shortcuts.aria('back')}
             disabled={!browser.can_go_back}
             onClick={() => void runControl('back')}
             data-browser-back
@@ -937,7 +1048,8 @@ export const BrowserPanel = memo(function BrowserPanel({
             type="button"
             className="icon-button browser-action"
             aria-label="Forward"
-            title="Forward"
+            title={shortcuts.title('forward', 'Forward')}
+            aria-keyshortcuts={shortcuts.aria('forward')}
             disabled={!browser.can_go_forward}
             onClick={() => void runControl('forward')}
             data-browser-forward
@@ -960,7 +1072,8 @@ export const BrowserPanel = memo(function BrowserPanel({
               type="button"
               className="icon-button browser-action"
               aria-label="Reload page"
-              title="Reload page"
+              title={shortcuts.title('reload', 'Reload page')}
+              aria-keyshortcuts={shortcuts.aria('reload')}
               disabled={!browser.page_open}
               onClick={() => void runControl('reload')}
               data-browser-reload
@@ -970,6 +1083,7 @@ export const BrowserPanel = memo(function BrowserPanel({
           )}
           <BrowserAddress
             input={inputRef}
+            shortcut={shortcuts.aria('address')}
             current={browserRef}
             page={browser}
             enabled={canPoll}
@@ -1042,7 +1156,8 @@ export const BrowserPanel = memo(function BrowserPanel({
             className={`browser-tool-button${find.open ? ' is-active' : ''}`}
             aria-label="Find in page"
             aria-pressed={find.open}
-            title={`Find in page (${isMacPlatform() ? '⌘F' : 'Ctrl+F'} while the browser bar is focused)`}
+            title={shortcuts.title('find', 'Find in page')}
+            aria-keyshortcuts={shortcuts.aria('find')}
             disabled={!find.available}
             onClick={() => (find.open ? find.close() : find.show())}
             data-browser-find-toggle

@@ -88,6 +88,7 @@ mod excerpt;
 mod export;
 mod favorites;
 mod file_search;
+mod find;
 mod followups;
 mod fork;
 mod fork_picker;

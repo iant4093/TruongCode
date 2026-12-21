@@ -4425,6 +4425,54 @@ async fn browser_ipc_validates_policy_bounds_and_clean_errors_before_a_page_exis
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_chrome_ipc_rejects_a_stale_owner_before_changing_tabs_or_navigating() {
+    let app = crate::with_commands(mock_builder())
+        .manage(Arc::new(crate::browser::BrowserManager::detached()))
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+    invoke_ipc(
+        &webview,
+        "browser_set_bounds",
+        json!({"visible": true,"x": 0,"y": 0,"w": 640,"h": 480}),
+    )
+    .unwrap();
+    let blank = invoke_ipc(&webview, "browser_tabs_open", json!({})).unwrap();
+    let owner = json!({
+        "tab_id": blank["active_tab_id"], "navigation": blank["navigation"],
+        "url": "", "page_open": false, "loading": false, "sequence": blank["sequence"],
+    });
+    let next = invoke_ipc(&webview, "browser_tabs_open", json!({"owner": owner})).unwrap();
+    assert_eq!(next["tabs"].as_array().unwrap().len(), 2);
+    for (command, args) in [
+        ("browser_tabs_open", json!({"owner": owner})),
+        (
+            "browser_tabs_focus",
+            json!({"owner": owner, "tabId": blank["active_tab_id"]}),
+        ),
+        (
+            "browser_tabs_close",
+            json!({"owner": owner, "tabId": next["active_tab_id"]}),
+        ),
+        (
+            "browser_navigate",
+            json!({"owner": owner, "url": "https://example.invalid/"}),
+        ),
+    ] {
+        let error = invoke_ipc(&webview, command, args).expect_err("stale browser control");
+        assert!(
+            error.as_str().unwrap().contains("page changed"),
+            "{command}: {error}"
+        );
+        let current = invoke_ipc(&webview, "browser_state", json!({})).unwrap();
+        assert_eq!(current["active_tab_id"], next["active_tab_id"]);
+        assert_eq!(current["tabs"], next["tabs"]);
+    }
+}
+
 /// T45: browser tab IPC — open (blank/url), focus, close (right neighbour /
 /// last-tab replacement), the 8-tab limit and close-all, with the documented
 /// camelCase wire args and clean errors. Real per-tab webview creation is

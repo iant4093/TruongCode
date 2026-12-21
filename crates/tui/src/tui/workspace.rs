@@ -59,6 +59,8 @@ pub enum WorkspaceAction {
 pub struct MoveReview {
     pub(super) visible: bool,
     pub(super) family: opencode_storage::repository::SessionMoveReview,
+    /// A tool proposal also pins the reviewed Git metadata through commit.
+    pub(super) proposal: Option<std::sync::Arc<crate::worktrees::ReviewedWorktreeMove>>,
     pub(super) destination: WorkspaceTarget,
     pub(super) directory: std::sync::Arc<crate::worktrees::WorkspaceDirectory>,
 }

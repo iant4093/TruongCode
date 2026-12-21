@@ -4246,25 +4246,33 @@ export function setBrowserBounds(frame: BrowserFrameInput): Promise<BrowserState
   });
 }
 
+/** The document and active selection rendered when a control was used.
+ * A blank tab can be navigated before its first native webview exists. */
+export interface BrowserControl extends BrowserSelectionPage {
+  sequence: number;
+  page_open: boolean;
+  loading: boolean;
+}
+
 /** Validate + navigate the in-app browser (creates the native view on first call). */
-export function navigateBrowser(url: string): Promise<BrowserState> {
-  return invoke<BrowserState>('browser_navigate', { url });
+export function navigateBrowser(url: string, owner: BrowserControl): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_navigate', { url, owner });
 }
 
-export function browserBack(): Promise<BrowserState> {
-  return invoke<BrowserState>('browser_back');
+export function browserBack(owner: BrowserControl): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_back', { owner });
 }
 
-export function browserForward(): Promise<BrowserState> {
-  return invoke<BrowserState>('browser_forward');
+export function browserForward(owner: BrowserControl): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_forward', { owner });
 }
 
-export function browserReload(): Promise<BrowserState> {
-  return invoke<BrowserState>('browser_reload');
+export function browserReload(owner: BrowserControl): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_reload', { owner });
 }
 
-export function browserStop(): Promise<BrowserState> {
-  return invoke<BrowserState>('browser_stop');
+export function browserStop(owner: BrowserControl): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_stop', { owner });
 }
 
 /** Give the active tab's native page keyboard focus (user-driven toolbar/URL-bar
@@ -4275,19 +4283,19 @@ export function focusBrowser(page: BrowserSelectionPage): Promise<void> {
 }
 
 /** Open a new browser tab (blank when `url` is omitted) and make it active. */
-export function openBrowserTab(url?: string | null): Promise<BrowserState> {
-  return invoke<BrowserState>('browser_tabs_open', { url: url ?? null });
+export function openBrowserTab(url?: string | null, owner?: BrowserControl): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_tabs_open', { url: url ?? null, owner });
 }
 
 /** Switch to an existing browser tab (its hidden webview is shown; page state preserved). */
-export function focusBrowserTab(tabId: string): Promise<BrowserState> {
-  return invoke<BrowserState>('browser_tabs_focus', { tabId });
+export function focusBrowserTab(tabId: string, owner: BrowserControl): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_tabs_focus', { tabId, owner });
 }
 
 /** Close a browser tab (destroys its webview). Closing the last tab leaves a
  * fresh blank tab open so the panel stays open. */
-export function closeBrowserTab(tabId: string): Promise<BrowserState> {
-  return invoke<BrowserState>('browser_tabs_close', { tabId });
+export function closeBrowserTab(tabId: string, owner: BrowserControl): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_tabs_close', { tabId, owner });
 }
 
 /** Destroy every browser tab/webview (leaving the workbench / workspace switch). */
@@ -4339,8 +4347,8 @@ export function clearBrowserFind(owner: BrowserFindRequest): Promise<void> {
 }
 
 /** T53: zoom the active tab's page natively (`in` / `out` / `reset`). */
-export function browserZoom(action: BrowserZoomAction): Promise<BrowserState> {
-  return invoke<BrowserState>('browser_zoom', { action });
+export function browserZoom(action: BrowserZoomAction, owner: BrowserControl): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_zoom', { action, owner });
 }
 
 /** T53: read the active page's selected text (+ URL/title) for quoting. */

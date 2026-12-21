@@ -182,7 +182,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F7", "Hide or restore tool details · /diff reviews live edits"),
     ("F12 in mini --scrollback", "Switch views in the starting chat · terminal retains replies"),
     ("F9 / Shift+F9 / F10", "Stash / restore / browse drafts · S saves a copy · Tab lists saved"),
-    ("Ctrl+F", "Find messages in this chat"),
+    ("Ctrl+F / Super+F", "Find visible messages in this chat"),
     ("Ctrl+F in a permission prompt", "Toggle full screen · PgUp / PgDn or wheel to read"),
     ("Alt+↑ / ↓", "Previous or next prompt"),
     ("Super+Alt+[ / ]", "Previous or next prompt in enhanced terminals"),
@@ -600,6 +600,12 @@ impl AppState {
             return Vec::new();
         }
 
+        if key.modifiers == KeyModifiers::SUPER && matches!(key.code, KeyCode::Char('f' | 'F')) {
+            if key.kind == KeyEventKind::Press {
+                self.open_navigation(false, "");
+            }
+            return Vec::new();
+        }
         if self.edit_draft(key) {
             return Vec::new();
         }

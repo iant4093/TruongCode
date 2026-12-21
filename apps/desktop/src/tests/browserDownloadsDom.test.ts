@@ -1370,7 +1370,9 @@ describe('browser address and focus', () => {
     vi.mocked(navigateBrowser).mockResolvedValueOnce({ ...initial, url: draft, loading: true, sequence: 11, navigation: 8 });
     click(go());
     await settle();
-    expect(navigateBrowser).toHaveBeenCalledExactlyOnceWith(draft);
+    expect(navigateBrowser).toHaveBeenCalledExactlyOnceWith(draft, {
+      tab_id: TAB_ONE, navigation: 7, sequence: 10, url: initial.url, page_open: true, loading: false,
+    });
     expect(focusBrowser).toHaveBeenCalledExactlyOnceWith({ tab_id: TAB_ONE, navigation: 8, url: draft });
   });
 
