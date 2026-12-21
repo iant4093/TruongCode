@@ -15,6 +15,7 @@ mod child_threads;
 pub mod closed_windows;
 pub mod fork_origin;
 pub mod git_review;
+pub mod guarded_file;
 pub mod history;
 pub mod migrations;
 mod output_cache;

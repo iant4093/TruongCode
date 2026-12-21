@@ -1576,22 +1576,29 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             ..
         } => {
             add_key_hint(&mut spans, "↑ ↓", "select", theme);
-            let ranged = super::excerpt::parse(query).1.is_some()
-                && matches
-                    .get(*selected)
-                    .is_some_and(|file| file.path != *query);
-            add_key_hint(
-                &mut spans,
-                "Enter / Tab",
-                if ranged {
-                    "review lines"
-                } else {
-                    "insert path"
-                },
-                theme,
-            );
+            let row = matches.get(*selected);
+            let folder = row.filter(|row| row.path.ends_with('/'));
+            let ranged = super::file_search::mention_query(query).1
+                && row.is_some_and(|file| file.path != *query);
+            if let Some(folder) = folder {
+                if folder.path != *query {
+                    add_key_hint(&mut spans, "Tab", "browse folder", theme);
+                }
+                add_key_hint(&mut spans, "Enter", "insert path", theme);
+            } else {
+                add_key_hint(
+                    &mut spans,
+                    "Enter / Tab",
+                    if ranged {
+                        "review lines"
+                    } else {
+                        "insert path"
+                    },
+                    theme,
+                );
+            }
             add_key_hint(&mut spans, "Esc", "close", theme);
-            if !ranged {
+            if !ranged && folder.is_none() {
                 add_key_hint(&mut spans, "#2-8", "choose lines", theme);
             }
         }

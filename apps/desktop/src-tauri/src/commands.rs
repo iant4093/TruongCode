@@ -184,6 +184,34 @@ pub async fn background_session_shells(
         .await
 }
 
+/// Opening a review binds the current display, without scanning the database.
+#[tauri::command]
+pub(crate) async fn open_workspace_stats(
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::stats::Target,
+) -> Result<uuid::Uuid, String> {
+    state.open_workspace_stats(target).await
+}
+
+#[tauri::command]
+pub(crate) async fn read_workspace_stats(
+    state: State<'_, Arc<AppRuntime>>,
+    id: uuid::Uuid,
+    revision: u32,
+    period: crate::app::stats::Period,
+) -> Result<crate::app::stats::Report, String> {
+    state.read_workspace_stats(id, revision, period).await
+}
+
+#[tauri::command]
+pub(crate) async fn close_workspace_stats(
+    state: State<'_, Arc<AppRuntime>>,
+    id: uuid::Uuid,
+) -> Result<(), String> {
+    state.close_workspace_stats(id).await;
+    Ok(())
+}
+
 /// Direct live children of the exact displayed primary. No transcript data.
 #[tauri::command]
 pub(crate) async fn list_session_workers(

@@ -215,3 +215,137 @@ it('navigates beyond the bounded highlight window in a truncated source, even wi
   expect(container.querySelectorAll('[data-file-match]').length).toBeLessThan(1000);
   expect(get('.file-context-bar')).toBeNull();
 });
+
+const notes = {
+  ...file, path: 'src/notes.md', name: 'notes.md', extension: 'md',
+  content: '# Guide\n\nRésumé **across** [formats](#guide)\n\nResume across *formats*.\n\n' +
+    '~~~text\nvisible code\n~~~\n\n| Field | Value |\n|---|---|\n| One | Two |',
+};
+const previewTabs = { ...tabs, tabs: { ...tabs.tabs, active: notes.path, paths: [notes.path] } };
+
+function renderMarkdown(overrides: Partial<ComponentProps<typeof FileViewer>> = {}) {
+  Object.defineProperty(Range.prototype, 'getBoundingClientRect', {
+    configurable: true,
+    value(this: Range) { return new DOMRect(10 + this.startOffset * 8, 12, this.toString().length * 8, 16); },
+  });
+  render({ path: notes.path, tabs: previewTabs, file: notes, fileContext: context, onWrapLinesChange: vi.fn(), ...overrides });
+}
+
+it('finds through inline emphasis, links and folded accents while skipping controls, syntax and block boundaries', () => {
+  renderMarkdown();
+  const start = document.activeElement;
+  expect(trigger().getAttribute('aria-keyshortcuts')).toBe('Control+F');
+  expect(get('.file-wrap-toggle')).toBeNull();
+  expect(find().defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(input());
+  type('resume across formats');
+  expect(status()).toBe('1 of 2');
+  expect(current()).toBe('0');
+  key('Enter', { isComposing: true });
+  expect(current()).toBe('0');
+  key('Enter');
+  expect(current()).toBe('1');
+  click('[aria-label="Next match"]');
+  expect(current()).toBe('0');
+  key('G', { code: 'KeyG', ctrlKey: true, shiftKey: true });
+  expect(current()).toBe('1');
+  type('résumé');
+  expect(status()).toBe('1 of 1');
+  for (const label of ['**across**', '#guide', 'Copy', 'OneTwo', 'One Two', 'formatsResume']) {
+    type(label);
+    expect(status(), label).toBe('No matches');
+  }
+  for (const label of ['visible code', 'Field', 'Two']) {
+    type(label);
+    expect(status(), label).toBe('1 of 1');
+  }
+  expect(key('Escape').defaultPrevented).toBe(true);
+  expect(input()).toBeNull();
+  expect(document.activeElement).toBe(start);
+  expect(close).not.toHaveBeenCalled();
+});
+
+it('keeps Markdown nodes, links, user selection and quote text intact during preview search', () => {
+  renderMarkdown();
+  const target = get('[data-markdown-preview] strong');
+  const anchor = get('[data-markdown-preview] a');
+  const range = document.createRange();
+  range.selectNodeContents(target);
+  const selection = document.getSelection()!;
+  act(() => {
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+  find();
+  type('across');
+  expect(status()).toBe('1 of 2');
+  expect(get('[data-markdown-preview] strong')).toBe(target);
+  expect(get('[data-markdown-preview] a')).toBe(anchor);
+  expect(get('[data-markdown-preview] .md-body .find-match')).toBeNull();
+  expect(selection.toString()).toBe('across');
+  click('[data-markdown-quote] button');
+  expect(onAdd).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(onAdd.mock.calls)).toContain('across');
+  click('[data-markdown-preview] a');
+  expect(document.activeElement).toBe(get('[data-markdown-preview] h1'));
+  expect(status()).toBe('1 of 2');
+});
+
+it('drops rendered queries and overlays on owner changes, refresh, modal priority and mode changes', () => {
+  for (const change of [
+    { file: { ...notes } },
+    { tabs: { ...previewTabs, tabs: { ...previewTabs.tabs, root: 'other' } } },
+    { tabs }, { suspended: true }, { loading: true }, { error: 'unavailable' },
+  ]) {
+    renderMarkdown();
+    find();
+    type('formats');
+    expect(status()).toBe('1 of 2');
+    renderMarkdown(change);
+    expect(input()).toBeNull();
+    expect(current()).toBeUndefined();
+  }
+  renderMarkdown();
+  find();
+  type('across');
+  click('[data-file-view-mode="source"]');
+  expect(input()).toBeNull();
+  expect(get('.file-wrap-toggle')).not.toBeNull();
+  find();
+  type('**across**');
+  expect(status()).toBe('1 of 1');
+  click('[data-file-view-mode="preview"]');
+  expect(input()).toBeNull();
+  expect(current()).toBeUndefined();
+  find();
+  expect(input().value).toBe('');
+});
+
+it('retargets syntax replacements without losing the active occurrence or using old text', async () => {
+  renderMarkdown();
+  find();
+  type('across');
+  key('Enter');
+  expect(current()).toBe('1');
+  const bold = get('[data-markdown-preview] strong');
+  await act(async () => { bold.replaceChildren(document.createTextNode('across')); });
+  expect(current()).toBe('1');
+  await act(async () => { bold.replaceChildren(document.createTextNode('elsewhere')); });
+  expect(status()).toBe('1 of 1');
+  expect(current()).toBe('0');
+  await act(async () => { get('[data-markdown-preview] em').closest('p')!.hidden = true; });
+  expect(status()).toBe('No matches');
+});
+
+it('bounds preview highlights and still reaches the last occurrence with a Mac shortcut', () => {
+  renderMarkdown({ file: { ...notes, content: 'A'.repeat(4000) }, tabs: { ...previewTabs, isMac: true } });
+  expect(trigger().getAttribute('aria-keyshortcuts')).toBe('Meta+F');
+  key('f', { code: 'KeyF', metaKey: true });
+  type('a');
+  expect(status()).toBe('1 of 4000');
+  key('G', { code: 'KeyG', metaKey: true, shiftKey: true });
+  expect(status()).toBe('4000 of 4000');
+  expect(current()).toBe('3999');
+  expect(container.querySelectorAll('[data-file-match]').length).toBeLessThanOrEqual(512);
+});

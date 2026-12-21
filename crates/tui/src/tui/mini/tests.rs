@@ -401,3 +401,30 @@ fn git_diff_can_only_render_in_a_fullscreen_modal() {
         assert!(!paint(&mut view, &state, 100).contains(text));
     }
 }
+
+#[test]
+fn mini_folder_mentions_are_browsed_in_fullscreen_without_scrollback() {
+    let mut state = demo();
+    state.workspace_files = vec!["private folder/".into(), "private folder/leaf/".into()];
+    let mut view = Surface::new(&state, true).unwrap();
+    let size = Size::new(100, 25);
+    assert!(!paint(&mut view, &state, 100).contains("private folder"));
+    state.composer.set_text("@private");
+    state.refresh_completion_overlay();
+    for (key, expected) in [
+        (KeyCode::Tab, "@private folder/"),
+        (KeyCode::Enter, "private folder/leaf/ "),
+    ] {
+        assert!(!view.eligible(&state, size));
+        state.handle_key(
+            KeyEvent::new(key, KeyModifiers::NONE),
+            std::time::Instant::now(),
+        );
+        assert_eq!(state.composer.text(), expected);
+    }
+    assert!(!view.eligible(&state, size));
+    state.composer.clear();
+    state.refresh_completion_overlay();
+    assert!(state.transcript.is_empty());
+    assert!(!paint(&mut view, &state, 100).contains("private folder"));
+}

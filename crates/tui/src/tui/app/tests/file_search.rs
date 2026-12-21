@@ -430,3 +430,220 @@ async fn delayed_ranking_preserves_navigation_failure_falls_back_and_swaps_are_r
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn folder_mentions_browse_one_level_and_insert_only_a_path_in_fullscreen_and_mini() {
+    let endpoint = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let f = TuiFixture::new(&endpoint.base_url);
+        std::fs::create_dir_all(f.workspace.join("manual notes/topic/empty")).unwrap();
+        f.write_workspace_file("manual notes/topic/reference.md", "not in a filename popup");
+        f.write_workspace_file("other/manual notes/hidden.md", "elsewhere");
+        f.write_workspace_file("other/manual notes/topic/target.rs", "unrelated");
+        let mut host = test_host(&f).await;
+        if mini {
+            host.options.mini_replay = Some(20);
+            host.state.mini_replay = host.options.mini_replay;
+            host.options.mini_scrollback = true;
+        }
+        type_query(&mut host, "see @manual").await;
+        finish(&mut host).await;
+        assert_eq!(selected_path(&host), "manual notes/");
+        let frame = draw(&mut host, 118, 26);
+        assert!(
+            frame.contains("browse folder") && frame.contains("insert path"),
+            "{frame}"
+        );
+        key(&mut host, KeyCode::Tab).await;
+        assert_eq!(host.state.composer.text(), "see @manual notes/");
+        assert!(host.state.file_menu.needs_frame);
+        key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "see @manual notes/");
+        finish(&mut host).await;
+        assert_eq!(paths(&host), ["manual notes/topic/"]);
+        type_query(&mut host, "to").await;
+        finish(&mut host).await;
+        assert!(paths(&host)
+            .iter()
+            .all(|path| path.starts_with("manual notes/")));
+        assert_eq!(selected_path(&host), "manual notes/topic/");
+        draw(&mut host, 100, 24);
+        key(&mut host, KeyCode::Tab).await;
+        finish(&mut host).await;
+        assert_eq!(
+            paths(&host),
+            [
+                "manual notes/topic/empty/",
+                "manual notes/topic/reference.md"
+            ]
+        );
+        let screen = draw(&mut host, 100, 28);
+        assert!(!screen.contains("not in a filename popup") && !screen.contains("hidden.md"));
+        key(&mut host, KeyCode::Down).await;
+        assert_eq!(selected_path(&host), "manual notes/topic/reference.md");
+        key(&mut host, KeyCode::Tab).await;
+        assert_eq!(
+            host.state.composer.text(),
+            "see manual notes/topic/reference.md "
+        );
+        assert!(
+            host.state.overlay.is_none() && host.active_job.is_none() && !host.state.has_files()
+        );
+        assert!(
+            host.state.pending_permission.is_none() && host.state.composer.history().is_empty()
+        );
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn folder_mentions_include_actual_empty_and_late_folders_without_synthesizing_paths() {
+    let endpoint = MockAnthropic::start().await;
+    let f = TuiFixture::new(&endpoint.base_url);
+    std::fs::create_dir(f.workspace.join("vacant")).unwrap();
+    let mut host = test_host(&f).await;
+    type_query(&mut host, "@").await;
+    assert!(paths(&host).contains(&"vacant/"));
+    type_query(&mut host, "vac").await;
+    finish(&mut host).await;
+    assert_eq!(paths(&host), ["vacant/"]);
+    draw(&mut host, 100, 24);
+    key(&mut host, KeyCode::Tab).await;
+    finish(&mut host).await;
+    let frame = draw(&mut host, 100, 24);
+    assert_eq!(host.state.composer.text(), "@vacant/");
+    assert_eq!(paths(&host), ["vacant/"]);
+    assert!(!frame.contains("browse folder") && !frame.contains("choose lines"));
+    key(&mut host, KeyCode::Tab).await;
+    assert_eq!(host.state.composer.text(), "@vacant/");
+    key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "vacant/ ");
+    std::fs::create_dir_all(f.workspace.join("src/new-empty")).unwrap();
+    query(&mut host, "/cd @new-empty");
+    assert!(paths(&host).is_empty());
+    finish(&mut host).await;
+    assert_eq!(paths(&host), ["src/new-empty/"]);
+    draw(&mut host, 100, 24);
+    key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "/cd src/new-empty/ ");
+    query(&mut host, "@invented/");
+    finish(&mut host).await;
+    assert!(paths(&host).is_empty());
+    key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "@invented/");
+    assert!(host.active_job.is_none() && !host.state.has_files());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn folder_mentions_filter_denied_ignored_linked_and_newly_protected_directories() {
+    let endpoint = MockAnthropic::start().await;
+    let f = TuiFixture::new(&endpoint.base_url);
+    f.write_global_config("[permissions]\nread = { \"**/skip-read\" = \"deny\" }\nglob = { \"**/skip-glob\" = \"deny\" }\n");
+    f.write_workspace_file(".gitignore", "ignored-pack/\n");
+    for name in [
+        "skip-read/needle",
+        "skip-glob/needle",
+        "ignored-pack/needle",
+        ".needle",
+        "allowed/needle",
+        "rotated-value-needle",
+    ] {
+        std::fs::create_dir_all(f.workspace.join(name)).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let outside = f._root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(outside, f.workspace.join("linked-needle")).unwrap();
+        std::os::unix::fs::symlink("allowed", f.workspace.join("alias-needle")).unwrap();
+    }
+    let mut host = test_host(&f).await;
+    assert!(host
+        .state
+        .workspace_files
+        .iter()
+        .any(|row| row == "rotated-value-needle/"));
+    host.secret_store
+        .set(
+            &host.runtime.workspace_root,
+            "EXTRA_KEY",
+            "rotated-value",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    query(&mut host, "@needle");
+    assert!(!draw(&mut host, 106, 29).contains("rotated-value"));
+    finish(&mut host).await;
+    assert_eq!(paths(&host), ["allowed/needle/"]);
+    let screen = draw(&mut host, 106, 29);
+    assert!(!screen.contains("rotated-value"));
+    let access = crate::tui::file_search::Access::new(&host.runner).unwrap();
+    assert!(access.entry("allowed/needle/") && !access.file("allowed/needle/"));
+    for path in [
+        "../outside/",
+        "skip-read/",
+        "skip-glob/",
+        "allowed//",
+        "./",
+        ".needle/",
+        "allowed/../allowed/",
+        "allowed/needle",
+        "linked-needle/",
+        "alias-needle/",
+    ] {
+        assert!(!access.entry(path), "{path}");
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn folder_mentions_revalidate_after_replacement_owner_change_and_range_selection() {
+    let endpoint = MockAnthropic::start().await;
+    let f = TuiFixture::new(&endpoint.base_url);
+    f.write_global_config("[permissions]\nread = \"ask\"\n");
+    f.write_workspace_file("guide books/example.rs", "first\nhidden second");
+    std::fs::create_dir(f.workspace.join("vacant")).unwrap();
+    let mut host = test_host(&f).await;
+    query(&mut host, "@guide");
+    finish(&mut host).await;
+    draw(&mut host, 100, 25);
+    key(&mut host, KeyCode::Tab).await;
+    type_query(&mut host, "example.rs#2").await;
+    finish(&mut host).await;
+    assert_eq!(paths(&host), ["guide books/example.rs"]);
+    draw(&mut host, 100, 25);
+    key(&mut host, KeyCode::Enter).await;
+    assert!(
+        matches!(&host.state.overlay,Overlay::Excerpt(review) if matches!(review.phase,Phase::Confirm) && review.ticket.label()=="guide books/example.rs#2")
+    );
+    assert!(!draw(&mut host, 100, 25).contains("hidden second"));
+    assert!(host.active_excerpt.is_none());
+    key(&mut host, KeyCode::Esc).await;
+    query(&mut host, "@vacant#2");
+    finish(&mut host).await;
+    assert!(paths(&host).is_empty());
+    query(&mut host, "@vacant");
+    finish(&mut host).await;
+    draw(&mut host, 100, 25);
+    let effect = host.state.expand_folder().unwrap().pop().unwrap();
+    host.state.session_id = Some(Uuid::new_v4());
+    host.execute_effect(effect).await;
+    assert_eq!(host.state.composer.text(), "@vacant");
+    host.state.session_id = Some(host.session_id);
+    query(&mut host, "@vacant");
+    finish(&mut host).await;
+    draw(&mut host, 100, 25);
+    let effect = host.state.expand_folder().unwrap().pop().unwrap();
+    std::fs::remove_dir(f.workspace.join("vacant")).unwrap();
+    f.write_workspace_file("vacant", "replaced directory");
+    host.execute_effect(effect).await;
+    assert!(paths(&host).is_empty());
+    assert_eq!(host.state.composer.text(), "@vacant");
+    assert!(host.state.pending_permission.is_none() && host.active_job.is_none());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

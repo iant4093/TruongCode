@@ -11,7 +11,7 @@ use opencode_tools::path_guard::{guard_workspace_path, DenyFilter};
 use uuid::Uuid;
 
 use super::{
-    completions::{filter_files, FileMatch, MAX_COMPLETION_ITEMS},
+    completions::{filter_mentions, FileMatch, MAX_COMPLETION_ITEMS},
     excerpt::{parse, valid_relative},
     state::{AppState, Effect, Overlay},
 };
@@ -86,6 +86,15 @@ impl Access {
         self.permitted(path, false)
     }
 
+    /// A trailing slash is reserved for real directory entries. Keep
+    /// editor selections and line reads on the stricter file-only path.
+    pub(super) fn entry(&self, path: &str) -> bool {
+        match path.strip_suffix('/') {
+            Some(folder) => valid_query(path) && self.permitted(folder, true),
+            None => self.file(path),
+        }
+    }
+
     fn permitted(&self, path: &str, directory: bool) -> bool {
         if self.cancelled() || !(valid_relative(path) || directory && path == ".") {
             return false;
@@ -120,18 +129,27 @@ impl Access {
 
 /// Keep literal hash-suffixed filenames addressable while stripping line
 /// suffixes from searches. An exact name must precede fuzzy alternatives.
-pub(super) fn rank(files: &[String], query: &str) -> Vec<FileMatch> {
+pub(super) fn rank(files: &[String], query: &str, folder: Option<&str>) -> Vec<FileMatch> {
     if !valid_query(query) {
         return Vec::new();
     }
-    let (base, lines) = parse(query);
-    let lookup = if lines.is_some() && !files.iter().any(|path| path == query) {
+    let (base, ranged) = mention_query(query);
+    let lookup = if ranged && !files.iter().any(|path| path == query) {
         base
     } else {
         query
     };
-    let mut matches = filter_files(files, lookup, MAX_COMPLETION_ITEMS);
-    if lines.is_some() {
+    let mut matches = filter_mentions(files, lookup, MAX_COMPLETION_ITEMS, ranged, folder);
+    // A leaf folder can still be inserted with Enter after drilling into it.
+    // Requiring the folder itself avoids synthesizing a path from a query.
+    if matches.is_empty() && query.ends_with('/') && files.iter().any(|p| p == query) {
+        matches.push(FileMatch {
+            path: query.to_owned(),
+            score: i64::MAX,
+            indices: (0..query.chars().count()).collect(),
+        });
+    }
+    if ranged {
         matches.retain(|row| valid_relative(&row.path));
         if valid_relative(lookup) && files.iter().any(|path| path == lookup) {
             matches.retain(|row| row.path != lookup);
@@ -147,6 +165,19 @@ pub(super) fn rank(files: &[String], query: &str) -> Vec<FileMatch> {
         }
     }
     matches
+}
+
+pub(super) fn mention_query(query: &str) -> (&str, bool) {
+    // A hash in a directory name is literal. Only the final segment
+    // can carry a request to review file lines.
+    if query
+        .rsplit_once('#')
+        .is_some_and(|(_, suffix)| suffix.contains('/'))
+    {
+        return (query, false);
+    }
+    let (base, lines) = parse(query);
+    (base, lines.is_some())
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -166,7 +197,8 @@ pub(super) struct Menu {
     pub(super) navigated: bool,
     pub(super) needs_frame: bool,
     generation: u64,
-    pick: Option<(Uuid, Target, usize, String)>,
+    pick: Option<(Uuid, Target, usize, String, bool)>,
+    pub(super) folder: Option<(usize, String)>,
 }
 
 impl fmt::Debug for Menu {
@@ -184,12 +216,13 @@ impl Menu {
     pub(super) fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.pick = None;
+        self.folder = None;
         self.status = Status::Idle;
         self.navigated = false;
         self.needs_frame = false;
     }
 
-    pub(super) fn consume(&mut self, id: Uuid) -> Option<(Target, usize, String)> {
+    pub(super) fn consume(&mut self, id: Uuid) -> Option<(Target, usize, String, bool)> {
         if self
             .pick
             .as_ref()
@@ -197,8 +230,8 @@ impl Menu {
         {
             return None;
         }
-        let (_, target, selection, path) = self.pick.take()?;
-        Some((target, selection, path))
+        let (_, target, selection, path, expand) = self.pick.take()?;
+        Some((target, selection, path, expand))
     }
 }
 
@@ -206,6 +239,7 @@ impl Menu {
 pub(super) struct Target {
     pub(super) session: Uuid,
     pub(super) query: String,
+    pub(super) folder: Option<String>,
     pub(super) start: usize,
     workspace: PathBuf,
     agent: Option<String>,
@@ -243,6 +277,12 @@ impl AppState {
         Some(Target {
             session: self.session_id?,
             query: query.clone(),
+            folder: self
+                .file_menu
+                .folder
+                .as_ref()
+                .filter(|(start, path)| *start == *token_start && query.starts_with(path))
+                .map(|(_, path)| path.clone()),
             start: *token_start,
             workspace: self.workspace_root.clone(),
             agent: self.active_agent.clone(),
@@ -253,16 +293,38 @@ impl AppState {
         })
     }
 
+    pub(super) fn expand_folder(&mut self) -> Option<Vec<Effect>> {
+        let Overlay::Files {
+            query,
+            selected,
+            token_start,
+            matches,
+        } = &self.overlay
+        else {
+            return None;
+        };
+        let path = &matches.get(*selected)?.path;
+        if !path.ends_with('/') {
+            return None;
+        }
+        let (query, index, start, path) = (query.clone(), *selected, *token_start, path.clone());
+        Some(self.select_workspace_file(&query, index, start, &path, true))
+    }
+
     pub(super) fn select_workspace_file(
         &mut self,
         query: &str,
         selected: usize,
         start: usize,
         path: &str,
+        expand: bool,
     ) -> Vec<Effect> {
         self.suppress_repeat = true;
+        if path.ends_with('/') && (mention_query(query).1 || expand && query == path) {
+            return Vec::new();
+        }
         if !self.file_menu.guarded {
-            self.insert_workspace_file(query, selected, start, path);
+            self.apply_workspace_entry(query, selected, start, path, expand);
             return Vec::new();
         }
         let Some(target) = self.file_target() else {
@@ -278,8 +340,30 @@ impl AppState {
             return Vec::new();
         }
         let id = Uuid::new_v4();
-        self.file_menu.pick = Some((id, target, selected, path.to_owned()));
+        self.file_menu.pick = Some((id, target, selected, path.to_owned(), expand));
         vec![Effect::ChooseWorkspaceFile(id)]
+    }
+
+    pub(super) fn apply_workspace_entry(
+        &mut self,
+        query: &str,
+        selected: usize,
+        start: usize,
+        path: &str,
+        expand: bool,
+    ) {
+        if expand {
+            if !path.ends_with('/') || !valid_query(path) || mention_query(query).1 {
+                return;
+            }
+            let end = self.composer.cursor();
+            self.composer.replace_token(start, end, &format!("@{path}"));
+            self.file_menu.folder = Some((start, path.to_owned()));
+            self.refresh_completion_overlay();
+            self.file_menu.needs_frame = self.file_menu.guarded;
+        } else {
+            self.insert_workspace_file(query, selected, start, path);
+        }
     }
 
     pub(super) fn insert_workspace_file(
@@ -289,7 +373,7 @@ impl AppState {
         start: usize,
         path: &str,
     ) {
-        if query != path {
+        if query != path && mention_query(query).1 {
             if let Some(lines) = parse(query).1 {
                 self.review_excerpt(lines, path, start, selected);
                 return;
@@ -299,7 +383,7 @@ impl AppState {
         let end = self.composer.cursor().min(self.composer.chars().len());
         self.composer
             .replace_token(start.min(end), end, &replacement);
-        if super::excerpt::valid_relative(path) {
+        if valid_relative(path.strip_suffix('/').unwrap_or(path)) {
             self.composer.note_file(start.min(end), path, false);
         }
         self.overlay = Overlay::None;

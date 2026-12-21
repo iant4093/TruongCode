@@ -7,9 +7,11 @@ import {
 import { getContextMenuRequest, hideContextMenu, openGenericContextMenu } from './ContextMenu';
 import type { FileContextActions } from './FileSource';
 import { MarkdownView } from './MarkdownView';
+import { markdownRects, type MarkdownFindPosition } from '../lib/markdownFindLayout';
+import type { FindOverlayRect } from '../lib/findDom';
 import { retainMarkdownFocus } from '../lib/markdownHeadings';
 
-export function MarkdownFilePreview({ file, text, mermaid, context, revision, blocked, ready, onClick }: {
+export function MarkdownFilePreview({ file, text, mermaid, context, revision, blocked, ready, find, onClick }: {
   file: WorkspaceFileContent;
   text: string;
   mermaid: boolean;
@@ -17,6 +19,7 @@ export function MarkdownFilePreview({ file, text, mermaid, context, revision, bl
   revision: string;
   blocked?: string;
   ready: () => boolean;
+  find?: MarkdownFindPosition | null;
   onClick: (event: MouseEvent<HTMLDivElement>) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
@@ -111,6 +114,7 @@ export function MarkdownFilePreview({ file, text, mermaid, context, revision, bl
         <div ref={root} className="file-preview-markdown" data-markdown-preview role="region"
           aria-label={'Markdown preview of ' + file.path} tabIndex={0} onContextMenu={menuAtPointer}>
           <MarkdownView key={file.path} text={text} mermaid={mermaid} />
+          {find && <MarkdownHighlights find={find} ready={ready} />}
         </div>
       </div>
       {context && (
@@ -129,4 +133,43 @@ export function MarkdownFilePreview({ file, text, mermaid, context, revision, bl
       )}
     </>
   );
+}
+
+function MarkdownHighlights({ find, ready }: { find: MarkdownFindPosition; ready: () => boolean }) {
+  const [rects, setRects] = useState<FindOverlayRect[]>([]);
+  const latest = useRef(ready);
+  latest.current = ready;
+  useLayoutEffect(() => {
+    const region = find.index.root.parentElement;
+    const viewport = region?.parentElement;
+    if (!region || !viewport) return;
+    const draw = (reveal: boolean) => {
+      if (!latest.current() || find.index.root.parentElement !== region) {
+        setRects([]);
+        return;
+      }
+      setRects(markdownRects(find, reveal));
+    };
+    draw(true);
+    let frame = 0;
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; draw(false); });
+    };
+    // Capture scroll events from nested code and table panes as well.
+    viewport.addEventListener('scroll', schedule, true);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
+    observer?.observe(viewport);
+    observer?.observe(region);
+    return () => {
+      viewport.removeEventListener('scroll', schedule, true);
+      if (frame) cancelAnimationFrame(frame);
+      observer?.disconnect();
+    };
+  }, [find]);
+  return <div className="file-find-highlights" aria-hidden="true">
+    {rects.map(({ index, left, top, width, height }, fragment) => (
+      <span key={fragment} className={'find-match' + (find.current === index ? ' is-current' : '')}
+        data-file-match={index} style={{ left, top, width, height }} />
+    ))}
+  </div>;
 }

@@ -189,7 +189,17 @@ impl Host {
         } = &mut self.state.overlay
         {
             let old_len = matches.len();
-            matches.retain(|row| access.file(&row.path));
+            if !matches.is_empty() {
+                // A credential can be saved after startup, including one
+                // appearing in a cached folder. Check before the first draw.
+                let Ok(values) = reference_protection(&self.runtime, &self.secret_store) else {
+                    self.clear_file_results(Status::Unavailable);
+                    return;
+                };
+                matches.retain(|row| {
+                    access.entry(&row.path) && editor::validate(&row.path, &values).is_ok()
+                });
+            }
             self.state.file_menu.needs_frame |= matches.len() != old_len;
             *selected = (*selected).min(matches.len().saturating_sub(1));
         }
@@ -201,15 +211,18 @@ impl Host {
         let sender = self.bg_tx.clone();
         let worker = access.clone();
         let query = target.query.clone();
+        let folder = target.folder.clone();
         let task = tokio::spawn(async move {
             tokio::time::sleep(DEBOUNCE).await;
             if worker.cancelled() {
                 return;
             }
             let scoped = worker.clone();
-            let result = tokio::task::spawn_blocking(move || search_files(&scoped, &query))
-                .await
-                .ok();
+            let result = tokio::task::spawn_blocking(move || {
+                search_files(&scoped, &query, folder.as_deref())
+            })
+            .await
+            .ok();
             if !worker.cancelled() {
                 let _ = sender.send(Background::Files { id, result });
             }
@@ -248,7 +261,7 @@ impl Host {
             return;
         };
         let visible =
-            |path: &str| active.access.file(path) && editor::validate(path, &values).is_ok();
+            |path: &str| active.access.entry(path) && editor::validate(path, &values).is_ok();
         let Overlay::Files {
             query,
             matches,
@@ -283,7 +296,7 @@ impl Host {
             }
             None => Status::Unavailable,
         };
-        let mut ranked = rank(&paths, query);
+        let mut ranked = rank(&paths, query, active.target.folder.as_deref());
         *selected = 0;
         // Retain an explicitly highlighted seed, even when a dozen deep
         // matches outrank it. A delayed result must not retarget Enter.
@@ -347,7 +360,7 @@ impl Host {
     }
 
     pub(super) fn choose_workspace_file(&mut self, id: Uuid) {
-        let Some((target, index, path)) = self.state.file_menu.consume(id) else {
+        let Some((target, index, path, expand)) = self.state.file_menu.consume(id) else {
             return;
         };
         if self.state.file_menu.needs_frame
@@ -359,7 +372,7 @@ impl Host {
         }
         self.file_index.cancel();
         if !self.file_owner(&target)
-            || !Access::new(&self.runner).is_some_and(|access| access.file(&path))
+            || !Access::new(&self.runner).is_some_and(|access| access.entry(&path))
             || self.check_excerpt_text(&[&path]).is_err()
         {
             self.clear_file_results(Status::Unavailable);
@@ -372,6 +385,6 @@ impl Host {
         self.remember_file(&path);
         self.state.file_menu.reset();
         self.state
-            .insert_workspace_file(&target.query, index, target.start, &path);
+            .apply_workspace_entry(&target.query, index, target.start, &path, expand);
     }
 }

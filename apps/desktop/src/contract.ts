@@ -1406,6 +1406,56 @@ export function backgroundSessionShells(
   return invoke<number>('background_session_shells', { sessionId, workspace, messageId, callIds });
 }
 
+/** Only a displayed primary chat or a fresh draft can open this report. */
+export interface WorkspaceStatsTarget {
+  chat: EffortTarget;
+  mode: AgentMode;
+  created_at: number | null;
+}
+
+export type WorkspacePeriod = 'today' | 'seven_days' | 'thirty_days' | 'ninety_days' | 'year' | 'all';
+
+export interface RecordedUsage extends TokenUsage {
+  steps: number;
+  titles?: number;
+  compactions?: number;
+  cost_usd: number;
+}
+
+export interface WorkspaceStats {
+  id: string;
+  revision: number;
+  period: WorkspacePeriod;
+  first_day: number;
+  last_day: number;
+  history_limited: boolean;
+  activity: [number, number][];
+  active_days: number;
+  longest_streak: number;
+  sessions: number;
+  subagents: number;
+  user_messages: number;
+  assistant_messages: number;
+  tool_calls: number;
+  usage: RecordedUsage;
+  tokens: number;
+  unknown_cache: boolean;
+  models: { name: string; tokens: number; usage: RecordedUsage }[];
+  tools: { name: string; calls: number }[];
+}
+
+export function openWorkspaceStats(target: WorkspaceStatsTarget): Promise<string> {
+  return invoke<string>('open_workspace_stats', { target });
+}
+
+export function readWorkspaceStats(id: string, revision: number, period: WorkspacePeriod): Promise<WorkspaceStats> {
+  return invoke<WorkspaceStats>('read_workspace_stats', { id, revision, period });
+}
+
+export function closeWorkspaceStats(id: string): Promise<void> {
+  return invoke<void>('close_workspace_stats', { id });
+}
+
 /** Worker controls bind both the stored model and the effective primary model. */
 export interface WorkerActivityTarget {
   chat: EffortTarget & { session_id: string };

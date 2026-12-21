@@ -2,13 +2,13 @@ import {
   MAX_FILE_CONTEXT_CHARS, MAX_QUOTE_DETAIL_CHARS, normalizeQuotePassage, type QuoteDraft,
 } from './messageQuotes';
 
-const IGNORE = [
+export const MARKDOWN_IGNORED = [
   'button', 'input', 'select', 'textarea', 'img', 'svg', 'canvas', 'iframe', 'script', 'style', 'template',
   '[hidden]', '[inert]', '[aria-hidden="true" i]', '[contenteditable]:not([contenteditable="false"])',
   '[role="button"]', '[role="menu"]', '[role="toolbar"]', '[data-code-copy]', '[data-quote-ignore]',
   '.md-code-head', '.md-mermaid', '.sr-only', '.visually-hidden',
 ].join(',');
-const BLOCK = 'p,li,pre,blockquote,td,th,h1,h2,h3,h4,h5,h6';
+export const MARKDOWN_BLOCK = 'p,li,pre,blockquote,td,th,h1,h2,h3,h4,h5,h6';
 const TOO_LONG = 'Select up to 12,000 characters.';
 
 export interface MarkdownSelection {
@@ -24,7 +24,7 @@ export interface MarkdownSelection {
  * hidden controls and merges adjacent blocks. Cloning a range also copies
  * attributes (including link destinations) and may reload resources. */
 export function selectedMarkdown(root: HTMLElement): MarkdownSelection | null {
-  if (!root.isConnected || root.closest(IGNORE)) return null;
+  if (!root.isConnected || root.closest(MARKDOWN_IGNORED)) return null;
   const doc = root.ownerDocument;
   const selection = doc.getSelection();
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
@@ -38,7 +38,7 @@ export function selectedMarkdown(root: HTMLElement): MarkdownSelection | null {
     const known = cache.get(element);
     if (known !== undefined) return known;
     const style = doc.defaultView?.getComputedStyle(element);
-    const result = element.matches(IGNORE) || style?.display === 'none' || style?.visibility === 'hidden' ||
+    const result = element.matches(MARKDOWN_IGNORED) || style?.display === 'none' || style?.visibility === 'hidden' ||
       style?.visibility === 'collapse' || style?.opacity === '0' || style?.contentVisibility === 'hidden';
     cache.set(element, result);
     return result;
@@ -80,7 +80,7 @@ export function selectedMarkdown(root: HTMLElement): MarkdownSelection | null {
     if (node instanceof Element) raw += '\n';
     else {
       const text = (node.nodeValue ?? '').slice(node === start ? from : 0, node === end ? to : undefined);
-      const parent = node.parentElement?.closest(BLOCK) ?? null;
+      const parent = node.parentElement?.closest(MARKDOWN_BLOCK) ?? null;
       if (text && (parent || text.trim())) {
         if (parent !== block && raw && !raw.endsWith('\n')) {
           const cell = parent?.matches('th,td') && parent.parentElement === block?.parentElement;

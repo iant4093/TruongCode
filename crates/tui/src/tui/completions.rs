@@ -748,12 +748,42 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
 /// `limit` entries. Non-empty queries are fuzzy-matched and sorted by score
 /// (descending), then shorter path first, then lexical order for determinism.
 pub fn filter_files(files: &[String], query: &str, limit: usize) -> Vec<FileMatch> {
+    filter_paths(files.iter(), query, limit)
+}
+
+pub(super) fn filter_mentions(
+    files: &[String],
+    query: &str,
+    limit: usize,
+    ranged: bool,
+    folder: Option<&str>,
+) -> Vec<FileMatch> {
+    let filtered = files.iter().filter(|path| {
+        if folder.is_some_and(|prefix| !path.starts_with(prefix)) || ranged && path.ends_with('/') {
+            return false;
+        }
+        if !query.ends_with('/') {
+            return true;
+        }
+        // Only offer immediate children after expanding an exact folder.
+        !ranged
+            && path.strip_prefix(query).is_some_and(|child| {
+                !child.is_empty() && !child.trim_end_matches('/').contains('/')
+            })
+    });
+    filter_paths(filtered, query, limit)
+}
+
+fn filter_paths<'a>(
+    files: impl Iterator<Item = &'a String>,
+    query: &str,
+    limit: usize,
+) -> Vec<FileMatch> {
     if limit == 0 {
         return Vec::new();
     }
     if query.is_empty() {
         return files
-            .iter()
             .take(limit)
             .map(|path| FileMatch {
                 path: path.clone(),
@@ -763,7 +793,6 @@ pub fn filter_files(files: &[String], query: &str, limit: usize) -> Vec<FileMatc
             .collect();
     }
     let mut matches: Vec<FileMatch> = files
-        .iter()
         .filter_map(|path| {
             fuzzy_match(query, path).map(|matched| FileMatch {
                 path: path.clone(),
@@ -882,14 +911,18 @@ pub(super) fn initial_files(access: &Access) -> Vec<String> {
         Some(access),
     );
     let mut files = select_directory_diverse(candidates, MAX_WORKSPACE_FILES);
-    files.retain(|path| access.file(path));
+    files.retain(|path| access.entry(path));
     files.sort();
     files
 }
 
 /// A deep lookup uses the existing bounded index and fuzzy ordering. Keep
 /// ranking cancellable and avoid materializing every match in a large tree.
-pub(super) fn search_files(access: &Access, query: &str) -> (Vec<String>, bool) {
+pub(super) fn search_files(
+    access: &Access,
+    query: &str,
+    folder: Option<&str>,
+) -> (Vec<String>, bool) {
     const CHECKS: usize = 512;
     let root = &access.ctx.workspace_root;
     if !access.directory(root) {
@@ -900,21 +933,29 @@ pub(super) fn search_files(access: &Access, query: &str) -> (Vec<String>, bool) 
         MAX_SEARCH_CANDIDATES,
         SEARCH_WALK_TIME_BUDGET,
         Some(access),
+        if query.ends_with('/') {
+            Some((query, true))
+        } else {
+            folder.map(|path| (path, false))
+        },
     );
-    let (base, range) = super::excerpt::parse(query);
+    let (base, ranged) = super::file_search::mention_query(query);
     let mut best = Vec::new();
     let mut files = Vec::new();
-    if range.is_some() && candidates.iter().any(|path| path == query) && access.file(query) {
+    if ranged && candidates.iter().any(|path| path == query) && access.file(query) {
         files.push(query.to_owned());
     }
-    if candidates.iter().any(|path| path == base) && access.file(base) {
+    if (!ranged || !base.ends_with('/'))
+        && candidates.iter().any(|path| path == base)
+        && access.entry(base)
+    {
         files.push(base.to_owned());
     }
     for chunk in candidates.chunks(256) {
         if access.cancelled() {
             return (Vec::new(), false);
         }
-        best.extend(filter_files(chunk, base, CHECKS));
+        best.extend(filter_mentions(chunk, base, CHECKS, ranged, folder));
         if best.len() > CHECKS {
             rank_files(&mut best, CHECKS);
             partial = true;
@@ -925,7 +966,7 @@ pub(super) fn search_files(access: &Access, query: &str) -> (Vec<String>, bool) 
         if access.cancelled() {
             return (Vec::new(), false);
         }
-        if files.contains(&row.path) || !access.file(&row.path) {
+        if files.contains(&row.path) || !access.entry(&row.path) {
             continue;
         }
         files.push(row.path);
@@ -992,7 +1033,7 @@ fn collect_workspace_candidates(
     }
     match bucket_quota {
         Some(quota) => collect_bucketed_candidates(root, budget, quota, time_budget, None),
-        None => collect_flat_candidates(root, budget, time_budget, None).0,
+        None => collect_flat_candidates(root, budget, time_budget, None, None).0,
     }
 }
 
@@ -1006,6 +1047,23 @@ fn indexed_name(relative: &Path) -> String {
         return String::new();
     }
     opencode_core::normalize_path(relative)
+}
+
+/// Keep the public file-only listings unchanged. The guarded terminal
+/// walks real directories, including those without any visible files.
+fn completion_name(entry: &ignore::DirEntry, root: &Path, guarded: bool) -> Option<String> {
+    let kind = entry.file_type()?;
+    if !(kind.is_file() || guarded && kind.is_dir()) {
+        return None;
+    }
+    let mut name = indexed_name(entry.path().strip_prefix(root).ok()?);
+    if name.is_empty() || guarded && !super::excerpt::valid_relative(&name) {
+        return None;
+    }
+    if kind.is_dir() {
+        name.push('/');
+    }
+    Some(name)
 }
 
 /// Enumerate the top-level files and directories of `root`, honouring the same
@@ -1115,16 +1173,10 @@ fn collect_bucketed_candidates(
                                     continue;
                                 }
                             };
-                            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                                continue;
-                            }
-                            let Ok(relative) = entry.path().strip_prefix(root) else {
+                            let Some(normalized) = completion_name(&entry, root, access.is_some())
+                            else {
                                 continue;
                             };
-                            let normalized = indexed_name(relative);
-                            if normalized.is_empty() {
-                                continue;
-                            }
                             if quota_insert(&mut buckets, normalized, quota) {
                                 total.fetch_add(1, Ordering::Relaxed);
                             }
@@ -1157,8 +1209,26 @@ fn collect_flat_candidates(
     budget: usize,
     time_budget: Duration,
     access: Option<&Access>,
+    folder: Option<(&str, bool)>,
 ) -> (Vec<String>, bool) {
     let mut builder = workspace_walk_builder(root);
+    let directory = if let Some((folder, direct)) = folder {
+        // Walk from the workspace so ancestor ignore rules still apply.
+        // Restrict recursion to the exact folder and its ancestors so a
+        // dense adjacent project cannot spend the entire lookup budget.
+        let Some(relative) = folder
+            .strip_suffix('/')
+            .filter(|path| super::excerpt::valid_relative(path))
+        else {
+            return (Vec::new(), false);
+        };
+        if direct {
+            builder.max_depth(Some(relative.split('/').count() + 1));
+        }
+        Some(root.join(relative))
+    } else {
+        None
+    };
     let threads = workspace_walk_threads();
     builder.threads(if access.is_some() {
         threads.min(4)
@@ -1174,6 +1244,7 @@ fn collect_flat_candidates(
     builder.build_parallel().run(move || {
         let candidates = Arc::clone(&shared_candidates);
         let stop = Arc::clone(&shared_stop);
+        let directory = directory.clone();
         // Per-worker deadline: see collect_bucketed_candidates.
         let mut deadline = WalkDeadline::new(Instant::now(), time_budget);
         Box::new(move |entry| {
@@ -1193,31 +1264,25 @@ fn collect_flat_candidates(
                     return ignore::WalkState::Continue;
                 }
             };
+            if directory.as_ref().is_some_and(|folder| {
+                !entry.path().starts_with(folder) && !folder.starts_with(entry.path())
+            }) {
+                return ignore::WalkState::Skip;
+            }
             if entry.file_type().is_some_and(|ty| ty.is_dir())
                 && access.is_some_and(|guard| !guard.directory(entry.path()))
             {
                 return ignore::WalkState::Skip;
             }
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                return ignore::WalkState::Continue;
-            }
-            let Ok(relative) = entry.path().strip_prefix(root) else {
+            let Some(normalized) = completion_name(&entry, root, access.is_some()) else {
                 return ignore::WalkState::Continue;
             };
-            let normalized = indexed_name(relative);
-            if normalized.is_empty() {
-                return ignore::WalkState::Continue;
-            }
-            if access.is_some() {
-                if !super::excerpt::valid_relative(&normalized) {
-                    return ignore::WalkState::Continue;
-                }
-                if total.fetch_add(normalized.len(), Ordering::Relaxed) + normalized.len()
+            if access.is_some()
+                && total.fetch_add(normalized.len(), Ordering::Relaxed) + normalized.len()
                     > 8 * 1024 * 1024
-                {
-                    stop.store(true, Ordering::Relaxed);
-                    return ignore::WalkState::Quit;
-                }
+            {
+                stop.store(true, Ordering::Relaxed);
+                return ignore::WalkState::Quit;
             }
             let mut guard = candidates
                 .lock()

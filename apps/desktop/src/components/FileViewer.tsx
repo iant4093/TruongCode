@@ -479,7 +479,11 @@ export function FileViewer({
 
   const restored = useRef(false);
   const ready = targetReady && file !== null;
-  const find = useFileFind(ready && mode === 'source' && !file.binary ? file : null, tabs);
+  const markdownFind = ready && previewKind === 'markdown' && mode === 'preview' && !suspended &&
+    !refreshing && !checkingPreview && freshness === 'current' && file.path === path &&
+    (!tabs || tabs.tabs.active === path) && !!file.content;
+  const find = useFileFind(ready && !file.binary && (mode === 'source' || markdownFind) ? file : null,
+    tabs, markdownFind ? currentMarkdown : undefined);
   useLayoutEffect(() => {
     if (!ready || !onRemember) return;
     const scroll = panelRef.current?.querySelector<HTMLElement>('.file-viewer-code-wrap, .file-preview-scroll');
@@ -858,6 +862,7 @@ export function FileViewer({
               : refreshing || checkingPreview ? 'Checking this file…'
               : freshness !== 'current' ? 'Refresh the file before quoting.' : undefined}
             ready={() => currentMarkdown() !== null}
+            find={find.markdown}
             onClick={handlePreviewClick}
           />
         )}
@@ -1437,7 +1442,7 @@ export function FileViewer({
           </div>
           <div className="file-viewer-actions">
             <FileFindButton find={find} />
-            {find.available && onWrapLinesChange && (
+            {mode === 'source' && find.available && onWrapLinesChange && (
               <button type="button" className="icon-button file-wrap-toggle" aria-label="Wrap file lines"
                 aria-pressed={wrapLines} title={wrapLines ? 'Stop wrapping file lines' : 'Wrap file lines'}
                 onClick={() => onWrapLinesChange(!wrapLines)}>

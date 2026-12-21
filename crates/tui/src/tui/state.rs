@@ -3913,7 +3913,7 @@ impl AppState {
                 let Some(file) = matches.get(selected) else {
                     return Vec::new();
                 };
-                self.select_workspace_file(&query, selected, token_start, &file.path)
+                self.select_workspace_file(&query, selected, token_start, &file.path, false)
             }
             Overlay::Model { selected } => {
                 let Some(model) = self
@@ -4305,6 +4305,7 @@ impl AppState {
         if self.overlay.is_modal() || self.discard_inline_credentials() {
             return;
         }
+        let folder = self.file_menu.folder.take();
         self.file_menu.reset();
         let mcp = self.pin_mcp_draft();
         if self.composer.selection().is_some()
@@ -4321,7 +4322,9 @@ impl AppState {
             };
             return;
         }
-        if let Some((token_start, query, matches)) = self.file_query() {
+        if let Some((token_start, query, matches)) = self.file_query(folder.as_ref()) {
+            self.file_menu.folder =
+                folder.filter(|(start, path)| *start == token_start && query.starts_with(path));
             self.overlay = Overlay::Files {
                 query,
                 selected: 0,
@@ -4349,7 +4352,10 @@ impl AppState {
         Some((query, matches))
     }
 
-    fn file_query(&self) -> Option<(usize, String, Vec<FileMatch>)> {
+    fn file_query(
+        &self,
+        folder: Option<&(usize, String)>,
+    ) -> Option<(usize, String, Vec<FileMatch>)> {
         let chars = self.composer.chars();
         let cursor = self.composer.cursor().min(chars.len());
         if cursor == 0 {
@@ -4358,6 +4364,20 @@ impl AppState {
         let mut start = cursor;
         while start > 0 && !chars[start - 1].is_whitespace() {
             start -= 1;
+        }
+        // A Tab-expanded folder may contain spaces. Continue that exact
+        // token while the prefix is intact, never a different pasted path.
+        if let Some((index, path)) = folder {
+            if let Some(token) = chars.get(*index..cursor) {
+                let len = 1 + path.chars().count();
+                if token.first() == Some(&'@')
+                    && token.len() >= len
+                    && token[1..len].iter().copied().eq(path.chars())
+                    && !token[len..].iter().any(|ch| ch.is_whitespace())
+                {
+                    start = *index;
+                }
+            }
         }
         if start >= cursor || chars.get(start) != Some(&'@') {
             return None;
@@ -4370,7 +4390,10 @@ impl AppState {
         let query: String = chars[start + 1..cursor].iter().collect();
         #[cfg(windows)]
         let query = query.replace('\\', "/");
-        let matches = super::file_search::rank(&self.workspace_files, &query);
+        let prefix = folder
+            .filter(|(index, path)| *index == start && query.starts_with(path))
+            .map(|(_, path)| path.as_str());
+        let matches = super::file_search::rank(&self.workspace_files, &query, prefix);
         Some((start, query, matches))
     }
 }

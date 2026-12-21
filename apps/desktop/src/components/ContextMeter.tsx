@@ -51,10 +51,11 @@ export function ContextMeter({ details, open, onOpen }: {
   );
 }
 
-export function UsageDialog({ details, onClose, onCompact }: {
+export function UsageDialog({ details, onClose, onCompact, onWorkspace }: {
   details: UsageDetails;
   onClose: () => void;
   onCompact?: () => void;
+  onWorkspace?: () => void;
 }) {
   const panel = useRef<HTMLDivElement>(null);
   const close = useRef<HTMLButtonElement>(null);
@@ -68,7 +69,17 @@ export function UsageDialog({ details, onClose, onCompact }: {
       if (event.target === event.currentTarget) onClose();
     }}>
       <div className="panel confirm-dialog context-usage-dialog" ref={panel} tabIndex={-1}
-        role="dialog" aria-modal="true" aria-labelledby="context-heading">
+        role="dialog" aria-modal="true" aria-labelledby="context-heading"
+        onKeyDown={(event) => {
+          if (event.key !== 'Tab' || event.defaultPrevented || !onWorkspace) return;
+          const buttons = Array.from(event.currentTarget.querySelectorAll('button:enabled'));
+          const index = buttons.findIndex((button) => button === document.activeElement);
+          const next = buttons[index + (event.shiftKey ? -1 : 1)];
+          if (next instanceof HTMLButtonElement) {
+            event.preventDefault();
+            next.focus();
+          }
+        }}>
         <header>
           <h3 id="context-heading">Context and usage</h3>
           <button type="button" ref={close} className="icon-button" onClick={onClose} aria-label="Close usage details">
@@ -104,6 +115,7 @@ export function UsageDialog({ details, onClose, onCompact }: {
           <div><dt>Estimated chat cost</dt><dd>{formatCost(details.cost)}</dd></div>
         </dl>
         <p>Totals include earlier steps in this chat. Providers may bill tools and other services separately.</p>
+        {onWorkspace && <button type="button" className="button" onClick={onWorkspace}>Workspace usage</button>}
         {onCompact && <footer>
           <span>Summarizing earlier messages uses a model request.</span>
           <button className="button" type="button" onClick={onCompact}>Compact now</button>

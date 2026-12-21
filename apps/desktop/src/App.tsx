@@ -227,6 +227,8 @@ import {
 import { DiagnosticsDialog } from './components/DiagnosticsDialog';
 import { RecordingIndicator } from './components/DiagnosticsReplay';
 import { DiagnosticHistory } from './lib/diagnosticHistory';
+import { WorkspaceStatsDialog } from './components/WorkspaceStatsDialog';
+import type { WorkspaceStatsTarget } from './contract';
 import { ContextMeter, UsageDialog } from './components/ContextMeter';
 import { contextDetails } from './lib/contextUsage';
 import { createDiagnosticCapture, type DiagnosticAction, type DiagnosticCapture } from './lib/diagnostics';
@@ -1149,6 +1151,12 @@ interface AppState {
   sessionJobs: SessionJobsReview | null;
   diagnostics: { action: DiagnosticAction; capture: DiagnosticCapture; replay: boolean } | null;
   usageSession: string | null;
+  workspaceStats: {
+    target: WorkspaceStatsTarget;
+    generation: number;
+    tab: string | null;
+    anchor: HTMLElement | null;
+  } | null;
   messageNavAnnouncement: { sessionId: string; turnId?: string; text: string } | null;
   /** T17 in-session find (⌘F): query, active match, total + overlay rectangles. */
   findOpen: boolean;
@@ -1416,7 +1424,7 @@ function currentSectionSelection(s: AppState, target: Pick<TabSelection, 'worksp
 
 function displayTransitionLocked(cur: AppState, restoring = false): boolean {
   return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.pinFolderDialog ||
-    !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs || !!cur.workerActivity ||
+    !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs || !!cur.workerActivity || !!cur.workspaceStats ||
     (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
     cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
@@ -1493,6 +1501,29 @@ function diagnosticsBlocked(s: AppState): string | undefined {
       isUpdateInFlight(s.update.phase)) return 'Another action is in progress';
 }
 
+function statsBlocked(s: AppState) {
+  const { board } = s;
+  if (s.view !== 'workbench' || s.shellMode || !validAccessWorkspace(board.workspacePath) ||
+      (board.activeSession?.id ?? null) !== board.activeSessionId || workerParentId(board) !== null) {
+    return 'Open a workspace chat or a new thread';
+  }
+  if (diagnosticsBlocked(s) || s.workerActivity || s.sessionJobs || s.diagnostics || s.pinFolderDialog ||
+      s.tabSectionDialog || s.workspaceAccessDialog || s.snoozeDialog || s.permissionPending ||
+      s.secretEditor || s.secretReview || s.setupFromComposer || s.sendingTurnId || s.findOpen || s.selection ||
+      s.switchingEffort || s.worktreeBusy || s.undoing || s.redoing || s.rewinding || s.compacting || s.enablingEditing ||
+      s.forkingMessageId || (board.activeSessionId && s.pendingDelete?.hiddenIds.includes(board.activeSessionId))) {
+    return 'Another action is in progress';
+  }
+}
+
+function ownsWorkspaceStats(s: AppState, review: NonNullable<AppState['workspaceStats']>) {
+  const { target: { chat, mode, created_at } } = review;
+  return review.generation === s.composerOwner && review.tab === s.preferences.activeTabId &&
+    chat.workspace === s.board.workspacePath && chat.session_id === s.board.activeSessionId &&
+    chat.agent === s.board.agent && chat.model === s.board.modelId && mode === s.board.mode &&
+    created_at === (s.board.activeSession?.created_at ?? null);
+}
+
 function activeWorkerOwner(s: AppState) {
   if (s.view !== 'workbench' || s.shellMode || !s.board.busy) return null;
   return workerOwner(s.board, s.composerOwner, s.preferences.activeTabId);
@@ -1500,7 +1531,7 @@ function activeWorkerOwner(s: AppState) {
 
 function workerReviewBlocked(s: AppState, reviewing = false) {
   const blocked = diagnosticsBlocked(reviewing && s.resyncing ? { ...s, resyncing: false } : s);
-  return !!(blocked || s.sessionJobs || s.paletteOpen || s.diagnostics || s.usageSession ||
+  return !!(blocked || s.workspaceStats || s.sessionJobs || s.paletteOpen || s.diagnostics || s.usageSession ||
     s.pinFolderDialog || s.tabSectionDialog || s.workspaceAccessDialog || s.snoozeDialog || s.permissionPending ||
     s.secretEditor || s.secretReview || s.setupFromComposer || s.sendingTurnId || s.findOpen || s.selection ||
     s.switchingEffort || s.worktreeBusy || s.undoing || s.redoing || s.rewinding || s.compacting || s.enablingEditing ||
@@ -1514,6 +1545,7 @@ function jobsTarget(s: AppState) {
 
 function jobsBlocked(s: AppState, reviewing = false): string | undefined {
   if (!jobsTarget(s)) return 'Open a primary Build chat';
+  if (s.workspaceStats) return 'Close workspace usage first';
   if (s.workerActivity) return 'Close active workers first';
   if (s.phase !== 'ready' || s.setupReconfigure || s.setupFromComposer || s.workspaceBusy || s.workspaceOpen ||
       s.pendingSessionId || s.navigating || s.selection || s.switchingEffort || s.board.cancelling ||
@@ -1765,6 +1797,7 @@ function initialAppState(): AppState {
     sessionJobs: null,
     diagnostics: null,
     usageSession: null,
+    workspaceStats: null,
     messageNavAnnouncement: null,
     findOpen: false,
     findQuery: '',
@@ -2029,6 +2062,10 @@ export function App() {
     const changedOwner = !sameComposerOrigin(previous.board, next.board) ||
       workerParentId(previous.board) !== workerParentId(next.board) ||
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
+    if (next.workspaceStats && (changedOwner || next.usageSession || next.paletteOpen ||
+        statsBlocked(next) || !ownsWorkspaceStats(next, next.workspaceStats))) {
+      next = { ...next, workspaceStats: null };
+    }
     if (next.workerActivity) {
       if (changedOwner || workerReviewBlocked(next, true) ||
           !sameWorkerOwner(next.workerActivity.owner, activeWorkerOwner(next))) {
@@ -2066,7 +2103,8 @@ export function App() {
     }
     // A display switch can finish while a permission is under review. The
     // dialog owns focus until dismissal, which already restores the composer.
-    if (next.focusSignal !== previous.focusSignal && (next.workerActivity || next.sessionJobs || currentPermission(next.board.permissions))) {
+    if (next.focusSignal !== previous.focusSignal &&
+        (next.workspaceStats || next.workerActivity || next.sessionJobs || currentPermission(next.board.permissions))) {
       next = { ...next, focusSignal: previous.focusSignal };
     }
     if (changedOwner) {
@@ -5476,6 +5514,7 @@ export function App() {
     const modalOpenNow =
       cur.secretEditor !== null ||
       cur.fast?.status === 'confirming' ||
+      cur.workspaceStats !== null ||
       cur.usageSession !== null ||
       cur.diagnostics !== null ||
       cur.artifactLibrary !== null ||
@@ -9563,6 +9602,7 @@ export function App() {
     const cur = ref.current;
     if (
       cur.fast?.status === 'confirming' ||
+      cur.workspaceStats !== null ||
       cur.usageSession !== null ||
       cur.diagnostics !== null ||
       cur.artifactLibrary !== null ||
@@ -11173,6 +11213,7 @@ export function App() {
     return (
       cur.phase === 'ready' &&
       cur.view === 'workbench' &&
+      !cur.workspaceStats &&
       !cur.usageSession &&
       !cur.diagnostics &&
       !cur.artifactLibrary &&
@@ -11207,9 +11248,30 @@ export function App() {
     });
   }
 
+  function showWorkspaceStats(anchor: HTMLElement | null) {
+    const cur = ref.current;
+    const { target: chat, mode } = displayedEffort;
+    const review = {
+      target: { chat, mode, created_at: state.board.activeSession?.created_at ?? null },
+      generation: state.composerOwner, tab: state.preferences.activeTabId, anchor,
+    };
+    if (cur.workspaceStats || cur.paletteOpen || cur.usageSession !== state.usageSession ||
+        statsBlocked(cur) || !ownsWorkspaceStats(cur, review)) return;
+    usageFocus.current = null;
+    update((s) => ({ ...s, usageSession: null, workspaceStats: review,
+      projectMenuAnchor: null, sessionMenu: null, worktreeMenuAnchor: null }));
+  }
+
+  function dismissWorkspaceStats() {
+    const review = state.workspaceStats;
+    if (!review || ref.current.workspaceStats !== review) return;
+    update((s) => ({ ...s, workspaceStats: null }));
+    restoreShellFocus(review.anchor);
+  }
+
   function openUsage(anchor: HTMLButtonElement) {
     const cur = ref.current;
-    if (cur.usageSession || cur.diagnostics || cur.paletteOpen || diagnosticsBlocked(cur) ||
+    if (cur.workspaceStats || cur.usageSession || cur.diagnostics || cur.paletteOpen || diagnosticsBlocked(cur) ||
         !cur.board.activeSessionId || cur.view !== 'workbench') return;
     usageFocus.current = anchor;
     update((s) => ({
@@ -12022,6 +12084,9 @@ export function App() {
         pushToast('info', 'Text rendering · ' + next.label);
         break;
       }
+      case 'workspace-stats':
+        if (cur.paletteOpen) showWorkspaceStats(paletteAnchor);
+        return;
       case 'session-jobs':
         if (cur.paletteOpen) openSessionJobs(paletteAnchor);
         return;
@@ -13907,7 +13972,8 @@ export function App() {
     }
 
     if (cur.secretReview || cur.pinFolderDialog || cur.snoozeDialog || cur.tabSectionDialog ||
-        cur.workspaceAccessDialog || cur.usageSession || cur.diagnostics || cur.artifactLibrary || cur.sessionJobs || cur.workerActivity ||
+        cur.workspaceAccessDialog || cur.usageSession || cur.workspaceStats || cur.diagnostics ||
+        cur.artifactLibrary || cur.sessionJobs || cur.workerActivity ||
         cur.fast?.status === 'confirming') {
       if (mod && !['a', 'c'].includes(key)) event.preventDefault();
       return;
@@ -15721,6 +15787,7 @@ export function App() {
     state.workspaceAccessDialog !== null ||
     state.secretEditor !== null ||
     state.fast?.status === 'confirming' ||
+    state.workspaceStats !== null ||
     state.usageSession !== null ||
     state.diagnostics !== null ||
     state.artifactLibrary !== null ||
@@ -15928,6 +15995,7 @@ export function App() {
     } : undefined,
     fast: offersFast ? { armed: state.fast?.status === 'armed', blocked: speedBlocked } : undefined,
     artifactsBlocked: artifactsBlocked(state),
+    workspaceStats: { blocked: statsBlocked(state) },
     diagnosticsBlocked: diagnosticsBlocked(state),
     diagnosticsFiles: isTauri(),
     textRenderingBlocked: settingsActionLocked(state) ? 'Another action is in progress'
@@ -18364,8 +18432,14 @@ export function App() {
           onConfirm={() => finishFastChoice(state.fast, true)}
         />
       )}
+      {state.workspaceStats && (
+        <WorkspaceStatsDialog target={state.workspaceStats.target}
+          current={() => ref.current.workspaceStats === state.workspaceStats}
+          onClose={dismissWorkspaceStats} />
+      )}
       {state.usageSession && (
         <UsageDialog details={usage} onClose={closeUsage}
+          onWorkspace={statsBlocked(state) ? undefined : () => showWorkspaceStats(usageFocus.current)}
           onCompact={usage.used !== null && board.activeSession?.parent_id === null &&
             !board.busy && !state.compacting ? compactFromUsage : undefined}
         />

@@ -3,6 +3,7 @@ import { ChevronDown, ChevronUp, Search, X } from 'lucide-react';
 import type { WorkspaceFileContent } from '../contract';
 import { splitFileLines } from '../lib/files';
 import { searchFile, type FileFindPosition } from '../lib/fileSearch';
+import { indexMarkdown, type MarkdownIndex } from '../lib/markdownFind';
 import { stepFindIndex } from '../lib/find';
 import {
   ariaKeyshortcuts, detectMacPlatform, effectiveKeymap, fixedShortcutLabel, formatChord,
@@ -10,54 +11,132 @@ import {
 } from '../lib/keymap';
 import type { FileTabControls } from './FileTabsBar';
 
-/** One source document owns its query. Refreshing that document restarts at
- * the first occurrence. Closing, changing tabs or leaving Source discards it. */
-export function useFileFind(file: WorkspaceFileContent | null, tabs?: FileTabControls) {
+type Preview = () => HTMLElement | null;
+
+/** One document view owns its query. Source searches original lines.
+ * Preview searches the visible Markdown tree, never the underlying syntax. */
+export function useFileFind(file: WorkspaceFileContent | null, tabs?: FileTabControls, preview?: Preview) {
   const isMac = tabs?.isMac ?? detectMacPlatform();
   const bindings = useMemo(() => effectiveKeymap(tabs?.overrides ?? {}, isMac), [tabs?.overrides, isMac]);
   const shortcut = bindings.bindings.findInSession;
   const trigger = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const restore = useRef<HTMLElement | null>(null);
-  const [search, setSearch] = useState<{ path: string; query: string } | null>(null);
-  const open = !!file && search?.path === file.path;
+  const rendered = !!preview;
+  const owner = useMemo(() => rendered && file ? { file, tabs: tabs?.tabs } : null, [rendered, file, tabs?.tabs]);
+  const [search, setSearch] = useState<{ path: string; query: string; owner: typeof owner } | null>(null);
+  const open = !!file && search?.path === file.path && search.owner === owner;
   const query = open ? search.query : '';
+  const priorSelection = useRef<{ root: HTMLElement; anchor: Node; start: number; focus: Node; end: number } | null>(null);
+  const latest = useRef(preview);
+  latest.current = preview;
+  const [snapshot, setSnapshot] = useState<{ owner: typeof owner; index: MarkdownIndex } | null>(null);
+  const indexing = owner && query ? owner : null;
+  useLayoutEffect(() => {
+    const body = indexing && latest.current?.()?.querySelector<HTMLElement>('.md-body');
+    if (!body) {
+      setSnapshot(null);
+      return;
+    }
+    // The highlighter can replace code nodes asynchronously. Re-index those
+    // nodes, preserving the occurrence if the visible text did not change.
+    let index: MarkdownIndex | undefined;
+    const rebuild = () => {
+      if (body.parentElement !== latest.current?.() || !body.isConnected) {
+        setSnapshot(null);
+        return;
+      }
+      index = indexMarkdown(body, index);
+      setSnapshot({ owner: indexing, index });
+    };
+    rebuild();
+    const observer = new MutationObserver(rebuild);
+    observer.observe(body, { childList: true, subtree: true, characterData: true,
+      attributes: true, attributeFilter: ['hidden', 'aria-hidden', 'inert', 'class', 'style', 'open'] });
+    return () => observer.disconnect();
+  }, [indexing]);
+  const index = owner && snapshot?.owner === owner ? snapshot.index : null;
+  const lines = index?.lines;
   const content = file?.content;
-  const hits = useMemo(() => query && content !== undefined
-    ? searchFile(splitFileLines(content), query) : null, [content, query]);
+  const hits = useMemo(() => {
+    if (!query) return null;
+    if (rendered) return lines ? searchFile(lines, query) : null;
+    return content !== undefined ? searchFile(splitFileLines(content), query) : null;
+  }, [content, lines, query, rendered]);
   const [cursor, setCursor] = useState<FileFindPosition | null>(null);
   const current = cursor?.hits === hits ? cursor.current : 0;
   const position = useMemo(() => hits?.count ? { hits, current } : null, [hits, current]);
+  const markdown = useMemo(() => index && position ? { index, ...position } : null, [index, position]);
+
+  function focusInput(select = false) {
+    const region = latest.current?.();
+    const selection = region?.ownerDocument.getSelection();
+    // Focusing a native input can collapse the document's text selection.
+    // Restore only a real selection inside this same, still-mounted preview.
+    const saved = selection?.anchorNode && selection.focusNode && !selection.isCollapsed &&
+      region?.contains(selection.anchorNode) && region.contains(selection.focusNode) ? {
+        root: region, anchor: selection.anchorNode, start: selection.anchorOffset,
+        focus: selection.focusNode, end: selection.focusOffset,
+      } : null;
+    if (!select) priorSelection.current = saved;
+    input.current?.focus({ preventScroll: true });
+    if (select) input.current?.select();
+    if (saved && selection?.isCollapsed && region?.isConnected && latest.current?.() === region &&
+        region.contains(saved.anchor) && region.contains(saved.focus)) {
+      selection.setBaseAndExtent(saved.anchor, saved.start, saved.focus, saved.end);
+    }
+  }
 
   useLayoutEffect(() => {
     if (!open) {
       restore.current = null;
+      priorSelection.current = null;
       setSearch(null);
       setCursor(null);
       return;
     }
-    input.current?.focus({ preventScroll: true });
+    focusInput();
+    const region = priorSelection.current?.root;
+    if (!region) return;
+    const abandon = () => { priorSelection.current = null; };
+    region.addEventListener('pointerdown', abandon);
+    region.addEventListener('focusin', abandon);
+    return () => {
+      region.removeEventListener('pointerdown', abandon);
+      region.removeEventListener('focusin', abandon);
+    };
   }, [open]);
 
   function focus() {
-    if (!file) return;
+    if (!file || (preview && !preview())) return;
     if (open) {
-      input.current?.focus({ preventScroll: true });
-      input.current?.select();
+      focusInput(true);
       return;
     }
     const active = document.activeElement;
     restore.current = active instanceof HTMLElement && trigger.current?.closest('.file-viewer-panel')?.contains(active)
       ? active : trigger.current;
-    setSearch({ path: file.path, query: '' });
+    setSearch({ path: file.path, query: '', owner });
   }
   function close() {
+    const saved = priorSelection.current;
+    const selection = saved?.root.ownerDocument.getSelection();
+    const resume = saved && selection?.isCollapsed && latest.current?.() === saved.root &&
+      saved.root.ownerDocument.activeElement?.closest('.file-find-bar');
     setSearch(null);
     const anchor = restore.current;
     (anchor?.isConnected ? anchor : trigger.current)?.focus({ preventScroll: true });
+    // WebKit and Chromium can also collapse the document selection while
+    // typing in a search input. Restore it only on an explicit close and
+    // only if interaction never moved back into the document.
+    if (resume && saved.root.contains(saved.anchor) && saved.root.contains(saved.focus) &&
+        saved.start <= (saved.anchor.nodeValue?.length ?? saved.anchor.childNodes.length) &&
+        saved.end <= (saved.focus.nodeValue?.length ?? saved.focus.childNodes.length)) {
+      selection.setBaseAndExtent(saved.anchor, saved.start, saved.focus, saved.end);
+    }
   }
   function step(delta: -1 | 1) {
-    if (!hits?.count) return;
+    if (!hits?.count || (preview && !preview())) return;
     setCursor((prev) => ({
       hits,
       current: stepFindIndex(prev?.hits === hits ? prev.current : 0, hits.count, delta),
@@ -78,8 +157,8 @@ export function useFileFind(file: WorkspaceFileContent | null, tabs?: FileTabCon
     return true;
   }
   return {
-    available: !!file, trigger, open, input, isMac, query, current, position, handleKey, close, step,
-    total: hits?.count ?? 0,
+    available: !!file, rendered, trigger, open, input, isMac, query, current, position, handleKey, close, step,
+    total: hits?.count ?? 0, markdown, partial: !!index?.partial,
     shortcut: shortcut[0] ? formatChord(shortcut[0], isMac) : '',
     ariaShortcut: ariaKeyshortcuts(shortcut, isMac),
     toggle: open ? close : focus,
@@ -98,6 +177,7 @@ export function FileFindButton({ find }: { find: FileFind }) {
     <button type="button" ref={find.trigger} className="icon-button file-find-toggle"
       aria-label="Find in file" aria-expanded={find.open} aria-keyshortcuts={find.ariaShortcut}
       title={'Find in file' + (find.shortcut ? ' (' + find.shortcut + ')' : '')}
+      onMouseDown={(event) => { if (find.rendered) event.preventDefault(); }}
       onClick={find.toggle}>
       <Search size={14} aria-hidden="true" />
     </button>
@@ -123,6 +203,8 @@ export function FileFindBar({ find }: { find: FileFind }) {
       <span className={'find-status' + (query && !total ? ' is-empty' : '')}
         role="status" aria-live="polite" aria-atomic="true">
         {!query ? 'Type to search' : total ? (current + 1) + ' of ' + total : 'No matches'}
+        {query && find.partial && <span title="Search covers only the first part of this preview"
+          aria-label="Search covers only the first part of this preview"> · partial</span>}
       </span>
       <span className="find-actions">
         <button type="button" className="find-button" aria-label="Previous match"

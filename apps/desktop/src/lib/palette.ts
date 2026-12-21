@@ -118,6 +118,7 @@ export type PaletteCommandId =
   | 'attach-file'
   | 'stop-prompt'
   | 'background-shells'
+  | 'workspace-stats'
   | 'session-jobs'
   | 'manage-secrets'
   | 'workspace-auto-accept'
@@ -174,6 +175,7 @@ export interface PaletteCommandInput {
   canToggleSidebar?: boolean;
   canAttachFile?: boolean;
   canBackgroundShells?: boolean;
+  workspaceStats?: { blocked?: string };
   sessionJobs?: { blocked?: string };
   cancelling?: boolean;
   titleGenerationBlocked?: string;
@@ -654,6 +656,10 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     ['text-rendering.cycle', 'font rendering'], undefined, locked ?? input.textRenderingBlocked);
   add('open-artifacts', 'Open chat artifacts', 'Browse local files and versions for this chat',
     ['artifact library', 'revisions', 'outputs'], undefined, input.artifactsBlocked ?? primaryOnly ?? locked);
+  if (input.workspaceStats) {
+    add('workspace-stats', 'Workspace usage', 'Review local activity, tokens and estimated costs in this workspace',
+      ['stats', 'history', 'activity', 'models', 'tokens', 'tools', 'spending'], undefined, input.workspaceStats.blocked ?? locked);
+  }
   const diagnostics = locked ?? input.diagnosticsBlocked;
   const files = diagnostics ?? (input.diagnosticsFiles ? undefined : 'Requires the desktop app');
   add('inspect-diagnostics', 'Inspect diagnostics', 'Review a private snapshot of runtime counts and capabilities',

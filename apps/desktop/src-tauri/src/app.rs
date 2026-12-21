@@ -98,6 +98,7 @@ mod reload;
 pub use draft_picks::DraftSelection;
 mod move_review;
 mod session_control;
+pub(crate) mod stats;
 pub(crate) mod workers;
 mod worktree_removal;
 use tokio::task::JoinHandle;
@@ -536,6 +537,7 @@ impl DesktopOptions {
 
 /// Mutable state guarded by one short-lived Tokio mutex.
 struct Inner {
+    stats: Option<Box<stats::View>>,
     worker_review: Option<workers::Review>,
     move_slot: move_review::MoveSlot,
     draft_effort: Option<draft_picks::DraftEffort>,
@@ -622,6 +624,7 @@ struct Inner {
 impl Inner {
     fn new(mode: AgentMode) -> Self {
         Self {
+            stats: None,
             worker_review: None,
             move_slot: move_review::MoveSlot::default(),
             draft_effort: None,
@@ -658,6 +661,9 @@ impl Inner {
     /// the per-session registry and the displayed session. Call after any
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
+        if self.stats.as_ref().is_some_and(|view| !view.owns(self)) {
+            self.stats = None;
+        }
         // A different display or finished turn revokes every worker ticket.
         if self
             .worker_review

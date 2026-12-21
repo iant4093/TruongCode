@@ -32,7 +32,9 @@ export function scrollToMarkdownHeading(root: HTMLElement, fragment: string): bo
     used.add(slug);
     if (slug !== target) continue;
     const bounds = viewport.getBoundingClientRect();
-    const zoom = viewport.offsetHeight && bounds.height ? bounds.height / viewport.offsetHeight : 1;
+    // offsetHeight is rounded. Its error is magnified by a long jump in
+    // a short, zoomed reader, especially with Find open.
+    const zoom = viewport.currentCSSZoom || (viewport.offsetWidth && bounds.width / viewport.offsetWidth) || 1;
     const offset = (heading.getBoundingClientRect().top - bounds.top) / zoom;
     viewport.scrollTop = Math.max(0, viewport.scrollTop + offset - 24);
     viewport.scrollLeft = 0;

@@ -763,7 +763,11 @@ impl AppState {
                     return Vec::new();
                 }
                 KeyCode::Enter if !alt && !shift => return self.accept_overlay_selection(),
-                KeyCode::Tab => return self.accept_overlay_selection(),
+                KeyCode::Tab => {
+                    return self
+                        .expand_folder()
+                        .unwrap_or_else(|| self.accept_overlay_selection())
+                }
                 _ => {}
             }
         }

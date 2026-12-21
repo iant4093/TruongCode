@@ -29,7 +29,6 @@
 //! No writes, no shell, no arbitrary absolute paths, no network.
 
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -288,18 +287,25 @@ fn validate_relative_input(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Shared strict containment guard for the read-only file viewer and the T59
-/// media preview.
-///
-/// Relative paths only; no `..`/root/prefix components up front; the candidate
-/// is canonicalized and must stay under the canonical workspace root (so a
-/// symlink pointing outside is rejected); missing paths, the workspace root
-/// itself and directories are clean errors. Returns the canonical target, the
-/// normalized workspace-relative path and the target metadata.
-fn resolve_workspace_file(
-    root: &Path,
-    raw: &str,
-) -> Result<(PathBuf, String, fs::Metadata), String> {
+/// Keep the canonical root and native relative path intact up to the guarded
+/// open. The normalized display string is never used to open a file.
+struct WorkspaceTarget {
+    root: PathBuf,
+    relative: PathBuf,
+    metadata: fs::Metadata,
+}
+
+impl WorkspaceTarget {
+    fn read_prefix(&self, limit: usize, raw: &str) -> Result<Vec<u8>, String> {
+        opencode_storage::guarded_file::read_regular_prefix(&self.root, &self.relative, limit)
+            .filter(|bytes| bytes.len() as u64 == self.metadata.len().min(limit as u64))
+            .ok_or_else(|| format!("`{raw}` changed or could not be read safely."))
+    }
+}
+
+/// Reject lexical traversal and escaping aliases. Internal aliases resolve
+/// once, before the no-follow open of the resulting regular file.
+fn resolve_workspace_file(root: &Path, raw: &str) -> Result<WorkspaceTarget, String> {
     let raw = raw.trim();
     validate_relative_input(raw)?;
     let root = fs::canonicalize(root).map_err(|_| {
@@ -320,13 +326,20 @@ fn resolve_workspace_file(
             "Choose a file inside the workspace, not the workspace folder itself.".to_owned(),
         );
     }
-    let path = opencode_core::normalize_path(relative);
-    let metadata =
-        fs::metadata(&canonical).map_err(|error| format!("Could not read `{raw}`: {error}"))?;
+    let relative = relative.to_path_buf();
+    let metadata = fs::symlink_metadata(&canonical)
+        .map_err(|error| format!("Could not read `{raw}`: {error}"))?;
     if metadata.is_dir() {
         return Err(format!("`{raw}` is a folder, not a file."));
     }
-    Ok((canonical, path, metadata))
+    if !metadata.is_file() {
+        return Err(format!("`{raw}` is not a regular file."));
+    }
+    Ok(WorkspaceTarget {
+        root,
+        relative,
+        metadata,
+    })
 }
 
 /// Read a workspace file for the read-only viewer.
@@ -338,15 +351,11 @@ fn resolve_workspace_file(
 /// `binary: true` with empty content.
 pub fn read_file(root: &Path, raw: &str) -> Result<WorkspaceFileContent, String> {
     let raw = raw.trim();
-    let (canonical, path, metadata) = resolve_workspace_file(root, raw)?;
+    let target = resolve_workspace_file(root, raw)?;
+    let path = opencode_core::normalize_path(&target.relative);
+    let metadata = &target.metadata;
     let size = metadata.len();
-    let mut file =
-        fs::File::open(&canonical).map_err(|error| format!("Could not open `{raw}`: {error}"))?;
-    let mut bytes: Vec<u8> = Vec::new();
-    file.by_ref()
-        .take((MAX_READ_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("Could not read `{raw}`: {error}"))?;
+    let mut bytes = target.read_prefix(MAX_READ_BYTES + 1, raw)?;
     let truncated = bytes.len() > MAX_READ_BYTES;
     if truncated {
         bytes.truncate(MAX_READ_BYTES);
@@ -369,7 +378,7 @@ pub fn read_file(root: &Path, raw: &str) -> Result<WorkspaceFileContent, String>
         extension,
         language,
         size,
-        mtime_ms: modified_ms(&metadata),
+        mtime_ms: modified_ms(metadata),
         truncated: truncated && !binary,
         binary,
         content: decoded.unwrap_or_default(),
@@ -660,10 +669,9 @@ fn sniff_media_mime(bytes: &[u8]) -> Option<&'static str> {
 /// MIME type. Returns standard padded base64; nothing is logged.
 pub fn read_media(root: &Path, raw: &str) -> Result<WorkspaceMedia, String> {
     let raw = raw.trim();
-    let (canonical, path, metadata) = resolve_workspace_file(root, raw)?;
-    if !metadata.is_file() {
-        return Err(format!("`{raw}` is not a regular file."));
-    }
+    let target = resolve_workspace_file(root, raw)?;
+    let path = opencode_core::normalize_path(&target.relative);
+    let metadata = &target.metadata;
     let (_, name) = split_path(&path);
     let extension = Path::new(&name)
         .extension()
@@ -679,13 +687,7 @@ pub fn read_media(root: &Path, raw: &str) -> Result<WorkspaceMedia, String> {
     if metadata.len() > max_bytes as u64 {
         return Err(too_large_error(category));
     }
-    let mut file =
-        fs::File::open(&canonical).map_err(|error| format!("Could not open `{raw}`: {error}"))?;
-    let mut bytes: Vec<u8> = Vec::with_capacity(metadata.len().min(max_bytes as u64) as usize);
-    file.by_ref()
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("Could not read `{raw}`: {error}"))?;
+    let bytes = target.read_prefix(max_bytes + 1, raw)?;
     if bytes.len() > max_bytes {
         return Err(too_large_error(category));
     }
@@ -703,7 +705,7 @@ pub fn read_media(root: &Path, raw: &str) -> Result<WorkspaceMedia, String> {
         name,
         mime: mime.to_owned(),
         bytes: bytes.len() as u64,
-        mtime_ms: modified_ms(&metadata),
+        mtime_ms: modified_ms(metadata),
         base64: encode_base64(&bytes),
     })
 }
@@ -868,6 +870,39 @@ mod tests {
         assert_eq!(file.content.len(), MAX_READ_BYTES);
         assert_eq!(file.size, big.len() as u64);
         assert!(!file.content.contains("TAIL"));
+    }
+
+    #[test]
+    fn previews_reject_hard_links_without_reading_the_other_name() {
+        let parent = tempfile::tempdir().expect("parent");
+        let root = parent.path().join("repo");
+        fs::create_dir(&root).expect("root");
+        let source = parent.path().join("external.pdf");
+        fs::write(&source, b"%PDF-1.7\nOutside").expect("external file");
+        fs::hard_link(source, root.join("alias.pdf")).expect("hard link");
+        assert!(read_file(&root, "alias.pdf").is_err());
+        assert!(read_media(&root, "alias.pdf").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_target_rejects_redirects_after_resolution() {
+        use std::os::unix::fs::symlink;
+        let parent = tempfile::tempdir().expect("parent");
+        let root = parent.path().join("repo");
+        let dir = root.join("nested");
+        fs::create_dir_all(&dir).expect("nested");
+        fs::write(dir.join("notes"), "inside").expect("inside");
+        fs::write(parent.path().join("notes"), "secret").expect("outside");
+        let raw = "nested/notes";
+        let target = resolve_workspace_file(&root, raw).expect("resolve");
+        assert_eq!(target.read_prefix(4, raw).expect("bounded"), b"insi");
+        fs::remove_file(dir.join("notes")).expect("remove file");
+        symlink(parent.path().join("notes"), dir.join("notes")).expect("redirect file");
+        assert!(target.read_prefix(6, raw).is_err());
+        fs::rename(&dir, root.join("saved")).expect("move");
+        symlink(parent.path(), &dir).expect("redirect parent");
+        assert!(target.read_prefix(6, raw).is_err());
     }
 
     #[test]
