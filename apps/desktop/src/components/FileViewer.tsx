@@ -184,6 +184,7 @@ import {
 } from './ContextMenu';
 
 import { FileSource, type FileContextActions } from './FileSource';
+import { indexOffice } from '../lib/officeFind';
 import { OfficeReader } from './OfficeReader';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
 import { useFileViewerKeys } from '../lib/fileViewerKeys';
@@ -488,11 +489,14 @@ export function FileViewer({
 
   const restored = useRef(false);
   const ready = targetReady && file !== null;
-  const markdownFind = ready && previewKind === 'markdown' && mode === 'preview' && !suspended &&
+  const previewReady = ready && mode === 'preview' && !suspended &&
     !refreshing && !checkingPreview && freshness === 'current' && file.path === path &&
-    (!tabs || tabs.tabs.active === path) && !!file.content;
-  const find = useFileFind(ready && !file.binary && (mode === 'source' || markdownFind) ? file : null,
-    tabs, markdownFind ? currentMarkdown : undefined);
+    (!tabs || tabs.tabs.active === path);
+  const markdownFind = previewReady && previewKind === 'markdown' && !!file.content;
+  const office = previewReady && previewKind === 'office' ? file.office : null;
+  const officeIndex = useMemo(() => office ? indexOffice(office) : null, [office]);
+  const find = useFileFind(ready && (officeIndex || (!file.binary && (mode === 'source' || markdownFind))) ? file : null,
+    tabs, markdownFind ? currentMarkdown : officeIndex ? currentOffice : undefined, officeIndex);
   useLayoutEffect(() => {
     if (!ready || !onRemember) return;
     const scroll = panelRef.current?.querySelector<HTMLElement>('.file-viewer-code-wrap, .file-preview-scroll');
@@ -506,12 +510,12 @@ export function FileViewer({
     };
   }, [ready, mode, path]);
 
-  function currentMarkdown() {
-    if (!ready || file.path !== path || previewKind !== 'markdown' || mode !== 'preview' || suspended ||
-        refreshing || checkingPreview || freshness !== 'current' || refreshInFlightRef.current ||
-        activePathRef.current !== path || (tabs && tabs.tabs.active !== path) ||
+  function currentMarkdown() { return currentPreview('markdown'); }
+  function currentOffice() { return currentPreview('office'); }
+  function currentPreview(kind: 'markdown' | 'office') {
+    if (!previewReady || previewKind !== kind || refreshInFlightRef.current || activePathRef.current !== path ||
         getContextMenuRequest() || (currentFile && !currentFile())) return null;
-    const region = panelRef.current?.querySelector<HTMLElement>('[data-markdown-preview]');
+    const region = panelRef.current?.querySelector<HTMLElement>('[data-' + kind + '-preview]');
     return region?.isConnected && !region.closest('[hidden], [inert]') ? region : null;
   }
 
@@ -1608,7 +1612,7 @@ export function FileViewer({
             </div>
           ) : file && previewKind !== 'none' && mode === 'preview' ? (
             previewKind === 'office' && file.office ? (
-              <OfficeReader preview={file.office}
+              <OfficeReader preview={file.office} find={find.officeMatch} dismiss={find.dismiss}
                 key={JSON.stringify([tabs?.tabs.workspace, tabs?.tabs.root, path, file.path, file.office.kind])} />
             ) : previewKind === 'markdown' ? (
               renderMarkdownPreview(file)

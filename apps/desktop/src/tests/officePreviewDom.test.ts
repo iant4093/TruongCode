@@ -31,13 +31,14 @@ function book(sections: OfficePreview['sections'], name = 'book.xlsx') {
   return source(name, { kind: 'spreadsheet', sections, truncated: true });
 }
 
-async function show(file: WorkspaceFileContent, owner = 'chat-a', workspace = 'workspace', seq = 0, active = file.path) {
+async function show(file: WorkspaceFileContent, owner = 'chat-a', workspace = 'workspace', seq = 0,
+  active = file.path, state: { suspended?: boolean; currentFile?: () => boolean; loading?: boolean } = {}) {
   await act(async () => {
     root.render(createElement(FileViewer, {
       path: file.path, file, loading: false, error: null, editors: [], revealLabel: 'Reveal',
       position: { mode: 'source', top: 0, left: 0 }, onClose: close, onRetry: vi.fn(), onRefresh: refresh,
       onOpenInEditor: external, onReveal: external, onOpenFile: external,
-      watchEvent: { seq, kind: 'changed' },
+      watchEvent: { seq, kind: 'changed' }, ...state,
       tabs: {
         isMac: false, overrides: {}, onAction: vi.fn(), onNew: vi.fn(),
         tabs: { workspace, root: owner, paths: [active], active, closed: [] },
@@ -78,6 +79,23 @@ function press(node: HTMLElement, key: string, options: KeyboardEventInit = {}) 
   return event.defaultPrevented;
 }
 
+const input = () => container.querySelector<HTMLInputElement>('.file-find-bar input')!;
+const status = () => container.querySelector<HTMLElement>('.file-find-bar [role=status]')!;
+function find() {
+  let handled = false;
+  act(() => { handled = press(document.body, 'f', { ctrlKey: true, code: 'KeyF' }); });
+  return handled;
+}
+function type(text: string) {
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input(), text);
+    input().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+function key(key: string, init: KeyboardEventInit = {}) {
+  act(() => { press(input(), key, init); });
+}
+
 it('shows literal paragraphs, headings, bullets and tables without loading or activating anything', async () => {
   const literal = '<img onerror="alert(1)" src="https://never.invalid/"> [Click](file:///secret)';
   const blocks: OfficeBlock[] = [
@@ -95,7 +113,20 @@ it('shows literal paragraphs, headings, bullets and tables without loading or ac
   expect(body().querySelectorAll('ul li')).toHaveLength(2);
   expect(body().querySelectorAll('td')[1]?.textContent).toBe('<script>1</script>');
   expect(body().querySelector('img,iframe,object,script,a,svg,th')).toBeNull();
-  expect(container.querySelector('[data-file-view-mode],.file-find-toggle,.office-navigation')).toBeNull();
+  expect(container.querySelector('[data-file-view-mode],.office-navigation')).toBeNull();
+  expect(button('Find in file').getAttribute('aria-keyshortcuts')).toBe('Control+F');
+  body().focus();
+  expect(find()).toBe(true);
+  expect(document.activeElement).toBe(input());
+  type('secret');
+  expect(status().textContent).toBe('1 of 1, Document, block 2');
+  type('<script>');
+  expect(status().textContent).toBe('1 of 1, Document, row 1, column 2');
+  expect(body().querySelector('img,iframe,object,script,a,svg,th,mark')).toBeNull();
+  type('text preview only');
+  expect(status().textContent).toBe('No matches');
+  key('Escape');
+  expect(document.activeElement).toBe(body());
   const table = body().querySelector<HTMLElement>('.office-table-scroll')!;
   expect(table.tabIndex).toBe(0);
   Object.defineProperty(table, 'scrollWidth', { value: 1000 });
@@ -174,6 +205,8 @@ it('resets the reader between tabs, chats and workspaces and rejects inactive or
     await show(file);
     expect(body()).toBeNull();
     expect(container.querySelector('[data-file-binary]')).not.toBeNull();
+    expect(button('Find in file')).toBeNull();
+    expect(find()).toBe(false);
   }
   expect(invoke).not.toHaveBeenCalled();
 });
@@ -193,4 +226,164 @@ it('navigates slides, resets pan on change, and hands Escape back to the viewer'
   expect(body().scrollTop).toBe(0);
   expect(press(chooser(), 'Escape')).toBe(true);
   expect(close).toHaveBeenCalledOnce();
+});
+
+it('searches across sheets with wrapping, restores focus, and yields to manual navigation', async () => {
+  await show(book([first, none, second]));
+  body().focus();
+  expect(find()).toBe(true);
+  for (const text of ['Summer', 'AB', 'valueDelta', 'Delta01234', 'Partial preview', 'saved values only']) {
+    type(text);
+    expect(status().textContent).toBe('No matches · partial');
+    expect(button('Next match').disabled).toBe(true);
+  }
+  const cell = body().querySelector('td');
+  type('DELTA');
+  expect(status().textContent).toBe('1 of 2, Sheet 1, B1 · partial');
+  expect(body().querySelector('td')).toBe(cell);
+  key('Enter', { isComposing: true });
+  expect(chooser().value).toBe('0');
+  key('Enter', { shiftKey: true });
+  expect(chooser().value).toBe('2');
+  expect(status().textContent).toBe('2 of 2, Sheet 3, B1 · partial');
+  expect(document.activeElement).toBe(input());
+  key('g', { ctrlKey: true, code: 'KeyG' });
+  expect(chooser().value).toBe('0');
+  act(() => button('Previous match').click());
+  expect(chooser().value).toBe('2');
+  expect(find()).toBe(true);
+  expect([input().selectionStart, input().selectionEnd]).toEqual([0, 5]);
+  key('Escape');
+  expect(input()).toBeNull();
+  expect(document.activeElement).toBe(body());
+  expect(chooser().value).toBe('2');
+  expect(close).not.toHaveBeenCalled();
+  act(() => button('Find in file').click());
+  expect(input().value).toBe('');
+  type('HYPERLINK');
+  expect(status().title).toBe('Sheet 3, A1');
+  act(() => button('Previous sheet').click());
+  expect(chooser().value).toBe('1');
+  expect(input()).toBeNull();
+  expect(container.querySelector('.file-find-highlights')).toBeNull();
+  expect(body().textContent).toContain('No saved values');
+  expect(invoke).not.toHaveBeenCalled();
+  expect(external).not.toHaveBeenCalled();
+});
+
+it('jumps from an empty slide, preserves the new slide, and clears matches across owner changes', async () => {
+  const slides = source('brief.pptx', { kind: 'presentation', truncated: false, sections: [
+    { name: 'Slide 1', blocks: [] },
+    { name: 'Slide 2', blocks: [{ kind: 'bullet', level: 1, text: 'offline' }] },
+  ] });
+  await show(slides);
+  expect(find()).toBe(true);
+  type('Slide');
+  expect(status().textContent).toBe('No matches');
+  type('offline');
+  expect(status().title).toBe('Slide 2, block 1');
+  expect(body().textContent).toBe('offline');
+  type('');
+  expect(body().textContent).toBe('offline');
+  type('offline');
+  await show(slides, 'chat-b');
+  expect(input()).toBeNull();
+  expect(chooser().value).toBe('0');
+  expect(find()).toBe(true);
+  expect(input().value).toBe('');
+  type('offline');
+  await show(slides, 'chat-b', 'elsewhere');
+  expect(input()).toBeNull();
+  expect(chooser().value).toBe('0');
+});
+
+it('refuses no-text projections and never dispatches shortcuts to a background, inactive or stale file', async () => {
+  const file = book([first, second]);
+  for (const view of [book([{ name: 'No text', blocks: [{ kind: 'table', rows: [['', ' ']] }] }]),
+    source('slides.pptx', { kind: 'presentation', truncated: false, sections: [none] })]) {
+    await show(view);
+    expect(button('Find in file')).toBeNull();
+    expect(find()).toBe(false);
+  }
+  await show(file, 'chat-a', 'workspace', 0, 'inactive.xlsx');
+  expect(button('Find in file')).toBeNull();
+  expect(find()).toBe(false);
+  for (const state of [{ suspended: true }, { loading: true }]) {
+    await show(file, 'chat-a', 'workspace', 0, file.path, state);
+    expect(find()).toBe(false);
+    expect(input()).toBeNull();
+  }
+  let current = true;
+  await show(file, 'chat-a', 'workspace', 0, file.path, { currentFile: () => current });
+  container.hidden = true;
+  expect(find()).toBe(false);
+  container.hidden = false;
+  expect(find()).toBe(true);
+  type('Delta');
+  current = false;
+  key('Enter');
+  key('g', { ctrlKey: true, code: 'KeyG' });
+  type('HYPERLINK');
+  expect(chooser().value).toBe('0');
+  expect(find()).toBe(false);
+  await show(file, 'chat-a', 'workspace', 0, file.path, { suspended: true });
+  expect(input()).toBeNull();
+  expect(container.querySelector('.file-find-highlights')).toBeNull();
+  expect(find()).toBe(false);
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+it('drops search on a replacement snapshot, retaining only the selected sheet name', async () => {
+  await show(book([first, second]));
+  expect(find()).toBe(true);
+  type('HYPERLINK');
+  expect(chooser().value).toBe('1');
+  await show(book([sheet('Summer', 'Replaced'), first]));
+  expect(input()).toBeNull();
+  expect(container.querySelector('.file-find-highlights')).toBeNull();
+  expect(chooser().value).toBe('0');
+  expect(body().textContent).toContain('Replaced');
+  expect(find()).toBe(true);
+  type('HYPERLINK');
+  expect(status().textContent).toBe('No matches · partial');
+});
+
+it('reveals the exact original text at zoom under pinned headers without replacing cells', async () => {
+  await show(book([first]));
+  const viewport = body();
+  const root = viewport.parentElement!;
+  const cell = viewport.querySelector('tbody td')!;
+  const corner = viewport.querySelector('thead th')!;
+  const original = cell.firstChild!;
+  Object.defineProperties(viewport, {
+    clientWidth: { value: 220 }, clientHeight: { value: 100 }, currentCSSZoom: { value: 1.2 },
+  });
+  vi.spyOn(root, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, 10, 264, 220));
+  vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, 110, 264, 120));
+  vi.spyOn(corner, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, 110, 48, 30));
+  const create = document.createRange.bind(document);
+  vi.spyOn(document, 'createRange').mockImplementation(() => {
+    const range = create();
+    Object.defineProperty(range, 'getClientRects', { value() {
+      expect(range.startContainer).toBe(original);
+      expect(range.toString()).toBe('value');
+      const x = 620 - viewport.scrollLeft * 1.2;
+      const y = 470 - viewport.scrollTop * 1.2;
+      return [new DOMRect(x, y, 48, 18)];
+    } });
+    return range;
+  });
+  expect(find()).toBe(true);
+  type('value');
+  const highlight = root.querySelector<HTMLElement>('.file-find-highlights .is-current')!;
+  expect(highlight.dataset.fileMatch).toBe('0');
+  expect(viewport.scrollLeft).toBeCloseTo(390);
+  expect(viewport.scrollTop).toBeCloseTo(245);
+  expect(parseFloat(highlight.style.left)).toBeCloseTo(110);
+  expect(parseFloat(highlight.style.top)).toBeCloseTo(138.3333);
+  expect(parseFloat(highlight.style.width)).toBeCloseTo(40);
+  expect(parseFloat(highlight.style.height)).toBeCloseTo(15);
+  expect(cell.firstChild).toBe(original);
+  expect(cell.textContent).toBe('First value');
+  expect(document.activeElement).toBe(input());
 });

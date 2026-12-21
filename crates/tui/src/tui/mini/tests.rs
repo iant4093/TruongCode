@@ -771,3 +771,103 @@ fn quiet_filters_never_silence_error_cards_or_enter_an_approval() {
         .answered
         .is_none());
 }
+
+fn clear_key() -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL))
+}
+
+#[test]
+fn clear_repaints_once_without_replaying_history_or_purging_scrollback() {
+    let mut state = demo();
+    state
+        .transcript
+        .push(answer(Uuid::new_v4(), "answered once"));
+    let mut view = Surface::new(&state, true).unwrap();
+    view.primary = true;
+    assert!(!view.toggle(&mut state, &clear_key()));
+    let first = paint(&mut view, &state, 90);
+    assert!(first.contains("answered once"));
+    state.quit_armed = true;
+    state.leader_at = Some(std::time::Instant::now());
+    assert!(view.toggle(&mut state, &clear_key()));
+    assert!(!state.quit_armed && state.leader_at.is_none());
+    let cleared = paint(&mut view, &state, 90);
+    assert!(cleared.starts_with("\x1b[H\x1b[0m\r\x1b[J"));
+    assert!(!cleared.contains("\x1b[2J") && !cleared.contains("\x1b[3J"));
+    assert!(cleared.contains("Ctrl+L clear") && cleared.contains("Ctrl+R sessions"));
+    assert!(!cleared.contains("answered once"));
+    assert_eq!(state.transcript.len(), 1);
+    let Event::Key(mut key) = clear_key() else {
+        unreachable!()
+    };
+    key.kind = KeyEventKind::Repeat;
+    assert!(view.toggle(&mut state, &Event::Key(key)));
+    key.kind = KeyEventKind::Release;
+    assert!(!view.toggle(&mut state, &Event::Key(key)));
+    assert!(paint(&mut view, &state, 90).is_empty());
+    state.transcript.push(answer(Uuid::new_v4(), "next reply"));
+    let next = paint(&mut view, &state, 90);
+    assert!(next.contains("next reply"));
+    assert!(!next.contains("answered once") && !next.contains("\x1b[H"));
+}
+
+#[test]
+fn clear_stays_out_of_editing_reviews_and_permission_prompts() {
+    use opencode_core::permission::{PermissionAction, PermissionRequest};
+    let mut state = demo();
+    let mut view = Surface::new(&state, true).unwrap();
+    paint(&mut view, &state, 80);
+    assert!(!view.toggle(&mut state, &clear_key()));
+    view.primary = true;
+    let sessions = Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    assert!(!view.toggle(&mut state, &sessions));
+    let f12 = Event::Key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+    assert!(view.toggle(&mut state, &f12));
+    assert!(!view.toggle(&mut state, &clear_key()));
+    view.review = false;
+    state.composer.insert_str("private draft");
+    assert!(!view.toggle(&mut state, &clear_key()));
+    assert_eq!(state.composer.text(), "private draft");
+    state.composer.clear();
+    state.open_help();
+    assert!(!view.toggle(&mut state, &clear_key()));
+    state.close_overlay();
+    state.session_id = Some(Uuid::new_v4());
+    assert!(!view.toggle(&mut state, &clear_key()));
+    state.session_id = Some(view.start);
+    state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: view.start,
+        action: PermissionAction::Read,
+        target: "private_target".into(),
+        description: None,
+    });
+    assert!(!view.toggle(&mut state, &clear_key()));
+    assert!(state
+        .pending_permission
+        .as_ref()
+        .unwrap()
+        .answered
+        .is_none());
+    assert!(view.clear_epoch.is_none());
+}
+
+#[test]
+fn clear_expires_on_resize_or_replay_and_shortcuts_fit_the_narrowest_footer() {
+    let mut state = demo();
+    state.mini_quiet = true;
+    let mut view = Surface::new(&state, true).unwrap();
+    view.primary = true;
+    paint(&mut view, &state, 100);
+    assert!(view.toggle(&mut state, &clear_key()));
+    let small = paint(&mut view, &state, 40);
+    assert!(small.contains("Ctrl+L clear") && small.contains("Ctrl+R sessions"));
+    assert!(!small.contains("\x1b[H"));
+    assert!(view.toggle(&mut state, &clear_key()));
+    state.transcript_epoch += 1;
+    state.push_notice(NoticeKind::Warning, "private notice");
+    let warning = paint(&mut view, &state, 40);
+    assert!(warning.contains("Ctrl+L clear") && warning.contains("Ctrl+R sessions"));
+    assert!(!warning.contains("\x1b[H") && !warning.contains("private notice"));
+    assert!(view.clear_epoch.is_none());
+}

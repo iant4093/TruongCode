@@ -900,6 +900,17 @@
   overflow-wrap: anywhere;
 }
 
+/* Use the ordinary bubble width before offscreen lines are measured.
+   Each chunk ends on a real line break and retains its natural text. */
+.turn-bubble:has(.prompt-chunk) {
+  width: min(78%, 620px);
+}
+
+.prompt-chunk {
+  display: block;
+  content-visibility: auto;
+}
+
 .turn-bubble-text.is-folded {
   max-height: 12.4em;
   max-height: 8lh;
@@ -14648,6 +14659,7 @@ button.file-viewer-ln[aria-pressed="true"] {
 }
 
 /* Office packages are projected as inert text and saved values by the host. */
+.office-preview { position: relative; }
 .office-navigation, .office-notice {
   display: flex;
   align-items: center;
@@ -14788,7 +14800,7 @@ button.file-viewer-ln[aria-pressed="true"] {
 /* In short windows the selected tab already identifies the document.
    Keep the title accessible and use the saved space for the search result. */
 @media (max-height: 460px) {
-  .file-viewer-panel.has-tabs:has(.file-find-bar):has([data-markdown-preview], .file-viewer-code-wrap) {
+  .file-viewer-panel.has-tabs:has(.file-find-bar):has([data-markdown-preview], .file-viewer-code-wrap, .office-preview) {
     .file-viewer-title-wrap,
     .file-viewer-icon {
       position: absolute;
@@ -14846,7 +14858,7 @@ button.file-viewer-ln[aria-pressed="true"] {
 
 /* The overlay sits above prose and syntax colors, so let the text show
    through and keep the stronger outline on the current occurrence. */
-.file-preview-markdown .file-find-highlights .find-match.is-current {
+:is(.file-preview-markdown, .office-preview) .file-find-highlights .find-match.is-current {
   background: rgba(255, 158, 66, 0.33);
 }
 
@@ -23372,6 +23384,16 @@ html[data-resolved-scheme='light'] .question-banner {
   font-size: 12px;
 }
 
+.browser-find:has(.browser-find-input:focus-visible) {
+  border-color: var(--border-strong);
+  outline: 1px solid var(--text-secondary);
+  outline-offset: 1px;
+}
+
+.browser-find:has(.browser-find-input:focus-visible) .browser-find-input {
+  outline: 0;
+}
+
 .browser-find-input::placeholder {
   color: var(--text-muted);
 }
@@ -23385,6 +23407,12 @@ html[data-resolved-scheme='light'] .question-banner {
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
   white-space: nowrap;
+}
+
+@container browser-panel (max-width: 252px) {
+  .browser-find { gap: 1px; padding-left: 5px; margin-inline: 5px; }
+  .browser-find-icon { display: none; }
+  .browser-find-count { min-width: 0; padding-inline: 2px; }
 }
 
 .browser-find-count.is-empty {

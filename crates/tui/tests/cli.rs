@@ -465,12 +465,12 @@ fn tool_arguments(body: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Built-in tool names in registration order plus the runtime-added `subagent`.
+/// Built-ins in registration order followed by the primary runner tools.
 fn expected_tool_names() -> Vec<String> {
     BUILTIN_TOOL_NAMES
         .iter()
         .map(|name| (*name).to_owned())
-        .chain(std::iter::once("subagent".to_owned()))
+        .chain(["models", "subagent"].map(str::to_owned))
         .collect()
 }
 
@@ -2258,6 +2258,7 @@ async fn run_plan_mode_with_model_override_is_read_only() {
                 "webfetch",
                 "websearch",
                 "todowrite",
+                "models",
                 "subagent"
             ],
             "Plan mode advertises only read-only tools"
@@ -2633,6 +2634,7 @@ async fn runtime_explore_fallback_and_runner_config_wiring() {
             "runner is missing built-in tool `{builtin}`: {runner_tool_names:?}"
         );
     }
+    assert!(runner_tool_names.contains(&"models"));
     assert!(runner_tool_names.contains(&"subagent"));
     runtime.shutdown().await;
 

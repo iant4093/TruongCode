@@ -87,6 +87,8 @@ use crate::browser_downloads::{
 use crate::browser_har::{har_json, write_har_file};
 
 mod capture;
+mod find;
+pub use find::BrowserFindRequest;
 mod frame;
 use capture::BrowserCapture;
 mod target;
@@ -484,6 +486,9 @@ pub struct BrowserFindResult {
     /// Total occurrences of the query in the page's visible text nodes (capped
     /// at [`MAX_FIND_MATCHES`]).
     pub count: usize,
+    /// More text remains beyond the bounded pass.
+    #[serde(default)]
+    pub limited: bool,
     /// 1-based index of the currently highlighted match; 0 when `count == 0`.
     pub index: usize,
     /// Page URL/title at the time of the search (for stale-result detection).
@@ -618,6 +623,7 @@ struct BrowserTab {
     nav_generation: u64,
     /// A temporary full-page viewport only suppresses sizing for this document.
     capture: Option<frame::CaptureFrame>,
+    find: find::FindCursor,
 }
 
 impl BrowserTab {
@@ -729,6 +735,7 @@ impl BrowserInner {
             state: TabState::default(),
             nav_generation: 0,
             capture: None,
+            find: find::FindCursor::default(),
         });
         id
     }
@@ -743,6 +750,11 @@ impl BrowserInner {
 
     fn ordered(&mut self, state: BrowserState) -> BrowserPanelState {
         self.panel_sequence = self.panel_sequence.saturating_add(1);
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if index != self.active {
+                tab.find.last_inactive = self.panel_sequence;
+            }
+        }
         BrowserPanelState {
             state,
             sequence: self.panel_sequence,
@@ -983,7 +995,7 @@ fn handle_navigation(
         return false;
     }
     let url_string = url.as_str().to_owned();
-    let interrupted_capture = {
+    let (interrupted_capture, outgoing_find) = {
         let mut inner = lock_inner(shared);
         let Some(index) = inner.tab_index(tab_id) else {
             return false;
@@ -996,7 +1008,7 @@ fn handle_navigation(
         tab.state.url = url_string;
         tab.sync_history_flags();
         tab.nav_generation = tab.nav_generation.wrapping_add(1);
-        tab.capture.is_some()
+        (tab.capture.is_some(), tab.retire_find())
     };
     // Defer out of the WebKit navigation-policy callback: the state snapshot is
     // already updated, so the event can arrive a moment later with the same
@@ -1004,6 +1016,7 @@ fn handle_navigation(
     let app = app.clone();
     let shared = Arc::clone(shared);
     tauri::async_runtime::spawn(async move {
+        find::retire(outgoing_find);
         if interrupted_capture {
             frame::schedule(&app, &shared);
         }
@@ -1029,7 +1042,7 @@ fn handle_page_load(
                 short_url(url.as_str(), 140)
             ));
             let url_string = url.as_str().to_owned();
-            let interrupted_capture = {
+            let (interrupted_capture, outgoing_find) = {
                 let mut inner = lock_inner(shared);
                 if let Some(index) = inner.tab_index(tab_id) {
                     let tab = &mut inner.tabs[index];
@@ -1039,11 +1052,12 @@ fn handle_page_load(
                     tab.nav_generation = tab.nav_generation.wrapping_add(1);
                     tab.state.loading = true;
                     tab.state.url = url_string;
-                    tab.capture.is_some()
+                    (tab.capture.is_some(), tab.retire_find())
                 } else {
-                    false
+                    (false, None)
                 }
             };
+            find::retire(outgoing_find);
             if interrupted_capture {
                 frame::schedule(app, shared);
             }
@@ -1347,25 +1361,24 @@ impl BrowserManager {
     /// new active tab's page if it has one, and return the new state.
     ///
     /// T53: switching tabs clears the in-page find highlight/selection on the
-    /// tab being left (find state is per-page; the frontend also resets its bar).
+    /// tab being left. The frontend keeps each tab's query in memory.
     pub fn focus_tab(&self, tab_id: &str) -> Result<BrowserState, String> {
-        let previous_webview = {
+        let outgoing_find = {
             let mut inner = lock_inner(&self.inner);
             let Some(index) = inner.tab_index(tab_id) else {
                 return Err(UNKNOWN_TAB_ERROR.to_owned());
             };
             let changed = inner.active != index;
             let previous = if changed {
-                inner.active_tab().and_then(|tab| tab.webview.clone())
+                let active = inner.active;
+                inner.tabs.get_mut(active).and_then(BrowserTab::retire_find)
             } else {
                 None
             };
             inner.active = index;
             previous
         };
-        if let Some(webview) = previous_webview {
-            let _ = webview.eval(CLEAR_BROWSER_FIND_SCRIPT);
-        }
+        find::retire(outgoing_find);
         self.sync_webviews();
         self.publish();
         Ok(self.state())
@@ -1414,89 +1427,6 @@ impl BrowserManager {
         }
         self.publish();
         Ok(self.state())
-    }
-
-    /// T53: run an in-page find pass over the active tab's visible text.
-    ///
-    /// `step` is `new` (default: start at the first match of `query`),
-    /// `next` (next occurrence, wrapping) or `prev` (previous, wrapping). The
-    /// match is highlighted with a native DOM `Range` selection and scrolled
-    /// into view. No DOM nodes are modified or wrapped, so closing/clearing the
-    /// find cannot leave markup behind. Only text nodes are searched (no
-    /// shadow DOM, iframes or input/textarea values) and the count is capped at
-    /// [`MAX_FIND_MATCHES`].
-    pub async fn find_in_page(
-        &self,
-        query: &str,
-        step: Option<&str>,
-    ) -> Result<BrowserFindResult, String> {
-        let query = query.trim();
-        if query.is_empty() {
-            return Err("Enter text to find.".to_owned());
-        }
-        if query.chars().count() > MAX_FIND_QUERY_CHARS {
-            return Err(format!(
-                "Search text is too long (max {MAX_FIND_QUERY_CHARS} characters)."
-            ));
-        }
-        let step = match step.map(str::trim).filter(|value| !value.is_empty()) {
-            None => "new",
-            Some(value) if matches!(value, "new" | "next" | "prev") => value,
-            Some(other) => {
-                return Err(format!(
-                    "Unknown find step `{other}`. Use new, next or prev."
-                ))
-            }
-        };
-        {
-            let inner = lock_inner(&self.inner);
-            resolve_page_index(&inner, None)?;
-        }
-        let query_json = serde_json::to_string(query).map_err(|error| error.to_string())?;
-        let step_json = serde_json::to_string(step).map_err(|error| error.to_string())?;
-        let script = FIND_IN_PAGE_SCRIPT
-            .replace("__QUERY__", &query_json)
-            .replace("__STEP__", &step_json);
-        let value = self
-            .eval_json_in(None, &script)
-            .await
-            .map_err(|error| error.to_string())?;
-        let number = |key: &str| -> usize {
-            value
-                .get(key)
-                .and_then(Value::as_u64)
-                .map(|n| n as usize)
-                .unwrap_or(0)
-        };
-        let text = |key: &str| -> String {
-            value
-                .get(key)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        Ok(BrowserFindResult {
-            count: number("count"),
-            index: number("index"),
-            url: text("url"),
-            title: text("title"),
-        })
-    }
-
-    /// T53: clear the in-page find highlight/selection on the active tab (and
-    /// forget its find cursor). A no-op when no page is loaded.
-    pub async fn clear_find(&self) -> Result<(), String> {
-        let webview = {
-            let inner = lock_inner(&self.inner);
-            match inner.active_tab() {
-                Some(tab) if tab.state.page_open => tab.webview.clone(),
-                _ => None,
-            }
-        };
-        if let Some(webview) = webview {
-            let _ = webview.eval(CLEAR_BROWSER_FIND_SCRIPT);
-        }
-        Ok(())
     }
 
     /// T53: read the active page's current text selection (`window.getSelection`)
@@ -1693,12 +1623,12 @@ impl BrowserManager {
                 tab.state.error = None;
                 tab.sync_history_flags();
                 tab.nav_generation = tab.nav_generation.wrapping_add(1);
-                Some(webview)
+                Some((webview, tab.retire_find()))
             } else {
                 None
             }
         };
-        if let Some(webview) = existing {
+        if let Some((webview, outgoing_find)) = existing {
             debug_log(&format!(
                 "navigate existing [{tab_id}] {}",
                 short_url(url.as_str(), 140)
@@ -1706,7 +1636,7 @@ impl BrowserManager {
             // T53: a navigation ends any in-page find; clear its highlight in
             // the outgoing document (same-document/hash navigations keep it
             // otherwise). A new document has no find state at all.
-            let _ = webview.eval(CLEAR_BROWSER_FIND_SCRIPT);
+            find::retire(outgoing_find);
             if let Err(error) = webview.navigate(url) {
                 {
                     let mut inner = lock_inner(&self.inner);
@@ -2407,22 +2337,25 @@ pub async fn browser_close_all(
 
 /// T53: in-page find over the active tab's visible text. `step` is `new`
 /// (default), `next` or `prev`; returns the match count and 1-based current
-/// index. The current match is highlighted via a native selection and scrolled
-/// into view; no DOM markup is modified.
+/// index. An exact page and request are required before highlighting.
 #[tauri::command]
 pub async fn browser_find(
     manager: State<'_, Arc<BrowserManager>>,
     query: String,
     step: Option<String>,
+    owner: Option<BrowserFindRequest>,
 ) -> Result<BrowserFindResult, String> {
-    manager.find_in_page(&query, step.as_deref()).await
+    manager.find_in_page(&query, step.as_deref(), owner).await
 }
 
 /// T53: clear the in-page find highlight/selection and find cursor (closing the
 /// find bar, navigating, switching tabs). No-op without a page.
 #[tauri::command]
-pub async fn browser_find_clear(manager: State<'_, Arc<BrowserManager>>) -> Result<(), String> {
-    manager.clear_find().await
+pub async fn browser_find_clear(
+    manager: State<'_, Arc<BrowserManager>>,
+    owner: Option<BrowserFindRequest>,
+) -> Result<(), String> {
+    manager.clear_find(owner)
 }
 
 /// T53: zoom the active tab's page natively (`in` / `out` / `reset`; browser
@@ -2651,79 +2584,6 @@ impl std::error::Error for BrowserToolError {}
 
 /// Maximum time a page script may take before the tool gives up.
 pub const BROWSER_EVAL_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// T53 in-page find: walk visible text nodes, count case-insensitive
-/// occurrences, move a native selection `Range` to the current match and scroll
-/// it into view. Returns `{count, index, url, title}`; `index` is 1-based.
-/// Nothing in the DOM is wrapped or mutated (`window.__truongcodeFind` only
-/// stores the current query/index cursor).
-const FIND_IN_PAGE_SCRIPT: &str = r#"(() => {
-  const query = __QUERY__;
-  const step = __STEP__;
-  const MAX_MATCHES = 500;
-  const url = String(location.href);
-  const title = String(document.title || '');
-  const state = window.__truongcodeFind || (window.__truongcodeFind = { query: '', index: -1 });
-  const clearSelection = () => { try { const sel = window.getSelection(); if (sel) sel.removeAllRanges(); } catch (_) {} };
-  const matches = [];
-  const root = document.body || document.documentElement;
-  if (root && query) {
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-      acceptNode(node) {
-        const parent = node.parentElement;
-        if (!parent) return NodeFilter.FILTER_REJECT;
-        const tag = parent.tagName;
-        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'TEXTAREA') return NodeFilter.FILTER_REJECT;
-        if (parent.closest('[hidden], [aria-hidden="true"]')) return NodeFilter.FILTER_REJECT;
-        return node.nodeValue && node.nodeValue.trim().length > 0 ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
-      }
-    });
-    const needle = query.toLowerCase();
-    let node;
-    while ((node = walker.nextNode()) && matches.length < MAX_MATCHES) {
-      const text = node.nodeValue.toLowerCase();
-      let from = 0;
-      while (matches.length < MAX_MATCHES) {
-        const at = text.indexOf(needle, from);
-        if (at < 0) break;
-        matches.push({ node, start: at, end: at + needle.length });
-        from = at + Math.max(1, needle.length);
-      }
-    }
-  }
-  if (matches.length === 0) {
-    clearSelection();
-    state.query = query;
-    state.index = -1;
-    return JSON.stringify({ count: 0, index: 0, url, title });
-  }
-  let index = 0;
-  const sameQuery = state.query === query && state.index >= 0 && state.index < matches.length;
-  if (sameQuery && step === 'next') index = (state.index + 1) % matches.length;
-  else if (sameQuery && step === 'prev') index = (state.index - 1 + matches.length) % matches.length;
-  else if (step === 'prev') index = matches.length - 1;
-  state.query = query;
-  state.index = index;
-  const match = matches[index];
-  try {
-    const range = document.createRange();
-    range.setStart(match.node, match.start);
-    range.setEnd(match.node, match.end);
-    const sel = window.getSelection();
-    if (sel) { sel.removeAllRanges(); sel.addRange(range); }
-    const parent = match.node.parentElement;
-    if (parent) parent.scrollIntoView({ block: 'center', inline: 'nearest' });
-  } catch (_) {}
-  return JSON.stringify({ count: matches.length, index: index + 1, url, title });
-})()"#;
-
-/// T53: drop the find cursor and the current page selection (closing the find
-/// bar, switching tabs, navigating). Safe if the page never had a find.
-const CLEAR_BROWSER_FIND_SCRIPT: &str = r#"(() => {
-  try { const state = window.__truongcodeFind; if (state) { state.query = ''; state.index = -1; } } catch (_) {}
-  try { const sel = window.getSelection(); if (sel) sel.removeAllRanges(); } catch (_) {}
-  return 'ok';
-})()"#;
 
 /// T53: read the current page text selection + page identity for quoting.
 const READ_SELECTION_SCRIPT: &str = r#"(() => {
@@ -4402,7 +4262,7 @@ mod tests {
         // No page: clean NO_PAGE errors, never a panic.
         assert_eq!(
             manager
-                .find_in_page("hello", None)
+                .find_in_page("hello", None, None)
                 .await
                 .expect_err("no page"),
             NO_PAGE_ERROR
@@ -4416,7 +4276,7 @@ mod tests {
             NO_PAGE_ERROR
         );
         // Clear helpers are no-ops without a page.
-        manager.clear_find().await.expect("clear find no page");
+        manager.clear_find(None).expect("clear find no page");
         manager
             .clear_selection()
             .await
@@ -4425,19 +4285,19 @@ mod tests {
         // Input validation precedes the page lookup.
         assert_eq!(
             manager
-                .find_in_page("   ", None)
+                .find_in_page("   ", None, None)
                 .await
                 .expect_err("empty query"),
             "Enter text to find."
         );
         let too_long = "x".repeat(MAX_FIND_QUERY_CHARS + 1);
         assert!(manager
-            .find_in_page(&too_long, None)
+            .find_in_page(&too_long, None, None)
             .await
             .expect_err("long query")
             .contains("Search text is too long"));
         assert!(manager
-            .find_in_page("hello", Some("sideways"))
+            .find_in_page("hello", Some("sideways"), None)
             .await
             .expect_err("bad step")
             .contains("Unknown find step"));
@@ -4450,7 +4310,7 @@ mod tests {
         manager.open_tab(None).expect("blank tab");
         for error in [
             manager
-                .find_in_page("hello", Some("new"))
+                .find_in_page("hello", Some("new"), None)
                 .await
                 .expect_err("blank find"),
             manager.zoom("in").expect_err("blank zoom"),
@@ -4458,7 +4318,7 @@ mod tests {
         ] {
             assert_eq!(error, NO_PAGE_ERROR);
         }
-        manager.clear_find().await.expect("clear find blank");
+        manager.clear_find(None).expect("clear find blank");
         manager
             .clear_selection()
             .await
@@ -4486,7 +4346,7 @@ mod tests {
         // The find scripts embed page-derived values only as JSON/quoted data.
         let query_json = serde_json::to_string("'); alert(1); //").expect("json");
         assert_eq!(query_json, "\"'); alert(1); //\"");
-        let script = FIND_IN_PAGE_SCRIPT
+        let script = find::FIND_IN_PAGE_SCRIPT
             .replace("__QUERY__", &query_json)
             .replace("__STEP__", "\"new\"");
         assert!(script.contains(&query_json));
@@ -4513,6 +4373,7 @@ mod tests {
         assert_eq!(selection["url"], "https://example.com/a");
         // T53 result types serialize with the frontend's snake_case keys.
         let result = BrowserFindResult {
+            limited: true,
             count: 7,
             index: 2,
             url: "https://example.com/".to_owned(),
@@ -4521,6 +4382,7 @@ mod tests {
         let value = serde_json::to_value(&result).expect("serialize find result");
         assert_eq!(value["count"], 7);
         assert_eq!(value["index"], 2);
+        assert_eq!(value["limited"], true);
         let selection = BrowserSelection {
             text: "hello".to_owned(),
             url: "https://example.com/".to_owned(),

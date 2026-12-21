@@ -32,6 +32,7 @@ pub(super) struct Surface {
     size: Option<Size>,
     last: Option<String>,
     primary: bool,
+    clear_epoch: Option<u64>,
     review: bool,
     editing: bool,
 }
@@ -64,6 +65,7 @@ impl Surface {
             size: None,
             last: None,
             primary: false,
+            clear_epoch: None,
             review: false,
             editing: false,
         })
@@ -92,6 +94,22 @@ impl Surface {
             || state.overlay.is_modal()
         {
             return false;
+        }
+        // Ctrl+L belongs to the normal terminal only while its footer
+        // is actually on screen. Ctrl+R still opens the session list.
+        if key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('l' | 'L'))
+            && self.primary
+            && self.last.is_some()
+            && self.size.is_some_and(|size| self.eligible(state, size))
+        {
+            if key.kind == KeyEventKind::Press {
+                state.clear_variant_request();
+                state.reset_interrupt();
+                state.suppress_repeat = true;
+                self.clear_epoch = Some(state.transcript_epoch);
+            }
+            return true;
         }
         // Deleting the last character is still editing. Keep the protected
         // composer and its caret on screen until the user submits, cancels
@@ -181,6 +199,7 @@ impl Surface {
     }
 
     pub(super) fn fullscreen(&mut self, terminal: &mut TuiTerminal) -> io::Result<()> {
+        self.clear_epoch = None;
         if self.primary {
             self.preview = footer::Preview::default();
             self.last = None;
@@ -248,12 +267,18 @@ impl Surface {
                 .append(state, n, usize::from(size.width), &protect)
         });
         let frame = self.preview.draw(state, size.width, settled, &protect);
-        if saved.is_empty() && !self.resized(size) && self.last.as_ref() == Some(&frame) {
+        let clear = self.clear_epoch.take() == Some(state.transcript_epoch)
+            && self.primary
+            && !self.resized(size);
+        if !clear && saved.is_empty() && !self.resized(size) && self.last.as_ref() == Some(&frame) {
             return Ok(());
         }
         // One contiguous write prevents another worker's output and escape
         // sequences from splitting the erase/append/cursor-restore sequence.
-        let text = [inline::ERASE, &saved, &frame].concat();
+        // On a clear, erase from home instead of the old footer row.
+        // Never purge the terminal's saved lines or rewind history.
+        let home = if clear { "\x1b[H" } else { "" };
+        let text = [home, inline::ERASE, &saved, &frame].concat();
         output.write_all(text.as_bytes())?;
         output.flush()?;
         self.last = Some(frame);

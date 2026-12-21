@@ -54,6 +54,36 @@ fn routes(catalog: &ModelCatalog) -> BTreeMap<String, Option<usize>> {
 }
 
 impl CatalogModels {
+    /// Return only routes which can be selected both now and when the
+    /// session is reopened. Session storage persists the unqualified ID.
+    pub(super) fn chat_routes(&self) -> Vec<(String, &ModelSpec)> {
+        let mut counts = BTreeMap::new();
+        for model in &self.catalog.models {
+            *counts.entry(&model.id).or_insert(0usize) += 1;
+        }
+        let primary_available = self
+            .catalog
+            .provider(&self.main.0)
+            .is_some_and(|p| self.auth.has_api_key(p).unwrap_or(false));
+        self.models()
+            .into_iter()
+            .filter_map(|reference| {
+                let index = self.routes.get(&reference).copied().flatten()?;
+                let model = &self.catalog.models[index];
+                ((primary_available || model.provider != self.main.0)
+                    && counts.get(&model.id) == Some(&1)
+                    && self
+                        .catalog
+                        .providers
+                        .iter()
+                        .filter(|p| p.id == model.provider)
+                        .count()
+                        == 1)
+                    .then_some((reference, model))
+            })
+            .collect()
+    }
+
     pub(super) fn new(
         runtime: &Runtime,
         parent: &AgentRunnerConfig,

@@ -1,9 +1,10 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Search, X } from 'lucide-react';
 import type { WorkspaceFileContent } from '../contract';
 import { splitFileLines } from '../lib/files';
 import { searchFile, type FileFindPosition } from '../lib/fileSearch';
 import { indexMarkdown, type MarkdownIndex } from '../lib/markdownFind';
+import { officePosition, type OfficeIndex } from '../lib/officeFind';
 import { stepFindIndex } from '../lib/find';
 import {
   ariaKeyshortcuts, detectMacPlatform, effectiveKeymap, fixedShortcutLabel, formatChord,
@@ -14,8 +15,10 @@ import type { FileTabControls } from './FileTabsBar';
 type Preview = () => HTMLElement | null;
 
 /** One document view owns its query. Source searches original lines.
- * Preview searches the visible Markdown tree, never the underlying syntax. */
-export function useFileFind(file: WorkspaceFileContent | null, tabs?: FileTabControls, preview?: Preview) {
+ * Preview searches the rendered Markdown tree or decoded Office text. */
+export function useFileFind(
+  file: WorkspaceFileContent | null, tabs?: FileTabControls, preview?: Preview, office?: OfficeIndex | null,
+) {
   const isMac = tabs?.isMac ?? detectMacPlatform();
   const bindings = useMemo(() => effectiveKeymap(tabs?.overrides ?? {}, isMac), [tabs?.overrides, isMac]);
   const shortcut = bindings.bindings.findInSession;
@@ -31,7 +34,7 @@ export function useFileFind(file: WorkspaceFileContent | null, tabs?: FileTabCon
   const latest = useRef(preview);
   latest.current = preview;
   const [snapshot, setSnapshot] = useState<{ owner: typeof owner; index: MarkdownIndex } | null>(null);
-  const indexing = owner && query ? owner : null;
+  const indexing = owner && !office && query ? owner : null;
   useLayoutEffect(() => {
     const body = indexing && latest.current?.()?.querySelector<HTMLElement>('.md-body');
     if (!body) {
@@ -56,7 +59,7 @@ export function useFileFind(file: WorkspaceFileContent | null, tabs?: FileTabCon
     return () => observer.disconnect();
   }, [indexing]);
   const index = owner && snapshot?.owner === owner ? snapshot.index : null;
-  const lines = index?.lines;
+  const lines = office?.lines ?? index?.lines;
   const content = file?.content;
   const hits = useMemo(() => {
     if (!query) return null;
@@ -67,6 +70,9 @@ export function useFileFind(file: WorkspaceFileContent | null, tabs?: FileTabCon
   const current = cursor?.hits === hits ? cursor.current : 0;
   const position = useMemo(() => hits?.count ? { hits, current } : null, [hits, current]);
   const markdown = useMemo(() => index && position ? { index, ...position } : null, [index, position]);
+
+  const officeMatch = useMemo(() => office && position ? officePosition(office, position) : null, [office, position]);
+  const dismiss = useCallback(() => setSearch(null), []);
 
   function focusInput(select = false) {
     const region = latest.current?.();
@@ -125,7 +131,8 @@ export function useFileFind(file: WorkspaceFileContent | null, tabs?: FileTabCon
       saved.root.ownerDocument.activeElement?.closest('.file-find-bar');
     setSearch(null);
     const anchor = restore.current;
-    (anchor?.isConnected ? anchor : trigger.current)?.focus({ preventScroll: true });
+    const target = anchor?.isConnected ? anchor : office ? preview?.()?.querySelector<HTMLElement>('.office-content') : null;
+    (target ?? trigger.current)?.focus({ preventScroll: true });
     // WebKit and Chromium can also collapse the document selection while
     // typing in a search input. Restore it only on an explicit close and
     // only if interaction never moved back into the document.
@@ -146,8 +153,9 @@ export function useFileFind(file: WorkspaceFileContent | null, tabs?: FileTabCon
   // editable tab shortcuts. A second Escape may close the viewer normally.
   function handleKey(event: KeyboardEvent) {
     if (!file) return false;
-    if (resolveKeymapAction(event, bindings) === 'findInSession') focus();
-    else if (!open) return false;
+    const start = resolveKeymapAction(event, bindings) === 'findInSession';
+    if ((!start && !open) || (preview && !preview())) return false;
+    if (start) focus();
     else if (event.key === 'Escape') close();
     else if (matchesFixedFindNext(event, isMac)) step(1);
     else if (matchesFixedFindPrevious(event, isMac)) step(-1);
@@ -158,11 +166,12 @@ export function useFileFind(file: WorkspaceFileContent | null, tabs?: FileTabCon
   }
   return {
     available: !!file, rendered, trigger, open, input, isMac, query, current, position, handleKey, close, step,
-    total: hits?.count ?? 0, markdown, partial: !!index?.partial,
+    total: hits?.count ?? 0, markdown, officeMatch, dismiss, partial: !!index?.partial || !!office?.preview.truncated,
     shortcut: shortcut[0] ? formatChord(shortcut[0], isMac) : '',
     ariaShortcut: ariaKeyshortcuts(shortcut, isMac),
     toggle: open ? close : focus,
     change(query: string) {
+      if (preview && !preview()) return;
       setSearch((previous) => previous && { ...previous, query });
       setCursor(null);
     },
@@ -201,8 +210,9 @@ export function FileFindBar({ find }: { find: FileFind }) {
           find.step(event.shiftKey ? -1 : 1);
         }} />
       <span className={'find-status' + (query && !total ? ' is-empty' : '')}
-        role="status" aria-live="polite" aria-atomic="true">
+        role="status" aria-live="polite" aria-atomic="true" title={find.officeMatch?.label}>
         {!query ? 'Type to search' : total ? (current + 1) + ' of ' + total : 'No matches'}
+        {find.officeMatch && <span className="sr-only">, {find.officeMatch.label}</span>}
         {query && find.partial && <span title="Search covers only the first part of this preview"
           aria-label="Search covers only the first part of this preview"> · partial</span>}
       </span>

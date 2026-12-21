@@ -8,8 +8,8 @@ use opencode_core::tool::Tool;
 use opencode_integrations::config::LoadedConfig;
 use opencode_tools::classify::ClassifyTool;
 
-const PROVIDER: &str = "openai";
-const DECISION_MODEL: &str = "gpt-6-luna";
+pub(super) const PROVIDER: &str = "openai";
+pub(super) const DECISION_MODEL: &str = "gpt-6-luna";
 
 pub(super) fn tool(loaded: &LoadedConfig, active: &ModelSpec) -> Option<Arc<dyn Tool>> {
     resolve(

@@ -1,7 +1,10 @@
-import { memo, useLayoutEffect, useRef, useState } from 'react';
-import type { KeyboardEvent, ReactNode } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent, ReactNode, RefObject } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import type { OfficeBlock, OfficePreview } from '../contract';
+import type { FindOverlayRect } from '../lib/findDom';
+import type { OfficeFindPosition } from '../lib/officeFind';
+import { officeLayout } from '../lib/officeFindLayout';
 import { columnLabel } from '../lib/officePreview';
 
 // WebKit can focus overflow regions without applying native arrow scrolling.
@@ -31,7 +34,7 @@ function pan(event: KeyboardEvent<HTMLDivElement>) {
 function Table({ rows, sheet }: { rows: string[][]; sheet?: string }) {
   const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
   return (
-    <table aria-label={sheet ?? 'Document table'} className="office-table">
+    <table data-office-block aria-label={sheet ?? 'Document table'} className="office-table">
       {sheet && (
         <thead><tr>
           <th scope="col" aria-label="Row number" />
@@ -60,7 +63,7 @@ function blocksFor(blocks: OfficeBlock[], sheet?: string) {
   }
   for (const [index, block] of blocks.entries()) {
     if (block.kind === 'bullet') {
-      bullets.push(<li key={index} dir="auto"
+      bullets.push(<li data-office-block key={index} dir="auto"
         style={{ marginInlineStart: `min(${block.level * 1.25}em, 40%)` }}>{block.text}</li>);
       continue;
     }
@@ -73,9 +76,9 @@ function blocksFor(blocks: OfficeBlock[], sheet?: string) {
       ));
     } else if (block.kind === 'heading') {
       const Heading = (['h1', 'h2', 'h3', 'h4', 'h5', 'h6'] as const)[block.level - 1]!;
-      items.push(<Heading key={index} dir="auto">{block.text}</Heading>);
+      items.push(<Heading data-office-block key={index} dir="auto">{block.text}</Heading>);
     } else {
-      items.push(<p key={index} dir="auto">{block.text}</p>);
+      items.push(<p data-office-block key={index} dir="auto">{block.text}</p>);
     }
   }
   flushBullets();
@@ -84,12 +87,18 @@ function blocksFor(blocks: OfficeBlock[], sheet?: string) {
 
 // Only the current section is mounted. A same-file refresh follows the
 // selected sheet by name even if the workbook reordered it.
-export const OfficeReader = memo(function OfficeReader({ preview }: { preview: OfficePreview }) {
+export const OfficeReader = memo(function OfficeReader({ preview, find, dismiss }: {
+  preview: OfficePreview;
+  find: OfficeFindPosition | null;
+  dismiss: () => void;
+}) {
   const { kind, sections, truncated } = preview;
+  const content = useRef<HTMLDivElement>(null);
+  const match = find?.index.preview === preview ? find : null;
   const select = useRef<HTMLSelectElement>(null);
   const [selection, setSelection] = useState({ index: 0, name: sections[0]!.name });
-  const index = sections[selection.index]?.name === selection.name
-    ? selection.index : Math.max(0, sections.findIndex(({ name }) => name === selection.name));
+  const index = match?.location.section ?? (sections[selection.index]?.name === selection.name
+    ? selection.index : Math.max(0, sections.findIndex(({ name }) => name === selection.name)));
   const section = sections[index]!;
   useLayoutEffect(() => {
     if (index !== selection.index || section.name !== selection.name) {
@@ -98,10 +107,17 @@ export const OfficeReader = memo(function OfficeReader({ preview }: { preview: O
   }, [index, section.name, selection]);
 
   const sheet = kind === 'spreadsheet';
+  // Keep the mounted cells and their text nodes intact as the query changes.
+  const contents = useMemo(() => section.blocks.length === 0 ? (
+    <p className="office-empty">{sheet ? 'No saved values on this sheet.' : 'No text on this slide.'}</p>
+  ) : sheet ? blocksFor(section.blocks, section.name) : (
+    <article className="office-prose">{blocksFor(section.blocks)}</article>
+  ), [section, sheet]);
   const label = sheet ? 'sheet' : 'slide';
   const choose = (next: number) => {
     const target = sections[next];
     if (!target) return;
+    dismiss();
     setSelection({ index: next, name: target.name });
     // Keep keyboard focus inside the viewer as the boundary button disables.
     if (next === 0 || next === sections.length - 1) select.current?.focus({ preventScroll: true });
@@ -133,13 +149,46 @@ export const OfficeReader = memo(function OfficeReader({ preview }: { preview: O
         <span>{sheet ? 'Saved values only. Formulas are not recalculated.' :
           'Text preview only. Images and layout are omitted.'}</span>
       </div>
-      <div key={index + section.name} className="office-content" onKeyDown={pan} tabIndex={0} role="region" aria-label={section.name}>
-        {section.blocks.length === 0 ? (
-          <p className="office-empty">{sheet ? 'No saved values on this sheet.' : 'No text on this slide.'}</p>
-        ) : sheet ? blocksFor(section.blocks, section.name) : (
-          <article className="office-prose">{blocksFor(section.blocks)}</article>
-        )}
+      <div ref={content} key={index + ':' + section.name} className="office-content"
+        onKeyDown={pan} tabIndex={0} role="region" aria-label={section.name}>
+        {contents}
       </div>
+      {match && <OfficeHighlights content={content} find={match} />}
     </div>
   );
 });
+
+function OfficeHighlights({ content, find }: {
+  content: RefObject<HTMLDivElement | null>;
+  find: OfficeFindPosition;
+}) {
+  const [rects, setRects] = useState<FindOverlayRect[]>([]);
+  useLayoutEffect(() => {
+    const viewport = content.current;
+    if (!viewport) return;
+    const layout = officeLayout(viewport, find);
+    setRects(layout(true));
+    let frame = 0;
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (content.current === viewport) setRects(layout(false));
+      });
+    };
+    viewport.addEventListener('scroll', schedule, true);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
+    observer?.observe(viewport);
+    if (viewport.firstElementChild) observer?.observe(viewport.firstElementChild);
+    return () => {
+      viewport.removeEventListener('scroll', schedule, true);
+      if (frame) cancelAnimationFrame(frame);
+      observer?.disconnect();
+    };
+  }, [content, find]);
+  return <div className="file-find-highlights" aria-hidden="true">
+    {rects.map(({ index, left, top, width, height }, fragment) => (
+      <span key={fragment} className={'find-match' + (find.current === index ? ' is-current' : '')}
+        data-file-match={index} style={{ left, top, width, height }} />
+    ))}
+  </div>;
+}

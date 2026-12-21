@@ -4885,6 +4885,32 @@ async fn browser_find_zoom_selection_ipc_validates_inputs_and_fails_cleanly_with
             "{command}: {error}"
         );
     }
+    let owner = json!({
+        "page": {"tab_id": "retired", "navigation": 3, "url": "https://example.invalid/"},
+        "sequence": 10,
+        "request": 1,
+        "anchor": 0
+    });
+    assert_eq!(
+        invoke_ipc(
+            &webview,
+            "browser_find",
+            json!({"query":"owner","owner":owner})
+        )
+        .expect_err("an owner cannot create a page"),
+        json!(crate::browser::NO_PAGE_ERROR),
+    );
+    invoke_ipc(&webview, "browser_find_clear", json!({"owner":owner}))
+        .expect("a missing owner is harmless");
+    for command in ["browser_find", "browser_find_clear"] {
+        invoke_ipc(
+            &webview,
+            command,
+            json!({"query":"owner","owner":{"request":1}}),
+        )
+        .expect_err("a partial owner must not default to the active page");
+    }
+
     // Clearing is an idempotent no-op without a page.
     invoke_ipc(&webview, "browser_find_clear", json!({})).expect("clear find no page");
     invoke_ipc(&webview, "browser_clear_selection", json!({})).expect("clear selection no page");

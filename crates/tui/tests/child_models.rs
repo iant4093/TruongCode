@@ -1105,3 +1105,188 @@ async fn a_provider_filter_can_never_select_launch_or_redirect_a_worker() {
     parent.shutdown().await;
     child.shutdown().await;
 }
+
+#[tokio::test]
+async fn primary_model_lookup_paginates_usable_routes_without_spawning_or_disclosing_credentials() {
+    let temp = TempDir::new().unwrap();
+    let parent = server(
+        temp.path(),
+        "main.jsonl",
+        &[
+            call("a", "models", json!({"limit":2})),
+            call(
+                "b",
+                "models",
+                json!({"provider":"oTHER","query":"lOcAL oThEr"}),
+            ),
+            call(
+                "c",
+                "models",
+                json!({"provider":"other","offset":1,"limit":1}),
+            ),
+            call("d", "models", json!({"type":"decision"})),
+            call("e", "models", json!({"provider":"missing"})),
+            answer("parent done"),
+        ],
+    )
+    .await;
+    let other = server(temp.path(), "other.jsonl", &[answer("not called")]).await;
+    let runtime = runtime(temp.path(), parent.base_url(), other.base_url()).await;
+    run(&runtime).await;
+    assert_eq!(other.request_count(), 0);
+    assert_eq!(runtime.repository.list_sessions().unwrap().len(), 1);
+    let requests = parent.recorded_requests();
+    assert_eq!(requests.len(), 6);
+    let last = requests.last().unwrap().json();
+    let function = wire_tool(&last, "models").unwrap();
+    assert_eq!(
+        function["parameters"]["properties"]["limit"]["maximum"],
+        100
+    );
+    let pages = last["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| {
+            let body = m["content"].as_str().unwrap();
+            for hidden in [
+                "test-only-main",
+                "test-only-other",
+                "TRUONGCODE_T162",
+                "offline",
+                "http://",
+                "api_key",
+            ] {
+                assert!(!body.contains(hidden), "{hidden}");
+            }
+            serde_json::from_str::<Value>(body).unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(pages.len(), 5);
+    assert_eq!(pages[0]["total"], 6);
+    assert_eq!(pages[0]["next"], 2);
+    assert_eq!(pages[0]["providers"][0]["id"], "main");
+    let first = &pages[0]["providers"][0]["models"][0];
+    assert_eq!(first["id"], "main/base");
+    assert_eq!(first["cost"], json!({"input":1.25,"output":5.5}));
+    // "other/local" is a literal ID at the main provider. Only "local"
+    // actually selects the requested model on the other provider.
+    assert_eq!(pages[1]["total"], 1);
+    assert_eq!(pages[1]["providers"][0]["id"], "other");
+    assert_eq!(pages[1]["providers"][0]["models"][0]["id"], "local");
+    assert_eq!(
+        pages[2]["providers"][0]["models"][0]["id"],
+        "other/vendor/family"
+    );
+    assert_eq!(pages[2]["next"], 2);
+    for empty in &pages[3..] {
+        assert_eq!(*empty, json!({"providers":[],"total":0,"next":null}));
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn model_lookup_obeys_primary_tool_lists_and_models_denials() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("project");
+    let agents = workspace.join(".opencode/agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("reader.md"),
+        "---\nmode: primary\ntools: read\n---\nRead",
+    )
+    .unwrap();
+    std::fs::write(
+        agents.join("locked.md"),
+        "---\nmode: primary\ntools: models\npermission:\n  subagent: deny\n---\nInspect",
+    )
+    .unwrap();
+    let parent = server(
+        temp.path(),
+        "main.jsonl",
+        &[
+            call("a", "models", json!({"query":"family"})),
+            answer("parent done"),
+        ],
+    )
+    .await;
+    let other = server(temp.path(), "other.jsonl", &[answer("not called")]).await;
+    let runtime = runtime(temp.path(), parent.base_url(), other.base_url()).await;
+    let session = runtime
+        .repository
+        .create_session(&NewSession::new(&runtime.workspace_key, "base").with_title("test"))
+        .unwrap();
+    let reader = runtime.runner_for_agent(&session, Some("reader"));
+    assert!(reader.config().tools.iter().all(|t| t.name() != "models"));
+    let locked = runtime.runner_for_agent(&session, Some("locked"));
+    assert_eq!(
+        locked
+            .config()
+            .tools
+            .iter()
+            .map(|t| t.name())
+            .collect::<Vec<_>>(),
+        ["models"]
+    );
+    locked.run_turn("inspect").await.unwrap();
+    let requests = parent.recorded_requests();
+    let body = requests.last().unwrap().json();
+    let response = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(response.to_lowercase().contains("denied"));
+    assert!(!response.contains("vendor/family"));
+    assert_eq!(other.request_count(), 0);
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn model_directory_rechecks_keys_and_stays_out_of_delegated_requests() {
+    let temp = TempDir::new().unwrap();
+    let parent = server(
+        temp.path(),
+        "main.jsonl",
+        &[
+            call("a", "models", json!({"query":"main"})),
+            delegate(
+                "inspect",
+                json!({"model":"vendor/family","prompt":"inspect"}),
+            ),
+            answer("parent done"),
+        ],
+    )
+    .await;
+    let other = server(temp.path(), "other.jsonl", &[answer("done")]).await;
+    let runtime = runtime(temp.path(), parent.base_url(), other.base_url()).await;
+    let session = runtime
+        .repository
+        .create_session(&NewSession::new(&runtime.workspace_key, "base").with_title("test"))
+        .unwrap();
+    let runner = runtime.runner_for(&session);
+    assert!(runtime.loaded.auth_store().remove_api_key("main").unwrap());
+    let result = runner.run_turn("inspect").await.unwrap();
+    assert_eq!(result.final_text.as_deref(), Some("parent done"));
+    let requests = parent.recorded_requests();
+    let body = requests.last().unwrap().json();
+    let response = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(response).unwrap(),
+        json!({"total":0,"next":null,"providers":[]})
+    );
+    assert_eq!(other.request_count(), 1);
+    assert!(wire_tool(&other.recorded_requests()[0].json(), "models").is_none());
+    runtime.shutdown().await;
+}

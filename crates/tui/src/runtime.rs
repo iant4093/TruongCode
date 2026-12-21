@@ -122,6 +122,7 @@ mod child_models;
 mod decisions;
 mod history;
 pub(crate) mod model_choice;
+mod model_directory;
 pub use model_choice::NewChatModel;
 mod outputs;
 pub mod user_shell;
@@ -1129,20 +1130,22 @@ impl Runtime {
         // model. Resolution is per call, so rotations apply immediately. The
         // wrap is transparent: names, definitions, permissions, read-only
         // flags and affected paths are delegated unchanged.
-        match &self.env_secret_provider {
-            Some(provider) => tools
-                .into_iter()
-                .map(|tool| {
-                    let repo = self.repository.clone();
-                    let redacted = RedactingTool::new(tool, Arc::clone(provider))
-                        .with_output_handler(Arc::new(move |ctx, output| {
-                            outputs::cache(&repo, ctx, output)
-                        }));
-                    Arc::new(redacted) as Arc<dyn Tool>
-                })
-                .collect(),
-            None => tools,
-        }
+        tools
+            .into_iter()
+            .map(|tool| self.redacted_tool(tool))
+            .collect()
+    }
+
+    fn redacted_tool(&self, tool: Arc<dyn Tool>) -> Arc<dyn Tool> {
+        let Some(provider) = &self.env_secret_provider else {
+            return tool;
+        };
+        let repo = self.repository.clone();
+        Arc::new(
+            RedactingTool::new(tool, Arc::clone(provider)).with_output_handler(Arc::new(
+                move |ctx, output| outputs::cache(&repo, ctx, output),
+            )),
+        )
     }
 
     /// Publish the `SessionCreated` event for an already-persisted session
@@ -1668,11 +1671,27 @@ impl Runtime {
             config = config.with_title_model(Arc::clone(provider), model.clone());
         }
         let cwd_repository = self.repository.clone();
-        let models = child_models::CatalogModels::new(self, &config, mcp_section);
+        let models = Arc::new(child_models::CatalogModels::new(self, &config, mcp_section));
+        // Use the same exact routes as delegation, but advertise paid
+        // decisions only if this primary actually has the classify tool.
+        if root_mode.is_some()
+            && !config
+                .tools
+                .iter()
+                .any(|t| t.name() == model_directory::NAME)
+        {
+            let classify = config.tools.iter().any(|t| t.name() == "classify");
+            let lookup = model_directory::tool(Arc::clone(&models), classify);
+            if primary.is_none_or(|p| {
+                !filter_primary_tools(std::slice::from_ref(&lookup), &p.definition.tools).is_empty()
+            }) {
+                config.tools.push(self.redacted_tool(lookup));
+            }
+        }
         AgentRunner::new_with_child_options(
             config,
             Arc::new(self.repository.clone()),
-            Arc::new(models),
+            models,
             || Arc::new(InMemoryFileTracker::new()),
         )
         .with_primary_effort(reasoning_effort)

@@ -4302,6 +4302,7 @@ export function closeAllBrowserTabs(): Promise<BrowserState> {
 /** T53: result of an in-page find pass (count + 1-based current index). */
 export interface BrowserFindResult {
   count: number;
+  limited: boolean;
   /** 1-based index of the highlighted match; 0 when `count === 0`. */
   index: number;
   url: string;
@@ -4318,19 +4319,23 @@ export interface BrowserSelection {
 export type BrowserFindStep = 'new' | 'next' | 'prev';
 export type BrowserZoomAction = 'in' | 'out' | 'reset';
 
-/**
- * T53: search the active tab's visible page text. `step: 'new'` starts at the
- * first match (and resets the cursor); `next`/`prev` move with wrap-around.
- * The current match is highlighted with a native selection + scrolled into
- * view; no DOM markup is added.
- */
-export function browserFind(query: string, step: BrowserFindStep = 'new'): Promise<BrowserFindResult> {
-  return invoke<BrowserFindResult>('browser_find', { query, step });
+export interface BrowserFindRequest {
+  page: BrowserSelectionPage;
+  sequence: number;
+  request: number;
+  /** Last confirmed ordinal in this exact search, or 0 for a fresh pass. */
+  anchor: number;
 }
 
-/** T53: clear the in-page find highlight/selection and find cursor. */
-export function clearBrowserFind(): Promise<void> {
-  return invoke<void>('browser_find_clear');
+export function browserFind(
+  query: string, step: BrowserFindStep, owner: BrowserFindRequest,
+): Promise<BrowserFindResult> {
+  return invoke<BrowserFindResult>('browser_find', { query, step, owner });
+}
+
+/** Removes only this pass's highlight, preserving ordinary text selections. */
+export function clearBrowserFind(owner: BrowserFindRequest): Promise<void> {
+  return invoke<void>('browser_find_clear', { owner });
 }
 
 /** T53: zoom the active tab's page natively (`in` / `out` / `reset`). */

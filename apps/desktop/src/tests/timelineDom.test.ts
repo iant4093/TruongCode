@@ -520,3 +520,68 @@ it('does not apply a Find return to a new thread after its own focus request has
   flush();
   expect(document.activeElement).toBe(document.body);
 });
+
+it('bounds an oversized folded prompt and finds an otherwise unmounted session chip and last line', async () => {
+  const text = lines(4600) + '\n@session:' + SESSION_ID + '\nfind-at-the-end';
+  await mount({ foldUserMessages: true }, { text });
+  const body = get('.turn-bubble-text');
+  expect(body.textContent).toBe(lines(12));
+  expect(get('.turn-session-link')).toBeNull();
+  await key('f', { code: 'KeyF', ctrlKey: true });
+  await type('.find-input', 'find-at-the-end');
+  expect(get('[data-find-status]').textContent).toBe('1 of 1');
+  expect(get('.turn-session-link').dataset.sessionId).toBe(SESSION_ID);
+  await key('Escape', {});
+  expect(get('.turn-session-link')).toBeNull();
+  expect(body.textContent).toBe(lines(12));
+  await click('.turn-fold-toggle');
+  expect(body.textContent).toContain('find-at-the-end');
+  expect(get('.turn-session-link').dataset.sessionId).toBe(SESSION_ID);
+});
+
+it('preserves the complete plain message on context-menu Select all without expanding on mount', async () => {
+  const text = lines(3800) + '\ncomplete text';
+  await mount({ foldUserMessages: true }, { text });
+  const body = get('.turn-bubble-text');
+  expect(body.textContent).toBe(lines(12));
+  await act(async () => {
+    body.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 12, clientY: 12, cancelable: true }));
+  });
+  const select = document.querySelector<HTMLElement>('[data-menu-item="select-all"]')!;
+  expect(select).toBeTruthy();
+  await act(async () => select.click());
+  expect(body.textContent).toBe(text);
+  expect(get('.turn-fold-toggle').getAttribute('aria-expanded')).toBe('true');
+  expect(window.getSelection()?.toString()).toBe(text);
+  const selected = window.getSelection()!.getRangeAt(0);
+  expect(selected.startContainer).toBeInstanceOf(Text);
+  expect(selected.endContainer).toBeInstanceOf(Text);
+  expect(selected.endOffset).toBe((selected.endContainer as Text).length);
+  window.getSelection()?.removeAllRanges();
+});
+
+it('keeps expanded plain text selectable across containment boundaries and finds hidden chunks', async () => {
+  const text = lines(4300) + '\nfinal-needle';
+  await mount({ foldUserMessages: false }, { text });
+  const body = get('.turn-bubble-text');
+  const chunks = body.querySelectorAll<HTMLElement>('.prompt-chunk');
+  expect(chunks.length).toBeGreaterThan(1);
+  expect(body.textContent).toBe(text);
+  expect(get('.turn-fold-toggle')).toBeNull();
+  const range = document.createRange();
+  range.setStart(chunks[0]!.firstChild!, chunks[0]!.textContent!.length - 8);
+  range.setEnd(chunks[1]!.firstChild!, 11);
+  const selected = window.getSelection()!;
+  selected.removeAllRanges();
+  selected.addRange(range);
+  expect(resolveQuoteSelection()).toMatchObject({
+    role: 'user', text: range.toString().trim(), messageId: 'question',
+  });
+  selected.removeAllRanges();
+  await key('f', { code: 'KeyF', ctrlKey: true });
+  await type('.find-input', 'final-needle');
+  expect(get('[data-find-status]').textContent).toBe('1 of 1');
+  expect(body.textContent).toBe(text);
+  await key('Escape', {});
+  expect(get('.prompt-chunk')).toBeTruthy();
+});

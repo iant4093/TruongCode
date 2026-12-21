@@ -307,13 +307,23 @@ export function findCodeBlockText(target: EventTarget | null): string {
 }
 
 /** Select a DOM element's text contents (used by message Select all). */
-export function selectElementText(el: Element): boolean {
+export function selectElementText(el: Element, endpoints: 'contents' | 'text' = 'contents'): boolean {
   if (typeof window === 'undefined' || typeof window.getSelection !== 'function') return false;
   const selection = window.getSelection();
   if (!selection) return false;
   try {
     const range = document.createRange();
     range.selectNodeContents(el);
+    if (endpoints === 'text') {
+      // WebKit includes the newline after a block in a rendered selection
+      // even when Range.toString() ends at the last character of a prompt.
+      let first: Node = el;
+      let last: Node = el;
+      while (first.firstChild) first = first.firstChild;
+      while (last.lastChild) last = last.lastChild;
+      if (first instanceof Text) range.setStart(first, 0);
+      if (last instanceof Text) range.setEnd(last, last.length);
+    }
     selection.removeAllRanges();
     selection.addRange(range);
     return true;

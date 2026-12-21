@@ -1456,3 +1456,25 @@ async fn mini_pty_quiet_answers_once_without_hiding_permission_or_enabling_scrol
         server.shutdown().await;
     }
 }
+
+#[test]
+fn mini_pty_clear_visible_screen_restores_footer_without_replaying_history() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--replay-limit", "1"]);
+    term.wait("RECENT_REPLY");
+    term.wait("Ctrl+R sessions");
+    term.wait("Ctrl+L clear");
+    term.send(b"\x0c");
+    term.wait("\x1b[H\x1b[0m\r\x1b[J");
+    term.wait("Scrollback on");
+    term.wait("Ctrl+R sessions");
+    term.send(b"\x12");
+    term.wait(ENTER);
+    term.wait("sessions");
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert_eq!(public.matches("RECENT_REPLY").count(), 1);
+    assert!(!public.contains("\x1b[3J"));
+    assert_eq!(public.matches("\x1b[H\x1b[0m\r\x1b[J").count(), 1);
+}

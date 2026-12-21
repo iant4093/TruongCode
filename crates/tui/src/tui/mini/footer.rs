@@ -135,16 +135,21 @@ impl Preview {
             state.mode.as_str(),
             status
         );
+        const EDIT: &str = " > Type to edit   / commands   F1 help   Ctrl+L clear";
+        const SCROLLBACK: &str = " Scrollback on for the starting chat   Ctrl+R sessions";
+        const NOTICE: &str = " Notice available   F12 to review   Ctrl+R sessions";
+        let room = usize::from(width.saturating_sub(2));
         let action = if state.quit_armed {
             " Press Ctrl+C or Esc again to quit"
         } else if state.goal_active() {
             " Esc pauses   /goal for details"
         } else if state.busy {
             " Esc cancels   Type to edit a follow-up"
+        } else if room >= EDIT.len() {
+            EDIT
         } else {
-            " > Type to edit   / commands   F1 help"
+            " > Type to edit  F1 help  Ctrl+L clear"
         };
-        let room = usize::from(width.saturating_sub(2));
         let detail = if let Some(partial) = self.partial(state, protect) {
             format!(" | {}", tail(&partial, room.saturating_sub(3)))
         } else if state.busy {
@@ -167,9 +172,15 @@ impl Preview {
                 ..
             })
         ) {
-            " Notice available   F12 to review".to_owned()
+            if room >= NOTICE.len() {
+                NOTICE.to_owned()
+            } else {
+                " Notice available   Ctrl+R sessions".to_owned()
+            }
+        } else if room >= SCROLLBACK.len() {
+            SCROLLBACK.to_owned()
         } else {
-            " Scrollback on for the starting chat".to_owned()
+            " Scrollback on   Ctrl+R sessions".to_owned()
         };
         let (heading, keys) = if state.monochrome() {
             ("\x1b[1m", "\x1b[4m")

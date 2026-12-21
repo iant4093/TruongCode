@@ -16,8 +16,8 @@
 // is never run through Markdown at all — or a truncated final answer stays
 // plain/code. User text, reasoning, compaction summaries and tool output keep
 // their existing rendering (no diagrams).
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react';
+import { memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { MouseEvent as ReactMouseEvent, ReactNode, Ref } from 'react';
 import {
   Check,
   ChevronRight,
@@ -40,6 +40,7 @@ import { ImageLightbox, type PreviewImage } from './ImageLightbox';
 import { copyToClipboard } from '../lib/clipboard';
 import { estimateContextMenuHeight, messageMenuSections } from '../lib/contextMenu';
 import { composerFallback, findCodeBlockText, selectElementText } from '../lib/fieldEdit';
+import { oversizedPrompt, promptChunks, promptPreview } from '../lib/promptLayout';
 import { turnAnchorMessageId, turnAssistantAnchorMessageId } from '../lib/messageHistory';
 import {
   messageQuoteDraft,
@@ -135,14 +136,23 @@ function SessionChip({
  */
 function UserMessageText({
   text,
+  finding,
   sessionLinks,
   onOpenSessionLink,
 }: {
   text: string;
+  finding: boolean;
   sessionLinks: ReadonlyMap<string, SessionLinkTarget>;
   onOpenSessionLink: (sessionId: string) => void;
 }) {
-  const segments = useMemo(() => tokenizeSessionMentions(text), [text]);
+  const chunks = useMemo(() => finding ? null : promptChunks(text), [finding, text]);
+  const segments = useMemo(() => chunks ? [] : tokenizeSessionMentions(text), [text, chunks]);
+  if (chunks) {
+    return <>{chunks.map((chunk) => (
+      <span key={chunk.offset} className="prompt-chunk"
+        style={{ containIntrinsicBlockSize: 'auto ' + chunk.lines + 'lh' }}>{chunk.text}</span>
+    ))}</>;
+  }
   if (segments.every((segment) => segment.kind === 'text')) {
     return <>{text}</>;
   }
@@ -169,24 +179,36 @@ function UserMessageText({
   );
 }
 
-/** Keep the message in the DOM so copying, quoting and selecting it work even
- * when only eight lines are visible. Measure the unclipped inner element so
- * narrowing the workbench can fold a wrapped paragraph without a render loop. */
-function FoldablePrompt({ text, reveal, onResize, children }: {
+/** Keep ordinary prompts intact for selection. Render oversized folded
+ * prompts from a short prefix until expanded or searched. Whole-message
+ * actions always use the original request. */
+function FoldablePrompt({ text, reveal, onResize, children, selectAll }: {
+  selectAll: Ref<() => void>;
   text: string;
   reveal: boolean;
   onResize?: () => void;
-  children: ReactNode;
+  children: (visible: string) => ReactNode;
 }) {
   const id = useId();
   const body = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
-  const pending = useRef<{ previousTop?: number } | null>(null);
+  const pending = useRef<{ previousTop?: number; select?: boolean } | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [wrapped, setWrapped] = useState(false);
-  const long = useMemo(() => text.trimEnd().split(/\r\n?|\n/, 13).length > 12, [text]);
+  const long = useMemo(() => oversizedPrompt(text) || text.trimEnd().split(/\r\n?|\n/, 13).length > 12, [text]);
   const foldable = !reveal && (long || wrapped);
   const folded = foldable && !expanded;
+
+  // A context-menu Select all must never silently select just the preview.
+  useImperativeHandle(selectAll, () => () => {
+    if (!body.current?.isConnected) return;
+    if (folded && oversizedPrompt(text)) {
+      pending.current = { select: true };
+      setExpanded(true);
+    } else {
+      selectElementText(body.current, 'text');
+    }
+  }, [folded, text]);
 
   useLayoutEffect(() => {
     const node = body.current;
@@ -207,6 +229,7 @@ function FoldablePrompt({ text, reveal, onResize, children }: {
     const intent = pending.current;
     if (!intent) return;
     pending.current = null;
+    if (intent.select && !folded && body.current) selectElementText(body.current, 'text');
     // Closing a prompt from below should keep the toggle near the pointer.
     const button = toggle.current;
     const scroller = button?.closest<HTMLElement>('.workbench-scroll');
@@ -228,7 +251,7 @@ function FoldablePrompt({ text, reveal, onResize, children }: {
     <>
       <div id={id} className={`turn-bubble-text${folded ? ' is-folded' : ''}`}
         onFocusCapture={() => { if (folded) change(true); }}>
-        <div ref={body}>{children}</div>
+        <div ref={body}>{children(folded ? promptPreview(text) : text)}</div>
       </div>
       {foldable && (
         <button type="button" ref={toggle} className="turn-fold-toggle" data-quote-ignore="true"
@@ -338,6 +361,7 @@ function TurnCardImpl({
   navigationTarget?: boolean;
 }) {
   const feed = useMemo(() => turnFeed(turn), [turn]);
+  const selectPrompt = useRef<(() => void) | null>(null);
   // T46 source anchors recorded with a quote: the request message for user
   // quotes, the last visible assistant message for assistant quotes (never the
   // user request id — see turnAssistantQuoteMessageId).
@@ -505,10 +529,12 @@ function TurnCardImpl({
       'select-all': {
         onSelect: () => {
           const bubble = target.closest('.turn-bubble');
-          const request = bubble?.querySelector('.turn-fold-toggle')
-            ? bubble.querySelector('.turn-bubble-text') : bubble;
-          const scope = (isRequest ? request : target.closest('.turn-feed')) ?? event.currentTarget;
-          selectElementText(scope);
+          if (isRequest && bubble?.isConnected && bubble.querySelector('.turn-fold-toggle') && selectPrompt.current) {
+            selectPrompt.current();
+            return;
+          }
+          const scope = (isRequest ? bubble : target.closest('.turn-feed')) ?? event.currentTarget;
+          selectElementText(scope, isRequest ? 'text' : 'contents');
         },
       },
       'fork-message': {
@@ -544,9 +570,10 @@ function TurnCardImpl({
         : 'Copy response';
   const copyTitle =
     copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy response';
-  const prompt = turn.request?.text ? (
-    <UserMessageText text={turn.request.text} sessionLinks={sessionLinks} onOpenSessionLink={onOpenSessionLink} />
-  ) : null;
+  const prompt = (text: string) => (
+    <UserMessageText text={text} finding={revealPrompts} sessionLinks={sessionLinks}
+      onOpenSessionLink={onOpenSessionLink} />
+  );
 
   return (
     <article
@@ -596,11 +623,11 @@ function TurnCardImpl({
                 ))}
               </div>
             )}
-            {prompt && (foldUserMessages ? (
-              <FoldablePrompt text={turn.request.text} reveal={revealPrompts} onResize={onPromptResize}>
+            {turn.request.text && (foldUserMessages ? (
+              <FoldablePrompt text={turn.request.text} reveal={revealPrompts} onResize={onPromptResize} selectAll={selectPrompt}>
                 {prompt}
               </FoldablePrompt>
-            ) : <div className="turn-bubble-text">{prompt}</div>)}
+            ) : <div className="turn-bubble-text">{prompt(turn.request.text)}</div>)}
           </div>
         </div>
       )}
