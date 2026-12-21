@@ -3461,9 +3461,28 @@ impl AppRuntime {
     /// `sessions` only includes sessions that belong to a listed project, so
     /// every row can actually be opened from Home / Search.
     pub async fn home_overview(&self) -> Result<HomeOverview, String> {
+        self.home_overview_scoped(None).await
+    }
+
+    /// The optional project is a history filter, never a display change.
+    /// Preserve the active workspace identity even for a foreign project.
+    pub(crate) async fn home_overview_scoped(
+        &self,
+        workspace: Option<&str>,
+    ) -> Result<HomeOverview, String> {
         let runtime = self.require_runtime().await?;
-        let mut overview = home_overview_for(&runtime)?;
+        let mut overview = home_overview_for(&runtime, workspace)?;
         overview.running_session_ids = self.inner.lock().await.running_session_ids();
+        if workspace.is_some() && !overview.running_session_ids.is_empty() {
+            let listed: BTreeSet<String> = overview
+                .sessions
+                .iter()
+                .map(|row| row.id.to_string())
+                .collect();
+            overview
+                .running_session_ids
+                .retain(|id| listed.contains(id));
+        }
         Ok(overview)
     }
 
@@ -3534,22 +3553,7 @@ impl AppRuntime {
         workspace: Option<&str>,
     ) -> Result<Vec<crate::session_search::SessionSearchHit>, String> {
         let runtime = self.require_runtime().await?;
-        let mut sessions = runtime
-            .repository
-            .list_sessions()
-            .map_err(|error| format!("failed to list sessions: {error}"))?;
-        if let Some(path) = workspace {
-            sessions.retain(|session| session.workspace_path == path);
-        }
-        let projects = projects_from_sessions(&sessions, &runtime.workspace_key);
-        let visible: BTreeSet<String> = projects.into_iter().map(|project| project.path).collect();
-        if workspace.is_some_and(|path| !visible.contains(path)) {
-            return Err("This project is no longer available.".to_owned());
-        }
-        let candidates: Vec<SessionRecord> = sessions
-            .into_iter()
-            .filter(|session| visible.contains(&session.workspace_path))
-            .collect();
+        let (_, candidates) = visible_history(runtime.as_ref(), workspace)?;
         crate::session_search::search_sessions(&runtime.repository, &candidates, query, limit)
     }
 
@@ -5296,10 +5300,61 @@ impl AppRuntime {
 
     /// Detect only editors usable from the displayed workspace.
     pub async fn open_in_editors(&self) -> Result<Vec<crate::open_in::OpenInEditor>, String> {
+        self.open_in_targets(false).await
+    }
+
+    pub(crate) async fn open_in_targets(
+        &self,
+        include_terminals: bool,
+    ) -> Result<Vec<crate::open_in::OpenInEditor>, String> {
         let root = self.require_runtime().await?.workspace_root.clone();
-        tokio::task::spawn_blocking(move || crate::open_in::list_open_in_editors(&root))
-            .await
-            .map_err(|error| format!("Could not list editors: {error}"))
+        tokio::task::spawn_blocking(move || {
+            let mut targets = crate::open_in::list_open_in_editors(&root);
+            if include_terminals {
+                targets.extend(crate::open_in::terminal::list(&root));
+            }
+            targets
+        })
+        .await
+        .map_err(|error| format!("Could not list editors: {error}"))
+    }
+
+    pub(crate) async fn open_in_terminal(
+        &self,
+        path: Option<String>,
+        terminal: String,
+        expected_workspace: String,
+    ) -> Result<(), String> {
+        const CHANGED: &str = "The project changed. Open the terminal menu again.";
+        let runtime = self.require_runtime().await?;
+        if expected_workspace != runtime.workspace_key {
+            return Err(CHANGED.to_owned());
+        }
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let plan = crate::open_in::terminal::prepare(
+                &runtime.workspace_root,
+                path.as_deref(),
+                &terminal,
+            )?;
+            // Inspect the file system outside the state lock. Capture the
+            // exact runtime through launch so a delayed menu cannot cross
+            // a switch, including leaving and reopening the same project.
+            let state = inner.blocking_lock();
+            if state.retired
+                || state.transitioning
+                || state.display_switching
+                || !state
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &runtime))
+            {
+                return Err(CHANGED.to_owned());
+            }
+            plan.spawn()
+        })
+        .await
+        .map_err(|error| format!("Could not open the terminal: {error}"))?
     }
 
     /// T32 open-in: reveal a workspace-relative file/folder (or the workspace
@@ -9751,36 +9806,52 @@ fn parse_reasoning_effort_arg(raw: Option<&str>) -> Result<Option<ReasoningEffor
     })
 }
 
-/// Build the Home overview for `runtime`: projects from the same grouping as
-/// `list_projects`, plus the newest top-level sessions across every listed
-/// project (stale workspaces excluded, current included, capped at
-/// [`HOME_SESSION_LIMIT`]).
-fn home_overview_for(runtime: &Runtime) -> Result<HomeOverview, String> {
-    let sessions = runtime
+/// Shared project visibility for Home, scoped recents and full-text
+/// search. Compare exact stored keys before any path check or result cap.
+fn visible_history(
+    runtime: &Runtime,
+    workspace: Option<&str>,
+) -> Result<(Vec<ProjectDto>, Vec<SessionRecord>), String> {
+    let mut sessions = runtime
         .repository
         .list_sessions()
         .map_err(|error| format!("failed to list sessions: {error}"))?;
-    let current = runtime.workspace_key.as_str();
-    let projects = projects_from_sessions(&sessions, current);
+    if let Some(path) = workspace {
+        sessions.retain(|session| session.workspace_path == path);
+    }
+    let mut projects = projects_from_sessions(&sessions, &runtime.workspace_key);
+    if let Some(path) = workspace {
+        projects.retain(|project| project.path == path);
+        if projects.is_empty() {
+            return Err("This project is no longer available.".to_owned());
+        }
+    }
     let visible: BTreeSet<&str> = projects
         .iter()
         .map(|project| project.path.as_str())
         .collect();
-    let mut recent: Vec<HomeSessionDto> = sessions
-        .iter()
-        .filter(|session| {
-            session.parent_id.is_none() && visible.contains(session.workspace_path.as_str())
-        })
-        .map(HomeSessionDto::from)
-        .collect();
-    recent.sort_by(|left, right| {
+    sessions.retain(|session| {
+        session.parent_id.is_none() && visible.contains(session.workspace_path.as_str())
+    });
+    Ok((projects, sessions))
+}
+
+/// Newest top-level sessions across the visible projects, capped after
+/// applying the optional project filter. Never load messages for this view.
+fn home_overview_for(runtime: &Runtime, workspace: Option<&str>) -> Result<HomeOverview, String> {
+    let (projects, mut sessions) = visible_history(runtime, workspace)?;
+    sessions.sort_by(|left, right| {
         right
             .updated_at
             .cmp(&left.updated_at)
             .then_with(|| right.created_at.cmp(&left.created_at))
             .then_with(|| left.id.cmp(&right.id))
     });
-    recent.truncate(HOME_SESSION_LIMIT);
+    let recent = sessions
+        .iter()
+        .take(HOME_SESSION_LIMIT)
+        .map(HomeSessionDto::from)
+        .collect();
     Ok(HomeOverview {
         workspace_path: runtime.workspace_key.clone(),
         projects,

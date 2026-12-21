@@ -7,6 +7,7 @@ import { hideContextMenu } from '../components/ContextMenu';
 import { SearchView } from '../components/SearchView';
 import { loadPreferences, PREFS_STORAGE_KEY } from '../lib/preferences';
 import { saveDrafts, loadDrafts } from '../lib/drafts';
+import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { saveQueueStore, loadQueueStore } from '../lib/followups';
 import { SEARCH_DEBOUNCE_MS, SEARCH_RESULT_LIMIT } from '../lib/search';
 import { MESSAGE_ID, NOW, session, snapshot, userMessage } from './fixtures';
@@ -199,5 +200,200 @@ describe('project-scoped session search', () => {
     expect(loadQueueStore()).toEqual(queues);
     expect(scope().value).toBe(other);
     expect(localStorage.getItem(PREFS_STORAGE_KEY)).not.toContain(other);
+  });
+});
+
+describe('a project outside the Home recents limit', () => {
+  const scopedProjects = [{ ...projects[0]!, session_count: 1 }, { ...projects[1]!, session_count: 3 }];
+  const source = { workspace_path: here, projects: scopedProjects, sessions: [a!] };
+  const props = { historyOverview: source, projects: scopedProjects, sessions: source.sessions, initialWorkspace: other };
+  const reply = { workspace_path: here, projects: [scopedProjects[1]!], sessions: [b!, hidden!, archived!] };
+
+  it('gets only missing primary metadata after Home settles, then applies visibility and pending changes locally', async () => {
+    invoke.mockResolvedValueOnce(reply);
+    await show({ ...props, loading: true });
+    expect(invoke).not.toHaveBeenCalled();
+    expect(document.querySelector('.search-loading')).not.toBeNull();
+    await show(props);
+    expect(invoke).toHaveBeenCalledWith('get_home_overview', { workspace: other });
+    expect(titles()).toEqual(['Away']);
+    expect(document.activeElement).toBe(query());
+    await show({ ...props, pendingDeletedIds: [b!.id], hiddenEmptyIds: [hidden!.id] });
+    expect(document.querySelector('.search-hidden-toggle')?.textContent).toContain('(0)');
+    await click('.search-hidden-toggle');
+    await click('.search-archived-toggle:not(.search-hidden-toggle)');
+    expect(titles()).toEqual(['Archived chat']);
+    await show({ ...props, pendingDeletedIds: [archived!.id] });
+    expect(titles().sort()).toEqual(['Away', 'Hidden chat']);
+    await change(here);
+    expect(titles()).toEqual(['Here']);
+    await change('');
+    expect(titles()).toEqual(['Here']);
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards late metadata when changing project, searching or replacing a Home snapshot', async () => {
+    let finish!: (data: unknown) => void;
+    const delayed = () => invoke.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    delayed();
+    await show(props);
+    await change(here);
+    await act(async () => finish(reply));
+    expect(titles()).toEqual(['Here']);
+    expect(document.activeElement).toBe(scope());
+    delayed();
+    await change(other);
+    await show({ ...props, historyOverview: { ...source, sessions }, sessions });
+    await act(async () => finish({ ...reply, sessions: [{ ...b!, title: 'Outdated' }, hidden!, archived!] }));
+    expect(titles()).toEqual(['Away']);
+    delayed();
+    await show(props);
+    await show({ ...props, initialQuery: 'needle', focusSignal: 2 });
+    await settle();
+    await act(async () => finish({ ...reply, sessions: [{ ...b!, title: 'Outdated' }, hidden!, archived!] }));
+    expect(titles()).toEqual(['Away']);
+    expect(query().value).toBe('needle');
+    expect(searchCalls()).toEqual([{ query: 'needle', limit: SEARCH_RESULT_LIMIT, workspace: other }]);
+    expect(invoke).toHaveBeenCalledTimes(4);
+  });
+
+  it('rejects stale, incomplete, mixed or duplicate project history without broadening the search', async () => {
+    const invalid = [
+      { ...reply, workspace_path: other },
+      { ...reply, projects: scopedProjects },
+      { ...reply, sessions: [b!] },
+      { ...reply, sessions: [b!, hidden!, a!] },
+      { ...reply, sessions: [b!, b!, archived!] },
+      { ...reply, sessions: [b!, hidden!, { ...archived!, parent_id: b!.id }] },
+    ];
+    invoke.mockRejectedValueOnce(new Error('private absolute path'));
+    for (const data of invalid) invoke.mockResolvedValueOnce(data);
+    invoke.mockResolvedValueOnce(reply);
+    await show(props);
+    expect(document.body.textContent).not.toContain('private absolute path');
+    for (let i = 0; i <= invalid.length; i += 1) {
+      expect(scope().value).toBe(other);
+      expect(titles()).toEqual([]);
+      expect(document.querySelector('.search-error')?.textContent).toContain('Could not load recent sessions');
+      await click('.search-error button');
+    }
+    expect(titles()).toEqual(['Away']);
+    expect(invoke.mock.calls).toEqual(Array(invalid.length + 2).fill(['get_home_overview', { workspace: other }]));
+  });
+
+  it('shows the project history limit without requesting the same 200 chats twice', async () => {
+    const rows = Array.from({ length: 200 }, (_, i) => ({
+      ...b!, id: i.toString().padStart(8, '0') + '-1111-4111-8111-111111111111', title: 'Older ' + i,
+    }));
+    const project = { ...scopedProjects[1]!, session_count: 201 };
+    const projects = [scopedProjects[0]!, project];
+    const historyOverview = { ...source, projects, sessions: rows };
+    await show({ ...props, projects, historyOverview, sessions: rows });
+    expect(titles()).toHaveLength(200);
+    expect(document.querySelector('.search-summary')?.textContent).toContain('most recent 200');
+    expect(invoke).not.toHaveBeenCalled();
+    invoke.mockResolvedValueOnce({ ...reply, projects: [project], sessions: rows });
+    await show({ ...props, projects, historyOverview: { ...source, projects } });
+    expect(titles()).toHaveLength(200);
+    expect(document.querySelector('.search-summary')?.textContent).toContain('most recent 200');
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('read visible chats from the Home project menu', () => {
+  const more = Array.from({ length: 9 }, (_, i) => ({
+    ...b!, id: '5555555' + i + '-1111-4111-8111-111111111111', updated_at: b!.updated_at - i - 1,
+  }));
+  const muted = more[0]!;
+  const old = more[7]!;
+  const child = { ...more[8]!, parent_id: b!.id };
+  const unread = [b!.id, hidden!.id, archived!.id, muted.id, old.id, child.id];
+  const action = '[data-menu-item="project-read"]';
+  const saved = () => JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY)!);
+  const openMenu = async (verify?: () => Promise<unknown>) => {
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({
+      unread, archived: [archived!.id], hidden: [hidden!.id], muted: [muted.id],
+    }));
+    const initial = invoke.getMockImplementation()!;
+    invoke.mockImplementation((name: string, args?: { workspace?: string }) => {
+      if (name === 'closed_chat_owners' && verify) return verify();
+      if (name !== 'get_home_overview') return initial(name, args);
+      const visible = args?.workspace ? [projects[1]!] : projects;
+      const rows = [...sessions, ...more.slice(0, 8), child].filter((row) =>
+        !args?.workspace || row.workspace_path === args.workspace);
+      return Promise.resolve({ workspace_path: here, projects: visible, sessions: rows });
+    });
+    await act(async () => root.render(createElement(App)));
+    await key(window, 'b', { ctrlKey: true });
+    const target = document.querySelectorAll<HTMLButtonElement>('.home-project-row')[1]!;
+    expect(target.title).toContain('1 unread recent chat');
+    expect(target.querySelector('.home-project-unread')?.textContent).toBe('1');
+    target.focus();
+    await key(target, 'F10', { shiftKey: true });
+    expect(document.querySelector(action)?.textContent).toContain('Mark 1 recent chat as read');
+    await click(action);
+    return target;
+  };
+
+  it('clears only the visible project marks, with no effect on the two projects, selection or draft', async () => {
+    saveDrafts({ ['session:' + a!.id]: 'Keep writing' });
+    const target = await openMenu();
+    expect(saved().unread).toEqual(unread.slice(1));
+    expect(target.querySelector('.home-project-unread')).toBeNull();
+    expect(loadDrafts()).toEqual({ ['session:' + a!.id]: 'Keep writing' });
+    expect(invoke.mock.calls).toContainEqual(['get_home_overview', { workspace: other }]);
+    expect(invoke.mock.calls).toContainEqual(['closed_chat_owners', { sessionIds: [b!.id] }]);
+    expect(document.querySelector('.home-project-row[aria-current]')?.getAttribute('title')).toContain(here);
+    expect(searchCalls()).toEqual([]);
+  });
+
+  it('keeps marks when the owner changed, without exposing stale native details', async () => {
+    const target = await openMenu(async () => [{ ...b!, workspace_path: here }]);
+    expect(target.title).toContain('1 unread recent chat');
+    expect(saved().unread).toEqual(unread);
+    expect(document.body.textContent).toContain('Could not verify the recent chats');
+  });
+
+  it('reports write failure while keeping the visible marks', async () => {
+    const original = Storage.prototype.setItem;
+    const failure = vi.spyOn(Storage.prototype, 'setItem');
+    try {
+      const target = await openMenu(async () => {
+        failure.mockImplementation(function (this: Storage, key, value) {
+          if (key === SESSION_STATE_STORAGE_KEY) throw new Error('Private quota error');
+          original.call(this, key, value);
+        });
+        return [b!];
+      });
+      expect(target.title).toContain('1 unread recent chat');
+      expect(saved().unread).toEqual(unread);
+      expect(document.body.textContent).toContain('Could not save the read marks');
+      expect(document.body.textContent).not.toContain('Private quota error');
+    } finally {
+      failure.mockRestore();
+    }
+  });
+
+  it('drops a delayed reply after a new mark in a second window', async () => {
+    let finish!: () => void;
+    await openMenu(() => new Promise((resolve) => { finish = () => resolve([b!]); }));
+    const changed = { ...saved(), unread: [...unread, more[2]!.id] };
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify(changed));
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY }));
+      finish();
+    });
+    expect(saved()).toEqual(changed);
+    expect(document.body.textContent).toContain('Could not verify the recent chats');
+  });
+
+  it('never changes the stored marks if the user leaves Home before verification finishes', async () => {
+    let finish!: () => void;
+    await openMenu(() => new Promise((resolve) => { finish = () => resolve([b!]); }));
+    await key(window, 'b', { ctrlKey: true });
+    await act(async () => finish());
+    expect(saved().unread).toEqual(unread);
+    expect(document.querySelector('.home-project-row')).toBeNull();
+    expect(document.body.textContent).not.toContain('Could not verify the recent chats');
   });
 });

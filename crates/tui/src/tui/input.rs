@@ -174,7 +174,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F3 or /view", "Display and input settings · /settings [filter]"),
     ("Settings · / or Ctrl+F", "Find by name or keyword · Ctrl+R resets one after review"),
     ("F6", "Hide or show thinking"),
-    ("F7", "Hide or restore tool details"),
+    ("F7", "Hide or restore tool details · /diff reviews live edits"),
     ("F12 in mini --scrollback", "Switch views in the starting chat · terminal retains replies"),
     ("F9 / Shift+F9 / F10", "Stash / restore / list drafts in memory"),
     ("Ctrl+F", "Find messages in this chat"),
@@ -765,6 +765,9 @@ impl AppState {
         }
 
         if !alt && !shift && key.code == KeyCode::Enter {
+            if let Some(effects) = self.typed_diff() {
+                return effects;
+            }
             if let Some(effects) = self.typed_workers() {
                 return effects;
             }
@@ -1020,6 +1023,14 @@ impl AppState {
         }
         if matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
             self.leader_at = None;
+        }
+        if let Overlay::Diff(menu) = &mut self.overlay {
+            match kind {
+                MouseEventKind::ScrollUp => menu.scroll(false, 3),
+                MouseEventKind::ScrollDown => menu.scroll(true, 3),
+                _ => {}
+            }
+            return;
         }
         if let Overlay::Workers(menu) = &mut self.overlay {
             match kind {
@@ -1428,6 +1439,10 @@ impl AppState {
             && self.activity_switch_available()
         {
             return self.switch_activity();
+        }
+        if matches!(self.overlay, Overlay::Diff(_)) {
+            self.handle_diff_key(key);
+            return Vec::new();
         }
         if matches!(self.overlay, Overlay::Workers(_)) {
             return self.handle_workers_key(key);

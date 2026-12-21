@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(any(windows, test))]
 mod selection;
+pub(crate) mod terminal;
 
 /// An optional status for launches whose last step could not be confirmed.
 /// Ordinary launches retain the existing null wire response.
@@ -48,7 +49,7 @@ pub enum LaunchNotice {
 /// One selectable open-in target reported to the frontend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenInEditor {
-    /// Stable allowlisted id (`system`, `vscode`, `cursor`, `zed`, `sublime`).
+    /// Stable editor id, or a terminal id for clients requesting both lists.
     pub id: String,
     /// Human label (`System default`, `VS Code`, `Cursor`, …).
     pub label: String,
@@ -569,17 +570,21 @@ pub fn launch_plan(
     }
 }
 
+fn skip_launcher_env(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case("ELECTRON_RUN_AS_NODE")
+        || name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .ends_with("_API_KEY")
+}
+
 fn launcher_command(plan: &LaunchPlan) -> Command {
     let mut command = Command::new(&plan.program);
     // An Electron editor started from an embedded terminal should launch
     // its GUI instead of interpreting the workspace file as a Node script.
     command.env_remove("ELECTRON_RUN_AS_NODE");
     for (name, _) in std::env::vars_os() {
-        if name
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .ends_with("_API_KEY")
-        {
+        if skip_launcher_env(&name) {
             command.env_remove(name);
         }
     }
@@ -599,7 +604,10 @@ fn launcher_command(plan: &LaunchPlan) -> Command {
 /// Spawn a [`LaunchPlan`] without a shell, with inherited stdio nulled and a
 /// detached reaper thread so the child never becomes a zombie.
 fn spawn_plan(plan: &LaunchPlan) -> Result<(), String> {
-    let mut command = launcher_command(plan);
+    spawn_launcher(plan, launcher_command(plan))
+}
+
+fn spawn_launcher(plan: &LaunchPlan, mut command: Command) -> Result<(), String> {
     let mut child = command.spawn().map_err(|error| {
         format!(
             "Could not launch `{}`: {error}",

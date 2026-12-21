@@ -42,6 +42,7 @@ import {
   Type,
 } from 'lucide-react';
 import type { SessionDto } from '../contract';
+import { dismissOnMenuScroll } from './ContextMenu';
 import { placePopover } from '../lib/popover';
 import { placeContextMenu, type ContextMenuPoint } from '../lib/contextMenu';
 import {
@@ -207,14 +208,16 @@ export function SessionMenu({
       place();
       const close = () => callbacks.current.onClose(false);
       const onScroll = (event: Event) => {
-        if (!(event.target instanceof Node) || !menuRef.current?.contains(event.target)) close();
+        if (dismissOnMenuScroll(event, menuRef.current, anchor)) close();
       };
       window.addEventListener('resize', close);
       window.addEventListener('scroll', onScroll, true);
+      window.addEventListener('wheel', onScroll, { capture: true, passive: true });
       window.addEventListener('blur', close);
       return () => {
         window.removeEventListener('resize', close);
         window.removeEventListener('scroll', onScroll, true);
+        window.removeEventListener('wheel', onScroll, true);
         window.removeEventListener('blur', close);
       };
     }

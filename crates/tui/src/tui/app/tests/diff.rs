@@ -1,0 +1,422 @@
+use super::*;
+use crate::tui::state::diff::Menu;
+use opencode_core::{PermissionAction, PermissionRequest};
+
+const PATCH: &str = "\
+--- a/src/café.rs\n+++ b/src/café.rs\n@@ -1,3 +1,3 @@\n shared\n--- a/lookalike.rs\n+++ b/lookalike.rs\n unchanged\n\
+@@ -19 +19 @@\n-old value\n+新的 value\n\\ No newline at end of file\n\
+--- /dev/null\n+++ b/empty.txt\n\
+--- a/removed.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-retired\n";
+const EDIT: &str = "--- a/file.rs\n+++ b/file.rs\n@@ -1 +1 @@\n-before\n+after\n";
+
+fn events(session_id: Uuid, name: &str, diff: &str) -> (AgentEvent, AgentEvent) {
+    let message_id = Uuid::new_v4();
+    let call_id = Uuid::new_v4().to_string();
+    (
+        AgentEvent::ToolCallStarted {
+            session_id,
+            message_id,
+            call_id: call_id.clone(),
+            name: name.into(),
+            arguments: json!({"path":"private arguments"}),
+        },
+        AgentEvent::ToolCallCompleted {
+            session_id,
+            message_id,
+            call_id,
+            name: name.into(),
+            output: "private result".into(),
+            is_error: false,
+            truncated: false,
+            diff: Some(diff.into()),
+            images: vec![],
+        },
+    )
+}
+
+fn change(host: &mut Host, name: &str, diff: &str) {
+    let (start, finish) = events(host.session_id, name, diff);
+    host.handle_agent_event(start);
+    host.handle_agent_event(finish);
+}
+
+fn panel(host: &Host) -> &Menu {
+    host.state.displayed_diff().expect("live diff viewer")
+}
+
+async fn key(host: &mut Host, ch: char) {
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Char(ch),
+        KeyModifiers::NONE,
+    )))
+    .await;
+}
+
+fn screen(host: &mut Host) -> String {
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut host.state))
+        .unwrap();
+    // Skip continuation cells occupied by a preceding wide glyph, preserving
+    // the actual row breaks for assertions about split layout.
+    let mut out = String::new();
+    for row in terminal.backend().buffer().content().chunks(120) {
+        let mut skip = 0;
+        for cell in row {
+            if skip != 0 {
+                skip -= 1;
+                continue;
+            }
+            out.push_str(cell.symbol());
+            skip = ratatui::text::Span::raw(cell.symbol())
+                .width()
+                .saturating_sub(1);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[tokio::test]
+async fn session_diff_visits_real_hunks_tracks_local_reviews_and_preserves_focus_on_resize() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    change(&mut host, "apply_patch", PATCH);
+    assert!(host.state.overlay.is_none());
+    submit_draft(&mut host, "/diff").await;
+    let initial = screen(&mut host);
+    for label in [
+        "Live file changes",
+        "apply_patch",
+        "src/café.rs",
+        "+2 -2",
+        "新的 value",
+        "⟨no newline⟩",
+        "Unified",
+    ] {
+        assert!(initial.contains(label), "{label} missing from {initial}");
+    }
+    for hidden in ["private arguments", "private result"] {
+        assert!(!initial.contains(hidden));
+    }
+    assert_eq!(panel(&host).files.len(), 3);
+    assert_eq!(panel(&host).files[0].pairs.len(), 6);
+    key(&mut host, ']').await;
+    assert_eq!(panel(&host).cursor, 5);
+    assert_eq!(panel(&host).files[0].rows[5].text, "@@ -19 +19 @@");
+    key(&mut host, 'v').await;
+    let split = screen(&mut host);
+    assert!(split.contains("Split · before / after"));
+    assert!(split
+        .lines()
+        .any(|row| row.contains("old value") && row.contains("新的 value")));
+    assert!(panel(&host).side_by_side);
+    assert_eq!(panel(&host).files[0].position(true, panel(&host).cursor), 4);
+    let narrow = fork_picker::draw(&mut host, 43, 11);
+    assert!(narrow.contains("Unified · narrow"));
+    assert_eq!(panel(&host).cursor, 5);
+    assert_eq!(panel(&host).files[0].rows[5].text, "@@ -19 +19 @@");
+    assert!(!panel(&host).side_by_side);
+    key(&mut host, '[').await;
+    assert_eq!(panel(&host).cursor, 0);
+    key(&mut host, 'm').await;
+    assert!(screen(&mut host).contains("[x] apply_patch"));
+    key(&mut host, 'n').await;
+    key(&mut host, 'm').await;
+    assert!(!panel(&host).files[1].reviewed);
+    assert!(screen(&mut host).contains("Empty file"));
+    key(&mut host, 'n').await;
+    assert!(screen(&mut host).contains("deleted +0 -1"));
+    key(&mut host, 'n').await;
+    assert_eq!(panel(&host).selected, 0);
+    key(&mut host, 'b').await;
+    assert!(!screen(&mut host).contains("empty.txt"));
+    key(&mut host, '?').await;
+    assert!(screen(&mut host).contains("keyboard shortcuts"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(panel(&host).files[0].reviewed);
+    key(&mut host, 'q').await;
+    assert!(host.state.overlay.is_none());
+    submit_draft(&mut host, "/diff").await;
+    assert!(panel(&host).files.iter().all(|f| !f.reviewed));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_diff_requires_exact_paired_live_events_and_ignores_arbitrary_results() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let bad = EDIT.replace("after", "must-not-render");
+    for name in ["bash", "subagent", "mcp__edit", "EDIT"] {
+        change(&mut host, name, &bad);
+    }
+    let (start, finish) = events(Uuid::new_v4(), "write", &bad);
+    host.handle_agent_event(start);
+    host.handle_agent_event(finish);
+    for reason in [
+        "owner",
+        "name",
+        "orphan",
+        "error",
+        "truncated",
+        "duplicate",
+        "late",
+    ] {
+        let (start, mut finish) = events(session, "edit", &bad);
+        if reason != "orphan" {
+            host.handle_agent_event(start.clone());
+        }
+        if reason == "duplicate" {
+            host.handle_agent_event(start);
+        }
+        let AgentEvent::ToolCallCompleted {
+            message_id,
+            name,
+            is_error,
+            truncated,
+            ..
+        } = &mut finish
+        else {
+            unreachable!()
+        };
+        match reason {
+            "owner" => *message_id = Uuid::new_v4(),
+            "name" => *name = "other".to_owned(),
+            "error" => *is_error = true,
+            "truncated" => *truncated = true,
+            _ => {}
+        }
+        host.handle_agent_event(finish.clone());
+        if reason == "late" {
+            host.handle_agent_event(finish);
+        }
+    }
+    change(&mut host, "edit", EDIT);
+    change(&mut host, "write", &EDIT.replace("after", "latest"));
+    submit_draft(&mut host, "/diff").await;
+    let shown = screen(&mut host);
+    assert_eq!(panel(&host).files.len(), 2);
+    assert!(panel(&host).omitted >= 7 && shown.contains("Partial"));
+    assert!(shown.contains("latest") && !shown.contains("must-not-render"));
+    key(&mut host, 'p').await;
+    let previous = screen(&mut host);
+    assert!(previous.contains("after") && !previous.contains("must-not-render"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_diff_hides_credentials_long_lines_and_controls_before_render_or_pan() {
+    use opencode_integrations::env_secrets::EnvSecretScope;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.secret_store
+        .set(
+            &host.runtime.workspace_root,
+            "REVIEW_FIXTURE",
+            "topfragment\nbottomfragment",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    let payload = format!("--- /dev/null\n+++ b/readme.md\n@@ -0,0 +1,9 @@\n+visible\n+tui-test-key\n+topfragment\n+bottomfragment\n+Authorization: Bearer should-hide\n+\\r\u{1b}[2Jhijack\n+\u{202e}spoof\n+{}\n+\tcafé 🦊\n","z".repeat(5000));
+    change(&mut host, "write", &payload);
+    submit_draft(&mut host, "/diff").await;
+    let shown = screen(&mut host);
+    assert!(
+        shown.contains("visible") && shown.contains("café") && shown.contains("🦊"),
+        "{shown}"
+    );
+    assert_eq!(panel(&host).files[0].hidden, 7);
+    key(&mut host, 'm').await;
+    assert!(!panel(&host).files[0].reviewed);
+    host_key_plain(&mut host, KeyCode::Right).await;
+    let panned = screen(&mut host);
+    let debug = format!("{:?}", host.state.overlay);
+    for fragment in [
+        "tui-test-key",
+        "topfragment",
+        "bottomfragment",
+        "should-hide",
+        "hijack",
+        "spoof",
+        "\u{202e}",
+        "zzzzzz",
+    ] {
+        assert!(
+            !shown.contains(fragment) && !panned.contains(fragment) && !debug.contains(fragment)
+        );
+    }
+    host_key_plain(&mut host, KeyCode::F(7)).await;
+    assert!(host.state.view.hide_tool_details && host.state.overlay.is_none());
+    submit_draft(&mut host, "/diff").await;
+    assert!(host.state.displayed_diff().is_none());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_diff_preserves_palette_draft_custom_commands_and_pending_decisions() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    change(&mut host, "edit", EDIT);
+    host.submit_initial("/diff").await;
+    assert!(host.state.overlay.is_none() && host.state.composer.is_empty());
+    submit_draft(&mut host, "/diff ../file").await;
+    assert_eq!(host.state.composer.text(), "/diff ../file");
+    host.state.composer.clear();
+    fixture.write_workspace_file("paper.pdf", "%PDF-1.7\nfixture\n%%EOF");
+    submit_draft(&mut host, "/attach paper.pdf").await;
+    host.state.composer.set_text("keep this text");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+    host.handle_terminal_event(Event::Paste("diff".into()))
+        .await;
+    assert!(screen(&mut host).contains("Review live file changes"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(panel(&host).files.len(), 1);
+    host.handle_terminal_event(Event::Paste("not a command".into()))
+        .await;
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: host.session_id,
+        action: PermissionAction::Read,
+        target: "waiting".into(),
+        description: None,
+    });
+    assert!(host.state.displayed_diff().is_none());
+    assert!(host
+        .state
+        .pending_permission
+        .as_ref()
+        .unwrap()
+        .answered
+        .is_none());
+    assert_eq!(host.state.composer.cursor(), cursor);
+    assert_eq!(host.state.composer.text(), "keep this text");
+    assert!(host.state.has_files());
+    assert!(host.state.composer.history().is_empty());
+    fixture.write_command("diff", "custom diff");
+    let mut custom = test_host(&fixture).await;
+    type_into(&mut custom.state, "/diff");
+    assert!(!custom.state.native_diff("/diff"));
+    assert!(custom.state.typed_diff().is_none());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_diff_rejects_malformed_sections_and_caps_entire_calls_without_prefix_leaks() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    for path in [
+        "../outside",
+        "/absolute",
+        "trick\u{202e}path",
+        "a\\..\\other",
+        ".env.local",
+        "key.pem",
+        "tui-test-key",
+    ] {
+        change(&mut host, "write", &EDIT.replace("file.rs", path));
+    }
+    for broken in [
+        EDIT.replace("@@ -1 +1 @@", "@@ -1,12 +1 @@"),
+        EDIT.replace("b/file.rs", "b/other.rs"),
+        EDIT.replace("@@ -1 +1 @@", "@@ -4294967295 +1 @@"),
+        EDIT.trim_end().to_string(),
+        format!("{EDIT}--- a/truncated.rs\n"),
+        format!("{EDIT}{EDIT}"),
+    ] {
+        change(&mut host, "edit", &broken);
+    }
+    change(
+        &mut host,
+        "apply_patch",
+        &format!("{EDIT}{}", "a".repeat(513 * 1024)),
+    );
+    change(
+        &mut host,
+        "apply_patch",
+        &format!("{EDIT}{}", "+x\n".repeat(8200)),
+    );
+    change(
+        &mut host,
+        "write",
+        "--- /dev/null\n+++ b/safe.txt\n@@ -0,0 +1 @@\n+shown\r\n",
+    );
+    submit_draft(&mut host, "/diff").await;
+    let view = screen(&mut host);
+    assert!(view.contains("limit reached") && view.contains("shown") && !view.contains("file.rs"));
+    assert_eq!(panel(&host).files.len(), 1);
+    assert_eq!(panel(&host).omitted, 13);
+    assert!(panel(&host).limited);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_diff_rejects_reused_tickets_replaced_workspace_and_unreadable_credentials() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    change(&mut host, "edit", EDIT);
+    let stale = host.state.request_diff(false).pop().unwrap();
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    let next = host.state.request_diff(false).pop().unwrap();
+    host.execute_effect(stale).await;
+    assert!(panel(&host).files.is_empty() && panel(&host).pending.is_some());
+    let root = host.state.workspace_root.clone();
+    host.state.workspace_root = fixture.state_root.clone();
+    host.execute_effect(next).await;
+    assert!(host.state.overlay.is_none());
+    host.state.workspace_root = root;
+    std::fs::write(&fixture.paths.auth_file, "not valid toml").unwrap();
+    submit_draft(&mut host, "/diff").await;
+    assert!(host.state.overlay.is_none());
+    assert!(rendered_screen(&host.state).contains("Could not verify credentials"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_diff_split_numbers_follow_each_side_and_pan_stops_on_a_whole_grapheme() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let text=format!("--- a/task-name.rs\n+++ b/task-name.rs\n@@ -7,2 +7,3 @@\n-before\n+inserted\n+{}\n next row\n",
+        "🦊".repeat(32)+"end");
+    change(&mut host, "edit", &text);
+    submit_draft(&mut host, "/diff").await;
+    key(&mut host, 'v').await;
+    let split = screen(&mut host);
+    let pair = split.lines().find(|row| row.contains("next row")).unwrap();
+    assert!(
+        pair.contains("8   next row") && pair.contains("9   next row"),
+        "{pair}"
+    );
+    assert!(!split.contains("end"));
+    for _ in 0..10 {
+        host_key_plain(&mut host, KeyCode::Right).await;
+    }
+    assert_eq!(panel(&host).offset, 32);
+    assert!(screen(&mut host).contains("+ end"));
+    key(&mut host, 'G').await;
+    assert_eq!(panel(&host).cursor, 4);
+    key(&mut host, 'g').await;
+    key(&mut host, 'g').await;
+    assert_eq!(panel(&host).cursor, 0);
+    host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+    assert_eq!(panel(&host).cursor, 4);
+    host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    assert_eq!(panel(&host).cursor, 0);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

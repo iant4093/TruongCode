@@ -1,6 +1,10 @@
 //! A snapshot of the in-memory ring only. Filter before taking the visible
 //! suffix to avoid exposing partial credentials when a window cuts a match.
-use crate::tui::{editor::ProtectedValues, fork_picker::unsafe_character, state::jobs::Tail};
+use crate::tui::{
+    editor::{sensitive_line, ProtectedValues},
+    fork_picker::unsafe_character,
+    state::jobs::Tail,
+};
 use opencode_core::background_shells::{ShellEntry, BACKGROUND_OUTPUT_CAPACITY};
 
 const MAX_BYTES: usize = 16 * 1024;
@@ -120,31 +124,6 @@ pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
         lines: lines.into(),
         clipped,
     }
-}
-
-// Also suppress common credential-bearing lines from tools which print
-// keys, authentication headers or URLs unknown to the configured stores.
-fn sensitive_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    [
-        "authorization",
-        "bearer ",
-        "api_key",
-        "api-key",
-        "apikey",
-        "password",
-        "passwd",
-        "private key",
-        "secret",
-        "cookie",
-        "token",
-        "sk-",
-        "ghp_",
-        "github_pat_",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-        || (line.contains("://") && line.contains('@'))
 }
 
 #[cfg(test)]

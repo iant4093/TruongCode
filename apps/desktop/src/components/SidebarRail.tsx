@@ -1,8 +1,9 @@
 // T22 Side tabs with the sidebar hidden (⇧⌘B): a slim icon rail keeps the
 // brand/top-left navigation visible and lets the workbench reclaim the width.
-import { Home, Menu, Plus, Search, Settings as SettingsIcon } from 'lucide-react';
+import { Home, Menu, PanelLeftOpen, Plus, Search, Settings as SettingsIcon } from 'lucide-react';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
+import type { useSidebarPeek } from '../lib/sidebarPeek';
 import { isTauri } from '../lib/tauri';
 import type { AppView, ShortcutAria, ShortcutHints } from '../lib/view';
 import type { ShellPhase } from './Sidebar';
@@ -21,7 +22,9 @@ export function SidebarRail({
   onSearchClosedTabs,
   onOpenSettings,
   onShowSidebar,
+  peek,
 }: {
+  peek?: ReturnType<typeof useSidebarPeek>;
   /** T50: effective shortcut hints (follows user rebinds). */
   hints?: ShortcutHints;
   /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
@@ -104,6 +107,21 @@ export function SidebarRail({
         </button>
       </nav>
       <div className="sidebar-rail-spacer" />
+      {peek && ready && (
+        <button
+          type="button"
+          className={peek.visible ? 'sidebar-rail-button is-active' : 'sidebar-rail-button'}
+          aria-label="Preview sidebar"
+          aria-expanded={peek.visible}
+          aria-controls={peek.visible ? 'app-sidebar' : undefined}
+          title={peek.visible ? 'Close sidebar preview' : 'Preview sidebar'}
+          disabled={disabled || !peek.enabled}
+          data-sidebar-preview-trigger
+          onClick={peek.toggle}
+        >
+          <PanelLeftOpen size={16} strokeWidth={1.7} aria-hidden="true" />
+        </button>
+      )}
       <button
         type="button"
         className="sidebar-rail-button"

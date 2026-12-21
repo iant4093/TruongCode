@@ -6,6 +6,7 @@ import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionDto } from '../contract';
+import { ContextMenu } from '../components/ContextMenu';
 import { SessionMenu, SESSION_MENU_ID } from '../components/SessionMenu';
 import { CROSS_PROJECT_MENU_NOTE } from '../lib/sessionActions';
 
@@ -262,4 +263,37 @@ describe('SessionMenu — T89 move to workspace/worktree', () => {
     render({ session: { ...SESSION, parent_id: 'b-parent', mode: 'explore' } });
     expect(actionIds()).not.toContain('move');
   });
+});
+
+describe('menus while following streamed output', () => {
+  for (const mode of ['session', 'context']) {
+    it(mode + ' keeps an unrelated menu usable and closes on owner movement', () => {
+      const transcript = document.createElement('div');
+      transcript.className = 'workbench-scroll';
+      document.body.appendChild(transcript);
+      const close = vi.fn();
+      try {
+        if (mode === 'session') render({ point: { x: 10, y: 20 }, onClose: close });
+        else act(() => root.render(createElement(ContextMenu, {
+          request: { id: 1, x: 10, y: 20, label: 'Actions', anchor, sections: [] },
+          onDismiss: close,
+        })));
+        const popup = document.querySelector('[role="menu"]')!;
+        popup.dispatchEvent(new Event('scroll'));
+        popup.dispatchEvent(new WheelEvent('wheel'));
+        transcript.dispatchEvent(new Event('scroll'));
+        expect(close).not.toHaveBeenCalled();
+        transcript.dispatchEvent(new WheelEvent('wheel'));
+        expect(close).toHaveBeenCalledTimes(1);
+        transcript.appendChild(anchor);
+        transcript.dispatchEvent(new Event('scroll'));
+        expect(close).toHaveBeenCalledTimes(2);
+        anchor.remove();
+        transcript.dispatchEvent(new Event('scroll'));
+        expect(close).toHaveBeenCalledTimes(3);
+      } finally {
+        transcript.remove();
+      }
+    });
+  }
 });

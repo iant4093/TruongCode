@@ -868,8 +868,14 @@ pub async fn import_session_file(
 
 /// Home overview: used projects plus recent top-level sessions across workspaces.
 #[tauri::command]
-pub async fn get_home_overview(state: State<'_, Arc<AppRuntime>>) -> Result<HomeOverview, String> {
-    state.inner().home_overview().await
+pub async fn get_home_overview(
+    state: State<'_, Arc<AppRuntime>>,
+    workspace: Option<String>,
+) -> Result<HomeOverview, String> {
+    state
+        .inner()
+        .home_overview_scoped(workspace.as_deref())
+        .await
 }
 
 /// Verify at most the ten saved closed tabs outside Home's recent rows.
@@ -1414,8 +1420,27 @@ pub fn workspace_watch_status(state: State<'_, Arc<AppRuntime>>) -> WorkspaceWat
 #[tauri::command]
 pub async fn open_in_editors(
     state: State<'_, Arc<AppRuntime>>,
+    include_terminals: Option<bool>,
 ) -> Result<Vec<OpenInEditor>, String> {
-    state.inner().open_in_editors().await
+    state
+        .inner()
+        .open_in_targets(include_terminals.unwrap_or_default())
+        .await
+}
+
+/// Open the project or the directory containing a selected file in a
+/// specific installed terminal. The WebView never supplies an executable.
+#[tauri::command]
+pub async fn open_in_terminal(
+    state: State<'_, Arc<AppRuntime>>,
+    path: Option<String>,
+    terminal: String,
+    expected_workspace: String,
+) -> Result<(), String> {
+    state
+        .inner()
+        .open_in_terminal(path, terminal, expected_workspace)
+        .await
 }
 
 /// T32: reveal a workspace-relative file/folder (or the workspace root when

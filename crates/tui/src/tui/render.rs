@@ -49,6 +49,7 @@ use crate::tui::theme::Theme;
 
 pub(super) mod credentials;
 mod diagnostics;
+mod diff;
 mod excerpt;
 mod export;
 mod fork;
@@ -68,7 +69,9 @@ const MAX_COMPACTION_LINES: usize = 16;
 
 /// Render one complete frame of the TUI.
 pub fn draw(frame: &mut Frame, state: &AppState) {
-    if super::debug::draw(frame, state).is_none() {
+    if let Some(menu) = state.displayed_diff() {
+        diff::draw(frame, menu, &Theme::default());
+    } else if super::debug::draw(frame, state).is_none() {
         draw_frame(frame, state);
     }
     super::theme::colors::finish(frame, state.monochrome());
@@ -214,6 +217,13 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
         let (rect, page) = diagnostics::layout(frame.area(), menu.expanded);
         menu.width = usize::from(rect.width.saturating_sub(2));
         menu.page = page;
+    }
+    if state.displayed_diff().is_some() {
+        if let Overlay::Diff(menu) = &mut state.overlay {
+            diff::prepare(area, menu);
+            diff::draw(frame, menu, &Theme::default());
+            return;
+        }
     }
     if let Overlay::Workers(menu) = &mut state.overlay {
         workers::prepare(
@@ -1669,6 +1679,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             }
             add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
         }
+        Overlay::Diff(_) => add_key_hint(&mut spans, "Esc", "close review", theme),
         Overlay::Workers(menu) => {
             if menu.confirm.is_some() {
                 add_key_hint(&mut spans, "Ctrl+Y", "request stop", theme);

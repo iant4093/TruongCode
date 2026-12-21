@@ -204,6 +204,8 @@ pub enum Effect {
     Jobs(Uuid),
     /// Act on a single pending worker picker request.
     Workers(Uuid),
+    /// Open only the live diff snapshot requested by this terminal.
+    Diff(Uuid),
     /// Browse already visible attachments or confirm removal of a staged file.
     Media {
         session: Uuid,
@@ -408,6 +410,8 @@ pub struct ToolCard {
     pub output: String,
     /// Optional unified diff emitted by mutating tools.
     pub diff: Option<String>,
+    // Only exact paired live events can authorize an in-memory review.
+    diff_origin: Option<diff::Origin>,
     /// Whether the tool reported an error.
     pub is_error: bool,
     /// Whether the tool output was truncated by the runtime.
@@ -445,6 +449,7 @@ impl ToolCard {
             progress: String::new(),
             output: String::new(),
             diff: None,
+            diff_origin: None,
             is_error: false,
             truncated: false,
             images: Vec::new(),
@@ -618,6 +623,8 @@ pub fn format_tokens(tokens: u64) -> String {
 
 #[path = "activity.rs"]
 mod activity;
+#[path = "diff.rs"]
+pub(super) mod diff;
 mod edit;
 #[path = "jobs.rs"]
 pub(super) mod jobs;
@@ -1075,6 +1082,8 @@ pub enum Overlay {
     Jobs(Box<jobs::Menu>),
     /// Worker metadata only. The host keeps any live cancellation handles.
     Workers(Box<workers::Menu>),
+    /// Read-only, session-local file changes.
+    Diff(Box<diff::Menu>),
     /// Visible attachments only, with a local first-frame thumbnail.
     Media(super::media::MediaViewer),
     /// Search current-session diagnostics without changing the draft.
@@ -1212,6 +1221,7 @@ impl Overlay {
                 | Overlay::Media(_)
                 | Overlay::Jobs(_)
                 | Overlay::Workers(_)
+                | Overlay::Diff(_)
                 | Overlay::Diagnostics(_)
                 | Overlay::Stats(_)
                 | Overlay::Lineage(_)
@@ -1975,6 +1985,7 @@ impl AppState {
                 push_or_append_reasoning(&mut self.transcript, *message_id, delta);
             }
             AgentEvent::ToolCallStarted {
+                session_id,
                 call_id,
                 message_id,
                 name,
@@ -1986,6 +1997,7 @@ impl AppState {
                 let mut card = ToolCard::new(call_id.clone(), name.clone(), arguments.clone());
                 card.message_id = Some(*message_id);
                 card.started_at = Some(Instant::now());
+                card.diff_origin = diff::Origin::start(self, *session_id, name);
                 self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
             }
             AgentEvent::ToolCallProgress { call_id, delta, .. } => {
@@ -1996,6 +2008,7 @@ impl AppState {
                 }
             }
             AgentEvent::ToolCallCompleted {
+                session_id,
                 message_id,
                 call_id,
                 name,
@@ -2008,6 +2021,16 @@ impl AppState {
             } => {
                 let index = self.completion_card(*message_id, call_id, name);
                 if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
+                    if card.message_id != Some(*message_id)
+                        || card.name != *name
+                        || card.started_at.is_none()
+                        || card
+                            .diff_origin
+                            .as_ref()
+                            .is_some_and(|origin| origin.session != *session_id)
+                    {
+                        card.diff_origin = None;
+                    }
                     if card.status == ToolStatus::Running {
                         let duration = card.elapsed_ms(Instant::now());
                         card.finish(
@@ -3325,6 +3348,7 @@ impl AppState {
             Overlay::Diagnostics(_)
                 | Overlay::Jobs(_)
                 | Overlay::Workers(_)
+                | Overlay::Diff(_)
                 | Overlay::Settings(_)
                 | Overlay::Export(_)
                 | Overlay::Fork(_)
@@ -3570,6 +3594,7 @@ impl AppState {
             }
             Overlay::Jobs(menu) => menu.step(delta > 0, false),
             Overlay::Workers(menu) => menu.step(delta > 0, false),
+            Overlay::Diff(menu) => menu.scroll(delta > 0, 1),
             Overlay::Media(menu) => {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
@@ -3711,6 +3736,7 @@ impl AppState {
             | Overlay::Media(_)
             | Overlay::Jobs(_)
             | Overlay::Workers(_)
+            | Overlay::Diff(_)
             | Overlay::Diagnostics(_)
             | Overlay::Stats(_)
             | Overlay::Lineage(_)
@@ -3868,6 +3894,7 @@ impl AppState {
                         | BuiltinCommand::Queue
                         | BuiltinCommand::Jobs
                         | BuiltinCommand::Workers
+                        | BuiltinCommand::Diff
                         | BuiltinCommand::Media
                         | BuiltinCommand::Diagnostics
                         | BuiltinCommand::Stats
@@ -3930,6 +3957,7 @@ impl AppState {
                     BuiltinCommand::Media => self.request_media(true),
                     BuiltinCommand::Jobs => self.request_jobs(true),
                     BuiltinCommand::Workers => self.request_workers(true),
+                    BuiltinCommand::Diff => self.request_diff(true),
                     BuiltinCommand::Export => self.request_export(true),
                     BuiltinCommand::Diagnostics => {
                         self.open_diagnostics("", true);

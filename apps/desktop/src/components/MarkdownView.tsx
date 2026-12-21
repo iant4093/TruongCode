@@ -17,8 +17,9 @@
 // fallback. T112: `mermaid="closed"` is the transcript mode — only fully
 // closed fences become diagrams, so a partial/unfinished streaming block
 // stays an ordinary code block instead of rendering or erroring early.
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FC, MouseEvent } from 'react';
+import { observeCodeBlocks } from '../lib/codeBlocks';
 import { copyToClipboard } from '../lib/clipboard';
 import { ensureHighlighter, highlightCode, isHighlighterReady } from '../lib/highlight';
 import { renderMarkdown, type MarkdownOptions } from '../lib/markdown';
@@ -124,6 +125,14 @@ const MarkdownViewImpl: FC<{
     };
   }, [text, renderOptions, mermaid]);
 
+  const root = useRef<HTMLDivElement>(null);
+  // A re-highlight of the same Markdown keeps local choices. Replacing the
+  // text, Markdown mode or workspace starts with the applicable defaults.
+  const overrides = useMemo(() => new Map<number, boolean>(), [text, mermaid, navigation?.workspace]);
+  useLayoutEffect(() => {
+    if (root.current) return observeCodeBlocks(root.current, overrides);
+  }, [rendered, overrides]);
+
   async function handleClick(event: MouseEvent<HTMLDivElement>) {
     const target = event.target instanceof Element ? event.target : null;
     const link = target?.closest<HTMLElement>('[data-reply-link],a[href]');
@@ -173,7 +182,7 @@ const MarkdownViewImpl: FC<{
   // separately in `lib/mermaid.ts`).
   if (rendered.kind === 'mixed') {
     return (
-      <div className="md-body" onClick={handleClick} onAuxClick={handleClick}>
+      <div ref={root} className="md-body" onClick={handleClick} onAuxClick={handleClick}>
         {rendered.segments.map((segment, index) =>
           segment.kind === 'markdown' ? (
             segment.html.length > 0 ? (
@@ -195,6 +204,7 @@ const MarkdownViewImpl: FC<{
   }
   return (
     <div
+      ref={root}
       className="md-body"
       onClick={handleClick}
       onAuxClick={handleClick}

@@ -777,3 +777,29 @@ fn mini_pty_model_connect_keeps_search_and_masked_entry_off_scrollback() {
     }
     assert!(!root.path().join("data/opencode-rs/auth.toml").exists());
 }
+
+#[test]
+fn mini_pty_session_diff_keeps_review_and_help_out_of_scrollback() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"/diff\r");
+    term.wait(ENTER);
+    term.wait("Live file changes");
+    term.wait("No live changes");
+    term.send(b"?");
+    term.wait("keyboard shortcuts");
+    term.send(b"\x1b");
+    term.wait("No live changes");
+    term.send(b"q");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    for private in [
+        "/diff",
+        "Live file changes",
+        "No live changes",
+        "keyboard shortcuts",
+    ] {
+        assert!(!public.contains(private));
+    }
+}

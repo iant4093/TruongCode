@@ -210,6 +210,38 @@ export function saveSessionUpdate(
   }
 }
 
+/** A project read action is all-or-nothing. Recheck the raw unread list and
+ * visibility at commit time and preserve unrelated fields from other windows. */
+export function saveHomeRead(
+  before: SessionUiState, ids: readonly string[], storage: SessionStateStorage | null = defaultStorage(),
+): SessionUiState | 'failed' | 'stale' {
+  if (!storage) return 'failed';
+  try {
+    const raw = storage.getItem(SESSION_STATE_STORAGE_KEY);
+    if (raw === null) return 'stale';
+    const source: unknown = JSON.parse(raw);
+    if (!isRecord(source) || !Array.isArray(source.unread)) return 'failed';
+    const targets = new Set(ids);
+    if (!targets.size || targets.size !== ids.length ||
+        source.unread.length !== before.unread.length ||
+        source.unread.some((id, index) => id !== before.unread[index]) ||
+        ids.some((id) => !before.unread.includes(id))) return 'stale';
+    for (const key of ['muted', 'archived', 'hidden'] as const) {
+      const list = source[key];
+      if (list !== undefined && (!Array.isArray(list) ||
+          list.some((id) => typeof id !== 'string' || id.trim() !== id))) return 'failed';
+      if (ids.some((id) => before[key].includes(id) || list?.includes(id))) return 'stale';
+    }
+    const unread = before.unread.filter((id) => !targets.has(id));
+    const body = JSON.stringify({ ...source, unread });
+    if (storage.getItem(SESSION_STATE_STORAGE_KEY) !== raw) return 'stale';
+    storage.setItem(SESSION_STATE_STORAGE_KEY, body);
+    return { ...before, unread };
+  } catch {
+    return 'failed';
+  }
+}
+
 function normalizeId(id: string): string {
   return typeof id === 'string' ? id.trim() : '';
 }

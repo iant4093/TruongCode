@@ -16,9 +16,10 @@
 //   plain-text snippets with safe highlighted segments.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, Eye, Search, X } from 'lucide-react';
-import type { HomeSession, ProjectDto, SessionSearchHit } from '../contract';
+import type { HomeOverview, HomeSession, ProjectDto, SessionSearchHit } from '../contract';
 import { searchSessionTranscripts } from '../contract';
 import { describeError } from '../lib/format';
+import { useSearchRecents } from '../lib/searchRecents';
 import { useResultKeys } from '../lib/sessionResultKeys';
 import { searchHomeSessions } from '../lib/home';
 import {
@@ -51,6 +52,8 @@ const NO_PROJECTS: ProjectDto[] = [];
 export function SearchView({
   sessions: recent,
   projects = NO_PROJECTS,
+  historyOverview,
+  hiddenEmptyIds = [],
   initialWorkspace = '',
   loading,
   error,
@@ -75,6 +78,9 @@ export function SearchView({
 }: {
   sessions: readonly HomeSession[];
   projects?: readonly ProjectDto[];
+  /** Unfiltered Home snapshot for detecting when other projects filled the list. */
+  historyOverview?: HomeOverview;
+  hiddenEmptyIds?: readonly string[];
   initialWorkspace?: string;
   loading: boolean;
   error: string | null;
@@ -121,10 +127,6 @@ export function SearchView({
   const options = useMemo(() => searchProjectOptions(projects), [projects]);
   // A stale or temporarily missing selection must never enlarge the search.
   const unavailable = workspace !== '' && !options.has(workspace);
-  const sessions = useMemo(
-    () => recent.filter((row) => row.parent_id === null && (!workspace || row.workspace_path === workspace)),
-    [recent, workspace],
-  );
   const [showArchived, setShowArchived] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
   const [now] = useState(() => Date.now());
@@ -155,6 +157,11 @@ export function SearchView({
   const queryState = searchQueryState(query);
   const filtering = queryState !== 'empty';
   const searching = !unavailable && queryState === 'ready';
+  const history = useSearchRecents(historyOverview, filtering || unavailable ? '' : workspace, loading, retryNonce);
+  const sessions = useMemo(() => {
+    if (history) return history.status === 'ready' ? history.sessions : [];
+    return recent.filter((row) => row.parent_id === null && (!workspace || row.workspace_path === workspace));
+  }, [history, recent, workspace]);
 
   // Debounced full-text search with stale-response suppression. A new query
   // (or Retry) invalidates every in-flight request; responses for anything but
@@ -201,14 +208,16 @@ export function SearchView({
 
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
   const hiddenSet = useMemo(() => new Set(hiddenIds), [hiddenIds]);
-  const pendingSet = useMemo(() => new Set(pendingDeletedIds), [pendingDeletedIds]);
+  const pendingSet = useMemo(
+    () => new Set([...pendingDeletedIds, ...hiddenEmptyIds]), [pendingDeletedIds, hiddenEmptyIds],
+  );
   const overviewArchivedCount = useMemo(
-    () => sessions.filter((session) => archivedSet.has(session.id)).length,
-    [sessions, archivedSet],
+    () => sessions.filter((session) => !pendingSet.has(session.id) && archivedSet.has(session.id)).length,
+    [sessions, archivedSet, pendingSet],
   );
   const overviewHiddenCount = useMemo(
-    () => sessions.filter((session) => hiddenSet.has(session.id)).length,
-    [sessions, hiddenSet],
+    () => sessions.filter((session) => !pendingSet.has(session.id) && hiddenSet.has(session.id)).length,
+    [sessions, hiddenSet, pendingSet],
   );
   const outcome: SearchOutcome | null =
     searching && search.status !== 'idle' && search.query === trimmed && search.workspace === workspace
@@ -290,6 +299,7 @@ export function SearchView({
     summary = `${sessionCountLabel(recents.length)}${
       showArchived && overviewArchivedCount > 0 ? ' · incl. archived' : ''
     }${showHidden && overviewHiddenCount > 0 ? ' · incl. hidden' : ''}`;
+    if (history?.status === 'ready' && history.truncated) summary += ' · most recent 200';
   } else if (searchReady !== null) {
     summary =
       visibleHits.length === 0 ? 'No matches' : sessionCountLabel(visibleHits.length);
@@ -405,8 +415,16 @@ export function SearchView({
           <div className="search-error error-banner" role="status">
             {loading ? 'Checking project…' : 'This project is no longer available. Choose another project.'}
           </div>
+        ) : history?.status === 'error' ? (
+          <div className="search-error error-banner" role="alert">
+            <span>Could not load recent sessions for this project.</span>
+            <button type="button" className="button button-quiet home-retry"
+              onClick={() => setRetryNonce((current) => current + 1)}>
+              Retry
+            </button>
+          </div>
         ) : queryState === 'empty' ? (
-          initialLoading ? (
+          initialLoading || history?.status === 'pending' ? (
             <div className="search-loading" role="status">
               <Spinner size={15} />
               <span>Loading…</span>

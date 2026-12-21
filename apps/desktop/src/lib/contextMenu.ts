@@ -592,6 +592,8 @@ export interface ProjectMenuOptions {
   path: string;
   /** Search is available on a registered Home project row. */
   offerSearch?: boolean;
+  /** Eligible unread chats among this project's visible Home recents. */
+  readableCount?: number;
   isCurrent: boolean;
   canOpen: boolean;
   /** Platform wording for the T32 reveal action (`Reveal in Finder`, …). */
@@ -606,6 +608,7 @@ export interface ProjectMenuOptions {
  */
 export function projectMenuSections(options: ProjectMenuOptions): MenuSectionSpec[] {
   const path = options.path.trim();
+  const count = options.readableCount ?? 0;
   return [
     section('project', [
       {
@@ -618,6 +621,12 @@ export function projectMenuSections(options: ProjectMenuOptions): MenuSectionSpe
         id: 'project-search',
         label: 'Search sessions here',
         description: 'Search this project without switching workspaces',
+        enabled: options.canOpen && path.length > 0,
+      }] : []),
+      ...(options.offerSearch && Number.isSafeInteger(count) && count > 0 ? [{
+        id: 'project-read',
+        label: `Mark ${count} recent chat${count === 1 ? '' : 's'} as read`,
+        description: 'Mark only visible unread chats in this project as read. Running and muted chats stay unchanged.',
         enabled: options.canOpen && path.length > 0,
       }] : []),
       {

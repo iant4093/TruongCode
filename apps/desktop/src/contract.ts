@@ -358,15 +358,15 @@ export interface ClosedChatOwner {
   created_at: number;
 }
 
-/** Cross-workspace Home overview returned by `get_home_overview` (T5.1). */
+/** Global or project-scoped Home overview returned by `get_home_overview`. */
 export interface HomeOverview {
   /** Normalized canonical path of the active workspace. */
   workspace_path: string;
-  /** Used projects (current pinned first, stale directories excluded). */
+  /** Used projects (active first), or only the requested available project. */
   projects: ProjectDto[];
   /** Recent top-level sessions across listed projects, newest first (max 200). */
   sessions: HomeSession[];
-  /** T70: every session currently running a turn across all projects. */
+  /** Running sessions, restricted to the returned rows for a scoped lookup. */
   running_session_ids?: string[];
 }
 
@@ -1496,11 +1496,15 @@ export function listProjects(): Promise<ProjectDto[]> {
 }
 
 /**
- * Home overview: used projects plus recent top-level sessions across every
- * listed project, newest first (host-capped at 200).
+ * List recent primary sessions across all available projects or in one
+ * exact project, newest first (host-capped at 200).
  */
-export function getHomeOverview(): Promise<HomeOverview> {
-  return invoke<HomeOverview>('get_home_overview');
+export function getHomeOverview(workspace?: string): Promise<HomeOverview> {
+  // A project filter applies before the host's cap. The active workspace
+  // path in the reply still identifies the display that requested it.
+  return workspace === undefined
+    ? invoke<HomeOverview>('get_home_overview')
+    : invoke<HomeOverview>('get_home_overview', { workspace });
 }
 
 /**
@@ -3640,7 +3644,7 @@ export interface WorkspaceTreeListing {
 
 /** One editor the host can open workspace files/folders in. */
 export interface OpenInEditor {
-  /** Allowlisted id: `system`, `vscode`, `cursor`, `zed`, `sublime`. */
+  /** Fixed editor id, or a terminal id when explicitly requested. */
   id: string;
   /** Human label (`System default`, `VS Code`, `Cursor`, …). */
   label: string;
@@ -3654,8 +3658,19 @@ export function listWorkspaceTree(limit = 2000): Promise<WorkspaceTreeListing> {
 }
 
 /** Installed open-in editors (system default first, then VS Code/Cursor/Zed/Sublime). */
-export function listOpenInEditors(): Promise<OpenInEditor[]> {
-  return invoke<OpenInEditor[]>('open_in_editors');
+export function listOpenInEditors(includeTerminals = false): Promise<OpenInEditor[]> {
+  return includeTerminals
+    ? invoke<OpenInEditor[]>('open_in_editors', { includeTerminals })
+    : invoke<OpenInEditor[]>('open_in_editors');
+}
+
+/** The host opens a directory only. A file contributes its parent. */
+export function openInTerminal(
+  path: string | null,
+  terminal: string,
+  expectedWorkspace: string,
+): Promise<void> {
+  return invoke<void>('open_in_terminal', { path, terminal, expectedWorkspace });
 }
 
 /** A file manager might open a folder without supporting item selection.

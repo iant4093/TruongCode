@@ -26,7 +26,7 @@ import {
   quickOpenEmptyLabel,
   quickOpenOptionId,
 } from '../lib/files';
-import { quickOpenMenuSections } from '../lib/openIn';
+import { quickOpenMenuSections, terminalMenuHandlers } from '../lib/openIn';
 import {
   getContextMenuRequest,
   showContextMenu,
@@ -217,6 +217,7 @@ export function QuickOpen({
     event.preventDefault();
     event.stopPropagation();
     const at = { x: event.clientX, y: event.clientY };
+    const anchor = event.currentTarget;
     const specs = quickOpenMenuSections({ editors, revealLabel });
     showContextMenu({
       x: at.x,
@@ -225,11 +226,14 @@ export function QuickOpen({
       menuId: 'quick-open-context-menu',
       testId: 'context-menu-quick-open',
       width: 236,
-      estimatedHeight: 170,
+      estimatedHeight: 170 + (specs.find((s) => s.id === 'terminals')?.items.length ?? 0) * 36,
       anchor: inputRef.current,
       fallbackFocus: inputRef.current,
       header: { title: match.name, meta: match.path },
       sections: toContextSections(specs, QUICK_OPEN_MENU_ICONS, {
+        ...terminalMenuHandlers(editors, (id) => {
+          if (anchor.isConnected && !anchor.closest('[hidden], [inert]')) onOpenInEditor(match.path, id);
+        }),
         'file-open': {
           onSelect: () => chooseRef.current(match),
         },

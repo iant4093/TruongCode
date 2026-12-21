@@ -115,6 +115,9 @@ impl AppState {
             }
             return;
         }
+        if matches!(self.overlay, super::state::Overlay::Diff(_)) {
+            return;
+        }
         if let super::state::Overlay::Workers(menu) = &mut self.overlay {
             menu.disarm();
             return;

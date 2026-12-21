@@ -104,6 +104,7 @@ import {
   listEmptySessions,
   pruneEmptySessions,
   openInEditor,
+  openInTerminal,
   openSessionAnywhere,
   moveSession,
   openWorkspace,
@@ -283,7 +284,7 @@ import { FindBar } from './components/FindBar';
 import { McpPicker } from './components/McpPicker';
 import { MessageNav } from './components/MessageNav';
 import { adjacentPrompt, promptRows, scrollToPrompt, type PromptCursor } from './lib/messageNav';
-import { HomeView } from './components/HomeView';
+import { HomeView, type HomeProject } from './components/HomeView';
 import { Inspector } from './components/Inspector';
 import { ModelPickerDialog } from './components/ModelPickerDialog';
 import {
@@ -340,6 +341,7 @@ import { resolveTextRendering } from './lib/textRendering';
 import { TerminalToggleButton } from './components/TerminalToggleButton';
 import { Sidebar } from './components/Sidebar';
 import { SidebarRail } from './components/SidebarRail';
+import { useSidebarPeek } from './lib/sidebarPeek';
 import { TopTabsBar } from './components/TopTabsBar';
 import { TurnCard } from './components/TurnCard';
 import {
@@ -442,6 +444,7 @@ import {
   type WorkspaceWatchScheduler,
 } from './lib/workspaceWatch';
 import { homeSessionToDto } from './lib/home';
+import { projectActivity, verifyHomeRead } from './lib/homeUnread';
 import {
   collectSidebarProjects,
   effectiveSidebarScope,
@@ -668,6 +671,7 @@ import {
   isSessionUnread,
   loadSessionState,
   readSessionState,
+  saveHomeRead,
   markSessionRead,
   markSessionUnread,
   SESSION_STATE_STORAGE_KEY,
@@ -708,6 +712,7 @@ import {
   FALLBACK_OPEN_IN_EDITORS,
   OPEN_IN_INVALID_EDITOR_TOAST,
   openInFailureToast,
+  isExternalTerminal,
   platformKind,
   revealFailureToast,
   selectionNotice,
@@ -1180,6 +1185,7 @@ const TAB_MENU_ICONS: Record<string, ContextMenuIcon> = {
 const PROJECT_MENU_ICONS: Record<string, ContextMenuIcon> = {
   'project-open': FolderOpen,
   'project-search': Search,
+  'project-read': CheckCircle2,
   'project-switch': ChevronsUpDown,
   'project-copy-path': Copy,
   'project-reveal': FolderOpen,
@@ -1710,6 +1716,7 @@ export function App() {
   const [state, setState] = useState<AppState>(initialAppState);
   const ref = useRef<AppState>(state);
   const pinRevision = useRef(0);
+  const homeReadRevision = useRef(0);
   const [sectionHistory] = useState(() => new TabSectionHistory());
   const sectionToast = useRef<{ token: number; id: number } | null>(null);
   const [diagnosticHistory] = useState(() => new DiagnosticHistory());
@@ -2427,7 +2434,7 @@ export function App() {
     if (state.phase !== 'ready') return;
     let cancelled = false;
     update((current) => ({ ...current, openInEditors: [...FALLBACK_OPEN_IN_EDITORS] }));
-    void listOpenInEditors()
+    void listOpenInEditors(true)
       .then((editors) => {
         if (cancelled || editors.length === 0) return;
         update((current) => ({ ...current, openInEditors: editors }));
@@ -7750,6 +7757,8 @@ export function App() {
   }
 
   function markUnreadFor(sessionId: string, failure?: TabFailure) {
+    // A new completion can arrive for an already unread row during verification.
+    homeReadRevision.current++;
     const cur = ref.current;
     const sessionUi = markSessionUnread(cur.sessionUi, sessionId);
     if (sessionUi !== cur.sessionUi) commitSessionUi(sessionUi);
@@ -10400,9 +10409,9 @@ export function App() {
     });
   }
 
-  /** T27: project row menu (Home/Settings/Projects) — Open project + Copy path. */
+  /** Home may also attach the unread rows shown when the menu was opened. */
   function openProjectRowContextMenu(
-    project: { name: string; path: string },
+    project: HomeProject,
     anchor: HTMLElement,
     point?: ContextMenuPoint,
     query?: string,
@@ -10422,11 +10431,27 @@ export function App() {
       s.overview?.workspace_path === s.board.workspacePath &&
       s.overview.projects.some((entry) => entry.path === project.path);
     const offerSearch = canSearchProject(cur);
+    const targets = project.activity?.readable;
+    const revision = homeReadRevision.current;
+    const hidden = previousHidden.current;
+    const current = () => {
+      const s = ref.current;
+      return canSearchProject(s) && anchor.matches('button.home-project-row:enabled') &&
+        !document.hidden && !s.overviewLoading && !s.overviewError && s.overview === cur.overview &&
+        revision === homeReadRevision.current && s.sessionUi === cur.sessionUi &&
+        s.tabFailures === cur.tabFailures && s.pendingDelete === cur.pendingDelete &&
+        s.board.sessions === cur.board.sessions && s.board.activeSession === cur.board.activeSession &&
+        s.board.runningSessionId === cur.board.runningSessionId &&
+        s.board.runningSessionIds === cur.board.runningSessionIds && s.board.busy === cur.board.busy &&
+        hidden === previousHidden.current;
+    };
+    const readableCount = targets?.length && current() ? targets.length : 0;
     const specs = projectMenuSections({
       path: project.path,
       isCurrent,
       canOpen,
       offerSearch,
+      readableCount,
       revealLabel: REVEAL_LABEL,
     });
     const sections = toContextSections(specs, PROJECT_MENU_ICONS, {
@@ -10438,6 +10463,25 @@ export function App() {
       'project-search': {
         onSelect: () => {
           if (canSearchProject(ref.current)) handleOpenSearch(query, project.path);
+        },
+      },
+      'project-read': {
+        restoreFocusOnSelect: true,
+        onSelect: async () => {
+          if (!readableCount || !targets) return;
+          const verified = current() && await verifyHomeRead(
+            cur.board.workspacePath, project.path, targets, closedChatOwners, getHomeOverview,
+          );
+          const result = verified && current()
+            ? saveHomeRead(cur.sessionUi, targets.map((row) => row.id)) : 'stale';
+          if (typeof result === 'string') {
+            if (anchor.isConnected && ref.current.view === 'home') pushToast('warning',
+              result === 'failed' ? 'Could not save the read marks. No chats were changed.'
+                : 'Could not verify the recent chats. No marks were changed.');
+            return;
+          }
+          update((s) => ({ ...s, sessionUi: result }));
+          pushToast('success', `Marked ${readableCount} recent chat${readableCount === 1 ? '' : 's'} as read.`);
         },
       },
       'project-copy-path': {
@@ -10465,8 +10509,8 @@ export function App() {
       label: `Project actions for ${project.name}`,
       menuId: 'project-context-menu',
       testId: 'context-menu-project',
-      width: 220,
-      estimatedHeight: offerSearch ? 144 : 112,
+      width: readableCount ? 248 : 220,
+      estimatedHeight: readableCount ? 176 : offerSearch ? 144 : 112,
       anchor,
       fallbackFocus: composerFallback(),
       header: { title: project.name, meta: project.path },
@@ -13219,6 +13263,22 @@ export function App() {
 
   /** T32: Open in editor with a short error toast; never throws. */
   async function handleOpenInEditor(path: string | null, editorId: string | null) {
+    if (isExternalTerminal(editorId)) {
+      const current = ref.current;
+      const workspace = state.board.workspacePath;
+      if (!workspace || current.board.workspacePath !== workspace || current.workspaceBusy ||
+          current.pendingSessionId || current.resyncing || current.phase !== 'ready' ||
+          current.openInEditors !== state.openInEditors ||
+          !current.openInEditors.some((entry) => entry.id === editorId && entry.available)) return;
+      try {
+        await openInTerminal(path, editorId, workspace);
+      } catch (reason: unknown) {
+        if (ref.current.board.workspacePath === workspace) {
+          pushToast('error', describeError(reason) || 'Could not open the terminal.');
+        }
+      }
+      return;
+    }
     try {
       const notice = selectionNotice(await openInEditor(path, editorId));
       if (notice) pushToast('info', notice);
@@ -14933,7 +14993,10 @@ export function App() {
   const sectionsBlocked = !!sectionActionBlocked(state) || !!state.tabSectionDialog;
   useEffect(() => {
     const receive = (event: StorageEvent) => {
-      if (event.key === null || event.key === SESSION_STATE_STORAGE_KEY) syncPinLayout();
+      if (event.key === null || event.key === SESSION_STATE_STORAGE_KEY) {
+        homeReadRevision.current++;
+        syncPinLayout();
+      }
     };
     window.addEventListener('storage', receive);
     return () => window.removeEventListener('storage', receive);
@@ -15073,6 +15136,22 @@ export function App() {
     state.deleteTarget !== null ||
     state.rewindTarget !== null ||
     state.moveTarget !== null;
+  const sidebarPeek = useSidebarPeek({
+    enabled: state.preferences.interfaceLayout === 'side' && !state.preferences.sidebarVisible &&
+      !modalOpen && !sectionActionBlocked(state) && !state.setupFromComposer,
+    owner: state.composerOwner,
+    view: state.view,
+    held: !!(state.sessionMenu || state.projectMenuAnchor || state.worktreeMenuAnchor),
+    onDismiss() {
+      const cur = ref.current;
+      const panel = '[data-sidebar-preview]';
+      if (cur.sessionMenu?.anchor.closest(panel)) closeSessionMenu(false);
+      if (cur.projectMenuAnchor?.closest(panel)) closeProjectMenu();
+      if (cur.worktreeMenuAnchor?.closest(panel)) closeWorktreeMenu();
+      if (getContextMenuRequest()?.anchor?.closest(panel)) hideContextMenu();
+      if (cur.tabSelection?.surface === 'recent') clearTabSelection();
+    },
+  });
   // T38/T72: the native child webview floats above ALL HTML, so App-state
   // overlays that could cover the Browser tab must hide it while they are up.
   // The dock's own tabs/header are not "obscuring": the native view measures
@@ -15081,7 +15160,7 @@ export function App() {
   // DOM popovers not tracked here (context menu, composer popups, lightbox,
   // toasts) are probed by BrowserPanel's rAF loop instead.
   const browserObscured =
-    modalOpen ||
+    sidebarPeek.visible || modalOpen ||
     state.questions.pending.length > 0 ||
     state.secretRequests.pending.length > 0 ||
     state.terminalOpen ||
@@ -16959,8 +17038,19 @@ export function App() {
     </div>
   );
 
+  const recentActivity = useMemo(() => {
+    const scope = {
+      overview: state.overview, sessionUi: state.sessionUi, pendingDelete: state.pendingDelete,
+      tabFailures: state.tabFailures,
+      board: { workspacePath: board.workspacePath, sessions: board.sessions, activeSession: board.activeSession },
+    };
+    const running = runningSessionIdsOf(board);
+    return (rows: readonly HomeSession[]) => projectActivity(scope, rows, running, inboxWaitingSignals);
+  }, [state.overview, state.sessionUi, state.pendingDelete, state.tabFailures, board.workspacePath,
+    board.sessions, board.activeSession, inboxWaitingSignals]);
   const homeView = (
     <HomeView
+      recentActivity={recentActivity}
       overview={visibleOverview}
       loading={state.overviewLoading}
       error={state.overviewError}
@@ -17001,6 +17091,8 @@ export function App() {
     <SearchView
       sessions={visibleOverview?.sessions ?? NO_SESSIONS}
       projects={visibleOverview?.workspace_path === board.workspacePath ? visibleOverview.projects : undefined}
+      historyOverview={state.overview?.workspace_path === board.workspacePath ? state.overview : undefined}
+      hiddenEmptyIds={hiddenEmptyIds}
       initialWorkspace={state.searchInitialWorkspace}
       loading={state.overviewLoading}
       error={state.overviewError}
@@ -17042,7 +17134,9 @@ export function App() {
 
   return (
     <>
-      <div className={frameClass} inert={modalOpen}>
+      <div className={frameClass} inert={modalOpen}
+        {...(showRail && sidebarPeek.enabled ? sidebarPeek.edgeEvents : {})}
+      >
         {windowsCaption && (
           <div className="windows-captions-layer" data-tauri-drag-region>
             <WindowsCaptionButtons />
@@ -17080,8 +17174,9 @@ export function App() {
             onStopTabTurn={(sessionId) => void handleStopSessionTurn(sessionId)}
           />
         )}
-        {showSidebar && (
+        {(showSidebar || sidebarPeek.visible) && (
           <Sidebar
+            onClosePreview={sidebarPeek.visible ? sidebarPeek.close : undefined}
             tabSections={tabSectionControls}
             pinControls={pinControls}
             onSearchClosedTabs={showClosedSearch}
@@ -17130,11 +17225,12 @@ export function App() {
             onOpenSessionMenu={onOpenSessionMenuStable}
             onRetryOverview={onRetryOverviewStable}
             onProjectContextMenu={onProjectContextMenuStable}
-            reveal={state.sidebarReveal}
+            reveal={sidebarPeek.visible ? null : state.sidebarReveal}
           />
         )}
         {showRail && (
           <SidebarRail
+            peek={sidebarPeek}
             onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}
             ariaShortcuts={shortcutAriaMap}

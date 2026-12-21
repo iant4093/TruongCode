@@ -165,6 +165,8 @@ import {
   openInButtonLabel,
   openInButtonTitle,
   openInMenuSections,
+  terminalMenuHandlers,
+  isExternalTerminal,
 } from '../lib/openIn';
 import { openExternalUrl } from '../lib/tauri';
 import {
@@ -731,13 +733,16 @@ export function FileViewer({
       string,
       { onSelect: () => void; restoreFocusOnSelect?: boolean }
     > = {
+      ...terminalMenuHandlers(editors, (id) => {
+        if (anchor.isConnected && !anchor.closest('[hidden], [inert]')) onOpenInEditor(displayPath, id);
+      }),
       reveal: {
         restoreFocusOnSelect: true,
         onSelect: () => onReveal(displayPath),
       },
     };
     for (const editor of editors) {
-      if (!editor.available) continue;
+      if (!editor.available || isExternalTerminal(editor.id)) continue;
       icons[editorMenuId(editor.id)] = ExternalLink;
       handlers[editorMenuId(editor.id)] = {
         restoreFocusOnSelect: true,
@@ -754,7 +759,7 @@ export function FileViewer({
       menuId: 'file-viewer-open-in-menu',
       testId: 'context-menu-open-in',
       width: 236,
-      estimatedHeight: 220,
+      estimatedHeight: 220 + (specs.find((s) => s.id === 'terminals')?.items.length ?? 0) * 36,
       anchor,
       fallbackFocus: closeRef.current,
       sections: toContextSections(specs, icons, handlers),

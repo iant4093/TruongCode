@@ -3334,6 +3334,22 @@ async fn home_overview_caps_recent_sessions_at_the_host_limit_newest_first() {
     let repository =
         opencode_storage::repository::SqliteRepository::open(&db_path).expect("open repo");
     let mut ids = Vec::new();
+    let other = fixture.add_workspace("older project");
+    let older_key = opencode_core::normalize_path(
+        &opencode_tui::runtime::canonicalize_workspace(&other).expect("older project"),
+    );
+    let older = repository
+        .create_session(
+            &opencode_storage::repository::NewSession::new(older_key.as_str(), TEST_MODEL)
+                .with_title("Before the global cutoff"),
+        )
+        .expect("older session");
+    repository
+        .create_session(
+            &opencode_storage::repository::NewSession::new(older_key.as_str(), TEST_MODEL)
+                .with_parent_id(older.id),
+        )
+        .expect("worker");
     let total = crate::app::HOME_SESSION_LIMIT + 5;
     for index in 0..total {
         let created = repository
@@ -3369,6 +3385,33 @@ async fn home_overview_caps_recent_sessions_at_the_host_limit_newest_first() {
         .sessions
         .windows(2)
         .all(|pair| pair[0].updated_at >= pair[1].updated_at));
+
+    let local = runtime
+        .home_overview_scoped(Some(&key))
+        .await
+        .expect("local");
+    assert_eq!(local.sessions, overview.sessions);
+    let foreign = runtime
+        .home_overview_scoped(Some(&older_key))
+        .await
+        .expect("older history");
+    assert_eq!(foreign.workspace_path, key);
+    assert_eq!(foreign.projects.len(), 1);
+    assert_eq!(foreign.projects[0].path, older_key);
+    assert_eq!(foreign.projects[0].session_count, 1);
+    assert_eq!(foreign.sessions.len(), 1);
+    assert_eq!(foreign.sessions[0].id, older.id);
+    assert!(foreign.sessions[0].parent_id.is_none());
+    assert!(foreign.running_session_ids.is_empty());
+    assert_eq!(runtime.home_overview().await.expect("unchanged"), overview);
+    std::fs::remove_dir_all(&other).expect("remove temporary project");
+    assert_eq!(
+        runtime
+            .home_overview_scoped(Some(&older_key))
+            .await
+            .expect_err("stale project"),
+        "This project is no longer available."
+    );
 
     runtime.shutdown().await;
     provider.shutdown().await;
@@ -11573,6 +11616,21 @@ async fn home_and_cross_workspace_session_ipc_commands_are_registered_with_the_d
         );
     }
 
+    let scoped = invoke_ipc(&webview, "get_home_overview", json!({"workspace": a_path}))
+        .expect("scoped overview IPC");
+    assert_eq!(scoped["workspace_path"], b_path);
+    assert_eq!(scoped["projects"], json!([projects[1]]));
+    assert_eq!(scoped["sessions"], json!([sessions[1]]));
+    assert_eq!(
+        invoke_ipc(
+            &webview,
+            "get_home_overview",
+            json!({"workspace": format!("{a_path}/.")})
+        )
+        .expect_err("not the exact registered key"),
+        json!("This project is no longer available.")
+    );
+
     // `open_session_anywhere` takes camelCase `{ sessionId }` and resolves with a
     // ready WorkspaceSnapshot on the session's workspace.
     let opened = invoke_ipc(
@@ -16870,6 +16928,41 @@ async fn open_in_and_tree_ipc_commands_are_registered_and_guard_paths() {
     assert!(editors
         .iter()
         .all(|row| row["available"].is_boolean() && row["label"].is_string()));
+
+    let targets = invoke_ipc(
+        &webview,
+        "open_in_editors",
+        json!({"includeTerminals":true}),
+    )
+    .unwrap();
+    let targets = targets.as_array().unwrap();
+    assert_eq!(&targets[..editors.len()], editors);
+    assert!(targets[editors.len()..]
+        .iter()
+        .all(|entry| entry["available"] == true && entry.get("program").is_none()));
+    let workspace = runtime.bootstrap().await.unwrap().workspace_path;
+    let stale = invoke_ipc(
+        &webview,
+        "open_in_terminal",
+        json!({"expectedWorkspace":"wrong", "path":"src", "terminal":"terminal"}),
+    )
+    .unwrap_err();
+    assert!(stale.to_string().contains("project changed"));
+    assert!(invoke_ipc(
+        &webview,
+        "open_in_terminal",
+        json!({"terminal":"terminal", "path": "../bad"})
+    )
+    .is_err());
+    for (path, expected) in [("src", "unavailable"), ("../bad", "outside the workspace")] {
+        let error = invoke_ipc(
+            &webview,
+            "open_in_terminal",
+            json!({"expectedWorkspace":workspace,"path":path,"terminal":"sh -c"}),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
 
     // Paths escaping the workspace are rejected over IPC before any spawn.
     let error = invoke_ipc(

@@ -18,6 +18,7 @@ import {
   FolderOpen,
   Loader2,
   RefreshCw,
+  SquareTerminal,
 } from 'lucide-react';
 import type { OpenInEditor } from '../contract';
 import { listWorkspaceTree } from '../contract';
@@ -41,6 +42,9 @@ import {
   editorMenuId,
   openInMenuSections,
   quickOpenMenuSections,
+  terminalMenuHandlers,
+  terminalMenuSections,
+  isExternalTerminal,
 } from '../lib/openIn';
 import {
   showContextMenu,
@@ -229,6 +233,7 @@ function WorkspaceFiles({
       ? quickOpenMenuSections({ editors, revealLabel })
       : openInMenuSections({ editors, defaultEditorId, revealLabel });
     const handlers: Record<string, { onSelect: () => void; restoreFocusOnSelect?: boolean }> = {
+      ...terminalMenuHandlers(editors, (id) => onOpenInEditor(row.path, id)),
       'file-open': {
         onSelect: () => onOpenFile(row.path),
       },
@@ -246,7 +251,7 @@ function WorkspaceFiles({
       },
     };
     for (const editor of editors) {
-      if (!editor.available) continue;
+      if (!editor.available || isExternalTerminal(editor.id)) continue;
       handlers[editorMenuId(editor.id)] = {
         restoreFocusOnSelect: true,
         onSelect: () => onOpenInEditor(row.path, editorIdFromMenuId(editorMenuId(editor.id))),
@@ -269,10 +274,28 @@ function WorkspaceFiles({
       menuId: 'files-tree-context-menu',
       testId: 'context-menu-files-tree',
       width: 236,
-      estimatedHeight: isFile ? 160 : 220,
+      estimatedHeight: (isFile ? 160 : 220) + (terminalOptions[0]?.items.length ?? 0) * 36,
       anchor: filtered ? filterRef.current : anchor,
       header: { title: row.name, meta: isFile ? 'File' : 'Folder' },
       sections: toContextSections(specs, TREE_ICONS, handlers),
+    });
+  }
+
+  const terminalOptions = terminalMenuSections(editors);
+  function openProjectTerminalMenu(anchor: HTMLButtonElement) {
+    const bounds = anchor.getBoundingClientRect();
+    showContextMenu({
+      x: Math.round(bounds.right - 236),
+      y: Math.round(bounds.bottom + 4),
+      label: 'Open project in external terminal',
+      menuId: 'files-terminal-menu',
+      width: 236,
+      estimatedHeight: 76 + editors.length * 34,
+      anchor,
+      header: { title: workspaceBasename(workspacePath), meta: 'Project folder' },
+      sections: toContextSections(terminalOptions, {}, terminalMenuHandlers(editors, (id) => {
+        if (anchor.isConnected && !anchor.closest('[hidden], [inert]')) onOpenInEditor(null, id);
+      })),
     });
   }
 
@@ -330,6 +353,13 @@ function WorkspaceFiles({
             </span>
           )}
         </span>
+        {terminalOptions.length > 0 && (
+          <button type="button" className="icon-button files-action" aria-haspopup="menu"
+            aria-label="Open project in external terminal" title="Open project in external terminal"
+            onClick={(event) => openProjectTerminalMenu(event.currentTarget)}>
+            <SquareTerminal size={14} strokeWidth={1.7} aria-hidden="true" />
+          </button>
+        )}
         <button
           type="button"
           className="icon-button files-action"

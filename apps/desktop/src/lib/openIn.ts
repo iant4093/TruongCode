@@ -20,25 +20,54 @@ export const FALLBACK_OPEN_IN_EDITORS: readonly OpenInEditor[] = [
   { id: SYSTEM_EDITOR_ID, label: 'System default', available: true },
 ];
 
-/** Editors offered in allowlist order (system first), unavailable ones last. */
+const TERMINAL_IDS = new Set([
+  'terminal', 'iterm2', 'ghostty', 'warp', 'windows-terminal', 'powershell', 'pwsh',
+  'gnome-terminal', 'konsole', 'xfce4-terminal', 'alacritty',
+]);
+
+export function isExternalTerminal(id: string | null): id is string {
+  return id !== null && TERMINAL_IDS.has(id);
+}
+
+function terminals(editors: readonly OpenInEditor[]): OpenInEditor[] {
+  return editors.filter(({ id, available }) => available && isExternalTerminal(id));
+}
+
+/** Keep all terminal handlers and ids separate from editor defaults. */
+export function terminalMenuSections(editors: readonly OpenInEditor[]): MenuSectionSpec[] {
+  const items = terminals(editors).map(({ id, label }) => ({
+    id: `terminal:${id}`,
+    label,
+    enabled: true,
+    description: `Open the folder in ${label}`,
+  }));
+  return items.length > 0 ? [{ id: 'terminals', label: 'Open folder in', items }] : [];
+}
+
+export function terminalMenuHandlers(editors: readonly OpenInEditor[], open: (id: string) => void) {
+  return Object.fromEntries(terminals(editors).map(({ id }) => [
+    `terminal:${id}`,
+    { restoreFocusOnSelect: true, onSelect: () => open(id) },
+  ]));
+}
+
+/** Only installed editors can serve as the default. */
 export function offeredEditors(editors: readonly OpenInEditor[]): OpenInEditor[] {
-  const available = editors.filter((editor) => editor.available);
+  const available = editors.filter((editor) =>
+    editor.available && (OPEN_IN_EDITOR_IDS as readonly string[]).includes(editor.id));
   return available.length > 0 ? available : [...FALLBACK_OPEN_IN_EDITORS];
 }
 
 /**
  * Default editor for the primary "Open in editor" action: the first installed
  * IDE in allowlist order (VS Code → Cursor → Zed → Sublime Text), falling back
- * to the system default handler, then to any available entry.
+ * to the system default handler, even if detection failed.
  */
 export function defaultOpenInEditor(editors: readonly OpenInEditor[]): string {
   for (const id of ['vscode', 'cursor', 'zed', 'sublime'] as const) {
     if (editors.some((editor) => editor.id === id && editor.available)) return id;
   }
-  if (editors.some((editor) => editor.id === SYSTEM_EDITOR_ID && editor.available)) {
-    return SYSTEM_EDITOR_ID;
-  }
-  return editors.find((editor) => editor.available)?.id ?? SYSTEM_EDITOR_ID;
+  return SYSTEM_EDITOR_ID;
 }
 
 /** Human label for an editor id (`VS Code`, `System default`, …). */
@@ -138,6 +167,7 @@ export function openInMenuSections(options: OpenInMenuOptions): MenuSectionSpec[
   }));
   return [
     { id: 'editors', label: 'Open in', items: editorItems },
+    ...terminalMenuSections(options.editors),
     {
       id: 'system',
       items: [
@@ -185,6 +215,7 @@ export function quickOpenMenuSections(options: QuickOpenMenuOptions): MenuSectio
         },
       ],
     },
+    ...terminalMenuSections(options.editors),
     {
       id: 'system',
       items: [

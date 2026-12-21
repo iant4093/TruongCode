@@ -155,6 +155,7 @@ async fn even_local_child_webviews_cannot_invoke_workbench_commands_or_plugins()
             "send_prompt",
             "terminal_open",
             "terminal_attach",
+            "open_in_terminal",
             "set_close_to_tray",
             "install_update",
             "save_provider",

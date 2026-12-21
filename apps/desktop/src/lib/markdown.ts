@@ -101,6 +101,8 @@ const ALLOWED_ATTR = [
   'class',
   'colspan',
   'data-code-copy',
+  'data-code-wrap',
+  'hidden',
   'data-lang',
   'disabled',
   'height',
@@ -236,6 +238,18 @@ export function sanitizeHtml(html: string): string {
   }
 }
 
+/** Marked accepts an unfinished fence as a code token. Keep Copy available,
+ * but wait for a matching closing delimiter before offering a local override. */
+function completeCodeBlock(raw: string): boolean {
+  const fence = /^ {0,3}(`{3,}|~{3,})/.exec(raw)?.[1];
+  if (!fence) return true; // Indented code.
+  const block = raw.trimEnd();
+  const end = block.lastIndexOf('\n');
+  if (end < 0) return false;
+  const closing = /^ {0,3}(`+|~+)$/.exec(block.slice(end + 1))?.[1];
+  return !!closing && closing.startsWith(fence);
+}
+
 /**
  * Shell for one fenced code block: language label + copy button + body. The
  * body is Shiki's highlighted `<pre>` when available, otherwise escaped
@@ -245,6 +259,7 @@ export function renderCodeBlock(
   code: string,
   rawLang: string,
   highlight?: HighlightFn,
+  complete = true,
 ): string {
   const lang = normalizeLanguage(rawLang);
   const label = lang.length > 0 ? lang.toUpperCase() : 'TEXT';
@@ -267,6 +282,8 @@ export function renderCodeBlock(
     `<div class="md-code" data-lang="${safeLang}">` +
     `<div class="md-code-head">` +
     `<span class="md-code-lang">${escapeHtml(label)}</span>` +
+    (complete ? '<button type="button" class="md-code-wrap" data-code-wrap hidden ' +
+      'aria-label="Wrap code lines" aria-pressed="false">Wrap</button>' : '') +
     `<button type="button" class="md-code-copy" data-code-copy="true" aria-label="Copy ${safeLang} code">Copy</button>` +
     `</div>${body}</div>`
   );
@@ -293,8 +310,8 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
       html({ text }) {
         return escapeHtml(text);
       },
-      code({ text, lang }) {
-        return renderCodeBlock(text, lang ?? '', highlight);
+      code({ text, lang, raw }) {
+        return renderCodeBlock(text, lang ?? '', highlight, completeCodeBlock(raw));
       },
       link({ href, title, tokens }) {
         const inner = this.parser.parseInline(tokens);

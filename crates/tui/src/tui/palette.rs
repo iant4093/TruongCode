@@ -92,6 +92,7 @@ impl Row {
             Media => ("Browse images and PDFs", "Prompt", "Ctrl+X I"),
             Jobs => ("Inspect background shell jobs", "Session", ""),
             Workers => ("Browse worker activity", "Session", ""),
+            Diff => ("Review live file changes", "Session", ""),
             Editor => ("Edit in external editor", "Prompt", "Ctrl+X E"),
             Fast => ("Review one Fast turn · est. 2×", "Prompt", "Ctrl+X F"),
             Copy => ("Copy reply or chat", "Session", ""),
@@ -204,6 +205,7 @@ impl Row {
                             | Diagnostics
                             | Queue
                             | Workers
+                            | Diff
                             | Jobs
                             | Status
                             | Stats
@@ -290,6 +292,7 @@ impl Row {
                 "Review price and eligibility. A separate confirmation is required."
             }
             Action::Native(Builtin::Queue) => "Opening the queue pauses waiting prompts.",
+            Action::Native(Builtin::Diff) => "Read-only review of this chat’s live edits. The draft stays in place.",
             Action::Native(Builtin::Workers) => {
                 "Check worker status and recorded cost. Opening an idle worker needs an empty draft."
             }
@@ -630,6 +633,7 @@ impl AppState {
                 Media => return self.request_media(false),
                 Jobs => return self.request_jobs(false),
                 Workers => return self.request_workers(false),
+                Diff => return self.request_diff(false),
                 Export => return self.request_export(false),
                 Queue => return self.queue_request(QueueAction::Inspect { slash: false }),
                 Tabs => {

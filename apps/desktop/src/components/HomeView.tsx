@@ -9,7 +9,9 @@ import type { FormEvent } from 'react';
 import { FileUp, Folder, FolderOpen, Plus, Search } from 'lucide-react';
 import type { HomeOverview, HomeSession, ProjectDto } from '../contract';
 import { groupSessionRecents } from '../lib/home';
+import { projectActivityLabel, type HomeProjectActivity } from '../lib/homeUnread';
 import { RESULT_KEYS, useResultKeys } from '../lib/sessionResultKeys';
+import { searchProjectOptions } from '../lib/search';
 import { sameProjectPath } from '../lib/projects';
 import { excludeArchived, excludeHidden } from '../lib/sessionState';
 import type { ContextMenuPoint } from '../lib/contextMenu';
@@ -19,7 +21,7 @@ import { SessionResultRow, type BackgroundOpen } from './SessionResultRow';
 import { Spinner } from './ui';
 
 /** Row identity passed to the project context menu (Home project list rows). */
-export type HomeProject = Pick<ProjectDto, 'name' | 'path'>;
+export type HomeProject = Pick<ProjectDto, 'name' | 'path'> & { activity?: HomeProjectActivity };
 
 export function HomeView({
   overview,
@@ -48,6 +50,7 @@ export function HomeView({
   pendingDeletedIds = [],
   onOpenSessionMenu,
   onProjectMenu,
+  recentActivity,
 }: {
   overview: HomeOverview | null;
   loading: boolean;
@@ -88,6 +91,8 @@ export function HomeView({
   pendingDeletedIds?: readonly string[];
   /** T27: open the session actions menu at the right-click pointer. */
   onOpenSessionMenu?: (session: HomeSession, anchor: HTMLElement, point: ContextMenuPoint) => void;
+  /** Only rows actually displayed on this page contribute to the summary. */
+  recentActivity?: (rows: readonly HomeSession[]) => ReadonlyMap<string, HomeProjectActivity>;
   /** T27: open the project row context menu at the right-click pointer. */
   onProjectMenu?: (project: HomeProject, anchor: HTMLElement, point: ContextMenuPoint, query: string) => void;
 }) {
@@ -101,6 +106,7 @@ export function HomeView({
         : [],
   );
   const projects = overview?.projects ?? [];
+  const projectLabels = useMemo(() => searchProjectOptions(overview?.projects ?? []), [overview?.projects]);
   const allSessions = overview?.sessions ?? [];
   const sessions = useMemo(() => {
     const pending = new Set(pendingDeletedIds);
@@ -121,6 +127,8 @@ export function HomeView({
       groupSessionRecents(sessions, now, 8, pinnedIds).filter((group) => group.sessions.length > 0),
     [sessions, now, pinnedIds],
   );
+  const byProject = useMemo(() => recentActivity?.(groups.flatMap((group) => group.sessions)),
+    [recentActivity, groups]);
   const resultKeys = useResultKeys();
   const hasResults = groups.some(({ sessions }) => sessions.some((row) => row.id !== pendingSessionId));
   const initialLoading = loading && overview === null;
@@ -171,6 +179,9 @@ export function HomeView({
                 <ul className="home-project-list" {...resultKeys}>
                   {projects.map((project) => {
                     const isCurrent = sameProjectPath(project.path, current);
+                    const activity = byProject?.get(project.path);
+                    const status = activity && projectActivityLabel(activity);
+                    const target: HomeProject = { name: project.name, path: project.path, ...(activity && { activity }) };
                     return (
                       <li key={project.path}>
                         <button
@@ -185,7 +196,7 @@ export function HomeView({
                                   event.preventDefault();
                                   event.stopPropagation();
                                   onProjectMenu(
-                                    { name: project.name, path: project.path },
+                                    target,
                                     event.currentTarget,
                                     { x: event.clientX, y: event.clientY },
                                     query,
@@ -202,7 +213,7 @@ export function HomeView({
                               event.preventDefault();
                               event.stopPropagation();
                               onProjectMenu(
-                                { name: project.name, path: project.path },
+                                target,
                                 event.currentTarget,
                                 pointFromElement(event.currentTarget),
                                 query,
@@ -212,13 +223,24 @@ export function HomeView({
                           disabled={projectDisabled}
                           title={`${project.path} · ${project.session_count} session${
                             project.session_count === 1 ? '' : 's'
-                          }`}
+                          }${status ? ' · ' + status : ''}`}
                           aria-current={isCurrent ? 'true' : undefined}
                         >
                           <span className="home-project-icon" aria-hidden="true">
-                            <Folder size={14} strokeWidth={1.7} />
+                            {activity ? (
+                              <span className="home-project-unread"
+                                data-status={activity.waiting ? 'waiting' : activity.failed ? 'failed' : 'unread'}>
+                                {activity.unread || '!'}
+                              </span>
+                            ) : <Folder size={14} strokeWidth={1.7} />}
                           </span>
-                          <span className="home-project-name">{project.name}</span>
+                          {projectLabels.get(project.path) === project.path && project.name !== project.path ? (
+                            <span className="home-project-copy">
+                              <span className="home-project-name">{project.name}</span>
+                              <span className="home-project-path">{project.path}</span>
+                            </span>
+                          ) : <span className="home-project-name">{project.name}</span>}
+                          {status && <span className="sr-only">{status}</span>}
                           {isCurrent && <span className="home-project-current">Current</span>}
                         </button>
                       </li>

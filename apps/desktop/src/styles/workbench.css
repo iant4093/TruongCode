@@ -1499,6 +1499,11 @@
   font-size: 12px;
 }
 
+.md-body :not(pre) > code {
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+}
+
 .md-body pre code {
   padding: 0;
   border: 0;
@@ -1579,13 +1584,20 @@ html[data-resolved-scheme='light'] .md-body th {
 }
 
 .md-code-lang {
+  margin-right: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10.5px;
   letter-spacing: 0.04em;
 }
 
+.md-code-wrap,
 .md-code-copy {
+  flex: none;
   padding: 2px 7px;
   border: 0;
   border-radius: 4px;
@@ -1594,6 +1606,7 @@ html[data-resolved-scheme='light'] .md-body th {
   font-size: 11.5px;
 }
 
+.md-code-wrap:hover,
 .md-code-copy:hover {
   background: #303030;
   color: var(--text-primary);
@@ -1603,18 +1616,8 @@ html[data-resolved-scheme='light'] .md-body th {
   color: var(--ok);
 }
 
-.md-code-body {
-  overflow-x: auto;
-}
-
 .md-code-body pre {
-  margin: 0;
-  padding: 12px 14px;
-  overflow-x: auto;
   background: transparent !important;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.55;
 }
 
 .md-code-body code {
@@ -1624,9 +1627,10 @@ html[data-resolved-scheme='light'] .md-body th {
   font-size: inherit;
 }
 
+.md-code-body pre,
 .md-code-plain {
   margin: 0;
-  padding: 12px 14px;
+  padding: 12px 0;
   overflow-x: auto;
   color: var(--text-primary);
   font-family: var(--font-mono);
@@ -1635,10 +1639,29 @@ html[data-resolved-scheme='light'] .md-body th {
   white-space: pre;
 }
 
-/* Only Markdown code in the conversation. The file viewer, diffs and tools
-   keep their own whitespace and selection behavior. */
-.workbench-shell[data-wrap-code] .transcript-content .md-code-body :is(pre, code) {
-  white-space: pre-wrap;
+/* One horizontal scrollport for highlighted and plain Markdown. Preserve
+   source indentation, trailing whitespace and long unbroken identifiers. */
+.md-code pre {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.md-code pre > code {
+  display: block;
+  padding: 0 14px;
+}
+
+.md-code:not([data-code-wrapped]) pre > code { width: max-content; }
+
+.md-code pre::-webkit-scrollbar { height: 4px; }
+.md-code pre::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 4px; }
+
+.md-code[data-code-fade]:not([data-code-wrapped]) pre {
+  mask-image: linear-gradient(to right, black calc(100% - 12px), transparent);
+}
+
+.md-code[data-code-wrapped] :is(pre, code) {
+  white-space: break-spaces;
   overflow-wrap: anywhere;
 }
 
@@ -9067,6 +9090,30 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   color: var(--text-secondary);
 }
 
+.home-project-unread {
+  display: inline-grid;
+  place-items: center;
+  box-sizing: border-box;
+  min-width: 18px;
+  height: 18px;
+  border-radius: 9px;
+  color: var(--text-primary);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.home-project-unread[data-status='failed'] {
+  color: var(--danger-text);
+  background: var(--danger-bg);
+}
+
+.home-project-unread[data-status='waiting'] {
+  outline: 1px solid currentColor;
+  outline-offset: -1px;
+}
+
 .home-project-name {
   flex: 1 1 auto;
   min-width: 0;
@@ -9128,10 +9175,14 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   opacity: 0.7;
 }
 
+.home-recents {
+  container-type: inline-size;
+}
+
 .home-recents-head {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 8px 14px;
   margin-bottom: 20px;
 }
 
@@ -9142,6 +9193,16 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   margin: 0;
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.035);
+}
+
+@container (max-width: 450px) {
+  .home-recents-head {
+    flex-wrap: wrap;
+  }
+
+  .home-recents-head > .home-search {
+    flex-basis: 100%;
+  }
 }
 
 .home-new {
@@ -10629,22 +10690,18 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   line-height: 1.4;
 }
 
-/* Whole-UI zoom (90–120%) + reduce-motion preferences (T9). Zoom lives on
-   #root so fixed portals (menus, palette, dialogs) scale and anchor together;
-   the root's own box is divided by the scale so nothing overflows the window. */
+/* Fixed menus, dialogs and toasts use the unscaled viewport. */
 #root {
   width: 100vw;
   height: 100dvh;
   overflow: hidden;
 }
 
-/* Zoom the app frame (sidebar + panel) and compensate its box so the scaled
-   frame still fills the window exactly. Fixed portals (palette, session/project/
-   plus menus, dialogs, toasts) stay outside the frame at normal scale, so they
-   remain centered in the real viewport and anchor correctly to visual rects. */
+/* CSS zoom already resolves percentages in the scaled coordinate space.
+   Both axes fill the root at every zoom, including the Windows caption bar. */
 html[data-zoom] .app-window-frame {
-  width: calc(100% / var(--ui-zoom, 1));
-  height: calc(100% / var(--ui-zoom, 1));
+  width: 100%;
+  height: 100%;
   zoom: var(--ui-zoom, 1);
 }
 
@@ -11037,8 +11094,8 @@ html[data-resolved-scheme='light'] .md-body pre code { background: transparent; 
 html[data-resolved-scheme='light'] .md-code { background: #1b1a18; border-color: #2f2d29; }
 html[data-resolved-scheme='light'] .md-code-head { background: #232220; border-bottom-color: #32302c; }
 html[data-resolved-scheme='light'] .md-code-lang { color: #a7a297; }
-html[data-resolved-scheme='light'] .md-code-copy { color: #cbc6bb; }
-html[data-resolved-scheme='light'] .md-code-copy:hover { background: #35322d; color: #ffffff; }
+html[data-resolved-scheme='light'] :is(.md-code-wrap, .md-code-copy) { color: #cbc6bb; }
+html[data-resolved-scheme='light'] :is(.md-code-wrap, .md-code-copy):hover { background: #35322d; color: #ffffff; }
 html[data-resolved-scheme='light'] .md-code-plain { background: #1b1a18; color: #e8e5df; }
 html[data-resolved-scheme='light'] .workspace-path-box { background: #f4f1eb; border-color: #dcd7ce; color: #4d4a43; }
 html[data-resolved-scheme='light'] .palette-row { color: #504d46; }
@@ -14548,6 +14605,9 @@ html[data-resolved-scheme='light'] .session-result-source {
   align-items: center;
   gap: 3px;
   width: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
   padding: 4px 7px;
 }
 
@@ -14583,6 +14643,50 @@ html[data-resolved-scheme='light'] .session-result-source {
 .sidebar-rail-spacer {
   flex: 1;
   min-height: 12px;
+}
+
+/* Float the session list beside the rail without changing the workbench grid. */
+.studio-shell.layout-side.sidebar-collapsed {
+  position: relative;
+}
+
+.app-sidebar[data-sidebar-preview] {
+  position: absolute;
+  z-index: 16;
+  inset: 8px auto 8px 52px;
+  max-width: calc(100% - 92px);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-sidebar);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.26);
+}
+
+.native-titlebar .app-sidebar[data-sidebar-preview] { top: 40px; }
+.windows-caption .app-sidebar[data-sidebar-preview] { top: 40px; }
+
+.sidebar-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px 0 14px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.sidebar-rail-nav .sidebar-rail-button,
+.sidebar-rail > .sidebar-rail-button,
+.sidebar-rail-brand { flex: none; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .app-sidebar[data-sidebar-preview] {
+    animation: sidebar-preview-in 180ms ease-out;
+  }
+}
+
+@keyframes sidebar-preview-in {
+  from { transform: translateX(-8px); opacity: 0; }
+  to { transform: translateX(0); opacity: 1; }
 }
 
 /* Generic quiet uppercase section label (used by sidebar groups and menus). */
@@ -18998,7 +19102,7 @@ html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='def
   border-bottom-color: var(--preset-border-subtle);
 }
 
-html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .md-code-copy:hover {
+html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) :is(.md-code-wrap, .md-code-copy):hover {
   background: var(--preset-hover);
 }
 
@@ -19245,11 +19349,11 @@ html[data-resolved-scheme='light'] .md-code-lang {
   color: #736f66;
 }
 
-html[data-resolved-scheme='light'] .md-code-copy {
+html[data-resolved-scheme='light'] :is(.md-code-wrap, .md-code-copy) {
   color: #504d46;
 }
 
-html[data-resolved-scheme='light'] .md-code-copy:hover {
+html[data-resolved-scheme='light'] :is(.md-code-wrap, .md-code-copy):hover {
   background: #e5e1d9;
   color: #1f1e1b;
 }

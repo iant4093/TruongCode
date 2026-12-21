@@ -128,19 +128,19 @@ pub struct ClosedChatOwner {
 
 /// Home overview returned by `get_home_overview`.
 ///
-/// `projects` uses the same grouping/order as `list_projects`; `sessions` is
-/// the newest-first, cross-workspace top-level session list (capped by the
-/// host, currently 200 rows).
+/// Without a scope, projects follow the same grouping and order as
+/// `list_projects`. An exact workspace filter applies before the
+/// 200-session limit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HomeOverview {
     /// Normalized (`/`) canonical path of the active workspace.
     pub workspace_path: String,
-    /// Used projects (current included, stale directories excluded, current pinned first).
+    /// Used projects (current first), or only the selected project for a scoped lookup.
     pub projects: Vec<ProjectDto>,
-    /// Recent top-level sessions across every listed project, newest first.
+    /// Recent top-level sessions across the listed projects, newest first.
     pub sessions: Vec<HomeSessionDto>,
-    /// T70: every session whose turn is currently running across all projects
-    /// (Inbox/Home can show multiple Working rows). Empty when idle.
+    /// Running sessions across all projects, restricted to the returned
+    /// session rows for a scoped lookup. Empty when idle.
     #[serde(default)]
     pub running_session_ids: Vec<String>,
 }

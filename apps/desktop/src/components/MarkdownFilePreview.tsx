@@ -104,7 +104,7 @@ export function MarkdownFilePreview({ file, text, mermaid, context, revision, bl
       <div className="file-preview-scroll" onClick={onClick}>
         <div ref={root} className="file-preview-markdown" data-markdown-preview role="region"
           aria-label={'Markdown preview of ' + file.path} tabIndex={0} onContextMenu={menuAtPointer}>
-          <MarkdownView text={text} mermaid={mermaid} />
+          <MarkdownView key={file.path} text={text} mermaid={mermaid} />
         </div>
       </div>
       {context && (

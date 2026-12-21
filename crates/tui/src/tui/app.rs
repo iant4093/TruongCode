@@ -68,6 +68,8 @@ use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, U
 mod clipboard;
 #[path = "credentials_host.rs"]
 mod credentials_host;
+#[path = "diff_host.rs"]
+mod diff_host;
 #[path = "excerpt_host.rs"]
 mod excerpt_host;
 #[path = "export_host.rs"]
@@ -571,6 +573,13 @@ impl Host {
             );
             return;
         }
+        if self.state.native_diff(prompt) {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Open /diff interactively to review changes.",
+            );
+            return;
+        }
         self.state.composer.set_external_prompt(prompt);
         if self.state.fast_prompt(prompt).is_some() {
             self.state.push_notice(
@@ -970,6 +979,11 @@ impl Host {
         {
             return;
         }
+        if matches!(self.state.overlay, Overlay::Diff(_))
+            && !matches!(effect, Effect::Diff(_) | Effect::Quit | Effect::CancelTurn)
+        {
+            return;
+        }
         if matches!(self.state.overlay, Overlay::Workers(_))
             && !matches!(
                 effect,
@@ -1143,6 +1157,7 @@ impl Host {
             Effect::Media { session, action } => self.media_action(session, action),
             Effect::Jobs(id) => self.authorize_jobs(id),
             Effect::Workers(id) => self.workers_action(id).await,
+            Effect::Diff(ticket) => self.open_diff(ticket),
             Effect::Queue(request) => {
                 if self.prompt_owner(request.session).is_some() {
                     self.state.apply_queue_request(request, self.active_job);
@@ -1634,6 +1649,7 @@ impl Host {
                     | Overlay::Media(_)
                     | Overlay::Jobs(_)
                     | Overlay::Workers(_)
+                    | Overlay::Diff(_)
                     | Overlay::Diagnostics(_)
                     | Overlay::Stats(_)
                     | Overlay::Debug(_)
@@ -2967,7 +2983,10 @@ impl Host {
                 if BackgroundShells::global().pending_notice_count(session_id) == 0 {
                     return;
                 }
-                if matches!(self.state.overlay, Overlay::Jobs(_) | Overlay::Workers(_)) {
+                if matches!(
+                    self.state.overlay,
+                    Overlay::Jobs(_) | Overlay::Workers(_) | Overlay::Diff(_)
+                ) {
                     self.deferred_shell = Some(session_id);
                     return;
                 }
@@ -3213,6 +3232,7 @@ mod tests {
     mod credentials;
     mod debug;
     mod diagnostics;
+    mod diff;
     mod display;
     mod editor_context;
     mod excerpt;

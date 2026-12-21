@@ -231,6 +231,17 @@ function sameStyle(left: CSSProperties, right: CSSProperties): boolean {
   );
 }
 
+/** Programmatic transcript follow and resize anchoring must not close a
+ * menu in the Files panel or sidebar. A wheel outside the menu, a detached
+ * trigger, and movement of the trigger's own scroller still dismiss it. */
+export function dismissOnMenuScroll(event: Event, menu: HTMLElement | null, anchor?: HTMLElement | null) {
+  const target = event.target;
+  if (!(target instanceof Element)) return true;
+  if (menu?.contains(target)) return false;
+  return event.type !== 'scroll' || !target.classList.contains('workbench-scroll') ||
+    !anchor?.isConnected || target.contains(anchor);
+}
+
 /** The visual menu: portal, pointer placement, roving focus + dismissals. */
 export function ContextMenu({
   request,
@@ -369,7 +380,7 @@ export function ContextMenu({
     };
     const onResize = () => dismiss(false);
     const onScroll = (event: Event) => {
-      if (!isInside(event.target)) dismiss(false);
+      if (dismissOnMenuScroll(event, menuRef.current, request.anchor)) dismiss(false);
     };
     const onBlur = () => dismiss(false);
     document.addEventListener('pointerdown', onPointerDown, true);
@@ -377,6 +388,7 @@ export function ContextMenu({
     document.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('resize', onResize);
     window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('wheel', onScroll, { capture: true, passive: true });
     window.addEventListener('blur', onBlur);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
@@ -384,9 +396,10 @@ export function ContextMenu({
       document.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('wheel', onScroll, true);
       window.removeEventListener('blur', onBlur);
     };
-  }, [dismiss, request.id]);
+  }, [dismiss, request.id, request.anchor]);
 
   async function activate(item: ContextMenuItem) {
     if (item.enabled === false) return;

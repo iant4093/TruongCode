@@ -281,7 +281,47 @@ impl PromptEditor {
     }
 }
 
+// Also suppress common credential-bearing lines from tools which print
+// keys, authentication headers or URLs unknown to the configured stores.
+pub(super) fn sensitive_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    [
+        "authorization",
+        "bearer ",
+        "api_key",
+        "api-key",
+        "apikey",
+        "password",
+        "passwd",
+        "private key",
+        "secret",
+        "cookie",
+        "token",
+        "sk-",
+        "ghp_",
+        "github_pat_",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+        || (line.contains("://") && line.contains('@'))
+}
+
 impl ProtectedValues {
+    /// A unified diff prefixes every source line independently. A multiline
+    /// shell secret may therefore occur in pieces across unrelated rows.
+    pub(super) fn contains_diff_value(&self, text: &str) -> bool {
+        self.contains(text)
+            || self
+                .values
+                .iter()
+                .filter(|value| value.contains('\n'))
+                .any(|value| {
+                    value
+                        .lines()
+                        .any(|line| !line.trim().is_empty() && text.contains(line))
+                })
+    }
+
     #[cfg(test)]
     pub(super) fn from_values(values: Vec<String>) -> Self {
         Self {

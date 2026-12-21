@@ -918,6 +918,22 @@ describe('document application: zoom, reduce motion, colour scheme', () => {
     };
   }
 
+  it('applies zoom once on the full frame while fixed overlays keep viewport coordinates', async () => {
+    // Vitest stubs CSS imports. Read the shipped rules as in themes.test.ts.
+    const { readFileSync } = await import('node:fs' as string) as {
+      readFileSync(path: URL, encoding: 'utf8'): string;
+    };
+    const css = readFileSync(new URL('../styles/workbench.css', import.meta.url), 'utf8');
+    const viewport = /#root\s*\{([^}]*)\}/.exec(css)?.[1];
+    expect(viewport).toMatch(/width:\s*100vw;/);
+    expect(viewport).toMatch(/height:\s*100dvh;/);
+    expect(viewport).not.toContain('zoom:');
+    const frame = /html\[data-zoom\]\s+\.app-window-frame\s*\{([^}]*)\}/.exec(css)?.[1];
+    expect(frame).toMatch(/width:\s*100%;/);
+    expect(frame).toMatch(/height:\s*100%;/);
+    expect(frame).toMatch(/zoom:\s*var\(--ui-zoom,\s*1\);/);
+  });
+
   it('maps zoom percentages to a --ui-zoom scale and data attributes', () => {
     for (const [zoom, scale] of [[90, '0.9'], [100, '1'], [110, '1.1'], [120, '1.2']] as const) {
       const root = fakeRoot();

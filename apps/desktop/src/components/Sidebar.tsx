@@ -55,6 +55,7 @@ import {
   Plus,
   Search,
   Settings as SettingsIcon,
+  X,
 } from 'lucide-react';
 import type { HomeOverview, ProjectDto, SessionDto } from '../contract';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
@@ -197,7 +198,9 @@ function SidebarImpl({
   onRetryOverview,
   onProjectContextMenu,
   reveal = null,
+  onClosePreview,
 }: {
+  onClosePreview?: () => void;
   /** Effective shortcut hints (follows user rebinds); defaults when omitted. */
   hints?: ShortcutHints;
   tabSections?: TabSectionControls;
@@ -301,8 +304,8 @@ function SidebarImpl({
   );
   const asideRef = useRef<HTMLElement>(null);
   const lastRevealRef = useRef<{ sessionId: string | null; view: AppView }>({
-    sessionId: null,
-    view: 'home',
+    sessionId: onClosePreview ? activeSessionId : null,
+    view: onClosePreview ? view : 'home',
   });
   // T71 resizable sidebar: `width` is the applied (viewport-clamped) value;
   // `desiredWidthRef` keeps the user's persisted preference so a temporarily
@@ -458,8 +461,8 @@ function SidebarImpl({
 
   // --- T71 resizable sidebar ------------------------------------------------
   useLayoutEffect(() => {
-    applySidebarWidthVar(sidebarWidth);
-  }, [sidebarWidth]);
+    if (!onClosePreview) applySidebarWidthVar(sidebarWidth);
+  }, [sidebarWidth, onClosePreview]);
 
   useEffect(() => {
     function handleWindowResize() {
@@ -751,7 +754,11 @@ function SidebarImpl({
           }`}
           disabled={!ready || pending || locked}
           {...pick.attributes}
-          onClick={(event) => { if (!pick.handle(event)) onSelectSession(row.session.id); }}
+          onClick={(event) => {
+            if (pick.handle(event)) return;
+            onClosePreview?.();
+            onSelectSession(row.session.id);
+          }}
           onKeyDown={(event) => {
             if (pick.handle(event)) return;
             if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
@@ -870,7 +877,10 @@ function SidebarImpl({
           data-draft-key="new"
           title={`${presentation.title}${detailText}${flagsText} — New thread draft${projectText} · click to open the draft`}
           disabled={!ready || pending || locked}
-          onClick={() => (onOpenNewThreadDraft ?? onNewSession)()}
+          onClick={() => {
+            onClosePreview?.();
+            (onOpenNewThreadDraft ?? onNewSession)();
+          }}
         >
           <span className="session-row-icon" aria-hidden="true">
             <FileText size={14} />
@@ -887,12 +897,23 @@ function SidebarImpl({
       ref={asideRef}
       id="app-sidebar"
       className="app-sidebar"
-      aria-label="Navigation, projects and sessions"
+      aria-label={onClosePreview ? 'Sidebar preview' : 'Navigation, projects and sessions'}
+      data-sidebar-preview={onClosePreview ? 'true' : undefined}
+      style={onClosePreview ? { width: sidebarWidth } : undefined}
       data-project-scope={scope}
       data-layout={layout}
       data-inbox-layout={inboxMode ? 'true' : undefined}
       data-resizing={resizing ? 'true' : undefined}
     >
+      {onClosePreview ? (
+        <div className="sidebar-preview-header">
+          <span>Sidebar preview</span>
+          <button type="button" className="icon-button" aria-label="Close sidebar preview"
+            title="Close sidebar preview" onClick={() => onClosePreview()}>
+            <X size={15} aria-hidden="true" />
+          </button>
+        </div>
+      ) : (<>
       {isTauri() && nativeMacTitlebar && (
         <div className="sidebar-titlebar" data-tauri-drag-region />
       )}
@@ -916,7 +937,9 @@ function SidebarImpl({
           <span className="sidebar-brand-name">{BRAND_NAME}</span>
         </button>
       </div>
-      <nav aria-label="Primary navigation" className="sidebar-nav">
+      </>)}
+      <nav aria-label={onClosePreview ? 'Projects and sessions' : 'Primary navigation'} className="sidebar-nav">
+        {!onClosePreview && (
         <div className="sidebar-primary-nav" role="group" aria-label="Views">
           <button
             type="button"
@@ -959,6 +982,7 @@ function SidebarImpl({
             )}
           </button>
         </div>
+        )}
 
         {ready && (
           <button
@@ -1181,6 +1205,7 @@ function SidebarImpl({
         </div>
         )}
       </nav>
+      {!onClosePreview && (<>
       <div className="sidebar-footer">
         <button
           type="button"
@@ -1222,6 +1247,7 @@ function SidebarImpl({
         onDoubleClick={resetSidebarWidth}
         onKeyDown={handleResizeKeyDown}
       />
+      </>)}
     </aside>
   );
 }
