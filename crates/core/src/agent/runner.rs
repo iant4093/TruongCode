@@ -817,6 +817,29 @@ impl fmt::Debug for AgentRunner {
     }
 }
 
+// The first prompt may require an atomic compare-and-append. Calling a
+// reviewer before locking the turn or loading history leaves a stale-send
+// window. All subsequent writes use the regular message store.
+enum PromptWrite<'a> {
+    Normal,
+    Receipt(&'a (dyn Fn(Uuid) + Sync)),
+    Reviewed(&'a (dyn Fn(&Message) -> Result<(), AgentError> + Sync)),
+}
+
+impl PromptWrite<'_> {
+    fn save(self, store: &dyn MessageStore, prompt: &Message) -> Result<(), AgentError> {
+        match self {
+            Self::Normal => store.save_message(prompt),
+            Self::Receipt(report) => {
+                store.save_message(prompt)?;
+                report(prompt.id);
+                Ok(())
+            }
+            Self::Reviewed(commit) => commit(prompt),
+        }
+    }
+}
+
 impl AgentRunner {
     /// Create a runner from a complete configuration.
     ///
@@ -1338,8 +1361,34 @@ impl AgentRunner {
         prompt: &str,
         on_persisted: &(dyn Fn(Uuid) + Sync),
     ) -> Result<TurnOutcome, AgentError> {
-        self.run_turn_inner(Some(prompt), Vec::new(), false, Some(on_persisted))
-            .await
+        self.run_turn_inner(
+            Some(prompt),
+            Vec::new(),
+            false,
+            PromptWrite::Receipt(on_persisted),
+        )
+        .await
+    }
+
+    /// Run one text turn on an explicitly reviewed conversation.
+    ///
+    /// After loading the replay, invoke the caller's compare-and-append
+    /// operation in place of the initial message store write. It must save
+    /// this user message to the runner's store exactly once, or return an
+    /// error without saving it when the review no longer matches. A failed
+    /// commit finishes the turn without contacting the provider.
+    pub async fn run_reviewed_turn(
+        &self,
+        prompt: &str,
+        commit: &(dyn Fn(&Message) -> Result<(), AgentError> + Sync),
+    ) -> Result<TurnOutcome, AgentError> {
+        self.run_turn_inner(
+            Some(prompt),
+            Vec::new(),
+            false,
+            PromptWrite::Reviewed(commit),
+        )
+        .await
     }
 
     /// Run one user turn that may also carry image attachments.
@@ -1364,7 +1413,7 @@ impl AgentRunner {
             .into_iter()
             .map(UserAttachment::Image)
             .collect::<Vec<_>>();
-        self.run_turn_inner(Some(prompt), attachments, false, None)
+        self.run_turn_inner(Some(prompt), attachments, false, PromptWrite::Normal)
             .await
     }
 
@@ -1390,7 +1439,7 @@ impl AgentRunner {
         prompt: &str,
         attachments: Vec<UserAttachment>,
     ) -> Result<TurnOutcome, AgentError> {
-        self.run_turn_inner(Some(prompt), attachments, false, None)
+        self.run_turn_inner(Some(prompt), attachments, false, PromptWrite::Normal)
             .await
     }
 
@@ -1409,7 +1458,7 @@ impl AgentRunner {
         prompt: &str,
         attachments: Vec<UserAttachment>,
     ) -> Result<TurnOutcome, AgentError> {
-        self.run_turn_inner(Some(prompt), attachments, true, None)
+        self.run_turn_inner(Some(prompt), attachments, true, PromptWrite::Normal)
             .await
     }
 
@@ -1435,7 +1484,8 @@ impl AgentRunner {
     /// leaves pending notices unclaimed; a cancel after the first boundary
     /// keeps whatever notice was already persisted (at-most-once claim).
     pub async fn run_background_resume_turn(&self) -> Result<TurnOutcome, AgentError> {
-        self.run_turn_inner(None, Vec::new(), false, None).await
+        self.run_turn_inner(None, Vec::new(), false, PromptWrite::Normal)
+            .await
     }
 
     /// Shared implementation of user turns (`prompt = Some`) and T90
@@ -1447,7 +1497,7 @@ impl AgentRunner {
         prompt: Option<&str>,
         attachments: Vec<UserAttachment>,
         fast: bool,
-        on_persisted: Option<&(dyn Fn(Uuid) + Sync)>,
+        write: PromptWrite<'_>,
     ) -> Result<TurnOutcome, AgentError> {
         let config = &self.config;
         let session_id = config.session_id;
@@ -1543,11 +1593,8 @@ impl AgentRunner {
                 },
             }));
             let user_message = Message::new(session_id, Role::User, parts, now_millis());
-            if let Err(error) = config.store.save_message(&user_message) {
+            if let Err(error) = write.save(config.store.as_ref(), &user_message) {
                 return Err(self.abort_turn(0, error));
-            }
-            if let Some(report) = on_persisted {
-                report(user_message.id);
             }
             history.push(user_message);
         }

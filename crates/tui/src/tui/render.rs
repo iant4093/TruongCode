@@ -62,6 +62,7 @@ mod media;
 mod models;
 mod move_session;
 mod palette;
+mod session_settings;
 mod settings;
 mod sidebar;
 mod stash;
@@ -76,7 +77,9 @@ const MAX_COMPACTION_LINES: usize = 16;
 
 /// Render one complete frame of the TUI.
 pub fn draw(frame: &mut Frame, state: &AppState) {
-    if let Some(menu) = state.displayed_diff() {
+    if let Some(menu) = state.displayed_handoffs() {
+        session_settings::draw(frame, menu);
+    } else if let Some(menu) = state.displayed_diff() {
         diff::draw(frame, menu, &Theme::default(), state.tab_idle());
     } else if super::debug::draw(frame, state).is_none() && todos::draw(frame, state).is_none() {
         draw_frame(frame, state, false);
@@ -90,6 +93,21 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
     if !state.accepts_scrollbar() {
         state.scrollbar_input = None;
+    }
+    let handoffs = state
+        .displayed_handoffs()
+        .map(|menu| session_settings::draw(frame, menu));
+    if let Overlay::Handoffs(menu) = &mut state.overlay {
+        if handoffs == Some(true) {
+            menu.visible = true;
+        } else {
+            menu.disarm();
+        }
+    }
+    if handoffs.is_some() {
+        super::theme::colors::finish(frame, state.monochrome());
+        state.debug.painted(start.elapsed());
+        return;
     }
     if let Some(layout) = super::debug::draw(frame, state) {
         if let Overlay::Debug(view) = &mut state.overlay {
@@ -1829,7 +1847,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
             add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
         }
-        Overlay::Debug(_) | Overlay::Todos(_) | Overlay::Credentials(_) => {}
+        Overlay::Debug(_) | Overlay::Todos(_) | Overlay::Handoffs(_) | Overlay::Credentials(_) => {}
         Overlay::Lineage(_) => {
             add_key_hint(&mut spans, "↑↓", "select", theme);
             add_key_hint(&mut spans, "Enter", "open chat", theme);
@@ -2564,7 +2582,7 @@ fn render_modal_overlays(
         Overlay::Mcp(menu) => mcp::draw(frame, area, menu, theme),
         Overlay::Workspaces(menu) => render_workspaces(frame, area, menu, theme),
         Overlay::Tabs { .. } => render_tab_picker(frame, area, state, theme),
-        Overlay::Debug(_) | Overlay::Todos(_) => {}
+        Overlay::Debug(_) | Overlay::Todos(_) | Overlay::Handoffs(_) => {}
         Overlay::Lineage(menu) => render_lineage(frame, area, menu, theme),
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
         Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),

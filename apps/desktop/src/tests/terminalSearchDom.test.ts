@@ -1557,3 +1557,316 @@ it('drops async clipboard content when a tab number is recycled', async () => {
   expect(current).not.toHaveBeenCalled();
   expect(contractMock.writeTerminal).not.toHaveBeenCalled();
 });
+
+describe('side-by-side terminal ownership', () => {
+  function pane(key: number) {
+    const element = container.querySelector<HTMLElement>('#terminal-pane-' + key);
+    if (!element) throw new Error('Missing terminal ' + key);
+    return element;
+  }
+
+  function splitAction(label: string) {
+    clickTestId('terminal-split-button');
+    const button = Array.from(container.querySelectorAll<HTMLButtonElement>('.terminal-split-menu button'))
+      .find((item) => item.textContent?.includes(label));
+    if (!button) throw new Error('Missing split action ' + label);
+    act(() => button.click());
+  }
+
+  function context(key: number) {
+    act(() => {
+      pane(key).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+  }
+
+  function close(index: number) {
+    act(() => container.querySelectorAll<HTMLButtonElement>('.terminal-tab-close')[index].click());
+  }
+
+  async function splitNew(props: Partial<TerminalPanelProps> = {}) {
+    render(props);
+    await flush();
+    splitAction('New terminal on the right');
+    await flush();
+  }
+
+  it('requires a deliberate shell choice, supports keyboard cancellation and reuses both xterms', async () => {
+    render();
+    await flush();
+    expect(pane(1).dataset.side).toBeUndefined();
+    clickTestId('terminal-split-button');
+    const first = byTestId('terminal-split-new');
+    if (!first) throw new Error('Missing New terminal action');
+    expect(document.activeElement).toBe(first);
+    expect(dispatchKey(first, { key: 'Escape' }).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(byTestId('terminal-split-button'));
+    expect(contractMock.openTerminal).toHaveBeenCalledOnce();
+    contractMock.openTerminal.mockResolvedValueOnce({
+      id: 'term-2', title: 'Test shell', cwd: 'D:\\project\\client', shell: 'pwsh',
+    });
+    clickTestId('terminal-new-tab');
+    await flush();
+    act(() => tabButtons()[0].click());
+    const [left, right] = [pane(1), pane(2)];
+    clickTestId('terminal-split-button');
+    const choice = container.querySelector<HTMLButtonElement>('.terminal-split-choice');
+    if (!choice) throw new Error('Missing existing terminal choice');
+    expect(choice.textContent).toContain('D:\\project\\client');
+    expect(choice.title).toContain('pwsh');
+    dispatchKey(choice, { key: 'End' });
+    expect(document.activeElement).toBe(byTestId('terminal-split-new'));
+    dispatchKey(document.activeElement as HTMLElement, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(choice);
+    act(() => choice.click());
+    expect([left.dataset.side, right.dataset.side]).toEqual(['left', 'right']);
+    expect([left, right].map((item) => item.getAttribute('aria-hidden'))).toEqual(['false', 'false']);
+    splitAction('Swap sides');
+    expect([left.dataset.side, right.dataset.side]).toEqual(['right', 'left']);
+    splitAction('Focus other terminal');
+    expect(left.classList.contains('is-active')).toBe(true);
+    splitAction('Single pane');
+    expect(left).toBe(pane(1));
+    expect(right).toBe(pane(2));
+    expect(right.getAttribute('aria-hidden')).toBe('true');
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+    expect(xterm.instances).toHaveLength(2);
+    expect(xterm.instances.every((item) => !item.disposed)).toBe(true);
+  });
+
+  it('routes shell data, output, resize and exit to their exact owners across tab replacement and close', async () => {
+    await splitNew();
+    clickTestId('terminal-new-tab');
+    await flush();
+    expect([pane(1), pane(2), pane(3)].map((element) => element.dataset.side))
+      .toEqual(['left', undefined, 'right']);
+    act(() => {
+      terminal(0).dataCb?.('first');
+      terminal(2).dataCb?.('third');
+      terminal(0).resizeCb?.({ cols: 42, rows: 20 });
+      terminal(2).resizeCb?.({ cols: 96, rows: 15 });
+      for (const key of [2, 3, 1]) {
+        listeners.output?.({ id: 'term-' + key, data_base64: btoa(String(key)) });
+      }
+    });
+    expect(contractMock.writeTerminal.mock.calls).toEqual([['term-1', 'first'], ['term-3', 'third']]);
+    expect(contractMock.resizeTerminal.mock.calls).toEqual([['term-1', 42, 20], ['term-3', 96, 15]]);
+    expect(xterm.instances.map((item) => item.output)).toEqual([[49], [50], [51]]);
+    const initialFocus = terminal(2).focusCalls;
+    close(1);
+    expect(terminal(2).focusCalls).toBe(initialFocus);
+    expect([pane(1).dataset.side, pane(3).dataset.side]).toEqual(['left', 'right']);
+    act(() => {
+      listeners.exit?.({ id: 'term-1', code: 4, signal: null });
+      listeners.output?.({ id: 'term-1', data_base64: btoa('late') });
+      listeners.output?.({ id: 'term-2', data_base64: btoa('closed') });
+      terminal(1).dataCb?.('stale input');
+      terminal(0).resizeCb?.({ cols: 12, rows: 4 });
+    });
+    expect(terminal(0).output).toEqual([49]);
+    expect(contractMock.writeTerminal).toHaveBeenCalledTimes(2);
+    expect(contractMock.resizeTerminal).toHaveBeenCalledTimes(2);
+    expect(pane(1).dataset.status).toBe('exited');
+    expect(pane(3).dataset.status).toBe('running');
+    expect(terminal(2).focusCalls).toBe(initialFocus);
+    close(1);
+    expect(pane(1).classList.contains('is-active')).toBe(true);
+    expect(pane(1).dataset.side).toBeUndefined();
+    expect(contractMock.closeTerminal.mock.calls).toEqual([['term-2'], ['term-3']]);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(3);
+  });
+
+  it('reorders just the tab strip by keyboard while both pane identities and focus stay put', async () => {
+    await splitNew();
+    const [first, second] = tabButtons();
+    const [left, right] = [pane(1), pane(2)];
+    const mounted = Array.from(container.querySelectorAll('.terminal-xterm'));
+    const calls = xterm.instances.map((item) => item.focusCalls);
+    act(() => second.focus());
+    expect(dispatchKey(second, { key: 'ArrowLeft', altKey: true }).defaultPrevented).toBe(true);
+    expect(tabButtons()).toEqual([second, first]);
+    expect(document.activeElement).toBe(second);
+    expect([left.dataset.side, right.dataset.side]).toEqual(['left', 'right']);
+    expect(right.classList.contains('is-active')).toBe(true);
+    expect(Array.from(container.querySelectorAll('.terminal-xterm'))).toEqual(mounted);
+    expect(xterm.instances.map((item) => item.focusCalls)).toEqual(calls);
+    dispatchKey(second, { key: 'ArrowLeft', altKey: true });
+    expect(tabButtons()).toEqual([second, first]);
+    dispatchKey(second, { key: 'ArrowRight' });
+    expect(left.classList.contains('is-active')).toBe(true);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+  });
+
+  it('offers existing tabs at capacity and cannot start an extra shell', async () => {
+    render();
+    await flush();
+    for (let i = 1; i < 8; i++) {
+      clickTestId('terminal-new-tab');
+      await flush();
+    }
+    clickTestId('terminal-split-button');
+    expect(byTestId<HTMLButtonElement>('terminal-split-new')?.disabled).toBe(true);
+    clickTestId('terminal-split-new');
+    const choices = container.querySelectorAll<HTMLButtonElement>('.terminal-split-choice');
+    expect(choices).toHaveLength(7);
+    act(() => choices[0].click());
+    expect(pane(1).dataset.side).toBe('right');
+    expect(pane(8).dataset.side).toBe('left');
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(8);
+  });
+
+  it('keeps inactive selections intact and uses the clicked pane for Find, Copy, Paste, Quote and Clear', async () => {
+    const clipboard = await import('../lib/clipboard');
+    const copied = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true);
+    const read = vi.spyOn(clipboard, 'readClipboardText').mockResolvedValue('pasted');
+    const onQuote = vi.fn();
+    await splitNew({ onQuote });
+    const [left, right] = xterm.instances;
+    const pasteLeft = vi.spyOn(left, 'paste');
+    const pasteRight = vi.spyOn(right, 'paste');
+    left.selection = 'left only';
+    await openSearchViaButton();
+    typeQuery('right query');
+    await flush();
+    expect(searchAddon(1).findNextCalls).toHaveLength(1);
+    expect(searchAddon(0).findNextCalls).toHaveLength(0);
+    context(1);
+    expect(searchInput()).toBeNull();
+    expect(left.selection).toBe('left only');
+    expect(pane(1).classList.contains('is-active')).toBe(true);
+    clickTestId('terminal-menu-copy');
+    expect(copied).toHaveBeenCalledWith('left only');
+    context(2);
+    clickTestId('terminal-menu-paste');
+    await flush();
+    expect(read).toHaveBeenCalledOnce();
+    expect(pasteRight).toHaveBeenCalledWith('pasted');
+    expect(pasteLeft).not.toHaveBeenCalled();
+    context(1);
+    clickTestId('terminal-menu-quote');
+    expect(onQuote).toHaveBeenCalledOnce();
+    expect(left.selection).toBeNull();
+    context(2);
+    clickTestId('terminal-menu-clear');
+    expect([left.clearCalls, right.clearCalls]).toEqual([0, 1]);
+    context(1);
+    clickTestId('terminal-menu-find');
+    await flush();
+    expect(searchAddon(0).findNextCalls[0]?.term).toBe('right query');
+    expect(document.activeElement).toBe(searchInput());
+  });
+
+  it('discards clipboard responses after a focus round trip and keeps permission fallback local', async () => {
+    const clipboard = await import('../lib/clipboard');
+    let release!: () => void;
+    const read = vi.spyOn(clipboard, 'readClipboardText')
+      .mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve('not current'); }))
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue('allowed');
+    await splitNew();
+    const [left, right] = xterm.instances;
+    const pasteLeft = vi.spyOn(left, 'paste');
+    const pasteRight = vi.spyOn(right, 'paste');
+    const chord = () => new KeyboardEvent('keydown', { ctrlKey: true, shiftKey: true, key: 'v' });
+    act(() => { expect(right.keyHandler?.(chord())).toBe(false); });
+    splitAction('Focus other terminal');
+    splitAction('Focus other terminal');
+    release();
+    await flush();
+    expect(pasteLeft).not.toHaveBeenCalled();
+    expect(pasteRight).not.toHaveBeenCalled();
+    act(() => { expect(right.keyHandler?.(chord())).toBe(false); });
+    await flush();
+    expect(byTestId('terminal-notice')?.textContent).toContain('Clipboard access is blocked');
+    splitAction('Focus other terminal');
+    act(() => { expect(left.keyHandler?.(chord())).toBe(false); });
+    await flush();
+    expect(pasteLeft).toHaveBeenCalledWith('allowed');
+    splitAction('Focus other terminal');
+    act(() => { expect(right.keyHandler?.(chord())).toBe(true); });
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(pasteRight).not.toHaveBeenCalled();
+  });
+
+  it('reconciles a split resize during deferred attach and leaves later focus alone', async () => {
+    let release!: () => void;
+    contractMock.attachTerminal.mockImplementationOnce(() =>
+      new Promise<void>((resolve) => { release = resolve; }));
+    await splitNew();
+    terminal(0).cols = 37;
+    terminal(0).rows = 16;
+    terminal(0).resizeCb?.({ cols: 37, rows: 16 });
+    expect(contractMock.resizeTerminal).not.toHaveBeenCalled();
+    const focus = xterm.instances.map((item) => item.focusCalls);
+    release();
+    await flush();
+    expect(contractMock.resizeTerminal.mock.calls).toEqual([['term-1', 37, 16]]);
+    expect(xterm.instances.map((item) => item.focusCalls)).toEqual(focus);
+    expect(pane(2).classList.contains('is-active')).toBe(true);
+  });
+
+  it('clamps the keyboard divider and preserves the last ratio through compact and hidden panels', async () => {
+    let width = 800;
+    vi.stubGlobal('ResizeObserver', undefined);
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => width });
+    await splitNew();
+    const divider = () => container.querySelector<HTMLElement>('.terminal-divider');
+    const handle = divider();
+    if (!handle) throw new Error('Missing split divider');
+    expect(handle.getAttribute('aria-orientation')).toBe('vertical');
+    expect(handle.getAttribute('aria-valuenow')).toBe('396');
+    expect(dispatchKey(handle, { key: 'Home' }).defaultPrevented).toBe(true);
+    expect(handle.getAttribute('aria-valuenow')).toBe('256');
+    dispatchKey(handle, { key: 'End' });
+    expect(handle.getAttribute('aria-valuenow')).toBe('536');
+    dispatchKey(handle, { key: 'Enter' });
+    dispatchKey(handle, { key: 'ArrowRight' });
+    expect(handle.getAttribute('aria-valuenow')).toBe('420');
+    width = 300;
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(divider()).toBeNull();
+    expect(pane(1).getAttribute('aria-hidden')).toBe('true');
+    splitAction('Focus other terminal');
+    expect(pane(2).getAttribute('aria-hidden')).toBe('true');
+    render({ visible: false });
+    await flush();
+    expect(divider()).toBeNull();
+    width = 800;
+    render();
+    await flush();
+    expect(divider()?.getAttribute('aria-valuenow')).toBe('420');
+    expect(pane(1).classList.contains('is-active')).toBe(true);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('drops both pane owners on workspace switch and closes an unresolved foreign launch exactly once', async () => {
+    render();
+    await flush();
+    let resolveOld!: () => void;
+    contractMock.openTerminal.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveOld = () => resolve({ id: 'old', title: 'Old', shell: 'zsh', cwd: '/work/project' });
+    }));
+    splitAction('New terminal on the right');
+    await flush();
+    const old = terminal(1);
+    old.dataCb?.('old input');
+    clickTestId('terminal-split-button');
+    render({ workspacePath: 'C:/work/other' });
+    await flush();
+    resolveOld();
+    await flush();
+    old.dataCb?.('late input');
+    expect(contractMock.closeAllTerminals).toHaveBeenCalledWith(['term-1']);
+    expect(contractMock.closeTerminal.mock.calls).toEqual([['old']]);
+    expect(contractMock.attachTerminal.mock.calls).toEqual([
+      ['term-1', '/work/project'], ['term-3', 'C:/work/other'],
+    ]);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(container.querySelector('.terminal-split-menu')).toBeNull();
+    expect(container.querySelector('.terminal-divider')).toBeNull();
+    expect(pane(1).dataset.side).toBeUndefined();
+    expect(old.disposed).toBe(true);
+    expect(terminal(2).disposed).toBe(false);
+  });
+});

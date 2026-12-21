@@ -2336,6 +2336,7 @@ function ComposerImpl({
           autoComplete={setup ? 'off' : undefined}
           autoCorrect={setup ? 'off' : undefined}
           value={value}
+          data-composing={composing || undefined}
           onCompositionStart={() => setComposing(true)}
           onCompositionEnd={() => setComposing(false)}
           onInput={(event) => {

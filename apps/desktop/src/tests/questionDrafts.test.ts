@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PendingQuestion } from '../contract';
-import { QuestionDrafts } from '../lib/questionDrafts';
+import { QuestionDrafts, questionForDisplay } from '../lib/questionDrafts';
 import {
   checkedQuestionQueue, emptyDrafts, initialQuestionsState, isPendingQuestionPayload,
   questionNavigation, reconcileQuestions, sameQuestionRequest, upsertPendingQuestion,
@@ -16,6 +16,23 @@ const shown = { workspacePath: '/elsewhere', activeSessionId: 'other' };
 const answer = () => ({ drafts: [{ selected: [], other: true, custom: 'Local note' }], index: 0 });
 
 describe('Question drafts', () => {
+  it('selects the current chat then its verified workers without changing arrival order', () => {
+    const chat = { workspacePath: owner.workspace, activeSessionId: owner.root };
+    const background = { ...request(), session_id: 'outside' };
+    const worker = { ...request(), id: 'worker' };
+    const direct = { ...request(), id: 'direct', session_id: 'chat' };
+    const later = { ...direct, id: 'later' };
+    const pending = [background, worker, direct, later];
+    const resolve = (id: string) => id === 'outside' ? { ...owner, workspace: '/outside' } : owner;
+    expect(questionForDisplay(pending, chat, resolve, null)).toBe(direct);
+    expect(questionForDisplay(pending, chat, resolve, null, background)).toBe(background);
+    expect(questionForDisplay(pending, chat, resolve, worker.id, direct)).toBe(worker);
+    expect(questionForDisplay([background, worker], chat, resolve, null)).toBe(worker);
+    expect(questionForDisplay([background, worker], chat, () => null, null)).toBe(background);
+    expect(questionForDisplay([], chat, resolve, null, direct)).toBeNull();
+    expect(pending).toEqual([background, worker, direct, later]);
+  });
+
   it('retains even a hidden worker draft through a view change only for the verified owner', () => {
     const store = new QuestionDrafts();
     const pending = request();

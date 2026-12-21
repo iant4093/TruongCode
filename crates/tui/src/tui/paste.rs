@@ -117,7 +117,9 @@ impl AppState {
         }
         if matches!(
             self.overlay,
-            super::state::Overlay::Diff(_) | super::state::Overlay::Todos(_)
+            super::state::Overlay::Diff(_)
+                | super::state::Overlay::Todos(_)
+                | super::state::Overlay::Handoffs(_)
         ) {
             return;
         }

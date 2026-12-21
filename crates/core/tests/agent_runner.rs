@@ -5134,3 +5134,49 @@ async fn reserved_final_step_accepts_a_real_answer_keeps_history_clean_and_respe
             .contains("Tools are disabled"));
     }
 }
+
+#[tokio::test]
+async fn reviewed_turn_compare_and_append_precedes_billing_and_saves_only_the_initial_prompt() {
+    let h = harness(Options::new(vec![Script::ok(vec![text("ok"), done()])]));
+    let failed = h
+        .runner
+        .run_reviewed_turn("first attempt", &|message| {
+            assert_eq!(message.role, Role::User);
+            assert_eq!(message.session_id, h.session_id);
+            assert!(h.provider.requests().is_empty());
+            Err(AgentError::Storage("stale".into()))
+        })
+        .await;
+    assert!(matches!(failed,Err(AgentError::Storage(ref why)) if why == "stale"));
+    assert!(h.requests().is_empty());
+    assert!(h.messages().is_empty());
+
+    let result = h
+        .runner
+        .run_reviewed_turn("approved", &|message| {
+            assert!(h.provider.requests().is_empty());
+            assert!(h.store.load_messages(h.session_id)?.is_empty());
+            assert!(
+                matches!(message.parts.as_slice(), [MessagePart::Text{text}] if text == "approved")
+            );
+            h.store.save_message(message)
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.reason, TurnStopReason::Completed);
+    assert_eq!(h.requests().len(), 1);
+    assert_eq!(
+        h.messages().iter().map(|m| m.role).collect::<Vec<_>>(),
+        vec![Role::User, Role::Assistant]
+    );
+
+    h.cancel.cancel();
+    let cancelled = h
+        .runner
+        .run_reviewed_turn("no", &|_| panic!("cancelled prompt must not be committed"))
+        .await
+        .unwrap();
+    assert_eq!(cancelled.reason, TurnStopReason::Cancelled);
+    assert_eq!(h.messages().len(), 2);
+    assert_eq!(h.requests().len(), 1);
+}

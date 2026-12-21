@@ -2,7 +2,7 @@
 //! (including attachments and messages before the visible slice) without
 //! reading payloads or duplicating them into the window process.
 //!
-//! Only a window preparing an idle primary for input creates a row. The
+//! Only a client preparing an idle primary for input creates a row. The
 //! first change removes it. Other sessions never acquire a revision here.
 
 use super::{SqliteRepository, StorageError};
@@ -40,6 +40,10 @@ pub(in crate::repository) fn ensure_table(db: &Connection) -> Result<(), Storage
     ] {
         for (table, owner) in [
             ("messages", format!("{side}.session_id")),
+            ("session_agents", format!("{side}.session_id")),
+            ("session_efforts", format!("{side}.session_id")),
+            ("session_cwd", format!("{side}.session_id")),
+            ("session_manual_cwd", format!("{side}.session_id")),
             (
                 "message_parts",
                 format!("(SELECT session_id FROM messages WHERE id={side}.message_id)"),
@@ -55,7 +59,7 @@ pub(in crate::repository) fn ensure_table(db: &Connection) -> Result<(), Storage
     Ok(())
 }
 
-fn current(db: &Connection, id: Uuid) -> Result<Option<Uuid>, StorageError> {
+pub(super) fn current(db: &Connection, id: Uuid) -> Result<Option<Uuid>, StorageError> {
     let value: Option<String> = db
         .query_row(
             "SELECT revision FROM chat_window_reviews WHERE session_id=?1",

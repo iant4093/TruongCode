@@ -65,6 +65,12 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { TerminalStatus } from './PanelStatus';
+import { TerminalTabs } from './TerminalTabs';
+import { TerminalDivider, TerminalSplitButton, type TerminalSplitAction } from './TerminalSplit';
+import {
+  peerTerminal, selectTerminalSide, terminalSplitLayout, TERMINAL_DIVIDER,
+  TERMINAL_SPLIT_MIN_WIDTH, type TerminalSplit,
+} from '../lib/terminalSplit';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
@@ -156,8 +162,6 @@ import {
   saveTerminalHeight,
   terminalErrorMessage,
   terminalExitMessage,
-  terminalTabTitle,
-  terminalTabTooltip,
   type TerminalTab,
 } from '../lib/terminal';
 import {
@@ -361,6 +365,10 @@ function TerminalPanelImpl({
   const [listenerAttempt, setListenerAttempt] = useState(0);
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
   const [activeKey, setActiveKeyState] = useState<number | null>(null);
+  const [split, setSplitState] = useState<TerminalSplit | null>(null);
+  const [width, setWidth] = useState(0);
+  const [ratio, setRatio] = useState(0.5);
+  const layout = split && open && visible ? terminalSplitLayout(width, ratio) : null;
   const [height, setHeight] = useState<number>(() => loadTerminalHeight());
   const [windowHeight, setWindowHeight] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerHeight : 900,
@@ -419,6 +427,9 @@ function TerminalPanelImpl({
   // without re-subscribing listeners on every React render.
   const tabsRef = useRef<TerminalTab[]>([]);
   const activeKeyRef = useRef<number | null>(null);
+  const splitRef = useRef<TerminalSplit | null>(null);
+  const pasteRevision = useRef(0);
+  const paneInteraction = useRef(false);
   const openRef = useRef(open);
   const visibleRef = useRef(visible);
   const workspaceRef = useRef(workspacePath);
@@ -465,10 +476,20 @@ function TerminalPanelImpl({
     setTabs(next);
   }, []);
 
-  const setActiveKey = useCallback((key: number | null) => {
+  const setSplit = useCallback((next: TerminalSplit | null) => {
+    splitRef.current = next;
+    setSplitState(next);
+  }, []);
+
+  const setActiveKey = useCallback((key: number | null, inPane = false) => {
+    const previous = activeKeyRef.current;
+    if (previous === key) return;
+    pasteRevision.current++;
+    paneInteraction.current = inPane;
+    setSplit(selectTerminalSide(splitRef.current, previous, key));
     activeKeyRef.current = key;
     setActiveKeyState(key);
-  }, []);
+  }, [setSplit]);
 
   const setMenu = useCallback((next: TerminalMenuState | null) => {
     menuValueRef.current = next;
@@ -502,7 +523,7 @@ function TerminalPanelImpl({
   }, []);
 
   const focusRuntime = useCallback((key: number) => {
-    if (!openRef.current || !visibleRef.current) return;
+    if (!openRef.current || !visibleRef.current || activeKeyRef.current !== key) return;
     const runtime = runtimesRef.current.get(key);
     if (!runtime) return;
     try {
@@ -515,7 +536,12 @@ function TerminalPanelImpl({
   const fitActive = useCallback(() => {
     if (!openRef.current || !visibleRef.current) return;
     const key = activeKeyRef.current;
-    if (key !== null) fitRuntime(key);
+    if (key === null) return;
+    fitRuntime(key);
+    const peer = peerTerminal(splitRef.current, key);
+    if (peer !== null && !runtimesRef.current.get(peer)?.container.closest('[aria-hidden="true"]')) {
+      fitRuntime(peer);
+    }
   }, [fitRuntime]);
 
   // --- T103: in-panel search (xterm SearchAddon) ---------------------------
@@ -601,10 +627,9 @@ function TerminalPanelImpl({
 
   const closeSearch = useCallback(
     (restoreFocus = true) => {
-      for (const runtime of runtimesRef.current.values()) {
-        clearRuntimeSearch(runtime);
-      }
       const key = activeKeyRef.current;
+      const runtime = key === null ? undefined : runtimesRef.current.get(key);
+      if (runtime) clearRuntimeSearch(runtime);
       setSearchState((current) => (current.open ? { ...current, open: false } : current));
       setSearchResult(EMPTY_TERMINAL_SEARCH_RESULT);
       setSearchError(null);
@@ -638,11 +663,12 @@ function TerminalPanelImpl({
   const pasteFromClipboard = useCallback(
     async (key: number) => {
       const runtime = runtimesRef.current.get(key);
-      if (!runtime) return;
+      if (!runtime || activeKeyRef.current !== key) return;
       const launch = runtime.launch;
-      const current = () => runtimesRef.current.get(key) === runtime && runtime.launch === launch &&
-        openRef.current && visibleRef.current && activeKeyRef.current === key;
       focusRuntime(key);
+      const revision = ++pasteRevision.current;
+      const current = () => revision === pasteRevision.current && runtimesRef.current.get(key) === runtime &&
+        runtime.launch === launch && openRef.current && visibleRef.current && activeKeyRef.current === key;
       try {
         const text = await readClipboardText();
         if (text === null) throw new Error('Clipboard read is unavailable');
@@ -693,7 +719,7 @@ function TerminalPanelImpl({
       runtime.searchResults = search.onDidChangeResults((event) => {
         // Only the active tab's count is displayed; a background tab re-runs
         // its search when it becomes active again.
-        if (activeKeyRef.current !== key) return;
+        if (activeKeyRef.current !== key || runtimesRef.current.get(key)?.search !== search) return;
         setSearchResult({ resultIndex: event.resultIndex, resultCount: event.resultCount });
       });
       runtimesRef.current.set(key, runtime);
@@ -710,7 +736,8 @@ function TerminalPanelImpl({
       });
       term.attachCustomKeyEventHandler((event) => {
         if (event.type !== 'keydown') return true;
-        if (runtimesRef.current.get(key) !== runtime) return false;
+        if (runtimesRef.current.get(key) !== runtime || activeKeyRef.current !== key ||
+            !openRef.current || !visibleRef.current) return false;
         if (event.getModifierState?.('AltGraph') || event.isComposing || event.keyCode === 229 ||
             /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return true;
         // The effective panel chords (toggle and new terminal) must reach
@@ -821,6 +848,13 @@ function TerminalPanelImpl({
         updateTabs((current) =>
           current.map((tab) => (tab.key === key ? applyTerminalInfo(tab, info) : tab)),
         );
+        // The pane may have split, joined or resized while open/attach was
+        // pending. fit() won't emit a second resize for the same dimensions.
+        const attachedCols = Math.max(2, Math.min(500, runtime.term.cols || cols));
+        const attachedRows = Math.max(1, Math.min(300, runtime.term.rows || rows));
+        if (cols !== attachedCols || rows !== attachedRows) {
+          void resizeTerminal(info.id, attachedCols, attachedRows).catch(() => undefined);
+        }
         const pending = runtime.pendingInput;
         runtime.pendingInput = '';
         if (pending === null || (pending && new TextEncoder().encode(pending).length > MAX_START_INPUT)) {
@@ -830,21 +864,11 @@ function TerminalPanelImpl({
             if (ownsLaunch()) setNotice('Could not send terminal startup input.');
           });
         }
-        if (activeKeyRef.current === key && openRef.current && visibleRef.current) {
-          requestAnimationFrame(() => {
-            if (!ownsLaunch() || activeKeyRef.current !== key || !openRef.current || !visibleRef.current) return;
-            fitRuntime(key);
-            // T103: a shell starting/restarting while the search bar is open
-            // must not steal focus away from the query field.
-            if (searchRef.current.open) searchInputRef.current?.focus();
-            else focusRuntime(key);
-          });
-        }
       } finally {
         if (runtime.launch === launch) startingRef.current.delete(runtime);
       }
     },
-    [fitRuntime, focusRuntime, setNotice, updateTabs],
+    [fitRuntime, setNotice, updateTabs],
   );
 
   // T103: dispose the search addon + its result subscription together with the
@@ -886,7 +910,7 @@ function TerminalPanelImpl({
     const search = new SearchAddon({ highlightLimit: TERMINAL_SEARCH_HIGHLIGHT_LIMIT });
     runtime.search = search;
     runtime.searchResults = search.onDidChangeResults((event) => {
-      if (activeKeyRef.current !== key) return;
+      if (activeKeyRef.current !== key || runtimesRef.current.get(key)?.search !== search) return;
       setSearchResult({ resultIndex: event.resultIndex, resultCount: event.resultCount });
     });
     try {
@@ -906,6 +930,7 @@ function TerminalPanelImpl({
     updateTabs((previous) => [...previous, createTerminalTab(key, workspaceRef.current)]);
     setActiveKey(key);
     setMenu(null);
+    return key;
   }, [setActiveKey, setMenu, setNotice, updateTabs]);
 
   const activateTab = useCallback(
@@ -919,20 +944,52 @@ function TerminalPanelImpl({
         return;
       }
       setActiveKey(key);
-      requestAnimationFrame(() => {
-        fitRuntime(key);
-        if (!searchRef.current.open) focusRuntime(key);
-      });
     },
-    [fitRuntime, focusRuntime, setActiveKey, setMenu],
+    [focusRuntime, setActiveKey, setMenu],
   );
+
+  const chooseSplit = (action: TerminalSplitAction) => {
+    const key = activeKeyRef.current;
+    if (key === null || !openRef.current || !visibleRef.current ||
+        activeKey !== key || workspaceRef.current !== workspacePath) return;
+    const pair = splitRef.current;
+    if (action === 'single' && pair) {
+      setSplit(null);
+      activateTab(key);
+    } else if (action === 'other' && pair) {
+      const peer = peerTerminal(pair, key);
+      if (peer !== null) activateTab(peer);
+    } else if ((panesRef.current?.clientWidth ?? 0) >= TERMINAL_SPLIT_MIN_WIDTH) {
+      if (action === 'swap' && pair) {
+        setSplit([pair[1], pair[0]]);
+        activateTab(key);
+      } else if (!pair && (action === 'new' || typeof action === 'number')) {
+        const right = action === 'new' ? createTab() : action;
+        if (right === undefined || right === key || !tabsRef.current.some((tab) => tab.key === right)) return;
+        setSplit([key, right]);
+        if (action !== 'new') activateTab(right);
+      }
+    }
+  };
+
+  // A pointer or keyboard focus entering the other xterm owns that shell
+  // immediately. Don't redirect it to the previous pane's Find field (or
+  // clear an unrelated selection before a Copy / Quote context action).
+  const enterPane = useCallback((key: number) => {
+    const previous = activeKeyRef.current;
+    if (previous === null || key === previous || peerTerminal(splitRef.current, previous) !== key) return;
+    if (searchRef.current.open) closeSearch(false);
+    setActiveKey(key, true);
+  }, [closeSearch, setActiveKey]);
 
   const closeTab = useCallback(
     (key: number) => {
       const current = tabsRef.current;
       const tab = current.find((candidate) => candidate.key === key);
       if (tab === undefined) return;
-      const neighbour = nextActiveKeyAfterClose(current, key);
+      const peer = peerTerminal(splitRef.current, key);
+      const neighbour = peer ?? nextActiveKeyAfterClose(current, key);
+      if (peer !== null) setSplit(null);
       const runtime = runtimesRef.current.get(key);
       runtimesRef.current.delete(key);
       containersRef.current.delete(key);
@@ -951,20 +1008,15 @@ function TerminalPanelImpl({
         onClosePanel();
         return;
       }
-      if (neighbour !== null) {
-        requestAnimationFrame(() => {
-          fitRuntime(neighbour);
-          if (!searchRef.current.open) focusRuntime(neighbour);
-        });
-      }
     },
-    [closeSearch, disposeRuntime, fitRuntime, focusRuntime, onClosePanel, setActiveKey, setMenu, updateTabs],
+    [closeSearch, disposeRuntime, onClosePanel, setActiveKey, setMenu, setSplit, updateTabs],
   );
 
   const restartTab = useCallback(
     (key: number) => {
       const runtime = runtimesRef.current.get(key);
-      if (!runtime) return;
+      const tab = tabsRef.current.find((item) => item.key === key);
+      if (!runtime || !tab || (tab.status !== 'error' && tab.status !== 'exited')) return;
       runtime.pendingInput = '';
       // T103: a restarted shell gets a fresh buffer — clear search decorations
       // and (when this is the searched tab) re-run the query against it.
@@ -986,8 +1038,10 @@ function TerminalPanelImpl({
       );
       setMenu(null);
       void startTab(key);
+      if (searchWasOpen) searchInputRef.current?.focus();
+      else focusRuntime(key);
     },
-    [clearRuntimeSearch, rebuildRuntimeSearch, setMenu, startTab, updateTabs],
+    [clearRuntimeSearch, focusRuntime, rebuildRuntimeSearch, setMenu, startTab, updateTabs],
   );
 
   // --- right-click menu ----------------------------------------------------
@@ -1007,12 +1061,15 @@ function TerminalPanelImpl({
     (event: ReactMouseEvent, key: number) => {
       event.preventDefault();
       event.stopPropagation();
+      enterPane(key);
+      if (activeKeyRef.current !== key) return;
       const runtime = runtimesRef.current.get(key);
       const hasSelection = runtime?.term.hasSelection() ?? false;
       const width = 208;
       const height = 330;
-      const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1024;
-      const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 768;
+      const zoom = Number(getComputedStyle(event.currentTarget).getPropertyValue('--ui-zoom')) || 1;
+      const viewportWidth = window.innerWidth / zoom;
+      const viewportHeight = window.innerHeight / zoom;
       // Keyboard-invoked contextmenu (Shift+F10) reports 0,0: anchor near the
       // focused pane instead so the menu opens on screen.
       let anchorX = event.clientX;
@@ -1022,17 +1079,17 @@ function TerminalPanelImpl({
         anchorX = Math.round(rect.left + 16);
         anchorY = Math.round(rect.top + 16);
       }
-      const x = Math.max(8, Math.min(anchorX, viewportWidth - width - 8));
-      const y = Math.max(8, Math.min(anchorY, viewportHeight - height - 8));
+      const x = Math.max(8, Math.min(anchorX / zoom, viewportWidth - width - 8));
+      const y = Math.max(8, Math.min(anchorY / zoom, viewportHeight - height - 8));
       setMenu({ x, y, key, hasSelection });
     },
-    [setMenu],
+    [enterPane, setMenu],
   );
 
   const handleMenuAction = useCallback(
     (action: TerminalMenuAction) => {
       const current = menuValueRef.current;
-      if (current === null) return;
+      if (current === null || current.key !== activeKeyRef.current) return;
       const runtime = runtimesRef.current.get(current.key);
       setMenu(null);
       switch (action) {
@@ -1168,7 +1225,7 @@ function TerminalPanelImpl({
     };
     const onOutput = (event: TerminalOutputEvent) => {
       const tab = tabsRef.current.find((candidate) => candidate.id === event.id);
-      if (tab === undefined) return;
+      if (!tab || tab.status === 'exited' || tab.status === 'error') return;
       const runtime = runtimesRef.current.get(tab.key);
       if (!runtime) return;
       const bytes = decodeTerminalBase64(event.data_base64);
@@ -1179,6 +1236,7 @@ function TerminalPanelImpl({
       if (!tab || tab.status === 'exited') return;
       const runtime = runtimesRef.current.get(tab.key);
       if (runtime) runtime.pendingInput = '';
+      if (tab.key === activeKeyRef.current) pasteRevision.current++;
       updateTabs((current) => applyTerminalExit(current, event));
       if (menuValueRef.current?.key === tab.key) setMenu(null);
     };
@@ -1245,9 +1303,11 @@ function TerminalPanelImpl({
   // highlights (the shells, buffers and remembered query stay alive for the
   // next time the bar is opened).
   useEffect(() => {
-    if (panelShown || !searchRef.current.open) return;
-    closeSearch(false);
-  }, [panelShown, closeSearch]);
+    if (panelShown) return;
+    pasteRevision.current++;
+    setMenu(null);
+    if (searchRef.current.open) closeSearch(false);
+  }, [panelShown, closeSearch, setMenu]);
 
   // Workspace switch: every shell belonged to the old workspace. Close all of
   // them (including in-flight starts), clear tabs, and let the create effect
@@ -1255,6 +1315,8 @@ function TerminalPanelImpl({
   useEffect(() => {
     if (workspaceRef.current === workspacePath) return;
     workspaceRef.current = workspacePath;
+    setRatio(0.5);
+    setNotice(null);
     for (const runtime of runtimesRef.current.values()) {
       disposeRuntime(runtime);
     }
@@ -1270,22 +1332,24 @@ function TerminalPanelImpl({
     setActiveKey(null);
     setMenu(null);
     void closeAllTerminals(oldIds).catch(() => undefined);
-  }, [workspacePath, disposeRuntime, setActiveKey, setMenu, updateTabs]);
+  }, [workspacePath, disposeRuntime, setActiveKey, setMenu, setNotice, updateTabs]);
 
-  // Fit + focus when the panel opens, becomes visible, or switches tabs.
+  // Only opening or explicitly activating a terminal may move focus.
+  // A late attach, resize, or close of another tab must leave the user's
+  // current editor, context action or pane selection alone.
   useEffect(() => {
-    if (!open || !visible) return;
+    const interaction = paneInteraction.current;
+    paneInteraction.current = false;
+    if (!open || !visible || activeKey === null || interaction) return;
+    const origin = document.activeElement;
     const frame = requestAnimationFrame(() => {
-      const key = activeKeyRef.current;
-      if (key === null) return;
-      fitRuntime(key);
-      // T103: while the search bar is open, a tab switch keeps the query field
-      // focused so Enter/↑/↓ retarget the newly active terminal.
+      if (activeKeyRef.current !== activeKey || menuValueRef.current ||
+          (origin !== document.activeElement && document.activeElement !== document.body)) return;
       if (searchRef.current.open) searchInputRef.current?.focus();
-      else focusRuntime(key);
+      else focusRuntime(activeKey);
     });
     return () => cancelAnimationFrame(frame);
-  }, [open, visible, activeKey, tabs.length, fitRuntime, focusRuntime]);
+  }, [open, visible, activeKey, focusRuntime]);
 
   // T103: focus + select the query whenever the search bar opens (⌘F, toolbar
   // button, right-click menu or re-opening with a remembered query).
@@ -1316,30 +1380,43 @@ function TerminalPanelImpl({
     const opened = !previous.open;
     const retargeted = previous.activeKey !== activeKey;
     const paletteChanged = previous.palette !== palette;
-    if (retargeted) {
-      for (const [runtimeKey, runtime] of runtimesRef.current) {
-        if (runtimeKey !== activeKey) clearRuntimeSearch(runtime);
-      }
+    if (retargeted && previous.open && previous.activeKey !== null) {
+      const previousRuntime = runtimesRef.current.get(previous.activeKey);
+      if (previousRuntime) clearRuntimeSearch(previousRuntime);
     }
     if (opened || retargeted || flagsChanged || paletteChanged) runTerminalSearch('restart');
     else if (queryChanged) runTerminalSearch('start');
   }, [search, activeKey, visible, tabs.length, palette, clearRuntimeSearch, runTerminalSearch]);
 
-  // Keep xterm sized with the pane (window resize, panel drag, tab switches).
-  useEffect(() => {
+  // Measure the actual dock, which can change width independently from the
+  // window (sidebar, file drawer, zoom). Keep the chosen ratio while compact.
+  useLayoutEffect(() => {
     const element = panesRef.current;
-    if (element === null || typeof ResizeObserver === 'undefined') return undefined;
+    if (!panelShown || !element) return;
+    const measure = () => setWidth(element.clientWidth);
+    measure();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure);
+      return () => window.removeEventListener('resize', measure);
+    }
     let frame = 0;
     const observer = new ResizeObserver(() => {
+      measure();
       cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => fitActive());
+      frame = requestAnimationFrame(fitActive);
     });
     observer.observe(element);
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
     };
-  }, [fitActive, tabs.length, visible]);
+  }, [panelShown, connecting, fitActive]);
+
+  useEffect(() => {
+    if (!panelShown) return;
+    const frame = requestAnimationFrame(fitActive);
+    return () => cancelAnimationFrame(frame);
+  }, [activeKey, panelShown, split, width, layout?.left, fitActive]);
 
   // Track viewport height so the persisted panel height is clamped on resize.
   useEffect(() => {
@@ -1515,8 +1592,6 @@ function TerminalPanelImpl({
         return;
       }
       setMenu(null);
-      const key = activeKeyRef.current;
-      if (key !== null) requestAnimationFrame(() => focusRuntime(key));
     };
     const onWindowBlur = () => setMenu(null);
     // Capture Escape even before the first item receives focus (right-click
@@ -1540,7 +1615,7 @@ function TerminalPanelImpl({
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('keydown', onWindowKeyDown, true);
     };
-  }, [menu, closeMenu, focusRuntime, setMenu]);
+  }, [menu, closeMenu, setMenu]);
 
   // Cleanup on unmount: never leave shells behind when the app shell goes away.
   useEffect(() => {
@@ -1625,21 +1700,18 @@ function TerminalPanelImpl({
     requestAnimationFrame(() => fitActive());
   }, [fitActive]);
 
-  const handleTabKeyDown = useCallback(
-    (event: ReactKeyboardEvent<HTMLButtonElement>, key: number) => {
-      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-      const current = tabsRef.current;
-      const index = current.findIndex((tab) => tab.key === key);
-      if (index < 0) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const nextIndex =
-        (index + (event.key === 'ArrowRight' ? 1 : -1) + current.length) % current.length;
-      const next = current[nextIndex];
-      if (next !== undefined) activateTab(next.key);
-    },
-    [activateTab],
-  );
+  const moveTab = (key: number, destination: number) => {
+    if (!panelShown || workspacePath !== workspaceRef.current) return;
+    updateTabs((current) => {
+      const from = current.findIndex((item) => item.key === key);
+      const to = current.findIndex((item) => item.key === destination);
+      if (from < 0 || to < 0 || from === to) return current;
+      const next = current.slice();
+      next.splice(from, 1);
+      next.splice(to, 0, current[from]);
+      return next;
+    });
+  };
 
   // --- T103: search UI handlers --------------------------------------------
 
@@ -1724,7 +1796,8 @@ function TerminalPanelImpl({
   const searchStatus = terminalSearchStatus(search.query, searchResult, searchError);
   const searchHasMatches =
     searchError === null && search.query.length > 0 && searchResult.resultCount > 0;
-  const visibleTabs = tabs;
+  const tabSide = (key: number): 'left' | 'right' | undefined =>
+    layout && split ? key === split[0] ? 'left' : key === split[1] ? 'right' : undefined : undefined;
   const active = tabs.find((tab) => tab.key === activeKey);
   const terminalId = shown && !menu && !search.open && workspacePath === workspaceRef.current &&
     active?.status === 'running' ? active.id : null;
@@ -1791,71 +1864,20 @@ function TerminalPanelImpl({
         onKeyDown={handleResizeKeyDown}
       />
       <div className="terminal-tabstrip">
-        <div className="terminal-tabs" role="tablist" aria-label="Terminals">
-          {visibleTabs.map((tab) => {
-            const selected = tab.key === activeKey;
-            return (
-              <div
-                key={tab.key}
-                className={`terminal-tab${selected ? ' is-active' : ''}${
-                  tab.status === 'exited' ? ' is-exited' : ''
-                }${tab.status === 'error' ? ' is-error' : ''}`}
-                data-testid="terminal-tab"
-                data-terminal-key={tab.key}
-                data-status={tab.status}
-                data-active={selected ? 'true' : 'false'}
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  id={`terminal-tab-${tab.key}`}
-                  aria-selected={selected}
-                  aria-controls={`terminal-pane-${tab.key}`}
-                  className="terminal-tab-main"
-                  title={terminalTabTooltip(tab)}
-                  tabIndex={selected ? 0 : -1}
-                  onClick={() => activateTab(tab.key)}
-                  onKeyDown={(event) => handleTabKeyDown(event, tab.key)}
-                >
-                  <SquareTerminal size={13} strokeWidth={1.8} aria-hidden="true" />
-                  <span className="terminal-tab-title">{terminalTabTitle(tab)}</span>
-                  {tab.status === 'exited' && (
-                    <span className="terminal-tab-dot is-exited" aria-label="exited" />
-                  )}
-                  {tab.status === 'error' && (
-                    <span className="terminal-tab-dot is-error" aria-label="failed" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  className="terminal-tab-close"
-                  aria-label={`Close ${terminalTabTitle(tab)}`}
-                  title="Close terminal"
-                  data-testid="terminal-tab-close"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    closeTab(tab.key);
-                  }}
-                >
-                  <X size={12} strokeWidth={2} aria-hidden="true" />
-                </button>
-              </div>
-            );
-          })}
-          <button
-            type="button"
-            className="terminal-new-tab"
-            aria-label="New terminal"
-            title={newTabShortcut ? 'New terminal (' + newTabShortcut + ')' : 'New terminal'}
-            aria-keyshortcuts={newTabAria}
-            disabled={tabs.length >= TERMINAL_MAX_TABS}
-            data-testid="terminal-new-tab"
-            onClick={() => createTab()}
-          >
-            <Plus size={14} strokeWidth={2} aria-hidden="true" />
-          </button>
-        </div>
+        <TerminalTabs key={workspacePath} tabs={tabs} active={activeKey} shown={shown} width={width}
+          newTabShortcut={newTabShortcut} newTabAria={newTabAria}
+          side={tabSide} activate={activateTab} close={closeTab} create={createTab} move={moveTab} />
         <div className="terminal-panel-actions">
+          {shown && active && (
+            <TerminalSplitButton
+              key={[active.key, !!split, width < TERMINAL_SPLIT_MIN_WIDTH, tabs.length].join('-')}
+              tabs={tabs}
+              active={active.key}
+              compact={width < TERMINAL_SPLIT_MIN_WIDTH}
+              split={!!split}
+              onChoose={chooseSplit}
+            />
+          )}
           <button
             type="button"
             className="terminal-panel-action"
@@ -1887,11 +1909,20 @@ function TerminalPanelImpl({
         ref={panesRef}
         className="terminal-panes"
         data-terminal-palette-bg={paletteSurface.background}
-        style={{ background: paletteSurface.background }}
+        data-split={layout ? 'active' : split ? 'compact' : undefined}
+        data-active-side={activeKey === null ? undefined : tabSide(activeKey)}
+        style={{
+          background: paletteSurface.background,
+          '--terminal-split-ink': paletteSurface.foreground,
+          '--terminal-left': layout && layout.left + 'px',
+          '--terminal-right-start': layout && layout.left + TERMINAL_DIVIDER + 'px',
+        } as CSSProperties}
         onContextMenu={(event) => event.preventDefault()}
       >
-        {tabs.map((tab) => {
+        {/* Reordering the strip must never physically detach a live xterm. */}
+        {[...tabs].sort((a, b) => a.key - b.key).map((tab) => {
           const selected = tab.key === activeKey;
+          const side = tabSide(tab.key);
           return (
             <div
               key={tab.key}
@@ -1902,7 +1933,10 @@ function TerminalPanelImpl({
               data-testid="terminal-pane"
               data-terminal-key={tab.key}
               data-status={tab.status}
-              aria-hidden={!selected}
+              data-side={side}
+              aria-hidden={!selected && !side}
+              onPointerDownCapture={() => side && enterPane(tab.key)}
+              onFocusCapture={() => side && enterPane(tab.key)}
               aria-keyshortcuts={selected && terminalId && leader
                 ? ariaKeyshortcuts(leader.keymap.bindings.terminalLeader, leader.keymap.isMac)
                 : undefined}
@@ -1911,7 +1945,8 @@ function TerminalPanelImpl({
                 if (event.button === 0 && (event.target as HTMLElement).closest('.terminal-overlay') === null) {
                   // Clicking anywhere in the terminal (padding, scrollbar,
                   // xterm viewport) should put keyboard focus into the shell.
-                  requestAnimationFrame(() => focusRuntime(tab.key));
+                  enterPane(tab.key);
+                  focusRuntime(tab.key);
                 }
               }}
             >
@@ -1926,7 +1961,10 @@ function TerminalPanelImpl({
                   prefix.keyDown(event, runtimesRef.current.get(tab.key)?.term.textarea);
                 } : undefined}
                 onKeyUpCapture={prefix.keyUp}
-                onBlurCapture={prefix.cancel}
+                onBlurCapture={() => {
+                  prefix.cancel();
+                  pasteRevision.current++;
+                }}
                 onCompositionStartCapture={prefix.cancel}
                 ref={(element) => {
                   if (element !== null) containersRef.current.set(tab.key, element);
@@ -1996,6 +2034,9 @@ function TerminalPanelImpl({
             </div>
           );
         })}
+        {layout && split && (
+          <TerminalDivider key={split.join('-')} layout={layout} preferred={ratio} change={setRatio} />
+        )}
         {tabs.length === 0 && (
           <div className="terminal-empty" role="status">
             <SquareTerminal size={15} strokeWidth={1.7} aria-hidden="true" />

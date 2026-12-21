@@ -1,6 +1,7 @@
 //! A narrow, text-only view of recent chat activity. Never load media,
 //! reasoning, tools, system records or provider replay into a second window.
 
+mod prompt;
 pub(super) mod revision;
 use opencode_core::{MessagePart, Role};
 use serde::Serialize;

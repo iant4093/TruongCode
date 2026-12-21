@@ -738,6 +738,12 @@ impl AppState {
             if let Some(effects) = self.typed_paste_image(key.kind == KeyEventKind::Press) {
                 return effects;
             }
+            if super::app::session_settings::command(&self.composer.text()) {
+                if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+                    return Vec::new();
+                }
+                return self.request_handoffs(true);
+            }
             if let Some(effects) = self.typed_credentials() {
                 return effects;
             }
@@ -1044,7 +1050,7 @@ impl AppState {
     pub fn handle_mouse(&mut self, kind: MouseEventKind) {
         self.scrollbar_input = None;
         if !self.view.mouse_capture
-            || matches!(self.overlay, Overlay::Credentials(_))
+            || matches!(self.overlay, Overlay::Credentials(_) | Overlay::Handoffs(_))
             || self.pending_question.is_some()
             || self.pending_permission.is_some()
             || self.pending_secret.is_some()
@@ -1494,6 +1500,9 @@ impl AppState {
             && self.activity_switch_available()
         {
             return self.switch_activity();
+        }
+        if matches!(self.overlay, Overlay::Handoffs(_)) {
+            return self.handoff_key(key);
         }
         if matches!(self.overlay, Overlay::Diff(_)) {
             if let Some(effects) = self.diff_base_key(key) {

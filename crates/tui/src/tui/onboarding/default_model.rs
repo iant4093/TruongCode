@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use opencode_integrations::config::{load_config, ConfigPaths, LoadedConfig};
+use opencode_integrations::config::{load_config, Config, ConfigPaths, LoadedConfig};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
@@ -61,24 +61,6 @@ impl Offer {
         loaded: &'a LoadedConfig,
         model: &str,
     ) -> Result<Pending<'a>, &'static str> {
-        if !self.current(loaded) {
-            return Err(CHANGED);
-        }
-        let directory = self.path.parent().ok_or(SAVE)?;
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(directory).map_err(|_| SAVE)?;
-        if !self.current(loaded) {
-            return Err(CHANGED);
-        }
-        let lock =
-            StoreLock::acquire(&directory.join(".tui-default-model.lock")).map_err(|_| SAVE)?;
-        let mut temp = NamedTempFile::new_in(directory).map_err(|_| SAVE)?;
         let raw = self
             .original
             .as_ref()
@@ -98,32 +80,104 @@ impl Offer {
             "default_model = {}{newline}",
             toml::Value::String(model.to_owned())
         );
-        temp.write_all(bom)
-            .and_then(|()| temp.write_all(setting.as_bytes()))
-            .and_then(|()| temp.write_all(old))
-            .and_then(|()| temp.as_file().sync_all())
-            .map_err(|_| SAVE)?;
-        let mut proposed = loaded.paths.clone();
-        proposed.global_config = temp.path().to_owned();
         let mut expected = loaded.config.clone();
         expected.default_model = Some(model.to_owned());
-        if !load_config(&proposed).is_ok_and(|value| value == expected) || !self.current(loaded) {
-            return Err(CHANGED);
-        }
+        let staged = GlobalWrite::stage(
+            &self.path,
+            loaded,
+            &expected,
+            &[bom, setting.as_bytes(), old],
+            || self.current(loaded),
+        )
+        .map_err(|error| match error {
+            WriteError::Save => SAVE,
+            WriteError::Changed => CHANGED,
+        })?;
         Ok(Pending {
             offer: self,
             loaded,
-            temp,
-            _lock: lock,
+            staged,
         })
+    }
+}
+
+/// Both terminal writers use the same user-config lock and validate the
+/// merged configuration before atomically installing the proposed bytes.
+pub(in crate::tui) struct GlobalWrite {
+    temp: NamedTempFile,
+    _lock: StoreLock,
+}
+
+pub(in crate::tui) enum WriteError {
+    Save,
+    Changed,
+}
+
+impl GlobalWrite {
+    pub(in crate::tui) fn stage(
+        path: &Path,
+        loaded: &LoadedConfig,
+        expected: &Config,
+        parts: &[&[u8]],
+        current: impl Fn() -> bool,
+    ) -> Result<Self, WriteError> {
+        if !current() {
+            return Err(WriteError::Changed);
+        }
+        let directory = path.parent().ok_or(WriteError::Save)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(directory).map_err(|_| WriteError::Save)?;
+        if !current() {
+            return Err(WriteError::Changed);
+        }
+        let lock = StoreLock::acquire(&directory.join(".tui-default-model.lock"))
+            .map_err(|_| WriteError::Save)?;
+        let mut temp = NamedTempFile::new_in(directory).map_err(|_| WriteError::Save)?;
+        if !current() {
+            return Err(WriteError::Changed);
+        }
+        for part in parts {
+            temp.write_all(part).map_err(|_| WriteError::Save)?;
+        }
+        temp.as_file().sync_all().map_err(|_| WriteError::Save)?;
+        let mut proposed = loaded.paths.clone();
+        proposed.global_config = temp.path().to_owned();
+        if !current() || !load_config(&proposed).is_ok_and(|value| &value == expected) {
+            return Err(WriteError::Changed);
+        }
+        Ok(Self { temp, _lock: lock })
+    }
+
+    pub(in crate::tui) fn install(
+        self,
+        path: &Path,
+        absent: bool,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), WriteError> {
+        if !current() {
+            return Err(WriteError::Changed);
+        }
+        if absent {
+            self.temp
+                .persist_noclobber(path)
+                .map_err(|_| WriteError::Save)?;
+        } else {
+            self.temp.persist(path).map_err(|_| WriteError::Save)?;
+        }
+        Ok(())
     }
 }
 
 pub(super) struct Pending<'a> {
     offer: &'a Offer,
     loaded: &'a LoadedConfig,
-    temp: NamedTempFile,
-    _lock: StoreLock,
+    staged: GlobalWrite,
 }
 
 impl Pending<'_> {
@@ -133,16 +187,10 @@ impl Pending<'_> {
         } else {
             SAVE
         };
-        if !self.offer.current(self.loaded) {
-            return Err(failure);
-        }
-        if self.offer.original.is_none() {
-            self.temp
-                .persist_noclobber(self.offer.path())
-                .map_err(|_| failure)?;
-        } else {
-            self.temp.persist(self.offer.path()).map_err(|_| failure)?;
-        }
-        Ok(())
+        self.staged
+            .install(self.offer.path(), self.offer.original.is_none(), || {
+                self.offer.current(self.loaded)
+            })
+            .map_err(|_| failure)
     }
 }

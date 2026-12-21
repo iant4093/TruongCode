@@ -416,6 +416,108 @@ describe('Question draft lifetime', () => {
     expect(input().value).toBe('');
   });
 
+  it('leaves an active composition in the prompt when a question arrives before the first character', async () => {
+    await mount();
+    const field = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    await act(async () => {
+      field.focus();
+      field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    });
+    expect(field.value).toBe('');
+    expect(field.dataset.composing).toBe('true');
+    await ask();
+    expect(document.activeElement).toBe(field);
+    expect(answer).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
+  });
+
+  const switchTo = async (target: typeof owner) => {
+    load.mockResolvedValueOnce(board(target));
+    await act(async () => get('.session-row[data-session-id="' + target.id + '"]').click());
+    expect(load).toHaveBeenLastCalledWith(expect.objectContaining({ sessionId: target.id }));
+  };
+  const showing = () => get('.question-dock').dataset.questionId;
+
+  it('presents the active session first even when its question arrived last, keeping both drafts separate', async () => {
+    await mount();
+    await ask(queued);
+    await ask();
+    expect(showing()).toBe(question.id);
+    await type('Original answer');
+    await switchTo(other);
+    expect(showing()).toBe(queued.id);
+    expect(input().value).toBe('');
+    await type('Other answer');
+    await switchTo(owner);
+    expect(showing()).toBe(question.id);
+    expect(input().value).toBe('Original answer');
+    expect(document.activeElement).toBe(input());
+    await act(async () => get('.question-submit').click());
+    expect(answer).toHaveBeenCalledExactlyOnceWith({
+      questionId: question.id, answers: [{ selected: [], custom: 'Original answer' }],
+    });
+    expect(showing()).toBe(queued.id);
+    expect(input().value).toBe('Other answer');
+    expect(get('.question-dock-title').textContent).toContain('another chat');
+    expect(skip).not.toHaveBeenCalled();
+  });
+
+  it('does not replace an answer being typed when a foreground question arrives', async () => {
+    await mount();
+    await ask(queued);
+    await type('In progress');
+    const editing = input();
+    await ask();
+    expect(input()).toBe(editing);
+    expect(document.activeElement).toBe(editing);
+    await home();
+    await reopen();
+    expect(showing()).toBe(question.id);
+    await emit({ id: question.id, status: 'cancelled' }, 'question-resolved');
+    expect(showing()).toBe(queued.id);
+    expect(input().value).toBe('In progress');
+    expect(answer).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
+  });
+
+  it('restores the same queued form on returning to its chat and fences stale clicks during a load', async () => {
+    await mount();
+    await ask();
+    await type('Saved selection');
+    await switchTo(other);
+    expect(showing()).toBe(question.id);
+    const change = delayed<unknown>();
+    load.mockReturnValueOnce(change.promise);
+    const stale = get('.question-skip');
+    await act(async () => get('.session-row[data-session-id="' + owner.id + '"]').click());
+    expect(get('.question-dock').hasAttribute('inert')).toBe(true);
+    await act(async () => { stale.click(); get('.question-submit').click(); });
+    expect(answer).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
+    await act(async () => { change.resolve(board()); });
+    expect(showing()).toBe(question.id);
+    expect(input().value).toBe('Saved selection');
+    expect(document.activeElement).toBe(input());
+  });
+
+  it('keeps a pending receipt bound to its own question while the selected session changes', async () => {
+    const receipt = delayed<unknown>();
+    skip.mockReturnValueOnce(receipt.promise);
+    await mount();
+    await ask();
+    await ask(queued);
+    await act(async () => get('.question-skip').click());
+    await switchTo(other);
+    expect(showing()).toBe(question.id);
+    expect(get('.question-skip').disabled).toBe(true);
+    expect(get('.question-submit').disabled).toBe(true);
+    await act(async () => { receipt.resolve({ id: question.id, status: 'skipped' }); });
+    expect(showing()).toBe(queued.id);
+    expect(get('.question-skip').disabled).toBe(false);
+    expect(skip).toHaveBeenCalledExactlyOnceWith({ questionId: question.id });
+    expect(answer).not.toHaveBeenCalled();
+  });
+
   it('restores a background chat answer when an unrelated root finishes', async () => {
     await mount();
     skip.mockResolvedValueOnce({ id: queued.id, status: 'skipped' });

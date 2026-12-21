@@ -103,6 +103,8 @@ mod pins_host;
 mod search_host;
 #[path = "session_control.rs"]
 mod session_control;
+#[path = "session_settings.rs"]
+pub(in crate::tui) mod session_settings;
 #[path = "stash_host.rs"]
 mod stash_host;
 #[path = "tab_host.rs"]
@@ -626,6 +628,13 @@ impl Host {
             );
             return;
         }
+        if session_settings::command(prompt) {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Open /handoffs in the full terminal to review chat actions.",
+            );
+            return;
+        }
         if self.state.native_diff(prompt) {
             self.state.push_notice(
                 NoticeKind::Warning,
@@ -972,7 +981,7 @@ impl Host {
                     && matches!(key.code, crossterm::event::KeyCode::Char('r' | 'R'));
                 let local = self.state.session_id == Some(self.session_id)
                     && self.state.workspace_root == self.runtime.workspace_root;
-                if !local && matches!(self.state.overlay, Overlay::Diff(_)) {
+                if !local && matches!(self.state.overlay, Overlay::Diff(_) | Overlay::Handoffs(_)) {
                     self.state.close_overlay();
                     return true;
                 }
@@ -1074,6 +1083,9 @@ impl Host {
                 self.start_preview();
             }
             Event::Resize(_, _) => {
+                if let Overlay::Handoffs(menu) = &mut self.state.overlay {
+                    menu.disarm();
+                }
                 if let Overlay::Diff(menu) = &mut self.state.overlay {
                     menu.invalidate_files();
                 }
@@ -1197,6 +1209,14 @@ impl Host {
             self.state.overlay,
             Overlay::Diagnostics(_) | Overlay::Todos(_) | Overlay::Palette(_)
         ) && !matches!(effect, Effect::Quit | Effect::CancelTurn)
+        {
+            return;
+        }
+        if matches!(self.state.overlay, Overlay::Handoffs(_))
+            && !matches!(
+                effect,
+                Effect::SaveHandoffs(_) | Effect::Quit | Effect::CancelTurn
+            )
         {
             return;
         }
@@ -1389,6 +1409,8 @@ impl Host {
             Effect::Jobs(id) => self.authorize_jobs(id),
             Effect::Workers(id) => self.workers_action(id).await,
             Effect::Diff(ticket) => self.open_diff(ticket),
+            Effect::OpenHandoffs(session) => self.open_handoffs(session),
+            Effect::SaveHandoffs(ticket) => self.save_handoffs(ticket),
             Effect::Queue(request) => {
                 if self.prompt_owner(request.session).is_some() {
                     self.state.apply_queue_request(request, self.active_job);
@@ -1888,6 +1910,7 @@ impl Host {
                     | Overlay::Jobs(_)
                     | Overlay::Workers(_)
                     | Overlay::Diff(_)
+                    | Overlay::Handoffs(_)
                     | Overlay::Diagnostics(_)
                     | Overlay::Todos(_)
                     | Overlay::Stats(_)
@@ -3285,7 +3308,10 @@ impl Host {
                 }
                 if matches!(
                     self.state.overlay,
-                    Overlay::Jobs(_) | Overlay::Workers(_) | Overlay::Diff(_)
+                    Overlay::Jobs(_)
+                        | Overlay::Workers(_)
+                        | Overlay::Diff(_)
+                        | Overlay::Handoffs(_)
                 ) {
                     self.deferred_shell = Some(session_id);
                     return;
@@ -3570,6 +3596,7 @@ mod tests {
     mod saved_drafts;
     mod scrollbar;
     mod session_control;
+    mod session_settings;
     mod sidebar;
     mod stats;
     mod tabs;

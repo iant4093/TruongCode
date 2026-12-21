@@ -49,8 +49,10 @@ export interface QuestionDockProps {
   pending: PendingQuestion;
   saved?: QuestionPage;
   obscured?: boolean;
+  /** This fallback belongs to another chat while the visible one has no question. */
+  background?: boolean;
   onDraft?: (page: QuestionPage) => void;
-  /** Number of pending requests in the queue (the dock shows the first). */
+  /** Number of requests in the host queue, including this one. */
   pendingCount: number;
   /** A submit/skip command for this question is in flight. */
   busy: boolean;
@@ -80,11 +82,21 @@ function detectMacPlatform(): boolean {
   }
 }
 
+function keepExternalFocus(root: HTMLElement | null) {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || root?.contains(active)) return false;
+  if (active.matches('[role="tab"]:focus-visible') ||
+      active.closest('[contenteditable="true"], .xterm, [role="dialog"]')) return true;
+  if (active instanceof HTMLInputElement) return true;
+  return active instanceof HTMLTextAreaElement && (active.value.length > 0 || active.dataset.composing === 'true');
+}
+
 export function QuestionDock({
   pending,
   pendingCount,
   saved,
   obscured = false,
+  background = false,
   onDraft,
   busy,
   progress,
@@ -135,15 +147,17 @@ export function QuestionDock({
     const control = !pending.questions[at]?.options.length || drafts[at]?.other ? text ?? input : input;
     const target = tab ? strip : control ?? root.querySelector<HTMLElement>('.question-review-panel');
     target?.focus({ preventScroll: true });
-    if (control && !tab && drafts[at]?.selected.length) {
+    if (control && !tab && (control === text || drafts[at]?.selected.length)) {
       control.scrollIntoView?.({ block: 'nearest' });
     }
   }
 
   useLayoutEffect(() => {
-    if (!minimized && !obscured) focusQuestion(index, focusTab.current);
+    if (!minimized && !obscured && !keepExternalFocus(rootRef.current)) {
+      focusQuestion(index, focusTab.current);
+    }
     focusTab.current = false;
-  }, [index, minimized, obscured]);
+  }, [index, minimized, obscured, background]);
 
   function save(next: QuestionPage) {
     setPage(next);
@@ -213,7 +227,7 @@ export function QuestionDock({
     if (obscured || minimized || event.defaultPrevented || event.nativeEvent.isComposing ||
         event.nativeEvent.keyCode === 229) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
-    if (target === null) return;
+    if (!target || target.closest('[hidden], [inert]')) return;
     let kind: QuestionEnterTarget = 'other';
     if (target instanceof HTMLTextAreaElement) kind = 'textarea';
     else if (
@@ -289,7 +303,8 @@ export function QuestionDock({
       data-question-multi={multi || undefined}
       data-minimized={minimized || undefined}
       data-question-id={pending.id}
-      aria-label={`${questionTitle(pending)} from the agent`}
+      data-background={background || undefined}
+      aria-label={questionTitle(pending) + (background ? " from another chat" : " from the agent")}
       aria-busy={(busy && !recovering) || undefined}
     >
       <header className="question-dock-head">
@@ -297,10 +312,15 @@ export function QuestionDock({
           <span className="question-dock-icon" aria-hidden="true">
             <CircleHelp size={16} strokeWidth={1.8} />
           </span>
-          <h2 className="question-dock-title">{questionTitle(pending)}</h2>
+          <h2 className="question-dock-title">
+            {background
+              ? <><span className="question-dock-kind">{questionTitle(pending)} from </span>another chat</>
+              : questionTitle(pending)}
+          </h2>
           {pendingCount > 1 && (
-            <span className="question-dock-queue" title="More questions are waiting after this one">
-              {pendingCount} pending
+            <span className="question-dock-queue" aria-label={pendingCount + ' pending questions'}
+              title="More questions are waiting after this one">
+              {pendingCount}<span> pending</span>
             </span>
           )}
           <button type="button" className="question-toggle" disabled={busy}
@@ -476,11 +496,20 @@ function QuestionField({
           const id = `${groupName}-option-${optionIndex}`;
           const checked = draft.selected.includes(optionIndex);
           return (
-            <label key={optionIndex} className="question-option" htmlFor={id}>
+            <label key={optionIndex} className="question-option" htmlFor={id}
+              onClick={(event) => {
+                // Dragging across a description must not activate its label.
+                const selection = window.getSelection();
+                if (event.detail && selection && !selection.isCollapsed &&
+                    (event.currentTarget.contains(selection.anchorNode) || event.currentTarget.contains(selection.focusNode))) {
+                  event.preventDefault();
+                }
+              }}>
               <input
                 id={id}
                 type={prompt.multiple ? 'checkbox' : 'radio'}
                 name={groupName}
+                onClick={(event) => event.currentTarget.focus({ preventScroll: true })}
                 value={optionIndex}
                 aria-keyshortcuts={String(optionIndex + 1)}
                 checked={checked}
@@ -495,7 +524,7 @@ function QuestionField({
                   <span className="question-option-desc">{option.description}</span>
                 )}
               </span>
-              {total > 1 && <kbd aria-hidden="true">{optionIndex + 1}</kbd>}
+              <kbd aria-hidden="true">{optionIndex + 1}</kbd>
             </label>
           );
         })}
@@ -507,6 +536,7 @@ function QuestionField({
                 id={otherId}
                 type={prompt.multiple ? 'checkbox' : 'radio'}
                 name={groupName}
+                onClick={(event) => event.currentTarget.focus({ preventScroll: true })}
                 value="other"
                 aria-keyshortcuts={String(prompt.options.length + 1)}
                 checked={draft.other}

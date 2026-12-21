@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{cli::CliError, runtime};
 
-mod default_model;
+pub(in crate::tui) mod default_model;
 
 #[cfg(test)]
 mod tests;

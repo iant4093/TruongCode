@@ -763,6 +763,65 @@ describe('Question navigation and review', () => {
     expect(onSkip).not.toHaveBeenCalled();
   });
 
+  it('keeps an active editor or tab list focused but hands focus back to a returning question', () => {
+    const editor = document.createElement('textarea');
+    editor.value = 'A pending draft';
+    const tab = document.createElement('button');
+    tab.setAttribute('role', 'tab');
+    document.body.append(editor, tab);
+    editor.focus();
+    const { container, rerender, onSubmit, onSkip } = renderDock({ background: true });
+    expect(document.activeElement).toBe(editor);
+    rerender({ obscured: true });
+    tab.focus();
+    rerender({ obscured: false, background: false });
+    expect(document.activeElement).toBe(tab);
+    rerender({ background: true });
+    tab.blur();
+    rerender({ background: false });
+    expect(document.activeElement).toBe(optionInput(container, 'React'));
+    expect(editor.value).toBe('A pending draft');
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+  });
+
+  it('does not select an option while its multiline description is selected', () => {
+    const single = { ...pending().questions[0],
+      options: [{ label: 'React', description: 'First line\nSecond line' }] };
+    const { container, onSubmit, onSkip } = renderDock({ pending: pending([single]) });
+    const description = container.querySelector<HTMLElement>('.question-option-desc')!;
+    const selection = window.getSelection()!;
+    selection.selectAllChildren(description);
+    expect(String(selection)).toBe('First line\nSecond line');
+    act(() => {
+      description.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true, cancelable: true }));
+    });
+    expect(optionInput(container, 'React').checked).toBe(false);
+    selection.removeAllRanges();
+    act(() => description.click());
+    expect(optionInput(container, 'React').checked).toBe(true);
+    const other = optionInput(container, 'Other…');
+    act(() => other.click());
+    expect(document.activeElement).toBe(other);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+  });
+
+  it('rejects key events from hidden steps even after reaching review', () => {
+    const { container, onSubmit, onSkip } = renderDock();
+    const react = optionInput(container, 'React');
+    act(() => react.click());
+    act(() => container.querySelector<HTMLButtonElement>('.question-next')!.click());
+    act(() => optionInput(container, 'Auth').click());
+    act(() => container.querySelector<HTMLButtonElement>('.question-next')!.click());
+    expect(container.querySelector('.question-review')).not.toBeNull();
+    pressKey(react, 'Enter');
+    pressKey(react, '2');
+    expect(react.checked).toBe(true);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+  });
+
   it('keeps one simple question free of tabs, overview and next/previous steps', () => {
     const { container } = renderDock({ pending: pending([pending().questions[0]]) });
     expect(container.querySelector('[role="tablist"], .question-back, .question-next, .question-review')).toBeNull();

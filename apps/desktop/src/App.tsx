@@ -491,7 +491,7 @@ import {
   retainedClosedTabs, saveClosedTabs, type ClosedLookup, type ClosedTab,
 } from './lib/closedTabHistory';
 import { PendingReply, type ReplyProgress } from './lib/pendingReply';
-import { ownsQuestionForm, QuestionDrafts, type QuestionForm } from './lib/questionDrafts';
+import { ownsQuestionForm, QuestionDrafts, questionForDisplay, type QuestionForm } from './lib/questionDrafts';
 import {
   applyQuestionResolved,
   checkedQuestionQueue,
@@ -899,8 +899,9 @@ interface AppState {
   phase: Phase;
   view: AppView;
   board: WorkbenchState;
-  /** T43: pending agent questions + submit/skip status (drafts live in the dock). */
+  /** The host queue and the exact request presented by the current chat. */
   questions: QuestionsState;
+  displayedQuestion: PendingQuestion | null;
   /** T111: pending masked secret requests + save/skip status (the value lives in the modal). */
   secretRequests: SecretRequestsState;
   secretReview: SecretReview | null;
@@ -1460,6 +1461,14 @@ function displayTransitionLocked(cur: AppState, restoring = false): boolean {
     currentPermission(cur.board.permissions) !== null || isUpdateInFlight(cur.update.phase);
 }
 
+function questionObscured(cur: AppState): boolean {
+  return displayTransitionLocked(cur) || cur.view !== 'workbench' || !!cur.secretEditor ||
+    !!cur.secretRequests.pending.length || cur.fast?.status === 'confirming' || !!cur.diagnostics ||
+    !!cur.usageSession || !!cur.artifactLibrary || cur.paletteOpen || cur.modelPickerOpen ||
+    cur.quickOpenOpen || cur.mcpPickerOpen || !!cur.messageNavSession || cur.renameOpen ||
+    !!cur.deleteTarget || !!cur.rewindTarget || !!cur.moveTarget;
+}
+
 function selectionTransition(cur: AppState, restoring = false): boolean {
   return displayTransitionLocked(cur, restoring) || cur.view !== 'workbench' || cur.shellMode ||
     cur.sendingTurnId !== null || cur.compacting || cur.rewinding || cur.undoing || cur.redoing ||
@@ -1673,6 +1682,7 @@ function initialAppState(): AppState {
     view: 'workbench',
     board: initialState(),
     questions: initialQuestionsState(),
+    displayedQuestion: null,
     secretRequests: initialSecretRequestsState(),
     secretReview: null,
     secretEditor: null,
@@ -2297,16 +2307,28 @@ export function App() {
     }
     if (next.phase !== 'ready' || next.setupReconfigure) {
       questionDrafts.clear();
+      if (next.displayedQuestion) next = { ...next, displayedQuestion: null };
     } else if (previous.questions.pending.length || next.questions.pending.length) {
-      questionDrafts.sync(next.questions.pending, (id) => permissionScope(next.board, id),
-        next.board, next.view === 'workbench');
+      const { pending, busyId, error } = next.questions;
+      const prior = previous.displayedQuestion;
+      const resolve = (id: string) => permissionScope(next.board, id);
+      const sameChat = previous.view === 'workbench' && next.view === 'workbench' &&
+        previous.board.activeSessionId === next.board.activeSessionId &&
+        previous.board.workspacePath === next.board.workspacePath;
+      // A new arrival must not interrupt an answer. Re-evaluate priority on
+      // opening another chat or returning from a different view.
+      const form = prior && sameChat && questionDrafts.get(prior);
+      const editing = form && ownsQuestionForm(form, resolve(prior.session_id), next.board) &&
+        (error || form.page?.drafts.some((draft) => draft.custom.length || draft.selected.length));
+      const shown = questionForDisplay(pending, next.board, resolve, busyId, editing ? prior : null);
+      questionDrafts.sync(pending, resolve, next.board, next.view === 'workbench', shown);
+      if (shown !== next.displayedQuestion) {
+        next = { ...next, displayedQuestion: shown, questions: error ? { ...next.questions, error: null } : next.questions };
+      }
     }
     if (previous.questions.pending !== next.questions.pending) {
       for (const item of previous.questions.pending) {
         if (!next.questions.pending.includes(item)) questionReplies.retire(item.id);
-      }
-      if (previous.questions.pending[0] !== next.questions.pending[0] && next.questions.error !== null) {
-        next = { ...next, questions: { ...next.questions, error: null } };
       }
     }
     ref.current = next;
@@ -6022,10 +6044,9 @@ export function App() {
 
   function currentQuestionForm(pending: PendingQuestion, form: QuestionForm) {
     const cur = ref.current;
-    return cur.phase === 'ready' && cur.view === 'workbench' && !cur.setupReconfigure &&
-      cur.questions.pending[0] === pending && questionDrafts.get(pending) === form &&
-      cur.questions.busyId === null && currentPermission(cur.board.permissions) === null &&
-      !cur.secretEditor && !cur.secretRequests.pending.length;
+    return cur.board.activeSessionId === state.board.activeSessionId && cur.board.workspacePath === state.board.workspacePath &&
+      cur.displayedQuestion === pending && questionDrafts.get(pending) === form &&
+      cur.questions.busyId === null && !questionObscured(cur);
   }
 
   /** The component submits for the exact form it rendered, never the next head. */
@@ -6044,7 +6065,8 @@ export function App() {
       return isQuestionResolvedPayload(receipt) && receipt.id === id &&
         receipt.status === (answers ? 'answered' : 'skipped');
     }, async () => verifyQuestionQueue(await pendingQuestions(), [pending])?.includes(pending));
-    if (result === 'discarded' || ref.current.questions.pending[0] !== pending) return;
+    if (result === 'discarded' || ref.current.questions.busyId !== id ||
+        !ref.current.questions.pending.includes(pending)) return;
     update((s) => ({
       ...s,
       questions: result === 'retry'
@@ -6055,7 +6077,7 @@ export function App() {
 
   /** Clear the inline backend error as soon as the user edits an answer. */
   function clearQuestionError(pending: PendingQuestion) {
-    if (ref.current.questions.pending[0] !== pending) return;
+    if (ref.current.displayedQuestion !== pending) return;
     update((s) =>
       s.questions.error === null ? s : { ...s, questions: { ...s.questions, error: null } },
     );
@@ -16016,9 +16038,7 @@ export function App() {
   );
   const permissionRoot = permissionRequest ? permissionOwner(board, permissionRequest.session_id) : null;
   const permissionAccessMode = permissionRequest ? requestAccessMode(state, permissionRequest, permissionRoot) : 'ask';
-  // T43: the dock shows the oldest pending question; later ones surface as
-  // soon as it is answered/skipped (the backend keeps them in arrival order).
-  const activeQuestion = state.questions.pending[0] ?? null;
+  const activeQuestion = state.displayedQuestion;
   const questionForm = activeQuestion && questionDrafts.get(activeQuestion);
   // T111: the modal shows the oldest pending secret request; later ones
   // surface as soon as it is saved/skipped (host FIFO order, T70 by id).
@@ -17812,7 +17832,10 @@ export function App() {
           <QuestionDock
             key={questionForm.key}
             saved={questionForm.page}
-            obscured={!!permissionRequest || !!activeSecretRequest || !!state.secretEditor}
+            obscured={questionObscured(state)}
+            background={activeQuestion.session_id !== board.activeSessionId &&
+              (!questionForm.owner || questionForm.owner.root !== activeAccessRootId ||
+                questionForm.owner.workspace !== board.workspacePath)}
             onDraft={(page) => {
               if (currentQuestionForm(activeQuestion, questionForm)) questionForm.page = page;
             }}
@@ -18569,7 +18592,7 @@ export function App() {
             busy={state.questions.busyId === activeQuestion.id}
             recovering={questionProgress?.request === activeQuestion && questionProgress.phase !== 'sending'}
             onAnswer={() =>
-              update((s) => s.questions.pending[0] !== activeQuestion ? s : ({
+              update((s) => s.displayedQuestion !== activeQuestion ? s : ({
                 ...s,
                 view: 'workbench',
                 paletteOpen: false,

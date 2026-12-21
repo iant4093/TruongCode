@@ -190,11 +190,13 @@ impl SqliteRepository {
         crate::archive::ensure_table(&connection)?;
         crate::auxiliary::ensure_table(&connection)?;
         crate::closed_windows::ensure_table(&connection)?;
-        chat_window::revision::ensure_table(&connection)?;
         crate::fork_origin::ensure_table(&connection)?;
         crate::output_cache::ensure_table(&connection)?;
         crate::child_threads::ensure_table(&connection)?;
         crate::working_directory::ensure_table(&mut connection)?;
+        // Install the prompt-review triggers after every table they observe,
+        // including any one-time migration of the working directory history.
+        chat_window::revision::ensure_table(&connection)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
