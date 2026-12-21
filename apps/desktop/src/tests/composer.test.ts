@@ -809,6 +809,7 @@ describe('session mention helpers (T44)', () => {
       ['file', MENTION_GROUP_LABELS.file, 4, 2],
     ]);
     expect(MENTION_GROUP_LABELS).toEqual({
+      attachment: 'Attachments',
       skill: 'Skills',
       agent: 'Agents',
       session: 'Sessions',

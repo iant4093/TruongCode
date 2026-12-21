@@ -17916,6 +17916,38 @@ html[data-resolved-scheme='light'] .settings-worktree-startup-output > pre {
   font-weight: 500;
 }
 
+button.composer-attachment-name {
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.composer-attachment-name svg { vertical-align: -1px; margin-right: 1px; }
+button.composer-attachment-name:hover:not(:disabled) { text-decoration: underline; }
+button.composer-attachment-name:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+.composer-popup-attachment img {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  object-fit: cover;
+  border-radius: 4px;
+}
+
+.composer-popup-attachment .composer-popup-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .composer-attachment-size {
   color: var(--text-muted);
   font-size: 10.5px;

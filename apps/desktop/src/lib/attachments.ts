@@ -11,6 +11,7 @@
 // are not restored after a reload. Staged state is cleared on a successful
 // send and retained when `send_prompt` rejects.
 
+import type { AttachmentMark } from './attachmentMentions';
 import type {
   AttachmentInput,
   DocumentAttachmentInput,
@@ -133,6 +134,8 @@ export interface IncomingImage {
 
 /** One staged composer attachment (in-memory only, never persisted). */
 export interface PendingImage {
+  /** Exact in-memory spans inserted in the current draft. Never part of the upload. */
+  mentions?: readonly AttachmentMark[];
   /** Local staging id (not sent to the host). */
   id: string;
   media_type: ImageMime;
@@ -156,6 +159,8 @@ export interface IncomingDocument {
 
 /** One staged PDF document (in-memory only, never persisted as a draft). */
 export interface PendingDocument {
+  /** Exact in-memory spans inserted in the current draft. Never part of the upload. */
+  mentions?: readonly AttachmentMark[];
   /** Local staging id (not sent to the host). */
   id: string;
   media_type: 'application/pdf';

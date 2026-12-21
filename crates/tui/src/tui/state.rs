@@ -2048,8 +2048,8 @@ impl AppState {
                     }
                 }
             }
-            // Desktop-originated handoffs never adopt a different local tab.
-            AgentEvent::SessionHandoff { .. } => {}
+            // A desktop-originated send must never adopt a different local tab.
+            AgentEvent::SessionHandoff { .. } | AgentEvent::ExternalPrompt { .. } => {}
             AgentEvent::SessionUpdated {
                 session_id,
                 title,
@@ -4251,6 +4251,7 @@ fn event_session(event: &AgentEvent) -> Option<Uuid> {
     match event {
         AgentEvent::SessionCreated { session_id, .. }
         | AgentEvent::SessionHandoff { session_id, .. }
+        | AgentEvent::ExternalPrompt { session_id, .. }
         | AgentEvent::SessionUpdated { session_id, .. }
         | AgentEvent::TextDelta { session_id, .. }
         | AgentEvent::ReasoningDelta { session_id, .. }

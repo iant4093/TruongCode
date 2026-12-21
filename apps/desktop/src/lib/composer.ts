@@ -5,6 +5,7 @@
 // No React, DOM or Tauri here so every rule is unit-testable and shared by
 // `Composer.tsx` (popup rendering) and `App.tsx` (command execution).
 
+import type { AttachmentChoice } from './attachmentMentions';
 import type {
   AgentOption,
   ComposerCommand,
@@ -64,6 +65,7 @@ export const MENTION_EMPTY_LABEL_FILES_ONLY = 'No matching files';
 
 /** Group headings rendered above the `@` popup rows, in display order. */
 export const MENTION_GROUP_LABELS = {
+  attachment: 'Attachments',
   skill: 'Skills',
   agent: 'Agents',
   session: 'Sessions',
@@ -362,6 +364,7 @@ export function filterSkills(
 
 /** One selectable `@` popup row: a skill, a custom primary agent, a session or a workspace file. */
 export type MentionItem =
+  | { kind: 'attachment'; choice: AttachmentChoice }
   | { kind: 'skill'; skill: ComposerSkill }
   | { kind: 'agent'; agent: AgentOption }
   | { kind: 'session'; session: HomeSession }
@@ -373,7 +376,7 @@ export type MentionItem =
  * returned by [`buildMentionItems`]).
  */
 export interface MentionGroup {
-  kind: 'skill' | 'agent' | 'session' | 'file';
+  kind: MentionItem['kind'];
   label: string;
   start: number;
   items: MentionItem[];
@@ -478,6 +481,11 @@ export function buildMentionItems(
 export function groupMentionItems(items: readonly MentionItem[]): MentionGroup[] {
   const groups: MentionGroup[] = [];
   let start = 0;
+  const attachments = items.filter((item) => item.kind === 'attachment');
+  if (attachments.length) {
+    groups.push({ kind: 'attachment', label: MENTION_GROUP_LABELS.attachment, start, items: attachments });
+    start += attachments.length;
+  }
   const skills = items.filter((item): item is Extract<MentionItem, { kind: 'skill' }> => item.kind === 'skill');
   if (skills.length > 0) {
     groups.push({ kind: 'skill', label: MENTION_GROUP_LABELS.skill, start, items: skills });
@@ -512,14 +520,16 @@ export function mentionEmptyLabel(
   skills: readonly ComposerSkill[],
   sessions: readonly HomeSession[] = [],
   agents: readonly AgentOption[] = [],
+  hasAttachments = false,
 ): string {
   const hasSkills = skills.some((skill) => isMentionableSkillId(skill.id));
   const hasAgents = agents.length > 0;
   const hasSessions = sessions.some(
     (session) => session.parent_id === null && isMentionableSessionId(session.id),
   );
-  if (!hasSkills && !hasAgents && !hasSessions) return MENTION_EMPTY_LABEL_FILES_ONLY;
+  if (!hasSkills && !hasAgents && !hasSessions && !hasAttachments) return MENTION_EMPTY_LABEL_FILES_ONLY;
   const parts = ['files'];
+  if (hasAttachments) parts.push('attachments');
   if (hasSkills) parts.push('skills');
   if (hasAgents) parts.push('agents');
   if (hasSessions) parts.push('sessions');

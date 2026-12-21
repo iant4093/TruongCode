@@ -319,6 +319,12 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
             message_id: Some(message_id),
             prompt: Some("Inspect changes".into()),
         },
+        AgentEvent::ExternalPrompt {
+            session_id,
+            message_id,
+            workspace_path: "/tmp/work".into(),
+            text: "Continue here".into(),
+        },
         AgentEvent::SessionUpdated {
             session_id,
             title: Some("renamed".to_owned()),
@@ -426,6 +432,7 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
         vec![
             "session_created",
             "session_handoff",
+            "external_prompt",
             "session_updated",
             "text_delta",
             "reasoning_delta",

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, ComposerCommand, WorkspaceSnapshot } from '../contract';
 import { model, session, snapshot, userMessage, SESSION_ID } from './fixtures';
-import { loadDrafts, draftStorageKey } from '../lib/drafts';
+import { loadDrafts, draftStorageKey, savePromptHistory } from '../lib/drafts';
 
 // Record only shape, never a media body, file path or raw invoke payload.
 const bridge = vi.hoisted(() => ({
@@ -228,4 +228,219 @@ it('warns for gateway processing of historical PDFs without treating history as 
   expect(warning()).not.toContain('original.pdf');
   await pick('vision');
   expect(warning()).toBe('');
+});
+
+
+const press = (key: string, isComposing = false) => act(async () => {
+  input().dispatchEvent(new KeyboardEvent('keydown', { key, isComposing, bubbles: true, cancelable: true }));
+});
+
+function mentionRows() {
+  return [...container.querySelectorAll<HTMLElement>('[role=option][data-mention-kind=attachment]')];
+}
+
+const selectRange = (start: number, end = start) => act(async () => {
+  input().focus();
+  input().setSelectionRange(start, end, 'backward');
+  input().dispatchEvent(new Event('select', { bubbles: true }));
+});
+
+it('links only chosen media, keeps mixed file order and restores links on a rejected send', async () => {
+  const original = bridge.invoke;
+  const evidence: { promptMatches: boolean; media: string[]; onlyUploadFields: boolean }[] = [];
+  let expected = 'Compare @fixture.pdf and @fixture-2.pdf [attachment 3 of 3, PDF] with @fixture.png [attachment 2 of 3, image] ';
+  bridge.invoke = async (name, args) => {
+    if (name === 'send_prompt') {
+      const { prompt, attachments } = args as { prompt: string; attachments: { media_type: string }[] };
+      evidence.push({
+        promptMatches: prompt === expected,
+        media: attachments.map((file) => file.media_type),
+        onlyUploadFields: attachments.every((file) => Object.keys(file).sort().join(',') === 'data,media_type,name'),
+      });
+    }
+    return original(name, args);
+  };
+  await mount();
+  await pick('vision');
+  await attach('paste');
+  await attach('drop', 'png');
+  await attach('paste');
+  expect(input().value).toBe('');
+  await type('Compare @fixture.pdf and @pdf');
+  expect(mentionRows()).toHaveLength(2);
+  expect(mentionRows()[1].textContent).toContain('@fixture-2.pdf');
+  await press('ArrowDown');
+  expect(input().getAttribute('aria-activedescendant')).toBe(mentionRows()[1].id);
+  await press('Enter', true);
+  expect(input().value).toBe('Compare @fixture.pdf and @pdf');
+  await press('Tab');
+  expect(input().value).toBe('Compare @fixture.pdf and @fixture-2.pdf ');
+  await type(input().value + 'with @png');
+  expect(mentionRows()).toHaveLength(1);
+  await press('Enter');
+  expect(document.activeElement).toBe(input());
+  const draft = 'Compare @fixture.pdf and @fixture-2.pdf with @fixture.png ';
+  expect(input().value).toBe(draft);
+  expect(sent).toHaveLength(0);
+  rejected = true;
+  await enter();
+  expect(evidence).toEqual([{
+    promptMatches: true, onlyUploadFields: true, media: ['application/pdf', 'image/png', 'application/pdf'],
+  }]);
+  expect(input().value).toBe(draft);
+  expect(count()).toBe(3);
+  expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBe(draft);
+  expect(JSON.stringify(localStorage)).not.toContain(btoa(pdf));
+  await click('[aria-label="Remove fixture-2.pdf"]');
+  expect(input().value).toBe('Compare @fixture.pdf and with @fixture.png ');
+  expect(document.activeElement).toBe(input());
+  expected = 'Compare @fixture.pdf and with @fixture.png [attachment 2 of 2, image] ';
+  rejected = false;
+  await enter();
+  expect(evidence[1]).toEqual({
+    promptMatches: true, onlyUploadFields: true, media: ['application/pdf', 'image/png'],
+  });
+  expect(count()).toBe(0);
+});
+
+it('removes only linked spans and leaves a same-name re-add and identical manual replacement alone', async () => {
+  await mount();
+  await attach('paste');
+  await type('A replacement here');
+  await selectRange(2, 13);
+  await click('[aria-label="Mention @fixture.pdf"]');
+  expect(input().value).toBe('A @fixture.pdf here');
+  expect(input().selectionStart).toBe(15);
+  await selectRange(0);
+  await click('[aria-label="Mention @fixture.pdf"]');
+  const both = '@fixture.pdf A @fixture.pdf here';
+  expect(input().value).toBe(both);
+  await selectRange(0, 12);
+  await act(async () => {
+    // Native paste can replace a token with exactly the same text. The
+    // resulting string alone cannot distinguish the two occurrences.
+    const init = { bubbles: true, inputType: 'insertFromPaste', data: '@fixture.pdf' };
+    input().dispatchEvent(new InputEvent('beforeinput', init));
+    input().setSelectionRange(12, 12);
+    input().dispatchEvent(new InputEvent('input', init));
+  });
+  await selectRange(13, both.length);
+  await click('[aria-label="Remove fixture.pdf"]');
+  expect(input().value).toBe('@fixture.pdf A here');
+  expect([input().selectionStart, input().selectionEnd, input().selectionDirection])
+    .toEqual([13, input().value.length, 'backward']);
+  await attach('drop');
+  await click('[aria-label="Remove fixture.pdf"]');
+  expect(input().value).toBe('@fixture.pdf A here');
+});
+
+it('keeps prompt history independent from identical attachment text and restores the parked links', async () => {
+  savePromptHistory(['Look @fixture.pdf now']);
+  await mount();
+  await attach('paste');
+  await type('Look now');
+  await selectRange(5);
+  await click('[aria-label="Mention @fixture.pdf"]');
+  expect(input().value).toBe('Look @fixture.pdf now');
+  await press('ArrowUp');
+  expect(input().value).toBe('Look @fixture.pdf now');
+  await press('ArrowDown');
+  await click('[aria-label="Remove fixture.pdf"]');
+  expect(input().value).toBe('Look now');
+  await attach('paste');
+  await press('ArrowUp');
+  expect(input().value).toBe('Look @fixture.pdf now');
+  await click('[aria-label="Remove fixture.pdf"]');
+  expect(input().value).toBe('Look @fixture.pdf now');
+});
+
+it('never links recalled raw text or a re-added same-name file to a different session', async () => {
+  const first = session({ model_id: 'plain', title: 'Previous chat' });
+  const other = session({ id: '11111111-2222-4333-8444-555555555555', model_id: 'plain', title: 'Next chat' });
+  displayed = { ...displayed, session: first, sessions: [first, other] };
+  const original = bridge.invoke;
+  bridge.invoke = async (name, args) => {
+    if (name === 'load_session') {
+      const selected = (args as { sessionId: string }).sessionId;
+      displayed = { ...displayed, session: selected === first.id ? first : other };
+      return displayed;
+    }
+    return original(name, args);
+  };
+  await mount();
+  await attach('paste');
+  await type('Review ');
+  await click('[aria-label="Mention @fixture.pdf"]');
+  expect(input().value).toBe('Review @fixture.pdf ');
+  await click('.session-row[data-session-id="' + other.id + '"]');
+  expect(count()).toBe(0);
+  expect(input().value).toBe('');
+  await type('Review @fixture.pdf ');
+  await attach('paste');
+  await click('[aria-label="Remove fixture.pdf"]');
+  expect(input().value).toBe('Review @fixture.pdf ');
+  await click('.session-row[data-session-id="' + first.id + '"]');
+  expect(input().value).toBe('Review @fixture.pdf ');
+  expect(count()).toBe(0);
+  expect(sent).toHaveLength(0);
+});
+
+it('cleans a parked draft on chip removal without altering the currently recalled text', async () => {
+  savePromptHistory(['Earlier @fixture.pdf question']);
+  await mount();
+  await attach('paste');
+  await type('Current now');
+  await selectRange(8);
+  await click('[aria-label="Mention @fixture.pdf"]');
+  expect(input().value).toBe('Current @fixture.pdf now');
+  await press('ArrowUp');
+  expect(input().value).toBe('Earlier @fixture.pdf question');
+  await click('[aria-label="Remove fixture.pdf"]');
+  expect(input().value).toBe('Earlier @fixture.pdf question');
+  await press('ArrowDown');
+  expect(input().value).toBe('Current now');
+  expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBe('Current now');
+});
+
+it('applies each native edit once even if the command performs a partial replacement', async () => {
+  const original = Object.getOwnPropertyDescriptor(document, 'execCommand');
+  const commands: string[] = [];
+  Object.defineProperty(document, 'execCommand', {
+    configurable: true,
+    value(command: string, _show: boolean, text?: string) {
+      commands.push(command);
+      const field = input();
+      const partial = field.value.slice(0, field.selectionStart) + (text?.slice(0, 2) ?? '') +
+        field.value.slice(field.selectionEnd - 1);
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, partial);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    },
+  });
+  try {
+    await mount();
+    await attach('paste');
+    await type('Text @pdf');
+    await press('Enter');
+    expect(input().value).toBe('Text @fixture.pdf ');
+    await click('[aria-label="Remove fixture.pdf"]');
+    expect(input().value).toBe('Text ');
+    expect(commands).toEqual(['insertText', 'delete']);
+  } finally {
+    if (original) Object.defineProperty(document, 'execCommand', original);
+    else delete (document as { execCommand?: unknown }).execCommand;
+  }
+});
+
+it('allows the chip to complete a live query after pointer-down without inserting it twice', async () => {
+  await mount();
+  await attach('paste');
+  await type('Inspect @fix');
+  const chip = container.querySelector<HTMLButtonElement>('[aria-label="Mention @fixture.pdf"]')!;
+  await act(async () => { chip.dispatchEvent(new Event('pointerdown', { bubbles: true })); });
+  await act(async () => chip.click());
+  expect(input().value).toBe('Inspect @fixture.pdf ');
+  expect(input().selectionStart).toBe(input().value.length);
+  expect(mentionRows()).toHaveLength(0);
+  expect(sent).toHaveLength(0);
 });

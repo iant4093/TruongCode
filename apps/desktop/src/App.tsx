@@ -618,6 +618,10 @@ import {
   type PendingAttachment,
 } from './lib/attachments';
 import {
+  attachmentPrompt, plainAttachments, removeAttachmentMentions, restoreMarks, saveMarks,
+  type MediaChange, type SavedMarks,
+} from './lib/attachmentMentions';
+import {
   changedInputs, composerEmpty, keepRejectedDraft, ownsRejectedDraft, rejectedDraft, sameSubmission,
   type AttachmentRead, type RejectedDraft,
 } from './lib/sendRecovery';
@@ -1630,6 +1634,9 @@ export function App() {
   // Session creation is broadcast to every listener. Only the reply to
   // this invocation can identify which root actually received the draft.
   const firstSendRef = useRef<FirstSend | null>(null);
+  // History rows are plain text, even when identical to the parked draft.
+  // Keep offsets only, never a second copy of staged files.
+  const historyMarks = useRef<SavedMarks>(new Map());
   const update = useCallback((updater: (current: AppState) => AppState) => {
     let next = updater(ref.current);
     if (next === ref.current) return;
@@ -1806,6 +1813,13 @@ export function App() {
         renameOpen: false, renameTarget: null, renameSuggest: false, renameBusy: false,
       };
     }
+    // Draft replacements outside the editor have no trustworthy edit range.
+    // A rejected send restores its own immutable media snapshot separately.
+    if (previous.draft !== next.draft && next.pendingAttachments === previous.pendingAttachments &&
+        next.pendingAttachments.some((file) => file.mentions?.length)) {
+      next = { ...next, pendingAttachments: plainAttachments(next.pendingAttachments) };
+    }
+    if (changedOwner || next.historyCursor === null) historyMarks.current.clear();
     if (next.renameTarget && ((!next.renameOpen && !next.renameBusy) ||
         next.view !== previous.view || !ownsRename(next, next.renameTarget))) {
       next = {
@@ -6274,7 +6288,7 @@ export function App() {
     // payload is preserved exactly. For MCP prompts the expanded text is the
     // prompt and the raw command draft is what a failed send restores (T57).
     const rawDraft = cur.draft;
-    const rawPrompt = expanded?.text ?? rawDraft;
+    const rawPrompt = attachmentPrompt(rawDraft, cur.pendingAttachments, expanded?.text);
     const prompt = composePromptWithQuotes(rawPrompt, cur.quotes);
     // T34: snapshot the staged attachments for this send. They are cleared
     // optimistically below (like the draft) and restored if `send_prompt`
@@ -11491,18 +11505,24 @@ export function App() {
   // new-thread bucket) and leaves history-browsing mode. History recall itself
   // updates only the visible draft, so the saved in-progress draft is never
   // overwritten until the user edits, sends, or switches sessions.
-  const handleDraftChange = useCallback((input: string) => {
+  const handleDraftChange = useCallback((input: string, media?: MediaChange) => {
+    const current = ref.current;
+    if (media && (state.composerOwner !== current.composerOwner ||
+        media.draft !== current.draft || media.source !== current.pendingAttachments)) return;
     const command = setupCommand(input);
     const next = command?.input ?? input;
     // Keep a previous prompt parked while a slash action is being entered.
     // Never copy the action or its arguments to drafts or sidebar previews.
     if (!command && !isSetupPrefix(next)) persistDraftForSession(ref.current.board.activeSessionId, next);
     update((s) =>
-      s.draft === next && s.historyCursor === null && s.historyDraft === ''
+      !media && s.draft === next && s.historyCursor === null && s.historyDraft === ''
         ? s
-        : { ...s, draft: next, historyCursor: null, historyDraft: '' },
+        : {
+          ...s, draft: next, historyCursor: null, historyDraft: '',
+          pendingAttachments: media ? (input === next ? media.next : plainAttachments(media.next)) : s.pendingAttachments,
+        },
     );
-  }, [update]);
+  }, [update, state.composerOwner]);
 
   /**
    * Replace the staged attachment list (composer picker/paste/drop/remove).
@@ -11525,8 +11545,32 @@ export function App() {
   }, [state.composerOwner, update]);
 
   const handleAttachmentsChange = useCallback((next: PendingAttachment[]) => {
-    update((s) => state.composerOwner !== s.composerOwner || s.pendingAttachments === next
-      ? s : { ...s, pendingAttachments: next });
+    const cur = ref.current;
+    if (state.composerOwner !== cur.composerOwner || cur.pendingAttachments === next) return;
+    // A picker may finish after another draft edit. Preserve the latest
+    // ranges of retained files rather than restoring its initial snapshot.
+    const retained = new Map(cur.pendingAttachments.map((file) => [file.id, file]));
+    let historyDraft = cur.historyDraft;
+    if (cur.historyCursor !== null && historyMarks.current.size) {
+      // A removal while reading history belongs to the parked draft. Never
+      // delete matching text from the recalled prompt itself.
+      let parked = restoreMarks(cur.pendingAttachments, historyDraft, historyMarks.current);
+      for (const file of cur.pendingAttachments) {
+        if (next.some((item) => item.id === file.id)) continue;
+        const removal = removeAttachmentMentions(historyDraft, parked, file.id, { start: 0, end: 0 });
+        if (removal) {
+          parked = removal.attachments;
+          historyDraft = removal.value;
+        }
+      }
+      const setup = setupCommand(historyDraft);
+      if (setup) historyDraft = setup.input;
+      historyMarks.current = setup ? new Map() : saveMarks(parked);
+      if (historyDraft !== cur.historyDraft) persistDraftForSession(cur.board.activeSessionId, historyDraft);
+    }
+    update((s) => ({
+      ...s, historyDraft, pendingAttachments: next.map((file) => retained.get(file.id) ?? file),
+    }));
   }, [update, state.composerOwner]);
 
   /**
@@ -11625,10 +11669,12 @@ export function App() {
       const next = historyStep(cur.historyCursor, history.length, 'older');
       if (next === null) return;
       const inProgress = cur.historyCursor === null ? cur.draft : cur.historyDraft;
+      if (cur.historyCursor === null) historyMarks.current = saveMarks(cur.pendingAttachments);
       update((s) => ({
         ...s,
         draft: history[next] ?? '',
         historyDraft: inProgress,
+        pendingAttachments: historyMarks.current.size ? plainAttachments(s.pendingAttachments) : s.pendingAttachments,
         historyCursor: next,
         historyNavSignal: s.historyNavSignal + 1,
       }));
@@ -11640,6 +11686,8 @@ export function App() {
       update((s) => ({
         ...s,
         draft: s.historyDraft,
+        pendingAttachments: historyMarks.current.size
+          ? restoreMarks(s.pendingAttachments, s.historyDraft, historyMarks.current) : s.pendingAttachments,
         historyDraft: '',
         historyCursor: null,
         historyNavSignal: s.historyNavSignal + 1,

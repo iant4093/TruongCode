@@ -133,11 +133,8 @@ export function insertFieldText(
           }
           return { value: el.value, caret: expected.caret };
         }
-        // The command ran but produced an unexpected value: fall through and
-        // force the deterministic replacement from the current value.
-        const corrected = replaceTextRange(el.value, range.start, range.end, text);
-        setFieldValue(el, corrected.value, corrected.caret);
-        return { value: corrected.value, caret: corrected.caret };
+        // A partial native edit already changed the selection. Fall back
+        // to the original replacement so it can never be applied twice.
       }
     } catch {
       // execCommand blocked — fall through to the setter path.
@@ -166,9 +163,7 @@ export function deleteFieldRange(
           }
           return { value: el.value, caret: expected.caret };
         }
-        const corrected = deleteTextRange(el.value, range.start, range.end);
-        setFieldValue(el, corrected.value, corrected.caret);
-        return { value: corrected.value, caret: corrected.caret };
+        // As for insertion, recover using the original selection.
       }
     } catch {
       // fall through

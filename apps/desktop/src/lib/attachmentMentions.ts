@@ -1,0 +1,250 @@
+// Textarea offsets are UTF-16 code units. Only picker/chip insertions create
+// marks. Ordinary typing, paste and history text can never create a link.
+import type { PendingAttachment } from './attachments';
+
+export interface AttachmentMark {
+  start: number;
+  label: string;
+}
+
+type Files = readonly PendingAttachment[];
+export interface AttachmentChoice {
+  attachment: PendingAttachment;
+  label: string;
+  position: number;
+}
+
+interface Range {
+  start: number;
+  end: number;
+}
+
+export interface MediaChange {
+  draft: string;
+  source: Files;
+  next: PendingAttachment[];
+}
+
+export interface MediaEdit {
+  value: string;
+  attachments: PendingAttachment[];
+  replace: Range;
+  text: string;
+  selection: Range;
+}
+
+function filename(file: PendingAttachment): string {
+  // Do not introduce paths, markup, line breaks, bidi controls or a second
+  // mention in the prompt. Keep the original name on the upload itself.
+  const basename = file.name.split(/[\\/]/).pop()?.normalize('NFC') ?? '';
+  const label = basename.replace(/[^\p{L}\p{M}\p{N}._-]+/gu, '-').replace(/^-+|-+$/g, '');
+  if (!/[\p{L}\p{N}]/u.test(label)) {
+    return file.media_type === 'application/pdf' ? 'document.pdf' : 'image.' + file.media_type.slice(6);
+  }
+  const chars = Array.from(label);
+  return chars.length <= 96 ? label : chars.slice(0, 76).join('') + '-' + chars.slice(-18).join('');
+}
+
+/** Reserve natural names (including an actual screen-2.png) and all labels
+ * already used by a linked span before assigning suffixes to duplicates. */
+export function attachmentChoices(files: Files): AttachmentChoice[] {
+  const names = files.map(filename);
+  const seen = new Set<string>();
+  for (const file of files) {
+    const label = file.mentions?.[0]?.label;
+    if (label) seen.add(label.toLowerCase());
+  }
+  const reserved = new Set([...seen, ...names.map((name) => name.toLowerCase())]);
+  return files.map((attachment, index) => {
+    const name = names[index];
+    let label = attachment.mentions?.[0]?.label;
+    if (!label) {
+      label = name;
+      if (seen.has(label.toLowerCase())) {
+        const dot = name.lastIndexOf('.');
+        const stem = dot > 0 ? name.slice(0, dot) : name;
+        const ext = dot > 0 ? name.slice(dot) : '';
+        let n = 2;
+        do {
+          label = stem + '-' + n++ + ext;
+        } while (reserved.has(label.toLowerCase()));
+        reserved.add(label.toLowerCase());
+      }
+      seen.add(label.toLowerCase());
+    }
+    return { attachment, label, position: index + 1 };
+  });
+}
+
+export function matchingAttachments(choices: readonly AttachmentChoice[], query: string): AttachmentChoice[] {
+  const q = query.toLowerCase();
+  return choices.filter(({ attachment, label }) =>
+    label.toLowerCase().includes(q) || attachment.name.toLowerCase().includes(q) ||
+    attachment.media_type.toLowerCase().includes(q));
+}
+
+function endOf(mark: AttachmentMark): number {
+  return mark.start + 1 + mark.label.length;
+}
+
+function intact(value: string, mark: AttachmentMark): boolean {
+  const end = endOf(mark);
+  if (mark.start < 0 || value.slice(mark.start, end) !== '@' + mark.label) return false;
+  // A name edited by appending letters or a further extension is plain text.
+  // Permit punctuation around a reference in a sentence.
+  return !/[\p{L}\p{N}\p{M}_@/\\-]$/u.test(value.slice(Math.max(0, mark.start - 2), mark.start)) &&
+    !/^(?:[\p{L}\p{N}\p{M}_@/\\-]|\.[\p{L}\p{N}_])/u.test(value.slice(end, end + 3));
+}
+
+function withMarks(file: PendingAttachment, mentions: AttachmentMark[]): PendingAttachment {
+  if (mentions.length) return { ...file, mentions };
+  if (!file.mentions) return file;
+  const { mentions: _previous, ...rest } = file;
+  return rest;
+}
+
+// Undo and prompt history only retain marks. A removed file cannot be
+// returned by a text history operation, even if its name is reused.
+export type SavedMarks = Map<string, readonly AttachmentMark[]>;
+
+export function saveMarks(files: Files): SavedMarks {
+  const saved: SavedMarks = new Map();
+  for (const file of files) if (file.mentions?.length) saved.set(file.id, file.mentions);
+  return saved;
+}
+
+export function restoreMarks(files: Files, value: string, saved: SavedMarks): PendingAttachment[] {
+  return files.map((file) => withMarks(file,
+    (saved.get(file.id) ?? []).filter((mark) => intact(value, mark))));
+}
+
+export function plainAttachments(files: Files): PendingAttachment[] {
+  return files.map((file) => withMarks(file, []));
+}
+
+// beforeinput supplies a precise selection even when two identical mentions
+// are adjacent. Without it, invalidate the entire ambiguous region rather
+// than accidentally transferring a link to a manually typed copy.
+export function changedRange(
+  before: string, after: string, selected?: Range, caret?: number,
+): Range {
+  const delta = after.length - before.length;
+  const matches = (start: number, end: number) => start >= 0 && end >= start && end <= before.length &&
+    end + delta >= start && before.slice(0, start) === after.slice(0, start) &&
+    before.slice(end) === after.slice(end + delta);
+  if (selected && matches(selected.start, selected.end)) return selected;
+  if (caret !== undefined && delta !== 0) {
+    const start = delta > 0 ? caret - delta : caret;
+    const end = caret - delta;
+    if (matches(start, end)) return { start, end };
+  }
+  const limit = Math.min(before.length, after.length);
+  let prefix = 0;
+  let suffix = 0;
+  while (prefix < limit && before[prefix] === after[prefix]) prefix++;
+  while (suffix < limit && before[before.length - 1 - suffix] === after[after.length - 1 - suffix]) suffix++;
+  return { start: Math.min(prefix, before.length - suffix), end: Math.max(prefix, before.length - suffix) };
+}
+
+export function moveAttachmentMarks(
+  files: Files, before: string, after: string, range: Range,
+): PendingAttachment[] {
+  const delta = after.length - before.length;
+  return files.map((file) => {
+    if (!file.mentions) return file;
+    const marks: AttachmentMark[] = [];
+    for (const mark of file.mentions) {
+      if (!intact(before, mark)) continue;
+      if (mark.start < range.end && endOf(mark) > range.start) continue;
+      const next = mark.start >= range.end ? { ...mark, start: mark.start + delta } : mark;
+      if (intact(after, next)) marks.push(next);
+    }
+    return withMarks(file, marks);
+  });
+}
+
+export function insertAttachmentMention(
+  value: string, files: Files, id: string, replace: Range,
+): MediaEdit | null {
+  const choice = attachmentChoices(files).find((item) => item.attachment.id === id);
+  const { start, end } = replace;
+  if (!choice || start < 0 || end < start || end > value.length) return null;
+  const before = value.slice(0, start);
+  const after = value.slice(end);
+  const left = before && !/\s$/.test(before) ? ' ' : '';
+  const right = /^\s/.test(after) ? '' : ' ';
+  const text = left + '@' + choice.label + right;
+  const caret = start + text.length + (/^[ \t]/.test(after) ? 1 : 0);
+  const next = before + text + after;
+  const attachments = moveAttachmentMarks(files, value, next, replace).map((file) => {
+    if (file.id !== id) return file;
+    const marks = [...(file.mentions ?? []), { start: start + left.length, label: choice.label }];
+    return withMarks(file, marks.sort((a, b) => a.start - b.start));
+  });
+  return { value: next, attachments, replace, text, selection: { start: caret, end: caret } };
+}
+
+/** Collapse all linked occurrences into a single undoable textarea operation.
+ * Keep any selection, including a backward one, around the surviving text. */
+export function removeAttachmentMentions(
+  value: string, files: Files, id: string, selection: Range,
+): MediaEdit | null {
+  const target = files.find((file) => file.id === id);
+  const ranges = (target?.mentions ?? []).filter((mark) => intact(value, mark)).map((mark) => {
+    const end = endOf(mark);
+    const separator = value[end] === ' ' && (!mark.start || /\s/.test(value[mark.start - 1]));
+    return { start: mark.start, end: end + Number(separator) };
+  });
+  if (!ranges.length) return null;
+  const replace = { start: ranges[0].start, end: ranges[ranges.length - 1].end };
+  let cursor = replace.start;
+  let text = '';
+  const removed = [0];
+  for (const range of ranges) {
+    text += value.slice(cursor, range.start);
+    cursor = range.end;
+    removed.push(removed[removed.length - 1] + range.end - range.start);
+  }
+  function shift(position: number): number {
+    let lo = 0;
+    let hi = removed.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (ranges[mid].end <= position) lo = mid + 1;
+      else hi = mid;
+    }
+    return Math.min(ranges[lo]?.start ?? position, position) - removed[lo];
+  }
+  const after = value.slice(0, replace.start) + text + value.slice(replace.end);
+  const attachments = files.filter((file) => file.id !== id).map((file) => {
+    if (!file.mentions) return file;
+    return withMarks(file, file.mentions.filter((mark) => intact(value, mark))
+      .map((mark) => ({ ...mark, start: shift(mark.start) })).filter((mark) => intact(after, mark)));
+  });
+  return { value: after, attachments, text, replace,
+    selection: { start: shift(selection.start), end: shift(selection.end) } };
+}
+
+/** Number media in the same mixed order as attachmentInputs. A filename alone
+ * cannot identify an image to providers that receive only its media type. */
+export function attachmentPrompt(value: string, files: Files, expanded?: string): string {
+  const links = files.flatMap((file, index) => {
+    const kind = file.media_type === 'application/pdf' ? 'PDF' : 'image';
+    const note = `[attachment ${index + 1} of ${files.length}, ${kind}]`;
+    return (file.mentions ?? []).filter((mark) => intact(value, mark)).map((mark) => ({ mark, note }));
+  });
+  if (!links.length) return expanded ?? value;
+  if (expanded !== undefined) {
+    // Never rewrite command arguments or trust an expanded template to have
+    // retained the original textarea offsets.
+    const notes = new Set(links.map(({ mark, note }) => '@' + mark.label + ' ' + note));
+    return expanded + '\n\nAttachment references\n' + [...notes].join('\n');
+  }
+  let result = '';
+  let cursor = 0;
+  for (const { mark, note } of links.sort((a, b) => a.mark.start - b.mark.start)) {
+    result += value.slice(cursor, endOf(mark)) + ' ' + note;
+    cursor = endOf(mark);
+  }
+  return result + value.slice(cursor);
+}

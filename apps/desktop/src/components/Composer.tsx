@@ -43,6 +43,7 @@ import type {
 import {
   ArrowDownToLine,
   ArrowUp,
+  AtSign,
   Bot,
   Check,
   ChevronDown,
@@ -107,6 +108,12 @@ import {
   type AttachmentStageResult,
   type PendingAttachment,
 } from '../lib/attachments';
+import {
+  attachmentChoices, changedRange, insertAttachmentMention, matchingAttachments,
+  moveAttachmentMarks, removeAttachmentMentions, restoreMarks, saveMarks,
+  type AttachmentChoice, type MediaChange, type MediaEdit, type SavedMarks,
+} from '../lib/attachmentMentions';
+import { deleteFieldRange, insertFieldText } from '../lib/fieldEdit';
 import {
   COMPOSER_PLACEHOLDER,
   COMPOSER_QUEUE_PLACEHOLDER,
@@ -281,7 +288,7 @@ function ComposerImpl({
   sessionId?: string | null;
   attachFileRef?: Ref<() => Promise<void>>;
   composeTarget?: Ref<ComposeTarget>;
-  onChange: (next: string) => void;
+  onChange: (next: string, media?: MediaChange) => void;
   busy: boolean;
   cancelling: boolean;
   statusText: string;
@@ -468,6 +475,41 @@ function ComposerImpl({
   // closures when the user stages while a read is in flight).
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
+  const choices = useMemo(() => attachmentChoices(attachments), [attachments]);
+  const hasMarks = attachments.some((file) => file.mentions?.length);
+  const [composing, setComposing] = useState(false);
+  const beforeInput = useRef<{ value: string; start: number; end: number } | null>(null);
+  const mediaEdit = useRef<{ operation: MediaEdit; applied: boolean } | null>(null);
+  // Only the latest native edit needs help to preserve other links between
+  // disjoint removals. Let the browser own text history and shortcut handling.
+  const undoMarks = useRef<{
+    before: string; original: SavedMarks;
+    after: string; result: SavedMarks;
+    ids: string[];
+  } | null>(null);
+  useLayoutEffect(() => {
+    const edit = undoMarks.current;
+    if (edit && ((edit.before !== value && edit.after !== value) ||
+        attachments.length !== edit.ids.length ||
+        attachments.some((file, i) => file.id !== edit.ids[i]))) undoMarks.current = null;
+  }, [attachments, value]);
+  useLayoutEffect(() => {
+    const field = textareaRef.current;
+    if (!field || !hasMarks) return;
+    function capture(event: Event) {
+      if (!field || mediaEdit.current) return;
+      const type = (event as InputEvent).inputType;
+      // Browser history edits are unrelated to the current selection.
+      beforeInput.current = type === 'historyUndo' || type === 'historyRedo' ? null : {
+        value: field.value, start: field.selectionStart, end: field.selectionEnd,
+      };
+    }
+    field.addEventListener('beforeinput', capture);
+    return () => {
+      field.removeEventListener('beforeinput', capture);
+      beforeInput.current = null;
+    };
+  }, [hasMarks, sessionId, workspacePath]);
   const imageCount = attachments.filter(
     (attachment) => !isPendingDocument(attachment),
   ).length;
@@ -648,14 +690,14 @@ function ComposerImpl({
 
   const setup = useMemo(() => setupCommand(value), [value]);
   const trigger = useMemo(() => {
-    if (dismissed || locked || (setup && !setup.bare)) return null;
+    if (dismissed || composing || locked || (setup && !setup.bare)) return null;
     if (/^\/cd[ \t]/i.test(value) && commands.some((c) => c.builtin && c.name === 'cd')) {
       const query = directoryArgument(value);
       if (query == null || !workspacePath || /[\r\n]/.test(value)) return null;
       return { kind: 'directory' as const, query, start: 0, end: value.length };
     }
     return detectComposerTrigger(value, caret);
-  }, [value, caret, dismissed, locked, commands, workspacePath, setup]);
+  }, [value, caret, dismissed, composing, locked, commands, workspacePath, setup]);
 
   const completingDirectory = trigger?.kind === 'directory';
   const directories = useMemo(() => completingDirectory ? indexedDirectories(files) : [],
@@ -697,9 +739,9 @@ function ComposerImpl({
         command,
       }));
     }
-    // `@` mentions: matching Skills first (T33), then custom primary Agents
-    // (T65), then Sessions (T44), then workspace Files.
-    return buildMentionItems(
+    const media = matchingAttachments(choices, trigger.query)
+      .map((choice) => ({ kind: 'attachment' as const, choice }));
+    return [...media, ...buildMentionItems(
       files,
       mentionSkills,
       mentionSessions,
@@ -711,8 +753,8 @@ function ComposerImpl({
         files: MAX_COMPOSER_ITEMS,
       },
       mentionAgents,
-    );
-  }, [trigger, commands, files, directories, mentionSkills, mentionAgents, mentionSessions]);
+    )];
+  }, [trigger, commands, files, directories, choices, mentionSkills, mentionAgents, mentionSessions]);
 
   // Sections are rendered whenever the popup can offer skills, agents or
   // sessions, so the `@` popup reads "Skills" / "Agents" / "Sessions" /
@@ -720,7 +762,7 @@ function ComposerImpl({
   // "Workspace files" label).
   const showMentionSections =
     trigger?.kind === 'mention' &&
-    (mentionSkills.length > 0 || mentionAgents.length > 0 || mentionSessions.length > 0);
+    (choices.length > 0 || mentionSkills.length > 0 || mentionAgents.length > 0 || mentionSessions.length > 0);
   const mentionGroups = useMemo<MentionGroup[]>(() => {
     if (trigger?.kind !== 'mention' || !showMentionSections) return [];
     return groupMentionItems(items.filter((item): item is MentionItem =>
@@ -734,6 +776,8 @@ function ComposerImpl({
     .map((item) =>
       item.kind === 'command'
         ? `c:${item.command.name}`
+        : item.kind === 'attachment'
+        ? `m:${item.choice.attachment.id}:${item.choice.label}`
         : item.kind === 'skill'
         ? `k:${item.skill.id}`
         : item.kind === 'agent'
@@ -786,6 +830,9 @@ function ComposerImpl({
       const target = event.target;
       if (target instanceof Node) {
         if (popupRef.current?.contains(target) || textareaRef.current?.contains(target)) return;
+        // A chip can complete the current @query as well as a popup row.
+        if (target instanceof Element && wrapRef.current?.contains(target) &&
+            target.closest('.composer-attachment-name')) return;
       }
       setDismissed(true);
     };
@@ -852,6 +899,7 @@ function ComposerImpl({
   useLayoutEffect(() => {
     if (historySignal === appliedHistorySignal.current) return;
     appliedHistorySignal.current = historySignal;
+    undoMarks.current = null;
     const textarea = textareaRef.current;
     if (!editablePrompt(textarea)) return;
     textarea.focus();
@@ -869,15 +917,78 @@ function ComposerImpl({
     }
   }
 
+  function editPrompt(next: string, range?: { start: number; end: number }, position?: number) {
+    if (!hasMarks) {
+      onChange(next);
+      return;
+    }
+    const changed = changedRange(value, next, range, position);
+    onChange(next, { draft: value, source: attachments,
+      next: moveAttachmentMarks(attachments, value, next, changed) });
+  }
+
+  function publishMediaEdit() {
+    const current = mediaEdit.current;
+    if (!current || current.applied) return;
+    current.applied = true;
+    const edit = current.operation;
+    undoMarks.current = value !== edit.value && edit.attachments.length ? {
+      before: value, original: saveMarks(attachments), after: edit.value, result: saveMarks(edit.attachments),
+      ids: edit.attachments.map((file) => file.id),
+    } : null;
+    onChange(edit.value, { draft: value, source: attachments, next: edit.attachments });
+  }
+
+  // Make the replacement a single native undo step even for several removed
+  // occurrences. Publish the ranges together with the controlled input event.
+  function applyMediaEdit(field: HTMLTextAreaElement, edit: MediaEdit) {
+    const direction = field.selectionDirection;
+    setDismissed(true);
+    mediaEdit.current = { operation: edit, applied: false };
+    beforeInput.current = null;
+    try {
+      if (edit.value !== value) {
+        if (edit.text) insertFieldText(field, edit.replace, edit.text);
+        else deleteFieldRange(field, edit.replace);
+      }
+      // No input event when the user explicitly links an identical token.
+      if (field.value === edit.value) publishMediaEdit();
+    } finally {
+      mediaEdit.current = null;
+    }
+    if (!field.isConnected || field.value !== edit.value) return;
+    field.focus({ preventScroll: true });
+    field.setSelectionRange(edit.selection.start, edit.selection.end, direction);
+    setCaret(edit.selection.start);
+    resize();
+  }
+
+  function mentionAttachment(choice: AttachmentChoice, fromMenu = false) {
+    const field = textareaRef.current;
+    if (locked || composing || setup || editingComment || !editablePrompt(field) || !field.isConnected ||
+        field.closest('[inert]') || value !== field.value ||
+        choices[choice.position - 1]?.attachment !== choice.attachment) return;
+    const selection = { start: field.selectionStart, end: field.selectionEnd };
+    const query = trigger?.kind === 'mention' && trigger.end === selection.start &&
+      selection.start === selection.end ? trigger : null;
+    if (fromMenu && !query) return;
+    const operation = insertAttachmentMention(value, attachments, choice.attachment.id, query ?? selection);
+    if (operation) applyMediaEdit(field, operation);
+  }
+
   function selectItem(index: number) {
     const item = items[index];
     if (!item || trigger === null) return;
+    if (item.kind === 'attachment') {
+      mentionAttachment(item.choice, true);
+      return;
+    }
     if (item.kind === 'directory') {
       // The chat may already be nested. Anchor indexed paths at the workspace.
       const next = `/cd ${workspacePath.replace(/[\\/]$/, '')}/${item.path}`;
       pendingCaret.current = next.length;
       setDismissed(true);
-      onChange(next);
+      editPrompt(next);
       return;
     }
     if (item.kind === 'command') {
@@ -898,7 +1009,7 @@ function ComposerImpl({
       pendingCaret.current = removed.caret;
       setDismissed(true);
       setCaret(removed.caret);
-      if (removed.value !== value) onChange(removed.value);
+      if (removed.value !== value) editPrompt(removed.value, undefined, removed.caret);
       queueMicrotask(() => {
         const textarea = textareaRef.current;
         if (!editablePrompt(textarea)) return;
@@ -921,7 +1032,7 @@ function ComposerImpl({
     pendingCaret.current = inserted.caret;
     setDismissed(false);
     setCaret(inserted.caret);
-    onChange(inserted.value);
+    editPrompt(inserted.value, trigger);
     queueMicrotask(() => {
       const textarea = textareaRef.current;
       if (!editablePrompt(textarea)) return;
@@ -939,7 +1050,7 @@ function ComposerImpl({
     pendingCaret.current = caretPos;
     setDismissed(false);
     setCaret(caretPos);
-    onChange(next);
+    editPrompt(next, { start, end });
     queueMicrotask(() => {
       const textarea = textareaRef.current;
       if (!editablePrompt(textarea)) return;
@@ -994,6 +1105,8 @@ function ComposerImpl({
     setAttachmentBusy(null);
     setPlusBusy(null);
     setAccessOpen(false);
+    setComposing(false);
+    undoMarks.current = null;
     return () => {
       reader.current?.release();
       reader.current = null;
@@ -1126,9 +1239,18 @@ function ComposerImpl({
   }
 
   function removeAttachment(id: string): void {
-    if (locked) return;
-    const next = removePendingAttachment(attachmentsRef.current, id);
-    if (next !== attachmentsRef.current) onAttachmentsChange(next);
+    const field = textareaRef.current;
+    if (locked || composing || attachmentBusy || reader.current || !editablePrompt(field) || !field.isConnected ||
+        field.closest('[inert]') || attachments !== attachmentsRef.current || field.value !== value) return;
+    const operation = removeAttachmentMentions(value, attachments, id, {
+      start: field.selectionStart, end: field.selectionEnd,
+    });
+    if (operation) {
+      applyMediaEdit(field, operation);
+      return;
+    }
+    const next = removePendingAttachment(attachments, id);
+    if (next !== attachments) onAttachmentsChange(next);
   }
 
   function handleBrowserFilePick(event: ChangeEvent<HTMLInputElement>): void {
@@ -1358,7 +1480,7 @@ function ComposerImpl({
   }
 
   function handleKeydown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.defaultPrevented || composing || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (locked) {
       if (keepFocusWhileLocked) {
         event.stopPropagation();
@@ -1543,6 +1665,23 @@ function ComposerImpl({
     }
   }
 
+  function attachmentButton(choice: AttachmentChoice) {
+    const { attachment, label } = choice;
+    return (
+      <button
+        type="button"
+        className="composer-attachment-name"
+        title={`${attachment.name} · Insert @${label}`}
+        aria-label={`Mention @${label}`}
+        disabled={locked || composing || !!setup || editingComment}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => mentionAttachment(choice)}
+      >
+        <AtSign aria-hidden="true" size={11} />{label}
+      </button>
+    );
+  }
+
   function renderRow(item: PopupItem, index: number) {
     const selected = index === active;
     const optionId = `${listId}-option-${index}`;
@@ -1564,6 +1703,29 @@ function ComposerImpl({
           {item.command.hint && (
             <span className="composer-popup-hint mono">{item.command.hint}</span>
           )}
+        </div>
+      );
+    }
+    if (item.kind === 'attachment') {
+      const { attachment, label, position } = item.choice;
+      const pdf = isPendingDocument(attachment);
+      return (
+        <div
+          key={`attachment:${attachment.id}`}
+          id={optionId}
+          role="option"
+          aria-selected={selected}
+          data-mention-kind="attachment"
+          className={`composer-popup-row composer-popup-attachment${selected ? ' is-active' : ''}`}
+          onMouseMove={() => setActiveIndex(index)}
+          onClick={() => selectItem(index)}
+          title={`${attachment.name} · Insert @${label}`}
+        >
+          {pdf ? <FileText size={16} className="composer-popup-icon" aria-hidden="true" /> :
+            <img src={attachment.previewUrl} alt="" draggable={false} />}
+          <span className="composer-popup-name mono">@{label}</span>
+          <span className="composer-popup-badge">{pdf ? 'PDF' : 'Image'} · {position}</span>
+          <span className="composer-popup-description">{formatImageSize(attachment.size)}</span>
         </div>
       );
     }
@@ -1679,6 +1841,7 @@ function ComposerImpl({
           aria-label={
             completingDirectory ? 'Workspace directories' : trigger?.kind === 'slash'
               ? 'Slash commands'
+              : choices.length > 0 ? 'Mention attachments and workspace context'
               : showMentionSections
                 ? mentionAgents.length > 0
                   ? 'Mention skills, agents, sessions and files'
@@ -1689,7 +1852,7 @@ function ComposerImpl({
         >
           {mentionEmpty ? (
             <div className="composer-popup-empty" role="presentation">
-              {mentionEmptyLabel(mentionSkills, mentionSessions, mentionAgents)}
+              {mentionEmptyLabel(mentionSkills, mentionSessions, mentionAgents, choices.length > 0)}
             </div>
           ) : showMentionSections ? (
             mentionGroups.map((group) => (
@@ -1864,7 +2027,7 @@ function ComposerImpl({
             aria-label={`Attached files (${attachments.length} of ${MAX_ATTACHMENT_COUNT})`}
             data-testid="composer-attachments"
           >
-            {attachments.map((attachment) =>
+            {choices.map(({ attachment, label, position }) =>
               isPendingDocument(attachment) ? (
                 <div
                   className="composer-attachment composer-attachment-document"
@@ -1876,9 +2039,7 @@ function ComposerImpl({
                     <FileText size={18} strokeWidth={1.7} />
                   </span>
                   <span className="composer-attachment-meta">
-                    <span className="composer-attachment-name" title={attachment.name}>
-                      {attachment.name}
-                    </span>
+                    {attachmentButton(choices[position - 1])}
                     <span className="composer-attachment-size">
                       PDF · {formatImageSize(attachment.size)}
                     </span>
@@ -1886,9 +2047,10 @@ function ComposerImpl({
                   <button
                     type="button"
                     className="composer-attachment-remove"
-                    aria-label={`Remove ${attachment.name}`}
+                    aria-label={`Remove ${label}`}
                     title="Remove PDF"
-                    disabled={locked || attachmentBusy !== null}
+                    disabled={locked || composing || attachmentBusy !== null}
+                    onMouseDown={(event) => event.preventDefault()}
                     onClick={() => removeAttachment(attachment.id)}
                   >
                     <X size={12} strokeWidth={2} aria-hidden="true" />
@@ -1908,9 +2070,7 @@ function ComposerImpl({
                     draggable={false}
                   />
                   <span className="composer-attachment-meta">
-                    <span className="composer-attachment-name" title={attachment.name}>
-                      {attachment.name}
-                    </span>
+                    {attachmentButton(choices[position - 1])}
                     <span className="composer-attachment-size">
                       {formatImageSize(attachment.size)}
                     </span>
@@ -1931,9 +2091,10 @@ function ComposerImpl({
                   <button
                     type="button"
                     className="composer-attachment-remove"
-                    aria-label={`Remove ${attachment.name}`}
+                    aria-label={`Remove ${label}`}
                     title="Remove image"
-                    disabled={locked || attachmentBusy !== null}
+                    disabled={locked || composing || attachmentBusy !== null}
+                    onMouseDown={(event) => event.preventDefault()}
                     onClick={() => removeAttachment(attachment.id)}
                   >
                     <X size={12} strokeWidth={2} aria-hidden="true" />
@@ -1984,12 +2145,44 @@ function ComposerImpl({
           autoComplete={setup ? 'off' : undefined}
           autoCorrect={setup ? 'off' : undefined}
           value={value}
+          onCompositionStart={() => setComposing(true)}
+          onCompositionEnd={() => setComposing(false)}
+          onInput={(event) => {
+            // Replacing a selection with identical clipboard text generates
+            // an input event, but React may suppress the unchanged onChange.
+            const before = beforeInput.current;
+            if (!locked && !mediaEdit.current && event.currentTarget.value === value &&
+                before?.value === value && before.start !== before.end) {
+              beforeInput.current = null;
+              undoMarks.current = null;
+              editPrompt(value, before);
+            }
+          }}
           onChange={(event) => {
             if (locked) return;
             const textarea = event.currentTarget;
-            setDismissed(false);
-            setCaret(textarea.selectionStart ?? textarea.value.length);
-            onChange(textarea.value);
+            if (mediaEdit.current) {
+              if (textarea.value === mediaEdit.current.operation.value) publishMediaEdit();
+              return;
+            }
+            const before = beforeInput.current;
+            beforeInput.current = null;
+            const history = undoMarks.current;
+            const type = (event.nativeEvent as InputEvent).inputType;
+            const undo = type === 'historyUndo';
+            const redo = type === 'historyRedo';
+            setDismissed(undo || redo);
+            setCaret(textarea.selectionStart);
+            if (history && ((undo && value === history.after && textarea.value === history.before) ||
+                (redo && value === history.before && textarea.value === history.after))) {
+              onChange(textarea.value, {
+                draft: value, source: attachments,
+                next: restoreMarks(attachments, textarea.value, undo ? history.original : history.result),
+              });
+            } else {
+              undoMarks.current = null;
+              editPrompt(textarea.value, before?.value === value ? before : undefined, textarea.selectionStart);
+            }
           }}
           onKeyDown={handleKeydown}
           onSelect={syncCaret}

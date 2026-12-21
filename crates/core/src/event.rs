@@ -51,6 +51,15 @@ pub enum AgentEvent {
         message_id: Option<Uuid>,
         prompt: Option<String>,
     },
+    /// A human sent a text prompt from another authenticated surface of
+    /// this workspace. Emitted after the user message has been persisted
+    /// and before the response streams. Does not select a different chat.
+    ExternalPrompt {
+        session_id: Uuid,
+        message_id: Uuid,
+        workspace_path: String,
+        text: String,
+    },
     SessionUpdated {
         session_id: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
