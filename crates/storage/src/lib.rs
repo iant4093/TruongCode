@@ -10,6 +10,7 @@
 //! * `session_agents` — per-chat custom primary-agent selection sidecar (T65)
 
 mod archive;
+mod auxiliary;
 mod child_threads;
 pub mod closed_windows;
 pub mod fork_origin;

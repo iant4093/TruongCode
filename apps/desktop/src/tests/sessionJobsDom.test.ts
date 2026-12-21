@@ -30,6 +30,15 @@ const scroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoVie
 const list = vi.fn();
 const read = vi.fn();
 const stop = vi.fn();
+const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+const writeText = vi.fn();
+const copyButton = () => get('.jobs-copy');
+const consent = { ...request, target: 'bash_output ' + row.id };
+async function reviewLines() {
+  await mount();
+  await click(trigger());
+  await click(get('.jobs-row'));
+}
 let root: Root;
 let container: HTMLElement;
 let active: WorkspaceSnapshot;
@@ -59,6 +68,8 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame'] });
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
   Object.defineProperty(Element.prototype, 'scrollIntoView', { value: vi.fn(), configurable: true });
+  writeText.mockReset().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
   localStorage.clear();
   active = snapshot({ messages: [userMessage(MESSAGE_ID, 'What is running?', NOW)] });
   list.mockReset().mockResolvedValue([row, done]);
@@ -87,6 +98,8 @@ afterEach(() => {
   container.remove();
   if (scroll) Object.defineProperty(Element.prototype, 'scrollIntoView', scroll);
   else Reflect.deleteProperty(Element.prototype, 'scrollIntoView');
+  if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard);
+  else Reflect.deleteProperty(navigator, 'clipboard');
   vi.useRealTimers();
   vi.unstubAllGlobals();
   expect(JSON.stringify(localStorage)).not.toContain(row.notification_id);
@@ -131,6 +144,192 @@ describe('Desktop background jobs', () => {
     expect(dialog()).toBeNull();
     expect(document.activeElement).toBe(trigger());
     expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('checks the reviewed lines again and copies once on a fresh gesture, including whitespace', async () => {
+    const lines = ['  leading', '🔒', '', 'trailing ', ''];
+    read.mockResolvedValue({ ...output, lines });
+    await reviewLines();
+    expect(copyButton().disabled).toBe(false);
+    const start = copyButton();
+    await act(async () => { start.click(); start.click(); });
+    expect(read.mock.calls).toEqual([[identity], [identity]]);
+    expect(writeText).not.toHaveBeenCalled();
+    expect(dialog().textContent).toContain('only the lines shown');
+    expect(document.activeElement).toBe(button('Cancel'));
+    const confirm = button('Copy now');
+    await act(async () => { confirm.click(); confirm.click(); });
+    expect(writeText.mock.calls).toEqual([[lines.join('\n')]]);
+    expect(dialog().textContent).toContain('Copied reviewed lines.');
+    expect(document.activeElement).toBe(copyButton());
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('limits O to the open dialog, respects composition, lets Escape cancel and expires a fresh check', async () => {
+    await reviewLines();
+    get('.jobs-output').focus();
+    for (const extra of [{ repeat: true }, { metaKey: true }, { ctrlKey: true }, { isComposing: true },
+      { keyCode: 229 }, { shiftKey: true }, { altKey: true }]) await key('o', extra);
+    expect(read).toHaveBeenCalledTimes(1);
+    await key('o');
+    expect(button('Copy now')).toBeDefined();
+    await key('o');
+    await key('Escape');
+    expect(document.activeElement).toBe(copyButton());
+    await key('o');
+    expect(read).toHaveBeenCalledTimes(3);
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_001); });
+    expect(button('Copy now')).toBeUndefined();
+    expect(dialog().textContent).toContain('Copy canceled');
+    await key('Escape');
+    await key('o');
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it('never renders a changed response, even transiently, or exposes a rejected read or clipboard error', async () => {
+    await reviewLines();
+    const seen: string[] = [];
+    const observer = new MutationObserver((mutations) => {
+      for (const mutation of mutations) {
+        for (const node of [...mutation.addedNodes, ...mutation.removedNodes, mutation.target]) {
+          seen.push(node.textContent ?? '');
+        }
+        seen.push(mutation.oldValue ?? '');
+      }
+    });
+    observer.observe(container, { subtree: true, childList: true, characterData: true, characterDataOldValue: true });
+    try {
+      read.mockResolvedValueOnce({ ...output, lines: ['private replacement'] });
+      await click(copyButton());
+      expect(dialog().textContent).toContain('Output changed. Refresh');
+      expect(get('.jobs-output')).toBeNull();
+      expect(button('Copy now')).toBeUndefined();
+      await click(refresh());
+      await click(get('.jobs-row'));
+      read.mockRejectedValueOnce(new Error('private host detail'));
+      await click(copyButton());
+      expect(dialog().textContent).toContain('Couldn’t verify');
+      expect(writeText).not.toHaveBeenCalled();
+      await click(refresh());
+      await click(get('.jobs-row'));
+      writeText.mockRejectedValueOnce(new Error('private clipboard detail'));
+      await click(copyButton());
+      await click(button('Copy now'));
+      expect(dialog().textContent).toContain('Couldn’t copy output.');
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(seen.join('')).not.toContain('private');
+    } finally {
+      observer.disconnect();
+    }
+  });
+
+  it('copies only after matching permission, even if the read completes before consent closes', async () => {
+    await reviewLines();
+    const result = delayed<typeof output>();
+    read.mockReturnValueOnce(result.promise);
+    await click(copyButton());
+    await emit({ type: 'permission_requested', request: consent });
+    await act(async () => { result.resolve(output); });
+    expect(dialog()).toBeNull();
+    expect(writeText).not.toHaveBeenCalled();
+    await click(get('[data-decision=allow]'));
+    expect(writeText).not.toHaveBeenCalled();
+    await click(button('Copy now'));
+    expect(writeText.mock.calls).toEqual([[output.lines.join('\n')]]);
+  });
+
+  it.each(['denied', 'other', 'queued'])('revokes the check after a %s permission, even on late success', async (kind) => {
+    await reviewLines();
+    const result = delayed<typeof output>();
+    read.mockReturnValueOnce(result.promise);
+    await click(copyButton());
+    await emit({ type: 'permission_requested', request: kind === 'other' ? request : consent });
+    if (kind === 'queued') await emit({ type: 'permission_requested', request: { ...request, id: 'queued' } });
+    await click(get(kind === 'denied' ? '[data-decision=deny]' : '[data-decision=allow]'));
+    if (kind === 'queued') await click(get('[data-decision=allow]'));
+    await act(async () => { result.resolve(output); });
+    expect(button('Copy now')).toBeUndefined();
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it.each(['refresh', 'close', 'blur', 'pagehide', 'visibilitychange', 'cancel'])(
+    'drops late reauthorization after %s even if the same view returns immediately', async (kind) => {
+      await reviewLines();
+      const result = delayed<typeof output>();
+      read.mockReturnValueOnce(result.promise);
+      await click(copyButton());
+      expect(dialog().textContent).toContain('Checking output');
+      if (kind === 'refresh') await click(refresh());
+      else if (kind === 'cancel') await key('Escape');
+      else if (kind === 'close') {
+        await click(close());
+        await click(trigger());
+      } else await act(async () => {
+        const target = kind === 'visibilitychange' ? document : window;
+        target.dispatchEvent(new Event(kind));
+        window.dispatchEvent(new Event('focus'));
+      });
+      await act(async () => { result.resolve(output); });
+      expect(button('Copy now')).toBeUndefined();
+      expect(writeText).not.toHaveBeenCalled();
+    },
+  );
+
+  it('revokes on same-tick focus loss and refuses to transfer a late check to another job', async () => {
+    await reviewLines();
+    await act(async () => { copyButton().click(); window.dispatchEvent(new Event('blur')); });
+    expect(button('Copy now')).toBeUndefined();
+    await click(get('.jobs-row'));
+    const prior = delayed<typeof output>();
+    read.mockReturnValueOnce(prior.promise).mockResolvedValueOnce({ ...output, job: done, lines: ['Finished'] });
+    await click(copyButton());
+    await click(get('.jobs-row:last-child'));
+    await act(async () => { prior.resolve(output); });
+    expect(get('.jobs-output').textContent).toBe('Finished');
+    expect(button('Copy now')).toBeUndefined();
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it('revokes the checked output across owner replacement before a stale final gesture', async () => {
+    Object.assign(active, { busy: true, running_session_id: chat.id, running_session_ids: [chat.id] });
+    await reviewLines();
+    await click(copyButton());
+    const stale = button('Copy now');
+    const changed = session({ created_at: chat.created_at + 1 });
+    active = snapshot({ session: changed, sessions: [changed] });
+    await emit({ type: 'turn_finished', session_id: chat.id, reason: 'completed', steps: 1 });
+    expect(dialog()).toBeNull();
+    await click(stale);
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it('rejects a stale final click in the same tick as blur, and ignores a late clipboard result after reopen', async () => {
+    await reviewLines();
+    await click(copyButton());
+    const stale = button('Copy now');
+    await act(async () => { window.dispatchEvent(new Event('blur')); stale.click(); });
+    expect(writeText).not.toHaveBeenCalled();
+    await click(get('.jobs-row'));
+    await click(copyButton());
+    const pending = delayed<void>();
+    writeText.mockReturnValueOnce(pending.promise);
+    await click(button('Copy now'));
+    expect(dialog().textContent).toContain('Copying output');
+    await click(close());
+    await click(trigger());
+    await act(async () => { pending.resolve(); });
+    expect(dialog().textContent).not.toContain('Copied');
+    expect(writeText).toHaveBeenCalledTimes(1);
+  });
+
+  it('never copies placeholder text for empty output', async () => {
+    read.mockResolvedValue({ ...output, lines: [] });
+    await reviewLines();
+    expect(copyButton().disabled).toBe(true);
+    await key('o');
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(writeText).not.toHaveBeenCalled();
   });
 
   it('also opens from the palette in a running chat without cancelling a turn', async () => {

@@ -35,6 +35,15 @@ pub(super) enum DiffWrap {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub(super) enum DiffLayout {
+    #[default]
+    Unified,
+    Auto,
+    Split,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum Summaries {
     #[default]
     Auto,
@@ -72,6 +81,8 @@ pub(super) struct TranscriptDisplay {
     pub hide_tool_details: bool,
     pub markdown_source: bool,
     pub diff_wrap: DiffWrap,
+    pub diff_layout: DiffLayout,
+    pub diff_tree: bool,
     pub keep_position: bool,
     pub animations: bool,
     pub terminal_title: bool,
@@ -99,6 +110,8 @@ impl Default for TranscriptDisplay {
             hide_tool_details: false,
             markdown_source: false,
             diff_wrap: DiffWrap::default(),
+            diff_layout: DiffLayout::default(),
+            diff_tree: true,
             keep_position: false,
             animations: true,
             terminal_title: false,
@@ -139,11 +152,13 @@ pub(super) enum Setting {
     PasteSummary,
     TurnSummary,
     Colors,
+    DiffLayout,
+    DiffTree,
     Sidebar,
 }
 
 impl Setting {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 24] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -163,6 +178,8 @@ impl Setting {
         Self::Title,
         Self::FileContext,
         Self::PasteSummary,
+        Self::DiffLayout,
+        Self::DiffTree,
         Self::Sidebar,
         // Keep the Mini controls anchored to End and End, Up.
         Self::TurnSummary,
@@ -179,6 +196,8 @@ impl Setting {
             Self::Tools => "Tool details · F7",
             Self::Markdown => "Markdown",
             Self::Diffs => "Diff wrapping",
+            Self::DiffLayout => "Diff layout",
+            Self::DiffTree => "Diff file tree",
             Self::OnSend => "Scroll on send",
             Self::Animations => "Animations",
             Self::Hints => "Shortcut hints",
@@ -210,6 +229,12 @@ impl Setting {
             Self::Tools => "Hide tool arguments, diffs and results together.",
             Self::Markdown => "Switch replies between rendered Markdown and source.",
             Self::Diffs => "Wrap at words or columns, or clip lines with an ellipsis.",
+            Self::DiffLayout => match view.diff_layout {
+                DiffLayout::Unified => "Open /diff in one column. Press v to switch for this review.",
+                DiffLayout::Auto => "Split wide reviews when both columns and the file list fit.",
+                DiffLayout::Split => "Open /diff side by side. Narrow windows use one column.",
+            },
+            Self::DiffTree => "Show files beside /diff where space allows. Press b to toggle for this review.",
             Self::OnSend => "Keep your place while reading older replies, or jump to the latest. Ctrl+End resumes following.",
             Self::Animations => "Turn off moving spinners. Progress and elapsed time still update.",
             Self::Hints => "Hide idle prompt shortcuts. F1 opens help. Prompts for approval and busy controls stay visible.",
@@ -266,10 +291,15 @@ impl TranscriptDisplay {
                 }
             }
         }
-        // Auto is the old on-disk behavior. Omit it only after merging,
-        // so changing an unrelated setting cannot lose another terminal's
-        // explicit choice or reintroduce a color it just reset.
+        // Omit legacy defaults only after merging, so changing an unrelated
+        // setting cannot lose another terminal's explicit choice or reset.
         if let Some(values) = next.as_object_mut() {
+            if values.get("diff_tree").and_then(|v| v.as_bool()) == Some(true) {
+                values.remove("diff_tree");
+            }
+            if values.get("diff_layout").is_some_and(|v| v == "unified") {
+                values.remove("diff_layout");
+            }
             for key in ["colors", "turn_summary"] {
                 if values.get(key).is_some_and(|value| value == "auto") {
                     values.remove(key);
@@ -337,6 +367,12 @@ impl TranscriptDisplay {
                     "Rendered"
                 }
             }
+            Setting::DiffLayout => match self.diff_layout {
+                DiffLayout::Unified => "Unified",
+                DiffLayout::Auto => "Auto",
+                DiffLayout::Split => "Split",
+            },
+            Setting::DiffTree => toggle(self.diff_tree),
             Setting::Diffs => match self.diff_wrap {
                 DiffWrap::Word => "Word",
                 DiffWrap::Column => "Column",
@@ -411,6 +447,12 @@ impl TranscriptDisplay {
             Setting::Thinking => self.hide_thinking = !self.hide_thinking,
             Setting::Tools => self.hide_tool_details = !self.hide_tool_details,
             Setting::Markdown => self.markdown_source = !self.markdown_source,
+            Setting::DiffLayout => cycle(
+                &mut self.diff_layout,
+                [DiffLayout::Unified, DiffLayout::Auto, DiffLayout::Split],
+                reverse,
+            ),
+            Setting::DiffTree => self.diff_tree = !self.diff_tree,
             Setting::Diffs => cycle(
                 &mut self.diff_wrap,
                 [DiffWrap::Word, DiffWrap::Column, DiffWrap::Off],

@@ -135,6 +135,7 @@
 //!   the first 60 normalized characters of the first user prompt, persists it
 //!   and emits `SessionUpdated`. `run_turn` never awaits it.
 
+mod auxiliary;
 mod budget;
 mod call;
 mod child_models;
@@ -166,6 +167,7 @@ mod view;
 mod worker_snapshots;
 pub use worker_snapshots::{snapshot_worker, WorkerSnapshots};
 
+pub use auxiliary::{AuxiliaryKind, AuxiliaryUsage};
 pub use compaction::{
     context_tokens, AutoCompaction, CompactionBudget, CompactionResult, COMPACTION_SYSTEM_PROMPT,
     DEFAULT_COMPACTION_THRESHOLD, TODO_SECTION_HEADING,

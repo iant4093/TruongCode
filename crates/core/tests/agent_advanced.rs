@@ -357,6 +357,7 @@ struct TestStore {
 
 #[derive(Default)]
 struct TestStoreState {
+    auxiliary: Vec<opencode_core::agent::AuxiliaryUsage>,
     messages: Vec<Message>,
     sessions: HashMap<Uuid, SessionInfo>,
 }
@@ -424,6 +425,14 @@ impl TestStore {
 }
 
 impl MessageStore for TestStore {
+    fn record_auxiliary_usage(
+        &self,
+        row: &opencode_core::agent::AuxiliaryUsage,
+    ) -> Result<(), AgentError> {
+        self.state.lock().unwrap().auxiliary.push(row.clone());
+        Ok(())
+    }
+
     fn load_messages(&self, session_id: Uuid) -> Result<Vec<Message>, AgentError> {
         Ok(self.messages_for(session_id))
     }
@@ -7435,4 +7444,171 @@ async fn reserved_final_step_uses_the_child_budget_independently_of_the_parent()
                 .output
                 .contains("reserved for the final response")
     );
+}
+
+#[tokio::test]
+async fn auxiliary_usage_tracks_title_and_summary_snapshots_without_chat_steps() {
+    use opencode_core::agent::AuxiliaryKind;
+    let session_id = Uuid::new_v4();
+    let store = Arc::new(TestStore::new());
+    store.seed_session(session_id, "Already named", AgentMode::Build);
+    let cheap = Arc::new(ScriptedProvider::new(vec![
+        Script::ok(vec![
+            text("Generated"),
+            usage(10, 1),
+            usage(13, 2),
+            StreamChunk::ProviderCharge { usd: 0.7 },
+            StreamChunk::ProviderCharge { usd: 0.25 },
+            StreamChunk::ProviderCharge { usd: f64::NAN },
+            done(),
+        ]),
+        Script::ok(vec![text("Useful facts"), usage(20, 4), done()]),
+    ]));
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("task"), usage(81, 9), done()])])
+            .with_store(store.clone())
+            .with_session_id(session_id)
+            .with_subagent(SubagentConfig::new(cheap.clone(), cheap_model())),
+    );
+    h.run("hello").await.unwrap();
+    let before = h.messages(session_id);
+    assert_eq!(
+        h.runner.suggest_title().await.unwrap().as_deref(),
+        Some("Generated")
+    );
+    assert_eq!(h.messages(session_id), before);
+    let result = h.runner.compact_now().await.unwrap().unwrap();
+    assert_eq!(result.summary, "Useful facts");
+    h.drain_events();
+    assert_eq!(
+        h.events()
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::StepFinished { .. }))
+            .count(),
+        1
+    );
+    let after = h.messages(session_id);
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(matches!(
+        &after.last().unwrap().parts[..],
+        [MessagePart::Compaction { .. }]
+    ));
+    assert_eq!(cheap.requests().len(), 2);
+    let state = store.state.lock().unwrap();
+    let rows = &state.auxiliary;
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].id, rows[1].id);
+    assert!(rows.iter().all(|row| row.session_id == session_id
+        && row.model_id == cheap_model().id
+        && row.created_at > 0));
+    assert_eq!(rows[0].kind, AuxiliaryKind::Title);
+    assert_eq!(rows[0].usage.input_tokens, 13);
+    assert_eq!(rows[0].usage.output_tokens, 2);
+    assert_eq!(rows[0].cost_usd, 0.25);
+    assert_eq!(rows[1].kind, AuxiliaryKind::Compaction);
+    assert_eq!(rows[1].usage.input_tokens, 20);
+    assert!((rows[1].cost_usd - 0.000016).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn auxiliary_usage_keeps_reported_costs_on_failure_but_skips_unmetered_fallbacks() {
+    let store = Arc::new(TestStore::new());
+    let session_id = Uuid::new_v4();
+    store.seed_session(session_id, "Existing title", AgentMode::Build);
+    let cheap = Arc::new(ScriptedProvider::new(vec![
+        Script::ok(vec![StreamChunk::ProviderCharge { usd: 0.42 }]),
+        Script::ok(vec![text("Incomplete")]),
+        Script::Items(vec![
+            Ok(usage(32, 7)),
+            Err(ProviderError::Other("interrupted".into())),
+        ]),
+    ]));
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("answer"), done()])])
+            .with_store(store.clone())
+            .with_session_id(session_id)
+            .with_subagent(SubagentConfig::new(cheap, cheap_model())),
+    );
+    h.run("test").await.unwrap();
+    let before = h.messages(session_id);
+    for _ in 0..2 {
+        assert!(h.runner.suggest_title().await.unwrap().is_none());
+    }
+    assert!(h.runner.compact_now().await.is_err());
+    assert_eq!(h.messages(session_id), before);
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.auxiliary.len(), 2);
+    assert_eq!(state.auxiliary[0].cost_usd, 0.42);
+    assert_eq!(state.auxiliary[0].usage, TokenUsage::default());
+    assert_eq!(state.auxiliary[1].usage.output_tokens, 7);
+}
+
+#[tokio::test]
+async fn auxiliary_usage_survives_cancelling_a_stream_after_a_billed_chunk() {
+    struct Metered(Arc<Notify>);
+    #[async_trait]
+    impl Provider for Metered {
+        fn name(&self) -> &str {
+            "test"
+        }
+        async fn stream(&self, _: CompletionRequest) -> Result<ProviderStream, ProviderError> {
+            let received = self.0.clone();
+            let mut snapshot = Some(Ok(usage(39, 6)));
+            Ok(Box::pin(futures::stream::poll_fn(move |_| {
+                if let Some(chunk) = snapshot.take() {
+                    std::task::Poll::Ready(Some(chunk))
+                } else {
+                    received.notify_one();
+                    std::task::Poll::Pending
+                }
+            })))
+        }
+    }
+
+    let read = Arc::new(Notify::new());
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("done"), done()])]).with_subagent(
+            SubagentConfig::new(Arc::new(Metered(read.clone())), cheap_model()),
+        ),
+    );
+    h.run("hello").await.unwrap();
+    let before = h.messages(h.session_id);
+    let runner = h.runner.clone();
+    let task = tokio::spawn(async move { runner.compact_now().await });
+    tokio::time::timeout(Duration::from_secs(3), read.notified())
+        .await
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let rows = h.store.state.lock().unwrap().auxiliary.clone();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].usage.input_tokens, 39);
+    assert_eq!(h.messages(h.session_id), before);
+}
+
+#[tokio::test]
+async fn auxiliary_usage_records_detached_titles_without_waiting_for_a_second_turn() {
+    let title = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        usage(7, 1),
+        text("A name"),
+        done(),
+    ])]));
+    let store = Arc::new(TestStore::new());
+    let session_id = Uuid::new_v4();
+    store.seed_session(session_id, "", AgentMode::Build);
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("task"), done()])])
+            .with_store(store.clone())
+            .with_session_id(session_id)
+            .with_title_model(title, cheap_model()),
+    );
+    h.run("hello").await.unwrap();
+    h.wait_for_session_updated().await;
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.auxiliary.len(), 1);
+    assert_eq!(
+        state.auxiliary[0].kind,
+        opencode_core::agent::AuxiliaryKind::Title
+    );
+    assert_eq!(state.auxiliary[0].usage.input_tokens, 7);
 }

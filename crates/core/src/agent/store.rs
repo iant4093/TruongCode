@@ -139,6 +139,13 @@ pub trait MessageStore: Send + Sync {
     /// Rewriting an existing message preserves its position in the history.
     fn save_message(&self, message: &Message) -> Result<(), AgentError>;
 
+    /// Record one provider request outside the chat steps. Message-only
+    /// stores may omit accounting. Durable implementations must not add
+    /// messages, resurrect deleted sessions or duplicate repeated writes.
+    fn record_auxiliary_usage(&self, _row: &super::AuxiliaryUsage) -> Result<(), AgentError> {
+        Ok(())
+    }
+
     /// Rename the session (used by detached async titling).
     ///
     /// The default implementation is a no-op so stores without session

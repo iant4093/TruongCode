@@ -17,6 +17,7 @@ import {
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
   ChevronsUpDown,
   CircleAlert,
   Clock3,
@@ -219,7 +220,8 @@ import { BrandWordmark } from './components/BrandWordmark';
 import { ArtifactLibrary, type ArtifactOwner } from './components/ArtifactLibrary';
 import { SessionJobsDialog } from './components/SessionJobsDialog';
 import {
-  chooseJobAction, requestJobSnapshot, sameJobsOwner, sessionJobsOwner,
+  checkJobCopy, chooseJobAction, interruptJobCopy, reconcileJobCopy, requestJobSnapshot,
+  sameJobsOwner, sessionJobsOwner, writeJobCopy,
   type JobsAction, type SessionJobsReview,
 } from './lib/sessionJobs';
 import { DiagnosticsDialog } from './components/DiagnosticsDialog';
@@ -272,6 +274,8 @@ import { Composer } from './components/Composer';
 import { ShellComposer } from './components/ShellComposer';
 import { ForkOrigin } from './components/ForkOrigin';
 import { canOpenFork, FORK_DISCONNECTED, forgetFork, forkLinks, type ForkScope } from './lib/forkOrigin';
+import { WorkerActivityDialog } from './components/WorkerActivityDialog';
+import { sameWorkerOwner, workerOwner, type WorkerOwner } from './lib/workerActivity';
 import { WorkerTranscript } from './components/WorkerTranscript';
 import {
   sameWorkerChoice, workerFamily, workerParentId, type WorkerChoice,
@@ -1141,6 +1145,7 @@ interface AppState {
   mcpPickerOpen: boolean;
   messageNavSession: string | null;
   artifactLibrary: ArtifactOwner | null;
+  workerActivity: { owner: WorkerOwner; anchor: HTMLElement; revision: number } | null;
   sessionJobs: SessionJobsReview | null;
   diagnostics: { action: DiagnosticAction; capture: DiagnosticCapture; replay: boolean } | null;
   usageSession: string | null;
@@ -1402,7 +1407,7 @@ function currentSectionSelection(s: AppState, target: Pick<TabSelection, 'worksp
 
 function displayTransitionLocked(cur: AppState, restoring = false): boolean {
   return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.pinFolderDialog ||
-    !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs ||
+    !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs || !!cur.workerActivity ||
     (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
     cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
@@ -1479,6 +1484,20 @@ function diagnosticsBlocked(s: AppState): string | undefined {
       isUpdateInFlight(s.update.phase)) return 'Another action is in progress';
 }
 
+function activeWorkerOwner(s: AppState) {
+  if (s.view !== 'workbench' || s.shellMode || !s.board.busy) return null;
+  return workerOwner(s.board, s.composerOwner, s.preferences.activeTabId);
+}
+
+function workerReviewBlocked(s: AppState, reviewing = false) {
+  const blocked = diagnosticsBlocked(reviewing && s.resyncing ? { ...s, resyncing: false } : s);
+  return !!(blocked || s.sessionJobs || s.paletteOpen || s.diagnostics || s.usageSession ||
+    s.pinFolderDialog || s.tabSectionDialog || s.workspaceAccessDialog || s.snoozeDialog || s.permissionPending ||
+    s.secretEditor || s.secretReview || s.setupFromComposer || s.sendingTurnId || s.findOpen || s.selection ||
+    s.switchingEffort || s.worktreeBusy || s.undoing || s.redoing || s.rewinding || s.compacting || s.enablingEditing ||
+    s.forkingMessageId || (s.board.activeSessionId && s.pendingDelete?.hiddenIds.includes(s.board.activeSessionId)));
+}
+
 function jobsTarget(s: AppState) {
   return s.view === 'workbench' && !s.shellMode
     ? sessionJobsOwner(s.board, s.preferences.activeTabId, s.composerOwner) : null;
@@ -1486,6 +1505,7 @@ function jobsTarget(s: AppState) {
 
 function jobsBlocked(s: AppState, reviewing = false): string | undefined {
   if (!jobsTarget(s)) return 'Open a primary Build chat';
+  if (s.workerActivity) return 'Close active workers first';
   if (s.phase !== 'ready' || s.setupReconfigure || s.setupFromComposer || s.workspaceBusy || s.workspaceOpen ||
       s.pendingSessionId || s.navigating || s.selection || s.switchingEffort || s.board.cancelling ||
       s.deleting || s.moving || s.importing || s.worktreeBusy || s.compacting || s.undoing || s.redoing ||
@@ -1732,6 +1752,7 @@ function initialAppState(): AppState {
     mcpPickerOpen: false,
     messageNavSession: null,
     artifactLibrary: null,
+    workerActivity: null,
     sessionJobs: null,
     diagnostics: null,
     usageSession: null,
@@ -1991,6 +2012,16 @@ export function App() {
     const changedOwner = !sameComposerOrigin(previous.board, next.board) ||
       workerParentId(previous.board) !== workerParentId(next.board) ||
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
+    if (next.workerActivity) {
+      if (changedOwner || workerReviewBlocked(next, true) ||
+          !sameWorkerOwner(next.workerActivity.owner, activeWorkerOwner(next))) {
+        next = { ...next, workerActivity: null };
+      } else if (!previous.resyncing && next.resyncing) {
+        // Every child completion refreshes the board. Keep the dialog open
+        // for siblings but revoke any confirmation, even in a batched sync.
+        next = { ...next, workerActivity: { ...next.workerActivity, revision: next.workerActivity.revision + 1 } };
+      }
+    }
     if (next.sessionJobs) {
       // A read or stop can itself ask for permission. Park the same request
       // behind that dialog, but revoke unsubmitted confirmation on interruption.
@@ -1999,6 +2030,10 @@ export function App() {
         next = { ...next, sessionJobs: null };
       } else if (next.sessionJobs.confirming && (currentPermission(next.board.permissions) || next.resyncing)) {
         next = { ...next, sessionJobs: { ...next.sessionJobs, confirming: undefined } };
+      } else if (next.sessionJobs.copy) {
+        const sessionJobs = next.resyncing || getContextMenuRequest() ? interruptJobCopy(next.sessionJobs)
+          : reconcileJobCopy(next.sessionJobs, next.board.permissions);
+        if (sessionJobs !== next.sessionJobs) next = { ...next, sessionJobs };
       }
     }
     if (next.chatWindowOrigin && (changedOwner || next.view !== 'workbench' ||
@@ -2014,7 +2049,7 @@ export function App() {
     }
     // A display switch can finish while a permission is under review. The
     // dialog owns focus until dismissal, which already restores the composer.
-    if (next.focusSignal !== previous.focusSignal && (next.sessionJobs || currentPermission(next.board.permissions))) {
+    if (next.focusSignal !== previous.focusSignal && (next.workerActivity || next.sessionJobs || currentPermission(next.board.permissions))) {
       next = { ...next, focusSignal: previous.focusSignal };
     }
     if (changedOwner) {
@@ -2444,10 +2479,41 @@ export function App() {
   const jobsTrigger = useRef<HTMLButtonElement | null>(null);
   const jobsMounted = useRef(true);
   const pendingStops = useRef(new Set<string>());
+  const revokeJobCopy = useCallback(() => {
+    const review = ref.current.sessionJobs;
+    if (!review?.copy) return;
+    const sessionJobs = interruptJobCopy(review);
+    if (sessionJobs !== review) update((s) => ({ ...s, sessionJobs }));
+  }, [update]);
+  const jobCopy = state.sessionJobs?.copy;
+  useLayoutEffect(() => {
+    if (jobCopy?.phase !== 'ready') return;
+    const timer = window.setTimeout(() => {
+      if (ref.current.sessionJobs?.copy === jobCopy) revokeJobCopy();
+    }, Math.max(0, jobCopy.expires - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [jobCopy, revokeJobCopy]);
   useLayoutEffect(() => {
     jobsMounted.current = true;
-    return () => { jobsMounted.current = false; };
-  }, []);
+    // Listen across the whole mount. Focus may leave between dispatching
+    // the check and React committing its first busy state.
+    const outside = (event: FocusEvent) => {
+      const cur = ref.current;
+      if (cur.sessionJobs?.copy && !currentPermission(cur.board.permissions) && event.target instanceof Element &&
+          event.target !== document.body && !event.target.closest('.session-jobs')) revokeJobCopy();
+    };
+    window.addEventListener('pagehide', revokeJobCopy);
+    window.addEventListener('blur', revokeJobCopy);
+    document.addEventListener('visibilitychange', revokeJobCopy);
+    document.addEventListener('focusin', outside);
+    return () => {
+      jobsMounted.current = false;
+      window.removeEventListener('pagehide', revokeJobCopy);
+      window.removeEventListener('blur', revokeJobCopy);
+      document.removeEventListener('visibilitychange', revokeJobCopy);
+      document.removeEventListener('focusin', outside);
+    };
+  }, [revokeJobCopy]);
   const diagnosticsFocus = useRef<HTMLElement | null>(null);
   const usageFocus = useRef<HTMLButtonElement | null>(null);
   const scrollContentRef = useRef<HTMLDivElement>(null);
@@ -5396,6 +5462,7 @@ export function App() {
       cur.usageSession !== null ||
       cur.diagnostics !== null ||
       cur.artifactLibrary !== null ||
+      cur.workerActivity !== null ||
       cur.sessionJobs !== null ||
       cur.mcpPickerOpen ||
       cur.messageNavSession !== null ||
@@ -6088,6 +6155,7 @@ export function App() {
     if (event.type === 'permission_resolved') {
       const { request_id: id, decision } = event;
       if (permissionReplies.retired(id)) return;
+      if (decision === 'deny' && cur.sessionJobs?.copyPermission?.id === id) revokeJobCopy();
       permissionReplies.retire(id);
       automaticReplies.current.get(id)?.sender.clear();
       lastAllowed.current = currentPermission(cur.board.permissions)?.id === id && decision === 'allow'
@@ -9481,6 +9549,7 @@ export function App() {
       cur.usageSession !== null ||
       cur.diagnostics !== null ||
       cur.artifactLibrary !== null ||
+      cur.workerActivity !== null ||
       cur.sessionJobs !== null ||
       cur.phase !== 'ready' ||
       cur.setupReconfigure ||
@@ -10442,6 +10511,24 @@ export function App() {
     return historySwitchBlocked(cur);
   }
 
+  function openWorkerActivity(anchor: HTMLElement) {
+    const cur = ref.current;
+    if (!activeWorkers || cur.workerActivity || workerReviewBlocked(cur) ||
+        !sameWorkerOwner(activeWorkers, activeWorkerOwner(cur))) return;
+    update((s) => ({ ...s, workerActivity: { owner: activeWorkers, anchor, revision: 0 },
+      sessionMenu: null, projectMenuAnchor: null, worktreeMenuAnchor: null }));
+  }
+
+  function closeWorkerActivity() {
+    const activity = state.workerActivity;
+    if (!activity || ref.current.workerActivity !== activity) return;
+    update((s) => ({ ...s, workerActivity: null }));
+    deferShellFocus(activity.anchor, () => {
+      if (!sameWorkerOwner(activity.owner, activeWorkerOwner(ref.current)) || !canUseWorkbenchOverlay()) return;
+      focusHeaderAction(activity.anchor, document.querySelector('.worker-activity-trigger'));
+    });
+  }
+
   function browseWorkers(anchor?: HTMLElement) {
     const cur = ref.current;
     if (cur.composerOwner !== state.composerOwner || workerNavigationBlocked(cur) ||
@@ -11072,6 +11159,7 @@ export function App() {
       !cur.usageSession &&
       !cur.diagnostics &&
       !cur.artifactLibrary &&
+      !cur.workerActivity &&
       !cur.sessionJobs &&
       cur.fast?.status !== 'confirming' &&
       !cur.setupReconfigure &&
@@ -11174,6 +11262,17 @@ export function App() {
     }
   }
 
+  async function runJobCopy(review: SessionJobsReview) {
+    if (ref.current.sessionJobs !== review || !jobsMounted.current) return;
+    // Invoke the clipboard in the same stack as the final gesture. Neither
+    // a read response nor a permission event ever initiates a write.
+    const next = review.copy?.phase === 'writing' ? await writeJobCopy(review) : await checkJobCopy(review);
+    const current = ref.current.sessionJobs;
+    if (!jobsMounted.current || !current || current.copy !== review.copy) return;
+    update((s) => ({ ...s, sessionJobs: next.copy?.phase === 'ready'
+      ? { ...next, copyPermission: current.copyPermission } : next }));
+  }
+
   function openSessionJobs(anchor: HTMLElement | null) {
     const cur = ref.current;
     const owner = jobsTarget(state);
@@ -11189,8 +11288,20 @@ export function App() {
     const review = state.sessionJobs;
     const cur = ref.current;
     if (!review || cur.sessionJobs !== review || jobsBlocked(cur)) return;
+    if (action.type === 'copy' || action.type === 'copy-now') {
+      const dialog = document.querySelector('.session-jobs[aria-modal="true"]');
+      if (!jobsMounted.current || !sameJobsOwner(review.owner, jobsTarget(cur)) || getContextMenuRequest() ||
+          document.visibilityState !== 'visible' || !document.hasFocus() || !dialog ||
+          (document.activeElement !== document.body && !dialog.contains(document.activeElement))) {
+        revokeJobCopy();
+        return;
+      }
+    }
     const next = chooseJobAction(review, action);
-    if (!next) return;
+    if (!next) {
+      if (action.type === 'copy-now') revokeJobCopy();
+      return;
+    }
     if ((action.type === 'stop' || action.type === 'confirm') && pendingStops.current.has(action.row.notification_id)) {
       update((s) => ({ ...s, sessionJobs: {
         owner: review.owner, rows: [], notice: 'A stop is already pending. Refresh to check the job.',
@@ -11199,6 +11310,7 @@ export function App() {
     }
     update((s) => ({ ...s, sessionJobs: next }));
     if (next.pending) void runJobsRequest(next);
+    else if (next.copy) void runJobCopy(next);
   }
 
   function closeSessionJobs() {
@@ -12568,6 +12680,7 @@ export function App() {
       }
     }
 
+    if (decision === 'deny' && origin.sessionJobs?.copyPermission === request) revokeJobCopy();
     const result = await permissionReplies.submit(request,
       () => replyPermission(request.id, decision), () => checkPermissionPending(request.id));
     if (result === 'discarded' || mount !== replyMount.current) return { ok: false };
@@ -13765,7 +13878,7 @@ export function App() {
     }
 
     if (cur.secretReview || cur.pinFolderDialog || cur.snoozeDialog || cur.tabSectionDialog ||
-        cur.workspaceAccessDialog || cur.usageSession || cur.diagnostics || cur.artifactLibrary || cur.sessionJobs ||
+        cur.workspaceAccessDialog || cur.usageSession || cur.diagnostics || cur.artifactLibrary || cur.sessionJobs || cur.workerActivity ||
         cur.fast?.status === 'confirming') {
       if (mod && !['a', 'c'].includes(key)) event.preventDefault();
       return;
@@ -15044,6 +15157,8 @@ export function App() {
     board.workspacePath, board.activeSessionId, board.activeSession, board.sessions, board.runningSessionIds,
     board.runningSessionId, board.busy, state.sessionUi, state.pendingDelete,
   ]);
+  const activeWorkers = activeWorkerOwner(state);
+  const workersUnavailable = !activeWorkers || workerReviewBlocked(state);
   const workerBlocked = family.rows.length ? workerNavigationBlocked(state) : undefined;
   const onEnableEditing = useCallback(() => {
     void handleEnableEditing(board.activeSessionId, board.workspacePath);
@@ -15570,6 +15685,7 @@ export function App() {
     state.usageSession !== null ||
     state.diagnostics !== null ||
     state.artifactLibrary !== null ||
+    state.workerActivity !== null ||
     state.sessionJobs !== null ||
     showMcpPicker ||
     messageNavOpen ||
@@ -16605,6 +16721,10 @@ export function App() {
     navigation.push({ id: 'commands', label: 'Command palette', icon: Search, shortcut: shortcuts.palette,
       onSelect: () => openPalette('all', anchor) });
     const chat: ContextMenuItem[] = [];
+    if (activeWorkers) {
+      chat.push({ id: 'worker-activity', label: 'Active workers', icon: Activity,
+        enabled: !workersUnavailable, onSelect: () => openWorkerActivity(anchor) });
+    }
     if (family.rows.length) {
       chat.push({ id: 'workers', label: 'Browse workers', icon: GitBranch, shortcut: shortcuts.workerSessions,
         enabled: !workerBlocked, onSelect: () => browseWorkers(anchor) });
@@ -16724,7 +16844,14 @@ export function App() {
         )}
       </nav>
       <div className="session-panel-controls">
-        {runBadge !== null && (
+        {runBadge !== null && (activeWorkers ? (
+          <button type="button" className="session-status session-status-info worker-activity-trigger"
+            aria-label="Running, show active workers" title="Show active workers" aria-haspopup="dialog"
+            disabled={workersUnavailable} onClick={(event) => openWorkerActivity(event.currentTarget)}>
+            <Loader2 size={11} className="spin" aria-hidden="true" />{runBadge.label}
+            <ChevronDown size={12} aria-hidden="true" />
+          </button>
+        ) : (
           <span
             className={`session-status session-status-${runBadge.tone}`}
             title={statusText || undefined}
@@ -16732,7 +16859,7 @@ export function App() {
             {runBadge.spinning && <Loader2 size={11} className="spin" aria-hidden="true" />}
             {runBadge.label}
           </span>
-        )}
+        ))}
         {board.mode === 'explore' && (
           <Badge tone="info" title="Subagent sessions run read-only in Explore mode">
             Explore
@@ -18217,6 +18344,12 @@ export function App() {
           onClose={closeDiagnostics}
         />
       )}
+      {state.workerActivity && (
+        <WorkerActivityDialog key={state.workerActivity.revision}
+          owner={state.workerActivity.owner} syncing={state.resyncing}
+          current={() => ref.current.workerActivity === state.workerActivity && !ref.current.resyncing}
+          onClose={closeWorkerActivity} />
+      )}
       {state.sessionJobs && !permissionRequest && (
         <SessionJobsDialog review={state.sessionJobs} onClose={closeSessionJobs} onChoose={chooseSessionJob} />
       )}
@@ -18346,6 +18479,7 @@ export function App() {
 
       <ContextMenuHost
         onOpen={() => {
+          revokeJobCopy();
           // Single global menu: a generic right-click closes the App-owned
           // session/project menus (the SessionMenu pointer menu is App-owned
           // and already exclusive with the host through hideContextMenu()).

@@ -2312,7 +2312,16 @@ impl AgentRunner {
         let Some((provider, model)) = self.title_provider() else {
             return Ok(None);
         };
-        Ok(title::request_title(provider, &model, &prompt, id, self.config.title_timeout).await)
+        Ok(title::request_title(
+            provider,
+            &model,
+            &prompt,
+            id,
+            self.config.title_timeout,
+            self.config.store.as_ref(),
+            &self.config.events,
+        )
+        .await)
     }
 
     /// Title at most once after a completed turn. Skip named sessions and

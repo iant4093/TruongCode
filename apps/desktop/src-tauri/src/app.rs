@@ -98,6 +98,7 @@ mod reload;
 pub use draft_picks::DraftSelection;
 mod move_review;
 mod session_control;
+pub(crate) mod workers;
 mod worktree_removal;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -535,6 +536,7 @@ impl DesktopOptions {
 
 /// Mutable state guarded by one short-lived Tokio mutex.
 struct Inner {
+    worker_review: Option<workers::Review>,
     move_slot: move_review::MoveSlot,
     draft_effort: Option<draft_picks::DraftEffort>,
     runtime: Option<Arc<Runtime>>,
@@ -620,6 +622,7 @@ struct Inner {
 impl Inner {
     fn new(mode: AgentMode) -> Self {
         Self {
+            worker_review: None,
             move_slot: move_review::MoveSlot::default(),
             draft_effort: None,
             runtime: None,
@@ -655,6 +658,14 @@ impl Inner {
     /// the per-session registry and the displayed session. Call after any
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
+        // A different display or finished turn revokes every worker ticket.
+        if self
+            .worker_review
+            .as_ref()
+            .is_some_and(|review| !review.owns(self))
+        {
+            self.worker_review = None;
+        }
         let displayed = self.session.as_ref().map(|session| session.id);
         let displayed_pending = displayed.is_some_and(|id| self.pending_turns.contains(&id));
         let displayed_running = displayed.is_some_and(|id| self.running.contains_key(&id));

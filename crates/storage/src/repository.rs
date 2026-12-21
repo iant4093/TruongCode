@@ -188,6 +188,7 @@ impl SqliteRepository {
         crate::session_agents::ensure_table(&connection)?;
         crate::session_effort::ensure_table(&connection)?;
         crate::archive::ensure_table(&connection)?;
+        crate::auxiliary::ensure_table(&connection)?;
         crate::closed_windows::ensure_table(&connection)?;
         chat_window::revision::ensure_table(&connection)?;
         crate::fork_origin::ensure_table(&connection)?;
@@ -1308,6 +1309,17 @@ impl SqliteRepository {
 /// are unchanged — and maps every [`StorageError`] into
 /// [`AgentError::Storage`] with the original diagnostic preserved.
 impl MessageStore for SqliteRepository {
+    fn record_auxiliary_usage(
+        &self,
+        row: &opencode_core::agent::AuxiliaryUsage,
+    ) -> Result<(), AgentError> {
+        let connection = self
+            .lock()
+            .map_err(|error| AgentError::Storage(error.to_string()))?;
+        crate::auxiliary::record(&connection, row)
+            .map_err(|error| AgentError::Storage(error.to_string()))
+    }
+
     fn load_messages(&self, session_id: Uuid) -> Result<Vec<Message>, AgentError> {
         SqliteRepository::load_messages(self, session_id)
             .map_err(|error| AgentError::Storage(error.to_string()))

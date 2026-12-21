@@ -339,3 +339,56 @@ async fn git_diff_worktree_skips_remote_metadata_when_branch_discovery_is_denied
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn git_diff_both_scopes_reopen_with_saved_split_and_tree_defaults() {
+    use crate::tui::display::{DiffLayout, Setting};
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    init(&f, &f.read_workspace_file("opencode.toml"));
+    git(&f, &["checkout", "-qb", "feature"]);
+    f.write_workspace_file("tracked.txt", "edited on disk\n");
+    let mut host = test_host(&f).await;
+    for (query, setting) in [
+        ("diff layout", Setting::DiffLayout),
+        ("diff files", Setting::DiffTree),
+    ] {
+        submit_draft(&mut host, &format!("/settings {query}")).await;
+        assert!(
+            matches!(&host.state.overlay,Overlay::Settings(menu) if menu.choice()==Some(setting))
+        );
+        assert!(fork_picker::draw(&mut host, 102, 28).contains(setting.label()));
+        super::display::press(&mut host, KeyCode::Left).await;
+        super::display::press(&mut host, KeyCode::Esc).await;
+        super::display::press(&mut host, KeyCode::Esc).await;
+    }
+    let path = f.paths.data_dir.join("tui-view.json");
+    let saved = std::fs::read(&path).unwrap();
+    drop(host);
+    let mut host = test_host(&f).await;
+    assert_eq!(host.state.view.diff_layout, DiffLayout::Split);
+    assert!(!host.state.view.diff_tree);
+    for scope in ["/diff worktree", "/diff branch"] {
+        open(&mut host, scope).await;
+        let wide = fork_picker::draw(&mut host, 144, 30);
+        assert!(
+            wide.contains("Split · before / after") && !wide.contains("›[ ] tracked.txt"),
+            "{wide}"
+        );
+        assert!(!panel(&host).tree);
+        let narrow = fork_picker::draw(&mut host, 46, 14);
+        assert!(narrow.contains("Unified · narrow"));
+        assert!(fork_picker::draw(&mut host, 84, 22).contains("Split · before / after"));
+        super::display::press(&mut host, KeyCode::Char('b')).await;
+        super::display::press(&mut host, KeyCode::Char('v')).await;
+        let toggled = fork_picker::draw(&mut host, 144, 30);
+        assert!(
+            toggled.contains("Unified") && toggled.contains("›[ ] tracked.txt"),
+            "{toggled}"
+        );
+        super::display::press(&mut host, KeyCode::Esc).await;
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

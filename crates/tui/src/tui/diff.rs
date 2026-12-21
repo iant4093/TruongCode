@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use super::{AppState, Effect, NoticeKind, Overlay};
 use crate::tui::{
     completions::{BuiltinCommand, SlashCommandKind},
-    display::Setting,
+    display::{DiffLayout, Setting},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use opencode_storage::review::ReviewSource;
@@ -102,7 +102,7 @@ pub struct Menu {
     pub(in crate::tui) selected: usize,
     pub(in crate::tui) cursor: usize,
     pub(in crate::tui) offset: usize,
-    pub(in crate::tui) split: bool,
+    pub(in crate::tui) layout: DiffLayout,
     pub(in crate::tui) tree: bool,
     pub(in crate::tui) help: bool,
     pub(in crate::tui) page: usize,
@@ -223,7 +223,15 @@ impl Menu {
                         file.reviewed = !file.reviewed;
                     }
                 }
-                Char('v') if press => self.split = !self.split,
+                Char('v') if press => {
+                    // Auto follows resize until the user chooses a layout
+                    // for this review. Toggle from the visible columns.
+                    self.layout = match self.layout {
+                        DiffLayout::Auto if self.side_by_side => DiffLayout::Unified,
+                        DiffLayout::Split => DiffLayout::Unified,
+                        _ => DiffLayout::Split,
+                    };
+                }
                 Char('b') if press => self.tree = !self.tree,
                 _ => {}
             }
@@ -329,8 +337,8 @@ impl AppState {
             selected: 0,
             cursor: 0,
             offset: 0,
-            split: false,
-            tree: true,
+            layout: self.view.diff_layout,
+            tree: self.view.diff_tree,
             side_by_side: false,
             page: 0,
             first_g: false,

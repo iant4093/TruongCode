@@ -7351,7 +7351,8 @@ html[data-resolved-scheme='light'] .move-target-glyph {
   overflow: hidden;
 }
 
-.jobs-reader-head { padding: 11px 14px; border-bottom: 1px solid var(--border-subtle); }
+.jobs-reader-head { padding: 7px 14px; border-bottom: 1px solid var(--border-subtle); }
+.jobs-reader-head .jobs-copy { margin-left: auto; flex-shrink: 0; }
 .jobs-reader-head code { color: var(--text-primary); font-size: 12px; }
 
 .session-jobs .jobs-output {
@@ -29255,4 +29256,67 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
 
 @media (max-width: 580px) {
   .chat-window-latest span { display: none; }
+}
+
+/* The running badge doubles as the activity trigger. The narrow header
+   already folds this slot into More workspace actions. */
+.worker-activity-trigger {
+  min-height: 28px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  padding-inline: 5px;
+  background: transparent;
+}
+.worker-activity-trigger:is(:hover, :focus-visible):enabled {
+  background: var(--surface-input);
+  color: var(--text-primary);
+}
+.confirm-dialog.worker-activity {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  max-height: calc(100dvh - 32px);
+  overflow: hidden;
+}
+.worker-activity-head, .worker-activity-list li, .worker-activity-confirm > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.worker-activity-head {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.worker-activity-head h3 {
+  margin: 0 auto 0 0;
+  font-size: 14px;
+}
+.worker-activity-list, .worker-activity-confirm {
+  overflow: auto;
+  min-height: 0;
+  margin: 0;
+  padding: 8px 14px;
+}
+.worker-activity-list li { justify-content: space-between; padding: 6px 0; }
+.worker-activity-list li + li { border-top: 1px solid var(--border-subtle); }
+.worker-activity-list li > div { min-width: 0; }
+.worker-activity-list button { flex-shrink: 0; }
+.worker-activity code {
+  display: block;
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.worker-activity > p {
+  margin: 0;
+  padding: 12px 14px;
+  font-size: 12px;
+}
+.worker-activity-list + p { border-top: 1px solid var(--border); }
+.worker-activity-confirm p { margin: 6px 0; }
+.worker-activity-confirm p[role="alert"] { font-weight: 600; color: var(--text-primary); }
+.worker-activity-confirm > div {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  padding: 6px 0;
 }

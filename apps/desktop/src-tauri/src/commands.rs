@@ -184,6 +184,37 @@ pub async fn background_session_shells(
         .await
 }
 
+/// Direct live children of the exact displayed primary. No transcript data.
+#[tauri::command]
+pub(crate) async fn list_session_workers(
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::workers::Target,
+) -> Result<crate::app::workers::Activity, String> {
+    state.list_session_workers(target).await
+}
+
+#[tauri::command]
+pub(crate) async fn stop_session_worker(
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::workers::Target,
+    review_id: uuid::Uuid,
+    id: uuid::Uuid,
+    ticket: uuid::Uuid,
+) -> Result<bool, String> {
+    state
+        .stop_session_worker(target, review_id, id, ticket)
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn dismiss_session_workers(
+    state: State<'_, Arc<AppRuntime>>,
+    review_id: uuid::Uuid,
+) -> Result<(), String> {
+    state.dismiss_session_workers(review_id).await;
+    Ok(())
+}
+
 /// Read-only identities and timings for shells owned by the displayed primary.
 #[tauri::command]
 pub(crate) async fn list_session_jobs(

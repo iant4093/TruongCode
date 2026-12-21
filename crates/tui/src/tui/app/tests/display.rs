@@ -1,7 +1,7 @@
 use super::*;
 use crate::tui::display::Setting;
 
-async fn press(host: &mut Host, code: KeyCode) {
+pub(super) async fn press(host: &mut Host, code: KeyCode) {
     host.handle_terminal_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
         .await;
 }
@@ -69,32 +69,49 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
+        Overlay::Transcript { selected: 23 }
+    ));
+    assert_eq!(Setting::ALL[23], Setting::Colors);
+    press(&mut host, KeyCode::Up).await;
+    assert!(matches!(
+        host.state.overlay,
+        Overlay::Transcript { selected: 22 }
+    ));
+    assert_eq!(Setting::ALL[22], Setting::TurnSummary);
+    press(&mut host, KeyCode::Up).await;
+    assert!(matches!(
+        host.state.overlay,
         Overlay::Transcript { selected: 21 }
     ));
-    assert_eq!(Setting::ALL[21], Setting::Colors);
-    press(&mut host, KeyCode::Up).await;
-    assert!(matches!(
-        host.state.overlay,
-        Overlay::Transcript { selected: 20 }
-    ));
-    assert_eq!(Setting::ALL[20], Setting::TurnSummary);
-    press(&mut host, KeyCode::Up).await;
-    assert!(matches!(
-        host.state.overlay,
-        Overlay::Transcript { selected: 19 }
-    ));
-    assert_eq!(Setting::ALL[19], Setting::Sidebar);
+    assert_eq!(Setting::ALL[21], Setting::Sidebar);
+    for (key, index, expected, label) in [
+        (KeyCode::Up, 20, Setting::DiffTree, "Diff file tree"),
+        (KeyCode::Up, 19, Setting::DiffLayout, "Diff layout"),
+        (KeyCode::Up, 18, Setting::PasteSummary, "Paste summary"),
+        (KeyCode::Down, 19, Setting::DiffLayout, "Diff layout"),
+        (KeyCode::Down, 20, Setting::DiffTree, "Diff file tree"),
+        (KeyCode::Down, 21, Setting::Sidebar, "Session sidebar"),
+    ] {
+        press(&mut host, key).await;
+        let Overlay::Transcript { selected } = host.state.overlay else {
+            panic!("display settings closed");
+        };
+        assert_eq!(selected, index);
+        assert_eq!(Setting::ALL[selected], expected);
+        assert_eq!(Setting::ALL[selected].label(), label);
+        assert!(rendered_screen(&host.state).contains(label));
+    }
     press(&mut host, KeyCode::Down).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 20 }
+        Overlay::Transcript { selected: 22 }
     ));
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 21 }
+        Overlay::Transcript { selected: 23 }
     ));
-    assert_eq!(Setting::ALL[21], Setting::Colors);
+    assert_eq!(Setting::ALL[23], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -160,6 +177,8 @@ async fn palette_finds_display_toggles_without_editing_or_sending_drafts() {
         Setting::Title,
         Setting::FileContext,
         Setting::PasteSummary,
+        Setting::DiffLayout,
+        Setting::DiffTree,
         Setting::TurnSummary,
         Setting::Colors,
         Setting::Sidebar,

@@ -54,6 +54,8 @@ fn old_preference_files_gain_defaults_and_invalid_numeric_values_are_rejected() 
         r#"{"scrollbar":true,"leader_ms":0}"#,
         r#"{"scrollbar":true,"leader_ms":555}"#,
         r#"{"scrollbar":true,"prompt":"must not load"}"#,
+        r#"{"scrollbar":true,"diff_layout":"columns"}"#,
+        r#"{"scrollbar":true,"diff_tree":"on"}"#,
     ] {
         std::fs::write(&path, bad).unwrap();
         assert_eq!(TranscriptDisplay::load(dir.path()), defaults);
@@ -333,5 +335,47 @@ fn display_preferences_reject_symlinked_data_and_lock_files() {
         assert_eq!(TranscriptDisplay::load(dir.path()), defaults);
         assert!(defaults.save(dir.path(), None).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+}
+
+#[test]
+fn diff_defaults_merge_disjoint_updates_without_losing_resets_or_unknown_data() {
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path();
+    let path = dir.join(SETTINGS);
+    std::fs::write(&path, r#"{"animations":false,"diff_wrap":"column"}"#).unwrap();
+    let old = TranscriptDisplay::load(dir);
+    assert_eq!(old.diff_layout, DiffLayout::Unified);
+    assert!(old.diff_tree);
+    let mut first = old;
+    let mut second = old;
+    first.change(Setting::DiffLayout, false);
+    assert_eq!(first.diff_layout, DiffLayout::Auto);
+    first.save(dir, Some(old)).unwrap();
+    second.change(Setting::DiffTree, false);
+    second.save(dir, Some(old)).unwrap();
+    let both = TranscriptDisplay::load(dir);
+    assert_eq!(
+        both,
+        TranscriptDisplay {
+            diff_tree: false,
+            ..first
+        }
+    );
+    let lock = StoreLock::acquire(&dir.join(LOCK)).unwrap();
+    assert!(old.save(dir, Some(first)).is_err());
+    assert_eq!(TranscriptDisplay::load(dir), both);
+    drop(lock);
+    // Each terminal restores one default without knowing about the other.
+    old.save(dir, Some(first)).unwrap();
+    assert_eq!(TranscriptDisplay::load(dir), second);
+    old.save(dir, Some(second)).unwrap();
+    assert_eq!(TranscriptDisplay::load(dir), old);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("diff_layout") && !saved.contains("diff_tree"));
+    for bad in [r#"{"diff_layout":"future"}"#, r#"{"diff_tree":"hidden"}"#] {
+        std::fs::write(&path, bad).unwrap();
+        assert!(both.save(dir, Some(old)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
     }
 }

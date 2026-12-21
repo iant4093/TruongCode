@@ -8,7 +8,8 @@ use serde::Serialize;
 
 use super::{runtime, CliError, EXIT_SUCCESS};
 
-pub(crate) const DAY: i64 = 86_400_000;
+/// Milliseconds in a UTC calendar day.
+pub const DAY: i64 = 86_400_000;
 
 /// Select a time range, project scope and detail level for a usage report.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
@@ -28,7 +29,7 @@ pub struct StatsArgs {
     /// Include every workspace in the local database.
     #[arg(long)]
     all_projects: bool,
-    /// Show per-model token and step counts.
+    /// Show per-model token, step, title and compaction counts.
     #[arg(long)]
     models: bool,
     /// Show tool invocation counts.
@@ -64,8 +65,11 @@ fn start_of_year(year: i64) -> i64 {
     (days - 719_162) * DAY
 }
 
-/// Shared UTC calendar for CLI reports and the terminal's workspace view.
-pub(crate) fn window(days: Option<u32>, year: Option<u16>, all: bool, now: i64) -> (i64, i64) {
+/// UTC half-open interval for CLI, terminal and desktop usage reports.
+///
+/// Supply the current Unix time in milliseconds. Days include today.
+/// When no timeframe is selected, start at January 1 of the current year.
+pub fn window(days: Option<u32>, year: Option<u16>, all: bool, now: i64) -> (i64, i64) {
     let end = now.saturating_add(1);
     if all {
         return (0, end);
@@ -137,6 +141,13 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
         "User messages {} · Assistant messages {} · Steps {} · Tool calls {}",
         stats.user_messages, stats.assistant_messages, stats.usage.steps, stats.tool_calls
     )?;
+    if stats.usage.titles > 0 || stats.usage.compactions > 0 {
+        writeln!(
+            out,
+            "Additional requests in total · Titles {} · Compactions {}",
+            stats.usage.titles, stats.usage.compactions
+        )?;
+    }
     writeln!(
         out,
         "Tokens · {} input · {} output · {} cache read · {} cache write",
@@ -156,6 +167,13 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
         for model in stats.models.iter().take(limit) {
             let usage = &model.usage;
             write!(out, "  {} · {} steps", model.model_id, usage.steps)?;
+            if usage.titles > 0 || usage.compactions > 0 {
+                write!(
+                    out,
+                    " · Titles {} · Compactions {}",
+                    usage.titles, usage.compactions
+                )?;
+            }
             if args.models || args.full {
                 write!(
                     out,
@@ -189,6 +207,47 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auxiliary_counts_are_distinct_from_steps_in_cli_details_and_json() {
+        use crate::cli::{Cli, Command};
+        use clap::Parser;
+        use opencode_storage::stats::{ModelUsage, Usage};
+        let cli = Cli::try_parse_from(["tc", "stats", "--full"]).unwrap();
+        let Some(Command::Stats(args)) = cli.command else {
+            panic!("missing stats")
+        };
+        let usage = || Usage {
+            steps: 1,
+            compactions: 2,
+            titles: 3,
+            cost_usd: 0.8,
+            ..Usage::default()
+        };
+        let report = Report {
+            scope: "project",
+            from_ms: 0,
+            to_ms_exclusive: DAY,
+            stats: Stats {
+                usage: usage(),
+                models: vec![ModelUsage {
+                    model_id: "base".into(),
+                    cache_only_tokens: 0,
+                    usage: usage(),
+                }],
+                ..Stats::default()
+            },
+        };
+        let mut bytes = Vec::new();
+        render(&mut bytes, &args, &report).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(text.matches("Titles 3 · Compactions 2").count(), 2);
+        assert!(text.contains("Steps 1 · Tool calls 0"));
+        assert!(text.contains("Recorded cost · $0.800000"));
+        let value = serde_json::to_value(report).unwrap();
+        assert_eq!(value["usage"]["titles"], 3);
+        assert_eq!(value["models"][0]["compactions"], 2);
+    }
 
     #[test]
     fn utc_year_windows_account_for_century_and_leap_days() {

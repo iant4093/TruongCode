@@ -4,13 +4,24 @@ use super::{
     modal_block, truncate_display, Block, Clear, Frame, Line, Modifier, Paragraph, Rect, Span,
     Style, Theme,
 };
-use crate::tui::state::diff::{File, Kind, Menu, Row};
+use crate::tui::{
+    display::DiffLayout,
+    state::diff::{File, Kind, Menu, Row},
+};
 use opencode_storage::review::ReviewSource;
 
 fn layout(area: Rect, menu: &Menu) -> (bool, usize, usize) {
     let width = usize::from(area.width.saturating_sub(2));
-    let split = menu.split && width >= 82;
-    let sidebar = if menu.tree && width >= if split { 110 } else { 78 } {
+    // Auto keeps the requested file list at intermediate widths. An
+    // explicit split gives the code columns priority over that list.
+    const SPLIT: usize = 82;
+    const WITH_TREE: usize = 110;
+    let split = match menu.layout {
+        DiffLayout::Unified => false,
+        DiffLayout::Auto if menu.tree => width >= WITH_TREE,
+        DiffLayout::Auto | DiffLayout::Split => width >= SPLIT,
+    };
+    let sidebar = if menu.tree && width >= if split { WITH_TREE } else { 78 } {
         (width / 4).clamp(20, 30)
     } else {
         0
@@ -217,7 +228,7 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
         "[ ]               Previous / next hunk",
         "p n               Previous / next file · Alt+↑ / Alt+↓",
         "v                 Split or unified · narrow windows use unified",
-        "b                 File list where space allows",
+        "b                 File list · save defaults in /settings diff",
         "m                 Toggle reviewed for this change until close",
         "F7                Hide tool details and close",
         "? or Esc          Back to changes",
@@ -300,7 +311,7 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme) {
     }
     let mode = if split {
         "Split · before / after"
-    } else if menu.split {
+    } else if menu.layout == DiffLayout::Split {
         "Unified · narrow"
     } else {
         "Unified"

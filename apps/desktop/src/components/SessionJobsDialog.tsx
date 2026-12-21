@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef } from 'react';
-import { Activity, RefreshCw, Square, X } from 'lucide-react';
+import { Activity, Copy, RefreshCw, Square, X } from 'lucide-react';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { formatDuration } from '../lib/format';
 import { canStopJob, jobStatus, type JobsAction, type SessionJobsReview } from '../lib/sessionJobs';
@@ -15,24 +15,29 @@ interface Props {
 /** Rendering, focus changes, and returning from a permission prompt never
  * issue native commands. A job row is the user's explicit output request. */
 export function SessionJobsDialog({ review, onChoose, onClose }: Props) {
-  const { rows, pending, output, confirming, error, notice } = review;
+  const { rows, pending, output, confirming, error, notice, copy } = review;
+  const authorizing = copy?.phase === 'checking' || copy?.phase === 'ready';
+  const writing = copy?.phase === 'writing';
+  const canCopy = !!output?.lines.join('\n') && !confirming && !authorizing && !writing;
   const chosen = output?.job ?? (pending && pending.type !== 'list' ? pending.row : undefined);
   const panel = useRef<HTMLDivElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const stop = useRef<HTMLButtonElement>(null);
   const keep = useRef<HTMLButtonElement>(null);
-  const held = useRef(false);
+  const copyButton = useRef<HTMLButtonElement>(null);
+  const held = useRef<'stop' | 'copy' | null>(null);
   const tail = useRef<HTMLPreElement>(null);
   const followTail = useRef(true);
-  const cancel = () => confirming ? onChoose({ type: 'cancel' }) : onClose();
+  const cancel = () => confirming || authorizing ? onChoose({ type: 'cancel' }) : onClose();
 
   useDialogKeyboard(panel, { blocked: () => getContextMenuRequest() !== null, onCancel: cancel });
   useLayoutEffect(() => {
-    if (confirming) keep.current?.focus();
-    else if (held.current && stop.current) stop.current.focus();
+    if (confirming || authorizing) keep.current?.focus();
+    else if (held.current === 'stop' && stop.current) stop.current.focus();
+    else if (held.current === 'copy' && canCopy) copyButton.current?.focus();
     else if (!panel.current?.contains(document.activeElement)) close.current?.focus({ preventScroll: true });
-    held.current = !!confirming;
-  }, [review, confirming]);
+    held.current = confirming ? 'stop' : authorizing || writing ? 'copy' : null;
+  }, [review, confirming, authorizing, writing, canCopy]);
 
   // Start at the newest line. A wrapped confirmation footer changes the
   // reader height in a narrow window. Keep the tail pinned unless the user
@@ -50,7 +55,7 @@ export function SessionJobsDialog({ review, onChoose, onClose }: Props) {
   }, [output]);
   useLayoutEffect(() => {
     if (tail.current && followTail.current) tail.current.scrollTop = tail.current.scrollHeight;
-  }, [confirming]);
+  }, [confirming, copy]);
 
   const loading = pending?.type === 'list' ? 'Loading jobs…'
     : pending?.type === 'read' ? 'Reading output…' : 'Requesting stop…';
@@ -60,6 +65,12 @@ export function SessionJobsDialog({ review, onChoose, onClose }: Props) {
     <div className="panel confirm-dialog session-jobs" role="dialog" aria-modal="true"
       aria-labelledby="jobs-title" ref={panel} tabIndex={-1}
       onKeyDown={(e) => {
+        if (e.key === 'o' && output && canCopy && !e.repeat && !e.defaultPrevented && !e.ctrlKey && !e.altKey &&
+            !e.shiftKey && !e.metaKey && !e.nativeEvent.isComposing && e.keyCode !== 229 && !getContextMenuRequest()) {
+          e.preventDefault();
+          e.stopPropagation();
+          onChoose({ type: 'copy', row: output.job });
+        }
         if (e.repeat && (e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLButtonElement) {
           e.preventDefault();
         }
@@ -68,7 +79,7 @@ export function SessionJobsDialog({ review, onChoose, onClose }: Props) {
         <Activity size={17} aria-hidden="true" />
         <h3 id="jobs-title">Background jobs</h3>
         <button type="button" className="icon-button" aria-label="Refresh jobs" title="Refresh jobs"
-          disabled={!!confirming || (!!pending && pending.type !== 'read')}
+          disabled={!!confirming || writing || (!!pending && pending.type !== 'read')}
           onClick={(e) => { if (e.detail < 2) onChoose({ type: 'list' }); }}>
           <RefreshCw size={15} aria-hidden="true" />
         </button>
@@ -98,7 +109,7 @@ export function SessionJobsDialog({ review, onChoose, onClose }: Props) {
             {rows.map((row) => (
               <button key={row.notification_id} type="button" className="jobs-row"
                 aria-pressed={row === chosen} aria-label={'Read output for ' + row.id + ', ' + jobStatus(row)}
-                disabled={!!pending || !!confirming}
+                disabled={!!pending || !!confirming || writing}
                 onClick={(e) => { if (e.detail < 2) onChoose({ type: 'read', row }); }}>
                 <code className="mono">{row.id}</code>
                 <span className="jobs-meta">
@@ -119,6 +130,11 @@ export function SessionJobsDialog({ review, onChoose, onClose }: Props) {
               <div className="jobs-reader-head">
                 <code className="mono">{output.job.id}</code>
                 <span>{jobStatus(output.job)} · {formatDuration(output.job.elapsed_ms)}</span>
+                <button type="button" ref={copyButton} disabled={!canCopy} aria-keyshortcuts="O"
+                  className="icon-button jobs-copy" aria-label="Copy output" title="Check access and copy output (O)"
+                  onClick={(e) => { if (e.detail < 2) onChoose({ type: 'copy', row: output.job }); }}>
+                  <Copy size={14} aria-hidden="true" />
+                </button>
               </div>
               <pre ref={tail} className="jobs-output mono" tabIndex={confirming ? -1 : 0} dir="ltr"
                 onScroll={({ currentTarget }) => {
@@ -143,10 +159,25 @@ export function SessionJobsDialog({ review, onChoose, onClose }: Props) {
           }}>Stop job</button>
           <button ref={keep} type="button" className="button" onClick={cancel}>Keep running</button>
         </footer>
+      ) : authorizing && output ? (
+        <footer className="jobs-footer" role="group" aria-labelledby="jobs-copy-label">
+          <span id="jobs-copy-label" role="status">
+            {copy.phase === 'checking' ? 'Checking output…' : output.clipped
+              ? 'Copy only the lines shown?' : 'Copy reviewed output?'}
+          </span>
+          {copy.phase === 'ready' && (
+            <button type="button" className="button" onClick={(event) => {
+              if (event.detail < 2) onChoose({ type: 'copy-now', row: output.job });
+            }}>Copy now</button>
+          )}
+          <button ref={keep} type="button" className="button" onClick={cancel}>Cancel</button>
+        </footer>
       ) : (
         <footer className="jobs-footer">
-          <span>{output?.clipped ? 'Some output is hidden or trimmed.' : 'Refresh to see changes.'}</span>
-          {output && <>
+          <span role="status">{writing ? 'Copying output…' : copy?.phase === 'failed' ? 'Couldn’t copy output.'
+            : copy?.phase === 'copied' ? 'Copied reviewed lines.'
+              : output?.clipped ? 'Some output is hidden or trimmed.' : 'Refresh to see changes.'}</span>
+          {output && !writing && <>
             <button type="button" className="button" onClick={(event) => {
               if (event.detail < 2) onChoose({ type: 'read', row: output.job });
             }}>Refresh output</button>

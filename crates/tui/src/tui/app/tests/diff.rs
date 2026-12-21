@@ -420,3 +420,64 @@ async fn session_diff_split_numbers_follow_each_side_and_pan_stops_on_a_whole_gr
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn session_diff_auto_resizes_without_moving_the_cursor_or_writing_transient_toggles() {
+    use crate::tui::display::{DiffLayout, Setting};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    submit_draft(&mut host, "/settings split diff").await;
+    assert!(
+        matches!(&host.state.overlay,Overlay::Settings(menu) if menu.choice()==Some(Setting::DiffLayout))
+    );
+    assert!(fork_picker::draw(&mut host, 102, 28).contains("Diff layout"));
+    super::display::press(&mut host, KeyCode::Right).await;
+    assert_eq!(host.state.view.diff_layout, DiffLayout::Auto);
+    super::display::press(&mut host, KeyCode::Esc).await;
+    super::display::press(&mut host, KeyCode::Esc).await;
+    let path = fixture.paths.data_dir.join("tui-view.json");
+    let saved = std::fs::read(&path).unwrap();
+    drop(host);
+    let mut host = test_host(&fixture).await;
+    assert_eq!(host.state.view.diff_layout, DiffLayout::Auto);
+    change(&mut host, "apply_patch", PATCH);
+    submit_draft(&mut host, "/diff").await;
+    key(&mut host, ']').await;
+    for (width, split, tree) in [
+        (112, true, true),
+        (111, false, true),
+        (80, false, true),
+        (79, false, false),
+        (42, false, false),
+        (150, true, true),
+    ] {
+        let text = fork_picker::draw(&mut host, width, 21);
+        assert_eq!(panel(&host).side_by_side, split, "{width}: {text}");
+        assert_eq!(text.contains("›[ ] café.rs"), tree, "{width}: {text}");
+        assert_eq!(panel(&host).cursor, 5);
+    }
+    key(&mut host, 'v').await;
+    assert!(screen(&mut host).contains("Unified"));
+    assert_eq!(panel(&host).layout, DiffLayout::Unified);
+    key(&mut host, 'b').await;
+    assert!(!screen(&mut host).contains("›[ ] café.rs"));
+    key(&mut host, 'q').await;
+    submit_draft(&mut host, "/diff").await;
+    let text = fork_picker::draw(&mut host, 100, 24);
+    assert!(text.contains("Unified") && text.contains("›[ ] café.rs"));
+    key(&mut host, 'b').await;
+    assert!(fork_picker::draw(&mut host, 84, 24).contains("Split · before / after"));
+    assert!(fork_picker::draw(&mut host, 83, 24).contains("Unified"));
+    key(&mut host, 'b').await;
+    assert!(fork_picker::draw(&mut host, 100, 24).contains("Unified"));
+    key(&mut host, 'v').await;
+    let text = fork_picker::draw(&mut host, 100, 24);
+    assert!(text.contains("Split · before / after") && !text.contains("›[ ] café.rs"));
+    assert_eq!(panel(&host).layout, DiffLayout::Split);
+    key(&mut host, 'q').await;
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert!(host.state.composer.history().is_empty());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

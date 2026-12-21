@@ -379,7 +379,16 @@ impl AgentRunner {
             Some(subagent) => (&subagent.provider, &subagent.model),
             None => (&config.provider, &config.model),
         };
-        summarize(provider, model, prefix, config.session_id, &config.cancel).await
+        summarize(
+            provider,
+            model,
+            prefix,
+            config.session_id,
+            &config.cancel,
+            config.store.as_ref(),
+            &config.events,
+        )
+        .await
     }
 
     /// Summarize and persist a compaction for `history`, appending the new
@@ -478,6 +487,8 @@ async fn summarize(
     view: &[Message],
     session_id: Uuid,
     cancel: &CancellationToken,
+    store: &dyn super::MessageStore,
+    events: &crate::EventBus,
 ) -> SummarizerStop {
     if let Some(message) = model.retirement_notice() {
         return SummarizerStop::Failed(message);
@@ -552,6 +563,14 @@ async fn summarize(
     };
     super::budget::fit_summary(&mut request, model);
 
+    let mut meter = super::auxiliary::Meter::new(
+        session_id,
+        super::AuxiliaryKind::Compaction,
+        model,
+        provider.as_ref(),
+        store,
+        events,
+    );
     let stream_result = tokio::select! {
         biased;
         _ = cancel.cancelled() => return SummarizerStop::Cancelled,
@@ -580,9 +599,7 @@ async fn summarize(
                     }
                     break;
                 },
-                // Reasoning deltas, tool calls and usage are not part of the
-                // summary text; a summarizer request offers no tools anyway.
-                Some(Ok(_)) => {}
+                Some(Ok(chunk)) => meter.observe(chunk),
                 Some(Err(error)) => {
                     return SummarizerStop::Failed(format!(
                         "compaction summarizer failed: {error}"

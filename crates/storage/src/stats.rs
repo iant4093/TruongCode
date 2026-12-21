@@ -16,11 +16,21 @@ use serde::Serialize;
 
 use crate::repository::StorageError;
 
-/// Durable per-step counters. Keep cache accounting separate: some providers
+fn zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Durable per-request counters. Keep cache accounting separate: some providers
 /// include cached reads in their reported input while others exclude them.
 #[derive(Default, Debug, Serialize)]
 pub struct Usage {
+    /// Conversation steps only. Tokens and cost include the additional
+    /// requests below, even if their generated text was unused.
     pub steps: u64,
+    #[serde(skip_serializing_if = "zero")]
+    pub titles: u64,
+    #[serde(skip_serializing_if = "zero")]
+    pub compactions: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -212,29 +222,50 @@ fn read(
     }
 
     scan.check()?;
-    // Only step_meta can include model usage. Tool results may carry
-    // multi-megabyte images, so count assistant calls, never scan results.
-    let mut query = tx.prepare(
-        &format!("SELECT json_extract(p.payload_json,'$.model_id') AS model,count(*),
-                sum(coalesce(json_extract(p.payload_json,'$.input_tokens'),0)),
-                sum(coalesce(json_extract(p.payload_json,'$.output_tokens'),0)),
-                sum(coalesce(json_extract(p.payload_json,'$.cache_read_tokens'),0)),
-                sum(coalesce(json_extract(p.payload_json,'$.cache_write_tokens'),0)),
-                total(json_extract(p.payload_json,'$.cost_usd')),
-                sum(CASE WHEN coalesce(json_extract(p.payload_json,'$.input_tokens'),0)=0
-                    THEN coalesce(json_extract(p.payload_json,'$.cache_read_tokens'),0)
-                       + coalesce(json_extract(p.payload_json,'$.cache_write_tokens'),0)
-                    ELSE 0 END)
-         FROM sessions s JOIN messages m ON s.id=m.session_id JOIN message_parts p ON p.message_id=m.id
-         WHERE (?1 IS NULL OR s.workspace_path=?1) AND m.created_at>=?2 AND m.created_at<?3
-         AND m.role='assistant' AND p.kind='step_meta' {original}
-         GROUP BY model ORDER BY count(*) DESC,model"))?;
+    // Old stores have no auxiliary table. This is a read-only report,
+    // including when invoked before the first normal launch after an upgrade.
+    let metered: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table'
+         AND name='session_auxiliary_usage')",
+        [],
+        |row| row.get(0),
+    )?;
+    let auxiliary = if metered {
+        "UNION ALL
+         SELECT a.model_id,a.kind,a.input_tokens,a.output_tokens,
+                a.cache_read_tokens,a.cache_write_tokens,a.cost_usd
+         FROM session_auxiliary_usage a JOIN sessions s ON s.id=a.session_id
+         WHERE (?1 IS NULL OR s.workspace_path=?1) AND a.created_at>=?2 AND a.created_at<?3"
+    } else {
+        ""
+    };
+    // Only assistant step metadata carries usage inside the transcript.
+    // Tool results can contain large attachments and untrusted metadata.
+    let mut query = tx.prepare(&format!(
+        "WITH requests(model,kind,input,output,reads,writes,cost) AS (
+             SELECT json_extract(p.payload_json,'$.model_id'),'step',
+                    coalesce(json_extract(p.payload_json,'$.input_tokens'),0),
+                    coalesce(json_extract(p.payload_json,'$.output_tokens'),0),
+                    coalesce(json_extract(p.payload_json,'$.cache_read_tokens'),0),
+                    coalesce(json_extract(p.payload_json,'$.cache_write_tokens'),0),
+                    json_extract(p.payload_json,'$.cost_usd')
+             FROM sessions s JOIN messages m ON s.id=m.session_id JOIN message_parts p ON p.message_id=m.id
+             WHERE (?1 IS NULL OR s.workspace_path=?1) AND m.created_at>=?2 AND m.created_at<?3
+             AND m.role='assistant' AND p.kind='step_meta' {original}
+             {auxiliary}
+         )
+         SELECT model,sum(kind='step'),sum(input),sum(output),sum(reads),sum(writes),total(cost),
+                sum(CASE WHEN input=0 THEN reads+writes ELSE 0 END),
+                sum(kind='title'),sum(kind='compaction')
+         FROM requests GROUP BY model ORDER BY count(*) DESC,model"))?;
     let rows = query.query_map(window, |row| {
         Ok(ModelUsage {
             model_id: identifier(row.get(0)?),
             cache_only_tokens: count(row, 7)?,
             usage: Usage {
                 steps: count(row, 1)?,
+                titles: count(row, 8)?,
+                compactions: count(row, 9)?,
                 input_tokens: count(row, 2)?,
                 output_tokens: count(row, 3)?,
                 cache_read_tokens: count(row, 4)?,
@@ -248,6 +279,8 @@ fn read(
         let model = row?;
         let usage = &mut stats.usage;
         usage.steps += model.usage.steps;
+        usage.titles += model.usage.titles;
+        usage.compactions += model.usage.compactions;
         usage.input_tokens += model.usage.input_tokens;
         usage.output_tokens += model.usage.output_tokens;
         usage.cache_read_tokens += model.usage.cache_read_tokens;
@@ -284,6 +317,143 @@ mod tests {
     use super::*;
     use crate::repository::{NewSession, SqliteRepository};
     use opencode_core::{Message, MessagePart, Role};
+
+    #[test]
+    fn auxiliary_requests_are_local_to_the_original_session_and_time_without_extra_steps() {
+        use opencode_core::agent::{AuxiliaryKind, AuxiliaryUsage, MessageStore};
+        use opencode_core::TokenUsage;
+        use uuid::Uuid;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stats.db");
+        let db = SqliteRepository::open(&path).unwrap();
+        let a = db
+            .create_session(&NewSession::new("/scope", "base"))
+            .unwrap();
+        let b = db
+            .create_session(&NewSession::new("/other", "base"))
+            .unwrap();
+        let original = Message::new(
+            a.id,
+            Role::Assistant,
+            vec![MessagePart::step_meta("base", 60, 5, 2, 1, 0.1)],
+            500,
+        );
+        db.append_message(&original).unwrap();
+        let previous = db.get_session(a.id).unwrap().unwrap().updated_at;
+        let mut row = AuxiliaryUsage {
+            id: Uuid::new_v4(),
+            session_id: a.id,
+            kind: AuxiliaryKind::Compaction,
+            model_id: "base".into(),
+            usage: TokenUsage {
+                input_tokens: 25,
+                output_tokens: 10,
+                cache_read_tokens: 2,
+                cache_write_tokens: 3,
+            },
+            cost_usd: 0.2,
+            created_at: 500,
+        };
+        db.record_auxiliary_usage(&row).unwrap();
+        db.record_auxiliary_usage(&row).unwrap();
+        row.id = Uuid::new_v4();
+        row.kind = AuxiliaryKind::Title;
+        row.model_id = "title-model".into();
+        row.usage.input_tokens = 0;
+        row.cost_usd = 0.05;
+        row.created_at = 599;
+        db.record_auxiliary_usage(&row).unwrap();
+        row.id = Uuid::new_v4();
+        row.created_at = 600;
+        db.record_auxiliary_usage(&row).unwrap();
+        row.id = Uuid::new_v4();
+        row.session_id = b.id;
+        row.created_at = 550;
+        db.record_auxiliary_usage(&row).unwrap();
+        row.id = Uuid::new_v4();
+        row.cost_usd = f64::INFINITY;
+        assert!(db.record_auxiliary_usage(&row).is_err());
+        assert_eq!(db.get_session(a.id).unwrap().unwrap().updated_at, previous);
+        assert_eq!(db.load_messages(a.id).unwrap(), vec![original]);
+        assert!(db.load_messages(b.id).unwrap().is_empty());
+        let report = StatsScan::default()
+            .read_workspace(&path, "/scope", 500, 600)
+            .unwrap();
+        assert_eq!(report.activity, [(0, 1)]);
+        assert_eq!(
+            (
+                report.user_messages,
+                report.assistant_messages,
+                report.tool_calls
+            ),
+            (0, 1, 0)
+        );
+        let usage = report.usage;
+        assert_eq!((usage.steps, usage.compactions, usage.titles), (1, 1, 1));
+        assert_eq!((usage.input_tokens, usage.output_tokens), (85, 25));
+        assert!((usage.cost_usd - 0.35).abs() < 1e-12);
+        assert_eq!(report.models.len(), 2);
+        assert_eq!(report.models[0].model_id, "base");
+        assert_eq!(report.models[0].usage.compactions, 1);
+        assert_eq!(report.models[1].usage.steps, 0);
+        assert_eq!(report.models[1].cache_only_tokens, 5);
+        let all = read_stats(&path, None, 500, 600).unwrap();
+        assert_eq!(all.usage.titles, 2);
+        let only = read_stats(&path, Some("/scope"), 600, 601).unwrap();
+        assert_eq!((only.usage.steps, only.usage.titles), (0, 1));
+        assert!(db.delete_session(b.id).unwrap());
+        row.cost_usd = 0.1;
+        db.record_auxiliary_usage(&row).unwrap();
+        let count: i64 = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM session_auxiliary_usage WHERE session_id=?1",
+                [b.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn auxiliary_accounting_does_not_require_migrating_old_databases_to_read_stats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("legacy.db");
+        let db = SqliteRepository::open(&path).unwrap();
+        let session = db
+            .create_session(&NewSession::new("/scope", "base"))
+            .unwrap();
+        db.append_message(&Message::new(
+            session.id,
+            Role::Assistant,
+            vec![MessagePart::step_meta("base", 30, 4, 0, 0, 0.25)],
+            23,
+        ))
+        .unwrap();
+        db.lock()
+            .unwrap()
+            .execute("DROP TABLE session_auxiliary_usage", [])
+            .unwrap();
+        drop(db);
+        let stats = read_stats(&path, None, 0, 50).unwrap();
+        assert_eq!(stats.usage.steps, 1);
+        assert_eq!(stats.usage.cost_usd, 0.25);
+        let json = serde_json::to_value(stats).unwrap();
+        assert!(json["usage"].get("titles").is_none());
+        assert!(json["usage"].get("compactions").is_none());
+        let connection =
+            Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name='session_auxiliary_usage'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 
     #[test]
     fn workspace_calendar_is_scoped_and_cancellation_does_not_touch_other_readers() {

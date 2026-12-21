@@ -1,0 +1,248 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
+import type { AgentEvent, WorkerActivity, WorkspaceSnapshot } from '../contract';
+import { checkedWorkerActivity, sameWorkerOwner, workerOwner } from '../lib/workerActivity';
+import { stateFromSnapshot } from '../lib/workbench';
+import { CHILD_SESSION_ID, MESSAGE_ID, NOW, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
+
+const host = vi.hoisted(() => ({ invoke: vi.fn(), event: null as null | ((event: { payload: AgentEvent }) => void) }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: host.invoke }));
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, fn: typeof host.event) => {
+    if (name === 'agent-event') host.event = fn;
+    return () => {};
+  },
+}));
+vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const chat = session();
+const target = {
+  chat: { session_id: chat.id, workspace: '/work/demo', agent: 'build', model: chat.model_id },
+  created_at: chat.created_at, model_id: chat.model_id, mode: chat.mode,
+};
+const ticket = 'c117d28c-9ee1-4422-82f1-bb32f4122084';
+const reviewId = 'a1c6e2fc-2634-4392-9c21-4b7015994186';
+const row = { id: CHILD_SESSION_ID, ticket, mode: 'explore' as const };
+const activity: WorkerActivity = {
+  review_id: reviewId, truncated: false, rows: [row, { id: SESSION_ID_2, mode: 'plan', ticket: null }],
+};
+const list = vi.fn();
+const stop = vi.fn();
+const scroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView');
+let root: Root;
+let container: HTMLElement;
+let active: WorkspaceSnapshot;
+const get = (selector: string) => container.querySelector<HTMLButtonElement>(selector)!;
+const trigger = () => get('.worker-activity-trigger');
+const dialog = () => get('.worker-activity');
+const choose = () => get('[data-worker-stop]');
+const confirm = () => get('.worker-activity-confirm .button-danger');
+const click = (element: HTMLElement) => act(async () => element.click());
+const key = (key: string, extra: KeyboardEventInit = {}) => act(async () => {
+  (document.activeElement ?? window).dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...extra }));
+});
+const emit = (payload: AgentEvent) => act(async () => host.event?.({ payload }));
+const mount = () => act(async () => root.render(createElement(App)));
+const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame', 'setInterval', 'clearInterval'] });
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  Object.defineProperty(Element.prototype, 'scrollIntoView', { value: vi.fn(), configurable: true });
+  localStorage.clear();
+  active = snapshot({ messages: [userMessage(MESSAGE_ID, 'Review this', NOW)],
+    busy: true, running_session_id: chat.id, running_session_ids: [chat.id] });
+  list.mockReset().mockResolvedValue(activity);
+  stop.mockReset().mockResolvedValue(true);
+  host.invoke.mockReset().mockImplementation(async (name: string, args: unknown) => {
+    switch (name) {
+      case 'bootstrap': return active;
+      case 'get_home_overview': return { workspace_path: active.workspace_path, sessions: [], projects: [] };
+      case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+      case 'list_projects': case 'list_empty_sessions': case 'pending_questions': case 'pending_secret_requests': return [];
+      case 'list_session_workers': return list(args);
+      case 'stop_session_worker': return stop(args);
+      case 'dismiss_session_workers': return;
+      default: throw new Error('Unexpected request ' + name);
+    }
+  });
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  if (scroll) Object.defineProperty(Element.prototype, 'scrollIntoView', scroll);
+  else Reflect.deleteProperty(Element.prototype, 'scrollIntoView');
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  expect(JSON.stringify(localStorage)).not.toContain(ticket);
+  expect(JSON.stringify(localStorage)).not.toContain(reviewId);
+  localStorage.clear();
+  expect(host.invoke.mock.calls.some(([name]) => [
+    'cancel_turn', 'stop_session_turn', 'send_prompt', 'steer_prompt', 'load_session', 'send_prompt_to_session',
+  ].includes(name))).toBe(false);
+});
+
+describe('Active worker review', () => {
+  it('only refreshes an open review, keeps confirmation fixed and restores keyboard focus', async () => {
+    await mount();
+    trigger().focus();
+    expect(list).not.toHaveBeenCalled();
+    await click(trigger());
+    expect(list.mock.calls).toEqual([[{ target }]]);
+    expect(trigger().closest('[inert]')).not.toBeNull();
+    expect(document.activeElement).toBe(get('[aria-label="Close active workers"]'));
+    expect(dialog().textContent).toContain(SESSION_ID_2);
+    expect(dialog().querySelectorAll('[data-worker-stop]')).toHaveLength(1);
+    expect(dialog().textContent).not.toContain(ticket);
+    await tick(5000);
+    expect(list).toHaveBeenCalledTimes(2);
+    await click(choose());
+    expect(document.activeElement?.textContent).toBe('Keep running');
+    await key('Tab');
+    expect(document.activeElement).toBe(confirm());
+    await key('Tab', { shiftKey: true });
+    expect(document.activeElement?.textContent).toBe('Keep running');
+    expect(dialog().textContent).toContain(row.id);
+    expect(dialog().textContent).not.toContain(SESSION_ID_2);
+    await tick(10_000);
+    await key('F5');
+    expect(list).toHaveBeenCalledTimes(2);
+    await key('Escape');
+    expect(document.activeElement).toBe(choose());
+    await key('F5');
+    expect(list).toHaveBeenCalledTimes(3);
+    await key('Escape');
+    await tick(10_000);
+    expect(dialog()).toBeNull();
+    expect(document.activeElement).toBe(trigger());
+    expect(stop).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(host.invoke).toHaveBeenCalledWith('dismiss_session_workers', { reviewId });
+  });
+
+  it('confirms explicitly and sends one stop for exactly the reviewed launch', async () => {
+    let resolve!: (ok: boolean) => void;
+    stop.mockReturnValueOnce(new Promise<boolean>((done) => { resolve = done; }));
+    await mount();
+    await click(trigger());
+    await click(choose());
+    await act(async () => { window.dispatchEvent(new Event('blur')); });
+    expect(confirm()).toBeNull();
+    await click(choose());
+    expect(stop).not.toHaveBeenCalled();
+    const yes = confirm();
+    await act(async () => { yes.click(); yes.click(); });
+    await tick(10_000);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(stop.mock.calls).toEqual([[{ target, id: row.id, ticket, reviewId }]]);
+    await act(async () => resolve(true));
+    expect(dialog().textContent).toContain('Stop requested');
+    expect(choose()).toBeNull();
+    list.mockResolvedValueOnce({ ...activity, rows: [] });
+    await tick(5000);
+    expect(dialog().textContent).toContain('No active workers');
+  });
+
+  it('retires the reviewed ticket when a decision takes priority', async () => {
+    await mount();
+    await click(trigger());
+    await click(choose());
+    const previous = confirm();
+    await emit({ type: 'permission_requested', request: { id: 'request', session_id: chat.id, action: 'edit', target: 'example' } });
+    expect(dialog()).toBeNull();
+    expect(get('.permission-dialog')).not.toBeNull();
+    await click(previous);
+    expect(stop).not.toHaveBeenCalled();
+    expect(host.invoke).toHaveBeenCalledWith('dismiss_session_workers', { reviewId });
+  });
+
+  it('drops a late response after dismissal without revoking the newer review', async () => {
+    let finish!: (value: WorkerActivity) => void;
+    list.mockReturnValueOnce(new Promise<WorkerActivity>((resolve) => { finish = resolve; }));
+    await mount();
+    await click(trigger());
+    await key('Escape');
+    await click(trigger());
+    const old = '11b5cd80-9967-40b4-a1dc-aa3199600510';
+    await act(async () => finish({ ...activity, review_id: old, rows: [] }));
+    expect(choose()).not.toBeNull();
+    expect(host.invoke).toHaveBeenCalledWith('dismiss_session_workers', { reviewId: old });
+    expect(host.invoke).not.toHaveBeenCalledWith('dismiss_session_workers', { reviewId });
+  });
+
+  it('keeps the sibling list open after a child finish and starts a fresh review', async () => {
+    active.sessions.push(session({ id: CHILD_SESSION_ID, parent_id: chat.id }));
+    await mount();
+    await click(trigger());
+    await click(choose());
+    const old = confirm();
+    list.mockResolvedValue({ ...activity, review_id: '8c54ba75-cbe6-43c3-92b7-f2299149ec22',
+      rows: activity.rows.slice(1) });
+    await emit({ type: 'turn_finished', session_id: CHILD_SESSION_ID, reason: 'completed', steps: 3 });
+    await tick(420);
+    expect(dialog()).not.toBeNull();
+    expect(confirm()).toBeNull();
+    expect(dialog().textContent).toContain(SESSION_ID_2);
+    expect(dialog().textContent).not.toContain(CHILD_SESSION_ID);
+    await click(old);
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('discards a confirmation immediately at turn end and ignores a stale click', async () => {
+    await mount();
+    await click(trigger());
+    await click(choose());
+    const old = confirm();
+    active = snapshot();
+    await emit({ type: 'turn_finished', session_id: chat.id, reason: 'completed', steps: 3 });
+    await tick(48);
+    expect(dialog()).toBeNull();
+    await click(old);
+    expect(stop).not.toHaveBeenCalled();
+    expect(trigger()).toBeNull();
+  });
+
+  it('fails closed on ambiguous rows, unexpected fields and unverified stop receipts', async () => {
+    for (const invalid of [
+      { ...activity, rows: [row, row] }, { ...activity, rows: [{ ...row, id: chat.id }] },
+      { ...activity, rows: [{ ...row, ticket: 'private' }] }, { ...activity, rows: [{ ...row, ticket: row.id }] },
+      { ...activity, truncated: 'no' }, { ...activity, rows: Array(129).fill(row) },
+    ]) expect(() => checkedWorkerActivity(target, invalid as WorkerActivity)).toThrow();
+    expect(() => checkedWorkerActivity({ ...target, mode: 'plan' }, activity)).toThrow();
+    list.mockResolvedValueOnce({ ...activity, rows: [{ ...row, title: 'private', output: 'private' }] });
+    stop.mockRejectedValueOnce(new Error('private service failure'));
+    await mount();
+    await click(trigger());
+    expect(dialog().textContent).not.toContain('private');
+    await click(choose());
+    await click(confirm());
+    expect(dialog().textContent).not.toContain('private');
+    expect(dialog().textContent).toContain('Could not verify');
+    expect(choose()).toBeNull();
+    await tick(10_000);
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it('binds activity to an exact primary, draft generation, tab, model, project and live stream', () => {
+    const board = stateFromSnapshot(active);
+    const owner = workerOwner(board, 1, 'tab')!;
+    expect(sameWorkerOwner(owner, workerOwner(board, 1, 'tab'))).toBe(true);
+    expect(sameWorkerOwner(owner, workerOwner(board, 2, 'tab'))).toBe(false);
+    expect(sameWorkerOwner(owner, workerOwner(board, 1, 'new-tab'))).toBe(false);
+    for (const change of [
+      { busy: false }, { cancelling: true }, { agent: 'custom' }, { modelId: 'other' },
+      { workspacePath: '/different' }, { streamingTurnId: 'next' }, { runningSessionIds: [SESSION_ID_2] },
+      { activeSession: { ...chat, parent_id: SESSION_ID_2 } }, { activeSession: { ...chat, created_at: 0 } },
+    ]) expect(sameWorkerOwner(owner, workerOwner({ ...board, ...change }, 1, 'tab'))).toBe(false);
+  });
+});

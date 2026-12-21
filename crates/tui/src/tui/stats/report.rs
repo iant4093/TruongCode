@@ -65,8 +65,16 @@ fn levels(activity: &[(i64, u64)]) -> Vec<(i64, usize)> {
 }
 
 fn model_line(display: &str, usage: &Usage) -> String {
+    let additional = if usage.titles > 0 || usage.compactions > 0 {
+        format!(
+            " · Titles {} · Compactions {}",
+            usage.titles, usage.compactions
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "{display} · {} steps · {} in · {} out · {} read · {} written · {}",
+        "{display} · {} steps{additional} · {} in · {} out · {} read · {} written · {}",
         usage.steps,
         usage.input_tokens,
         usage.output_tokens,
@@ -121,6 +129,8 @@ impl Labels {
                 models.push(model_line(&model.model_id, u));
             } else {
                 other.steps = other.steps.saturating_add(u.steps);
+                other.titles = other.titles.saturating_add(u.titles);
+                other.compactions = other.compactions.saturating_add(u.compactions);
                 other.input_tokens = other.input_tokens.saturating_add(u.input_tokens);
                 other.output_tokens = other.output_tokens.saturating_add(u.output_tokens);
                 other.cache_read_tokens =
@@ -131,7 +141,7 @@ impl Labels {
                 other.cost_usd += u.cost_usd;
             }
         }
-        if other.steps > 0 {
+        if other.steps > 0 || other.titles > 0 || other.compactions > 0 {
             models.push(model_line("Other models", &other));
         }
 
@@ -173,10 +183,19 @@ impl Labels {
                 totals.cache_write_tokens
             ),
             format!(
-                "Recorded estimate {} · Includes copies and imports. Unpriced requests may be missing.",
+                "Recorded estimate {} · Includes imports and excludes known fork copies. Unpriced requests may be missing.",
                 money(totals.cost_usd)
             ),
         ];
+        if totals.titles > 0 || totals.compactions > 0 {
+            summary.insert(
+                1,
+                format!(
+                    "Additional requests in total · Titles {} · Compactions {}",
+                    totals.titles, totals.compactions
+                ),
+            );
+        }
         if unknown {
             summary.push(
                 "Cache accounting unavailable for unknown models. Total omits those cache buckets."
@@ -184,7 +203,10 @@ impl Labels {
             );
         }
         Report {
-            has_history: stats.sessions > 0 || stats.subagents > 0,
+            has_history: stats.sessions > 0
+                || stats.subagents > 0
+                || totals.titles > 0
+                || totals.compactions > 0,
             first_day: if from == 0 {
                 stats
                     .activity
@@ -208,6 +230,41 @@ impl Labels {
 mod tests {
     use super::*;
     use opencode_storage::stats::{ModelUsage, ToolUsage};
+
+    #[test]
+    fn auxiliary_only_windows_still_show_costs_and_keep_uncatalogued_models_private() {
+        let usage = || Usage {
+            titles: 1,
+            compactions: 2,
+            input_tokens: 14,
+            output_tokens: 2,
+            cost_usd: 0.5,
+            ..Usage::default()
+        };
+        let stats = Stats {
+            usage: usage(),
+            models: vec![ModelUsage {
+                model_id: "private-deployment".into(),
+                cache_only_tokens: 0,
+                usage: usage(),
+            }],
+            ..Stats::default()
+        };
+        let report = Labels {
+            models: HashMap::new(),
+            tools: HashSet::new(),
+        }
+        .summarize(stats, 0, DAY);
+        assert!(report.has_history);
+        assert_eq!(report.tokens, 16);
+        assert!(report
+            .summary
+            .join(" ")
+            .contains("Titles 1 · Compactions 2"));
+        let models = report.models.join(" ");
+        assert!(models.contains("Other models · 0 steps · Titles 1 · Compactions 2"));
+        assert!(!models.contains("private-deployment"));
+    }
 
     #[test]
     fn scope_uses_disjoint_cache_only_once_and_groups_unknown_labels() {

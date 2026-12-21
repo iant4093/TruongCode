@@ -1406,6 +1406,41 @@ export function backgroundSessionShells(
   return invoke<number>('background_session_shells', { sessionId, workspace, messageId, callIds });
 }
 
+/** Worker controls bind both the stored model and the effective primary model. */
+export interface WorkerActivityTarget {
+  chat: EffortTarget & { session_id: string };
+  created_at: number;
+  model_id: string;
+  mode: AgentMode;
+}
+
+export interface ActiveWorker {
+  id: string;
+  mode: AgentMode;
+  /** Single-use native request for one live background launch. */
+  ticket: string | null;
+}
+
+export interface WorkerActivity {
+  review_id: string;
+  rows: ActiveWorker[];
+  truncated: boolean;
+}
+
+export function listSessionWorkers(target: WorkerActivityTarget): Promise<WorkerActivity> {
+  return invoke<WorkerActivity>('list_session_workers', { target });
+}
+
+export function stopSessionWorker(
+  target: WorkerActivityTarget, reviewId: string, id: string, ticket: string,
+): Promise<boolean> {
+  return invoke<boolean>('stop_session_worker', { target, reviewId, id, ticket });
+}
+
+export function dismissSessionWorkers(reviewId: string): Promise<void> {
+  return invoke<void>('dismiss_session_workers', { reviewId });
+}
+
 /** Desktop job snapshots contain neither the command nor a path to its logs. */
 export interface SessionJobRow {
   id: string;

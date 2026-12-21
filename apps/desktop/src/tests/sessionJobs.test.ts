@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionJobRow } from '../contract';
 import {
-  canStopJob, chooseJobAction, jobStatus, requestJobSnapshot, sameJobsOwner, sessionJobsOwner,
+  canStopJob, checkJobCopy, chooseJobAction, jobStatus, reconcileJobCopy, requestJobSnapshot,
+  sameJobsOwner, sessionJobsOwner,
   type SessionJobsReview,
 } from '../lib/sessionJobs';
 import { session } from './fixtures';
@@ -97,13 +98,74 @@ describe('Background jobs', () => {
   it('never displays output for a different instance or unsafe, oversized text', async () => {
     for (const changes of [{ job: { ...row, id: 'sh_4cd31adb' } },
       { job: { ...row, notification_id: '22222222-2222-4222-8222-222222222222' } },
-      { lines: [42] }, { lines: ['a\nb'] }, { lines: ['\u202eprivate'] }, { lines: ['\u001b[31mprivate'] },
+      { lines: Array(2) }, { lines: ['\ud800'] }, { lines: ['\udfff'] }, { lines: [42] }, { lines: ['a\nb'] }, { lines: ['\u202eprivate'] }, { lines: ['\u001b[31mprivate'] },
       { lines: ['🔒'.repeat(4097)] }, { lines: Array(257).fill('a') }, { clipped: 'false' }]) {
       invoke.mockResolvedValueOnce({ ...reviewed.output, ...changes });
       expect(await requestJobSnapshot(read)).toEqual({ owner, rows: [], error: expect.any(String) });
     }
     invoke.mockResolvedValueOnce({ ...reviewed.output, lines: ['🔒'.repeat(4096)] });
     expect((await requestJobSnapshot(read)).output?.lines).toHaveLength(1);
+  });
+
+  it('requires the original review, a fresh check and a separate unexpired copy gesture', async () => {
+    const start = { type: 'copy', row } as const;
+    const finish = { type: 'copy-now', row } as const;
+    for (const invalid of [listed, list, read, confirming, stopping, { ...reviewed, rows: [{ ...row }] },
+      { ...reviewed, output: { ...reviewed.output, lines: [''] } }]) {
+      expect(chooseJobAction(invalid, start)).toBeNull();
+    }
+    const checking = chooseJobAction(reviewed, start)!;
+    expect(chooseJobAction(checking, { type: 'cancel' })).toEqual(reviewed);
+    expect(chooseJobAction(checking, finish)).toBeNull();
+    invoke.mockResolvedValueOnce({ ...reviewed.output, job: { ...row, elapsed_ms: 1401 } });
+    const ready = await checkJobCopy(checking);
+    expect(ready.output).toBe(reviewed.output);
+    expect(ready.copy?.phase).toBe('ready');
+    expect(invoke.mock.calls).toEqual([['read_session_job', {
+      sessionId: owner.sessionId, workspace: owner.workspace, id: row.id, notificationId: row.notification_id,
+    }]]);
+    const writing = chooseJobAction(ready, finish)!;
+    expect(writing.copy?.phase).toBe('writing');
+    expect(chooseJobAction(writing, finish)).toBeNull();
+    expect(chooseJobAction({ ...ready, copy: { phase: 'ready', expires: Date.now() - 1 } }, finish)).toBeNull();
+    for (const state of [checking, ready, writing]) {
+      expect(chooseJobAction(state, start)).toBeNull();
+      expect(chooseJobAction(state, { type: 'confirm', row })).toBeNull();
+      expect(chooseJobAction(state, { ...finish, row: { ...row } })).toBeNull();
+    }
+  });
+
+  it('retains only the original immutable lines and rejects changed, ambiguous or invalid re-reads', async () => {
+    const lines = ['é', '🔒', '', 'end '];
+    invoke.mockResolvedValueOnce({ ...reviewed.output, lines });
+    const snapshot = await requestJobSnapshot(read);
+    expect(Object.isFrozen(snapshot.output?.lines)).toBe(true);
+    const checking = chooseJobAction(snapshot, { type: 'copy', row: snapshot.output!.job })!;
+    lines[0] = 'e\u0301';
+    expect(snapshot.output?.lines[0]).toBe('é');
+    for (const change of [{ lines }, { lines: ['é', '🔒', '', 'end'] }, { lines: ['é', '🔒', 'end '] },
+      { lines: ['private'] }, { lines: ['a\nb'] }, { lines: ['\ud800'] }, { lines: Array(4) },
+      { lines: ['🔒'.repeat(4097)] }, { clipped: true }, { job: { ...row, stopping: true } },
+      { job: { ...row, status: 'exited' } }, { job: { ...row, id: 'sh_4cd31adb' } },
+      { job: { ...row, notification_id: '22222222-2222-4222-8222-222222222222' } }]) {
+      invoke.mockResolvedValueOnce({ ...snapshot.output, ...change });
+      expect(await checkJobCopy(checking)).toEqual({ owner, rows: [], error: expect.stringContaining('Refresh') });
+    }
+    expect(invoke.mock.calls.every(([name]) => name === 'read_session_job')).toBe(true);
+  });
+
+  it('parks behind a single matching shell request and revokes on any competing permission', () => {
+    const checking = chooseJobAction(reviewed, { type: 'copy', row })!;
+    const request = { id: 'first', session_id: owner.sessionId, action: 'shell', target: 'bash_output ' + row.id } as const;
+    const waiting = reconcileJobCopy(checking, [request]);
+    expect(waiting.copy).toBe(checking.copy);
+    expect(reconcileJobCopy(waiting, [request])).toBe(waiting);
+    expect(reconcileJobCopy(waiting, [])).toBe(waiting);
+    expect(reconcileJobCopy(waiting, [{ ...request, id: 'second' }]).copy).toBeUndefined();
+    for (const prompts of [[{ ...request, session_id: 'other' }], [{ ...request, target: 'bash_output list' }],
+      [{ ...request, action: 'read' as const }], [request, { ...request, id: 'also' }]]) {
+      expect(reconcileJobCopy(checking, prompts).copy).toBeUndefined();
+    }
   });
 
   it('never retries a failed stop or treats a mismatched response as success', async () => {

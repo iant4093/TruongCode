@@ -1,5 +1,6 @@
 import {
-  listSessionJobs, readSessionJob, stopSessionJob, type SessionJobOutput, type SessionJobRow,
+  listSessionJobs, readSessionJob, stopSessionJob, type PermissionRequest,
+  type SessionJobOutput, type SessionJobRow,
 } from '../contract';
 import type { WorkbenchState } from './workbench';
 import { validAccessWorkspace } from './workspaceAccess';
@@ -30,7 +31,10 @@ export function sameJobsOwner(target: SessionJobsOwner, current: SessionJobsOwne
 }
 
 type Request = { type: 'list' } | { type: 'read' | 'stop'; row: SessionJobRow };
-export type JobsAction = Request | { type: 'confirm'; row: SessionJobRow } | { type: 'cancel' };
+export type JobsAction = Request | { type: 'confirm' | 'copy' | 'copy-now'; row: SessionJobRow } | { type: 'cancel' };
+type CopyState =
+  | { phase: 'checking' | 'copied' | 'failed' }
+  | { phase: 'ready' | 'writing'; expires: number };
 
 export interface SessionJobsReview {
   owner: SessionJobsOwner;
@@ -38,6 +42,8 @@ export interface SessionJobsReview {
   pending?: Request;
   output?: SessionJobOutput;
   confirming?: SessionJobRow;
+  copy?: CopyState;
+  copyPermission?: PermissionRequest;
   error?: string;
   notice?: string;
 }
@@ -58,17 +64,29 @@ export function canStopJob(row: SessionJobRow) {
 /** Never turn a list selection into a stop request without reviewing the
  * exact output snapshot first. A refresh destroys that review immediately. */
 export function chooseJobAction(review: SessionJobsReview, action: JobsAction): SessionJobsReview | null {
-  const { owner, rows, pending, output, confirming } = review;
+  const { owner, rows, pending, output, confirming, copy } = review;
+  if (copy?.phase === 'writing') return null;
   if (action.type === 'list' && !confirming && (!pending || pending.type === 'read')) {
     return { owner, rows: [], pending: action };
   }
   if (pending) return null;
-  if (action.type === 'cancel') return confirming ? { owner, rows, output } : null;
+  const checking = copy?.phase === 'checking' || copy?.phase === 'ready';
+  if (action.type === 'cancel') return confirming || checking ? { owner, rows, output } : null;
   if (action.type === 'list' || !rows.includes(action.row)) return null;
   if (action.type === 'read') return confirming ? null : { owner, rows, pending: action };
-  if (!output || output.job !== action.row || !canStopJob(action.row)) return null;
+  if (!output || output.job !== action.row) return null;
+  if (action.type === 'copy-now') {
+    if (confirming || copy?.phase !== 'ready' || Date.now() >= copy.expires) return null;
+    return { owner, rows, output, copy: { phase: 'writing', expires: copy.expires } };
+  }
+  if (checking) return null;
+  if (action.type === 'copy') {
+    if (confirming || !output.lines.join('\n')) return null;
+    return { owner, rows, output, copy: { phase: 'checking' } };
+  }
+  if (!canStopJob(action.row)) return null;
   if (action.type === 'confirm') return confirming ? null : { owner, rows, output, confirming: action.row };
-  return confirming === action.row ? { owner, rows, pending: action } : null;
+  return action.type === 'stop' && confirming === action.row ? { owner, rows, pending: action } : null;
 }
 
 // Project only the documented fields. Process output is already guarded in
@@ -84,24 +102,83 @@ function checkedRow(row: SessionJobRow, expected?: SessionJobRow): SessionJobRow
         (expected.status !== 'running' && row.status !== expected.status) ||
         (expected.stopping && row.status === 'running' && !row.stopping)))) throw new Error();
   const { id, notification_id, status, stopping, elapsed_ms } = row;
-  return { id, notification_id, status, stopping, elapsed_ms };
+  return Object.freeze({ id, notification_id, status, stopping, elapsed_ms });
 }
 
 function checkedRows(rows: SessionJobRow[]): SessionJobRow[] {
   if (!Array.isArray(rows) || rows.length > 32) throw new Error();
-  const checked = rows.map((row) => checkedRow(row));
+  const checked = Array.from(rows, (row) => checkedRow(row));
   if (new Set(checked.map((row) => row.id)).size !== rows.length ||
       new Set(checked.map((row) => row.notification_id)).size !== rows.length) throw new Error();
   return checked;
 }
 
 function checkedOutput(output: SessionJobOutput, expected: SessionJobRow): SessionJobOutput {
-  const { job, lines, clipped } = output;
-  if (typeof clipped !== 'boolean' || !Array.isArray(lines) || lines.length > 256 ||
-      lines.some((line) => typeof line !== 'string' || line.length > 16_384 ||
-        /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufffd]/u.test(line)) ||
+  const { job, clipped } = output;
+  if (typeof clipped !== 'boolean' || !Array.isArray(output.lines) || output.lines.length > 256) throw new Error();
+  const lines = Array.from(output.lines);
+  if (lines.some((line) => typeof line !== 'string' || line.length > 16_384 ||
+        /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ud800-\udfff\ufeff\ufffd]/u.test(line)) ||
       new TextEncoder().encode(lines.join('\n')).length > 16_384) throw new Error();
-  return { job: checkedRow(job, expected), lines: [...lines], clipped };
+  const reviewed = { job: checkedRow(job, expected), lines, clipped };
+  Object.freeze(reviewed.lines);
+  return Object.freeze(reviewed);
+}
+
+export function interruptJobCopy(review: SessionJobsReview): SessionJobsReview {
+  if (review.copy?.phase !== 'checking' && review.copy?.phase !== 'ready') return review;
+  return { owner: review.owner, rows: review.rows, notice: 'Copy canceled. Select a job to review its output again.' };
+}
+
+/** Only the exact output read can park a copy behind a permission dialog.
+ * Remember that prompt even after it closes, so a second prompt revokes the
+ * check. A permission reply alone can never authorize a clipboard write. */
+export function reconcileJobCopy(review: SessionJobsReview, permissions: readonly PermissionRequest[]) {
+  const { copy, copyPermission, output } = review;
+  if (!permissions.length || (copy?.phase !== 'checking' && copy?.phase !== 'ready')) return review;
+  const request = permissions[0];
+  if (permissions.length !== 1 || !output || request.action !== 'shell' ||
+      request.session_id !== review.owner.sessionId || request.target !== 'bash_output ' + output.job.id) {
+    return interruptJobCopy(review);
+  }
+  if (request === copyPermission) return review;
+  if (copyPermission || copy.phase !== 'checking') return interruptJobCopy(review);
+  return { ...review, copyPermission: request };
+}
+
+/** Never render or copy data from the second read. It is only an authority
+ * and equality check against the original, immutable review. Compare line
+ * boundaries too. No trimming, normalization or comparison of previews. */
+export async function checkJobCopy(review: SessionJobsReview): Promise<SessionJobsReview> {
+  const { copy, owner, output } = review;
+  if (copy?.phase !== 'checking' || !output) return review;
+  const { job } = output;
+  try {
+    const current = checkedOutput(await readSessionJob(
+      owner.sessionId, owner.workspace, job.id, job.notification_id,
+    ), job);
+    if (current.clipped !== output.clipped || current.job.status !== job.status || current.job.stopping !== job.stopping ||
+        current.lines.length !== output.lines.length || current.lines.some((line, i) => line !== output.lines[i])) {
+      return { owner, rows: [], error: 'Output changed. Refresh jobs and review the new output.' };
+    }
+    return { ...review, copy: { phase: 'ready', expires: Date.now() + 15_000 } };
+  } catch {
+    return { owner, rows: [], error: 'Couldn’t verify output. Refresh jobs and check permissions.' };
+  }
+}
+
+/** Called synchronously from a new user gesture. No deferred clipboard
+ * fallback, retry, or hidden textarea containing the reviewed output. */
+export async function writeJobCopy(review: SessionJobsReview): Promise<SessionJobsReview> {
+  const { copy, output, owner, rows } = review;
+  if (copy?.phase !== 'writing' || !output) return review;
+  try {
+    if (Date.now() >= copy.expires) throw new Error();
+    await navigator.clipboard.writeText(output.lines.join('\n'));
+    return { owner, rows, output, copy: { phase: 'copied' } };
+  } catch {
+    return { owner, rows, output, copy: { phase: 'failed' } };
+  }
 }
 
 /** One native call per user intent. The caller retains this exact review as

@@ -138,6 +138,8 @@ pub(super) async fn request_title(
     prompt: &str,
     session_id: Uuid,
     timeout: Duration,
+    store: &dyn MessageStore,
+    events: &EventBus,
 ) -> Option<String> {
     if model.retired_replacement.is_some() {
         return None;
@@ -158,7 +160,15 @@ pub(super) async fn request_title(
         prompt_cache_breakpoints: Vec::new(),
     };
     super::budget::fit_title(&mut request, model);
-    match tokio::time::timeout(timeout, collect_title(provider, request)).await {
+    let mut meter = super::auxiliary::Meter::new(
+        session_id,
+        super::AuxiliaryKind::Title,
+        model,
+        provider.as_ref(),
+        store,
+        events,
+    );
+    match tokio::time::timeout(timeout, collect_title(provider, request, &mut meter)).await {
         Ok(Some(text)) => sanitize_generated_title(&text),
         _ => None,
     }
@@ -166,7 +176,11 @@ pub(super) async fn request_title(
 
 /// Consume one tool-less title completion, returning the concatenated text once
 /// `Done` is received.
-async fn collect_title(provider: Arc<dyn Provider>, request: CompletionRequest) -> Option<String> {
+async fn collect_title(
+    provider: Arc<dyn Provider>,
+    request: CompletionRequest,
+    meter: &mut super::auxiliary::Meter<'_>,
+) -> Option<String> {
     let mut stream = provider.stream(request).await.ok()?;
     let mut text = String::new();
     loop {
@@ -176,7 +190,7 @@ async fn collect_title(provider: Arc<dyn Provider>, request: CompletionRequest) 
                 use super::continuation::Finish;
                 return (Finish::classify(&stop_reason) == Finish::Complete).then_some(text);
             }
-            Some(Ok(_)) => {}
+            Some(Ok(chunk)) => meter.observe(chunk),
             Some(Err(_)) | None => return None,
         }
     }
@@ -194,7 +208,16 @@ pub(crate) async fn finish_title(
 ) {
     let generated = match cheap {
         Some((provider, model)) => {
-            request_title(provider, &model, &first_prompt, session_id, timeout).await
+            request_title(
+                provider,
+                &model,
+                &first_prompt,
+                session_id,
+                timeout,
+                store.as_ref(),
+                &events,
+            )
+            .await
         }
         None => None,
     };

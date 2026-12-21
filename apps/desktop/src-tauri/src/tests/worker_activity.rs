@@ -1,0 +1,257 @@
+use super::*;
+use crate::app::workers::Target;
+use opencode_storage::repository::SqliteRepository;
+
+fn launch(name: &str, resume: bool) -> ScriptedTurn {
+    ScriptedTurn::new(tool_use_turn(
+        &format!("launch_{name}_{resume}"),
+        "subagent",
+        &json!({"prompt":"private assignment","thread":name,"background":true,"resume":resume}),
+    ))
+}
+
+fn wait(name: &str, index: usize) -> ScriptedTurn {
+    ScriptedTurn::new(tool_use_turn(
+        &format!("wait_{index}"),
+        "subagent",
+        &json!({"action":"wait","thread":name}),
+    ))
+}
+
+async fn start(
+    main: &MockProvider,
+    child: &MockProvider,
+) -> (WorkspaceFixture, Arc<AppRuntime>, Arc<RecordingSink>, Value) {
+    // Use a separate loopback endpoint for the gated child streams so parent
+    // requests and child scheduling cannot contend for the same fixture.
+    let fixture = general_provider_fixture(main, main, child, main, Some("agent-model"), None);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let parent = runtime.new_session().await.unwrap();
+    let target = json!({
+        "chat":{"session_id":parent.session.id,"workspace":workspace_key(&fixture.workspace),
+            "agent":parent.agent,"model":parent.model_id},
+        "created_at":parent.session.created_at, "model_id":parent.session.model_id,"mode":parent.mode,
+    });
+    runtime.send_prompt("delegate").await.unwrap();
+    (fixture, runtime, sink, target)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_activity_ipc_stops_only_the_reviewed_launch_and_keeps_the_parent_and_sibling() {
+    let main = MockProvider::start(vec![
+        launch("private-left", false),
+        launch("private-right", false),
+        wait("private-left", 0),
+        wait("private-right", 1),
+        ScriptedTurn::new(text_turn("parent survived")),
+    ])
+    .await;
+    let (one, release_one) = ScriptedTurn::gated(text_turn("private child output"));
+    let (two, release_two) = ScriptedTurn::gated(text_turn("private sibling output"));
+    let child = MockProvider::start(vec![one, two]).await;
+    let (fixture, runtime, sink, target) = start(&main, &child).await;
+    wait_for_turn_requests(&child, 2, EVENT_TIMEOUT).await;
+    let parent = serde_json::from_value::<Uuid>(target["chat"]["session_id"].clone()).unwrap();
+    let workspace = workspace_key(&fixture.workspace);
+    let nested = create_history_child(&fixture, &workspace, "private idle worker", parent);
+    create_history_child(&fixture, &workspace, "private nested worker", nested);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&runtime));
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let list = || invoke_ipc(&view, "list_session_workers", json!({"target":target})).unwrap();
+    let stop = |args| invoke_ipc(&view, "stop_session_worker", args);
+    let args = |review: &Value| {
+        json!({"target":target,"reviewId":review["review_id"],
+        "id":review["rows"][0]["id"],"ticket":review["rows"][0]["ticket"]})
+    };
+    let initial = list();
+    assert_eq!(initial.as_object().unwrap().len(), 3);
+    assert_eq!(initial["rows"].as_array().unwrap().len(), 2);
+    for row in initial["rows"].as_array().unwrap() {
+        assert_eq!(row.as_object().unwrap().len(), 3);
+        assert_eq!(row["mode"], "explore");
+        assert!(row["ticket"].is_string());
+    }
+    assert!(!initial.to_string().contains("private"));
+    assert_ne!(initial["rows"][0]["ticket"], initial["rows"][1]["ticket"]);
+    let refreshed = list();
+    assert_ne!(initial["review_id"], refreshed["review_id"]);
+    assert!(stop(args(&initial)).is_err());
+    invoke_ipc(
+        &view,
+        "dismiss_session_workers",
+        json!({"reviewId":refreshed["review_id"]}),
+    )
+    .unwrap();
+    assert!(stop(args(&refreshed)).is_err());
+
+    let before_switch = list();
+    runtime.load_session(&nested.to_string()).await.unwrap();
+    assert!(invoke_ipc(&view, "list_session_workers", json!({"target":target})).is_err());
+    runtime.load_session(&parent.to_string()).await.unwrap();
+    assert!(stop(args(&before_switch)).is_err());
+    let changed = list();
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let victim: Uuid = serde_json::from_value(changed["rows"][0]["id"].clone()).unwrap();
+    let sibling: Uuid = serde_json::from_value(changed["rows"][1]["id"].clone()).unwrap();
+    db.update_session_mode(victim, AgentMode::Plan).unwrap();
+    assert!(stop(args(&changed)).is_err());
+    db.update_session_mode(victim, AgentMode::Explore).unwrap();
+    assert!(
+        stop(args(&changed)).is_err(),
+        "ticket is spent on a failed recheck"
+    );
+    let approved = list();
+    let valid = args(&approved);
+    for (path, wrong) in [
+        ("/target/chat/workspace", json!("/elsewhere")),
+        ("/target/chat/session_id", json!(sibling)),
+        ("/target/chat/agent", json!("other")),
+        ("/target/chat/model", json!("other")),
+        ("/target/mode", json!("plan")),
+        ("/target/created_at", json!(0)),
+        ("/id", json!(parent)),
+        ("/id", json!(nested)),
+        ("/id", json!(sibling)),
+        ("/ticket", approved["rows"][1]["ticket"].clone()),
+    ] {
+        let mut attempt = valid.clone();
+        *attempt.pointer_mut(path).unwrap() = wrong;
+        assert!(stop(attempt).is_err(), "unexpectedly accepted {path}");
+    }
+    invoke_ipc(
+        &view,
+        "dismiss_session_workers",
+        json!({"reviewId":initial["review_id"]}),
+    )
+    .unwrap();
+    assert_eq!(stop(valid.clone()).unwrap(), true);
+    assert!(stop(valid).is_err());
+    assert!(matches!(
+        wait_for_turn_finished(&sink, victim, EVENT_TIMEOUT).await,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Cancelled,
+            ..
+        }
+    ));
+    assert!(runtime.bootstrap().await.unwrap().busy);
+    // The bridge can deliver TurnFinished just before the runner releases
+    // its active-child guard. Wait for that exact guard to drain.
+    let remaining = tokio::time::timeout(EVENT_TIMEOUT, async {
+        loop {
+            let snapshot = list();
+            if snapshot["rows"].as_array().unwrap().len() == 1 {
+                break snapshot;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(remaining["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["rows"][0]["id"], sibling.to_string());
+    let _ = release_one.send(());
+    let _ = release_two.send(());
+    assert!(matches!(
+        wait_for_turn_finished(&sink, sibling, EVENT_TIMEOUT).await,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    assert!(matches!(
+        wait_for_turn_finished(&sink, parent, EVENT_TIMEOUT).await,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(stop(args(&remaining)).is_err());
+    runtime.shutdown().await;
+    main.shutdown().await;
+    child.shutdown().await;
+}
+
+#[tokio::test]
+async fn worker_activity_never_retargets_a_resumed_worker_in_the_same_turn() {
+    let main = MockProvider::start(vec![
+        launch("task", false),
+        wait("task", 0),
+        launch("task", true),
+        wait("task", 1),
+        ScriptedTurn::new(text_turn("done")),
+    ])
+    .await;
+    let (one, release_one) = ScriptedTurn::gated(text_turn("first answer"));
+    let (two, release_two) = ScriptedTurn::gated(text_turn("second answer"));
+    let child = MockProvider::start(vec![one, two]).await;
+    let (_fixture, runtime, sink, target) = start(&main, &child).await;
+    let target: Target = serde_json::from_value(target).unwrap();
+    wait_for_turn_requests(&child, 1, EVENT_TIMEOUT).await;
+    let first = runtime.list_session_workers(target.clone()).await.unwrap();
+    let worker = &first.rows[0];
+    release_one.send(()).unwrap();
+    wait_for_turn_requests(&child, 2, EVENT_TIMEOUT).await;
+    assert!(runtime
+        .stop_session_worker(
+            target.clone(),
+            first.review_id,
+            worker.id,
+            worker.ticket.unwrap()
+        )
+        .await
+        .is_err());
+    let second = runtime.list_session_workers(target).await.unwrap();
+    assert_eq!(second.rows[0].id, worker.id);
+    assert_ne!(second.rows[0].ticket, worker.ticket);
+    release_two.send(()).unwrap();
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!sink.events().iter().any(|event| matches!(
+        event,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Cancelled,
+            ..
+        }
+    )));
+    runtime.shutdown().await;
+    child.shutdown().await;
+    main.shutdown().await;
+}
+
+#[tokio::test]
+async fn worker_activity_foreground_child_is_visible_without_a_stop_ticket() {
+    let main = MockProvider::start(vec![
+        ScriptedTurn::new(subagent_tool_turn("look around")),
+        ScriptedTurn::new(text_turn("done")),
+    ])
+    .await;
+    let (one, release) = ScriptedTurn::gated(text_turn("answer"));
+    let child = MockProvider::start(vec![one]).await;
+    let (_fixture, runtime, sink, target) = start(&main, &child).await;
+    wait_for_turn_requests(&child, 1, EVENT_TIMEOUT).await;
+    let target: Target = serde_json::from_value(target).unwrap();
+    let review = runtime.list_session_workers(target.clone()).await.unwrap();
+    assert_eq!(review.rows.len(), 1);
+    assert!(review.rows[0].ticket.is_none());
+    assert!(runtime
+        .stop_session_worker(target, review.review_id, review.rows[0].id, Uuid::new_v4())
+        .await
+        .is_err());
+    release.send(()).unwrap();
+    assert!(matches!(
+        wait_for_turn_finished(&sink, review.rows[0].id, EVENT_TIMEOUT).await,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    runtime.shutdown().await;
+    child.shutdown().await;
+    main.shutdown().await;
+}
