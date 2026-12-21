@@ -19,6 +19,7 @@ export const WEBSEARCH_PROVIDER_OPTIONS: readonly {
   { value: 'auto', label: 'Auto — Tavily, then Exa' },
   { value: 'tavily', label: 'Tavily' },
   { value: 'exa', label: 'Exa' },
+  { value: 'off', label: 'Off' },
 ];
 
 /** Footnote shared by the default-provider and key-status rows. */
@@ -32,6 +33,7 @@ export function websearchKeyStatusLabel(isSet: boolean): string {
 
 /** Coerce arbitrary host/older-overview values to a known provider id. */
 export function normalizeWebsearchProvider(value: unknown): WebsearchProviderId {
+  if (value === false || value === 'off') return 'off';
   return value === 'tavily' || value === 'exa' || value === 'auto' ? value : 'auto';
 }
 
@@ -52,6 +54,8 @@ export function websearchProviderResultLabel(provider: unknown): string {
 /** Helper copy under the provider selector explaining fallback and limits. */
 export function websearchProviderSummary(value: WebsearchProviderId): string {
   switch (value) {
+    case 'off':
+      return 'Built-in search is off for all projects in the desktop app, TUI and CLI. Web fetch, browser tools and shell commands have separate permissions.';
     case 'tavily':
       return 'Send searches to Tavily only.';
     case 'exa':

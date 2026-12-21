@@ -82,3 +82,40 @@ it('validates Unicode by code point and retries a failed test', async () => {
   expect(host.textContent).toContain('No results found');
   expect(testWebsearch).toHaveBeenCalledTimes(2);
 });
+
+it('turns off built-in searches across projects and keeps provider selection available', () => {
+  act(() => setFieldValue(input(), 'topic', 5));
+  const select = host.querySelector('select')!;
+  act(() => {
+    select.value = 'off';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  expect(save).toHaveBeenCalledWith('off');
+  render({ provider: 'off' });
+  expect(select.disabled).toBe(false);
+  expect(select.value).toBe('off');
+  expect(input().disabled).toBe(true);
+  expect(button().disabled).toBe(true);
+  expect(host.textContent).toContain('all projects');
+  expect(host.textContent).toContain('separate permissions');
+  act(() => { input().form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+  render({ provider: 'tavily', pending: true });
+  expect(button().disabled).toBe(true);
+  render({ provider: 'tavily' });
+  expect(button().disabled).toBe(false);
+  expect(testWebsearch).not.toHaveBeenCalled();
+});
+
+it('allows disabling a slow probe and discards its late error without a retry', async () => {
+  let reject!: (reason: string) => void;
+  vi.mocked(testWebsearch).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+  act(() => setFieldValue(input(), 'subject', 7));
+  act(() => button().click());
+  expect(testWebsearch).toHaveBeenCalledTimes(1);
+  expect(host.querySelector('select')!.disabled).toBe(false);
+  render({ provider: 'off' });
+  await act(async () => reject('stale error'));
+  expect(host.textContent).not.toContain('stale error');
+  expect(host.querySelector('[data-testid=websearch-test-retry]')).toBeNull();
+  expect(testWebsearch).toHaveBeenCalledTimes(1);
+});

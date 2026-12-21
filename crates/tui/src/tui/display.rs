@@ -78,6 +78,16 @@ enum TabStrip {
     Hidden,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CursorShape {
+    #[default]
+    Default,
+    Block,
+    Bar,
+    Underline,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct TranscriptDisplay {
@@ -97,6 +107,8 @@ pub(super) struct TranscriptDisplay {
     pub keep_position: bool,
     pub animations: bool,
     pub terminal_title: bool,
+    pub cursor_shape: CursorShape,
+    pub cursor_blink: bool,
     pub bell: Bell,
     pub file_context: bool,
     pub paste_summary: bool,
@@ -133,6 +145,8 @@ impl Default for TranscriptDisplay {
             keep_position: false,
             animations: true,
             terminal_title: false,
+            cursor_shape: CursorShape::Default,
+            cursor_blink: false,
             bell: Bell::default(),
             file_context: true,
             paste_summary: true,
@@ -174,6 +188,8 @@ pub(super) enum Setting {
     LeaderDigits,
     AltArrows,
     TabLayout,
+    CursorShape,
+    CursorBlink,
     Title,
     FileContext,
     PasteSummary,
@@ -188,7 +204,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 33] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -218,6 +234,8 @@ impl Setting {
         Self::LeaderDigits,
         Self::AltArrows,
         Self::TabLayout,
+        Self::CursorShape,
+        Self::CursorBlink,
         // Keep the Mini controls anchored to End and End, Up.
         Self::TurnSummary,
         Self::Colors,
@@ -248,6 +266,8 @@ impl Setting {
             Self::LeaderDigits => "Leader digits",
             Self::AltArrows => "Alt+↑ / ↓",
             Self::TabLayout => "Tab layout",
+            Self::CursorShape => "Cursor shape",
+            Self::CursorBlink => "Cursor blink",
             Self::Title => "Terminal title",
             Self::Bell => "Terminal bell",
             Self::FileContext => "File context",
@@ -287,6 +307,11 @@ impl Setting {
             Self::Mouse => "Turn off mouse capture to select text in your terminal. PgUp and PgDn still scroll.",
             Self::Speed => "Lines per wheel tick, from 0.25 to 10. Fractions accumulate until a full line is reached.",
             Self::Acceleration => "Quick wheel gestures scroll farther. Pickers still move one item at a time.",
+            Self::CursorShape => "Set the typing cursor in full screen. Default leaves your terminal settings alone.",
+            Self::CursorBlink => match view.cursor_shape {
+                CursorShape::Default => "Choose block, bar or underline to apply blinking. Default uses your terminal settings.",
+                _ => "Blink the typing cursor in terminals that support it.",
+            },
             Self::Title => "Show TruongCode and current activity in the terminal title. Chat names and paths stay private.",
             Self::Bell => match view.bell {
                 Bell::Unfocused => "Ring for input and completed chats when your terminal reports losing focus.",
@@ -357,7 +382,11 @@ impl TranscriptDisplay {
             if values.get("bell").is_some_and(|v| v == "off") {
                 values.remove("bell");
             }
+            if values.get("cursor_shape").is_some_and(|v| v == "default") {
+                values.remove("cursor_shape");
+            }
             for key in [
+                "cursor_blink",
                 "image_previews",
                 "diff_continuous",
                 "f11_leader",
@@ -476,6 +505,13 @@ impl TranscriptDisplay {
             Setting::Colors => self.colors.label(),
             Setting::ImagePreviews => toggle(self.image_previews),
             Setting::Sidebar => toggle(self.sidebar),
+            Setting::CursorShape => match self.cursor_shape {
+                CursorShape::Default => "Default",
+                CursorShape::Block => "Block",
+                CursorShape::Bar => "Bar",
+                CursorShape::Underline => "Underline",
+            },
+            Setting::CursorBlink => toggle(self.cursor_blink),
             Setting::TabLayout => {
                 if self.vertical_tabs {
                     "Vertical"
@@ -525,12 +561,12 @@ impl TranscriptDisplay {
     }
 
     fn change(&mut self, setting: Setting, reverse: bool) {
-        fn cycle<T: Copy + Eq>(current: &mut T, values: [T; 3], reverse: bool) {
+        fn cycle<T: Copy + Eq, const N: usize>(current: &mut T, values: [T; N], reverse: bool) {
             let index = values
                 .iter()
                 .position(|value| value == current)
                 .unwrap_or_default();
-            *current = values[(index + if reverse { 2 } else { 1 }) % 3];
+            *current = values[(index + if reverse { N - 1 } else { 1 }) % N];
         }
         match setting {
             Setting::Verbosity => cycle(
@@ -605,6 +641,17 @@ impl TranscriptDisplay {
             Setting::LeaderDigits => self.leader_pins = !self.leader_pins,
             Setting::AltArrows => self.alt_arrow_tabs = !self.alt_arrow_tabs,
             Setting::TabLayout => self.vertical_tabs = !self.vertical_tabs,
+            Setting::CursorShape => cycle(
+                &mut self.cursor_shape,
+                [
+                    CursorShape::Default,
+                    CursorShape::Block,
+                    CursorShape::Bar,
+                    CursorShape::Underline,
+                ],
+                reverse,
+            ),
+            Setting::CursorBlink => self.cursor_blink = !self.cursor_blink,
             Setting::Leader => {
                 self.leader_ms = if reverse {
                     self.leader_ms.saturating_sub(250).max(250)

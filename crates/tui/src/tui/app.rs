@@ -799,7 +799,7 @@ impl Host {
         let port = launch_port();
         let start_root = self.runtime.workspace_root.clone();
         let mut client = None;
-        let mut input = EventStream::new();
+        let mut input = EventStream::new().peekable();
         let mut live = tokio::time::interval(TICK_INTERVAL);
         live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ticker = tokio::time::interval(TICK_INTERVAL);
@@ -812,6 +812,7 @@ impl Host {
         // enter_terminal enables capture on both Unix and Windows.
         let mut mouse_capture = true;
         let mut title_failed = false;
+        let mut cursor_enabled = super::terminal::cursor::enabled();
         let mut bell = super::terminal::attention::Screen::default();
         let mut colors = super::theme::colors::ColorOverride::default();
         // Keep this binding outside Host. Project switches replace the
@@ -867,6 +868,17 @@ impl Host {
                     self.state.tab_pointer.clear();
                     self.state.scrollbar_input = None;
                 } else {
+                    if cursor_enabled
+                        && super::terminal::cursor::update(terminal.backend_mut(), self.state.view)
+                            .is_err()
+                    {
+                        cursor_enabled = false;
+                        let _ = super::terminal::cursor::restore(terminal.backend_mut());
+                        self.state.push_notice(
+                            NoticeKind::Warning,
+                            "Could not set this terminal's cursor.",
+                        );
+                    }
                     if mouse_capture != self.state.view.mouse_capture {
                         if super::terminal::set_mouse_capture(
                             terminal.backend_mut(),
@@ -952,7 +964,16 @@ impl Host {
                                 // The editor and job-control handoffs re-enter
                                 // the screen with Crossterm defaults.
                                 mouse_capture = true;
-                                input = EventStream::new();
+                                input = EventStream::new().peekable();
+                                // Dropping the old stream may leave a wake token
+                                // queued in Crossterm's shared poller. Process it
+                                // before the repaint invites more typing. Peek
+                                // once without waiting or losing an actual key.
+                                std::future::poll_fn(|cx| {
+                                    let _ = std::pin::Pin::new(&mut input).poll_peek(cx);
+                                    std::task::Poll::Ready(())
+                                })
+                                .await;
                             }
                         }
                         Some(Err(error)) => return Err(TuiError::Io(error)),

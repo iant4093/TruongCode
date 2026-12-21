@@ -37,6 +37,7 @@ pub(super) fn active() -> bool {
 }
 
 pub(in crate::tui) fn begin(terminal: &mut TuiTerminal) -> io::Result<()> {
+    super::cursor::restore(terminal.backend_mut())?;
     execute!(terminal.backend_mut(), ResetColor, LeaveAlternateScreen)?;
     ACTIVE.store(true, Ordering::Release);
     execute!(terminal.backend_mut(), Hide)

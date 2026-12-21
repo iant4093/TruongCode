@@ -677,7 +677,7 @@ pub async fn set_format_on_edit(
 }
 
 /// T116: persist the default web-search provider preference (`auto` | `tavily`
-/// | `exa`) in the global config's `[websearch] provider` key. The runtime
+/// | `exa` | `off`) in the global config's `[websearch] provider` key. The runtime
 /// `websearch` tool and `test_websearch` read the global config live, so the
 /// change applies to the next search without a rebuild or restart; runs are
 /// not disturbed. Resolves with the refreshed settings overview.
@@ -691,7 +691,8 @@ pub async fn set_websearch_provider(
 
 /// T116: run an explicit user-triggered Settings **Test search** against the
 /// real fixed Tavily/Exa endpoints: `query` 1–200 characters, optional
-/// `provider` (`auto` | `tavily` | `exa`; omitted = saved preference).
+/// `provider` (`auto` | `tavily` | `exa`, defaults to the saved preference).
+/// A disabled preference prevents all provider tests.
 /// Returns `{provider, fallback, fallback_note, results_count, top, latency_ms}`
 /// with no secrets, snippets or raw bodies. This is not an agent tool and
 /// needs no agent permission.

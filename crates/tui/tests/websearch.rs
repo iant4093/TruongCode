@@ -1077,3 +1077,46 @@ async fn one_shot_cli_finishes_titles_and_uses_the_provider_only_when_configured
         server.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_search_opt_out_is_global_even_with_yes_and_project_provider() {
+    let env = TuiEnv::new();
+    let cassette = env._root.path().join("off_cassette.jsonl");
+    write_tool_cassette(&cassette, "query", "Search disabled.", 1);
+    let provider = MockCassetteServer::start(&cassette).await;
+    env.write_models(provider.base_url());
+    fs::create_dir_all(env.paths.global_config.parent().unwrap()).unwrap();
+    fs::write(&env.paths.global_config, "[websearch]\nprovider=false\n").unwrap();
+    let project = env.workspace.join("opencode.toml");
+    let config = fs::read_to_string(&project).unwrap();
+    fs::write(
+        &project,
+        format!("{config}\n[websearch]\nprovider='tavily'\n"),
+    )
+    .unwrap();
+    let tavily = SearchServer::start(tavily_ok()).await;
+    let exa = SearchServer::start(exa_ok()).await;
+    let output = env
+        .run_cli(
+            &["run", "Search the web", "--yes", "--json"],
+            &[
+                ("TRUONGCODE_WEBSEARCH_TAVILY_URL", &tavily.url("/search")),
+                ("TRUONGCODE_WEBSEARCH_EXA_URL", &exa.url("/mcp")),
+            ],
+        )
+        .await;
+    let events = parse_events(&stdout_of(&output));
+    let (message, error, _) = assert_tool_completed(&events, "websearch");
+    assert!(
+        error && message.contains("web search is disabled"),
+        "{message}"
+    );
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::PermissionRequested { .. })));
+    assert_eq!((tavily.request_count(), exa.request_count()), (0, 0));
+    assert!(assistant_text(&events).contains("Search disabled."));
+    provider.shutdown().await;
+    tavily.shutdown();
+    exa.shutdown();
+}

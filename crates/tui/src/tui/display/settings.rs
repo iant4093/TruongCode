@@ -36,6 +36,8 @@ impl Setting {
             Self::ExtraLeader => "keyboard keybind shortcut leader alternative prefix ctrl+x",
             Self::LeaderDigits => "keyboard keybind shortcut prefix ctrl+x 123 numbers pins tabs",
             Self::AltArrows => "keyboard keybind shortcut alt up down arrows tabs prompts",
+            Self::CursorShape => "typing caret block bar underline terminal cursor style",
+            Self::CursorBlink => "typing caret blink blinking steady",
             Self::TabLayout => "vertical horizontal tabs column sidebar strip left layout",
             Self::Title => "terminal window activity",
             Self::Bell => {
@@ -100,6 +102,8 @@ impl TranscriptDisplay {
             Setting::ExtraLeader => self.f11_leader = initial.f11_leader,
             Setting::LeaderDigits => self.leader_pins = initial.leader_pins,
             Setting::AltArrows => self.alt_arrow_tabs = initial.alt_arrow_tabs,
+            Setting::CursorShape => self.cursor_shape = initial.cursor_shape,
+            Setting::CursorBlink => self.cursor_blink = initial.cursor_blink,
             Setting::TabLayout => self.vertical_tabs = initial.vertical_tabs,
             Setting::Title => self.terminal_title = initial.terminal_title,
             Setting::Bell => self.bell = initial.bell,

@@ -188,6 +188,7 @@ it('opens from Settings and the palette, restores focus and yields to a permissi
   const trigger = button('Inspect diagnostics');
   trigger.focus();
   await act(async () => trigger.click());
+  await act(async () => { await vi.dynamicImportSettled(); });
   expect(dialog()?.textContent).toContain('This window');
   expect(dialog()?.textContent).not.toContain('PRIVATE');
   expect(trigger.closest('[inert]')).not.toBeNull();

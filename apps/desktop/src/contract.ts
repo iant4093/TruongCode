@@ -2123,10 +2123,10 @@ export interface SettingsOverview {
   /**
    * T116: saved default web-search provider from the global
    * `[websearch] provider` key: `auto` (Tavily first, then Exa fallback),
-   * `tavily` (Tavily only) or `exa` (Exa only). Missing/invalid values read
+   * `tavily`, `exa` or `off` (disable built-in searches). Missing values read
    * as `auto`. Shared use: the `websearch` agent tool (desktop/TUI/CLI) and
    * `test_websearch` read the global config live; an explicit tool `provider`
-   * argument still overrides it.
+   * argument cannot override Off.
    */
   websearch_provider: WebsearchProviderId;
   /**
@@ -2147,9 +2147,9 @@ export interface SettingsOverview {
 
 /**
  * T116: saved default web-search provider preference (`auto` = Tavily first,
- * then Exa fallback; `tavily`/`exa` = that provider only, no fallback).
+ * then Exa fallback, `tavily`/`exa` = that provider only, `off` = disabled).
  */
-export type WebsearchProviderId = 'auto' | 'tavily' | 'exa';
+export type WebsearchProviderId = 'auto' | 'tavily' | 'exa' | 'off';
 
 /** T116: one top result from the Settings "Test search" check (title + URL only). */
 export interface WebsearchTestHit {
@@ -2164,7 +2164,7 @@ export interface WebsearchTestHit {
  */
 export interface WebsearchTestResult {
   /** Winning provider id (`tavily` or `exa`). */
-  provider: Exclude<WebsearchProviderId, 'auto'>;
+  provider: Exclude<WebsearchProviderId, 'auto' | 'off'>;
   /** True when the preferred provider failed/returned nothing and another answered. */
   fallback: boolean;
   /** Body-free fallback reason, e.g. `Tavily: rate limited (HTTP 429)`. */
@@ -2611,7 +2611,7 @@ export function saveArtifactText(
 
 /**
  * T116: persist the default web-search provider in the global config
- * (`[websearch] provider = "auto" | "tavily" | "exa"`). The runtime
+ * (`[websearch] provider = "auto" | "tavily" | "exa" | "off"`). The runtime
  * `websearch` tool and `test_websearch` read the global config live, so no
  * rebuild/restart is needed and running turns are undisturbed. Resolves with
  * the refreshed overview; unknown ids reject cleanly without writing.
@@ -2623,7 +2623,7 @@ export function setWebsearchProvider(provider: WebsearchProviderId): Promise<Set
 /**
  * T116: run the explicit Settings **Test search** against the real fixed
  * Tavily/Exa endpoints (bounded query 1–200 characters; optional `provider`
- * overrides the saved preference for this test). This is a Settings check,
+ * overrides the preference only while search is enabled). This is a Settings check,
  * not an agent tool: no permission prompt, no session/config side effects and
  * no keys, snippets or raw bodies in the response. Clean errors surface as
  * rejected promises (rate limit, timeout, network, …).

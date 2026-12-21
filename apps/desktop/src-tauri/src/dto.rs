@@ -498,10 +498,10 @@ pub struct SettingsOverview {
     pub custom_skill_notices: Vec<String>,
     /// T116: saved default web-search provider preference from the global
     /// `[websearch] provider` key: `auto` (Tavily first, then Exa fallback),
-    /// `tavily` (Tavily only) or `exa` (Exa only). Missing/invalid values read
+    /// `tavily`, `exa` or `off` (disable built-in searches). Missing provider values read
     /// as `auto`. The `websearch` agent tool and `test_websearch` read the
     /// global config live, so the same preference is shared by desktop, TUI
-    /// and CLI; an explicit tool `provider` argument still overrides it.
+    /// and CLI. Explicit provider arguments never override Off.
     pub websearch_provider: String,
     /// T116: whether a `TAVILY_API_KEY` value is configured for the active
     /// workspace — T107 env-secret store (project over global) then process

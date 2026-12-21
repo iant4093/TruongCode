@@ -6,7 +6,7 @@
 // show **presence only** from the backend (never values), and "Test search"
 // runs an explicit user-triggered bounded search against the fixed Tavily/Exa
 // endpoints (`test_websearch`; no agent permission, no side effects).
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { RefreshCw, Search } from 'lucide-react';
 import type { WebsearchProviderId, WebsearchTestResult } from '../contract';
 import { testWebsearch } from '../contract';
@@ -73,7 +73,7 @@ export function WebSearchSettings({
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     testSeqRef.current += 1;
     setTesting(false);
     setError(null);
@@ -82,11 +82,14 @@ export function WebSearchSettings({
   }, [provider]);
 
   const trimmed = query.trim();
-  const selectDisabled = !ready || pending || locked || testing;
-  const testDisabled = selectDisabled || trimmed.length === 0;
+  // A user can turn off further requests even while a probe is running.
+  const selectDisabled = !ready || pending || locked;
+  const off = provider === 'off';
+  const probeDisabled = selectDisabled || off || testing;
+  const testDisabled = probeDisabled || trimmed.length === 0;
 
   async function runTest(raw: string) {
-    if (selectDisabled) return;
+    if (probeDisabled) return;
     const validation = validateWebsearchQuery(raw);
     if (!validation.ok) {
       setResult(null);
@@ -135,7 +138,7 @@ export function WebSearchSettings({
           <div className="settings-pref-copy">
             <div className="settings-pref-title">Default provider</div>
             <p className="muted settings-pref-desc" data-testid="websearch-provider-summary">
-              {websearchProviderSummary(provider)} {WEBSEARCH_KEY_GUIDANCE}
+              {websearchProviderSummary(provider)} {!off && WEBSEARCH_KEY_GUIDANCE}
             </p>
           </div>
           <div className="settings-pref-control">
@@ -217,7 +220,9 @@ export function WebSearchSettings({
           <div>
             <div className="settings-card-title">Test search</div>
             <p className="muted settings-card-description">
-              Send a query to the selected provider without adding it to your chat history.
+              {off
+                ? 'Choose a provider above to enable search and run a test.'
+                : 'Send a query to the selected provider without adding it to your chat history.'}
             </p>
           </div>
           <form className="websearch-test-form" aria-label="Test web search" onSubmit={submit}>
@@ -228,7 +233,7 @@ export function WebSearchSettings({
               data-testid="websearch-test-query"
               placeholder={WEBSEARCH_QUERY_PLACEHOLDER}
               value={query}
-              disabled={testing || locked}
+              disabled={probeDisabled}
               autoComplete="off"
               spellCheck={false}
               onChange={(event) => {
@@ -274,7 +279,7 @@ export function WebSearchSettings({
                   className="button button-quiet settings-retry"
                   data-testid="websearch-test-retry"
                   onClick={retry}
-                  disabled={selectDisabled}
+                  disabled={probeDisabled}
                 >
                   <RefreshCw size={13} aria-hidden="true" />
                   Retry

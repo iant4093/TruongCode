@@ -459,7 +459,7 @@ fn sample_tavily_hits() -> Value {
 
 #[test]
 fn definition_is_read_only_webfetch_with_query_schema_and_2026_guidance() {
-    let tool = WebsearchTool::new();
+    let tool = WebsearchTool::new().with_local_date(|| Some((2026, 12, 21)));
     let definition = tool.definition();
     assert_eq!(tool.name(), "websearch");
     assert_eq!(definition.name, "websearch");
@@ -467,6 +467,7 @@ fn definition_is_read_only_webfetch_with_query_schema_and_2026_guidance() {
     assert_eq!(tool.permission_action(), Some(PermissionAction::Webfetch));
     assert!(tool.affected_paths(&json!({"query": "x"})).is_empty());
     assert!(definition.description.contains("current year is 2026"));
+    assert!(definition.description.contains("2026-12-21"));
     assert!(definition.description.contains("cite the source URLs"));
     assert!(definition.description.contains("Tavily"));
     assert!(definition.description.contains("Exa"));
@@ -2096,4 +2097,134 @@ async fn payment_required_explains_next_step_without_leaking_provider_details() 
     assert_eq!(exa.request_count(), 0);
     tavily.shutdown();
     exa.shutdown();
+}
+
+#[tokio::test]
+async fn search_off_blocks_caller_overrides_keys_prompts_and_probes_until_reenabled() {
+    #[derive(Debug)]
+    struct ForbiddenKeys;
+    impl opencode_tools::env_secrets::EnvSecretProvider for ForbiddenKeys {
+        fn resolve(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
+            panic!("disabled search must not look up credential values");
+        }
+    }
+    let tavily = MockServer::start(vec![tavily_ok(sample_tavily_hits())]).await;
+    let exa = MockServer::start(vec![]).await;
+    let preference = Arc::new(Mutex::new(WebsearchPreference::Off));
+    let setting = preference.clone();
+    let tool = WebsearchTool::new()
+        .with_endpoints(tavily.search_url(), exa.mcp_url())
+        .with_env_secrets(Arc::new(ForbiddenKeys))
+        .with_preference_resolver(Arc::new(move || *setting.lock().unwrap()));
+    let (_temp, ctx, permissions) = allowing_context(AgentMode::Build);
+    for provider in [None, Some("exa"), Some("tavily")] {
+        let error = tool
+            .execute(json!({"query":"private","provider":provider}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("web search is disabled") && error.contains("Settings"));
+        assert!(!error.contains("private"));
+    }
+    for provider in WebsearchPreference::ALL {
+        assert!(tool
+            .test_search("private", provider)
+            .await
+            .unwrap_err()
+            .contains("web search is disabled"));
+    }
+    assert!(permissions.requests().is_empty());
+    assert_eq!((tavily.request_count(), exa.request_count()), (0, 0));
+    *preference.lock().unwrap() = WebsearchPreference::Auto;
+    let tool = tool.with_keys(None, None);
+    assert!(tool
+        .test_search("query", WebsearchPreference::Off)
+        .await
+        .is_err());
+    assert_eq!(tavily.request_count(), 0);
+    tool.execute(json!({"query":"allowed"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(permissions.requests().len(), 1);
+    assert_eq!((tavily.request_count(), exa.request_count()), (1, 0));
+    tavily.shutdown();
+    exa.shutdown();
+}
+
+#[tokio::test]
+async fn switching_search_off_during_permission_or_fallback_stops_further_requests() {
+    let tavily = MockServer::start(vec![MockResponse::json(503, "private-body")]).await;
+    let exa = MockServer::start(vec![]).await;
+    let (_temp, ctx, permissions) = allowing_context(AgentMode::Plan);
+    let state = permissions.clone();
+    let tool = tool_for(&tavily, &exa).with_preference_resolver(Arc::new(move || {
+        if state.requests().is_empty() {
+            WebsearchPreference::Tavily
+        } else {
+            WebsearchPreference::Off
+        }
+    }));
+    let denied = tool
+        .execute(json!({"query":"private","provider":"exa"}), &ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(denied.contains("web search is disabled"));
+    assert_eq!(permissions.requests().len(), 1);
+    assert_eq!((tavily.request_count(), exa.request_count()), (0, 0));
+
+    let requests = tavily.requests.clone();
+    let tool = tool.with_preference_resolver(Arc::new(move || {
+        if requests.lock().unwrap().is_empty() {
+            WebsearchPreference::Auto
+        } else {
+            WebsearchPreference::Off
+        }
+    }));
+    let error = tool
+        .execute(json!({"query":"private"}), &ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("web search is disabled"));
+    assert!(!error.contains("private"));
+    assert_eq!((tavily.request_count(), exa.request_count()), (1, 0));
+    tavily.shutdown();
+    exa.shutdown();
+}
+
+#[test]
+fn live_search_calendar_changes_only_date_guidance_at_local_midnight() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static NEXT_DAY: AtomicBool = AtomicBool::new(false);
+    let tool = WebsearchTool::new().with_local_date(|| {
+        Some(if NEXT_DAY.load(Ordering::Relaxed) {
+            (2027, 1, 1)
+        } else {
+            (2026, 12, 31)
+        })
+    });
+    let before = tool.definition();
+    assert!(before.description.contains("The current year is 2026."));
+    assert!(before.description.contains("2026-12-31"));
+    assert_eq!(before.description, tool.definition().description);
+    NEXT_DAY.store(true, Ordering::Relaxed);
+    let after = tool.definition();
+    assert_eq!(before.parameters, after.parameters);
+    assert_eq!(
+        before
+            .description
+            .replace("2026-12-31", "2027-01-01")
+            .replace("current year is 2026", "current year is 2027"),
+        after.description
+    );
+    let leap = tool
+        .clone()
+        .with_local_date(|| Some((2028, 2, 29)))
+        .definition();
+    assert!(leap.description.contains("2028-02-29"));
+    let fallback = tool.with_local_date(|| None).definition();
+    assert_eq!(fallback.parameters, after.parameters);
+    assert!(!fallback.description.contains("current year is"));
+    assert!(fallback.description.contains("cite the source URLs"));
 }

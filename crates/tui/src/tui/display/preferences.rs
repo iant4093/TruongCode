@@ -437,3 +437,49 @@ fn shortcut_preferences_merge_independently_and_omit_defaults_on_reset() {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
     }
 }
+
+#[test]
+fn cursor_settings_cycle_merge_and_restore_defaults_without_accepting_arbitrary_sequences() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join(SETTINGS);
+    let initial = TranscriptDisplay::load(dir);
+    assert_eq!(initial.cursor_shape, CursorShape::Default);
+    assert!(!initial.cursor_blink);
+    let mut first = initial;
+    for reverse in [false, true] {
+        let order = if reverse {
+            ["Underline", "Bar", "Block", "Default"]
+        } else {
+            ["Block", "Bar", "Underline", "Default"]
+        };
+        for shape in order {
+            first.change(Setting::CursorShape, reverse);
+            assert_eq!(first.value(Setting::CursorShape), shape);
+        }
+        assert_eq!(first, initial);
+    }
+    first.change(Setting::CursorShape, false);
+    let mut second = initial;
+    second.change(Setting::CursorBlink, false);
+    first.save(dir, Some(initial)).unwrap();
+    second.save(dir, Some(initial)).unwrap();
+    assert_eq!(
+        TranscriptDisplay::load(dir),
+        TranscriptDisplay {
+            cursor_blink: true,
+            ..first
+        }
+    );
+    initial.save(dir, Some(first)).unwrap();
+    assert_eq!(TranscriptDisplay::load(dir), second);
+    initial.save(dir, Some(second)).unwrap();
+    assert_eq!(TranscriptDisplay::load(dir), initial);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("cursor_"));
+    for bad in [r#"{"cursor_shape":"\u001b[5 q"}"#, r#"{"cursor_blink":3}"#] {
+        std::fs::write(&path, bad).unwrap();
+        assert_eq!(TranscriptDisplay::load(dir), initial);
+        assert!(first.save(dir, Some(initial)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+    }
+}

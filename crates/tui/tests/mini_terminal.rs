@@ -74,6 +74,17 @@ impl Pty {
         no_color: Option<&str>,
         saved: Option<&str>,
     ) -> Self {
+        Self::launch_with_editor(root, url, args, no_color, saved, None)
+    }
+
+    fn launch_with_editor(
+        root: &Path,
+        url: &str,
+        args: &[&str],
+        no_color: Option<&str>,
+        saved: Option<&str>,
+        editor: Option<&str>,
+    ) -> Self {
         let project = root.join("project");
         fs::create_dir(&project).unwrap();
         let project = canonicalize_workspace(&project).unwrap();
@@ -162,6 +173,9 @@ impl Pty {
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave.try_clone().unwrap());
+        if let Some(editor) = editor {
+            cmd.env("VISUAL", editor);
+        }
         if let Some(no_color) = no_color {
             cmd.env("NO_COLOR", no_color);
         }
@@ -301,6 +315,103 @@ impl Pty {
         }
         public
     }
+}
+
+fn cursor_preference(root: &Path, shape: &str, blink: bool) {
+    let paths =
+        ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    fs::write(
+        paths.data_dir.join("tui-view.json"),
+        serde_json::json!({"cursor_shape":shape,"cursor_blink":blink}).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn terminal_cursor_default_never_writes_a_style_or_a_reset() {
+    for saved in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        if saved {
+            cursor_preference(root.path(), "default", true);
+        }
+        let mut term = Pty::launch_mode(root.path(), "http://127.0.0.1:1", &["tui"], None, None);
+        term.wait(ENTER);
+        term.wait("RECENT_REPLY");
+        term.shutdown();
+        let text = String::from_utf8_lossy(&term.bytes);
+        for code in 0..=6 {
+            assert!(!text.contains(&format!("\x1b[{code} q")));
+        }
+    }
+}
+
+#[test]
+fn terminal_cursor_resets_for_editor_job_control_and_exit() {
+    let root = tempfile::tempdir().unwrap();
+    cursor_preference(root.path(), "bar", true);
+    // The child has a private PTY with no controlling process group. Ctrl+Z
+    // lends the terminal to suspend, which declines job control and returns.
+    // A no-op editor exercises the same handoff without opening a user app.
+    let mut term = Pty::launch_with_editor(
+        root.path(),
+        "http://127.0.0.1:1",
+        &["tui"],
+        None,
+        None,
+        Some("true"),
+    );
+    term.wait(ENTER);
+    term.wait("\x1b[5 q");
+    term.wait("RECENT_REPLY");
+    for (action, marker) in [(b"\x18e".as_slice(), "QXQX"), (b"\x1a", "JJJJ")] {
+        // The first input following a handoff must reach the editor even
+        // when it arrives while the rest of the frame is still being drawn.
+        term.send(format!("\x1b[200~{marker}\x1b[201~").as_bytes());
+        term.wait(marker);
+        term.send(action);
+        term.wait("\x1b[0 q");
+        term.wait(LEAVE);
+        term.wait(ENTER);
+        term.wait("\x1b[5 q");
+        term.wait("RECENT_REPLY");
+    }
+    term.shutdown();
+    let text = String::from_utf8_lossy(&term.bytes);
+    assert_eq!(text.matches("\x1b[5 q").count(), 3);
+    assert_eq!(text.matches("\x1b[0 q").count(), 3);
+    assert!(text.rfind("\x1b[0 q") < text.rfind(LEAVE));
+    let public = Pty::primary(&term.bytes);
+    assert!(!public.contains("\x1b[5 q") && !public.contains("\x1b[0 q"));
+}
+
+#[test]
+fn mini_pty_cursor_stays_inside_each_private_screen() {
+    let root = tempfile::tempdir().unwrap();
+    cursor_preference(root.path(), "underline", false);
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--replay-limit", "1"]);
+    term.wait("Scrollback on");
+    for _ in 0..2 {
+        term.send(F12);
+        term.wait(ENTER);
+        term.wait("\x1b[4 q");
+        term.wait("RECENT_REPLY");
+        term.send(F12);
+        term.wait("\x1b[0 q");
+        term.wait(LEAVE);
+        term.wait("Scrollback on");
+    }
+    let public = term.quit();
+    for command in ["\x1b[4 q", "\x1b[0 q"] {
+        assert!(!public.contains(command));
+        assert_eq!(
+            String::from_utf8_lossy(&term.bytes)
+                .matches(command)
+                .count(),
+            2
+        );
+    }
+    assert_eq!(public.matches("RECENT_REPLY").count(), 1);
 }
 
 #[test]

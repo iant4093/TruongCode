@@ -42,7 +42,12 @@ const trigger = () => get('.worker-activity-trigger');
 const dialog = () => get('.worker-activity');
 const choose = () => get('[data-worker-stop]');
 const confirm = () => get('.worker-activity-confirm .button-danger');
-const click = (element: HTMLElement) => act(async () => element.click());
+async function click(element: HTMLElement) {
+  await act(async () => element.click());
+  if (container.querySelector('[data-dialog-status="loading"]')) {
+    await act(async () => { await vi.dynamicImportSettled(); });
+  }
+}
 const key = (key: string, extra: KeyboardEventInit = {}) => act(async () => {
   (document.activeElement ?? window).dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...extra }));
 });

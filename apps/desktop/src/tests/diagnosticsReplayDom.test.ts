@@ -185,6 +185,7 @@ async function mount() {
 async function review() {
   await key(window, 'k', { ctrlKey: true, shiftKey: true, code: 'KeyK' });
   await act(async () => one('.palette-command-row[aria-label="Inspect diagnostics"]').click());
+  await act(async () => { await vi.dynamicImportSettled(); });
   await click('Replay');
 }
 

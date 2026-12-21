@@ -9819,7 +9819,7 @@ impl AppRuntime {
     /// the refreshed settings overview.
     ///
     /// `provider` must be `auto` (Tavily first, then Exa fallback; the
-    /// default), `tavily` (Tavily only) or `exa` (Exa only). Only the global
+    /// default), `tavily`, `exa` or `off` (disable all built-in searches). Only the global
     /// `[websearch] provider` key is written; every other config key (and
     /// other `[websearch]` keys) is preserved and project `opencode.toml` is
     /// never touched. The runtime `websearch` tool reads the global config
@@ -9831,7 +9831,7 @@ impl AppRuntime {
         let runtime = self.require_runtime().await?;
         let Some(parsed) = WebsearchProviderSetting::parse(provider) else {
             return Err(format!(
-                "unknown web search provider `{}`; expected `auto`, `tavily` or `exa`",
+                "unknown web search provider `{}`; expected `auto`, `tavily`, `exa` or `off`",
                 provider.trim()
             ));
         };
@@ -9874,12 +9874,13 @@ impl AppRuntime {
         let runtime = self.require_runtime().await?;
         let requested = match provider.map(str::trim).filter(|value| !value.is_empty()) {
             Some(raw) => WebsearchPreference::parse(raw).ok_or_else(|| {
-                format!("unknown web search provider `{raw}`; expected `auto`, `tavily` or `exa`")
+                format!("unknown web search provider `{raw}`; expected `auto`, `tavily`, `exa` or `off`")
             })?,
             None => match read_websearch_provider(&runtime.loaded.paths) {
                 WebsearchProviderSetting::Auto => WebsearchPreference::Auto,
                 WebsearchProviderSetting::Tavily => WebsearchPreference::Tavily,
                 WebsearchProviderSetting::Exa => WebsearchPreference::Exa,
+                WebsearchProviderSetting::Off => WebsearchPreference::Off,
             },
         };
         let result = run_websearch_test(

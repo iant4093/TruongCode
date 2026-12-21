@@ -17069,6 +17069,9 @@ html[data-resolved-scheme='light'] .mcp-import-check {
   font-size: 13px;
 }
 
+/* Keep the backdrop and keyboard handling live without flashing a
+   temporary card for a fast local import. Keyboard focus stays visible. */
+.confirm-dialog[data-dialog-status='loading']:not(:has(:focus-visible)),
 .deferred-panel-status:has([role='status']) {
   animation: pending-panel 0s 140ms backwards;
 }

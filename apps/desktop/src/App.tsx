@@ -230,14 +230,18 @@ import {
 } from './contract';
 import { BrandWordmark } from './components/BrandWordmark';
 import { ArtifactLibrary, type ArtifactOwner } from './components/ArtifactLibrary';
-import { SessionJobsDialog } from './components/SessionJobsDialog';
+import {
+  DiagnosticsDialog,
+  prepareWorkspaceDialogs,
+  SessionJobsDialog,
+  WorkerActivityDialog,
+} from './components/DeferredDialogs';
 import {
   checkJobCopy, chooseJobAction, interruptJobCopy, reconcileJobCopy, requestJobSnapshot,
   sameJobsOwner, sessionJobsOwner, writeJobCopy,
   type JobsAction, type SessionJobsReview,
 } from './lib/sessionJobs';
-import { DiagnosticsDialog } from './components/DiagnosticsDialog';
-import { RecordingIndicator } from './components/DiagnosticsReplay';
+import { RecordingIndicator } from './components/RecordingIndicator';
 import { DiagnosticHistory } from './lib/diagnosticHistory';
 import { GoalDialog, GoalIndicator, useGoalStatus } from './components/GoalDialog';
 import { goalIntent, goalTarget, sameGoalTarget, type GoalSession } from './lib/goal';
@@ -294,7 +298,6 @@ import { Composer } from './components/Composer';
 import { ShellComposer } from './components/ShellComposer';
 import { ForkOrigin } from './components/ForkOrigin';
 import { canOpenFork, FORK_DISCONNECTED, forgetFork, forkLinks, type ForkScope } from './lib/forkOrigin';
-import { WorkerActivityDialog } from './components/WorkerActivityDialog';
 import { displayedWorkerOwner, sameWorkerOwner, workerOwner, type WorkerOwner } from './lib/workerActivity';
 import { WorkerTranscript } from './components/WorkerTranscript';
 import {
@@ -332,7 +335,7 @@ import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
 import { QuickOpen } from './components/QuickOpen';
 import { QuestionBanner, QuestionDock } from './components/QuestionDock';
-import { SecretEditorModal } from './components/SecretsPanel';
+import { SecretEditorModal } from './components/SecretEditorModal';
 import { goalCommand, isPrivateCommand, isPrivatePrefix, setupCommand, sideCommand, type SetupAction } from './lib/secretCommands';
 import { SecretRequestModal } from './components/SecretRequestModal';
 import { QueuedFollowUps } from './components/QueuedFollowUps';
@@ -5130,7 +5133,9 @@ export function App() {
       }));
       pushToast(
         'success',
-        `Web search provider set to ${websearchProviderLabel(provider)}. Applies to the next search in desktop, TUI and CLI.`,
+        overview.websearch_provider === 'off'
+          ? 'Built-in web search is off for all projects.'
+          : `Web search provider set to ${websearchProviderLabel(overview.websearch_provider)}. Applies to the next search in desktop, TUI and CLI.`,
       );
     } catch (reason) {
       const message = describeError(reason);
@@ -17924,6 +17929,8 @@ export function App() {
         {runBadge !== null && (activeWorkers ? (
           <button type="button" className="session-status session-status-info worker-activity-trigger"
             aria-label="Running, show active workers" title="Show active workers" aria-haspopup="dialog"
+            onPointerEnter={workersUnavailable ? undefined : prepareWorkspaceDialogs}
+            onFocus={prepareWorkspaceDialogs}
             disabled={workersUnavailable} onClick={(event) => openWorkerActivity(event.currentTarget)}>
             <Loader2 size={11} className="spin" aria-hidden="true" />{runBadge.label}
             <ChevronDown size={12} aria-hidden="true" />
@@ -17979,6 +17986,8 @@ export function App() {
             {jobs && (
               <button type="button" ref={jobsTrigger} className="icon-button topbar-action session-jobs-trigger"
                 aria-label="Background jobs" title={jobs.blocked ?? 'Background jobs'} aria-haspopup="dialog"
+                onPointerEnter={jobs.blocked ? undefined : prepareWorkspaceDialogs}
+                onFocus={prepareWorkspaceDialogs}
                 disabled={!!jobs.blocked} onClick={(event) => openSessionJobs(event.currentTarget)}>
                 <Activity size={15} aria-hidden="true" /><span>Jobs</span>
               </button>

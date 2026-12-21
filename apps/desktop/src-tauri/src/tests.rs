@@ -12858,6 +12858,18 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         std::fs::read(&fixture.paths.global_config).unwrap(),
         original
     );
+    let off = invoke_ipc(
+        &webview,
+        "set_websearch_provider",
+        json!({"provider":"off"}),
+    )
+    .unwrap();
+    assert_eq!(off["websearch_provider"], "off");
+    assert_eq!(off["permissions"], overview["permissions"]);
+    assert_eq!(
+        opencode_integrations::config::read_websearch_provider(&fixture.paths).id(),
+        "off"
+    );
     let changed = invoke_ipc(
         &webview,
         "set_websearch_provider",

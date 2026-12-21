@@ -6,17 +6,23 @@ export function localFeature<T>(load: (attempt: number) => Promise<T>) {
   let attempt = 0;
   let ready: { component: T } | null = null;
   let pending: Promise<{ component: T }> | null = null;
+  const request = () => {
+    if (ready) return Promise.resolve(ready);
+    if (!pending) {
+      pending = load(attempt++).then((component) => {
+        ready = { component };
+        return ready;
+      }).finally(() => { pending = null; });
+    }
+    return pending;
+  };
   return {
     current: () => ready,
-    load() {
-      if (ready) return Promise.resolve(ready);
-      if (!pending) {
-        pending = load(attempt++).then((component) => {
-          ready = { component };
-          return ready;
-        }).finally(() => { pending = null; });
-      }
-      return pending;
+    load: request,
+    // Only the first attempt is speculative. A failed load stays idle
+    // until the user explicitly opens the feature or selects Retry.
+    preload() {
+      if (attempt === 0) void request().catch(() => undefined);
     },
   };
 }

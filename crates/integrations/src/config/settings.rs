@@ -211,7 +211,7 @@ pub struct Config {
     /// OpenCode). `None` means no startup script (missing, blank or invalid).
     pub worktree: WorktreeConfig,
     /// T116: global-only default web-search provider preference from
-    /// `[websearch] provider` (`auto` | `tavily` | `exa`). Missing or invalid
+    /// `[websearch] provider` (`auto` | `tavily` | `exa` | `off`). Missing or invalid
     /// values (and any project `[websearch]` table) fall back to
     /// [`WebsearchProviderSetting::Auto`]. The `websearch` tool re-reads the
     /// global config on every call, so the desktop, TUI and CLI all honor the
@@ -249,10 +249,10 @@ impl Default for Config {
 /// T116: persisted default web-search provider preference.
 ///
 /// Stored in the **global** config as `[websearch] provider = "auto" |
-/// "tavily" | "exa"`. `Auto` keeps the original T110 deterministic order
+/// "tavily" | "exa" | "off"`. Boolean `false` is equivalent to `"off"`. `Auto` keeps the original T110 deterministic order
 /// (Tavily first, Exa only when Tavily fails or returns no usable results);
 /// `Tavily` and `Exa` use only that provider with no fallback. Missing,
-/// non-table, non-string or unknown values are tolerated as `Auto` so a
+/// non-table or unknown values are tolerated as `Auto` so a
 /// hand-edited config can never break startup or web search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WebsearchProviderSetting {
@@ -263,14 +263,17 @@ pub enum WebsearchProviderSetting {
     Tavily,
     /// Use Exa only (no fallback to Tavily).
     Exa,
+    /// Disable built-in web searches even for explicit provider arguments.
+    Off,
 }
 
 impl WebsearchProviderSetting {
     /// Every accepted value in UI order.
-    pub const ALL: [WebsearchProviderSetting; 3] = [
+    pub const ALL: [WebsearchProviderSetting; 4] = [
         WebsearchProviderSetting::Auto,
         WebsearchProviderSetting::Tavily,
         WebsearchProviderSetting::Exa,
+        WebsearchProviderSetting::Off,
     ];
 
     /// Stable lowercase id used in `config.toml`, IPC and metadata.
@@ -279,6 +282,7 @@ impl WebsearchProviderSetting {
             WebsearchProviderSetting::Auto => "auto",
             WebsearchProviderSetting::Tavily => "tavily",
             WebsearchProviderSetting::Exa => "exa",
+            WebsearchProviderSetting::Off => "off",
         }
     }
 
@@ -288,6 +292,7 @@ impl WebsearchProviderSetting {
             "auto" => Some(WebsearchProviderSetting::Auto),
             "tavily" => Some(WebsearchProviderSetting::Tavily),
             "exa" => Some(WebsearchProviderSetting::Exa),
+            "off" | "disabled" | "false" => Some(WebsearchProviderSetting::Off),
             _ => None,
         }
     }
@@ -879,20 +884,20 @@ fn subagent_depth_from_value(experimental: &toml::Value) -> Option<u8> {
         .map(|value| if value.as_integer() == Some(2) { 2 } else { 1 })
 }
 
-/// T116: tolerant reader for one raw `[websearch]` value. Only a table with a
-/// string `provider` equal to `auto`/`tavily`/`exa` (trimmed, case-insensitive)
-/// is accepted; everything else means [`WebsearchProviderSetting::Auto`].
+/// Parse the trusted global preference, including OpenCode's boolean opt-out.
 fn websearch_provider_from_value(value: &toml::Value) -> WebsearchProviderSetting {
-    value
-        .as_table()
-        .and_then(|table| table.get("provider"))
+    let provider = value.get("provider");
+    if provider.and_then(toml::Value::as_bool) == Some(false) {
+        return WebsearchProviderSetting::Off;
+    }
+    provider
         .and_then(toml::Value::as_str)
         .and_then(WebsearchProviderSetting::parse)
         .unwrap_or_default()
 }
 
 /// T116: global `[websearch] provider` setting from a parsed config table.
-/// Missing, non-table, non-string and unknown values fall back to `auto`.
+/// Missing, non-table and unknown values fall back to `auto`.
 pub fn websearch_provider_setting(table: &toml::Table) -> WebsearchProviderSetting {
     table
         .get("websearch")
@@ -920,19 +925,20 @@ pub fn apply_websearch_provider(table: &mut toml::Table, provider: WebsearchProv
     }
 }
 
-/// T116: read the saved `[websearch] provider` preference from the global
-/// config at `path`, tolerance-first. Missing files, unreadable files, invalid
-/// TOML and invalid values all resolve to [`WebsearchProviderSetting::Auto`];
-/// this is called on every websearch/test-search call so a config edit applies
-/// immediately and a hand-broken config can never break searching.
+/// Live checks run before requests and retries. A missing config uses the
+/// normal keyless default. A config that exists but cannot be read or parsed
+/// must not silently re-enable external requests.
 pub fn read_websearch_provider_from_path(path: &Path) -> WebsearchProviderSetting {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return WebsearchProviderSetting::Auto;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return WebsearchProviderSetting::Auto
+        }
+        Err(_) => return WebsearchProviderSetting::Off,
     };
-    let Ok(table) = toml::from_str::<toml::Table>(&text) else {
-        return WebsearchProviderSetting::Auto;
-    };
-    websearch_provider_setting(&table)
+    toml::from_str::<toml::Table>(&text)
+        .map(|table| websearch_provider_setting(&table))
+        .unwrap_or(WebsearchProviderSetting::Off)
 }
 
 /// T116: read the saved `[websearch] provider` preference from the global
@@ -1077,6 +1083,48 @@ mod worktree_config_tests {
             )
             .unwrap_err();
             assert!(!error.to_string().contains("private-value"));
+        }
+    }
+
+    #[test]
+    fn search_opt_out_is_global_and_an_unreadable_live_config_never_sends_requests() {
+        let project = "[websearch]\nprovider='tavily'";
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        assert_eq!(
+            read_websearch_provider_from_path(&path),
+            WebsearchProviderSetting::Auto
+        );
+        for raw in ["false", "'off'", "' DISABLED '", "'false'"] {
+            let global = format!("[websearch]\nprovider={raw}\nother=42");
+            assert_eq!(
+                load(&global, project).websearch_provider,
+                WebsearchProviderSetting::Off
+            );
+            assert_eq!(
+                load(project, &global).websearch_provider,
+                WebsearchProviderSetting::Tavily
+            );
+            std::fs::write(&path, &global).unwrap();
+            assert_eq!(
+                read_websearch_provider_from_path(&path),
+                WebsearchProviderSetting::Off
+            );
+        }
+        std::fs::write(&path, "[websearch]\nprovider=false\nbroken =").unwrap();
+        assert_eq!(
+            read_websearch_provider_from_path(&path),
+            WebsearchProviderSetting::Off
+        );
+        assert_eq!(
+            read_websearch_provider_from_path(temp.path()),
+            WebsearchProviderSetting::Off
+        );
+        let mut table = toml::from_str::<toml::Table>("[websearch]\nother=42").unwrap();
+        for setting in WebsearchProviderSetting::ALL {
+            apply_websearch_provider(&mut table, setting);
+            assert_eq!(table["websearch"]["other"].as_integer(), Some(42));
+            assert_eq!(websearch_provider_setting(&table), setting);
         }
     }
 

@@ -872,20 +872,11 @@ impl Runtime {
             // the global config) is read live on every call through this
             // resolver, so a Settings change applies to the next search (and
             // TUI/CLI honor the same file) without rebuilding the runtime. An
-            // explicit tool `provider` argument still overrides it.
+            // explicit tool `provider` argument never overrides Off.
             Arc::new(
                 WebsearchTool::new()
                     .with_env_secrets(Arc::clone(&env_secret_provider))
-                    .with_preference_resolver({
-                        let websearch_config = loaded.paths.global_config.clone();
-                        Arc::new(move || {
-                            match read_websearch_provider_from_path(&websearch_config) {
-                                WebsearchProviderSetting::Auto => WebsearchPreference::Auto,
-                                WebsearchProviderSetting::Tavily => WebsearchPreference::Tavily,
-                                WebsearchProviderSetting::Exa => WebsearchPreference::Exa,
-                            }
-                        })
-                    }),
+                    .with_preference_resolver(search_preference(&loaded.paths)),
             ),
             Arc::new(TodoWriteTool::new()),
         ];
@@ -2282,6 +2273,18 @@ pub fn config_paths(workspace_root: &Path) -> Result<ConfigPaths, ConfigError> {
     Ok(paths)
 }
 
+/// The probe and the actual tool always consult the same trusted path,
+/// including after a long-running permission request and before fallback.
+fn search_preference(paths: &ConfigPaths) -> Arc<dyn Fn() -> WebsearchPreference + Send + Sync> {
+    let path = paths.global_config.clone();
+    Arc::new(move || match read_websearch_provider_from_path(&path) {
+        WebsearchProviderSetting::Auto => WebsearchPreference::Auto,
+        WebsearchProviderSetting::Tavily => WebsearchPreference::Tavily,
+        WebsearchProviderSetting::Exa => WebsearchPreference::Exa,
+        WebsearchProviderSetting::Off => WebsearchPreference::Off,
+    })
+}
+
 /// T116: run the Settings **Test search** probe.
 ///
 /// Builds the production [`WebsearchTool`] with the same T107 env-secret
@@ -2302,6 +2305,7 @@ pub async fn test_websearch(
         Arc::new(StoreEnvSecretProvider::new(paths, workspace_root, &[]));
     WebsearchTool::new()
         .with_env_secrets(provider)
+        .with_preference_resolver(search_preference(paths))
         .test_search(query, preference)
         .await
 }

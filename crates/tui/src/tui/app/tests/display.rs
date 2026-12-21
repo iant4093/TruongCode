@@ -69,16 +69,18 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 30 }
+        Overlay::Transcript { selected: 32 }
     ));
-    assert_eq!(Setting::ALL[30], Setting::Colors);
+    assert_eq!(Setting::ALL[32], Setting::Colors);
     press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 29 }
+        Overlay::Transcript { selected: 31 }
     ));
-    assert_eq!(Setting::ALL[29], Setting::TurnSummary);
+    assert_eq!(Setting::ALL[31], Setting::TurnSummary);
     for (index, expected) in [
+        (30, Setting::CursorBlink),
+        (29, Setting::CursorShape),
         (28, Setting::TabLayout),
         (27, Setting::AltArrows),
         (26, Setting::LeaderDigits),
@@ -119,6 +121,8 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
         (KeyCode::Down, 26, Setting::LeaderDigits, "Leader digits"),
         (KeyCode::Down, 27, Setting::AltArrows, "Alt+↑ / ↓"),
         (KeyCode::Down, 28, Setting::TabLayout, "Tab layout"),
+        (KeyCode::Down, 29, Setting::CursorShape, "Cursor shape"),
+        (KeyCode::Down, 30, Setting::CursorBlink, "Cursor blink"),
     ] {
         press(&mut host, key).await;
         let Overlay::Transcript { selected } = host.state.overlay else {
@@ -132,14 +136,14 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::Down).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 29 }
+        Overlay::Transcript { selected: 31 }
     ));
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 30 }
+        Overlay::Transcript { selected: 32 }
     ));
-    assert_eq!(Setting::ALL[30], Setting::Colors);
+    assert_eq!(Setting::ALL[32], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -212,6 +216,8 @@ async fn palette_finds_display_toggles_without_editing_or_sending_drafts() {
         Setting::ImagePreviews,
         Setting::TurnSummary,
         Setting::Colors,
+        Setting::CursorShape,
+        Setting::CursorBlink,
         Setting::Sidebar,
     ] {
         let before = host.state.view;

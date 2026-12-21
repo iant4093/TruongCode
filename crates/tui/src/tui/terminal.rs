@@ -9,6 +9,7 @@
 //! * `EnableMouseCapture` -> `DisableMouseCapture`
 //! * EnableBracketedPaste -> DisableBracketedPaste
 //! * Optional EnableFocusChange -> DisableFocusChange
+//! * Optional cursor shape -> terminal default
 //! * `Hide` -> `Show`
 //!
 //! [`install_panic_hook`] chains a hook that calls [`restore_terminal`] *before*
@@ -21,6 +22,7 @@
 //! real terminal or panicking the test harness.
 
 pub(super) mod attention;
+pub(super) mod cursor;
 pub(super) mod inline;
 pub(super) mod title;
 
@@ -92,6 +94,7 @@ fn leave_screen() -> io::Result<()> {
     // On native Windows consoles Crossterm restores the mode captured when
     // mouse reporting was enabled. That mode was raw. Always restore cooked
     // input last, even if one of the display operations failed.
+    let cursor = cursor::restore(&mut stdout);
     let mouse = set_mouse_capture(&mut stdout, false);
     let screen = if inline::active() {
         // No alternate screen to leave. Remove only our temporary footer,
@@ -103,7 +106,7 @@ fn leave_screen() -> io::Result<()> {
         execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen, Show)
     };
     let cooked = disable_raw_mode();
-    mouse.and(screen).and(cooked)
+    cursor.and(mouse).and(screen).and(cooked)
 }
 
 pub(super) fn set_mouse_capture(writer: &mut impl Write, enabled: bool) -> io::Result<()> {

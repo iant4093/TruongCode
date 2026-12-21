@@ -49,7 +49,12 @@ const refresh = () => get('[aria-label="Refresh jobs"]');
 const close = () => get('[aria-label="Close background jobs"]');
 const command = () => get('.palette-command-row[aria-label="Background jobs"]');
 const button = (label: string) => Array.from(dialog().querySelectorAll('button')).find((element) => element.textContent === label)!;
-const click = (element: HTMLElement) => act(async () => element.click());
+async function click(element: HTMLElement) {
+  await act(async () => element.click());
+  if (container.querySelector('[data-dialog-status="loading"]')) {
+    await act(async () => { await vi.dynamicImportSettled(); });
+  }
+}
 const key = (key: string, extra: KeyboardEventInit = {}) => act(async () => {
   (document.activeElement ?? window).dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...extra }));
 });
