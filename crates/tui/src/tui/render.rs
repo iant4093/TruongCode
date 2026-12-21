@@ -55,7 +55,7 @@ mod diff;
 mod excerpt;
 mod export;
 mod fork;
-mod jobs;
+pub(super) mod jobs;
 mod mcp;
 mod mcp_prompt;
 mod media;
@@ -279,6 +279,9 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
                 && state.pending_question.is_none()
                 && state.pending_secret.is_none(),
         );
+        if state.active_agent.is_some() {
+            menu.reviewed = None;
+        }
     }
     if let Overlay::Media(menu) = &mut state.overlay {
         menu.confirmation_visible = menu.removing()
@@ -1666,6 +1669,17 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                         "archive"
                     };
                     add_key_hint(&mut spans, "F3", action, theme);
+                    if !state.session_is_archived(row.id)
+                        && state.worker_parent.is_none()
+                        && state.tab_idle()
+                    {
+                        let pin = if state.session_pinned(row) {
+                            "unpin"
+                        } else {
+                            "pin"
+                        };
+                        add_key_hint(&mut spans, "Ctrl+F", pin, theme);
+                    }
                 }
                 add_key_hint(&mut spans, "Del", "delete", theme);
                 add_key_hint(&mut spans, "F5", "refresh", theme);
@@ -1797,6 +1811,8 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                             add_key_hint(&mut spans, "← →", "workers", theme);
                         }
                         add_key_hint(&mut spans, "Enter", "output", theme);
+                    } else if menu.reviewed.is_some() {
+                        add_key_hint(&mut spans, "o", "copy page", theme);
                     }
                     add_key_hint(&mut spans, "F5", "refresh", theme);
                     if menu.row().is_some_and(|row| row.can_stop()) {
@@ -2682,9 +2698,15 @@ impl SessionPickerView<'_> {
             AgentMode::Explore => theme.explore,
         };
         let archived = self.state.session_is_archived(session.id);
-        let badge = match (archived, self.inner_width) {
-            (true, ..36) => "[archived] ".to_owned(),
-            (true, _) => format!("[{}] [archived] ", session.mode.as_str().to_uppercase()),
+        let badge = match (
+            archived,
+            self.state.session_pinned(session),
+            self.inner_width,
+        ) {
+            (true, _, ..36) => "[archived] ".to_owned(),
+            (true, _, _) => format!("[{}] [archived] ", session.mode.as_str().to_uppercase()),
+            (_, true, ..36) => "[pinned] ".to_owned(),
+            (_, true, _) => format!("[{}] [pinned] ", session.mode.as_str().to_uppercase()),
             _ => format!("[{}] ", session.mode.as_str().to_uppercase()),
         };
         let prefix_width = Span::raw(format!("{marker}{badge}")).width();
@@ -2989,8 +3011,17 @@ fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, theme:
             let total = sessions.len();
             let shown = matches.len();
             if query.trim().is_empty() {
+                let order = if matches
+                    .first()
+                    .and_then(|&i| sessions.get(i))
+                    .is_some_and(|row| state.session_pinned(row))
+                {
+                    "pinned first"
+                } else {
+                    "newest first"
+                };
                 format!(
-                    "sessions · newest first · {total} session{}",
+                    "sessions · {order} · {total} session{}",
                     if total == 1 { "" } else { "s" }
                 )
             } else {

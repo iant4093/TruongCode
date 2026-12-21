@@ -7,14 +7,14 @@
 // T107 store rules (the host validates again).
 //
 // Nothing here stores, logs or reads a secret value beyond the in-flight form
-// value passed by the modal. The modal keeps that value in component state
-// only, sends it once to `answer_secret_request`, and clears it on save/close.
+// value passed by the modal. The modal reads the native input once to send
+// it to `answer_secret_request` and clears the field on save or close.
 import type {
   EnvSecretScope,
   PendingSecretRequest,
   SecretRequestResolvedEvent,
 } from '../contract';
-import { SECRET_SCOPE_META, validateSecretValue } from './secrets';
+import { SECRET_NAME_PATTERN, SECRET_SCOPE_META, validateSecretValue } from './secrets';
 
 /** The exact write-only helper line shown under the masked input. */
 export const SECRET_PROMPT_HELPER =
@@ -51,8 +51,8 @@ export function isPendingSecretRequestPayload(value: unknown): value is PendingS
   if (typeof candidate.id !== 'string' || candidate.id.length === 0) return false;
   if (typeof candidate.session_id !== 'string' || candidate.session_id.length === 0) return false;
   if (typeof candidate.call_id !== 'string') return false;
-  if (typeof candidate.name !== 'string' || candidate.name.length === 0) return false;
-  if (typeof candidate.created_at !== 'number' || !Number.isFinite(candidate.created_at)) {
+  if (typeof candidate.name !== 'string' || !SECRET_NAME_PATTERN.test(candidate.name)) return false;
+  if (!Number.isSafeInteger(candidate.created_at)) {
     return false;
   }
   if (candidate.reason !== undefined && candidate.reason !== null && typeof candidate.reason !== 'string') {
@@ -70,12 +70,44 @@ export function isSecretRequestResolvedPayload(
   return (
     typeof candidate.id === 'string' &&
     candidate.id.length > 0 &&
-    typeof candidate.name === 'string' &&
+    typeof candidate.name === 'string' && SECRET_NAME_PATTERN.test(candidate.name) &&
     (candidate.status === 'set' ||
       candidate.status === 'skipped' ||
       candidate.status === 'cancelled') &&
     isSecretScope(candidate.scope)
   );
+}
+
+/** Only copy the public metadata, never arbitrary fields on a bridge payload. */
+function captureSecretRequest({
+  id, name, session_id, call_id, scope, created_at, reason,
+}: PendingSecretRequest): PendingSecretRequest {
+  return Object.freeze({ id, name, session_id, call_id, scope, created_at, reason: reason ?? undefined });
+}
+
+export function sameSecretRequest(a: PendingSecretRequest, b: PendingSecretRequest): boolean {
+  return a === b || (a.id === b.id && a.name === b.name && a.session_id === b.session_id &&
+    a.call_id === b.call_id && a.scope === b.scope && a.created_at === b.created_at &&
+    (a.reason ?? null) === (b.reason ?? null));
+}
+
+/** A malformed, duplicate or contradictory queue cannot prove absence.
+ * Preserve identity across a boot snapshot racing a live request. */
+export function checkedSecretQueue(
+  payload: unknown,
+  known: readonly PendingSecretRequest[],
+): PendingSecretRequest[] | undefined {
+  if (!Array.isArray(payload) || payload.length > 8) return undefined;
+  const ids = new Set<string>();
+  const result: PendingSecretRequest[] = [];
+  for (const entry of payload) {
+    if (!isPendingSecretRequestPayload(entry) || ids.has(entry.id)) return undefined;
+    ids.add(entry.id);
+    const current = known.find((item) => item.id === entry.id);
+    if (current && !sameSecretRequest(current, entry)) return undefined;
+    result.push(current ?? captureSecretRequest(entry));
+  }
+  return result;
 }
 
 /**
@@ -97,7 +129,7 @@ export function upsertPendingSecretRequest(
   pending: PendingSecretRequest,
 ): SecretRequestsState {
   if (state.pending.some((entry) => entry.id === pending.id)) return state;
-  return { ...state, pending: [...state.pending, pending], error: null };
+  return { ...state, pending: [...state.pending, captureSecretRequest(pending)], error: null };
 }
 
 /**
@@ -135,15 +167,7 @@ export function reconcileSecretRequests(
     pending.length === state.pending.length &&
     pending.every((entry, index) => {
       const current = state.pending[index];
-      return (
-        current !== undefined &&
-        current.id === entry.id &&
-        current.name === entry.name &&
-        current.session_id === entry.session_id &&
-        current.call_id === entry.call_id &&
-        current.scope === entry.scope &&
-        (current.reason ?? null) === (entry.reason ?? null)
-      );
+      return current !== undefined && sameSecretRequest(current, entry);
     });
   const ids = new Set(pending.map((entry) => entry.id));
   if (same) {
@@ -155,11 +179,8 @@ export function reconcileSecretRequests(
   }
   return {
     ...state,
-    pending: pending.map((entry) => ({
-      ...entry,
-      reason: entry.reason ?? undefined,
-      scope: normalizeSecretScope(entry.scope),
-    })),
+    pending: pending.map((entry) =>
+      state.pending.find((current) => sameSecretRequest(current, entry)) ?? captureSecretRequest(entry)),
     busyId: state.busyId !== null && ids.has(state.busyId) ? state.busyId : null,
     error: pending.length === 0 ? null : state.error,
   };

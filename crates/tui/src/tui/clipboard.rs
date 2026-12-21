@@ -115,6 +115,23 @@ async fn local_pasteboard(text: &str) -> io::Result<()> {
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
+fn reviewed_terminal(terminal: bool, term: Option<&std::ffi::OsStr>) -> bool {
+    terminal && term.is_none_or(|name| !name.is_empty() && !name.eq_ignore_ascii_case("dumb"))
+}
+
+/// Sensitive shell output must never fall back to writing a clipboard
+/// control sequence into a redirected stream, file or dumb terminal.
+pub(super) async fn send_reviewed(text: &str) -> io::Result<&'static str> {
+    use std::io::IsTerminal;
+    if !reviewed_terminal(
+        io::stdout().is_terminal(),
+        std::env::var_os("TERM").as_deref(),
+    ) {
+        return Err(io::Error::other("Clipboard unavailable"));
+    }
+    send(text).await
+}
+
 pub(super) async fn send(text: &str) -> io::Result<&'static str> {
     #[cfg(target_os = "macos")]
     if std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("SSH_TTY").is_none() {
@@ -140,6 +157,19 @@ mod tests {
     use super::*;
     use crate::tui::state::Effect;
     use uuid::Uuid;
+
+    #[test]
+    fn reviewed_output_refuses_pipes_and_dumb_terminals_before_dispatch() {
+        use std::ffi::OsStr;
+        assert!(!reviewed_terminal(
+            false,
+            Some(OsStr::new("xterm-256color"))
+        ));
+        assert!(!reviewed_terminal(true, Some(OsStr::new("DUMB"))));
+        assert!(!reviewed_terminal(true, Some(OsStr::new(""))));
+        assert!(reviewed_terminal(true, Some(OsStr::new("xterm-256color"))));
+        assert!(reviewed_terminal(true, None));
+    }
 
     #[test]
     fn clipboard_actions_only_copy_visible_conversation_text() {

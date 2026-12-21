@@ -88,8 +88,9 @@ pub(crate) async fn wait(
                 // inline wait, retaining the original total deadline.
                 guard.handed_off = true;
                 drop(ticket);
-                let _ = reply.send(());
-                return Ok(add_metadata(handed_off(spawned),
+                let steered = reply.is_steer();
+                reply.acknowledge();
+                return Ok(add_metadata(handed_off(spawned, steered),
                     json!({"yielded":true,"yield_ms":window})));
             }
         }

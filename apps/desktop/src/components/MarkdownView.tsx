@@ -21,7 +21,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'rea
 import type { FC, MouseEvent } from 'react';
 import { observeCodeBlocks } from '../lib/codeBlocks';
 import { copyToClipboard } from '../lib/clipboard';
-import { ensureHighlighter, highlightCode, isHighlighterReady } from '../lib/highlight';
+import { bundledLanguage, ensureHighlighter, highlightCode, isHighlighterReady } from '../lib/highlight';
 import { renderMarkdown, type MarkdownOptions } from '../lib/markdown';
 import { replyTarget, type FileNavigation } from '../lib/fileNavigation';
 import { splitMermaidFences } from '../lib/mermaidFences';
@@ -50,29 +50,8 @@ const MarkdownViewImpl: FC<{
    */
   mermaid?: boolean | 'closed';
 }> = ({ text, sessionLinks, onOpenSessionLink, navigation, mermaid = false }) => {
-  const [ready, setReady] = useState<boolean>(() => isHighlighterReady());
   const [appearanceTick, setAppearanceTick] = useState(0);
   const timers = useRef<Set<number>>(new Set());
-
-  useEffect(() => {
-    if (ready) return;
-    let cancelled = false;
-    void ensureHighlighter().then((ok) => {
-      if (!cancelled && ok) {
-        setReady(true);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [ready]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    const onAppearanceChange = () => setAppearanceTick((tick) => tick + 1);
-    window.addEventListener(APPEARANCE_CHANGE_EVENT, onAppearanceChange);
-    return () => window.removeEventListener(APPEARANCE_CHANGE_EVENT, onAppearanceChange);
-  }, []);
 
   useEffect(() => {
     const pending = timers.current;
@@ -87,7 +66,6 @@ const MarkdownViewImpl: FC<{
   const renderOptions = useMemo<MarkdownOptions>(
     () => ({
       workspace: navigation?.workspace,
-      ...(ready ? { highlight: highlightCode } : {}),
       ...(onOpenSessionLink
         ? {
             sessionMention: {
@@ -97,33 +75,61 @@ const MarkdownViewImpl: FC<{
           }
         : {}),
     }),
-    [ready, appearanceTick, sessionLinks, onOpenSessionLink, navigation?.workspace],
+    [sessionLinks, onOpenSessionLink, navigation?.workspace],
   );
 
   // T104: with `mermaid` enabled, split fences before rendering so only the
   // non-Mermaid Markdown goes through marked → DOMPurify. With no fences the
   // output is the exact single-container HTML as before.
-  const rendered = useMemo(() => {
-    if (!mermaid) {
-      return { kind: 'single' as const, html: renderMarkdown(text, renderOptions) };
-    }
-    const segments = splitMermaidFences(
-      text,
-      mermaid === 'closed' ? { requireClosed: true } : undefined,
-    );
-    const hasDiagrams = segments.some((segment) => segment.kind === 'mermaid');
-    if (!hasDiagrams) {
-      return { kind: 'single' as const, html: renderMarkdown(text, renderOptions) };
-    }
-    return {
-      kind: 'mixed' as const,
-      segments: segments.map((segment) =>
-        segment.kind === 'markdown'
-          ? { kind: 'markdown' as const, html: renderMarkdown(segment.text, renderOptions) }
-          : { kind: 'mermaid' as const, code: segment.code },
-      ),
-    };
-  }, [text, renderOptions, mermaid]);
+  const { rendered, pending, hasSyntax } = useMemo(() => {
+    // Let the Markdown renderer identify actual code. Inline examples, raw
+    // HTML, diagrams and unfenced prose must not start grammar downloads.
+    const missing = new Set<string>();
+    let hasSyntax = false;
+    const render = (source: string) => renderMarkdown(source, {
+      ...renderOptions,
+      highlight(code, lang) {
+        const language = bundledLanguage(lang);
+        if (!language) return null;
+        hasSyntax = true;
+        if (!isHighlighterReady(lang)) {
+          missing.add(language);
+          return null;
+        }
+        return highlightCode(code, lang);
+      },
+    });
+    const segments = mermaid && splitMermaidFences(text, { requireClosed: mermaid === 'closed' });
+    const rendered = segments && segments.some((segment) => segment.kind === 'mermaid')
+      ? {
+          kind: 'mixed' as const,
+          segments: segments.map((segment) =>
+            segment.kind === 'markdown'
+              ? { kind: 'markdown' as const, html: render(segment.text) }
+              : { kind: 'mermaid' as const, code: segment.code },
+          ),
+        }
+      : { kind: 'single' as const, html: render(text) };
+    return { rendered, hasSyntax, pending: [...missing].sort().join(' ') };
+  }, [text, renderOptions, mermaid, appearanceTick]);
+
+  // Only committed renders can request code. Keep the same subscription
+  // during streaming while the set of missing languages is unchanged.
+  useEffect(() => {
+    if (!pending) return;
+    let cancelled = false;
+    void Promise.all(pending.split(' ').map(ensureHighlighter)).then((loaded) => {
+      if (!cancelled && loaded.some(Boolean)) setAppearanceTick((tick) => tick + 1);
+    });
+    return () => { cancelled = true; };
+  }, [pending]);
+
+  useEffect(() => {
+    if (!hasSyntax) return;
+    const changed = () => setAppearanceTick((tick) => tick + 1);
+    window.addEventListener(APPEARANCE_CHANGE_EVENT, changed);
+    return () => window.removeEventListener(APPEARANCE_CHANGE_EVENT, changed);
+  }, [hasSyntax]);
 
   const root = useRef<HTMLDivElement>(null);
   // A re-highlight of the same Markdown keeps local choices. Replacing the

@@ -7,6 +7,7 @@ import type { PendingSecretRequest, SecretRequestResolvedEvent } from '../contra
 import {
   SECRET_PROMPT_HELPER,
   applySecretRequestResolved,
+  checkedSecretQueue,
   initialSecretRequestsState,
   isNewSecretRequestArrival,
   isPendingSecretRequestPayload,
@@ -14,6 +15,7 @@ import {
   isSecretScope,
   normalizeSecretScope,
   reconcileSecretRequests,
+  sameSecretRequest,
   secretPromptDescription,
   secretPromptHeading,
   secretPromptScopeHint,
@@ -22,6 +24,7 @@ import {
   upsertPendingSecretRequest,
   validateSecretPromptValue,
 } from '../lib/secretPrompt';
+import { matchesSecretReceipt, nextSecretReview } from '../lib/secretPromptReview';
 
 function pending(overrides: Partial<PendingSecretRequest> = {}): PendingSecretRequest {
   return {
@@ -201,5 +204,71 @@ describe('secret prompt copy and validation', () => {
     expect(validateSecretPromptValue('x'.repeat(16 * 1024))).toBeNull();
     expect(validateSecretPromptValue('  padded value  ')).toBeNull();
     expect(validateSecretPromptValue('s3cr3t-value')).toBeNull();
+  });
+});
+
+describe('Secret request and receipt identity', () => {
+  it('captures only immutable public metadata while preserving identity across a live queue merge', () => {
+    const source = { ...pending(), extra: 'ignored', value: 'test-only field' };
+    const state = upsertPendingSecretRequest(initialSecretRequestsState(), source);
+    const original = state.pending[0];
+    expect(Object.isFrozen(original)).toBe(true);
+    expect(Object.keys(original)).not.toContain('value');
+    expect(JSON.stringify(state)).not.toContain('test-only field');
+    source.name = 'MUTATED';
+    expect(original.name).toBe('DEPLOY_TOKEN');
+    const another = pending({ id: 'next', call_id: 'new' });
+    const queue = checkedSecretQueue([pending(), another], state.pending)!;
+    expect(queue[0]).toBe(original);
+    expect(reconcileSecretRequests(state, queue).pending[0]).toBe(original);
+    expect(checkedSecretQueue([], [original])).toEqual([]);
+  });
+
+  it('never treats conflicting or malformed snapshots as an absent or retryable request', () => {
+    const original = pending();
+    for (const change of [
+      { name: 'DIFFERENT' }, { session_id: 'different-chat' }, { reason: 'changed' },
+      { created_at: original.created_at + 1 }, { scope: 'global' as const }, { call_id: 'changed' },
+    ]) {
+      const altered = { ...original, ...change };
+      expect(sameSecretRequest(original, altered)).toBe(false);
+      expect(checkedSecretQueue([altered], [original])).toBeUndefined();
+    }
+    for (const invalid of [
+      {}, null, [original, original], [null], [pending({ name: 'not a variable' })],
+      [pending({ created_at: 1.5 })], Array.from({ length: 9 }, (_, i) => pending({ id: String(i) })),
+    ]) {
+      expect(checkedSecretQueue(invalid, [original])).toBeUndefined();
+    }
+  });
+
+  it('checks the selected scope on set and requested scope on skip or cancel', () => {
+    const original = pending();
+    const chosen = resolved({ scope: 'global' });
+    expect(matchesSecretReceipt(original, chosen, 'global')).toBe(true);
+    expect(matchesSecretReceipt(original, chosen, 'project')).toBe(false);
+    expect(matchesSecretReceipt(original, chosen, 'skip')).toBe(false);
+    expect(matchesSecretReceipt(original, chosen)).toBe(false);
+    for (const wrong of [resolved({ id: 'other' }), resolved({ name: 'OTHER' }), null,
+      resolved({ status: 'cancelled' }), resolved({ status: 'skipped' })]) {
+      expect(matchesSecretReceipt(original, wrong, 'project')).toBe(false);
+    }
+    expect(matchesSecretReceipt(original, resolved({ status: 'skipped' }), 'skip')).toBe(true);
+    expect(matchesSecretReceipt(original, resolved({ status: 'cancelled' }))).toBe(true);
+    expect(matchesSecretReceipt(original, resolved({ status: 'cancelled', scope: 'global' }))).toBe(false);
+  });
+
+  it('keeps one dialog at a time and changes identity on a moved owner or a different exact request', () => {
+    const original = pending();
+    const owner = { workspace: '/work', root: 'chat' };
+    expect(nextSecretReview(null, original, owner, true, false, 1)).toBeNull();
+    const live = nextSecretReview(null, original, owner, false, false, 1)!;
+    expect(nextSecretReview(live, original, { ...owner }, true, false, 2)).toBe(live);
+    expect(nextSecretReview(live, pending(), owner, true, false, 2)).toBeNull();
+    expect(nextSecretReview(live, pending(), owner, false, false, 2)).not.toBe(live);
+    expect(nextSecretReview(live, original, owner, false, true, 2)).not.toBe(live);
+    for (const moved of [null, { ...owner, root: 'new' }, { ...owner, workspace: '/new' }]) {
+      expect(nextSecretReview(live, original, moved, false, false, 2)).not.toBe(live);
+    }
   });
 });

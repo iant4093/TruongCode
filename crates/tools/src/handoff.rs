@@ -1,6 +1,7 @@
 //! Per-runtime controls for moving an already running tool call into the
 //! background. A request belongs to one launch, never to a future command.
 
+use opencode_core::agent::{AgentRunner, SteerError, SteerReceipt};
 use opencode_core::{background_shells::ShellEntry, AgentEvent, ToolContext};
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Mutex, Weak};
@@ -9,7 +10,28 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 type Key = (Uuid, Uuid, String);
-type Request = oneshot::Sender<()>;
+/// Manual transfers need a live caller to receive the result. A steer
+/// already belongs to the runner and must not wait for shell completion.
+pub(crate) enum Request {
+    Manual(oneshot::Sender<()>),
+    Steer,
+}
+
+impl Request {
+    pub(crate) fn is_closed(&self) -> bool {
+        matches!(self, Self::Manual(reply) if reply.is_closed())
+    }
+
+    pub(crate) fn is_steer(&self) -> bool {
+        matches!(self, Self::Steer)
+    }
+
+    pub(crate) fn acknowledge(self) {
+        if let Self::Manual(reply) = self {
+            let _ = reply.send(());
+        }
+    }
+}
 
 struct Launch {
     requests: mpsc::Sender<Request>,
@@ -67,6 +89,37 @@ impl ForegroundShells {
             .is_some_and(Launch::running)
     }
 
+    /// Admit an explicit user steer and release only that turn's blocking
+    /// shell waits. The host verifies primary ownership before calling this.
+    ///
+    /// Keep registration locked across synchronous admission. A rejection
+    /// sends nothing and a command started in response to the new message
+    /// cannot accidentally inherit this request. Each launch still checks
+    /// cancellation, exit and capacity at the point of transfer.
+    pub fn steer_parent(
+        &self,
+        runner: &AgentRunner,
+        prompt: &str,
+    ) -> Result<SteerReceipt, SteerError> {
+        let launches = self.launches.lock().unwrap_or_else(|p| p.into_inner());
+        let receipt = runner.steer(prompt)?;
+        if runner.mode().is_read_only() || runner.is_cancelled() {
+            return Ok(receipt);
+        }
+        for ((session, _, _), launch) in launches.iter() {
+            if *session == receipt.session_id
+                && launch.running()
+                && launch.shell.upgrade().is_some_and(|shell| {
+                    shell.session_id() == *session
+                        && shell.workspace_root() == runner.config().workspace_root
+                })
+            {
+                let _ = launch.requests.try_send(Request::Steer);
+            }
+        }
+        Ok(receipt)
+    }
+
     /// Request a handoff for each distinct running call in this snapshot.
     /// Count only transfers the supervising tools have actually committed.
     pub async fn handoff(&self, session_id: Uuid, message_id: Uuid, call_ids: &[String]) -> usize {
@@ -80,7 +133,7 @@ impl ForegroundShells {
                     && launch.running()
                 {
                     let (reply, ack) = oneshot::channel();
-                    if launch.requests.try_send(reply).is_ok() {
+                    if launch.requests.try_send(Request::Manual(reply)).is_ok() {
                         pending.push(ack);
                     }
                 }

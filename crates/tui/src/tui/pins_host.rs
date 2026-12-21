@@ -1,0 +1,224 @@
+//! A terminal's private session pins remain independent of desktop pins.
+//! Never write while opening a list. Reread under the lock for each explicit
+//! add or remove so concurrent terminals preserve each other's choices.
+use super::{workspace_host::directory_id, Host, Overlay, SessionRecord};
+use crate::{
+    tui::{
+        preference_store::{self, StoreLock},
+        state::pins::{Intent, Pins, Scope, INVALID, STALE},
+    },
+    worktrees::WorkspaceDirectory,
+};
+use opencode_storage::snapshots::workspace_hash;
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, path::PathBuf};
+use uuid::Uuid;
+
+const MAX_BYTES: u64 = 128 * 1024;
+const MAX_PINS: usize = 1024;
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pin {
+    session: Uuid,
+    created_at: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileData {
+    version: u8,
+    workspace: String,
+    device: u64,
+    directory: u64,
+    pins: Vec<Pin>,
+}
+
+struct Store {
+    directory: PathBuf,
+    name: String,
+    scope: Scope,
+    folder: WorkspaceDirectory,
+    project: WorkspaceDirectory,
+}
+
+impl Store {
+    fn open(host: &Host) -> Result<Self> {
+        if !host.workspace_identity_matches() {
+            return Err(STALE);
+        }
+        let root = &host.runtime.workspace_root;
+        let directory = preference_store::private_directory(&host.runtime).ok_or(INVALID)?;
+        let workspace = workspace_hash(root);
+        Ok(Self {
+            folder: WorkspaceDirectory::open(&directory).map_err(|_| INVALID)?,
+            project: WorkspaceDirectory::open(root).map_err(|_| STALE)?,
+            name: format!("tui-pins-{workspace}.json"),
+            scope: Scope {
+                workspace,
+                project: directory_id(root).map_err(|_| STALE)?,
+                store: directory_id(&directory).map_err(|_| INVALID)?,
+            },
+            directory,
+        })
+    }
+
+    fn current(&self, host: &Host) -> bool {
+        self.folder.is_current()
+            && self.project.is_current()
+            && directory_id(&self.directory).ok() == Some(self.scope.store)
+            && directory_id(&host.runtime.workspace_root).ok() == Some(self.scope.project)
+            && preference_store::private_directory(&host.runtime).as_ref() == Some(&self.directory)
+    }
+
+    fn read(&self) -> Result<FileData> {
+        let Some(bytes) =
+            preference_store::read_private(&self.directory.join(&self.name), MAX_BYTES)
+                .map_err(|_| INVALID)?
+        else {
+            return Ok(FileData {
+                version: 1,
+                workspace: self.scope.workspace.clone(),
+                device: self.scope.project.device,
+                directory: self.scope.project.file,
+                pins: Vec::new(),
+            });
+        };
+        let data: FileData = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+        let mut seen = HashSet::new();
+        if data.version != 1
+            || data.workspace != self.scope.workspace
+            || data.device != self.scope.project.device
+            || data.directory != self.scope.project.file
+            || data.pins.len() > MAX_PINS
+            || data
+                .pins
+                .iter()
+                .any(|pin| pin.session.is_nil() || pin.created_at < 0 || !seen.insert(pin.session))
+        {
+            return Err(INVALID);
+        }
+        Ok(data)
+    }
+
+    fn display(&self, data: FileData) -> Pins {
+        Pins::new(
+            self.scope.clone(),
+            data.pins.into_iter().map(|p| (p.session, p.created_at)),
+        )
+    }
+
+    fn load(host: &Host) -> Result<Pins> {
+        let store = Self::open(host)?;
+        let data = store.read()?;
+        if !store.current(host) {
+            return Err(STALE);
+        }
+        Ok(store.display(data))
+    }
+
+    fn save(host: &Host, intent: &Intent) -> Result<Pins> {
+        let row = host.state.selected_session_record().ok_or(STALE)?;
+        let store = Self::open(host)?;
+        let current = || store.current(host) && host.pin_owner(intent, row);
+        if store.scope != intent.scope || !current() {
+            return Err(STALE);
+        }
+        let lock = StoreLock::acquire(&store.directory.join(format!(".{}.lock", store.name)))
+            .map_err(|_| "Session pins are busy or unavailable. Try again.")?;
+        preference_store::check_private(&lock.0).map_err(|_| INVALID)?;
+        let mut data = store.read()?;
+        // Prune deleted, replaced or moved IDs only during this explicit
+        // update. Archives are reversible, so retain their place on disk.
+        let existing: HashSet<_> = host
+            .runtime
+            .repository
+            .list_sessions_for_workspace(&host.runtime.workspace_key, None)
+            .map_err(|_| STALE)?
+            .into_iter()
+            .filter(|row| row.parent_id.is_none())
+            .map(|row| (row.id, row.created_at))
+            .collect();
+        data.pins
+            .retain(|pin| existing.contains(&(pin.session, pin.created_at)));
+        if intent.enabled {
+            if !data.pins.iter().any(|pin| pin.session == row.id) {
+                if data.pins.len() >= MAX_PINS {
+                    return Err("Session pin limit reached. Unpin another chat first.");
+                }
+                data.pins.push(Pin {
+                    session: row.id,
+                    created_at: row.created_at,
+                });
+            }
+        } else {
+            data.pins.retain(|pin| pin.session != row.id);
+        }
+        let bytes = serde_json::to_vec(&data).map_err(|_| INVALID)?;
+        preference_store::replace_checked(
+            &store.directory,
+            &store.name,
+            &bytes,
+            MAX_BYTES,
+            current,
+        )
+        .map_err(|_| INVALID)?;
+        Ok(store.display(data))
+    }
+}
+
+impl Host {
+    fn pin_owner(&self, intent: &Intent, row: &SessionRecord) -> bool {
+        self.state.tab_idle()
+            && self.active_job.is_none()
+            && self.turn_runner.is_none()
+            && self
+                .prompt_owner(intent.owner)
+                .is_some_and(|current| current.created_at == intent.owner_created)
+            && row.id == intent.target
+            && row.parent_id.is_none()
+            && row.workspace_path == self.runtime.workspace_key
+            && row.created_at == intent.created_at
+            && row.updated_at == intent.updated_at
+            && !self.state.session_is_archived(row.id)
+            && self.state.session_pinned(row) != intent.enabled
+            && self
+                .runtime
+                .repository
+                .get_session(row.id)
+                .is_ok_and(|found| found.as_ref() == Some(row))
+            && self
+                .runtime
+                .repository
+                .session_archives()
+                .is_ok_and(|flags| flags.get(&row.id) != Some(&true))
+    }
+
+    pub(super) fn load_session_pins(&mut self, preserve: bool) {
+        match Store::load(self) {
+            Ok(pins) => self.state.set_session_pins(pins, preserve),
+            Err(message) => {
+                self.state.set_session_pins(Pins::default(), preserve);
+                if matches!(&self.state.overlay, Overlay::Sessions { error: None, .. }) {
+                    self.state.sessions_refresh_failed(message.into());
+                }
+            }
+        }
+    }
+
+    pub(super) fn set_session_pin(&mut self, ticket: Uuid) {
+        let Some(intent) = self.state.take_session_pin(ticket) else {
+            return;
+        };
+        match Store::save(self, &intent) {
+            Ok(pins) => {
+                self.state.set_session_pins(pins, true);
+                if let Overlay::Sessions { error, .. } = &mut self.state.overlay {
+                    *error = None;
+                }
+            }
+            Err(message) => self.state.sessions_refresh_failed(message.into()),
+        }
+    }
+}

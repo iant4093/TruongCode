@@ -2640,7 +2640,9 @@ function ComposerImpl({
                     title={
                       attachments.length > 0
                         ? queueErrors.steer
-                        : keys.busyTitle
+                        : onBackgroundShells
+                          ? `${keys.busyTitle} · Running commands can continue in the background`
+                          : keys.busyTitle
                     }
                   >
                     <CornerDownRight size={14} strokeWidth={1.8} aria-hidden="true" />

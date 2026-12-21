@@ -1,9 +1,11 @@
 // Keep optional tools out of the first chat's dependency graph. All modules
 // are packaged locally. Loading a panel must never suspend the workbench.
-import { useCallback, useLayoutEffect, useState } from 'react';
+import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type { ComponentProps } from 'react';
 import { localFeature, useLocalFeature } from '../lib/localFeature';
 import { PanelStatus, TerminalStatus } from './PanelStatus';
+import { FileTabsBar } from './FileTabsBar';
+import { useFileViewerKeys } from '../lib/fileViewerKeys';
 import type { ReviewPanelProps } from './ReviewPanel';
 import type { TerminalPanelProps } from './TerminalPanel';
 
@@ -21,7 +23,9 @@ function panel<T, K extends keyof T>(load: () => Promise<T>, url: string, key: K
 
 const settings = panel(() => import('./SettingsView'), '__packaged_panel__/SettingsView', 'SettingsView');
 const setup = panel(() => import('./SetupView'), '__packaged_panel__/SetupView', 'SetupView');
-const review = panel(() => import('./ReviewPanel'), '__packaged_panel__/ReviewPanel', 'ReviewPanel');
+const readers = panel(() => import('./WorkspaceReaders'), '__packaged_panel__/WorkspaceReaders', 'WorkspaceReaders');
+const files = panel(() => import('./FilesPanel'), '__packaged_panel__/FilesPanel', 'FilesPanel');
+const inspector = panel(() => import('./Inspector'), '__packaged_panel__/Inspector', 'Inspector');
 const terminal = panel(() => import('./TerminalPanel'), '__packaged_panel__/TerminalPanel', 'TerminalPanel');
 
 export function SettingsView(props: ComponentProps<typeof import('./SettingsView').SettingsView>) {
@@ -34,9 +38,64 @@ export function SetupView(props: ComponentProps<typeof import('./SetupView').Set
   return Component ? <Component {...props} /> : <PanelStatus name="setup" {...loading} back={props.onCancel} />;
 }
 
-export function ReviewPanel(props: ReviewPanelProps) {
-  const { Component, ...loading } = useLocalFeature(review, props.open);
+type ViewerProps = ComponentProps<typeof import('./FileViewer').FileViewer>;
+
+function ViewerStatus({ tabs, suspended, onClose, failed, retry }: Pick<ViewerProps, 'tabs' | 'suspended' | 'onClose'> & {
+  failed: boolean;
+  retry: () => void;
+}) {
+  const panel = useRef<HTMLDivElement>(null);
+  useFileViewerKeys({ panel, tabs, suspended, onClose });
+  useLayoutEffect(() => {
+    if (suspended) return;
+    const target = failed ? '.deferred-panel-status button' : '.file-tabs [aria-selected=true]';
+    (panel.current?.querySelector<HTMLElement>(target) ?? panel.current)?.focus({ preventScroll: true });
+  }, [suspended, failed]);
+  return <div className="file-viewer-layer" role="presentation" inert={suspended}>
+    <div ref={panel} className="file-viewer-panel has-tabs" role="dialog"
+      aria-modal="true" aria-label="File viewer" tabIndex={-1}>
+      {tabs && <FileTabsBar {...tabs} />}
+      <div className="file-viewer-body">
+        <PanelStatus name="the file viewer" failed={failed} retry={retry} back={onClose} />
+      </div>
+    </div>
+  </div>;
+}
+
+export function FileViewer(props: ViewerProps) {
+  // App owns file reads, request cancellation, tabs and the document key.
+  // Loading the reader never delays a read or starts a second one on retry.
+  const [initialWatchSeq] = useState(props.watchEvent?.seq ?? 0);
+  const { Component: Readers, ...loading } = useLocalFeature(readers);
+  return Readers ? <Readers.FileViewer {...props} initialWatchSeq={initialWatchSeq} />
+    : <ViewerStatus tabs={props.tabs} suspended={props.suspended} onClose={props.onClose} {...loading} />;
+}
+
+type FilesProps = ComponentProps<typeof import('./FilesPanel').FilesPanel>;
+
+// Even a hidden tree can contain thousands of rows. A composer or transcript
+// update should neither rebuild those rows nor detach every tree item ref.
+export const FilesPanel = memo(function FilesPanel(props: FilesProps) {
+  const { Component, ...loading } = useLocalFeature(files, props.open);
   if (Component) return <Component {...props} />;
+  return <section className="dock-panel files-panel" id="dock-panel-files" role="tabpanel"
+    aria-labelledby="dock-tab-files" hidden={!props.open} inert={!props.open} data-dock-panel="files">
+    {props.open && <PanelStatus name="Files" {...loading} back={props.onClose} />}
+  </section>;
+});
+
+export function Inspector(props: ComponentProps<typeof import('./Inspector').Inspector>) {
+  const { Component, ...loading } = useLocalFeature(inspector, props.open);
+  if (Component) return <Component {...props} />;
+  return <section className="dock-panel inspector-panel" id="dock-panel-inspector" role="tabpanel"
+    aria-labelledby="dock-tab-inspector" hidden={!props.open} inert={!props.open} data-dock-panel="inspector">
+    {props.open && <PanelStatus name="Inspector" {...loading} />}
+  </section>;
+}
+
+export function ReviewPanel(props: ReviewPanelProps) {
+  const { Component: Readers, ...loading } = useLocalFeature(readers, props.open);
+  if (Readers) return <Readers.ReviewPanel {...props} />;
   return props.open ? <PanelStatus name="Review" {...loading} back={props.onClose} /> : null;
 }
 

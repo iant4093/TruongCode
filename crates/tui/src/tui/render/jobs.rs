@@ -5,7 +5,7 @@ use super::{
 };
 use crate::tui::{
     markdown::{wrap_line, WrapMode},
-    state::jobs::Menu,
+    state::jobs::{Menu, Page, Tail},
 };
 
 fn geometry(area: Rect) -> Option<Rect> {
@@ -19,33 +19,72 @@ fn geometry(area: Rect) -> Option<Rect> {
     ))
 }
 
-fn output(menu: &Menu, width: usize) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if let Some(tail) = &menu.output {
-        for line in tail.lines.iter() {
-            lines.extend(wrap_line(
-                Line::from(line.clone()),
-                width,
-                WrapMode::Word,
-                &[],
-            ));
+fn output(tail: &Tail, width: usize) -> Vec<Line<'static>> {
+    tail.lines
+        .iter()
+        .flat_map(|line| wrap_line(Line::from(line.clone()), width, WrapMode::Word, &[]))
+        .collect()
+}
+
+fn has_text(line: &Line<'_>) -> bool {
+    line.spans
+        .iter()
+        .any(|span| !span.content.trim().is_empty())
+        && line.to_string() != "[line hidden]"
+}
+
+/// Reconstruct the exact displayed rows. A wrapped line cut off above or
+/// below the viewport must never bring unseen text to the clipboard.
+pub(in crate::tui) fn copy_page(page: &Page) -> Option<zeroize::Zeroizing<String>> {
+    let lines = output(&page.snapshot, page.width);
+    let mut text = zeroize::Zeroizing::new(String::new());
+    let mut visible = false;
+    for (i, line) in lines.iter().skip(page.offset).take(page.rows).enumerate() {
+        if i != 0 {
+            text.push('\n');
+        }
+        visible |= has_text(line);
+        for span in &line.spans {
+            text.push_str(&span.content);
         }
     }
-    lines
+    visible.then_some(text)
 }
 
 pub(super) fn prepare(area: Rect, menu: &mut Menu, clear: bool) {
     menu.visible = false;
+    menu.reviewed = None;
     let Some(rect) = geometry(area).filter(|_| clear) else {
         menu.disarm();
         return;
     };
     menu.visible = menu.pending.is_none();
     menu.page = usize::from(rect.height.saturating_sub(6)).max(1);
-    if menu.output.is_some() {
-        let all = output(menu, usize::from(rect.width.saturating_sub(2)));
+    if let Some(tail) = &menu.output {
+        let width = usize::from(rect.width.saturating_sub(2));
+        let all = output(tail, width);
+        // Keep a reader at the end of the same reviewed output when a
+        // resize wraps its final lines. Preserve an earlier scroll position.
+        let at_end = menu.offset >= menu.limit;
         menu.limit = all.len().saturating_sub(menu.page);
-        menu.offset = menu.offset.min(menu.limit);
+        menu.offset = if at_end {
+            menu.limit
+        } else {
+            menu.offset.min(menu.limit)
+        };
+        if menu.visible
+            && menu.confirm.is_none()
+            && tail.captured
+            && all.iter().skip(menu.offset).take(menu.page).any(has_text)
+        {
+            menu.reviewed = menu.row().map(|row| Page {
+                key: row.key.clone(),
+                snapshot: tail.clone(),
+                offset: menu.offset,
+                rows: menu.page,
+                width,
+            });
+        }
     }
 }
 
@@ -95,10 +134,20 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
             },
             theme.muted_style(),
         ));
-        let body = output(menu, width);
+        let body = output(tail, width);
         lines.extend(body.into_iter().skip(menu.offset).take(page));
+        if let Some(notice) = menu.notice {
+            lines.push(Line::styled(
+                truncate_display(notice, width),
+                theme.muted_style(),
+            ));
+        }
         lines.push(Line::styled(
-            "↑↓  Scroll    F5  Refresh    Esc  Back",
+            if menu.reviewed.is_some() {
+                "↑↓ Scroll  o Copy page  F5 Refresh  Esc Back"
+            } else {
+                "↑↓  Scroll    F5  Refresh    Esc  Back"
+            },
             heading,
         ));
     } else {

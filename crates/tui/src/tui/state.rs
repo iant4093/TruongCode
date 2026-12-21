@@ -297,6 +297,8 @@ pub enum Effect {
         /// Desired status, based on the marker shown to the user.
         archived: bool,
     },
+    /// Apply the requested pin state of the exact highlighted parent.
+    SessionPin(Uuid),
     /// T117: persist the inline rename from the `/sessions` manager. The host
     /// calls `SqliteRepository::update_session_title` (title-only; no runtime
     /// rebuild) and reports the result through `AppState::session_renamed` /
@@ -658,6 +660,8 @@ mod edit;
 #[path = "jobs.rs"]
 pub(super) mod jobs;
 mod marks;
+#[path = "pins.rs"]
+pub(super) mod pins;
 mod recall;
 #[path = "scrollbar.rs"]
 pub(super) mod scrollbar;
@@ -1199,12 +1203,14 @@ pub enum Overlay {
         /// Selected index into the displayed model rows.
         selected: usize,
     },
-    /// T117: session manager listing persisted sessions, newest first.
+    /// Session manager listing pinned chats followed by recent sessions.
     Sessions {
         /// Sessions loaded from the repository.
         sessions: Vec<SessionRecord>,
         /// Archived top-level chats remain visible and selectable.
         archived: HashSet<Uuid>,
+        /// Per-project pin ranks, bound to the current session incarnations.
+        pins: Box<pins::Pins>,
         /// Case-insensitive filter typed by the user (empty = all sessions).
         /// Matches title, mode, model id and short id; see
         /// [`filter_session_indices`].
@@ -2648,6 +2654,7 @@ impl AppState {
             matches: (0..sessions.len()).collect(),
             sessions,
             archived: HashSet::new(),
+            pins: Box::default(),
             query: String::new(),
             selected: 0,
             action: SessionAction::Browse,
@@ -2701,6 +2708,8 @@ impl AppState {
             return false;
         }
         let Overlay::Sessions {
+            pins,
+            archived,
             query,
             selected,
             action,
@@ -2717,7 +2726,7 @@ impl AppState {
         }
         query.push(ch);
         *selected = 0;
-        *matches = filter_session_indices(sessions, query);
+        *matches = pins.matches(sessions, archived, query);
         *error = None;
         true
     }
@@ -2725,6 +2734,8 @@ impl AppState {
     /// Remove the last filter character.
     pub fn backspace_session_filter(&mut self) -> bool {
         let Overlay::Sessions {
+            pins,
+            archived,
             query,
             selected,
             action,
@@ -2741,7 +2752,7 @@ impl AppState {
         }
         query.pop();
         *selected = 0;
-        *matches = filter_session_indices(sessions, query);
+        *matches = pins.matches(sessions, archived, query);
         *error = None;
         true
     }
@@ -2873,6 +2884,8 @@ impl AppState {
     /// not open.
     pub fn apply_sessions_refresh(&mut self, mut sessions: Vec<SessionRecord>) -> bool {
         let Overlay::Sessions {
+            pins,
+            archived,
             sessions: current,
             matches,
             query,
@@ -2894,7 +2907,7 @@ impl AppState {
         if let Some(active) = current.iter().find(|row| Some(row.id) == self.session_id) {
             self.session_title = active.title.clone();
         }
-        *matches = filter_session_indices(current, query);
+        *matches = pins.matches(current, archived, query);
         let indices = &*matches;
         *selected = selected_id
             .and_then(|id| {
@@ -2923,6 +2936,8 @@ impl AppState {
             self.session_title = updated.title.clone();
         }
         if let Overlay::Sessions {
+            pins,
+            archived,
             sessions,
             query,
             selected,
@@ -2938,7 +2953,7 @@ impl AppState {
                 sessions.push(updated.clone());
             }
             sort_sessions_newest_first(sessions);
-            *matches = filter_session_indices(sessions, query);
+            *matches = pins.matches(sessions, archived, query);
             let indices = &*matches;
             *selected = indices
                 .iter()
@@ -3011,6 +3026,8 @@ impl AppState {
         updated_at: i64,
     ) {
         let Overlay::Sessions {
+            pins,
+            archived,
             sessions,
             query,
             selected,
@@ -3034,7 +3051,7 @@ impl AppState {
         }
         record.updated_at = record.updated_at.max(updated_at);
         sort_sessions_newest_first(sessions);
-        *matches = filter_session_indices(sessions, query);
+        *matches = pins.matches(sessions, archived, query);
         let indices = &*matches;
         if let Some(id) = selected_id {
             if let Some(position) = indices

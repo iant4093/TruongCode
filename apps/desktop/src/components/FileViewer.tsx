@@ -177,7 +177,6 @@ import { ImageZoomViewer } from './ImageZoomViewer';
 import { MarkdownFilePreview } from './MarkdownFilePreview';
 import { MermaidDiagram } from './MermaidDiagram';
 import {
-  getContextMenuRequest,
   showContextMenu,
   toContextSections,
   type ContextMenuIcon,
@@ -185,7 +184,8 @@ import {
 
 import { FileSource, type FileContextActions } from './FileSource';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
-import { FileTabsBar, handleFileTabKey, type FileTabControls } from './FileTabsBar';
+import { useFileViewerKeys } from '../lib/fileViewerKeys';
+import { FileTabsBar, type FileTabControls } from './FileTabsBar';
 import type { FilePosition } from '../lib/fileTabs';
 
 type MediaState =
@@ -214,6 +214,7 @@ export function FileViewer({
   onRetry,
   onRefresh,
   watchEvent,
+  initialWatchSeq,
   onOpenInEditor,
   onReveal,
   onOpenFile,
@@ -252,6 +253,8 @@ export function FileViewer({
    * path-guarded stat confirmation. Absent in legacy callers/tests.
    */
   watchEvent?: { seq: number; kind: WorkspaceWatchMatch } | null;
+  /** Do not lose changes received while this document’s reader was loading. */
+  initialWatchSeq?: number;
   /** Open the loaded file in an editor (`null` = the host's default choice). */
   onOpenInEditor: (path: string, editorId: string | null) => void;
   /** Reveal the loaded file in Finder / File Explorer / the file manager. */
@@ -263,8 +266,6 @@ export function FileViewer({
   const closeRef = useRef<HTMLButtonElement>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
   const [copied, setCopied] = useState(false);
-  const closeRefCallback = useRef(onClose);
-  closeRefCallback.current = onClose;
   const displayPath = file?.path ?? path;
   const displayName = file?.name ?? (path.split('/').pop() || path);
   const targetReady = !loading && error === null && displayPath.trim().length > 0;
@@ -294,14 +295,12 @@ export function FileViewer({
   // Preview↔Source toggle keeps the zoom/pan; reset on file/refresh/retry.
   const [imageZoom, setImageZoom] = useState<ImageZoomState>(() => initialImageZoom());
   const [imageFullscreen, setImageFullscreen] = useState(false);
-  const imageFullscreenRef = useRef(false);
-  imageFullscreenRef.current = imageFullscreen;
   // T83 live refresh state.
   const [freshness, setFreshness] = useState<FileFreshness>('current');
   const [refreshing, setRefreshing] = useState(false);
   const [justUpdated, setJustUpdated] = useState(false);
   // T105: the watch seq this viewer mounted with is never re-applied.
-  const watchSeqRef = useRef(watchEvent?.seq ?? 0);
+  const watchSeqRef = useRef(initialWatchSeq ?? watchEvent?.seq ?? 0);
   const watchProbeRef = useRef(0);
   const [checkingPreview, setCheckingPreview] = useState(false);
   // T119 table tools. Sort/filter state lives here (not inside the preview
@@ -472,8 +471,6 @@ export function FileViewer({
   const restored = useRef(false);
   const ready = targetReady && file !== null;
   const find = useFileFind(ready && mode === 'source' && !file.binary ? file : null, tabs);
-  const controlsRef = useRef({ tabs, suspended, find });
-  controlsRef.current = { tabs, suspended, find };
   useLayoutEffect(() => {
     if (!ready || !onRemember) return;
     const scroll = panelRef.current?.querySelector<HTMLElement>('.file-viewer-code-wrap, .file-preview-scroll');
@@ -663,63 +660,10 @@ export function FileViewer({
     };
   }, [watchEvent]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      const current = controlsRef.current;
-      if (current.suspended || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-      // The T32 Open-in overflow uses the shared T27 context menu: while that
-      // menu is open it owns Escape/Tab/arrows and restores focus itself.
-      if (getContextMenuRequest() !== null) return;
-      if (current.tabs && !imageFullscreenRef.current && handleFileTabKey(event, current.tabs)) return;
-      if (!imageFullscreenRef.current && current.find.handleKey(event)) return;
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.repeat) return;
-        // T113: the fullscreen image overlay is the topmost layer; Esc closes
-        // only that overlay and restores focus to the expand button. A second
-        // Esc closes the FileViewer as before.
-        if (imageFullscreenRef.current) {
-          setImageFullscreen(false);
-          return;
-        }
-        const cancelComment = panelRef.current?.querySelector<HTMLButtonElement>('[data-source-cancel]');
-        if (cancelComment) cancelComment.click();
-        else closeRefCallback.current();
-        return;
-      }
-      if (event.key !== 'Tab') return;
-      // T113: while the image is fullscreen (a portal outside the panel), Tab
-      // is trapped inside the fullscreen dialog instead of the panel behind it.
-      const scope = imageFullscreenRef.current
-        ? document.querySelector<HTMLElement>('[data-image-fullscreen]')
-        : panelRef.current;
-      if (!scope) return;
-      const focusables = Array.from(
-        scope.querySelectorAll<HTMLElement>(
-          'button:not([disabled]):not([tabindex="-1"]), a[href], input:not([disabled]), textarea:not([disabled]), [tabindex="0"]',
-        ),
-      ).filter((element) => element.offsetParent !== null);
-      if (focusables.length === 0) {
-        event.preventDefault();
-        return;
-      }
-      const first = focusables[0]!;
-      const last = focusables[focusables.length - 1]!;
-      const active = document.activeElement;
-      if (event.shiftKey) {
-        if (active === first || !scope.contains(active)) {
-          event.preventDefault();
-          last.focus();
-        }
-      } else if (active === last || !scope.contains(active)) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, []);
+  useFileViewerKeys({
+    tabs, suspended, onClose, panel: panelRef, handleFind: find.handleKey,
+    fullscreen: imageFullscreen, exitFullscreen: () => setImageFullscreen(false),
+  });
 
   function openMoreOptions() {
     const anchor = moreRef.current;

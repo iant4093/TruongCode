@@ -4,7 +4,7 @@
 use super::{excerpt_host::reference_protection, Background, Host, Overlay};
 use crate::tui::{
     file_search::workspace_context,
-    state::jobs::{Action, Key, Pending, Row, Tail, STALE},
+    state::jobs::{Action, Key, Page, Pending, Row, Tail, STALE},
 };
 use opencode_core::{
     background_shells::{BackgroundShells, KillReason, ShellEntry},
@@ -71,6 +71,7 @@ fn snapshot(entry: &ShellEntry) -> Row {
 enum Change {
     Listed(Vec<Row>),
     Output(Row, Tail),
+    Copy(Row, Page, zeroize::Zeroizing<String>),
     Stopped(Row),
 }
 
@@ -147,6 +148,7 @@ impl Host {
         };
         let config = runner.config();
         if self.active_excerpt.is_some()
+            || (matches!(op.action, Action::Copy(..)) && self.active_agent.is_some())
             || self.runner.is_cancelled()
             || row.mode != AgentMode::Build
             || self
@@ -235,7 +237,7 @@ impl Host {
                     }
                 }
             }
-            Action::Output(key) | Action::Stop(key) => {
+            Action::Output(key) | Action::Copy(key, _) | Action::Stop(key) => {
                 let Ok(entry) = lookup(&ctx, key) else {
                     return self.fail_jobs(id, STALE);
                 };
@@ -258,6 +260,7 @@ impl Host {
         let cancel = ctx.cancel.clone();
         let sender = self.bg_tx.clone();
         let checks = op.checks.clone();
+        let copying = matches!(op.action, Action::Copy(..));
         let task = tokio::spawn(async move {
             let mut allowed = true;
             for (request_id, target) in checks {
@@ -266,7 +269,8 @@ impl Host {
                     session_id: session,
                     action: PermissionAction::Shell,
                     target,
-                    description: None,
+                    description: copying
+                        .then(|| "Copy the reviewed shell output page to the clipboard.".into()),
                 };
                 tokio::select! {
                     biased;
@@ -300,6 +304,9 @@ impl Host {
                     .permission_engine
                     .evaluate(PermissionAction::Shell, target)
                     == PermissionEffect::Deny
+                    || ctx
+                        .permission_requester
+                        .is_explicitly_denied(PermissionAction::Shell, target)
             })
         {
             return Err(STALE);
@@ -323,6 +330,23 @@ impl Host {
                     output::read(&entry, &protected),
                 ))
             }
+            Action::Copy(key, page) => {
+                if key != &page.key || !page.snapshot.captured {
+                    return Err(STALE);
+                }
+                let protected = reference_protection(&self.runtime, &self.secret_store)
+                    .map_err(|_| "Cannot verify credentials. Output hidden.")?;
+                let entry = lookup(&ctx, key)?;
+                // A new read is only evidence that the old snapshot is
+                // still current, never the source of clipboard content.
+                if output::read(&entry, &protected) != page.snapshot {
+                    return Err(STALE);
+                }
+                let text = crate::tui::render::jobs::copy_page(page).ok_or(STALE)?;
+                output::verify_copy(&text, &entry, &protected)?;
+                let row = snapshot(lookup(&ctx, key)?.as_ref());
+                Ok(Change::Copy(row, page.clone(), text))
+            }
             Action::Stop(key) => {
                 let entry = lookup(&ctx, key)?;
                 if !entry.status().is_running() || !entry.request_kill(KillReason::Killed) {
@@ -335,7 +359,12 @@ impl Host {
         }
     }
 
-    pub(super) fn jobs_update(&mut self, id: Uuid, allowed: bool) {
+    pub(super) async fn jobs_update(
+        &mut self,
+        id: Uuid,
+        allowed: bool,
+        copy: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
+    ) {
         if self
             .job_review
             .as_ref()
@@ -353,9 +382,10 @@ impl Host {
         if menu.session != active.ctx.session_id
             || menu.turn != active.turn
             || menu.pending.as_ref() != Some(&active.op)
+            || menu.copy_interrupted
             || match &active.op.action {
                 Action::List => false,
-                Action::Output(key) | Action::Stop(key) => {
+                Action::Output(key) | Action::Copy(key, _) | Action::Stop(key) => {
                     menu.row().is_none_or(|row| row.key != *key)
                 }
             }
@@ -386,6 +416,12 @@ impl Host {
                 menu.rows[menu.selected] = row;
                 menu.output = Some(tail);
                 menu.offset = usize::MAX;
+            }
+            Change::Copy(row, page, text) => {
+                menu.rows[menu.selected] = row;
+                menu.output = Some(page.snapshot);
+                menu.offset = page.offset;
+                menu.notice = Some(copy(&text).await.unwrap_or("Clipboard unavailable."));
             }
             Change::Stopped(row) => {
                 menu.rows[menu.selected] = row;

@@ -1,0 +1,325 @@
+use super::{Cli, Step, Wizard};
+use crate::tui::{terminal::TerminalGuard, theme::Theme};
+use crossterm::{
+    cursor::{Hide, Show},
+    event::{self, DisableBracketedPaste, EnableBracketedPaste},
+    execute,
+    style::ResetColor,
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{
+    backend::CrosstermBackend,
+    layout::Rect,
+    style::{Color, Modifier},
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph, Wrap},
+    Frame, Terminal,
+};
+use std::io;
+
+pub(super) fn run(wizard: &mut Wizard<'_>) -> io::Result<Option<Cli>> {
+    terminal::enable_raw_mode()?;
+    let _restore = TerminalGuard::new(|| {
+        let _ = execute!(
+            io::stderr(),
+            ResetColor,
+            Show,
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
+        let _ = terminal::disable_raw_mode();
+    });
+    execute!(
+        io::stderr(),
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        Hide
+    )?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr()))?;
+    let mono = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    loop {
+        terminal.draw(|frame| draw(frame, wizard, mono))?;
+        match wizard.handle(event::read()?) {
+            Step::Stay => {}
+            Step::Cancel => return Ok(None),
+            Step::Execute => return Ok(wizard.approved.take().map(|cli| *cli)),
+        }
+    }
+}
+
+fn row(area: Rect, y: u16, height: u16) -> Rect {
+    Rect::new(area.x, area.y.saturating_add(y), area.width, height)
+}
+
+fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
+    let viewport = frame.area();
+    wizard.too_small = viewport.width < 42 || viewport.height < 12;
+    if wizard.too_small {
+        frame.render_widget(
+            Paragraph::new("Enlarge to 42 × 12 to review. Ctrl+C cancels.")
+                .wrap(Wrap { trim: true }),
+            viewport,
+        );
+        return;
+    }
+    let theme = Theme::default();
+    let base = theme.base();
+    let accent = base.fg(theme.accent).add_modifier(Modifier::BOLD);
+    let muted = theme.muted_style();
+    let w = viewport.width.min(100);
+    let h = viewport.height.min(30);
+    let frame_area = Rect::new((viewport.width - w) / 2, (viewport.height - h) / 2, w, h);
+    let border = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(" TruongCode · Command wizard ", accent))
+        .style(base)
+        .border_style(theme.focus_border());
+    let area = border.inner(frame_area);
+    frame.render_widget(border, frame_area);
+    frame.render_widget(Paragraph::new(wizard.name()).style(accent), row(area, 0, 1));
+    let body = row(area, 2, area.height - 7);
+    wizard.page_size = body.height as usize;
+    let mut details = String::new();
+    let hint;
+    let section;
+    if wizard.approved.is_some() {
+        let mut lines = Vec::new();
+        for field in wizard.fields.iter().flatten() {
+            for value in &field.values {
+                let item = if field.switch() {
+                    field.label.clone()
+                } else {
+                    format!("{}  {}", field.label, field.show(value))
+                };
+                wrap(&item, body.width, &mut lines);
+            }
+        }
+        if lines.is_empty() {
+            lines.push("Use command defaults".to_owned());
+        }
+        wizard.last_scroll = lines.len().saturating_sub(wizard.page_size);
+        wizard.scroll = wizard.scroll.min(wizard.last_scroll);
+        section = format!(
+            "Review · {}–{} of {}",
+            wizard.scroll + 1,
+            (wizard.scroll + wizard.page_size).min(lines.len()),
+            lines.len()
+        );
+        for (i, line) in lines
+            .iter()
+            .skip(wizard.scroll)
+            .take(wizard.page_size)
+            .enumerate()
+        {
+            frame.render_widget(
+                Paragraph::new(line.as_str()).style(base),
+                row(body, i as u16, 1),
+            );
+        }
+        if wizard.scroll < wizard.last_scroll {
+            details = "PgDn or End to review all options.".into();
+        } else {
+            details = "Run this command with the selections above?".into();
+        }
+        hint = "Y Run   N Cancel   Esc Edit   ↑↓ Scroll";
+    } else if let (Some(fields), Some(edit)) = (&wizard.fields, &wizard.editor) {
+        let field = &fields[edit.field];
+        section = format!(
+            "Edit {}{}",
+            field.label,
+            if field.repeatable() {
+                format!(" · {}", edit.index + 1)
+            } else {
+                String::new()
+            }
+        );
+        let (before, after) = edit.value.split_at(edit.cursor);
+        let visible = |value: &str| {
+            if field.sensitive {
+                "•".repeat(value.chars().count().min(96))
+            } else {
+                value.replace('\n', "↵")
+            }
+        };
+        let mut prefix = visible(before);
+        let limit = body.width.saturating_sub(4) as usize;
+        if Span::raw(&prefix).width() > limit {
+            let mut start = prefix.len();
+            for (index, _) in prefix.char_indices().rev().take(limit) {
+                if Span::raw(&prefix[index..]).width() > limit {
+                    break;
+                }
+                start = index;
+            }
+            prefix = format!("…{}", &prefix[start..]);
+        }
+        let line = Line::from(vec![
+            Span::styled(prefix, base),
+            Span::styled("▏", accent),
+            Span::styled(visible(after), base),
+        ]);
+        frame.render_widget(Paragraph::new(line), row(body, 0, 1));
+        if !field.choices.is_empty() {
+            details = format!("↑↓ Choose · {}", field.choices.join(" · "));
+        } else if field.sensitive {
+            details = "Masked value. Do not enter a provider key here.".into();
+        } else if field.optional_value() {
+            details = "Leave empty to use this option without a value.".into();
+        } else if field.repeatable() {
+            details = "One entry at a time. Use + on this field to add another.".into();
+        }
+        if let Some(help) = field.arg.get_help() {
+            frame.render_widget(
+                Paragraph::new(help.to_string())
+                    .style(muted)
+                    .wrap(Wrap { trim: true }),
+                row(body, 1, body.height - 1),
+            );
+        }
+        hint = "Enter Save   Esc Back   Ctrl+U Clear   Ctrl+C Cancel";
+    } else {
+        let mut list = Vec::new();
+        let selected = wizard.selected;
+        if let Some(fields) = &wizard.fields {
+            section = format!("Options · {} of {}", selected + 1, fields.len() + 1);
+            for (index, field) in fields.iter().enumerate() {
+                let value = field.values.get(field.selected).map_or_else(
+                    || {
+                        if field.switch() {
+                            "Off".into()
+                        } else if let Some(default) = field.arg.get_default_values().first() {
+                            format!("Default · {}", default.to_string_lossy())
+                        } else if field.arg.is_required_set() {
+                            "Required".into()
+                        } else {
+                            "—".into()
+                        }
+                    },
+                    |value| field.show(value),
+                );
+                let count = if field.values.len() > 1 {
+                    format!(" {}/{}", field.selected + 1, field.values.len())
+                } else {
+                    String::new()
+                };
+                list.push(format!("{:<19} {value}{count}", field.label));
+                if selected == index {
+                    details = field
+                        .arg
+                        .get_help()
+                        .map(|h| h.to_string())
+                        .unwrap_or_default();
+                }
+            }
+            list.push("Review command  →".into());
+            let repeated = fields.get(selected).is_some_and(|field| field.repeatable());
+            if selected == fields.len() {
+                details = "Review every selection before running the command.".into();
+            }
+            hint = if repeated {
+                "Enter Edit  + Add  ←→ Item  Del Clear  F10 Review  Esc Back"
+            } else {
+                "Enter Edit   Del Clear   F10 Review   Esc Back   Ctrl+C Cancel"
+            };
+        } else {
+            section = if wizard.query.is_empty() {
+                "Choose a command".into()
+            } else {
+                format!("Filter · {}", wizard.query)
+            };
+            for (i, command) in wizard.choices().into_iter().enumerate() {
+                let name = if std::ptr::eq(command, wizard.current()) {
+                    if wizard.path.len() == 1 {
+                        "Interactive terminal"
+                    } else {
+                        "Default action"
+                    }
+                } else {
+                    command.get_name()
+                };
+                let about = command
+                    .get_about()
+                    .map(|help| help.to_string())
+                    .unwrap_or_default();
+                list.push(format!("{name:<20} {about}"));
+                if i == selected {
+                    details = about;
+                }
+            }
+            if list.is_empty() {
+                list.push("No matches. Backspace edits your search.".into());
+            }
+            hint = "Type to filter   ↑↓ Move   Enter Choose   Esc Back   Ctrl+C Cancel";
+        }
+        let start = selected
+            .saturating_sub(wizard.page_size / 2)
+            .min(list.len().saturating_sub(wizard.page_size));
+        for (i, line) in list.iter().skip(start).take(wizard.page_size).enumerate() {
+            let focused = i + start == selected;
+            let style = if focused && mono {
+                base.add_modifier(Modifier::REVERSED)
+            } else if focused {
+                base.bg(theme.selection_bg).add_modifier(Modifier::BOLD)
+            } else {
+                base
+            };
+            let prefix = if focused { "› " } else { "  " };
+            frame.render_widget(
+                Paragraph::new(format!("{prefix}{line}")).style(style),
+                row(body, i as u16, 1),
+            );
+        }
+    }
+    frame.render_widget(Paragraph::new(section).style(muted), row(area, 1, 1));
+    let style = if wizard.error.is_some() {
+        base.fg(theme.error)
+    } else {
+        muted
+    };
+    let message = wizard.error.as_deref().unwrap_or(&details);
+    frame.render_widget(
+        Paragraph::new(message)
+            .style(style)
+            .wrap(Wrap { trim: true }),
+        row(area, area.height - 5, 3),
+    );
+    frame.render_widget(
+        Paragraph::new(hint).style(accent).wrap(Wrap { trim: true }),
+        row(area, area.height - 2, 2),
+    );
+    if mono {
+        for cell in &mut frame.buffer_mut().content {
+            cell.set_bg(Color::Reset).set_fg(Color::Reset);
+        }
+    }
+}
+
+fn wrap(text: &str, width: u16, lines: &mut Vec<String>) {
+    let mut line = String::new();
+    let mut used = 0usize;
+    for c in text.chars() {
+        let mut buffer = [0; 4];
+        let next = Span::raw(&*c.encode_utf8(&mut buffer)).width();
+        if used + next > usize::from(width) {
+            lines.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        line.push(c);
+        used += next;
+    }
+    lines.push(line);
+}
+
+#[cfg(test)]
+pub(super) fn paint(wizard: &mut Wizard<'_>, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| draw(frame, wizard, false)).unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(usize::from(width))
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}

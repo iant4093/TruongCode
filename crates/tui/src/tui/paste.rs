@@ -126,7 +126,7 @@ impl AppState {
             return;
         }
         if let super::state::Overlay::Jobs(menu) = &mut self.overlay {
-            menu.disarm();
+            menu.interrupt();
             return;
         }
         if let super::state::Overlay::Media(menu) = &mut self.overlay {

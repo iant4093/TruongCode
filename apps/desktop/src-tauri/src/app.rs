@@ -781,6 +781,30 @@ struct RunningTurn {
     bridge: Option<BridgeHandle>,
 }
 
+impl RunningTurn {
+    /// The runtime that owns the turn may differ from the displayed one.
+    /// Only the explicit user steer commands can release blocking shells.
+    fn steer_user(&self, prompt: &str) -> Result<SteerPromptResult, String> {
+        if self.command_parent.is_some() {
+            return Err(WORKER_TRANSCRIPT.to_owned());
+        }
+        if self.session_id != self.runner.config().session_id
+            || self.runtime.workspace_root != self.runner.config().workspace_root
+        {
+            return Err("No turn is running in this session.".to_owned());
+        }
+        let receipt = self
+            .runtime
+            .foreground_shells
+            .steer_parent(&self.runner, prompt)
+            .map_err(|error| error.to_string())?;
+        Ok(SteerPromptResult {
+            session_id: receipt.session_id,
+            message_id: receipt.message_id,
+        })
+    }
+}
+
 /// T70: whether `runtime` can host `session` with the selected primary agent
 /// without rebuilding (same workspace, and the requested model is either the
 /// runtime's model, unknown in the catalog, or supplied by the custom primary
@@ -3053,14 +3077,7 @@ impl AppRuntime {
                 },
             );
         };
-        let receipt = turn
-            .runner
-            .steer(prompt)
-            .map_err(|error| error.to_string())?;
-        Ok(SteerPromptResult {
-            session_id: receipt.session_id,
-            message_id: receipt.message_id,
-        })
+        turn.steer_user(prompt)
     }
 
     /// Request cancellation of the **displayed** session's running turn.
@@ -3224,17 +3241,7 @@ impl AppRuntime {
         let Some(turn) = state.running.get(&id) else {
             return Err("No turn is running in this session.".to_owned());
         };
-        if turn.command_parent.is_some() {
-            return Err(WORKER_TRANSCRIPT.to_owned());
-        }
-        let receipt = turn
-            .runner
-            .steer(prompt)
-            .map_err(|error| error.to_string())?;
-        Ok(SteerPromptResult {
-            session_id: receipt.session_id,
-            message_id: receipt.message_id,
-        })
+        turn.steer_user(prompt)
     }
 
     /// Try to acquire the one-at-a-time update installation lock.

@@ -4,8 +4,8 @@
 // the Oniguruma wasm build: the Tauri CSP is `default-src 'self'` (no
 // `wasm-unsafe-eval`), so pure-JS tokenization keeps the strict CSP untouched
 // and avoids shipping a second wasm asset. Language and theme registrations are
-// dynamic imports so they are code-split and fetched only when the first
-// assistant code block mounts.
+// dynamic imports. A supported code fence, source or diff requests just its
+// language and dependencies. Prose never initializes the tokenizer.
 //
 // Highlighting is always an enhancement: `highlightCode` returns `null` until
 // the highlighter is ready (or when a language is not in the bundled subset),
@@ -44,89 +44,108 @@ export interface HighlightToken {
 
 // Curated theme set: one per dark preset + a dedicated light syntax theme.
 // Loaded with the highlighter (tiny, code-split with the first code block).
-const THEME_LOADERS: Record<CodeThemeId, () => Promise<unknown>> = {
+const THEME_LOADERS = {
   houston: () => import('@shikijs/themes/houston'),
   'tokyo-night': () => import('@shikijs/themes/tokyo-night'),
   'github-dark': () => import('@shikijs/themes/github-dark'),
   'gruvbox-dark-medium': () => import('@shikijs/themes/gruvbox-dark-medium'),
   'github-light-high-contrast': () => import('@shikijs/themes/github-light-high-contrast'),
-};
+} satisfies Record<CodeThemeId, () => Promise<unknown>>;
 
 /** Shiki theme ids loaded by `ensureHighlighter` (for tests/diagnostics). */
 export const SHIKI_THEMES: readonly CodeThemeId[] = Object.keys(THEME_LOADERS) as CodeThemeId[];
 
 // Explicit static import thunks keep Vite/Rollup code-splitting per language.
-const LANGUAGE_LOADERS = [
-  () => import('@shikijs/langs/typescript'),
-  () => import('@shikijs/langs/tsx'),
-  () => import('@shikijs/langs/javascript'),
-  () => import('@shikijs/langs/jsx'),
-  () => import('@shikijs/langs/json'),
-  () => import('@shikijs/langs/rust'),
-  () => import('@shikijs/langs/bash'),
-  () => import('@shikijs/langs/python'),
-  () => import('@shikijs/langs/markdown'),
-  () => import('@shikijs/langs/html'),
-  () => import('@shikijs/langs/css'),
-  () => import('@shikijs/langs/scss'),
-  () => import('@shikijs/langs/toml'),
-  () => import('@shikijs/langs/yaml'),
-  () => import('@shikijs/langs/sql'),
-  () => import('@shikijs/langs/go'),
-  () => import('@shikijs/langs/diff'),
-  () => import('@shikijs/langs/java'),
-  () => import('@shikijs/langs/c'),
-  () => import('@shikijs/langs/cpp'),
-] as const;
+const LANGUAGE_LOADERS = {
+  typescript: () => import('@shikijs/langs/typescript'),
+  tsx: () => import('@shikijs/langs/tsx'),
+  javascript: () => import('@shikijs/langs/javascript'),
+  jsx: () => import('@shikijs/langs/jsx'),
+  json: () => import('@shikijs/langs/json'),
+  rust: () => import('@shikijs/langs/rust'),
+  bash: () => import('@shikijs/langs/bash'),
+  python: () => import('@shikijs/langs/python'),
+  markdown: () => import('@shikijs/langs/markdown'),
+  html: () => import('@shikijs/langs/html'),
+  css: () => import('@shikijs/langs/css'),
+  scss: () => import('@shikijs/langs/scss'),
+  toml: () => import('@shikijs/langs/toml'),
+  yaml: () => import('@shikijs/langs/yaml'),
+  sql: () => import('@shikijs/langs/sql'),
+  go: () => import('@shikijs/langs/go'),
+  diff: () => import('@shikijs/langs/diff'),
+  java: () => import('@shikijs/langs/java'),
+  c: () => import('@shikijs/langs/c'),
+  cpp: () => import('@shikijs/langs/cpp'),
+};
+type Language = keyof typeof LANGUAGE_LOADERS;
+
+// Preserve Shiki aliases and the extra grammars shipped with C++. Never
+// interpolate a model-provided language or file suffix into an import path.
+const aliases = new Map<string, Language>([
+  ['ts', 'typescript'], ['cts', 'typescript'], ['mts', 'typescript'],
+  ['js', 'javascript'], ['cjs', 'javascript'], ['mjs', 'javascript'],
+  ['rs', 'rust'], ['sh', 'bash'], ['shell', 'bash'], ['zsh', 'bash'], ['shellscript', 'bash'],
+  ['py', 'python'], ['md', 'markdown'], ['yml', 'yaml'], ['c++', 'cpp'],
+  ['cpp-macro', 'cpp'], ['regexp', 'cpp'], ['regex', 'cpp'], ['glsl', 'cpp'],
+]);
+
+export function bundledLanguage(raw: string): Language | null {
+  const lang = normalizeLanguage(raw);
+  return Object.hasOwn(LANGUAGE_LOADERS, lang) ? lang as Language : aliases.get(lang) ?? null;
+}
 
 /** Fenced languages rendered as plain escaped text without Shiki. */
 const PLAIN_LANGUAGES = new Set(['', 'text', 'txt', 'plain', 'plaintext', 'console', 'output']);
 
 let highlighter: Highlighter | null = null;
-let loading: Promise<boolean> | null = null;
-let failed = false;
+let engine: Promise<Highlighter> | null = null;
+const languages = new Map<Language, Promise<boolean>>();
 
-/** True once the lazy highlighter has loaded and can highlight synchronously. */
-export function isHighlighterReady(): boolean {
-  return highlighter !== null;
+/** One regex engine. Keep all palettes available for synchronous appearance
+ * changes while only registering grammars actually used in this window. */
+async function createEngine(): Promise<Highlighter> {
+  const [{ createHighlighterCore }, { createJavaScriptRegexEngine }, themes] = await Promise.all([
+    import('shiki/core'),
+    import('shiki/engine/javascript'),
+    Promise.all(Object.values(THEME_LOADERS).map((load) => load())),
+  ]);
+  return createHighlighterCore({
+    engine: createJavaScriptRegexEngine(), themes: themes.map((theme) => theme.default), langs: [],
+  });
 }
 
-/** Load Shiki + the bundled language subset once. Never rejects. */
-export async function ensureHighlighter(): Promise<boolean> {
-  if (highlighter !== null) {
-    return true;
+/** Readiness is language-specific after a partial load. */
+export function isHighlighterReady(raw?: string): boolean {
+  return highlighter !== null && (raw === undefined ||
+    highlighter.getLoadedLanguages().includes(normalizeLanguage(raw)));
+}
+
+function loadLanguage(lang: Language): Promise<boolean> {
+  const pending = languages.get(lang);
+  if (pending) return pending;
+  const request = Promise.all([engine ??= createEngine(), LANGUAGE_LOADERS[lang]()])
+    .then(([instance, grammar]) => {
+      // Commit synchronously so concurrent loads sharing embedded grammars
+      // (HTML + JavaScript, C++ + C) always see a consistent registry.
+      instance.loadLanguageSync(grammar.default);
+      highlighter = instance;
+      return true;
+    })
+    .catch(() => false);
+  languages.set(lang, request);
+  return request;
+}
+
+/** A failed grammar falls back to escaped text without disabling the rest.
+ * Omit the language to explicitly prepare the entire bundled set. */
+export async function ensureHighlighter(raw?: string): Promise<boolean> {
+  if (raw === undefined) {
+    const all = Object.keys(LANGUAGE_LOADERS) as Language[];
+    return (await Promise.all(all.map(loadLanguage))).every(Boolean);
   }
-  if (failed) {
-    return false;
-  }
-  if (loading === null) {
-    loading = (async () => {
-      try {
-        const [{ createHighlighterCore }, { createJavaScriptRegexEngine }, themes, langs] =
-          await Promise.all([
-            import('shiki/core'),
-            import('shiki/engine/javascript'),
-            Promise.all(Object.values(THEME_LOADERS).map((load) => load())),
-            Promise.all(LANGUAGE_LOADERS.map((load) => load())),
-          ]);
-        highlighter = await createHighlighterCore({
-          themes: themes as never,
-          langs: langs as never,
-          engine: createJavaScriptRegexEngine(),
-        });
-        return true;
-      } catch (error) {
-        failed = true;
-        // Highlighting is optional; plain escaped code remains usable.
-        console.warn(
-          'TruongCode: Shiki highlighter unavailable; code blocks stay plain text.',
-          error,
-        );
-        return false;
-      }
-    })();
-  }
-  return loading;
+  const lang = bundledLanguage(raw);
+  return lang !== null && (isHighlighterReady(raw) || await loadLanguage(lang));
 }
 
 /**

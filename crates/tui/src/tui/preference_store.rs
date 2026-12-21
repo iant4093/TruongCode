@@ -70,11 +70,76 @@ pub(super) fn open(path: &Path, lock: bool) -> io::Result<File> {
     Ok(file)
 }
 
+pub(super) fn check_private(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        // SAFETY: geteuid takes no arguments and reads the process identity.
+        if meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() }
+        {
+            return Err(invalid());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: the live file owns its handle and info is writable.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(invalid());
+        }
+        // SAFETY: the preceding call succeeded and initialized every field.
+        if unsafe { info.assume_init() }.nNumberOfLinks != 1 {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the trusted user data directory separately from project files.
+/// Reading preferences must not create the directory or a lock.
+pub(super) fn private_directory(runtime: &crate::runtime::Runtime) -> Option<std::path::PathBuf> {
+    let root = &runtime.workspace_root;
+    let configured = &runtime.loaded.paths.data_dir;
+    if !configured.is_absolute() || !fs::symlink_metadata(configured).ok()?.is_dir() {
+        return None;
+    }
+    let directory = crate::runtime::canonicalize_workspace(configured).ok()?;
+    if directory.starts_with(root) || configured.starts_with(root) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = directory.metadata().ok()?;
+        // SAFETY: geteuid takes no arguments and reads the process identity.
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+            return None;
+        }
+    }
+    Some(directory)
+}
+
 pub(super) fn read(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    read_checked(path, limit, false)
+}
+
+pub(super) fn read_private(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    read_checked(path, limit, true)
+}
+
+fn read_checked(path: &Path, limit: u64, private: bool) -> io::Result<Option<Vec<u8>>> {
     let file = match open(path, false) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
+    if private {
+        check_private(&file)?;
+    }
     if file.metadata()?.len() > limit {
         return Err(invalid());
     }

@@ -787,10 +787,14 @@ You will be notified automatically when this shell exits; the notice includes it
 
 /// Keep the normal shell ID, controls and timeout information in the tool
 /// text. The runner persists the text even when it omits tool metadata.
-pub(crate) fn handed_off(mut result: ToolOutput) -> ToolOutput {
+pub(crate) fn handed_off(mut result: ToolOutput, steered: bool) -> ToolOutput {
     result.content.insert_str(
         0,
-        "The user moved this running command to the background. It is unfinished. Do not start another copy.\n",
+        if steered {
+            "A new user message moved this running command to the background. It is unfinished. Do not start another copy.\n"
+        } else {
+            "The user moved this running command to the background. It is unfinished. Do not start another copy.\n"
+        },
     );
     result.metadata["handed_off"] = json!(true);
     result

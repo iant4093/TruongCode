@@ -183,7 +183,6 @@ import {
   type PermissionEffect,
   type PendingQuestion,
   type PendingSecretRequest,
-  type EnvSecretScope,
   type ProjectDto,
   type QuestionAnswerInput,
   type QuestionResolvedEvent,
@@ -278,7 +277,6 @@ import {
   sameWorkerChoice, workerFamily, workerParentId, type WorkerChoice,
 } from './lib/workerTranscript';
 import { DeleteSessionModal } from './components/DeleteSessionModal';
-import { FileViewer } from './components/FileViewer';
 import {
   adoptSourceComments, commentsForSource, loadSourceComments, replaceSourceComments,
   saveSourceComments, type SourceComment, type StoredSourceComment,
@@ -288,13 +286,11 @@ import {
   recentFileMatches, rememberFilePosition, saveFileTabs, validTabPath,
   type FilePosition, type FileTabAction, type FileTabs,
 } from './lib/fileTabs';
-import { FilesPanel } from './components/FilesPanel';
 import { FindBar } from './components/FindBar';
 import { McpPicker } from './components/McpPicker';
 import { MessageNav } from './components/MessageNav';
 import { adjacentPrompt, promptRows, scrollToPrompt, type PromptCursor } from './lib/messageNav';
 import { HomeView, type HomeProject } from './components/HomeView';
-import { Inspector } from './components/Inspector';
 import { ModelPickerDialog } from './components/ModelPickerDialog';
 import {
   changePreset,
@@ -318,7 +314,7 @@ import { QueuedFollowUps } from './components/QueuedFollowUps';
 import { QuoteSelectionPopover } from './components/QuoteSelectionPopover';
 import { RenameSessionModal } from './components/RenameSessionModal';
 import { RewindConfirmModal } from './components/RewindConfirmModal';
-import { ReviewPanel, SettingsView, SetupView, TerminalPanel } from './components/DeferredPanels';
+import { FilesPanel, FileViewer, Inspector, ReviewPanel, SettingsView, SetupView, TerminalPanel } from './components/DeferredPanels';
 import { PinFolderDialog, type PinControls, type PinDialog } from './components/PinFolders';
 import { movePin, type PinDestination, type PinGesture, type PinTarget } from './lib/pinOrder';
 import { editPinFolders, samePin, type PinEdit, type PinFolder, type PinOwner } from './lib/pinFolders';
@@ -498,13 +494,20 @@ import {
 } from './lib/questions';
 import {
   applySecretRequestResolved,
+  checkedSecretQueue,
   initialSecretRequestsState,
   isPendingSecretRequestPayload,
   isSecretRequestResolvedPayload,
+  isSecretScope,
   reconcileSecretRequests,
+  sameSecretRequest,
   upsertPendingSecretRequest,
   type SecretRequestsState,
 } from './lib/secretPrompt';
+import {
+  matchesSecretReceipt, nextSecretReview, sameSecretOwner, type SecretChoice, type SecretReview,
+  type SecretSubmitResult,
+} from './lib/secretPromptReview';
 import { stepFindIndex } from './lib/find';
 import { createTranscriptScanner, type FindOverlayRect, type FindPreview } from './lib/findDom';
 import {
@@ -875,6 +878,7 @@ interface AppState {
   questions: QuestionsState;
   /** T111: pending masked secret requests + save/skip status (the value lives in the modal). */
   secretRequests: SecretRequestsState;
+  secretReview: SecretReview | null;
   /** The value is owned exclusively by the masked editor. */
   secretEditor: ComposerSecret | null;
   setupFromComposer: boolean;
@@ -1580,6 +1584,7 @@ function initialAppState(): AppState {
     board: initialState(),
     questions: initialQuestionsState(),
     secretRequests: initialSecretRequestsState(),
+    secretReview: null,
     secretEditor: null,
     setupFromComposer: false,
     startupError: '',
@@ -1762,6 +1767,14 @@ export function App() {
   const [questionProgress, setQuestionProgress] = useState<ReplyProgress<PendingQuestion> | null>(null);
   const [permissionReplies] = useState(() => new PendingReply<PermissionRequest>(15_000, setPermissionProgress));
   const [questionDrafts] = useState(() => new QuestionDrafts());
+  const [secretProgress, setSecretProgress] = useState<ReplyProgress<PendingSecretRequest> | null>(null);
+  const [secretReplies] = useState(() => new PendingReply<PendingSecretRequest>(30_000, setSecretProgress));
+  const [secretConflicts] = useState(() => new WeakSet<PendingSecretRequest>());
+  const secretClaim = useRef<{ request: PendingSecretRequest; choice: SecretChoice } | null>(null);
+  const secretLoad = useRef(0);
+  const secretRevision = useRef(0);
+  const [checkingSecret, setCheckingSecret] = useState<SecretReview | null>(null);
+  const secretProbe = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [questionReplies] = useState(() => new PendingReply<PendingQuestion>(30_000, setQuestionProgress));
   const automaticReplies = useRef(new Map<string, {
     root: string; sessionId: string; sender: PendingReply<PermissionRequest>;
@@ -1773,13 +1786,18 @@ export function App() {
   useEffect(() => () => {
     replyMount.current += 1;
     questionLoad.current += 1;
+    secretLoad.current += 1;
+    secretClaim.current = null;
+    secretReplies.clear();
+    clearTimeout(secretProbe.current);
+    secretProbe.current = undefined;
     lastAllowed.current = null;
     permissionReplies.clear();
     questionReplies.clear();
     questionDrafts.clear();
     for (const reply of automaticReplies.current.values()) reply.sender.clear();
     automaticReplies.current.clear();
-  }, [permissionReplies, questionReplies, questionDrafts]);
+  }, [permissionReplies, questionReplies, questionDrafts, secretReplies]);
   const pinRevision = useRef(0);
   const homeReadRevision = useRef(0);
   const [sectionHistory] = useState(() => new TabSectionHistory());
@@ -2112,6 +2130,31 @@ export function App() {
           automaticReplies.current.get(item.id)?.sender.clear();
         }
       }
+    }
+    if (previous.secretRequests.pending !== next.secretRequests.pending) {
+      for (const request of previous.secretRequests.pending) {
+        if (!next.secretRequests.pending.includes(request)) {
+          secretReplies.retire(request.id);
+          if (secretClaim.current?.request === request) secretClaim.current = null;
+        }
+      }
+      if (previous.secretRequests.pending[0] !== next.secretRequests.pending[0] && next.secretRequests.error) {
+        next = { ...next, secretRequests: { ...next.secretRequests, error: null } };
+      }
+    }
+    const head = next.phase === 'ready' && !next.setupReconfigure && !next.secretEditor
+      ? next.secretRequests.pending[0] : undefined;
+    const review = nextSecretReview(previous.secretReview, head,
+      head ? permissionScope(next.board, head.session_id) : null,
+      !!currentPermission(next.board.permissions), !!head && secretConflicts.has(head), secretRevision.current + 1);
+    if (review !== next.secretReview) {
+      if (secretProbe.current !== undefined) {
+        clearTimeout(secretProbe.current);
+        secretProbe.current = undefined;
+        setCheckingSecret(null);
+      }
+      if (review) secretRevision.current = review.key;
+      next = { ...next, secretReview: review };
     }
     if (next.phase !== 'ready' || next.setupReconfigure) {
       questionDrafts.clear();
@@ -5703,25 +5746,45 @@ export function App() {
   }
 
   // --- T111: masked write-only secret requests -----------------------------
-  /** Re-read the host's pending secret queue (mount/reload, stale save/skip). */
+  /** A contradictory id must never carry a typed value into a different
+   * request. Drop the input and wait for an explicit metadata-only check. */
+  function noteSecretConflict(item: PendingSecretRequest) {
+    const current = ref.current.secretRequests.pending.find((request) => request.id === item.id);
+    if (!current || sameSecretRequest(current, item) || secretConflicts.has(current)) return;
+    secretConflicts.add(current);
+    update((s) => ({ ...s }));
+  }
+
+  /** Do not let an earlier snapshot displace a live or newly settled request. */
   async function refreshPendingSecretRequests() {
+    const ticket = ++secretLoad.current;
+    const before = ref.current.secretRequests;
     try {
-      const pending = (await pendingSecretRequests()).filter(isPendingSecretRequestPayload);
-      update((s) => {
-        const secretRequests = reconcileSecretRequests(s.secretRequests, pending);
-        return secretRequests === s.secretRequests ? s : { ...s, secretRequests };
-      });
+      const snapshot = await pendingSecretRequests();
+      if (ticket !== secretLoad.current || ref.current.phase !== 'ready') return;
+      const current = ref.current.secretRequests;
+      const queue = checkedSecretQueue(snapshot, current.pending);
+      if (!queue) {
+        if (Array.isArray(snapshot)) snapshot.filter(isPendingSecretRequestPayload).forEach(noteSecretConflict);
+        return;
+      }
+      const open = queue.filter((item) => !secretReplies.retired(item.id));
+      const list = before === current && !current.busyId ? open
+        : [...current.pending, ...open.filter((item) => !current.pending.includes(item))];
+      const next = reconcileSecretRequests(current, list);
+      if (next !== current) update((s) => ({ ...s, secretRequests: next }));
     } catch {
-      // Best effort: the live event still delivers, and a reload retries.
+      // Live events still deliver. A failed read cannot dismiss an input.
     }
   }
 
-  /** `secret-requested` event: queue it and close shell popovers it would sit
-   *  above. The modal is global (Home/Search/Settings/any session), so a
-   *  hidden or background session's request is answered in place by id. */
   function handleSecretRequested(payload: PendingSecretRequest) {
-    if (!isPendingSecretRequestPayload(payload)) return;
-    if (ref.current.phase !== 'ready') return;
+    if (!isPendingSecretRequestPayload(payload) || secretReplies.retired(payload.id) ||
+        ref.current.phase !== 'ready') return;
+    if (ref.current.secretRequests.pending.some((item) => item.id === payload.id)) {
+      noteSecretConflict(payload);
+      return;
+    }
     update((s) => ({
       ...s,
       secretRequests: upsertPendingSecretRequest(s.secretRequests, payload),
@@ -5740,107 +5803,98 @@ export function App() {
     }));
   }
 
-  /** `secret-resolved` event: clear the modal/queue entry for that id. */
   function handleSecretResolved(payload: SecretRequestResolvedEvent) {
     if (!isSecretRequestResolvedPayload(payload)) return;
+    const request = ref.current.secretRequests.pending.find((item) => item.id === payload.id);
+    const claim = secretClaim.current;
+    const choice = claim && claim.request === request && payload.status !== 'cancelled' ? claim.choice : undefined;
+    if (request && !matchesSecretReceipt(request, payload, choice)) return;
+    secretReplies.retire(payload.id);
     update((s) => {
       const secretRequests = applySecretRequestResolved(s.secretRequests, payload);
       return secretRequests === s.secretRequests ? s : { ...s, secretRequests };
     });
   }
 
-  /**
-   * Save the typed value through `answer_secret_request` (write-only). The
-   * value is sent once to this one IPC call and is never stored in App state,
-   * localStorage, the console, an event or a toast. Resolves `true` only when
-   * the host accepted it (then the pending request is removed and the modal's
-   * value is cleared); `false` keeps the modal open with the inline error.
-   */
-  async function handleSecretSubmit(value: string, scope: EnvSecretScope): Promise<boolean> {
+  function ownsSecretReview(review: SecretReview) {
     const cur = ref.current;
-    const pending = cur.secretRequests.pending[0];
-    if (pending === undefined || cur.secretRequests.busyId !== null) return false;
-    const id = pending.id;
-    update((s) => ({ ...s, secretRequests: { ...s.secretRequests, busyId: id, error: null } }));
-    try {
-      const resolved = await answerSecretRequest(id, value, scope);
-      update((s) => {
-        const secretRequests = applySecretRequestResolved(s.secretRequests, resolved);
-        return {
-          ...s,
-          secretRequests: {
-            ...secretRequests,
-            busyId: secretRequests.busyId === id ? null : secretRequests.busyId,
-            error: secretRequests.pending.length === 0 ? null : secretRequests.error,
-          },
-        };
-      });
-      return true;
-    } catch (reason) {
-      const message = describeError(reason);
-      update((s) => ({
-        ...s,
-        secretRequests: {
-          ...s.secretRequests,
-          busyId: s.secretRequests.busyId === id ? null : s.secretRequests.busyId,
-          error: s.secretRequests.pending.some((entry) => entry.id === id)
-            ? message
-            : s.secretRequests.error,
-        },
-      }));
-      // A stale id means the request was already resolved/cancelled elsewhere:
-      // re-read the host queue so the modal does not linger.
-      if (message.includes('no longer pending')) {
-        pushToast('error', `Could not save the secret: ${message}`);
-        void refreshPendingSecretRequests();
-      }
-      return false;
-    }
+    if (cur.secretReview !== review || cur.phase !== 'ready' || cur.secretRequests.pending[0] !== review.request ||
+        cur.secretRequests.busyId !== null || cur.setupReconfigure || cur.secretEditor ||
+        (review.owner && cur.stoppingSessionIds.includes(review.owner.root))) return false;
+    if (sameSecretOwner(review.owner, permissionScope(cur.board, review.request.session_id))) return true;
+    update((s) => ({ ...s }));
+    return false;
   }
 
-  /** Skip the active secret request; the turn resumes with a declined result. */
-  async function handleSecretSkip() {
-    const cur = ref.current;
-    const pending = cur.secretRequests.pending[0];
-    if (pending === undefined || cur.secretRequests.busyId !== null) return;
-    const id = pending.id;
-    update((s) => ({ ...s, secretRequests: { ...s.secretRequests, busyId: id, error: null } }));
-    try {
-      const resolved = await skipSecretRequest(id);
-      update((s) => {
-        const secretRequests = applySecretRequestResolved(s.secretRequests, resolved);
-        return {
-          ...s,
-          secretRequests: {
-            ...secretRequests,
-            busyId: secretRequests.busyId === id ? null : secretRequests.busyId,
-            error: secretRequests.pending.length === 0 ? null : secretRequests.error,
-          },
-        };
-      });
-    } catch (reason) {
-      const message = describeError(reason);
-      pushToast('error', `Could not skip the secret request: ${message}`);
-      update((s) => ({
-        ...s,
-        secretRequests: {
-          ...s.secretRequests,
-          busyId: s.secretRequests.busyId === id ? null : s.secretRequests.busyId,
-          error: s.secretRequests.pending.some((entry) => entry.id === id)
-            ? message
-            : s.secretRequests.error,
-        },
-      }));
-      void refreshPendingSecretRequests();
-    }
+  /** Read metadata only. A failure, different request or malformed snapshot
+   * is never a positive receipt, proof of absence or authority to resend. */
+  async function checkSecretPending(request: PendingSecretRequest) {
+    const queue = checkedSecretQueue(await pendingSecretRequests(), [request]);
+    return queue?.includes(request);
   }
 
-  /** Clear the inline backend error as soon as the user edits the value/scope. */
-  function clearSecretError() {
+  function checkSecretConflict(review: SecretReview) {
+    if (!review.conflicted || !ownsSecretReview(review) || secretProbe.current !== undefined) return;
+    const { request } = review;
+    const finish = (open?: boolean) => {
+      if (secretProbe.current !== timer) return;
+      clearTimeout(timer);
+      secretProbe.current = undefined;
+      setCheckingSecret(null);
+      if (open === undefined || !ownsSecretReview(review)) return;
+      secretConflicts.delete(request);
+      update((s) => ({ ...s, secretRequests: open ? s.secretRequests
+        : applySecretRequestResolved(s.secretRequests, request) }));
+    };
+    const timer = setTimeout(() => finish(), 5_000);
+    secretProbe.current = timer;
+    setCheckingSecret(review);
+    void checkSecretPending(request).then(finish, () => finish());
+  }
+
+  /** Only the modal owns the value. Dispatch the write once and let the
+   * pending-reply controller retain only the request and chosen scope. */
+  function handleSecretReply(
+    review: SecretReview,
+    choice: SecretChoice,
+    send: () => Promise<SecretRequestResolvedEvent>,
+  ): Promise<SecretSubmitResult> {
+    if (!ownsSecretReview(review) || review.conflicted ||
+        (choice !== 'skip' && (!review.owner || !isSecretScope(choice)))) return Promise.resolve(false);
+    const { request } = review;
+    const claim = { request, choice };
+    secretClaim.current = claim;
+    update((s) => ({ ...s, secretRequests: { ...s.secretRequests, busyId: request.id, error: null } }));
+    return secretReplies.submit(request,
+      () => send().then((receipt) => matchesSecretReceipt(request, receipt, choice)),
+      () => checkSecretPending(request),
+    ).then((result) => {
+      if (secretClaim.current !== claim || result === 'discarded' ||
+          ref.current.secretRequests.pending[0] !== request) return false;
+      secretClaim.current = null;
+      const accepted = result === 'accepted' || result === 'late';
+      update((s) => ({
+        ...s,
+        secretRequests: result === 'retry'
+          ? { ...s.secretRequests, busyId: null, error: choice === 'skip'
+            ? 'The request is still open. You can skip it again.'
+            : 'The request is still open. Re-enter the value and review the scope before saving.' }
+          : applySecretRequestResolved(s.secretRequests, request),
+      }));
+      return result === 'retry' ? 'reenter' : accepted;
+    });
+  }
+
+  function cancelSecretTurn(review: SecretReview) {
+    if (!ownsSecretReview(review) || review.conflicted || !review.owner) return;
+    const { root } = review.owner;
+    if (runningSessionIdsOf(ref.current.board).includes(root)) void handleStopSessionTurn(root, true);
+  }
+
+  function clearSecretError(review: SecretReview) {
+    if (!ownsSecretReview(review)) return;
     update((s) =>
-      s.secretRequests.error === null
-        ? s
-        : { ...s, secretRequests: { ...s.secretRequests, error: null } },
+      s.secretRequests.error === null ? s : { ...s, secretRequests: { ...s.secretRequests, error: null } },
     );
   }
 
@@ -6887,7 +6941,7 @@ export function App() {
    * finished / the call fails). For the displayed session this mirrors the
    * composer Stop: the queue auto-drain is held and the cancelling state shows.
    */
-  async function handleStopSessionTurn(sessionId: string) {
+  async function handleStopSessionTurn(sessionId: string, privateRequest = false) {
     flushPendingDeltas();
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) return;
@@ -6933,7 +6987,10 @@ export function App() {
       }
       update((s) => ({
         ...s,
-        board: commandFailed(s.board, stopTurnFailureMessage(message)),
+        board: privateRequest
+          ? commandFailed(sessionId === s.board.activeSessionId ? setCancelling(s.board, false) : s.board,
+            'Could not stop the requesting chat.')
+          : commandFailed(s.board, stopTurnFailureMessage(message)),
         stoppingSessionIds: withoutStoppingSession(s.stoppingSessionIds, sessionId),
       }));
     }
@@ -13707,7 +13764,7 @@ export function App() {
       return;
     }
 
-    if (cur.pinFolderDialog || cur.snoozeDialog || cur.tabSectionDialog ||
+    if (cur.secretReview || cur.pinFolderDialog || cur.snoozeDialog || cur.tabSectionDialog ||
         cur.workspaceAccessDialog || cur.usageSession || cur.diagnostics || cur.artifactLibrary || cur.sessionJobs ||
         cur.fast?.status === 'confirming') {
       if (mod && !['a', 'c'].includes(key)) event.preventDefault();
@@ -14406,6 +14463,18 @@ export function App() {
   // Inspector). Each wrapper forwards to the handler defined above, which
   // reads live state through `ref.current`; a new closure per App render would
   // defeat React.memo on every streaming flush.
+  const onCloseBrowserStable = useCallback(() => closeBrowser(true), []);
+  // Keep the originating workspace and editor list for terminal launch guards.
+  // Opening a file still checks the current session before and after the read.
+  const filePanelActions = useMemo(() => ({
+    onClose: () => closeFilesPanel(true),
+    onOpenFile(path: string) {
+      fileViewerReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      void loadFileViewer(path);
+    },
+    onOpenInEditor: (path: string | null, editorId: string | null) => void handleOpenInEditor(path, editorId),
+    onReveal: (path: string | null) => void handleRevealInFiles(path),
+  }), [state.board.workspacePath, state.openInEditors]);
   const onOpenHomeStable = useCallback(() => actionsRef.current.handleOpenHome(), []);
   const onOpenSearchStable = useCallback(() => actionsRef.current.handleOpenSearch(''), []);
   const onRetryOverviewStable = useCallback(() => void actionsRef.current.refreshHomeOverview(true), []);
@@ -15324,7 +15393,8 @@ export function App() {
   const questionForm = activeQuestion && questionDrafts.get(activeQuestion);
   // T111: the modal shows the oldest pending secret request; later ones
   // surface as soon as it is saved/skipped (host FIFO order, T70 by id).
-  const activeSecretRequest = state.secretRequests.pending[0] ?? null;
+  const secretReview = state.secretReview;
+  const activeSecretRequest = secretReview?.request ?? null;
   const toolSelected = selectedTool(board);
   const activeTitle =
     board.activeSession === null ||
@@ -17453,9 +17523,8 @@ export function App() {
         </div>
       </div>
 
-      {/* T72: one unified Workspace dock on the right. All four tab panels stay
-          mounted (hidden while inactive): the Browser keeps receiving backend
-          state and each panel's own open/reset semantics are unchanged. */}
+      {/* The Browser stays subscribed from launch. Other dock panels remain
+          mounted after their first opening to preserve per-chat UI state. */}
       <WorkspaceDock
         chatScope={dockScope}
         open={state.workspaceDock.open}
@@ -17480,19 +17549,7 @@ export function App() {
           watchTick={state.filesWatchTick}
           editors={state.openInEditors}
           revealLabel={REVEAL_LABEL}
-          onClose={() => closeFilesPanel(true)}
-          onOpenFile={(path) => {
-            const anchor =
-              document.activeElement instanceof HTMLElement ? document.activeElement : null;
-            fileViewerReturnFocusRef.current = anchor;
-            void loadFileViewer(path);
-          }}
-          onOpenInEditor={(path, editorId) => {
-            void handleOpenInEditor(path, editorId);
-          }}
-          onReveal={(path) => {
-            void handleRevealInFiles(path);
-          }}
+          {...filePanelActions}
         />
 
         <ReviewPanel
@@ -17513,7 +17570,7 @@ export function App() {
           open={browserDockActive}
           active={browserActive}
           onQuote={handleAddQuote}
-          onClose={() => closeBrowser(true)}
+          onClose={onCloseBrowserStable}
         />
 
         <Inspector
@@ -17924,7 +17981,7 @@ export function App() {
         />
       )}
 
-      {permissionRequest && (
+      {permissionRequest && !secretReview && (
         <PermissionModal
           key={sessionReview(permissionRequest) ? permissionRequest.id + ':' + state.composerOwner : permissionRequest.id}
           request={permissionRequest}
@@ -17949,22 +18006,33 @@ export function App() {
         />
       )}
 
-      {activeSecretRequest !== null &&
-        state.phase === 'ready' &&
-        !state.setupReconfigure && (
-          <SecretRequestModal
-            key={activeSecretRequest.id}
-            pending={activeSecretRequest}
-            pendingCount={state.secretRequests.pending.length}
-            busy={state.secretRequests.busyId === activeSecretRequest.id}
-            error={state.secretRequests.error}
-            onSubmit={handleSecretSubmit}
-            onSkip={() => void handleSecretSkip()}
-            onCancelTurn={() => void handleCancel()}
-            onClearError={clearSecretError}
-            isMac={IS_MAC_PLATFORM}
-          />
-        )}
+      {secretReview && activeSecretRequest && (
+        <SecretRequestModal
+          key={secretReview.key}
+          pending={activeSecretRequest}
+          owner={secretReview.owner}
+          background={secretReview.owner?.root !== activeAccessRootId}
+          pendingCount={state.secretRequests.pending.length}
+          busy={state.secretRequests.busyId === activeSecretRequest.id || secretReview.conflicted}
+          progress={secretProgress?.request === activeSecretRequest ? secretProgress
+            : secretReview.conflicted ? {
+              phase: checkingSecret === secretReview ? 'checking' : 'unknown',
+              check: () => checkSecretConflict(secretReview),
+            } : undefined}
+          conflicted={secretReview.conflicted}
+          skipping={secretClaim.current?.choice === 'skip'}
+          stopping={!!secretReview.owner && state.stoppingSessionIds.includes(secretReview.owner.root)}
+          canCancel={!!secretReview.owner && runningSessionIds.includes(secretReview.owner.root) &&
+            !state.stoppingSessionIds.includes(secretReview.owner.root) && !state.resyncing}
+          error={state.secretRequests.error}
+          onSubmit={(value, scope) => handleSecretReply(secretReview, scope,
+            () => answerSecretRequest(activeSecretRequest.id, value, scope))}
+          onSkip={() => void handleSecretReply(secretReview, 'skip', () => skipSecretRequest(activeSecretRequest.id))}
+          onCancelTurn={() => cancelSecretTurn(secretReview)}
+          onClearError={() => clearSecretError(secretReview)}
+          isMac={IS_MAC_PLATFORM}
+        />
+      )}
 
       {sessionMenuSession && state.sessionMenu && (
         <SessionMenu

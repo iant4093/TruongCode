@@ -94,6 +94,8 @@ mod mcp_prompt_host;
 mod media_host;
 #[path = "model_host.rs"]
 mod model_host;
+#[path = "pins_host.rs"]
+mod pins_host;
 #[path = "search_host.rs"]
 mod search_host;
 #[path = "stash_host.rs"]
@@ -1021,7 +1023,7 @@ impl Host {
                     menu.disarm();
                 }
                 if let Overlay::Jobs(menu) = &mut self.state.overlay {
-                    menu.disarm();
+                    menu.interrupt();
                     self.state.permission_view = None;
                 }
             }
@@ -1503,6 +1505,7 @@ impl Host {
                 self.open_relative(session, relative).await
             }
             Effect::SetSessionArchived { id, archived } => self.set_session_archived(id, archived),
+            Effect::SessionPin(ticket) => self.set_session_pin(ticket),
             Effect::RenameSession { id, title } => self.rename_session(id, title),
             Effect::DeleteSession { id } => self.delete_session(id).await,
             Effect::RefreshSessions => self.refresh_sessions(),
@@ -1712,7 +1715,7 @@ impl Host {
             return;
         };
         let draft = self.state.composer.text();
-        match runner.steer(&draft) {
+        match self.runtime.foreground_shells.steer_parent(runner, &draft) {
             Ok(_) => {
                 // An accepted steer is a mid-turn instruction, not a new
                 // direct prompt that can later be recalled with an arrow key.
@@ -1903,6 +1906,7 @@ impl Host {
             Ok((sessions, archived)) => {
                 self.state.open_sessions(sessions);
                 self.state.set_session_archives(archived);
+                self.load_session_pins(false);
             }
             Err(error) => self.state.push_notice(
                 NoticeKind::Error,
@@ -2115,6 +2119,7 @@ impl Host {
             Ok((sessions, archived)) => {
                 self.state.apply_sessions_refresh(sessions);
                 self.state.set_session_archives(archived);
+                self.load_session_pins(true);
             }
             Err(error) => self.state.sessions_refresh_failed(format!(
                 "Could not refresh sessions: {error} — press F5 to retry"
@@ -3132,7 +3137,10 @@ impl Host {
                     .stats_loaded(&self.runtime, self.session_id, id, report);
             }
             Background::Excerpt { id, update } => self.excerpt_update(id, update),
-            Background::Jobs { id, allowed } => self.jobs_update(id, allowed),
+            Background::Jobs { id, allowed } => {
+                self.jobs_update(id, allowed, super::clipboard::send_reviewed)
+                    .await
+            }
             Background::Media {
                 session,
                 selection,
@@ -3448,6 +3456,7 @@ mod tests {
     mod new_worktree;
     mod open_chat;
     mod palette;
+    mod pins;
     mod queue;
     mod recall;
     mod saved_drafts;
@@ -6435,6 +6444,75 @@ mod tests {
         assert!(provider.turn_requests()[1].contains(jobs[0].id()));
         host.runtime.shutdown_background_shells().await;
         assert!(jobs[0].completion().is_some());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn accepted_steer_preserves_the_command_and_deadline_while_queue_waits() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nshell = \"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        host.rename_session(host.session_id, "named".into());
+        #[cfg(windows)]
+        let command = "powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30";
+        #[cfg(not(windows))]
+        let command = "sleep 30";
+
+        for (call, input, timeout) in [
+            ("steer-now", json!({"command":command}), 120_000),
+            (
+                "steer-yield",
+                json!({"command":command,"timeout_ms":45_000,"yield_ms":30_000}),
+                45_000,
+            ),
+        ] {
+            provider.queue(tool_use_sse(call, "bash", &input));
+            provider.queue(text_sse("followed up"));
+            submit_draft(&mut host, "start work").await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while host.state.foreground_shells().next().is_none() {
+                    let event = host.events.recv().await.unwrap();
+                    host.handle_agent_event(event);
+                }
+            })
+            .await
+            .unwrap();
+
+            let (owner, running) = host.state.foreground_shells().next().unwrap();
+            assert_eq!(running, call);
+            host.steer_turn(Uuid::new_v4());
+            host.steer_turn(host.session_id);
+            queue_text(&mut host, "save for later").await;
+            assert_eq!(host.state.queued().unwrap().len(), 1);
+            host_key(&mut host, KeyCode::Char('k'), KeyModifiers::CONTROL).await;
+            assert!(host.state.queued().is_none());
+            assert_eq!(host.state.composer.text(), "save for later");
+            host.state.composer.clear();
+            assert!(host
+                .runtime
+                .foreground_shells
+                .is_running(host.session_id, owner, call));
+            let revision = format!("change course {call}");
+            host_type(&mut host, &revision).await;
+            host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+            let outcome = next_turn(&mut host).await;
+            host.drain_events();
+            assert_eq!(outcome.final_text.as_deref(), Some("followed up"));
+            assert!(host.state.composer.is_empty());
+            assert!(host.state.foreground_shells().next().is_none());
+            let requests = provider.turn_requests();
+            let request = requests.last().unwrap();
+            assert_eq!(request.matches(&revision).count(), 1);
+            assert!(request.contains(&format!("Timeout: {timeout} ms")));
+            assert!(request.contains("A new user message moved this running command"));
+            let jobs = BackgroundShells::global().list(host.session_id);
+            assert_eq!(jobs.len(), 1);
+            assert!(jobs[0].completion().is_none());
+            assert!(request.contains(jobs[0].id()));
+            host.runtime.shutdown_background_shells().await;
+            assert!(jobs[0].completion().is_some());
+        }
         provider.shutdown();
     }
 

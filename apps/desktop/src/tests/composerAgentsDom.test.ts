@@ -384,6 +384,7 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
     ]);
     expect(controls.every(button => button.type === 'button' && !button.disabled)).toBe(true);
     expect(controls[1].getAttribute('aria-keyshortcuts')).toContain('Enter');
+    expect(controls[1].title.includes('continue in the background')).toBe(behavior === 'steer');
     expect(container.querySelector('.composer-model-trigger')?.getAttribute('aria-label')).toContain('Model:');
     expect(container.querySelector('.composer-access-trigger')?.getAttribute('aria-label')).toBe('Access mode: Ask');
     act(() => controls[0].click());

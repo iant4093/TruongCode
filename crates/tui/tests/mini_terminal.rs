@@ -1016,3 +1016,63 @@ TRUONGCODE_TEST_PROMPT="test-peer-pta"
         assert!(!public.contains(private));
     }
 }
+
+#[test]
+fn cli_wizard_defers_session_export_until_confirmation_and_restores_terminal() {
+    for confirm in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("wizard export.json");
+        let mut pty = Pty::launch_mode(
+            root.path(),
+            "http://127.0.0.1:1",
+            &[
+                "session",
+                "export",
+                "--wizard",
+                "--json",
+                "-o",
+                output.to_str().unwrap(),
+            ],
+            None,
+            None,
+        );
+        pty.wait("Command wizard");
+        pty.wait("F10 Review");
+        assert!(!output.exists());
+        pty.send(b"\x1b[21~"); // F10
+        pty.wait("Run this command");
+        assert!(!output.exists());
+        pty.send(if confirm { b"y" } else { b"\x03" });
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            pty.pump();
+            if let Some(status) = pty.child.try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "{status} {:?}",
+                    String::from_utf8_lossy(&pty.bytes)
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "wizard did not finish");
+        }
+        while pty.pump() {}
+        assert_eq!(flags(&pty.slave), pty.initial);
+        let primary = Pty::primary(&pty.bytes);
+        assert!(!primary.contains("Command wizard"));
+        assert!(!primary.contains(KEY));
+        assert!(!primary.contains("private_question"));
+        assert_eq!(output.exists(), confirm);
+        if confirm {
+            let data = fs::read_to_string(&output).unwrap();
+            assert!(data.contains("private_question"));
+            assert!(!data.contains(KEY));
+            assert!(
+                serde_json::from_str::<serde_json::Value>(primary.trim()).is_ok(),
+                "{primary:?}"
+            );
+        } else {
+            assert!(primary.trim().is_empty(), "{primary:?}");
+        }
+    }
+}

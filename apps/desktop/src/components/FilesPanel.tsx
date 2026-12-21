@@ -6,10 +6,11 @@
 // Enter/Space), inline loading/error/empty/truncated states and the right-click
 // Open / Open in editor / Reveal menu. The dock owns the single header, close
 // control and width; this panel only adds a quiet workspace toolbar.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
+  RefObject,
 } from 'react';
 import {
   ChevronRight,
@@ -189,11 +190,11 @@ function WorkspaceFiles({
     selectTreePath(path);
   }, [selectTreePath]);
 
-  function activateRow(row: FileTreeRow) {
+  const activateRow = useCallback((row: FileTreeRow) => {
     selectTreePath(row.path);
     if (row.kind === 'directory') toggleDir(row.path);
     else onOpenFile(row.path);
-  }
+  }, [onOpenFile, selectTreePath, toggleDir]);
 
   function focusRow(path: string) {
     selectTreePath(path);
@@ -217,11 +218,12 @@ function WorkspaceFiles({
     if (result.focusPath !== undefined) focusRow(result.focusPath);
   }
 
-  function openRowMenu(
+  const terminalOptions = useMemo(() => terminalMenuSections(editors), [editors]);
+  const openRowMenu = useCallback((
     event: ReactMouseEvent<HTMLDivElement>,
     row: Pick<FileTreeRow, 'name' | 'path' | 'kind'>,
     filtered = false,
-  ) {
+  ) => {
     event.preventDefault();
     event.stopPropagation();
     if (!filtered) selectTreePath(row.path);
@@ -279,9 +281,8 @@ function WorkspaceFiles({
       header: { title: row.name, meta: isFile ? 'File' : 'Folder' },
       sections: toContextSections(specs, TREE_ICONS, handlers),
     });
-  }
+  }, [selectTreePath, editors, revealLabel, onOpenInEditor, onOpenFile, onReveal, terminalOptions]);
 
-  const terminalOptions = terminalMenuSections(editors);
   function openProjectTerminalMenu(anchor: HTMLButtonElement) {
     const bounds = anchor.getBoundingClientRect();
     showContextMenu({
@@ -421,63 +422,11 @@ function WorkspaceFiles({
                 onKeyDown={handleTreeKeyDown}
                 data-files-tree
               >
-                {rows.map((row) => {
-                  const isDirectory = row.kind === 'directory';
-                  const isOpen = row.path === activePath;
-                  const isActive = row.path === activeTreePath;
-                  return (
-                    <div
-                      key={row.path}
-                      ref={(node) => {
-                        if (node) rowRefs.current.set(row.path, node);
-                        else rowRefs.current.delete(row.path);
-                      }}
-                      role="treeitem"
-                      aria-level={row.depth + 1}
-                      aria-expanded={isDirectory ? row.expanded : undefined}
-                      aria-selected={isOpen ? true : undefined}
-                      aria-label={row.path}
-                      tabIndex={isActive ? 0 : -1}
-                      className={`files-row${isDirectory ? ' is-dir' : ' is-file'}${
-                        isActive ? ' is-active' : ''
-                      }${isOpen ? ' is-open' : ''}`}
-                      style={{ paddingLeft: `${8 + row.depth * 13}px` }}
-                      data-tree-path={row.path}
-                      data-tree-kind={row.kind}
-                      data-tree-expanded={
-                        isDirectory ? (row.expanded ? 'true' : 'false') : undefined
-                      }
-                      onFocus={() => {
-                        activeTreePathRef.current = row.path;
-                        setActiveTreePath(row.path);
-                      }}
-                      onClick={() => activateRow(row)}
-                      onContextMenu={(event) => openRowMenu(event, row)}
-                    >
-                      <span className="files-row-chevron" aria-hidden="true">
-                        {isDirectory && (
-                          <ChevronRight
-                            size={13}
-                            strokeWidth={1.8}
-                            className={row.expanded ? 'is-open' : undefined}
-                          />
-                        )}
-                      </span>
-                      <span className="files-row-icon" aria-hidden="true">
-                        {isDirectory ? (
-                          row.expanded ? (
-                            <FolderOpen size={14} strokeWidth={1.6} />
-                          ) : (
-                            <Folder size={14} strokeWidth={1.6} />
-                          )
-                        ) : (
-                          <FileText size={13} strokeWidth={1.6} />
-                        )}
-                      </span>
-                      <span className="files-row-name">{row.name}</span>
-                    </div>
-                  );
-                })}
+                {rows.map((row) => (
+                  <TreeItem key={row.path} row={row} active={row.path === activeTreePath}
+                    selected={row.path === activePath} nodes={rowRefs}
+                    onFocus={selectTreePath} onActivate={activateRow} onMenu={openRowMenu} />
+                ))}
               </div>
             </>
           )}
@@ -485,3 +434,65 @@ function WorkspaceFiles({
     </section>
   );
 }
+
+// Roving focus and viewer changes affect at most two rows. Keep the remaining
+// icons and refs intact, including while the file filter is being edited.
+const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus, onActivate, onMenu }: {
+  row: FileTreeRow;
+  active: boolean;
+  selected: boolean;
+  nodes: RefObject<Map<string, HTMLDivElement>>;
+  onFocus: (path: string) => void;
+  onActivate: (row: FileTreeRow) => void;
+  onMenu: (event: ReactMouseEvent<HTMLDivElement>, row: FileTreeRow) => void;
+}) {
+  const isDirectory = row.kind === 'directory';
+  return (
+    <div
+      ref={(node) => {
+        if (node) nodes.current.set(row.path, node);
+        else nodes.current.delete(row.path);
+      }}
+      role="treeitem"
+      aria-level={row.depth + 1}
+      aria-expanded={isDirectory ? row.expanded : undefined}
+      aria-selected={selected ? true : undefined}
+      aria-label={row.path}
+      tabIndex={active ? 0 : -1}
+      className={`files-row${isDirectory ? ' is-dir' : ' is-file'}${
+        active ? ' is-active' : ''
+      }${selected ? ' is-open' : ''}`}
+      style={{ paddingLeft: `${8 + row.depth * 13}px` }}
+      data-tree-path={row.path}
+      data-tree-kind={row.kind}
+      data-tree-expanded={
+        isDirectory ? (row.expanded ? 'true' : 'false') : undefined
+      }
+      onFocus={() => onFocus(row.path)}
+      onClick={() => onActivate(row)}
+      onContextMenu={(event) => onMenu(event, row)}
+    >
+      <span className="files-row-chevron" aria-hidden="true">
+        {isDirectory && (
+          <ChevronRight
+            size={13}
+            strokeWidth={1.8}
+            className={row.expanded ? 'is-open' : undefined}
+          />
+        )}
+      </span>
+      <span className="files-row-icon" aria-hidden="true">
+        {isDirectory ? (
+          row.expanded ? (
+            <FolderOpen size={14} strokeWidth={1.6} />
+          ) : (
+            <Folder size={14} strokeWidth={1.6} />
+          )
+        ) : (
+          <FileText size={13} strokeWidth={1.6} />
+        )}
+      </span>
+      <span className="files-row-name">{row.name}</span>
+    </div>
+  );
+});

@@ -89,8 +89,8 @@ pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
                 }
             })
             || sensitive_line(line)
-            || protected.contains(line)
-            || protected.contains(&safe)
+            || protected.contains_diff_value(line)
+            || protected.contains_diff_value(&safe)
             || line.chars().any(|c| {
                 unsafe_character(c)
                     || matches!(c, '\u{200b}' | '\u{2060}'..='\u{206f}' | '\u{fffd}')
@@ -109,7 +109,8 @@ pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
         remaining -= cost;
         lines.push(displayed);
     }
-    if lines.is_empty() {
+    let captured = !lines.is_empty();
+    if !captured {
         lines.push(
             if clipped {
                 "No safe complete output in this window."
@@ -121,15 +122,63 @@ pub(super) fn read(entry: &ShellEntry, protected: &ProtectedValues) -> Tail {
     }
     lines.reverse();
     Tail {
+        captured,
         lines: lines.into(),
         clipped,
     }
+}
+
+/// Check the final, wrapped display text independently of the raw output.
+/// Soft wrapping can create new line boundaries and credential matches.
+pub(super) fn verify_copy(
+    text: &str,
+    entry: &ShellEntry,
+    protected: &ProtectedValues,
+) -> Result<(), &'static str> {
+    if text.trim().is_empty()
+        || text.len() > MAX_BYTES + MAX_ROWS
+        || text.chars().any(|c| unsafe_character(c) || c == '\t')
+        || protected.contains_diff_value(text)
+        || protected.output_redactor().redact(text) != text
+        || entry
+            .redactor()
+            .is_some_and(|filter| filter.redact(text) != text)
+    {
+        return Err("Could not verify the output page. Nothing copied.");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn jobs_output_omits_multiline_credential_fragments_and_verifies_the_wrapped_page() {
+        let entry = ShellEntry::new(Uuid::new_v4(), ".", "demo", None);
+        let protected = ProtectedValues::from_values(vec![
+            "firstpiece\nsecondpiece".into(),
+            "opaque-value".into(),
+        ]);
+        entry.append_output(b"start\nfirstpiece\nunrelated\nsecondpiece\n");
+        let tail = read(&entry, &protected);
+        assert_eq!(
+            tail.lines.as_ref(),
+            ["start", "[line hidden]", "unrelated", "[line hidden]"]
+        );
+        for unsafe_text in [
+            "firstpiece",
+            "secondpiece",
+            "opaque-value",
+            "b3BhcXVlLXZhbHVl",
+            "unsafe\u{1b}[2J",
+            "hidden\u{202e}control",
+        ] {
+            assert!(verify_copy(unsafe_text, &entry, &protected).is_err());
+        }
+        assert!(verify_copy("start\nunrelated", &entry, &protected).is_ok());
+    }
 
     #[test]
     fn jobs_output_filters_before_clipping_and_bounds_expansion_and_unfinished_rows() {

@@ -123,7 +123,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X Q or /queue", "Pause and review prompts · type to filter"),
     ("Shift+↑ / ↓ in /queue", "Move prompt · PgUp / PgDn to read"),
     ("Enter or Ctrl+U in /queue", "Restore draft · Del twice removes"),
-    ("Ctrl+S", "Steer a running turn with the current text draft"),
+    ("Ctrl+S", "Steer this turn · running shells continue in background"),
     ("Ctrl+N", "Start a new session"),
     ("Ctrl+X T / 1…0", "Browse tabs / select tab 1…10"),
     ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab · keep turns running"),
@@ -133,7 +133,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X ↓ / ↑", "First worker / parent chat"),
     ("Ctrl+X ← / →", "Previous / next sibling worker"),
     ("Ctrl+W / Alt+Backspace", "Delete previous word"),
-    ("Ctrl+L / Ctrl+R", "Open the session manager"),
+    ("Ctrl+L / Ctrl+R", "Open the session manager · Ctrl+F pins or unpins a chat"),
     ("Ctrl+U", "Undo the latest snapshot for this session"),
     ("Ctrl+O", "Toggle the selected (or latest) tool card"),
     (
@@ -1766,16 +1766,27 @@ impl AppState {
 
     fn handle_sessions_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let Overlay::Sessions {
-            action, sessions, ..
+            action,
+            sessions,
+            pins,
+            ..
         } = &mut self.overlay
         else {
             return Vec::new();
         };
+        pins.disarm();
         if key.modifiers.contains(KeyModifiers::ALT) {
             return Vec::new();
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return match key.code {
+                KeyCode::Char('f' | 'F')
+                    if key.kind == KeyEventKind::Press
+                        && key.modifiers == KeyModifiers::CONTROL
+                        && matches!(action, SessionAction::Browse) =>
+                {
+                    self.request_session_pin()
+                }
                 KeyCode::Char('r' | 'R') => vec![Effect::RefreshSessions],
                 KeyCode::Char('n') if sessions.is_empty() => vec![Effect::NewSession],
                 _ => Vec::new(),

@@ -1,0 +1,456 @@
+//! Interactive construction of a normal, locally validated Clap invocation.
+//! No provider, shell, workspace runtime or credential store is opened by
+//! the wizard. Its terminal is entirely on stderr, even for JSON commands.
+mod form;
+mod screen;
+
+use super::{Cli, BIN_NAME};
+use clap::{Command, CommandFactory, Parser};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use form::{children, Field};
+use std::ffi::OsString;
+use std::io::{self, IsTerminal};
+
+/// Parse the native CLI, opening the builder only when --wizard is a flag.
+/// The terminal is restored before control reaches the selected command.
+pub fn parse() -> Result<Option<Cli>, &'static str> {
+    let mut args: Vec<_> = std::env::args_os().collect();
+    if !requested(&mut args)? {
+        return Ok(Some(Cli::parse_from(args)));
+    }
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err("--wizard needs interactive stdin and stderr. No command was run.");
+    }
+    let mut root = Cli::command();
+    root.build();
+    let mut wizard = Wizard::new(&root, &args[1..])?;
+    screen::run(&mut wizard)
+        .map_err(|_| "The terminal wizard could not continue. No command was run.")
+}
+
+fn requested(args: &mut Vec<OsString>) -> Result<bool, &'static str> {
+    let mut found = None;
+    let mut direct = false;
+    for (index, word) in args
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take_while(|(_, word)| *word != "--")
+    {
+        if word == "--wizard" {
+            if found.replace(index).is_some() {
+                return Err("Supply --wizard only once.");
+            }
+        } else if matches!(
+            word.to_str(),
+            Some("-h" | "--help" | "-v" | "-V" | "--version" | "--completions")
+        ) || word
+            .to_str()
+            .is_some_and(|word| word.starts_with("--completions="))
+        {
+            direct = true;
+        }
+    }
+    if let Some(index) = found {
+        args.remove(index);
+        // Ask Clap whether "help" denotes its built-in subcommand. In
+        // "run help" it is just the user's prompt, including under --wizard.
+        if !direct
+            && args
+                .iter()
+                .skip(1)
+                .take_while(|v| *v != "--")
+                .any(|v| v == "help")
+        {
+            direct = Cli::try_parse_from(args.iter())
+                .is_err_and(|error| error.kind() == clap::error::ErrorKind::DisplayHelp);
+        }
+        return Ok(!direct);
+    }
+    Ok(false)
+}
+
+struct Editor {
+    field: usize,
+    index: usize,
+    value: String,
+    /// A UTF-8 byte offset, always on a character boundary.
+    cursor: usize,
+}
+
+impl Editor {
+    fn insert(&mut self, text: &str) -> bool {
+        if self.value.len().saturating_add(text.len()) > form::INPUT_MAX || !form::supported(text) {
+            return false;
+        }
+        self.value.insert_str(self.cursor, text);
+        self.cursor += text.len();
+        true
+    }
+
+    fn left(&self) -> usize {
+        self.value[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index)
+    }
+
+    fn right(&self) -> usize {
+        self.cursor
+            + self.value[self.cursor..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8)
+    }
+}
+
+enum Step {
+    Stay,
+    Cancel,
+    Execute,
+}
+
+struct Wizard<'a> {
+    root: &'a Command,
+    path: Vec<&'a Command>,
+    initial_depth: usize,
+    fields: Option<Vec<Field<'a>>>,
+    selected: usize,
+    query: String,
+    editor: Option<Editor>,
+    approved: Option<Box<Cli>>,
+    error: Option<String>,
+    scroll: usize,
+    last_scroll: usize,
+    page_size: usize,
+    too_small: bool,
+}
+
+impl<'a> Wizard<'a> {
+    fn new(root: &'a Command, args: &[OsString]) -> Result<Self, &'static str> {
+        let mut path = vec![root];
+        let mut node = root;
+        let mut remaining = args;
+        while let Some(word) = remaining.first().and_then(|word| word.to_str()) {
+            let Some(next) = children(node).find(|next| {
+                next.get_name() == word || next.get_all_aliases().any(|alias| alias == word)
+            }) else {
+                break;
+            };
+            node = next;
+            path.push(next);
+            remaining = &remaining[1..];
+        }
+        let fields = if children(node).next().is_none() || !remaining.is_empty() {
+            if node.is_subcommand_required_set() {
+                return Err("Select a valid subcommand or start the wizard at its parent.");
+            }
+            Some(form::load(node, remaining)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            root,
+            initial_depth: path.len(),
+            path,
+            fields,
+            selected: 0,
+            query: String::new(),
+            editor: None,
+            approved: None,
+            error: None,
+            scroll: 0,
+            last_scroll: 0,
+            page_size: 5,
+            too_small: false,
+        })
+    }
+
+    fn current(&self) -> &'a Command {
+        self.path.last().copied().unwrap_or(self.root)
+    }
+
+    fn name(&self) -> String {
+        self.path
+            .iter()
+            .map(|node| node.get_name())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn choices(&self) -> Vec<&'a Command> {
+        let current = self.current();
+        let mut list = Vec::new();
+        if !current.is_subcommand_required_set() && self.query.is_empty() {
+            list.push(current);
+        }
+        let query = self.query.to_ascii_lowercase();
+        list.extend(children(current).filter(|child| child.get_name().contains(&query)));
+        list
+    }
+
+    fn choose_command(&mut self) {
+        let Some(&selected) = self.choices().get(self.selected) else {
+            return;
+        };
+        let configure = std::ptr::eq(selected, self.current());
+        if !configure {
+            self.path.push(selected);
+        }
+        self.query.clear();
+        self.selected = 0;
+        if configure || children(selected).next().is_none() {
+            match form::load(selected, &[]) {
+                Ok(fields) => self.fields = Some(fields),
+                Err(error) => self.error = Some(error.into()),
+            }
+        }
+    }
+
+    fn back(&mut self) -> Step {
+        if self.editor.take().is_some() || self.approved.take().is_some() {
+            return Step::Stay;
+        }
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.selected = 0;
+        } else if self.fields.is_some() && children(self.current()).next().is_some() {
+            self.fields = None;
+            self.selected = 0;
+        } else if self.path.len() > self.initial_depth {
+            self.fields = None;
+            self.path.pop();
+            self.selected = 0;
+        } else {
+            return Step::Cancel;
+        }
+        Step::Stay
+    }
+
+    fn review(&mut self) {
+        let Some(fields) = &self.fields else { return };
+        match form::review(&self.path, fields) {
+            Err(message) => self.error = Some(message),
+            Ok(cli) => {
+                self.approved = Some(Box::new(cli));
+                self.scroll = 0;
+                // Confirmation is unavailable until the first preview draw.
+                self.last_scroll = usize::MAX;
+            }
+        }
+    }
+
+    fn edit(&mut self, append: bool) {
+        let Some(field) = self
+            .fields
+            .as_mut()
+            .and_then(|fields| fields.get_mut(self.selected))
+        else {
+            self.review();
+            return;
+        };
+        if field.switch() {
+            if field.values.is_empty() {
+                field.set(0, String::new());
+            } else {
+                field.remove();
+            }
+            return;
+        }
+        let index = if append && field.repeatable() {
+            field.values.len()
+        } else {
+            field.selected
+        };
+        let value = field.values.get(index).cloned().unwrap_or_default();
+        self.editor = Some(Editor {
+            field: self.selected,
+            index,
+            cursor: value.len(),
+            value,
+        });
+    }
+
+    fn edit_key(&mut self, key: KeyEvent) {
+        let Some(edit) = &mut self.editor else { return };
+        let Some(field) = self
+            .fields
+            .as_mut()
+            .and_then(|fields| fields.get_mut(edit.field))
+        else {
+            return;
+        };
+        match key.code {
+            KeyCode::Enter => {
+                if edit.value.is_empty() && !field.optional_value() {
+                    self.error =
+                        Some("Enter a value, or press Esc and Delete to clear the field.".into());
+                    return;
+                }
+                if !(field.choices.is_empty()
+                    || field.choices.contains(&edit.value)
+                    || (field.optional_value() && edit.value.is_empty()))
+                {
+                    self.error = Some("Use ↑ or ↓ to choose an available value.".into());
+                    return;
+                }
+                field.set(edit.index, std::mem::take(&mut edit.value));
+                self.editor = None;
+            }
+            KeyCode::Tab | KeyCode::Down | KeyCode::Up | KeyCode::BackTab
+                if !field.choices.is_empty() =>
+            {
+                let backwards = matches!(key.code, KeyCode::BackTab | KeyCode::Up);
+                let n = field.choices.len();
+                let index = field
+                    .choices
+                    .iter()
+                    .position(|value| value == &edit.value)
+                    .map_or(if backwards { n - 1 } else { 0 }, |i| {
+                        if backwards {
+                            (i + n - 1) % n
+                        } else {
+                            (i + 1) % n
+                        }
+                    });
+                edit.value = field.choices[index].clone();
+                edit.cursor = edit.value.len();
+            }
+            KeyCode::Home => edit.cursor = 0,
+            KeyCode::End => edit.cursor = edit.value.len(),
+            KeyCode::Left => edit.cursor = edit.left(),
+            KeyCode::Right => edit.cursor = edit.right(),
+            KeyCode::Backspace if edit.cursor > 0 => {
+                let prev = edit.left();
+                edit.value.drain(prev..edit.cursor);
+                edit.cursor = prev;
+            }
+            KeyCode::Delete if edit.cursor < edit.value.len() => {
+                edit.value.remove(edit.cursor);
+            }
+            KeyCode::Char('u' | 'U') if key.modifiers == KeyModifiers::CONTROL => {
+                edit.value.clear();
+                edit.cursor = 0;
+            }
+            KeyCode::Char(ch) if printable(key) => {
+                if !edit.insert(&ch.to_string()) {
+                    self.input_error();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn input_error(&mut self) {
+        self.error = Some("Input rejected. Use plain text up to 16 KiB per value.".into());
+    }
+
+    fn handle(&mut self, event: Event) -> Step {
+        self.error = None;
+        if let Event::Paste(text) = event {
+            if let Some(edit) = &mut self.editor {
+                if !edit.insert(&text.replace("\r\n", "\n")) {
+                    self.input_error();
+                }
+            }
+            return Step::Stay;
+        }
+        let Event::Key(key) = event else {
+            return Step::Stay;
+        };
+        if key.kind == KeyEventKind::Release {
+            return Step::Stay;
+        }
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        if ctrl && matches!(key.code, KeyCode::Char('c' | 'C' | 'd' | 'D')) {
+            return Step::Cancel;
+        }
+        if key.code == KeyCode::Esc {
+            return if key.kind == KeyEventKind::Press {
+                self.back()
+            } else {
+                Step::Stay
+            };
+        }
+        if self.too_small {
+            return Step::Stay;
+        }
+        if key.kind == KeyEventKind::Repeat && matches!(key.code, KeyCode::Enter | KeyCode::F(10)) {
+            return Step::Stay;
+        }
+        if self.approved.is_some() {
+            match key.code {
+                KeyCode::Char('y' | 'Y') if printable(key) && key.kind == KeyEventKind::Press => {
+                    if self.scroll < self.last_scroll {
+                        self.error = Some("Review the remaining lines before running.".into());
+                    } else {
+                        return Step::Execute;
+                    }
+                }
+                KeyCode::Char('n' | 'N') if printable(key) => return Step::Cancel,
+                _ => navigate(key, &mut self.scroll, self.last_scroll, self.page_size),
+            }
+        } else if self.editor.is_some() {
+            self.edit_key(key);
+        } else if let Some(fields) = &mut self.fields {
+            match key.code {
+                KeyCode::F(10) => self.review(),
+                KeyCode::Char('r' | 'R') if ctrl => self.review(),
+                KeyCode::Enter | KeyCode::Char(' ') => self.edit(false),
+                KeyCode::Char('+') => self.edit(true),
+                KeyCode::Delete | KeyCode::Backspace => {
+                    if let Some(field) = fields.get_mut(self.selected) {
+                        field.remove();
+                    }
+                }
+                KeyCode::Left | KeyCode::Right => {
+                    if let Some(field) = fields.get_mut(self.selected) {
+                        field.selected = if key.code == KeyCode::Left {
+                            field.selected.saturating_sub(1)
+                        } else {
+                            (field.selected + 1).min(field.values.len().saturating_sub(1))
+                        };
+                    }
+                }
+                _ => navigate(key, &mut self.selected, fields.len(), self.page_size),
+            }
+        } else {
+            let last = self.choices().len().saturating_sub(1);
+            match key.code {
+                KeyCode::Enter => self.choose_command(),
+                KeyCode::Backspace => {
+                    self.query.pop();
+                    self.selected = 0;
+                }
+                KeyCode::Char(ch)
+                    if printable(key) && ch.is_ascii_graphic() && self.query.len() < 64 =>
+                {
+                    self.query.push(ch);
+                    self.selected = 0;
+                }
+                _ => navigate(key, &mut self.selected, last, self.page_size),
+            }
+        }
+        Step::Stay
+    }
+}
+
+fn printable(key: KeyEvent) -> bool {
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+}
+
+fn navigate(key: KeyEvent, at: &mut usize, last: usize, page: usize) {
+    *at = match key.code {
+        KeyCode::Home => 0,
+        KeyCode::End => last,
+        KeyCode::Up | KeyCode::BackTab => at.saturating_sub(1),
+        KeyCode::Down | KeyCode::Tab => at.saturating_add(1).min(last),
+        KeyCode::PageUp => at.saturating_sub(page),
+        KeyCode::PageDown => at.saturating_add(page).min(last),
+        _ => *at,
+    }
+}
+
+#[cfg(test)]
+mod tests;

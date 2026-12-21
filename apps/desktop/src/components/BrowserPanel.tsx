@@ -20,6 +20,7 @@
 // page; clicking the URL bar focuses the input. Closing the panel restores the
 // App's remembered trigger focus (App owns that).
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -146,7 +147,7 @@ export interface BrowserPanelProps {
   onClose: () => void;
 }
 
-export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelProps) {
+export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelProps) {
   const [browser, setBrowser] = useState<BrowserState>(EMPTY_BROWSER_STATE);
   const [draft, setDraft] = useState('');
   const [editing, setEditing] = useState(false);
@@ -1038,6 +1039,15 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
     [closeFind, onClose, openFind],
   );
 
+  // Keep the host listeners and initial hidden bounds live, but skip creating
+  // the offscreen controls until first use. Preserve their DOM thereafter.
+  const mounted = useRef(open);
+  useLayoutEffect(() => { if (open) mounted.current = true; }, [open]);
+  if (!open && !mounted.current) {
+    return <section className="dock-panel browser-panel" id="dock-panel-browser" role="tabpanel"
+      aria-labelledby="dock-tab-browser" hidden inert data-browser-panel data-dock-panel="browser" />;
+  }
+
   const title = browserPageTitle({
     title: browser.title,
     url: browser.url,
@@ -1579,4 +1589,4 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
         )}
     </section>
   );
-}
+});

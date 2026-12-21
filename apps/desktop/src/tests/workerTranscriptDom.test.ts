@@ -955,6 +955,7 @@ describe('Selecting source in the active chat', () => {
       expect(option).not.toBeNull();
       await act(async () => option?.click());
       expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path: entry.path });
+      await act(async () => { await vi.dynamicImportSettled(); });
     } finally {
       bridge.invoke.mockImplementation(host);
     }
@@ -1691,6 +1692,7 @@ describe('Session file tabs', () => {
     read.mockResolvedValueOnce(text(path));
     await click('.quick-open-row[data-path="' + path + '"]');
     expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path });
+    await act(async () => { await vi.dynamicImportSettled(); });
   }
 
   const notes = () => Array.from(container.querySelectorAll<HTMLElement>('.source-comment'));

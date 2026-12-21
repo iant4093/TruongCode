@@ -133,6 +133,7 @@ pub mod shell_completions;
 pub mod stats;
 mod stdin;
 pub mod transfer;
+pub mod wizard;
 pub mod worktree;
 
 /// Binary name used by Clap help/version output.
@@ -157,6 +158,9 @@ pub const CLI_VERSION: &str = match option_env!("TRUONGCODE_CLI_VERSION") {
     long_about = "opencode-rs is a native local AI coding agent.\n\nRun a single prompt with `opencode-rs run \"<prompt>\"`, inspect sessions, review changes, undo/redo snapshots, export or import session JSON, inspect MCP servers, agents and commands, list models or store provider API keys. With no subcommand the interactive TUI is started."
 )]
 pub struct Cli {
+    /// Build and review this command interactively before running it.
+    #[arg(long, global = true)]
+    pub wizard: bool,
     /// Print shell completions and exit without opening a project.
     #[arg(long, global = true, value_enum, value_name = "SHELL")]
     pub completions: Option<shell_completions::Shell>,
@@ -758,6 +762,12 @@ pub enum CliError {
 
 /// Run the parsed CLI, printing errors to stderr, and return the process exit code.
 pub async fn run(cli: Cli) -> i32 {
+    // The command builder consumes this bit before dispatch. An embedder
+    // passing an unreviewed parse must never execute a partial invocation.
+    if cli.wizard {
+        eprintln!("Use the interactive command wizard before running this command.");
+        return EXIT_ERROR;
+    }
     if let Some(shell) = cli.completions {
         return match shell_completions::generate(shell, &mut io::stdout().lock()) {
             Ok(()) => EXIT_SUCCESS,

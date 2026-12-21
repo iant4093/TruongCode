@@ -115,6 +115,9 @@ async function activate(selector: string, type = 'click', options: MouseEventIni
   expect(target, selector).not.toBeNull();
   const event = new MouseEvent(type, { bubbles: true, cancelable: true, ...options });
   await act(async () => { target!.dispatchEvent(event); });
+  if (container.querySelector('.file-viewer-layer .deferred-panel-status')) {
+    await act(async () => { await vi.dynamicImportSettled(); });
+  }
   return event;
 }
 

@@ -35888,6 +35888,94 @@ async fn format_on_edit_ipc_preserves_custom_commands_and_never_exposes_their_en
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steering_releases_only_the_accepted_sessions_current_shell() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(30_000, None))),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(30_000, None))),
+        ScriptedTurn::new(text_turn("first reply")),
+        ScriptedTurn::new(text_turn("second reply")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let mut sessions = Vec::new();
+    for text in ["work one", "work two"] {
+        let session = runtime.new_session().await.unwrap().session.id;
+        sessions.push(session);
+        runtime.send_prompt(text).await.unwrap();
+        wait_for_event(
+            &sink,
+            |e| {
+                matches!(e,
+                    AgentEvent::ToolCallProgress { session_id,delta,..}
+                    if *session_id==session && delta=="Running in foreground"
+                )
+            },
+            EVENT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            runtime.bootstrap().await.unwrap().foreground_shells.len(),
+            1
+        );
+    }
+    let (one, two) = (sessions[0], sessions[1]);
+    assert!(runtime.steer_prompt("   ").await.is_err());
+    assert!(runtime
+        .steer_session_prompt(&one.to_string(), "")
+        .await
+        .is_err());
+    assert!(runtime
+        .steer_session_prompt(&Uuid::new_v4().to_string(), "ignored")
+        .await
+        .is_err());
+    let first = runtime
+        .steer_session_prompt(&one.to_string(), "first steer")
+        .await
+        .unwrap();
+    assert_eq!(first.session_id, one);
+    wait_for_turn_finished(&sink, one, EVENT_TIMEOUT).await;
+    assert_eq!(
+        runtime.bootstrap().await.unwrap().foreground_shells.len(),
+        1
+    );
+    let second = runtime.steer_prompt("second steer").await.unwrap();
+    assert_eq!(second.session_id, two);
+    wait_for_turn_finished(&sink, two, EVENT_TIMEOUT).await;
+    let events = sink.events();
+    let mut jobs = Vec::new();
+    for receipt in [first, second] {
+        let session = receipt.session_id;
+        let active = opencode_core::background_shells::global().list(session);
+        assert_eq!(active.len(), 1);
+        assert!(active[0].completion().is_none());
+        let moved=events.iter().position(|event| matches!(
+            event,AgentEvent::ToolCallCompleted{session_id,output,is_error:false,..}
+            if *session_id==session && output.contains(active[0].id()) && output.contains("A new user message moved")
+        )).unwrap();
+        let steers = events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, event)| {
+                matches!(
+                    event,AgentEvent::SteerInjected{session_id,message_id,..}
+                    if *session_id==session && *message_id==receipt.message_id
+                )
+                .then_some(i)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(steers.len(), 1);
+        assert!(moved < steers[0]);
+        jobs.extend(active);
+    }
+    runtime.shutdown().await;
+    assert!(jobs.iter().all(|job| job.completion().is_some()));
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_session_shells_ipc_only_transfers_the_displayed_live_launch_once() {
     let provider = MockProvider::start(vec![
         ScriptedTurn::new(bash_tool_turn(&delayed_shell(30_000, None))),

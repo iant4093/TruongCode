@@ -235,7 +235,7 @@ export function ReviewDiff({
     [diff, path, files],
   );
   const highlightable = fallbackReason === null && files.length > 0;
-  const { highlightReady, highlightFailed, appearanceTick } = useCodeHighlight(highlightable);
+  const { highlightReady, highlightFailed, appearanceTick } = useCodeHighlight(highlightable ? language : null);
 
   // Synchronous tokenization once Shiki is ready; memoized on the diff/path/
   // theme so comment/composer state changes never re-tokenize. On a theme

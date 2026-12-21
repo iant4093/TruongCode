@@ -1,7 +1,7 @@
 //! One private file per canonical workspace. Bind it to the physical
 //! project too, so a replacement directory cannot inherit saved drafts.
 use crate::{
-    runtime::{canonicalize_workspace, Runtime},
+    runtime::Runtime,
     tui::{
         app::workspace_host::directory_id,
         editor::ProtectedValues,
@@ -13,12 +13,7 @@ use crate::{
 };
 use opencode_storage::snapshots::workspace_hash;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashSet,
-    fs::{self, File},
-    io::{ErrorKind, Read},
-    path::PathBuf,
-};
+use std::{collections::HashSet, path::PathBuf};
 use uuid::Uuid;
 
 pub(super) const INVALID: &str =
@@ -47,56 +42,10 @@ pub(in crate::tui::app) struct Store {
     filename: String,
 }
 
-fn private(file: &File) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata().map_err(|_| INVALID)?;
-        // SAFETY: geteuid takes no arguments and reads the process identity.
-        if meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() }
-        {
-            return Err(INVALID);
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        };
-        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-        // SAFETY: the live file owns its handle and info is writable.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-            return Err(INVALID);
-        }
-        // SAFETY: the preceding call succeeded and initialized every field.
-        if unsafe { info.assume_init() }.nNumberOfLinks != 1 {
-            return Err(INVALID);
-        }
-    }
-    Ok(())
-}
-
 impl Store {
     pub(in crate::tui::app) fn new(runtime: &Runtime) -> Option<Self> {
         let root = &runtime.workspace_root;
-        let configured = &runtime.loaded.paths.data_dir;
-        if !configured.is_absolute() || !fs::symlink_metadata(configured).ok()?.is_dir() {
-            return None;
-        }
-        let directory = canonicalize_workspace(configured).ok()?;
-        if directory.starts_with(root) || configured.starts_with(root) {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let meta = directory.metadata().ok()?;
-            // SAFETY: geteuid takes no arguments and reads the process identity.
-            if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
-                return None;
-            }
-        }
+        let directory = preference_store::private_directory(runtime)?;
         let workspace = workspace_hash(root);
         Some(Self {
             identity: directory_id(&directory).ok()?,
@@ -123,26 +72,18 @@ impl Store {
     }
 
     fn read(&self) -> Result<FileData> {
-        let file = match preference_store::open(&self.directory.join(&self.filename), false) {
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Ok(FileData {
-                    version: 1,
-                    workspace: self.workspace.clone(),
-                    device: self.project.device,
-                    directory: self.project.file,
-                    entries: Vec::new(),
-                })
-            }
-            other => other.map_err(|_| INVALID)?,
+        let Some(bytes) =
+            preference_store::read_private(&self.directory.join(&self.filename), MAX_BYTES)
+                .map_err(|_| INVALID)?
+        else {
+            return Ok(FileData {
+                version: 1,
+                workspace: self.workspace.clone(),
+                device: self.project.device,
+                directory: self.project.file,
+                entries: Vec::new(),
+            });
         };
-        private(&file)?;
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| INVALID)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(INVALID);
-        }
         let data: FileData = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
         let mut ids = HashSet::new();
         if data.version != 1
@@ -173,7 +114,7 @@ impl Store {
             let guard =
                 StoreLock::acquire(&self.directory.join(format!(".{}.lock", self.filename)))
                     .map_err(|_| "Saved drafts are busy or unavailable. Try again.")?;
-            private(&guard.0)?;
+            preference_store::check_private(&guard.0).map_err(|_| INVALID)?;
             Some(guard)
         } else {
             None

@@ -11,19 +11,15 @@
 //   saving;
 // * the value field is `type=password` with a Show/Hide toggle while typing,
 //   never prefilled, `autoComplete="new-password"`, and kept only in this
-//   component's state until it is sent once to `answer_secret_request`;
+//   native input until it is sent once to `answer_secret_request`;
 // * the value is cleared on a successful save and discarded with the component
 //   when the prompt closes (save/skip/cancel) — it is never written to
 //   localStorage, console, the transcript, an event or any other IPC call;
-// * Esc = Skip (non-error: the tool resumes with "User declined to provide the
-//   secret." and the turn continues), ⌘/Ctrl+Enter = Save, Ctrl+C = cancel the
-//   running turn through the existing host path (the Stop button / Ctrl+G work
-//   too; the modal closes when the host emits `secret-resolved(cancelled)`);
-// * inline value validation mirrors T107's store rules before the single IPC
-//   round-trip; a host rejection (invalid value or store error) is shown inline
-//   and the text stays in the field for retry; stale ids are cleared by the
-//   parent after re-reading `pending_secret_requests`.
-import { useEffect, useId, useRef, useState } from 'react';
+// * Esc skips, ⌘/Ctrl+Enter saves and Ctrl+C cancels the verified requesting
+//   turn even when it belongs to a background worker;
+// * inline validation mirrors the host store. Uncertain delivery clears the
+//   field and leaves only a metadata check, never a replay of the write.
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   Eye,
   EyeOff,
@@ -32,6 +28,8 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import type { EnvSecretScope, PendingSecretRequest } from '../contract';
+import { replyStatusMessage, type ReplyStatus } from '../lib/pendingReply';
+import type { SecretOwner, SecretSubmitResult } from '../lib/secretPromptReview';
 import {
   SECRET_PROMPT_HELPER,
   secretPromptHeading,
@@ -43,6 +41,13 @@ import {
 export interface SecretRequestModalProps {
   /** The oldest pending request (the queue shows one at a time). */
   pending: PendingSecretRequest;
+  owner?: SecretOwner | null;
+  background?: boolean;
+  progress?: ReplyStatus;
+  conflicted?: boolean;
+  skipping?: boolean;
+  stopping?: boolean;
+  canCancel?: boolean;
   /** Number of pending requests in the queue (shows a "N pending" badge). */
   pendingCount: number;
   /** A save/skip/cancel command for this request is in flight. */
@@ -53,9 +58,9 @@ export interface SecretRequestModalProps {
    * Send the typed value + chosen scope to `answer_secret_request` once.
    * Resolves `true` when the host accepted the save (the modal's value is then
    * cleared and the parent removes the pending request), `false` on a clean
-   * host rejection (inline error, value kept for retry).
+   * host rejection. An unverified delivery uses `reenter` to clear the field.
    */
-  onSubmit: (value: string, scope: EnvSecretScope) => Promise<boolean> | boolean;
+  onSubmit: (value: string, scope: EnvSecretScope) => Promise<SecretSubmitResult> | SecretSubmitResult;
   /** Skip the prompt (Esc / Skip): non-error decline; the turn continues. */
   onSkip: () => void;
   /** Cancel the running turn through the existing host path (Ctrl+C / Cancel turn). */
@@ -86,6 +91,13 @@ function focusables(panel: HTMLElement | null): HTMLElement[] {
 
 export function SecretRequestModal({
   pending,
+  owner,
+  background,
+  progress,
+  conflicted = false,
+  skipping = false,
+  stopping = false,
+  canCancel = owner !== null,
   pendingCount,
   busy,
   error,
@@ -104,7 +116,6 @@ export function SecretRequestModal({
   const hostErrorId = `${baseId}-host-error`;
   const scopeLabelId = `${baseId}-scope-label`;
 
-  const [value, setValue] = useState('');
   const [showValue, setShowValue] = useState(false);
   const [scope, setScope] = useState<EnvSecretScope>(pending.scope);
   const [fieldError, setFieldError] = useState<string | null>(null);
@@ -112,79 +123,104 @@ export function SecretRequestModal({
 
   const panelRef = useRef<HTMLDivElement | null>(null);
   const valueRef = useRef<HTMLInputElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
-  const optionsRef = useRef({ pending, busy, error, onSubmit, onSkip, onCancelTurn, onClearError });
-  optionsRef.current = { pending, busy, error, onSubmit, onSkip, onCancelTurn, onClearError };
-  const stateRef = useRef({ value, scope, saving, fieldError });
-  stateRef.current = { value, scope, saving, fieldError };
+  const claimed = useRef<'save' | 'dismiss' | null>(null);
+  const blocked = busy || saving || stopping;
+  const optionsRef = useRef({ owner, blocked, scope, canCancel, onSubmit, onSkip, onCancelTurn, onClearError });
+  optionsRef.current = { owner, blocked, scope, canCancel, onSubmit, onSkip, onCancelTurn, onClearError };
+  const readOnly = blocked || owner === null;
+  const recovering = progress && progress.phase !== 'sending';
 
-  const blocked = busy || saving;
+  function clearInput() {
+    if (valueRef.current) valueRef.current.value = '';
+    setShowValue(false);
+  }
 
-  // Focus the value field when the prompt appears; restore the previous focus
-  // (usually the composer) when it closes.
-  useEffect(() => {
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    valueRef.current?.focus();
+  // Keep the write-only bytes out of React props, saved state and the DOM
+  // value attribute. Clear even a detached input held by an old event target.
+  useLayoutEffect(() => {
+    const previous = document.activeElement;
+    const input = valueRef.current;
+    const panel = panelRef.current;
+    const initial = input?.disabled ? focusables(panel)[0] ?? panel : input;
+    initial?.focus();
     return () => {
-      const previous = previousFocusRef.current;
-      if (previous && previous.isConnected) previous.focus();
+      if (input) input.value = '';
+      if (previous instanceof HTMLElement && previous.isConnected &&
+          (panel?.contains(document.activeElement) || document.activeElement === document.body)) {
+        previous.focus({ preventScroll: true });
+      }
     };
   }, []);
 
-  // A new host error focuses the value field so the user can correct it.
-  useEffect(() => {
-    if (error !== null) {
+  useLayoutEffect(() => {
+    if (recovering) {
+      clearInput();
+      const panel = panelRef.current;
+      (panel?.querySelector<HTMLButtonElement>('.secret-prompt-check:enabled') ?? panel)?.focus();
+    } else if (blocked) {
+      if (stopping) clearInput();
+      panelRef.current?.focus();
+    } else if (error !== null) {
       valueRef.current?.focus();
     }
-  }, [error]);
+  }, [progress?.phase, blocked, error, stopping]);
 
-  /** Validate and send the value once. Returns true when accepted. */
+  /** Claim synchronously before the first await, including native form submit. */
   async function submit() {
-    const current = stateRef.current;
-    if (optionsRef.current.busy || current.saving) return false;
-    const validation = validateSecretPromptValue(current.value);
+    const current = optionsRef.current;
+    const input = valueRef.current;
+    if (!input || current.blocked || current.owner === null || claimed.current) return false;
+    const validation = validateSecretPromptValue(input.value);
     if (validation !== null) {
       setFieldError(validation);
-      valueRef.current?.focus();
+      input.focus();
       return false;
     }
+    claimed.current = 'save';
     setFieldError(null);
-    optionsRef.current.onClearError?.();
+    current.onClearError?.();
+    setShowValue(false);
     setSaving(true);
     try {
-      const accepted = await optionsRef.current.onSubmit(current.value, current.scope);
-      if (accepted) {
-        // Saved: drop the write-only value from state immediately (the parent
-        // also unmounts this dialog once the pending request is removed).
-        setValue('');
-        setShowValue(false);
-      }
-      return accepted;
+      const result = await current.onSubmit(input.value, current.scope);
+      if (result !== false) clearInput();
+      return result === true;
     } catch {
+      clearInput();
       return false;
     } finally {
+      claimed.current = null;
       setSaving(false);
     }
   }
 
-  // Window-level capture handler: Esc must skip (never stop the turn), Tab
-  // stays inside the dialog, ⌘/Ctrl+Enter saves, Ctrl+C cancels the turn
-  // (matching the existing turn-cancel shortcut; Cmd+C is left alone so macOS
-  // copy still works if a text field is ever selectable).
+  function dismiss(cancel: boolean) {
+    const current = optionsRef.current;
+    if (current.blocked || claimed.current || (cancel && !current.canCancel)) return;
+    claimed.current = 'dismiss';
+    clearInput();
+    if (cancel) current.onCancelTurn();
+    else current.onSkip();
+    queueMicrotask(() => {
+      if (claimed.current === 'dismiss') claimed.current = null;
+    });
+  }
+
+  // Keep the dialog's shortcuts scoped to this input, including while a
+  // permission is queued behind it. Cmd+C remains available for macOS copy.
   useEffect(() => {
     const handleWindowKeydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (event.key !== 'Tab' && event.target instanceof HTMLElement &&
+          !panelRef.current?.contains(event.target)) return;
+      if (event.repeat && (event.key === 'Enter' || event.key === ' ' || event.key === 'Escape')) {
+        if (event.key !== ' ' || event.target instanceof HTMLButtonElement) event.preventDefault();
+        return;
+      }
+      if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
         event.preventDefault();
         event.stopPropagation();
-        const current = optionsRef.current;
-        if (!current.busy && !stateRef.current.saving) {
-          // Drop the write-only value immediately; the parent closes the
-          // dialog when the host emits secret-resolved(skipped).
-          setValue('');
-          setShowValue(false);
-          current.onSkip();
-        }
+        dismiss(false);
         return;
       }
       if (event.key === 'Tab') {
@@ -212,7 +248,7 @@ export function SecretRequestModal({
         }
         return;
       }
-      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.altKey) {
         event.preventDefault();
         event.stopPropagation();
         void submit();
@@ -224,12 +260,9 @@ export function SecretRequestModal({
         !event.altKey &&
         event.key.toLowerCase() === 'c'
       ) {
-        // Existing cancel-turn path (Stop button / Ctrl+G stay available too).
         event.preventDefault();
         event.stopPropagation();
-        setValue('');
-        setShowValue(false);
-        optionsRef.current.onCancelTurn();
+        if (!event.repeat) dismiss(true);
       }
     };
     window.addEventListener('keydown', handleWindowKeydown, true);
@@ -243,29 +276,15 @@ export function SecretRequestModal({
     void submit();
   }
 
-  function handleSkip() {
-    if (blocked || stateRef.current.saving) return;
-    setValue('');
-    setShowValue(false);
-    onSkip();
-  }
-
-  function handleCancelTurn() {
-    // Cancel the running turn; the host resolves the pending request as
-    // cancelled and the parent closes this dialog. Drop the typed value now so
-    // it cannot linger while the turn unwinds.
-    setValue('');
-    setShowValue(false);
-    onCancelTurn();
-  }
-
-  function updateValue(next: string) {
-    setValue(next);
+  function updateValue() {
+    if (claimed.current === 'dismiss' && !busy) claimed.current = null;
     if (fieldError !== null) setFieldError(null);
     onClearError?.();
   }
 
   function updateScope(next: EnvSecretScope) {
+    if (readOnly || claimed.current) return;
+    optionsRef.current.scope = next;
     setScope(next);
     onClearError?.();
   }
@@ -290,7 +309,7 @@ export function SecretRequestModal({
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={descId}
-        aria-busy={blocked || undefined}
+        aria-busy={(blocked && !recovering) || undefined}
         tabIndex={-1}
         data-secret-prompt
         data-secret-id={pending.id}
@@ -325,6 +344,22 @@ export function SecretRequestModal({
               {pending.name}
             </code>
           </div>
+          {owner && (
+            <div className="secret-prompt-row">
+              <span className="secret-prompt-label">Chat</span>
+              <span className="secret-prompt-owner">
+                <span>
+                  {background ? 'Background chat' : 'Current chat'} · <code title={owner.root}>{owner.root.slice(0, 8)}</code>
+                </span>
+                <bdi>{owner.workspace}</bdi>
+              </span>
+            </div>
+          )}
+          {owner === null && !recovering && (
+            <p className="secret-owner-note" role="status">
+              Couldn’t verify the requesting chat. You can still skip this request.
+            </p>
+          )}
           {reason !== undefined && reason.length > 0 && (
             <div className="secret-prompt-row">
               <span className="secret-prompt-label">Reason</span>
@@ -350,8 +385,7 @@ export function SecretRequestModal({
                 name="secret-prompt-value"
                 className="text-input mono secrets-value-field secret-prompt-input"
                 type={showValue ? 'text' : 'password'}
-                value={value}
-                disabled={blocked}
+                disabled={readOnly}
                 aria-invalid={fieldError !== null || error !== null}
                 aria-describedby={describedBy}
                 placeholder="Type the secret value"
@@ -359,13 +393,13 @@ export function SecretRequestModal({
                 autoCapitalize="off"
                 autoCorrect="off"
                 spellCheck={false}
-                onChange={(event) => updateValue(event.target.value)}
+                onChange={updateValue}
               />
               <button
                 type="button"
                 className="button button-quiet secrets-reveal secret-prompt-reveal"
                 onClick={() => setShowValue((previous) => !previous)}
-                disabled={blocked}
+                disabled={readOnly}
                 aria-pressed={showValue}
                 aria-label={showValue ? 'Hide secret value' : 'Show secret value'}
                 title={showValue ? 'Hide value' : 'Show value while typing'}
@@ -411,7 +445,7 @@ export function SecretRequestModal({
                       name={`${baseId}-scope`}
                       value={option}
                       checked={checked}
-                      disabled={blocked}
+                      disabled={readOnly}
                       onChange={() => updateScope(option)}
                     />
                     <span className="commands-scope-copy">
@@ -444,16 +478,30 @@ export function SecretRequestModal({
             </p>
           )}
 
+          {recovering && (
+            <div className="secret-prompt-recovery">
+              <span role="status">
+                {conflicted && progress.phase !== 'checking'
+                  ? 'Request details changed. Check the current request before entering a value.'
+                  : replyStatusMessage(progress.phase)}
+              </span>
+              <button type="button" className="button secret-prompt-check"
+                onClick={progress.check} disabled={progress.phase === 'checking'}>
+                Check status
+              </button>
+            </div>
+          )}
           <div className="secret-prompt-actions">
             <button
               type="submit"
               className="button button-primary secret-prompt-save"
-              disabled={blocked}
+              onClick={(event) => { if (event.detail > 1) event.preventDefault(); }}
+              disabled={readOnly}
             >
-              {blocked ? (
+              {blocked && !recovering ? (
                 <>
                   <Loader2 size={14} className="spin" aria-hidden="true" />
-                  Saving…
+                  {stopping ? 'Stopping…' : skipping ? 'Skipping…' : 'Saving…'}
                 </>
               ) : (
                 'Save secret'
@@ -462,7 +510,7 @@ export function SecretRequestModal({
             <button
               type="button"
               className="button button-quiet secret-prompt-skip"
-              onClick={handleSkip}
+              onClick={(event) => { if (event.detail < 2) dismiss(false); }}
               disabled={blocked}
             >
               Skip
@@ -470,13 +518,14 @@ export function SecretRequestModal({
             <button
               type="button"
               className="button button-quiet button-danger-quiet secret-prompt-cancel"
-              onClick={handleCancelTurn}
-              title="Cancel the running turn (Ctrl+C)"
+              onClick={(event) => { if (event.detail < 2) dismiss(true); }}
+              disabled={blocked || !canCancel}
+              title={canCancel ? 'Cancel the requesting turn (Ctrl+C)' : 'No verified running turn to cancel'}
             >
               Cancel turn
             </button>
             <span className="secret-prompt-keys-hint" data-secret-keys-hint>
-              {platformHint} save · Esc skip · Ctrl+C cancel turn
+              {owner !== null && platformHint + ' save · '}Esc skip{canCancel && ' · Ctrl+C cancel turn'}
             </span>
           </div>
 

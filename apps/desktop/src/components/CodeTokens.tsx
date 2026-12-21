@@ -4,32 +4,30 @@ import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
 import { mergeHighlightSegments, type ReviewHighlightSegment } from '../lib/reviewHighlight';
 
 /** Only download syntax grammars for a supported, bounded source or diff. */
-export function useCodeHighlight(highlightable: boolean) {
-  const [highlightReady, setHighlightReady] = useState<boolean>(() => isHighlighterReady());
-  const [highlightFailed, setHighlightFailed] = useState(false);
+export function useCodeHighlight(language: string | null) {
+  const [failed, setFailed] = useState<string | null>(null);
   const [appearanceTick, setAppearanceTick] = useState(0);
+  const highlightReady = !!language && isHighlighterReady(language);
 
   useEffect(() => {
-    if (!highlightable || highlightReady) return undefined;
+    if (!language || highlightReady) return;
     let cancelled = false;
-    void ensureHighlighter().then((ok) => {
+    void ensureHighlighter(language).then((ok) => {
       if (cancelled) return;
-      if (ok) setHighlightReady(true);
-      else setHighlightFailed(true);
+      if (ok) setAppearanceTick((tick) => tick + 1);
+      else setFailed(language);
     });
-    return () => {
-      cancelled = true;
-    };
-  }, [highlightable, highlightReady]);
+    return () => { cancelled = true; };
+  }, [language, highlightReady]);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
+    if (!language || typeof window === 'undefined') return;
     const onAppearanceChange = () => setAppearanceTick((tick) => tick + 1);
     window.addEventListener(APPEARANCE_CHANGE_EVENT, onAppearanceChange);
     return () => window.removeEventListener(APPEARANCE_CHANGE_EVENT, onAppearanceChange);
-  }, []);
+  }, [language]);
 
-  return { highlightReady, highlightFailed, appearanceTick };
+  return { highlightReady, highlightFailed: !!language && failed === language, appearanceTick };
 }
 
 export function tokenStyle(segment: ReviewHighlightSegment): CSSProperties | undefined {

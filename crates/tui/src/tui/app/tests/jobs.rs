@@ -511,3 +511,260 @@ async fn jobs_defers_completions_until_close_and_honors_an_inline_claim() {
     assert_eq!(provider.turn_requests().len(), 1);
     provider.shutdown();
 }
+
+// Intercept the exact dispatch that would otherwise go to the OS clipboard.
+async fn copy_decision(host: &mut Host) -> (Uuid, bool) {
+    let event = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let Background::Jobs { id, allowed } = event else {
+        panic!("unexpected background event")
+    };
+    (id, allowed)
+}
+
+async fn capture_copy(host: &mut Host, decision: (Uuid, bool)) -> Option<String> {
+    let mut captured = None;
+    host.jobs_update(decision.0, decision.1, async |text: &str| {
+        assert!(captured.is_none());
+        captured = Some(text.to_owned());
+        Ok("Copied to test clipboard.")
+    })
+    .await;
+    captured
+}
+
+async fn preview_output(host: &mut Host) {
+    submit_draft(host, "/jobs").await;
+    settle(host).await;
+    screen(host);
+    key(host, KeyCode::Enter).await;
+    settle(host).await;
+    assert!(panel(host).output.is_some());
+}
+
+#[tokio::test]
+async fn jobs_copy_only_the_visible_filtered_page_once_after_rendering() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    entry.append_output("unseen\nsensitiveFlag\nmiddle\n安全\nlast\n".as_bytes());
+    preview_output(&mut host).await;
+    key(&mut host, KeyCode::Char('o')).await;
+    assert!(host.job_review.is_none());
+    let screen = fork_picker::draw(&mut host, 54, 11);
+    assert!(
+        screen.contains("o Copy page") && screen.contains("middle") && !screen.contains("unseen"),
+        "{screen}"
+    );
+    key(&mut host, KeyCode::Up).await;
+    key(&mut host, KeyCode::Char('o')).await;
+    assert!(host.job_review.is_none());
+    let screen = fork_picker::draw(&mut host, 54, 11);
+    assert!(
+        screen.contains("[line hidden]") && !screen.contains("last"),
+        "{screen}"
+    );
+    key(&mut host, KeyCode::Char('o')).await;
+    assert!(host.job_review.is_some());
+    let pending = format!("{:?}", panel(&host).pending.as_ref().unwrap().action);
+    assert!(!pending.contains("middle") && !pending.contains("sensitiveFlag"));
+    let decision = copy_decision(&mut host).await;
+    let copied = capture_copy(&mut host, decision).await;
+    assert_eq!(copied.as_deref(), Some("[line hidden]\nmiddle\n安全"));
+    assert!(capture_copy(&mut host, decision).await.is_none());
+    let shown = fork_picker::draw(&mut host, 54, 11);
+    assert!(
+        shown.contains("Copied to test clipboard.") && !shown.contains("unseen"),
+        "{shown}"
+    );
+    assert!(!entry.notice_claimed() && entry.kill_reason().is_none());
+    key(&mut host, KeyCode::Esc).await;
+    key(&mut host, KeyCode::Esc).await;
+    assert!(!rendered_screen(&host.state).contains("middle"));
+    assert!(provider.turn_requests().is_empty());
+    finish(&entry);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_copy_requires_a_new_exact_permission_and_f5_keeps_the_job() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config("auto_resume = false\n[permissions]\nshell=\"ask\"\n");
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    entry.append_output(b"reviewed\n");
+    let target = format!("bash_output {}", entry.id());
+    submit_draft(&mut host, "/jobs").await;
+    consent(&mut host, "bash_output list", 'y').await;
+    consent(&mut host, &target, 'y').await;
+    settle(&mut host).await;
+    screen(&mut host);
+    key(&mut host, KeyCode::Enter).await;
+    consent(&mut host, &target, 'y').await;
+    settle(&mut host).await;
+    screen(&mut host);
+    key(&mut host, KeyCode::Char('o')).await;
+    consent(&mut host, &target, 'y').await;
+    let decision = copy_decision(&mut host).await;
+    assert_eq!(
+        capture_copy(&mut host, decision).await.as_deref(),
+        Some("reviewed")
+    );
+    entry.append_output(b"next line\n");
+    screen(&mut host);
+    key(&mut host, KeyCode::F(5)).await;
+    consent(&mut host, &target, 'y').await;
+    settle(&mut host).await;
+    assert!(screen(&mut host).contains("next line"));
+    key(&mut host, KeyCode::Char('o')).await;
+    consent(&mut host, &target, 'n').await;
+    let decision = copy_decision(&mut host).await;
+    assert!(!decision.1);
+    assert!(capture_copy(&mut host, decision).await.is_none());
+    assert!(screen(&mut host).contains("Shell access was denied"));
+    assert!(panel(&host).output.is_none() && !entry.notice_claimed());
+    assert!(provider.turn_requests().is_empty());
+    finish(&entry);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_copy_rejects_changed_output_credentials_owners_and_cancelled_authorizations() {
+    use opencode_integrations::env_secrets::EnvSecretScope;
+    let provider = MockAnthropic::start().await;
+    for stale in 0..12 {
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config(ALLOW);
+        let mut host = test_host(&fixture).await;
+        let entry = register(host.session_id, host.runtime.workspace_root.clone());
+        entry.append_output(b"reviewed-value\n");
+        preview_output(&mut host).await;
+        assert!(screen(&mut host).contains("reviewed-value"));
+        key(&mut host, KeyCode::Char('o')).await;
+        let decision = copy_decision(&mut host).await;
+        assert!(decision.1);
+        match stale {
+            0 => entry.append_output(b"newly arrived\n"),
+            1 => {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "ROTATED_KEY",
+                        "reviewed-value",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+            2 => std::fs::write(&fixture.paths.auth_file, "invalid toml").unwrap(),
+            3 => host.state.session_id = Some(Uuid::new_v4()),
+            4 => host.state.workspace_root.push("other"),
+            5 => host.state.mode = AgentMode::Plan,
+            6 => {
+                let Overlay::Jobs(menu) = &mut host.state.overlay else {
+                    panic!()
+                };
+                menu.rows[0].key.notification = Uuid::new_v4();
+            }
+            7 => assert!(entry.claim_notice()),
+            8 => host
+                .runtime
+                .permission_engine
+                .add_rule(opencode_core::PermissionRule {
+                    action: opencode_core::PermissionAction::Shell,
+                    pattern: format!("bash_output {}", entry.id()),
+                    effect: opencode_core::PermissionEffect::Deny,
+                    scope: opencode_core::PermissionScope::Project,
+                })
+                .unwrap(),
+            9 => {
+                host.handle_terminal_event(Event::Resize(76, 20)).await;
+            }
+            10 => {
+                host.handle_terminal_event(Event::Paste("different view".into()))
+                    .await;
+            }
+            _ => key(&mut host, KeyCode::Esc).await,
+        }
+        assert!(
+            capture_copy(&mut host, decision).await.is_none(),
+            "case {stale}"
+        );
+        assert!(host.job_review.is_none());
+        let view = screen(&mut host);
+        assert!(
+            !view.contains("reviewed-value") && !view.contains("newly arrived"),
+            "{view}"
+        );
+        assert!(entry.kill_reason().is_none());
+        finish(&entry);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_copy_excludes_placeholders_partial_output_and_transport_errors() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    entry.append_output(b"pending");
+    preview_output(&mut host).await;
+    assert!(!screen(&mut host).contains("Copy page"));
+    key(&mut host, KeyCode::Char('o')).await;
+    assert!(host.job_review.is_none());
+    entry.append_output(b" complete\n");
+    key(&mut host, KeyCode::F(5)).await;
+    settle(&mut host).await;
+    assert!(screen(&mut host).contains("pending complete"));
+    key(&mut host, KeyCode::Char('o')).await;
+    let (id, allowed) = copy_decision(&mut host).await;
+    host.jobs_update(id, allowed, async |text: &str| {
+        assert_eq!(text, "pending complete");
+        Err(std::io::Error::other("unsafe transport details"))
+    })
+    .await;
+    let screen = screen(&mut host);
+    assert!(
+        screen.contains("Clipboard unavailable") && !screen.contains("unsafe transport"),
+        "{screen}"
+    );
+    assert!(!entry.notice_claimed() && provider.turn_requests().is_empty());
+    finish(&entry);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_copy_respects_soft_wrap_boundaries_and_requires_a_repaint_after_resize() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    let rows = ["A", "B", "C", "D"].map(|letter| letter.repeat(48));
+    entry.append_output(format!("{}\n", rows.join("")).as_bytes());
+    preview_output(&mut host).await;
+    screen(&mut host);
+    host.handle_terminal_event(Event::Resize(54, 11)).await;
+    key(&mut host, KeyCode::Char('o')).await;
+    assert!(host.job_review.is_none());
+    let shown = fork_picker::draw(&mut host, 54, 11);
+    assert!(
+        !shown.contains(&rows[0]) && shown.contains(&rows[1]),
+        "{shown}"
+    );
+    key(&mut host, KeyCode::Char('o')).await;
+    let decision = copy_decision(&mut host).await;
+    let text = capture_copy(&mut host, decision).await.unwrap();
+    assert_eq!(text, rows[1..].join("\n"));
+    assert_eq!(panel(&host).offset, 1);
+    assert!(!entry.notice_claimed() && provider.turn_requests().is_empty());
+    finish(&entry);
+    provider.shutdown();
+}

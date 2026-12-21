@@ -104,12 +104,14 @@ impl Foreground<'_> {
                         continue;
                     };
                     drop(ticket);
-                    // A user-specified deadline still applies from launch.
-                    // The implicit foreground waiting limit no longer does.
-                    let deadline = self.timeout_ms.map(|_| timeout.deadline());
+                    // Only a deliberate manual handoff may remove the
+                    // implicit wait limit. Steering preserves both deadlines.
+                    let steered = reply.is_steer();
+                    let limit = if steered { Some(self.timeout()) } else { self.timeout_ms };
+                    let deadline = limit.map(|_| timeout.deadline());
                     tokio::spawn(supervise(process, reader, entry.clone(), deadline));
-                    let _ = reply.send(());
-                    return Ok(handed_off(render_spawn(&entry, self.workdir, self.timeout_ms)));
+                    reply.acknowledge();
+                    return Ok(handed_off(render_spawn(&entry, self.workdir, limit), steered));
                 }
             }
         }

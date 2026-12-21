@@ -202,7 +202,7 @@ export function FileSource({ file, context, initialLine, suspended, find, wrapLi
     lines.every((line) => line.length <= 2000)
       ? reviewLanguageForPath(file.path) : null,
   [file.content.length, file.path, lines]);
-  const { highlightReady, appearanceTick } = useCodeHighlight(language !== null);
+  const { highlightReady, appearanceTick } = useCodeHighlight(language);
   const tokens = useMemo(
     () => highlightReady && language ? tokenizeLines(lines, language) : null,
     [lines, language, highlightReady, appearanceTick],

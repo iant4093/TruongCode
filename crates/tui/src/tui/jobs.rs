@@ -41,6 +41,7 @@ impl Row {
 pub(in crate::tui) enum Action {
     List,
     Output(Key),
+    Copy(Key, Page),
     Stop(Key),
 }
 
@@ -53,8 +54,26 @@ pub(in crate::tui) struct Pending {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::tui) struct Tail {
+    pub(in crate::tui) captured: bool,
     pub(in crate::tui) lines: Arc<[String]>,
     pub(in crate::tui) clipped: bool,
+}
+
+/// A page can only be created by rendering an authorized output snapshot.
+/// Keep the original lines, never a request for a new range of shell output.
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::tui) struct Page {
+    pub(in crate::tui) key: Key,
+    pub(in crate::tui) snapshot: Tail,
+    pub(in crate::tui) offset: usize,
+    pub(in crate::tui) rows: usize,
+    pub(in crate::tui) width: usize,
+}
+
+impl fmt::Debug for Page {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReviewedPage").finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -66,6 +85,8 @@ pub struct Menu {
     pub(in crate::tui) pending: Option<Pending>,
     pub(in crate::tui) confirm: Option<Key>,
     pub(in crate::tui) output: Option<Tail>,
+    pub(in crate::tui) reviewed: Option<Page>,
+    pub(in crate::tui) copy_interrupted: bool,
     pub(in crate::tui) visible: bool,
     pub(in crate::tui) notice: Option<&'static str>,
     pub(in crate::tui) offset: usize,
@@ -92,6 +113,8 @@ impl Menu {
             pending: None,
             confirm: None,
             output: None,
+            reviewed: None,
+            copy_interrupted: false,
             visible: false,
             notice: None,
             offset: 0,
@@ -115,12 +138,27 @@ impl Menu {
     }
 
     pub(in crate::tui) fn disarm(&mut self) {
+        self.reviewed = None;
         self.confirm = None;
         self.visible = false;
     }
 
+    /// Keep any in-flight permission owned until its decision is consumed.
+    /// A resize or paste invalidates the reviewed page even after dispatch.
+    pub(in crate::tui) fn interrupt(&mut self) {
+        self.disarm();
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|op| matches!(op.action, Action::Copy(..)))
+        {
+            self.copy_interrupted = true;
+        }
+    }
+
     fn begin(&mut self, action: Action) -> Vec<Effect> {
         self.disarm();
+        self.copy_interrupted = false;
         self.notice = None;
         self.output = None;
         self.offset = 0;
@@ -140,6 +178,7 @@ impl Menu {
         }
         let delta = if page { self.page.max(1) } else { 1 };
         let (index, max) = if self.output.is_some() {
+            self.notice = None;
             (&mut self.offset, self.limit)
         } else {
             (&mut self.selected, self.rows.len().saturating_sub(1))
@@ -234,7 +273,8 @@ impl AppState {
         if press && (close || cancel) {
             if close && menu.output.take().is_some() {
                 menu.offset = 0;
-                menu.visible = false;
+                menu.notice = None;
+                menu.disarm();
             } else {
                 self.close_overlay();
                 self.refresh_completion_overlay();
@@ -272,6 +312,19 @@ impl AppState {
         {
             self.suppress_repeat = true;
             return menu.begin(Action::Output(row.key.clone()));
+        }
+        if plain && key.code == KeyCode::Char('o') {
+            if let Some(page) = menu.reviewed.as_ref().filter(|page| {
+                page.key == row.key
+                    && page.offset == menu.offset
+                    && page.rows == menu.page
+                    && menu.output.as_ref().is_some_and(|tail| {
+                        tail.captured && Arc::ptr_eq(&tail.lines, &page.snapshot.lines)
+                    })
+            }) {
+                self.suppress_repeat = true;
+                return menu.begin(Action::Copy(row.key.clone(), page.clone()));
+            }
         }
         if ctrl && matches!(key.code, KeyCode::Char('d' | 'D')) && row.can_stop() {
             menu.confirm = Some(row.key.clone());
