@@ -17,7 +17,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BrowserDownloads, type BrowserDownloadsProps } from '../components/BrowserDownloads';
-import { BrowserPanel } from '../components/BrowserPanel';
+import { BrowserPanel } from '../components/BrowserHost';
 import { ContextMenuHost, getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import * as clipboard from '../lib/clipboard';
 import {
@@ -161,6 +161,9 @@ function press(node: Element, key: string, init: KeyboardEventInit = {}): void {
 }
 
 async function settle(rounds = 8): Promise<void> {
+  if (container.querySelector('[data-browser-pending]')) {
+    await act(async () => { await vi.dynamicImportSettled(); });
+  }
   for (let i = 0; i < rounds; i += 1) {
     await act(async () => {
       await Promise.resolve();

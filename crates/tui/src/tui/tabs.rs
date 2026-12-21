@@ -433,6 +433,8 @@ impl AppState {
     }
 
     pub(super) fn enter_tab(&mut self, record: &SessionRecord) {
+        self.leader_at = None;
+        self.interrupted_leader = None;
         if let Some(saved) = self.tabs.enter(record) {
             self.composer = saved.composer;
             self.pending_files = saved.files;

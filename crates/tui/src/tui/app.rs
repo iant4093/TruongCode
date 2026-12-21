@@ -817,6 +817,10 @@ impl Host {
         loop {
             self.sync_workers();
             self.sync_jobs();
+            if self.state.leader_at.is_some() && !self.state.leader_available() {
+                self.state.interrupt_leader();
+                dirty = true;
+            }
             if self.state.view.file_context && self.runtime.workspace_root == start_root {
                 if client.is_none() {
                     client = port.map(Client::start);
@@ -898,8 +902,20 @@ impl Host {
             if self.quitting {
                 break;
             }
+            // A single deadline wakes an idle terminal to retire the
+            // shortcut hint and restore pointer handling. Other events
+            // never extend the configured window.
+            let leader = self.state.leader_deadline();
             tokio::select! {
                 biased;
+                _ = async {
+                    if let Some(deadline) = leader {
+                        tokio::time::sleep_until(deadline.into()).await;
+                    }
+                }, if leader.is_some() => {
+                    self.state.leader_at = None;
+                    dirty = true;
+                }
                 maybe_input = input.next() => {
                     match maybe_input {
                         Some(Ok(event)) => {
@@ -1015,6 +1031,10 @@ impl Host {
         if !matches!(event, Event::Mouse(_)) {
             self.state.tab_pointer.clear();
             self.state.scrollbar_input = None;
+        }
+        if matches!(event, Event::Paste(_) | Event::FocusLost) {
+            self.state.leader_at = None;
+            self.state.interrupted_leader = None;
         }
         let clipboard = self.active_clipboard.is_some();
         if self.interrupt_clipboard(&event) {

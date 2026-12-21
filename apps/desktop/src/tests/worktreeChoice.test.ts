@@ -54,6 +54,24 @@ describe('per-project new chat checkout selection', () => {
     expect(checkoutRoot(list, root)).toBeUndefined();
   });
 
+  it('keeps the create choice path-free, prevents stale overwrite and rejects mixed record shapes', () => {
+    let raw: string | null = null;
+    const storage = { getItem: () => raw, setItem: (_: string, value: string) => { raw = value; } };
+    const fresh = { repo_root: root, project_id: saved.project_id, create: true } as const;
+    expect(saveCheckoutChoice(root, undefined, fresh, storage)).toEqual([fresh]);
+    expect(checkoutChoices(storage)).toEqual([fresh]);
+    expect(saveCheckoutChoice(root, current, saved, storage)).toBeNull();
+    expect(saveCheckoutChoice(root, fresh, { ...fresh, project_id: '2-7' }, storage)).toBeNull();
+    expect(saveCheckoutChoice(root, fresh, saved, storage)).toEqual([saved]);
+    expect(saveCheckoutChoice(root, saved, fresh, storage)).toEqual([fresh]);
+    for (const mixed of [{ ...saved, create: true }, { ...fresh, create: false }, { ...fresh, path: root },
+      { ...fresh, checkout_id: '1-4' }, { ...fresh, repo_root: '../other' }]) {
+      raw = JSON.stringify([mixed]);
+      expect(checkoutChoices(storage)).toEqual([]);
+      expect(saveCheckoutChoice(root, undefined, current, storage)).toBeNull();
+    }
+  });
+
   it('merges unrelated choices and rejects another window winning the same choice', () => {
     let raw: string | null = null;
     const storage = { getItem: () => raw, setItem: vi.fn((key: string, value: string) => {

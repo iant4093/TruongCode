@@ -2,25 +2,14 @@
 // are packaged locally. Loading a panel must never suspend the workbench.
 import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type { ComponentProps } from 'react';
-import { localFeature, useLocalFeature } from '../lib/localFeature';
+import { panel } from '../lib/deferredPanel';
+import { useLocalFeature } from '../lib/localFeature';
 import { PanelStatus, TerminalStatus } from './PanelStatus';
 import { FileTabsBar } from './FileTabsBar';
 import { useFileViewerKeys } from '../lib/fileViewerKeys';
 import type { ReviewPanelProps } from './ReviewPanel';
 import type { TerminalPanelProps } from './TerminalPanel';
 import { terminalContextKey } from '../lib/terminal';
-
-function panel<T, K extends keyof T>(load: () => Promise<T>, url: string, key: K) {
-  return localFeature(async (attempt) => {
-    // Both webviews cache module load errors for the lifetime of a document.
-    // A new query gets a fresh module record for the same bundled asset on
-    // explicit retry, without reloading the workbench or reading error URLs.
-    const module: T = attempt && import.meta.env.PROD
-      ? await import(/* @vite-ignore */ url + '?retry=' + attempt)
-      : await load();
-    return module[key];
-  });
-}
 
 const settings = panel(() => import('./SettingsView'), '__packaged_panel__/SettingsView', 'SettingsView');
 const setup = panel(() => import('./SetupView'), '__packaged_panel__/SetupView', 'SetupView');

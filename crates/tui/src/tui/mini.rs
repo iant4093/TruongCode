@@ -47,7 +47,7 @@ impl AppState {
             && !self.composer.has_recall_draft()
             && !self.has_files()
             && !self.quit_armed
-            && self.leader_at.is_none()
+            && !self.leader_pending()
     }
 }
 
@@ -93,6 +93,9 @@ impl Surface {
             || !state.prompt_available()
             || state.overlay.is_modal()
         {
+            return false;
+        }
+        if state.leader_pending() && (key.modifiers - KeyModifiers::SHIFT).is_empty() {
             return false;
         }
         // Ctrl+L belongs to the normal terminal only while its footer

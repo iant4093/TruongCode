@@ -1652,6 +1652,7 @@ fn render_composer(
 /// confirmation, an exit warning or the controls for a running turn.
 fn show_footer(state: &AppState) -> bool {
     state.view.prompt_hints
+        || state.leader_pending()
         || state.can_close_shell_review()
         || !state.overlay.is_none()
         || state.pending_permission.is_some()
@@ -1679,6 +1680,20 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         return Line::default();
     }
     let mut spans: Vec<Span<'static>> = Vec::new();
+    if state.leader_pending() {
+        spans.push(Span::styled(" Ctrl+X ", theme.keycap()));
+        for (key, label) in [
+            ("?", "guide"),
+            ("Esc", "cancel"),
+            ("T", "tabs"),
+            ("M", "models"),
+            ("Q", "queue"),
+            ("E", "editor"),
+        ] {
+            add_key_hint(&mut spans, key, label, theme);
+        }
+        return Line::from(spans);
+    }
     // If both a question form and a secret prompt are somehow pending, the
     // question form owns the keys first (see `handle_key`), so its hints win.
     if state.pending_secret.is_some() && state.pending_question.is_none() {
@@ -2174,7 +2189,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         }
         Overlay::Help => {
             add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
-            add_key_hint(&mut spans, "O", "open README online", theme);
+            if !state.help_scroll.leader {
+                add_key_hint(&mut spans, "O", "open README online", theme);
+            }
             add_key_hint(&mut spans, "Esc", "close help", theme);
         }
         Overlay::None => {
@@ -4195,16 +4212,13 @@ fn render_help(
     state: &AppState,
     theme: &Theme,
 ) -> Option<HelpScroll> {
-    if area.width < 30 || area.height < 8 {
+    let leader = state.help_scroll.leader;
+    if area.width < 30 || area.height < if leader { 5 } else { 8 } {
         return None;
     }
     let width = area.width.saturating_sub(6).clamp(44, 136).min(area.width);
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
     let mut content: Vec<Line<'static>> = Vec::new();
-    content.push(Line::from(Span::styled(
-        "Keymap · O opens the TruongCode README online",
-        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-    )));
     let binding = |(key, action): &(&str, &'static str)| {
         Line::from(vec![
             Span::styled(format!(" {key} "), theme.keycap()),
@@ -4221,53 +4235,63 @@ fn render_help(
             .filter(move |(key, _)| !named_command(key) && key.starts_with("Ctrl+X ") == leader)
             .map(binding)
     };
-    append_help_rows(&mut content, inner_width, keys(false));
-    // Show the safety controls before the extensible list of commands.
-    content.push(Line::from(Span::styled(
-        "Permission modal: y allow once · a allow always · n / Esc deny",
-        Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
-    )));
-    content.push(Line::from(Span::styled(
+    if !leader {
+        content.push(Line::from(Span::styled(
+            "Keymap · O opens the TruongCode README online",
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        )));
+        append_help_rows(&mut content, inner_width, keys(false));
+        // Show the safety controls before the extensible list of commands.
+        content.push(Line::from(Span::styled(
+            "Permission modal: y allow once · a allow always · n / Esc deny",
+            Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+        )));
+        content.push(Line::from(Span::styled(
         "Question form: ↑↓ highlight · Space select/toggle · Enter submit · Esc skip · Ctrl+C cancel turn (Esc in Other… goes back)",
         Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
     )));
-    content.push(Line::from(Span::styled(
+        content.push(Line::from(Span::styled(
         "Secret prompt: type the value (shown as • per character) · Tab/←→ project/global scope · Enter save · Esc skip · Ctrl+C cancel turn",
         Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
     )));
+        content.push(Line::from(Span::styled(
+            "Slash commands",
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        )));
+        let commands = state.commands.iter().map(|command| {
+            let description = match command.overrides_summary() {
+                Some(summary) => format!("{} · {summary}", command.description),
+                None => command.description.clone(),
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!(" /{:<9} ", command.name),
+                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(description, Style::new().fg(theme.muted)),
+            ])
+        });
+        append_help_rows(&mut content, inner_width, commands);
+        append_help_rows(
+            &mut content,
+            inner_width,
+            KEY_BINDINGS
+                .iter()
+                .filter(|(key, _)| named_command(key))
+                .map(binding),
+        );
+        content.push(Line::from(Span::styled(
+            "Editing a draft",
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        )));
+        append_help_rows(&mut content, inner_width, EDIT_BINDINGS.iter().map(binding));
+    }
     content.push(Line::from(Span::styled(
-        "Slash commands",
-        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-    )));
-    let commands = state.commands.iter().map(|command| {
-        let description = match command.overrides_summary() {
-            Some(summary) => format!("{} · {summary}", command.description),
-            None => command.description.clone(),
-        };
-        Line::from(vec![
-            Span::styled(
-                format!(" /{:<9} ", command.name),
-                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(description, Style::new().fg(theme.muted)),
-        ])
-    });
-    append_help_rows(&mut content, inner_width, commands);
-    append_help_rows(
-        &mut content,
-        inner_width,
-        KEY_BINDINGS
-            .iter()
-            .filter(|(key, _)| named_command(key))
-            .map(binding),
-    );
-    content.push(Line::from(Span::styled(
-        "Editing a draft",
-        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-    )));
-    append_help_rows(&mut content, inner_width, EDIT_BINDINGS.iter().map(binding));
-    content.push(Line::from(Span::styled(
-        "Ctrl+X shortcuts",
+        if leader {
+            "Press Ctrl+X, then the key"
+        } else {
+            "Ctrl+X shortcuts"
+        },
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
     )));
     append_help_rows(&mut content, inner_width, keys(true));
@@ -4283,7 +4307,12 @@ fn render_help(
     let rect = centered_rect(area, width, height);
     frame.render_widget(Clear, rect);
     let block = modal_block(
-        "help · keymap & commands · Press Esc to close".to_owned(),
+        if leader {
+            "Ctrl+X shortcuts · Esc close"
+        } else {
+            "help · keymap & commands · Press Esc to close"
+        }
+        .to_owned(),
         theme.accent,
         theme,
     );
@@ -4312,6 +4341,7 @@ fn render_help(
     let visible: Vec<_> = wrapped.into_iter().skip(offset).take(rows).collect();
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);
     Some(HelpScroll {
+        leader,
         offset,
         max,
         page: rows.saturating_sub(1).max(1),

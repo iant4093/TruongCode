@@ -10429,6 +10429,7 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
 
 [data-checkout-preference] .segmented-control {
   max-width: 100%;
+  flex-wrap: wrap;
 }
 
 [data-checkout-preference] .segmented-control .button {

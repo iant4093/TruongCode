@@ -93,6 +93,7 @@ mod fork;
 mod fork_picker;
 mod goal;
 mod jobs_output;
+mod leader;
 mod lineage;
 mod mcp;
 mod mcp_prompt;

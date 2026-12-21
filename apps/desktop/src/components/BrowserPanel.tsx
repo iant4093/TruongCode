@@ -27,6 +27,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type RefObject,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import { BrowserAddress } from './BrowserAddress';
@@ -54,7 +55,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  EMPTY_BROWSER_STATE,
   EMPTY_BROWSER_DOWNLOADS,
   browserBack,
   buildBrowserHar,
@@ -68,9 +68,6 @@ import {
   closeBrowserTab,
   focusBrowser,
   focusBrowserTab,
-  getBrowserState,
-  listenBrowserDownload,
-  listenBrowserState,
   navigateBrowser,
   openBrowserDownload,
   openBrowserExternal,
@@ -81,8 +78,6 @@ import {
   readBrowserConsole,
   readBrowserNetwork,
   revealBrowserDownload,
-  setBrowserBounds,
-  type BrowserDownload,
   type BrowserDownloadsSnapshot,
   type BrowserConsoleDiagnostics,
   type BrowserNetworkDiagnostics,
@@ -90,7 +85,6 @@ import {
 } from '../contract';
 import {
   BROWSER_DOWNLOADS_CLEARED_NOTICE,
-  applyDownloadEvent,
   downloadCounts,
   downloadToggleLabel,
 } from '../lib/browserDownloads';
@@ -108,7 +102,7 @@ import {
   formatBrowserZoom,
   normalizeBrowserUrl,
 } from '../lib/browser';
-import { BrowserFrameQueue, watchBrowserFrame } from '../lib/browserFrame';
+import { watchBrowserFrame } from '../lib/browserFrame';
 import type { QuoteDraft } from '../lib/messageQuotes';
 import { isTauri } from '../lib/tauri';
 import { copyToClipboard } from '../lib/clipboard';
@@ -131,7 +125,7 @@ import {
   type BrowserDiagnosticsTab,
 } from './BrowserDiagnostics';
 
-const frames = new BrowserFrameQueue((frame) => setBrowserBounds(frame));
+import type { BrowserSession } from './BrowserHost';
 
 export interface BrowserPanelProps {
   /** Tab visibility (the Browser tab is open in the Workspace dock). */
@@ -146,14 +140,17 @@ export interface BrowserPanelProps {
   onClose: () => void;
 }
 
-export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, quoteScope, onClose }: BrowserPanelProps) {
-  const [browser, setBrowser] = useState<BrowserState>(EMPTY_BROWSER_STATE);
-  const [draft, setDraft] = useState('');
+export const BrowserPanel = memo(function BrowserPanel({
+  open, active, onQuote, quoteScope, onClose, session, interrupted,
+}: BrowserPanelProps & { session: BrowserSession; interrupted: RefObject<boolean> }) {
+  const {
+    frames, browser, browserRef, commit, tabsLoaded, draft, setDraft, error, setError, selectionTicket, editingRef,
+    downloadList, setDownloadList, downloadsOpenRef, downloadsSeqRef, downloadsNotice, setDownloadsNotice,
+    downloadsNoticeError, setDownloadsNoticeError,
+  } = session;
   const [editing, setEditing] = useState(false);
-  const [error, setError] = useState('');
   const [dismissedError, setDismissedError] = useState<string | null>(null);
   const [domBlocked, setDomBlocked] = useState(false);
-  const [tabsLoaded, setTabsLoaded] = useState(false);
   const [notice, setNotice] = useState('');
   // T76: Console/Network diagnostics sheet (docked below the native page;
   // BrowserPanel owns polling + clearing, BrowserDiagnostics is presentational).
@@ -166,14 +163,9 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
   const [harBusy, setHarBusy] = useState(false);
   // T95: manager-level Downloads sheet (list, live events, clear/open/reveal).
   const [downloadsOpen, setDownloadsOpen] = useState(false);
-  const [downloadList, setDownloadList] = useState<BrowserDownloadsSnapshot>(
-    EMPTY_BROWSER_DOWNLOADS,
-  );
   const [downloadsLoading, setDownloadsLoading] = useState(false);
   const [downloadsClearing, setDownloadsClearing] = useState(false);
   const [downloadsError, setDownloadsError] = useState('');
-  const [downloadsNotice, setDownloadsNotice] = useState('');
-  const [downloadsNoticeError, setDownloadsNoticeError] = useState(false);
   const [downloadActionBusy, setDownloadActionBusy] = useState<BrowserDownloadActionBusy | null>(
     null,
   );
@@ -185,18 +177,15 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
     canPollRef.current = canPoll;
     return () => { canPollRef.current = false; };
   }, [canPoll]);
-  const browserRef = useRef<BrowserState>(EMPTY_BROWSER_STATE);
   const autoOpenRef = useRef(false);
   const diagnosticsOpenRef = useRef(false);
   diagnosticsOpenRef.current = diagnosticsOpen;
-  const downloadsOpenRef = useRef(false);
   downloadsOpenRef.current = downloadsOpen;
   const downloadListRef = useRef<BrowserDownloadsSnapshot>(EMPTY_BROWSER_DOWNLOADS);
   downloadListRef.current = downloadList;
   const downloadsToggleRef = useRef<HTMLButtonElement | null>(null);
   // Monotonic tokens (like diagnostics): a stale list read is dropped after a
   // live event/clear/newer read; the busy token prevents overlapping reads.
-  const downloadsSeqRef = useRef(0);
   const downloadsBusySeqRef = useRef(0);
   // A return to the foreground during an IPC read needs exactly one
   // follow-up, even if the old request outlives several visibility changes.
@@ -210,12 +199,10 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
   const diagBusySeqRef = useRef(0);
   const diagResume = useRef(false);
   const harBusyRef = useRef(false);
-  const editingRef = useRef(false);
   const domBlockedRef = useRef(false);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  const selectionTicket = useRef(0);
   const controlTicket = useRef(0);
   useLayoutEffect(() => {
     // Invalidate even if the old chat or overlay is back before IPC settles.
@@ -243,63 +230,12 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
       .catch(() => undefined);
   }, []);
 
-  const commit = useCallback((next: BrowserState) => {
-    const current = browserRef.current;
-    if (current.sequence !== undefined &&
-        (next.sequence === undefined || next.sequence <= current.sequence)) return false;
-    if (next.active_tab_id !== current.active_tab_id || next.navigation !== current.navigation ||
-        next.page_open !== current.page_open || next.loading !== current.loading || next.url !== current.url) {
-      selectionTicket.current += 1;
-    }
-    browserRef.current = next;
-    setBrowser(next);
-    if (!editingRef.current) setDraft(next.url);
-    return true;
-  }, []);
-
-  // Initial state + live `browser-state` events (page loads, titles, blocked
-  // navigations/pop-ups/downloads, tool-driven navigation).
-  useEffect(() => {
-    if (!isTauri()) return;
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    let receivedEvent = false;
-    // Register before taking the snapshot. A navigation could otherwise
-    // finish after the read but before the native listener was installed.
-    void (async () => {
-      try {
-        const off = await listenBrowserState((next) => {
-          if (disposed || !commit(next)) return;
-          receivedEvent = true;
-          setTabsLoaded(true);
-        });
-        if (disposed) { off(); return; }
-        unlisten = off;
-      } catch {
-        // Keep initial navigation usable if the event bridge is unavailable.
-      }
-      if (disposed) return;
-      try {
-        const next = await getBrowserState();
-        if (!disposed && (!receivedEvent || next.sequence !== undefined) && commit(next)) {
-          setTabsLoaded(true);
-        }
-      } catch (reason: unknown) {
-        if (!disposed && !receivedEvent) setError(describeBrowserError(reason));
-      }
-    })();
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [commit]);
-
   // T45: every open panel has at least one tab. Opening the panel with no tabs
   // (first open, or after leaving the workbench destroyed them) creates a
   // blank tab and focuses the URL bar. Closing the last tab already leaves a
   // fresh blank tab backend-side, so this only runs when zero tabs exist.
   useEffect(() => {
-    if (!isTauri() || !open || !tabsLoaded) return;
+    if (!canPoll || !tabsLoaded || domBlocked || domOverlayOpen(document)) return;
     if (browserRef.current.tabs.length > 0 || autoOpenRef.current) return;
     autoOpenRef.current = true;
     const ticket = controlTicket.current;
@@ -307,7 +243,7 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
       .then((next) => {
         autoOpenRef.current = false;
         if (next.tabs.length > 0 && commit(next)) {
-          if (ticket === controlTicket.current && !next.page_open && canPollRef.current &&
+          if (ticket === controlTicket.current && !interrupted.current && !next.page_open && canPollRef.current &&
               !editingRef.current && !domOverlayOpen(document)) inputRef.current?.focus();
         }
       })
@@ -315,7 +251,7 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
         autoOpenRef.current = false;
         setError(describeBrowserError(reason));
       });
-  }, [open, tabsLoaded, browser.tabs.length, commit]);
+  }, [canPoll, domBlocked, tabsLoaded, browser.tabs.length, commit]);
 
   const find = useBrowserFind({
     browser, current: browserRef, dockOpen: open, enabled: canPoll && !domBlocked, focusPage, notice: setNotice,
@@ -521,35 +457,6 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
     }
   }, []);
 
-  // Keep events live while hidden. Only the periodic list reads pause.
-  useEffect(() => {
-    if (!isTauri()) return;
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    void listenBrowserDownload((entry: BrowserDownload) => {
-      if (disposed) return;
-      downloadsSeqRef.current += 1;
-      setDownloadList((previous) => applyDownloadEvent(previous, entry));
-      if (downloadsOpenRef.current) return; // the open sheet updates live
-      if (entry.status === 'completed') {
-        setDownloadsNotice(`Downloaded ${entry.filename}`);
-        setDownloadsNoticeError(false);
-      } else if (entry.status === 'failed') {
-        setDownloadsNotice(`Download failed: ${entry.filename}`);
-        setDownloadsNoticeError(true);
-      }
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => undefined);
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, []);
-
   // Reconcile the badge once on return. An open sheet owns that read and
   // keeps polling quietly for missed events, even when no page is loaded.
   useEffect(() => {
@@ -570,12 +477,6 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
       downloadsResume.current = false;
     };
   }, [canPoll, downloadsOpen, refreshDownloads]);
-
-  useEffect(() => {
-    if (downloadsNotice === '') return;
-    const timer = window.setTimeout(() => setDownloadsNotice(''), 4200);
-    return () => window.clearTimeout(timer);
-  }, [downloadsNotice]);
 
   const closeDownloads = useCallback((refocus = true) => {
     setDownloadsOpen(false);

@@ -511,6 +511,110 @@ describe('Git draft workspace commands', () => {
       return { ...host, identify, recall };
     }
 
+    const fresh = { repo_root: alpha, project_id: first.project_id, create: true as const };
+    const frame = () => act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    const choose = async (label: string) => {
+      const buttons = container.querySelectorAll<HTMLElement>('[data-checkout-preference] button');
+      await act(async () => Array.from(buttons).find((item) => item.textContent === label)!.click());
+    };
+    const active = () => container.querySelector('[data-checkout-preference] [aria-pressed="true"]')?.textContent;
+
+    it('offers a worktree name and base branch on a blank new chat without creating or switching', async () => {
+      const host = checked();
+      await mount();
+      await openSettings();
+      await choose('New worktree');
+      expect(active()).toBe('New worktree');
+      expect(checkoutChoices()).toEqual([fresh]);
+      await click('.settings-back-link');
+      expect(menu()).toBeNull();
+      await ask();
+      await frame();
+      expect(menu()).toBeTruthy();
+      expect(document.activeElement).toBe(field('name'));
+      expect(field('base')).toBeTruthy();
+      expect((field('name') as HTMLInputElement).value).toBe('');
+      expect(menu()?.getAttribute('data-target')).toBe('create');
+      expect(menu()!.querySelector('.worktree-menu-form, .worktree-menu-list')?.tagName).toBe('FORM');
+      expect(await key({ key: 'Enter' }, field('name'))).toBe(true);
+      expect(await key({ key: 'Enter', repeat: true }, field('name'))).toBe(true);
+      await act(async () => create().click());
+      expect(menu()?.textContent).toContain('Enter a worktree name.');
+      expect(document.activeElement).toBe(field('name'));
+      expect(calls('create_worktree')).toEqual([]);
+      expect(await key({ key: 'Escape' })).toBe(true);
+      expect(menu()).toBeNull();
+      expect(input().value).toBe('');
+      expect(host.recall).not.toHaveBeenCalled();
+      noImplicitActions();
+      await openSettings();
+      await choose('Last used');
+      expect(active()).toBe('Last used');
+      expect(checkoutChoices()).toEqual([first]);
+      await choose('New worktree');
+      expect(checkoutChoices()).toEqual([fresh]);
+      await choose('Current checkout');
+      expect(active()).toBe('Current checkout');
+      expect(checkoutChoices()).toEqual([]);
+      noImplicitActions();
+    });
+
+    it('applies the fresh project setting after opening a blank project and leaves explicit worktree choices alone', async () => {
+      saveCheckoutChoice(alpha, undefined, fresh);
+      const host = checked();
+      await mount();
+      expect(menu()).toBeNull();
+      await project(bravo);
+      await frame();
+      expect(menu()).toBeTruthy();
+      expect(document.activeElement).toBe(field('name'));
+      expect(host.recall).not.toHaveBeenCalled();
+      expect(calls('create_worktree')).toEqual([]);
+      expect(calls('open_workspace')).toHaveLength(1);
+      await act(async () => menu()!.querySelector<HTMLButtonElement>('[aria-label="Open worktree alpha"]')!.click());
+      await frame();
+      expect(displayed.workspace_path).toBe(alpha);
+      expect(menu()).toBeNull();
+      expect(checkoutChoices()).toEqual([fresh]);
+      expectNoSideEffects();
+    });
+
+    it.each(['draft', 'edited', 'storage', 'project changed', 'stale root', 'cancelled'] as const)(
+      'does not show a fresh-worktree form for %s', async (reason) => {
+        saveCheckoutChoice(alpha, undefined, fresh);
+        const host = checked();
+        await mount();
+        if (reason === 'draft') await type('Keep this draft');
+        let finish: ((receipt: DraftCheckout) => void) | undefined;
+        host.identify.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+        await ask();
+        if (reason === 'draft') {
+          expect(host.identify).not.toHaveBeenCalled();
+        } else {
+          expect(finish).toBeDefined();
+          if (reason === 'edited') { await type('editing'); await type(''); }
+          if (reason === 'cancelled') await key({ key: 'Escape' });
+          if (reason === 'storage') saveCheckoutChoice(alpha, fresh, first);
+          if (reason === 'project changed') await project(bravo);
+          const receipt = reason === 'stale root' ? { ...first, checkout_id: '72-8', project_id: '72-8' } : first;
+          await act(async () => finish!(receipt));
+        }
+        await frame();
+        // An intervening explicit project selection has its own request.
+        if (reason === 'project changed') {
+          expect(displayed.workspace_path).toBe(bravo);
+          expect(host.identify).toHaveBeenCalledWith(bravo);
+          expect(menu()).toBeTruthy();
+        } else {
+          expect(menu()).toBeNull();
+          expect(input().value).toBe(reason === 'draft' ? 'Keep this draft' : '');
+          noImplicitActions();
+        }
+        expect(calls('create_worktree')).toEqual([]);
+        expect(host.recall).not.toHaveBeenCalled();
+      },
+    );
+
     it('keeps the selected Settings tab focused through narrow layout, rapid navigation and resize', async () => {
       checked();
       await mount();

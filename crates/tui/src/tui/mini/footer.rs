@@ -139,7 +139,10 @@ impl Preview {
         const SCROLLBACK: &str = " Scrollback on for the starting chat   Ctrl+R sessions";
         const NOTICE: &str = " Notice available   F12 to review   Ctrl+R sessions";
         let room = usize::from(width.saturating_sub(2));
-        let action = if state.quit_armed {
+        let leader = state.leader_pending();
+        let action = if leader {
+            " T tabs  M models  Q queue  E editor"
+        } else if state.quit_armed {
             " Press Ctrl+C or Esc again to quit"
         } else if state.goal_active() {
             " Esc pauses   /goal for details"
@@ -150,7 +153,9 @@ impl Preview {
         } else {
             " > Type to edit  F1 help  Ctrl+L clear"
         };
-        let detail = if let Some(partial) = self.partial(state, protect) {
+        let detail = if leader {
+            " Ctrl+X   ? guide   Esc cancel".to_owned()
+        } else if let Some(partial) = self.partial(state, protect) {
             format!(" | {}", tail(&partial, room.saturating_sub(3)))
         } else if state.busy {
             let mark = if state.view.animations {

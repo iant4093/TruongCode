@@ -81,7 +81,7 @@ impl AppState {
             && self.overlay.is_none()
             && self.prompt_available()
             && !self.quit_armed
-            && self.leader_at.is_none()
+            && !self.leader_pending()
             && !self.composer.rejected_setup
     }
 

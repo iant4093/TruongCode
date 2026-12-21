@@ -24,7 +24,7 @@ vi.mock('@tauri-apps/api/event', () => ({
   },
 }));
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
-vi.mock('../components/BrowserPanel', () => ({
+vi.mock('../components/BrowserHost', () => ({
   BrowserPanel: ({ open, active }: { open: boolean; active: boolean }) =>
     open ? createElement('div', { 'data-browser-active': String(active) }) : null,
 }));

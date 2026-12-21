@@ -838,6 +838,7 @@ impl Composer {
 /// Help is measured in wrapped lines. Reconcile these on every resize.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HelpScroll {
+    pub leader: bool,
     pub offset: usize,
     pub max: usize,
     pub page: usize,
@@ -846,6 +847,7 @@ pub(super) struct HelpScroll {
 impl Default for HelpScroll {
     fn default() -> Self {
         Self {
+            leader: false,
             offset: 0,
             max: usize::MAX,
             page: 10,
@@ -1555,6 +1557,7 @@ pub struct AppState {
     pub(super) suppress_repeat: bool,
     /// Expiring Ctrl+X key prefix for prompt actions.
     pub(super) leader_at: Option<Instant>,
+    pub(super) interrupted_leader: Option<Instant>,
     /// Selected tool-card ordinal, if any.
     pub selected_tool: Option<usize>,
     /// Active popup/overlay.
@@ -1723,6 +1726,7 @@ impl AppState {
             composer_width: usize::MAX,
             suppress_repeat: false,
             leader_at: None,
+            interrupted_leader: None,
             selected_tool: None,
             overlay: Overlay::None,
             pending_permission: None,
@@ -1981,6 +1985,7 @@ impl AppState {
         self.wheel = Default::default();
         self.stream_assistant = None;
         self.stream_reasoning = None;
+        self.interrupted_leader = None;
         self.leader_at = None;
         self.last_interrupt_at = None;
         self.quit_armed = false;
@@ -3678,6 +3683,7 @@ impl AppState {
     }
 
     fn interrupt_review(&mut self) {
+        self.interrupt_leader();
         self.scrollbar_input = None;
         self.tab_pointer.clear();
         self.variant_request = None;

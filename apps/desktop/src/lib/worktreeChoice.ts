@@ -3,6 +3,15 @@ import { worktreesForWorkspace } from './worktrees';
 
 export const CHECKOUT_CHOICES_KEY = 'truongcode.worktrees.last.v1';
 const MAX_PROJECTS = 128;
+
+export type CheckoutMode = 'current' | 'last' | 'new';
+// A creation preference is deliberately not a restorable checkout. Never
+// persist a path or pass this record to the native restore operation.
+export type CheckoutChoice = DraftCheckout | { create: true; repo_root: string; project_id: string };
+
+export function checkoutMode(choice?: CheckoutChoice): CheckoutMode {
+  return choice ? ('create' in choice ? 'new' : 'last') : 'current';
+}
 type Store = Pick<Storage, 'getItem' | 'setItem'>;
 
 function local(): Store | null {
@@ -31,23 +40,30 @@ export function validCheckout(row: DraftCheckout, root: string, path: string) {
 
 /** One opt-in per canonical project. Never interpret an invalid record as
  * permission to change projects, or clobber another window's choices. */
-function parse(text: string | null): DraftCheckout[] | null {
+function parse(text: string | null): CheckoutChoice[] | null {
   if (text === null) return [];
   if (text.length > 1_500_000) return null;
   const rows: unknown = JSON.parse(text);
   if (!Array.isArray(rows) || rows.length > MAX_PROJECTS) return null;
   const roots = new Set<string>();
-  const choices: DraftCheckout[] = [];
+  const choices: CheckoutChoice[] = [];
   for (const row of rows) {
-    if (!row || !validCheckout(row, row.repo_root, row.path) || roots.has(row.repo_root)) return null;
+    if (!row || typeof row !== 'object' || Array.isArray(row) || roots.has(row.repo_root)) return null;
     roots.add(row.repo_root);
-    const { repo_root, path, project_id, checkout_id } = row;
-    choices.push({ repo_root, path, project_id, checkout_id });
+    if ('create' in row) {
+      if (row.create !== true || !absolute(row.repo_root) || !validId(row.project_id) ||
+          'path' in row || 'checkout_id' in row) return null;
+      choices.push({ create: true, repo_root: row.repo_root, project_id: row.project_id });
+    } else {
+      if (!validCheckout(row, row.repo_root, row.path)) return null;
+      const { repo_root, path, project_id, checkout_id } = row;
+      choices.push({ repo_root, path, project_id, checkout_id });
+    }
   }
   return choices;
 }
 
-export function checkoutChoices(storage = local()): DraftCheckout[] {
+export function checkoutChoices(storage = local()): CheckoutChoice[] {
   try {
     return storage ? parse(storage.getItem(CHECKOUT_CHOICES_KEY)) ?? [] : [];
   } catch {
@@ -55,15 +71,17 @@ export function checkoutChoices(storage = local()): DraftCheckout[] {
   }
 }
 
-export function sameCheckout(a?: DraftCheckout, b?: DraftCheckout) {
-  return a === b || !!a && !!b && a.repo_root === b.repo_root && a.path === b.path &&
-    a.project_id === b.project_id && a.checkout_id === b.checkout_id;
+export function sameCheckout(a?: CheckoutChoice, b?: CheckoutChoice) {
+  if (a === b) return true;
+  if (!a || !b || a.repo_root !== b.repo_root || a.project_id !== b.project_id) return false;
+  if ('create' in a || 'create' in b) return 'create' in a && 'create' in b;
+  return a.path === b.path && a.checkout_id === b.checkout_id;
 }
 
 export function saveCheckoutChoice(
-  root: string, expected: DraftCheckout | undefined, next: DraftCheckout | undefined, storage = local(),
-): DraftCheckout[] | null {
-  if (!storage || !absolute(root) || (next && !validCheckout(next, root, next.path)) ||
+  root: string, expected: CheckoutChoice | undefined, next: CheckoutChoice | undefined, storage = local(),
+): CheckoutChoice[] | null {
+  if (!storage || !absolute(root) || (next && next.repo_root !== root) ||
       (next && expected && next.project_id !== expected.project_id)) return null;
   try {
     const raw = storage.getItem(CHECKOUT_CHOICES_KEY);
@@ -71,9 +89,10 @@ export function saveCheckoutChoice(
     if (!rows || !sameCheckout(rows.find((row) => row.repo_root === root), expected)) return null;
     const updated = rows.filter((row) => row.repo_root !== root);
     if (next) updated.push(next);
-    if (updated.length > MAX_PROJECTS || storage.getItem(CHECKOUT_CHOICES_KEY) !== raw) return null;
-    storage.setItem(CHECKOUT_CHOICES_KEY, JSON.stringify(updated));
-    return updated;
+    const checked = parse(JSON.stringify(updated));
+    if (!checked || storage.getItem(CHECKOUT_CHOICES_KEY) !== raw) return null;
+    storage.setItem(CHECKOUT_CHOICES_KEY, JSON.stringify(checked));
+    return checked;
   } catch {
     return null;
   }

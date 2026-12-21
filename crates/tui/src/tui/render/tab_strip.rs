@@ -114,6 +114,7 @@ impl Pointer {
 impl AppState {
     pub(in crate::tui) fn tab_pointer_ready(&self) -> bool {
         self.view.mouse_capture
+            && !self.leader_pending()
             && self.mini_replay.is_none()
             && self.overlay.is_none()
             && self.tab_switch_ready()

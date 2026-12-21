@@ -19,6 +19,7 @@ impl AppState {
             return false;
         };
         if !self.mini_quiet
+            || self.leader_pending()
             || self.mini_replay.is_none()
             || key.code != KeyCode::F(12)
             || key.kind != KeyEventKind::Press

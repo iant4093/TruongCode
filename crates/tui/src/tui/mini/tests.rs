@@ -871,3 +871,28 @@ fn clear_expires_on_resize_or_replay_and_shortcuts_fit_the_narrowest_footer() {
     assert!(!warning.contains("\x1b[H") && !warning.contains("private notice"));
     assert!(view.clear_epoch.is_none());
 }
+
+#[test]
+fn leader_hints_are_static_even_when_a_busy_preview_would_read_protection() {
+    let mut state = demo();
+    let id = Uuid::new_v4();
+    state.transcript.push(answer(id, "private partial"));
+    state.stream_assistant = Some(id);
+    state.busy = true;
+    state.leader_at = Some(std::time::Instant::now());
+    let mut view = Surface::new(&state, true).unwrap();
+    let frame = view.preview.draw(&state, 40, false, &|| {
+        panic!("unexpected credential lookup")
+    });
+    assert!(frame.contains("Ctrl+X   ? guide   Esc cancel"));
+    assert!(frame.contains("T tabs") && frame.contains("E editor"));
+    assert!(!frame.contains("private partial"));
+    let key = Event::Key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+    view.primary = true;
+    assert!(!view.toggle(&mut state, &key));
+    assert!(!view.review);
+    state.busy = false;
+    state.mini_quiet = true;
+    assert!(!state.toggle_quiet_review(&key));
+    assert!(!state.mini_inspect);
+}

@@ -13,7 +13,7 @@ import type {
 } from '../contract';
 import { normalizeProjectPath } from './projects';
 
-export type WorktreePickerTarget = 'name' | 'location' | 'branch';
+export type WorktreePickerTarget = 'name' | 'location' | 'branch' | 'create';
 
 /** Git reports the checkout containing the workspace, including when a user
  * opens a subfolder. Never use another repository's last loaded inventory. */

@@ -16,7 +16,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BrowserDiagnostics, type BrowserDiagnosticsProps } from '../components/BrowserDiagnostics';
-import { BrowserPanel } from '../components/BrowserPanel';
+import { BrowserPanel } from '../components/BrowserHost';
 import {
   buildBrowserHar,
   exportBrowserHar,
@@ -246,6 +246,9 @@ function select(node: HTMLSelectElement, value: string): void {
 }
 
 async function settle(rounds = 6): Promise<void> {
+  if (container.querySelector('[data-browser-pending]')) {
+    await act(async () => { await vi.dynamicImportSettled(); });
+  }
   for (let i = 0; i < rounds; i += 1) {
     await act(async () => {
       await Promise.resolve();

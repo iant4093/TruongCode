@@ -1478,3 +1478,62 @@ fn mini_pty_clear_visible_screen_restores_footer_without_replaying_history() {
     assert!(!public.contains("\x1b[3J"));
     assert_eq!(public.matches("\x1b[H\x1b[0m\r\x1b[J").count(), 1);
 }
+
+#[test]
+fn mini_pty_leader_expires_without_input_and_expands_only_on_the_private_screen() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--replay-limit", "1"]);
+    term.wait("RECENT_REPLY");
+    term.wait("Scrollback on");
+    term.send(b"\x18");
+    term.wait("Ctrl+X   ? guide   Esc cancel");
+    term.wait("T tabs");
+    // The deadline alone, with no keyboard or resize input, restores this row.
+    term.wait("Scrollback on");
+    term.send(b"\x18?");
+    term.wait(ENTER);
+    term.wait("Ctrl+X shortcuts");
+    term.wait("Ctrl+X Enter");
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    term.send(b"\x18");
+    term.wait("Ctrl+X   ? guide");
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    term.send(b"\x18m");
+    term.wait(ENTER);
+    term.wait("switch model");
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert_eq!(public.matches("RECENT_REPLY").count(), 1);
+    assert!(!public.contains("Ctrl+X Enter") && !public.contains("switch model"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mini_pty_leader_enter_never_sends_an_idle_draft() {
+    let root = tempfile::tempdir().unwrap();
+    let cassette = root.path().join("fixture.jsonl");
+    let turn = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+        .lines()
+        .nth(3)
+        .unwrap();
+    fs::write(&cassette, format!("{turn}\n")).unwrap();
+    let server = MockCassetteServer::start(cassette).await;
+    let mut term = Pty::launch(root.path(), server.base_url(), &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"\x1b[200~PRIVATE_KEEP_DRAFT\x1b[201~");
+    term.wait(ENTER);
+    term.wait("PRIVATE_KEEP_DRAFT");
+    term.send(b"\x18\r");
+    term.wait("No active turn");
+    assert_eq!(server.request_count(), 0);
+    // Only an ordinary Enter can send the unchanged draft.
+    term.send(b"\r");
+    term.wait("All done");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert_eq!(server.request_count(), 1);
+    assert!(!public.contains("PRIVATE_KEEP_DRAFT"));
+    server.shutdown().await;
+}

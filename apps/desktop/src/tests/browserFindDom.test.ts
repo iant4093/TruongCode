@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BrowserPanel } from '../components/BrowserPanel';
+import { BrowserPanel } from '../components/BrowserHost';
 import {
   browserFind, clearBrowserFind, EMPTY_BROWSER_STATE, focusBrowser, getBrowserState, listenBrowserState,
   type BrowserFindResult, type BrowserState,
@@ -75,6 +75,7 @@ beforeEach(async () => {
   document.body.append(host);
   root = createRoot(host);
   panel();
+  await act(async () => { await vi.dynamicImportSettled(); });
   await advance(0);
   toggle();
 });

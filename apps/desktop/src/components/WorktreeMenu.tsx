@@ -206,6 +206,90 @@ export function WorktreeMenu({
     }
   }
 
+  // A new-chat destination starts with the form, so the name, startup
+  // warning and explicit action stay together in short windows. The
+  // checkout picker follows it in both display and keyboard order.
+  const createForm = (
+    <form className="worktree-menu-form" onSubmit={(event) => void submitCreate(event)} noValidate
+      onKeyDown={(event) => {
+        if (target === 'name' || event.key !== 'Enter' || event.nativeEvent.isComposing ||
+            event.keyCode === 229 || event.target instanceof HTMLButtonElement) return;
+        event.preventDefault();
+        if (!event.repeat && event.target === branchRef.current) nameRef.current?.focus();
+      }}>
+      <div className="project-menu-label worktree-menu-label">New worktree</div>
+      <div className="worktree-menu-fields">
+        <label className="worktree-menu-field worktree-menu-field-name">
+          <span>Name</span>
+          <input
+            ref={nameRef}
+            type="text"
+            className="text-input"
+            name="worktree-name"
+            placeholder="e.g. fix-login"
+            aria-label="New worktree name"
+            aria-invalid={!selection.error && formError !== null ? true : undefined}
+            aria-describedby={!selection.error && formError !== null ? 'worktree-menu-error' : undefined}
+            value={name}
+            onChange={(event) => {
+              setName(event.target.value);
+              setLocalError(null);
+            }}
+            disabled={formLocked}
+            autoComplete="off"
+            spellCheck={false}
+          />
+        </label>
+        <WorktreeBase
+          state={selection}
+          branchRef={branchRef}
+          expanded={target === 'branch'}
+          disabled={formLocked}
+          errorId="worktree-menu-error"
+        />
+      </div>
+      {formError !== null && (
+        <div id="worktree-menu-error" className="error-banner worktree-menu-error" role="alert">
+          {formError}
+        </div>
+      )}
+      <p className="muted worktree-menu-hint" title={menuHint}>
+        {menuHint}
+      </p>
+      {settingsUnavailable && (
+        <p className="muted worktree-menu-busy-note" role="alert">
+          Refresh to verify the startup settings before creating a worktree.
+        </p>
+      )}
+      {createLocked && !creating && !settingsUnavailable && !switchLocked && (
+        <p className="muted worktree-menu-busy-note">
+          Stop the running turn to create a worktree.
+        </p>
+      )}
+      {!creating && startupConfigured && (
+        <p className="muted worktree-menu-busy-note">
+          Creating a worktree runs this project’s startup script.
+        </p>
+      )}
+      {creating && startupConfigured && (
+        <p className="muted worktree-menu-busy-note" role="status">
+          Creating the worktree, then running the startup script…
+        </p>
+      )}
+      <button
+        type="submit"
+        className="button button-primary worktree-menu-create"
+        disabled={createBlocked}
+        aria-busy={creating ? true : undefined}
+        data-worktree-creating={creating ? 'true' : undefined}
+        title="Create the worktree and switch this workspace to it"
+      >
+        {creating ? <Spinner size={13} /> : <Plus size={14} aria-hidden="true" />}
+        {creating ? 'Creating worktree…' : 'Create & open worktree'}
+      </button>
+    </form>
+  );
+
   return createPortal(
     <div
       ref={menuRef}
@@ -282,6 +366,12 @@ export function WorktreeMenu({
 
       {loaded && list !== null && (
         <>
+          {target === 'create' && (
+            <>
+              {createForm}
+              <div className="project-menu-separator" role="separator" />
+            </>
+          )}
           <div className="worktree-menu-section-label">
             Checkouts
             {target === 'location' && list.worktrees.some((row) => !row.is_current && !row.prunable) && (
@@ -371,86 +461,12 @@ export function WorktreeMenu({
             </button>
           )}
 
-          <div className="project-menu-separator" role="separator" />
-
-          <form className="worktree-menu-form" onSubmit={(event) => void submitCreate(event)} noValidate
-            onKeyDown={(event) => {
-              if (target === 'name' || event.key !== 'Enter' || event.nativeEvent.isComposing ||
-                  event.keyCode === 229 || event.target instanceof HTMLButtonElement) return;
-              event.preventDefault();
-              if (!event.repeat && event.target === branchRef.current) nameRef.current?.focus();
-            }}>
-            <div className="project-menu-label worktree-menu-label">New worktree</div>
-            <div className="worktree-menu-fields">
-              <label className="worktree-menu-field worktree-menu-field-name">
-                <span>Name</span>
-                <input
-                  ref={nameRef}
-                  type="text"
-                  className="text-input"
-                  name="worktree-name"
-                  placeholder="e.g. fix-login"
-                  aria-label="New worktree name"
-                  aria-invalid={!selection.error && formError !== null ? true : undefined}
-                  aria-describedby={!selection.error && formError !== null ? 'worktree-menu-error' : undefined}
-                  value={name}
-                  onChange={(event) => {
-                    setName(event.target.value);
-                    setLocalError(null);
-                  }}
-                  disabled={formLocked}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              </label>
-              <WorktreeBase
-                state={selection}
-                branchRef={branchRef}
-                expanded={target === 'branch'}
-                disabled={formLocked}
-                errorId="worktree-menu-error"
-              />
-            </div>
-            {formError !== null && (
-              <div id="worktree-menu-error" className="error-banner worktree-menu-error" role="alert">
-                {formError}
-              </div>
-            )}
-            <p className="muted worktree-menu-hint" title={menuHint}>
-              {menuHint}
-            </p>
-            {settingsUnavailable && (
-              <p className="muted worktree-menu-busy-note" role="alert">
-                Refresh to verify the startup settings before creating a worktree.
-              </p>
-            )}
-            {createLocked && !creating && !settingsUnavailable && !switchLocked && (
-              <p className="muted worktree-menu-busy-note">
-                Stop the running turn to create a worktree.
-              </p>
-            )}
-            {!creating && startupConfigured && (
-              <p className="muted worktree-menu-busy-note">
-                Creating a worktree runs this project’s startup script.
-              </p>
-            )}
-            {creating && startupConfigured && (
-              <p className="muted worktree-menu-busy-note" role="status">
-                Creating the worktree, then running the startup script…
-              </p>
-            )}
-            <button
-              type="submit"
-              className="button button-primary worktree-menu-create"
-              disabled={createBlocked}
-              aria-busy={creating ? true : undefined}
-              data-worktree-creating={creating ? 'true' : undefined}
-              title="Create the worktree and switch this workspace to it"
-            >
-              {creating ? <Spinner size={13} /> : <Plus size={14} aria-hidden="true" />}
-              {creating ? 'Creating worktree…' : 'Create & open worktree'}
-            </button>
-          </form>
+          {target !== 'create' && (
+            <>
+              <div className="project-menu-separator" role="separator" />
+              {createForm}
+            </>
+          )}
         </>
       )}
     </div>,

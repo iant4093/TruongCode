@@ -120,6 +120,8 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
         "Ctrl+Q or F8 / Ctrl+K",
         "Queue / restore first and pause the rest",
     ),
+    ("Ctrl+X ?", "Show shortcuts · Esc cancels a prefix"),
+    ("Ctrl+X Enter", "Queue plain text during a turn · same as Ctrl+Q"),
     ("Ctrl+X Q or /queue", "Pause and review prompts · type to filter"),
     ("Shift+↑ / ↓ in /queue", "Move prompt · PgUp / PgDn to read"),
     ("Enter or Ctrl+U in /queue", "Restore draft · Del twice removes"),
@@ -270,7 +272,12 @@ impl AppState {
         if self.suppress_repeat {
             return Vec::new();
         }
-        let prefix = self.leader_at.take();
+        use super::leader::NextKey;
+        let leader = match self.take_leader(key, now) {
+            NextKey::Ordinary => false,
+            NextKey::Interrupted => return Vec::new(),
+            NextKey::Shortcut => true,
+        };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -292,6 +299,9 @@ impl AppState {
             if self.discard_inline_credentials() {
                 return Vec::new();
             }
+        }
+        if leader {
+            return self.leader_key(key);
         }
         // A shortcut must never end up in a masked value, a form or a
         // shell draft, including the Super+K variant on enhanced terminals.
@@ -322,6 +332,21 @@ impl AppState {
         // 3. Modal overlays (model picker, session switcher, help) consume keys.
         if self.overlay.is_modal() {
             return self.handle_overlay_key(key);
+        }
+
+        if key.kind == KeyEventKind::Press
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('x' | 'X'))
+        {
+            self.reset_interrupt();
+            self.leader_at = Some(now);
+            self.suppress_repeat = true;
+            if !self.leader_available() {
+                // Keep the final key from leaking into a draft while
+                // a shell, cancellation or backlog owns this tab.
+                self.interrupt_leader();
+            }
+            return Vec::new();
         }
 
         if !self.user_shell.running()
@@ -410,111 +435,8 @@ impl AppState {
                     }];
                 }
             }
-            if key.modifiers == KeyModifiers::CONTROL
-                && matches!(key.code, KeyCode::Char('x' | 'X'))
-            {
-                self.leader_at = Some(now);
-                return Vec::new();
-            }
-            let leader = !ctrl
-                && !alt
-                && prefix.is_some_and(|at| {
-                    now.saturating_duration_since(at) < self.view.leader_window()
-                });
-            if let Some(action) = self.tab_shortcut(key, leader) {
+            if let Some(action) = self.tab_shortcut(key, false) {
                 return self.tab_request(action, false);
-            }
-            if leader {
-                if matches!(key.code, KeyCode::Char('e' | 'E')) {
-                    return self.request_editor(false);
-                }
-                use super::workspace::WorkspaceList;
-                match key.code {
-                    KeyCode::Char('f' | 'F') => return self.review_fast(false),
-                    KeyCode::Char('i' | 'I') => return self.request_media(false),
-                    KeyCode::Char('y' | 'Y') => return self.request_paste_image(false),
-                    KeyCode::Char(ch @ ('a' | 'A' | 'n' | 'N' | 'h' | 'H'))
-                        if key.kind == KeyEventKind::Press =>
-                    {
-                        use super::editor_context::Action;
-                        let action = match ch.to_ascii_lowercase() {
-                            'a' => Action::Review,
-                            'n' => Action::Next,
-                            _ => Action::Clear,
-                        };
-                        let id = self.current_editor().map(|selection| selection.id);
-                        return self.editor_action(action, id);
-                    }
-                    KeyCode::Char('g' | 'G') => {
-                        if self.overlay.is_none() {
-                            self.jump_file_reference();
-                        }
-                        return Vec::new();
-                    }
-                    KeyCode::Char('v' | 'V') => {
-                        if self.overlay.is_none() {
-                            self.toggle_pastes();
-                        }
-                        return Vec::new();
-                    }
-                    KeyCode::Char('x' | 'X') => return self.request_export(false),
-                    KeyCode::Char('b' | 'B') => return self.fork_picker(false),
-                    KeyCode::Char('l' | 'L') => {
-                        self.open_diagnostics("", false);
-                        return Vec::new();
-                    }
-                    KeyCode::Char('m' | 'M') => {
-                        self.suppress_repeat = true;
-                        self.open_models();
-                        return Vec::new();
-                    }
-                    KeyCode::Char('.' | ',') => {
-                        return self.cycle_favorite_request(key.code == KeyCode::Char(','))
-                    }
-                    KeyCode::Char('q' | 'Q') => {
-                        return self.queue_request(QueueAction::Inspect { slash: false })
-                    }
-                    KeyCode::Char('p' | 'P') => {
-                        return self.workspace_command(
-                            Some(WorkspaceList::Projects),
-                            String::new(),
-                            false,
-                        )
-                    }
-                    KeyCode::Char('w' | 'W') => {
-                        return self.workspace_command(
-                            Some(WorkspaceList::Worktrees),
-                            String::new(),
-                            false,
-                        )
-                    }
-                    KeyCode::Char('r' | 'R') => {
-                        return self.workspace_command(None, String::new(), false)
-                    }
-                    _ => {}
-                }
-                if matches!(key.code, KeyCode::Char('c' | 'C')) {
-                    self.suppress_repeat = true;
-                    if self.overlay.is_none() {
-                        self.toggle_summary();
-                    }
-                    return Vec::new();
-                }
-                let relative = match key.code {
-                    KeyCode::Down => Some(RelativeSession::FirstChild),
-                    KeyCode::Up => Some(RelativeSession::Parent),
-                    KeyCode::Left => Some(RelativeSession::PreviousSibling),
-                    KeyCode::Right => Some(RelativeSession::NextSibling),
-                    _ => None,
-                };
-                if let Some(relative) = relative {
-                    self.suppress_repeat = true;
-                    return if self.overlay.is_none() {
-                        self.open_relative(relative)
-                    } else {
-                        Vec::new()
-                    };
-                }
             }
             #[cfg(unix)]
             if key.modifiers == KeyModifiers::CONTROL
@@ -667,26 +589,7 @@ impl AppState {
             return Vec::new();
         }
         if !alt && (queue_key || (ctrl && matches!(key.code, KeyCode::Char('s' | 'S')))) {
-            let draft = self.composer.text();
-            let warning = if !self.busy || self.cancelling {
-                "No active turn. Your draft was kept."
-            } else if self.has_files() {
-                "Detach staged files or wait for the next prompt. This shortcut accepts text only."
-            } else if draft.trim().is_empty()
-                || draft.trim_start().starts_with('/')
-                || self.overlay.is_completion()
-            {
-                "Enter plain text. Commands and completions cannot be queued or steered."
-            } else if let Some(session) = self.session_id {
-                if queue_key {
-                    return self.queue_request(QueueAction::Add);
-                }
-                return vec![Effect::Steer { session }];
-            } else {
-                "No active session. Your draft was kept."
-            };
-            self.push_notice(NoticeKind::Warning, warning);
-            return Vec::new();
+            return self.deliver_followup(queue_key);
         }
 
         if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Up | KeyCode::Down)
@@ -1021,6 +924,133 @@ impl AppState {
         } else {
             None
         };
+    }
+
+    fn deliver_followup(&mut self, queue_key: bool) -> Vec<Effect> {
+        let draft = self.composer.text();
+        let warning = if !self.busy || self.cancelling {
+            "No active turn. Your draft was kept."
+        } else if self.has_files() {
+            "Detach staged files or wait for the next prompt. This shortcut accepts text only."
+        } else if draft.trim().is_empty()
+            || draft.trim_start().starts_with('/')
+            || self.overlay.is_completion()
+        {
+            "Enter plain text. Commands and completions cannot be queued or steered."
+        } else if let Some(session) = self.session_id {
+            if queue_key {
+                return self.queue_request(QueueAction::Add);
+            }
+            return vec![Effect::Steer { session }];
+        } else {
+            "No active session. Your draft was kept."
+        };
+        self.push_notice(NoticeKind::Warning, warning);
+        Vec::new()
+    }
+
+    // Unbound sequences are consumed. Their final key must never edit
+    // the draft, submit it, enter a shell, or act on a completion popup.
+    fn leader_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if let Some(action) = self.tab_shortcut(key, true) {
+            return self.tab_request(action, false);
+        }
+        if key.code == KeyCode::Char('?')
+            || (key.modifiers == KeyModifiers::SHIFT && key.code == KeyCode::Char('/'))
+        {
+            self.open_help();
+            self.help_scroll.leader = true;
+            return Vec::new();
+        }
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            if self.worker_parent.is_some() {
+                self.worker_notice();
+                return Vec::new();
+            }
+            return self.deliver_followup(true);
+        }
+
+        if matches!(key.code, KeyCode::Char('e' | 'E')) {
+            return self.request_editor(false);
+        }
+        use super::workspace::WorkspaceList;
+        match key.code {
+            KeyCode::Char('f' | 'F') => return self.review_fast(false),
+            KeyCode::Char('i' | 'I') => return self.request_media(false),
+            KeyCode::Char('y' | 'Y') => return self.request_paste_image(false),
+            KeyCode::Char(ch @ ('a' | 'A' | 'n' | 'N' | 'h' | 'H'))
+                if key.kind == KeyEventKind::Press =>
+            {
+                use super::editor_context::Action;
+                let action = match ch.to_ascii_lowercase() {
+                    'a' => Action::Review,
+                    'n' => Action::Next,
+                    _ => Action::Clear,
+                };
+                let id = self.current_editor().map(|selection| selection.id);
+                return self.editor_action(action, id);
+            }
+            KeyCode::Char('g' | 'G') => {
+                if self.overlay.is_none() {
+                    self.jump_file_reference();
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('v' | 'V') => {
+                if self.overlay.is_none() {
+                    self.toggle_pastes();
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('x' | 'X') => return self.request_export(false),
+            KeyCode::Char('b' | 'B') => return self.fork_picker(false),
+            KeyCode::Char('l' | 'L') => {
+                self.open_diagnostics("", false);
+                return Vec::new();
+            }
+            KeyCode::Char('m' | 'M') => {
+                self.suppress_repeat = true;
+                self.open_models();
+                return Vec::new();
+            }
+            KeyCode::Char('.' | ',') => {
+                return self.cycle_favorite_request(key.code == KeyCode::Char(','))
+            }
+            KeyCode::Char('q' | 'Q') => {
+                return self.queue_request(QueueAction::Inspect { slash: false })
+            }
+            KeyCode::Char('p' | 'P') => {
+                return self.workspace_command(Some(WorkspaceList::Projects), String::new(), false)
+            }
+            KeyCode::Char('w' | 'W') => {
+                return self.workspace_command(Some(WorkspaceList::Worktrees), String::new(), false)
+            }
+            KeyCode::Char('r' | 'R') => return self.workspace_command(None, String::new(), false),
+            _ => {}
+        }
+        if matches!(key.code, KeyCode::Char('c' | 'C')) {
+            self.suppress_repeat = true;
+            if self.overlay.is_none() {
+                self.toggle_summary();
+            }
+            return Vec::new();
+        }
+        let relative = match key.code {
+            KeyCode::Down => Some(RelativeSession::FirstChild),
+            KeyCode::Up => Some(RelativeSession::Parent),
+            KeyCode::Left => Some(RelativeSession::PreviousSibling),
+            KeyCode::Right => Some(RelativeSession::NextSibling),
+            _ => None,
+        };
+        if let Some(relative) = relative {
+            self.suppress_repeat = true;
+            return if self.overlay.is_none() {
+                self.open_relative(relative)
+            } else {
+                Vec::new()
+            };
+        }
+        Vec::new()
     }
 
     fn tab_shortcut(&self, key: KeyEvent, leader: bool) -> Option<TabAction> {
@@ -1725,7 +1755,8 @@ impl AppState {
                 Vec::new()
             }
             Overlay::Help => {
-                if key.code == KeyCode::Char('o')
+                if !self.help_scroll.leader
+                    && key.code == KeyCode::Char('o')
                     && key.modifiers.is_empty()
                     && key.kind == KeyEventKind::Press
                     && self.prompt_available()
@@ -1750,6 +1781,7 @@ impl AppState {
                     && !alt
                     && matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?'))
                 {
+                    self.suppress_repeat = true;
                     self.overlay = Overlay::None;
                 }
                 Vec::new()

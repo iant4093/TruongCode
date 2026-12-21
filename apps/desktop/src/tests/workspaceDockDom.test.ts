@@ -19,7 +19,7 @@ import { getContextMenuRequest } from '../components/ContextMenu';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { paletteSettings } from '../lib/settingsSearch';
 import { CHILD_SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
-import { BrowserPanel } from '../components/BrowserPanel';
+import { BrowserPanel } from '../components/BrowserHost';
 import { FilesPanel } from '../components/FilesPanel';
 import { Inspector } from '../components/Inspector';
 import { ReviewPanel } from '../components/ReviewPanel';
