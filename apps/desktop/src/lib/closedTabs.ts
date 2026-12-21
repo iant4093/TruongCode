@@ -7,6 +7,7 @@ import type { ClosedTab } from './closedTabHistory';
 export interface ClosedSearch {
   open: readonly OpenTab[];
   closed: readonly ClosedTab[];
+  checking?: boolean;
   /** Verified, currently listed workspaces for rows outside Home. Never use
    * an orphaned tab ID as display text or invent a session title. */
   resolved?: ReadonlyMap<ClosedTab, string>;

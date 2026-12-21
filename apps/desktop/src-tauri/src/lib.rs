@@ -362,6 +362,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .manage(settings_window::Bridge::default())
         .invoke_handler(settings_window::scoped(tauri::generate_handler![
             chat_window::open_chat_window,
+            chat_window::reopen_chat_window,
             chat_window::subscribe_chat_window,
             chat_window::read_chat_window,
             chat_window::chat_window_control,

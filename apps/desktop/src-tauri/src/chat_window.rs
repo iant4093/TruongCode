@@ -1,5 +1,6 @@
 //! Independent, session-bound readers. No plugin grants, transcript selectors,
 //! global event subscriptions or arbitrary window label parameters are exposed.
+mod history;
 mod registry;
 pub(crate) use registry::Bridge;
 
@@ -10,7 +11,7 @@ use opencode_storage::repository::{ChatWindowHistory, ChatWindowMessage};
 use serde::{Deserialize, Serialize};
 use tauri::{
     ipc::Channel, AppHandle, Manager, Runtime, State, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, WindowEvent,
+    WebviewWindowBuilder,
 };
 use uuid::Uuid;
 
@@ -78,7 +79,11 @@ pub(crate) fn is_label(view: &str) -> bool {
     })
 }
 
-fn create<R: Runtime>(app: &AppHandle<R>, label: &str) -> tauri::Result<WebviewWindow<R>> {
+fn create<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+    frame: Option<crate::window_placement::Frame>,
+) -> tauri::Result<WebviewWindow<R>> {
     let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
         .title("TruongCode")
         .incognito(true)
@@ -101,15 +106,14 @@ fn create<R: Runtime>(app: &AppHandle<R>, label: &str) -> tauri::Result<WebviewW
         .hidden_title(true)
         .traffic_light_position(tauri::LogicalPosition::new(20., 18.));
     let window = builder.build()?;
+    if let Some(frame) = frame {
+        crate::window_placement::restore_chat(&window, frame);
+        app.state::<Bridge>()
+            .observe_frame(label, Some(frame), false);
+    }
     let app = app.clone();
     let key = label.to_owned();
-    window.on_window_event(move |event| {
-        if matches!(event, WindowEvent::Destroyed) {
-            if let Some(registry) = app.try_state::<Bridge>() {
-                registry.remove(&key);
-            }
-        }
-    });
+    window.on_window_event(move |event| history::on_event(&app, &key, event));
     Ok(window)
 }
 
@@ -121,41 +125,88 @@ pub(crate) async fn open_chat_window<R: Runtime>(
     workspace_path: String,
     created_at: i64,
 ) -> Result<(), String> {
-    let bridge = app.state::<Bridge>();
-    let _open = bridge.opening.lock().await;
-    if app.get_webview_window("main").is_none() {
-        return Err(UNAVAILABLE.into());
-    }
     let owner = Owner {
         id: session_id,
         workspace: workspace_path,
         created_at,
     };
-    state.check_window_origin(&owner).await?;
+    let bridge = app.state::<Bridge>();
+    let _open = bridge.opening.lock().await;
+    let id = owner.id;
+    let pending = if let Some(db) = state.window_repository() {
+        tokio::task::spawn_blocking(move || {
+            let row = db
+                .recent_chat_windows()
+                .ok()?
+                .into_iter()
+                .find(|r| r.session_id == id)?;
+            Some((db, row.receipt))
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let _ = show(&app, &state, owner, None).await?;
+    if let Some((db, receipt)) = pending {
+        history::consume(&app, db, receipt).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn reopen_chat_window<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    receipt: Option<Uuid>,
+) -> Result<(), String> {
+    history::reopen(&app, &state, receipt).await
+}
+
+/// A fresh window returns its native handle for rollback. Refocusing a
+/// previously open one must never close it if receipt consumption fails.
+async fn show<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppRuntime,
+    owner: Owner,
+    recovery: Option<&opencode_storage::closed_windows::ClosedChatWindow>,
+) -> Result<Option<WebviewWindow<R>>, String> {
+    let bridge = app.state::<Bridge>();
+    if app.get_webview_window("main").is_none() {
+        return Err(UNAVAILABLE.into());
+    }
+    let displayed = recovery.is_none();
+    state.check_window_origin(&owner, displayed).await?;
     if let Some(label) = bridge.find(&owner)? {
         if let Some(child) = app.get_webview_window(&label) {
-            return settings_window::focus(&child).map_err(|_| FAILED.to_owned());
+            settings_window::focus(&child).map_err(|_| FAILED.to_owned())?;
+            return Ok(None);
         }
         bridge.remove(&label);
     }
+    let frame = recovery
+        .and_then(|row| row.placement.as_ref())
+        .and_then(|text| serde_json::from_str::<crate::window_placement::Frame>(text).ok())
+        .filter(|f| f.valid());
     let label = bridge.insert(owner.clone())?;
-    let child = match create(&app, &label) {
+    let child = match create(app, &label, frame) {
         Ok(value) => value,
         Err(_) => {
             bridge.remove(&label);
             return Err(FAILED.into());
         }
     };
-    // Building a window can yield to workbench navigation or closure.
-    if !bridge.contains(&label)
-        || state.check_window_origin(&owner).await.is_err()
+    if state.check_window_origin(&owner, displayed).await.is_err()
+        || !bridge.contains(&label)
         || settings_window::focus(&child).is_err()
     {
         bridge.remove(&label);
         let _ = child.destroy();
         return Err(UNAVAILABLE.into());
     }
-    Ok(())
+    history::capture(app, &label, false);
+    Ok(Some(child))
 }
 
 async fn read<R: Runtime>(

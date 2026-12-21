@@ -13,6 +13,19 @@ function uuid(id: unknown): id is string {
   return typeof id === 'string' && UUID.test(id) && id !== '00000000-0000-0000-0000-000000000000';
 }
 
+/** Close events never include a title, workspace path, transcript or
+ * session selector. Reject partial and mixed payloads as a whole. */
+export function closedWindowReceipt(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 1 ||
+      !Object.hasOwn(value, 'receipt')) return;
+  const { receipt } = value as { receipt: unknown };
+  return uuid(receipt) ? receipt : undefined;
+}
+
+export function noRecentWindow(reason: unknown) {
+  return (reason instanceof Error ? reason.message : reason) === 'No recent chat windows to reopen.';
+}
+
 interface Source {
   board: {
     activeSessionId: string | null;

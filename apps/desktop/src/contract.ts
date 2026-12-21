@@ -41,6 +41,19 @@ export function openChatWindow({ sessionId, workspacePath, createdAt }: ChatWind
   return invoke('open_chat_window', { sessionId, workspacePath, createdAt });
 }
 
+/** Only the workbench receives close notices. An exact Undo passes
+ * its opaque receipt. The palette leaves selection to the native history. */
+export function listenChatWindowHistory(
+  name: 'chat-window-closed' | 'chat-window-reopened',
+  receive: (payload: unknown) => void,
+): Promise<UnlistenFn> {
+  return listen<unknown>(name, (event) => receive(event.payload), { target: 'main' });
+}
+
+export function reopenChatWindow(receipt?: string): Promise<void> {
+  return invoke('reopen_chat_window', receipt === undefined ? {} : { receipt });
+}
+
 /** All child calls are scoped by the native caller label. Notifications carry
  * no content, and a child can never choose or switch its session ID. */
 export function subscribeChatWindow(receive: (signal: unknown) => void): Promise<ChatWindowSnapshot> {

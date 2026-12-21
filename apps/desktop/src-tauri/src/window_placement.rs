@@ -5,6 +5,7 @@ mod persistence;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use geometry::Frame;
 use geometry::{fit, observe, Bounds, Mode, Screen};
 use persistence::History;
 use std::{sync::Arc, time::Duration};
@@ -41,14 +42,20 @@ fn plan<R: Runtime>(
     window: &WebviewWindow<R>,
     saved: Option<geometry::Frame>,
 ) -> Option<geometry::Plan> {
+    fit(saved, &displays(window))
+}
+
+fn displays<R: Runtime>(window: &WebviewWindow<R>) -> Vec<Screen> {
     let primary = window.primary_monitor().ok().flatten();
     let monitors = window.available_monitors().unwrap_or_default();
-    let screens = primary
-        .iter()
-        .chain(&monitors)
-        .map(screen)
-        .collect::<Vec<_>>();
-    fit(saved, &screens)
+    primary.iter().chain(&monitors).map(screen).collect()
+}
+
+/// Chat windows share platform coordinate conversion, with a smaller minimum.
+pub(crate) fn restore_chat<R: Runtime>(window: &WebviewWindow<R>, saved: Frame) {
+    if let Some(plan) = geometry::fit_for(Some(saved), &displays(window), [480, 360]) {
+        apply(window, plan);
+    }
 }
 
 // AppKit converts physical arguments using the *current* display's
@@ -125,7 +132,7 @@ fn mode(visible: bool, minimized: bool, fullscreen: bool, maximized: bool) -> Mo
     }
 }
 
-fn capture<R: Runtime>(window: &WebviewWindow<R>, history: &History) -> Option<geometry::Frame> {
+pub(crate) fn capture<R: Runtime>(window: &WebviewWindow<R>, last: Option<Frame>) -> Option<Frame> {
     let state = mode(
         window.is_visible().ok()?,
         window.is_minimized().ok()?,
@@ -144,7 +151,7 @@ fn capture<R: Runtime>(window: &WebviewWindow<R>, history: &History) -> Option<g
     let client = window.inner_size().ok()?;
     let outer = window.outer_size().ok()?;
     observe(
-        history.latest(),
+        last,
         state,
         screen(&display),
         Bounds {
@@ -162,7 +169,7 @@ pub(crate) fn remember<R: Runtime>(app: &AppHandle<R>) {
     ) else {
         return;
     };
-    if let Some(frame) = capture(&window, &history) {
+    if let Some(frame) = capture(&window, history.latest()) {
         history.remember(frame);
     }
 }

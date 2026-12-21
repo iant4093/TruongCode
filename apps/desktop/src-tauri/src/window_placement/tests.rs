@@ -1,5 +1,4 @@
 use super::*;
-use geometry::Frame;
 
 const MAIN: Screen = Screen {
     origin: [0, 0],
@@ -223,4 +222,27 @@ fn appkit_uses_the_destination_backing_scale_while_windows_uses_desktop_pixels()
     assert_eq!(fitted.position, [-1480, 86]);
     assert_eq!(fitted.client, [1200, 800]);
     assert_eq!(origin(LEFT.origin, LEFT.scale, false), LEFT.origin);
+}
+
+#[test]
+fn chat_frame_uses_smaller_minimum_and_clamps_to_the_current_screen() {
+    let bounds = Bounds {
+        position: [200, 100],
+        inner: [560, 400],
+        outer: [562, 422],
+    };
+    let saved = observe(None, Mode::Normal, MAIN, bounds).unwrap();
+    let plan = geometry::fit_for(Some(saved), &[MAIN], [480, 360]).unwrap();
+    assert_eq!(plan.client, [560, 400]);
+    assert_eq!(plan.position, [200, 100]);
+    assert_eq!(plan.minimum, [480., 360.]);
+    let small = Screen {
+        origin: [3000, 10],
+        work: [3000, 10],
+        size: [455, 310],
+        scale: 1.5,
+    };
+    let plan = geometry::fit_for(Some(saved), &[small], [480, 360]).unwrap();
+    assert!(plan.client[0] <= 455 && plan.client[1] <= 310);
+    assert!(plan.position[0] >= 3000 && plan.position[1] >= 10);
 }

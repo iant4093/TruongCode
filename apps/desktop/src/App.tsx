@@ -67,6 +67,8 @@ import {
   getComposerMenu,
   closedChatOwners,
   openChatWindow,
+  reopenChatWindow,
+  listenChatWindowHistory,
   type ChatWindowTarget,
   getHomeOverview,
   getSessionArchives,
@@ -252,7 +254,7 @@ import {
   type ContextMenuItem,
 } from './components/ContextMenu';
 import { useSettingsWindow, type SettingsWindowTab } from './lib/settingsWindow';
-import { chatWindowTarget, sameChatWindowTarget } from './lib/chatWindow';
+import { chatWindowTarget, closedWindowReceipt, noRecentWindow, sameChatWindowTarget } from './lib/chatWindow';
 import { useTypeToCompose } from './lib/typeToCompose';
 import { Composer } from './components/Composer';
 import { ShellComposer } from './components/ShellComposer';
@@ -440,7 +442,7 @@ import {
 import { paletteCommands, type PaletteCommandId, type PaletteMode } from './lib/palette';
 import { closedSearchRows, sameClosedHit, type ClosedHit, type ClosedSearch } from './lib/closedTabs';
 import {
-  CLOSED_TAB_AGE, availableClosedTabs, closedOwner, closedWorkspaceId, closedWorkspacePaths, loadClosedTabs,
+  CLOSED_TAB_AGE, availableClosedTabs, checkingClosedTabs, closedOwner, closedWorkspaceId, closedWorkspacePaths, loadClosedTabs,
   matchesRestoredSnapshot, missingClosedTabs, resolveClosedLookup, restoredOwner, retainClosedLookup,
   retainedClosedTabs, saveClosedTabs, type ClosedLookup, type ClosedTab,
 } from './lib/closedTabHistory';
@@ -774,6 +776,7 @@ type Phase = 'loading' | 'setup' | 'ready';
 type ToastKind = NoticeKind;
 
 interface ToastAction {
+  windowUndo?: boolean;
   label: string;
   onClick: () => void;
   /** Accessible name when the visible label is short (e.g. Undo). */
@@ -939,6 +942,7 @@ interface AppState {
   /** Captured when the menu opens. Never redirect an old action to another chat. */
   chatWindowOrigin: ChatWindowTarget | null;
   openingChatWindow: ChatWindowTarget | null;
+  reopeningWindow: boolean;
   paletteMode: PaletteMode;
   /** Rename session dialog (Ctrl+R, palette, `/rename`). */
   renameOpen: boolean;
@@ -1500,6 +1504,7 @@ function initialAppState(): AppState {
     paletteOpen: false,
     chatWindowOrigin: null,
     openingChatWindow: null,
+    reopeningWindow: false,
     paletteMode: 'all',
     renameOpen: false,
     renameTarget: null,
@@ -2188,8 +2193,12 @@ export function App() {
   /** T63: synchronous guard so a double-click/double-Enter cannot start two sends. */
   const sendInFlightRef = useRef(false);
   const lastPermissionIdRef = useRef<string | null>(null);
+  const toastStackRef = useRef<HTMLDivElement>(null);
   const toastSeqRef = useRef(0);
   const toastTimersRef = useRef<Map<number, number>>(new Map());
+  // A receipt has authority only in this process and in its own notification.
+  // Retain a short replay guard even after the action is consumed.
+  const windowToasts = useRef(new Map<string, number | null>());
   /** T31: toast id of the open session-deleted Undo toast (dismissed on commit/undo). */
   const undoToastIdRef = useRef<number | null>(null);
   /** T31: the pending delete controller (one 8 s undo window at a time). */
@@ -9322,7 +9331,7 @@ export function App() {
       sessions,
       scope: {
         open: cur.preferences.openTabs,
-        closed, resolved,
+        closed, resolved, checking: checkingClosedTabs(cur),
         activeSessionId: cur.board.activeSessionId,
         blocked: settingsActionLocked(cur) ? 'Another action is in progress' : undefined,
         switchBlocked: historySwitchBlocked(cur),
@@ -10379,6 +10388,7 @@ export function App() {
     const cur = ref.current;
     switch (id) {
       case 'chat-window': return void launchChatWindow('palette');
+      case 'reopen-window': return void recoverChatWindow();
       case 'open-project': return switchPalette('quick');
       case 'search-commands': return switchPalette('commands');
       case 'select-project': return switchPalette('projects');
@@ -11976,9 +11986,69 @@ export function App() {
         !sameChatWindowTarget(cur.chatWindowOrigin, chatWindowTarget(cur))) {
       return 'Open a visible primary chat';
     }
+    return windowActionBlocked(cur);
+  }
+
+  function windowActionBlocked(cur: AppState) {
     if (cur.openingChatWindow) return 'Opening chat window';
+    if (cur.reopeningWindow) return 'Reopening chat window';
     if (settingsActionLocked(cur) || cur.permissionPending || cur.worktreeBusy || cur.renameOpen ||
         cur.moveTarget || cur.deleteTarget || cur.rewindTarget) return 'Another action is in progress';
+  }
+
+  function notifyClosedWindow(payload: unknown) {
+    const receipt = closedWindowReceipt(payload);
+    const recent = windowToasts.current;
+    if (!receipt || recent.has(receipt) || ref.current.phase !== 'ready') return;
+    const id = pushToast('info', 'Chat window closed.', {
+      duration: 8000,
+      action: {
+        label: 'Undo', ariaLabel: 'Undo closing this chat window', windowUndo: true,
+        onClick: () => void recoverChatWindow({ receipt, id }),
+      },
+    });
+    recent.set(receipt, id);
+    if (recent.size > 10) {
+      const oldest = recent.entries().next().value;
+      if (oldest) {
+        recent.delete(oldest[0]);
+        if (oldest[1] !== null) dismissToast(oldest[1]);
+      }
+    }
+  }
+
+  // The native host can skip a stale entry, or reopen via the chat's own
+  // window action. Never guess which notification a generic open consumed.
+  function retireWindowNotice(receipt: string) {
+    const recent = windowToasts.current;
+    const id = recent.get(receipt);
+    if (typeof id !== 'number') return;
+    recent.set(receipt, null);
+    dismissToast(id);
+  }
+
+  async function recoverChatWindow(undo?: { receipt: string; id: number }) {
+    const cur = ref.current;
+    if (!isTauri() || windowActionBlocked(cur)) return;
+    const recent = windowToasts.current;
+    if (undo) {
+      // Dismissed or expired Undo actions must never become "reopen latest".
+      if (cur.paletteOpen || recent.get(undo.receipt) !== undo.id ||
+          !cur.toasts.some((toast) => toast.id === undo.id && toast.action?.windowUndo)) return;
+    } else {
+      if (!cur.paletteOpen) return;
+      closePalette(false);
+    }
+    update((s) => ({ ...s, reopeningWindow: true }));
+    try {
+      await reopenChatWindow(undo?.receipt);
+      if (undo) retireWindowNotice(undo.receipt);
+    } catch (reason) {
+      if (noRecentWindow(reason)) pushToast('info', 'No recent window to reopen');
+      else pushToast('error', 'Could not reopen the chat window. Try again.');
+    } finally {
+      update((s) => ({ ...s, reopeningWindow: false }));
+    }
   }
 
   async function launchChatWindow(source: 'palette' | 'menu') {
@@ -13199,16 +13269,25 @@ export function App() {
     if (state.preferences.rememberChatPanels) writeChatDocks(state.chatDocks);
   }, [state.chatDocks, state.preferences.rememberChatPanels]);
 
-  // Resolve workspace provenance without copying paths into reopen history.
-  // Ignore an obsolete digest if a workspace change or another close races it.
+  // Share only in-flight digests across Home refreshes. Results belong
+  // to the current path set and are never persisted alongside paths.
+  const pendingWorkspaceIds = useRef(new Map<string, Promise<string | null>>());
   useEffect(() => {
     if (state.phase !== 'ready') return;
     const paths = closedWorkspacePaths(state);
     const ids = state.closedWorkspaceIds;
     if (paths.size === ids.size && [...paths].every((path) => ids.has(path))) return;
     let cancelled = false;
+    const pending = pendingWorkspaceIds.current;
+    function digest(path: string) {
+      const current = pending.get(path);
+      if (current) return current;
+      const request = closedWorkspaceId(path).finally(() => pending.delete(path));
+      pending.set(path, request);
+      return request;
+    }
     void Promise.all([...paths].map(async (path) =>
-      [path, ids.has(path) ? ids.get(path)! : await closedWorkspaceId(path)] as const,
+      [path, ids.has(path) ? ids.get(path)! : await digest(path)] as const,
     )).then((entries) => {
       if (!cancelled) update((s) => ({ ...s, closedWorkspaceIds: new Map(entries) }));
     });
@@ -14090,7 +14169,9 @@ export function App() {
     canGoForward,
     settingsLocked: navigationLocked(state),
     settingsWindow: isTauri() ? { blocked: settingsWindow.pending || settingsWindowLocked(state) } : undefined,
-    chatWindow: isTauri() ? { blocked: chatWindowBlocked(state) } : undefined,
+    chatWindow: isTauri() ? {
+      blocked: chatWindowBlocked(state), reopenBlocked: windowActionBlocked(state),
+    } : undefined,
     titleGenerationBlocked: titleGenerationBlocked(state),
     shellMode: state.shellMode,
     promptModeBlocked: state.shellMode ? undefined : shellModeBlocked(state),
@@ -14195,6 +14276,32 @@ export function App() {
   // T27: context-menu modules (edit/link/message menus) emit toasts through a
   // tiny bridge; forward them to the existing toast stack (one subscription).
   useEffect(() => subscribeToasts((kind, text) => pushToast(kind, text)), []);
+
+  // Multiple recent window closes can otherwise cover the draft or Stop
+  // button. Keep ordinary toasts and the centered new-thread editor as-is.
+  const windowUndos = state.toasts.length > 0 && state.toasts.every((toast) => toast.action?.windowUndo);
+  useLayoutEffect(() => {
+    if (!windowUndos || state.view !== 'workbench') return;
+    const stack = toastStackRef.current;
+    const composer = document.querySelector('.composer-stage .composer-dock');
+    if (!stack || !composer) return;
+    const place = () => {
+      const top = composer.getBoundingClientRect().top;
+      const room = window.innerHeight - stack.getBoundingClientRect().height - 64;
+      stack.style.bottom = top > 0 && room > 28
+        ? Math.max(28, Math.min(room, window.innerHeight - top + 10)) + 'px' : '';
+    };
+    place();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(place);
+    observer?.observe(composer);
+    observer?.observe(stack);
+    window.addEventListener('resize', place);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', place);
+      stack.style.removeProperty('bottom');
+    };
+  }, [windowUndos, state.view, state.composerOwner, state.workspaceDock, turns.length > 0]);
 
   // T31: opening/viewing the workbench thread clears its unread mark. Runs only
   // when the route/session changes (not when the mark itself changes), so
@@ -14533,6 +14640,7 @@ export function App() {
     let unlisten: (() => void) | null = null;
     let unlistenUpdates: (() => void) | null = null;
     let unlistenBrowserPanel: (() => void) | null = null;
+    const windowListeners: Array<() => void> = [];
     let unlistenQuestions: (() => void) | null = null;
     let unlistenSecrets: (() => void) | null = null;
     let unlistenMcpAuth: (() => void) | null = null;
@@ -14602,6 +14710,23 @@ export function App() {
     // closed, so it must never load unseen). Opening from here brings the
     // workbench forward and switches the unified dock to the Browser tab;
     // it only works in a ready shell.
+    if (isTauri()) {
+      for (const event of ['chat-window-closed', 'chat-window-reopened'] as const) {
+        void listenChatWindowHistory(event, (payload) => {
+          if (disposed) return;
+          if (event === 'chat-window-closed') notifyClosedWindow(payload);
+          else {
+            const receipt = closedWindowReceipt(payload);
+            if (receipt) retireWindowNotice(receipt);
+          }
+        }).then((stop) => {
+          if (disposed) stop();
+          else windowListeners.push(stop);
+        }).catch(() => {
+          // The palette remains available without optional close notices.
+        });
+      }
+    }
     void listenBrowserShowPanel(() => {
       const cur = ref.current;
       if (cur.phase !== 'ready' || cur.setupReconfigure) return;
@@ -14724,6 +14849,8 @@ export function App() {
       unlisten?.();
       unlistenUpdates?.();
       unlistenBrowserPanel?.();
+      for (const stop of windowListeners) stop();
+      windowToasts.current.clear();
       unlistenQuestions?.();
       unlistenSecrets?.();
       unlistenMcpAuth?.();
@@ -16355,7 +16482,7 @@ export function App() {
         }}
       />
 
-      <div className="toast-stack" aria-live="polite">
+      <div className="toast-stack" aria-live="polite" ref={toastStackRef}>
         {state.toasts.map((toast) => {
           const Icon = TOAST_ICONS[toast.kind];
           return (
@@ -16371,6 +16498,7 @@ export function App() {
                   type="button"
                   className="toast-action"
                   aria-label={toast.action.ariaLabel ?? toast.action.label}
+                  disabled={toast.action.windowUndo && (state.paletteOpen || !!windowActionBlocked(state))}
                   onClick={toast.action.onClick}
                 >
                   {toast.action.label}

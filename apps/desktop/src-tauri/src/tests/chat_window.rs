@@ -245,3 +245,97 @@ async fn detached_chat_notices_are_content_free_coalesced_and_limited_to_the_own
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopen_window_targets_only_the_reviewed_chat_without_switching_workspaces() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let runtime = AppRuntime::start(
+        fixture.options(),
+        Arc::new(TauriEventSink::new(app.handle().clone())),
+    )
+    .await;
+    app.manage(runtime.clone());
+    let live = runtime.new_session().await.unwrap().session;
+    let project = workspace_key(&fixture.add_workspace("Recently closed"));
+    let db =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.listen("chat-window-reopened", move |event| {
+        let _ = tx.send(event.payload().to_owned());
+    });
+    let notice = || {
+        serde_json::from_str::<serde_json::Value>(&rx.recv_timeout(EVENT_TIMEOUT).unwrap()).unwrap()
+    };
+    let older = create_history_session(&fixture, &project, "Older");
+    let newer = create_history_session(&fixture, &project, "Newer");
+    let remember = |id| {
+        db.remember_chat_window(
+            id,
+            &project,
+            db.get_session(id).unwrap().unwrap().created_at,
+            Some("{malformed"),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let undo = |receipt| invoke_ipc(&main, "reopen_chat_window", json!({"receipt":receipt}));
+    let latest = || invoke_ipc(&main, "reopen_chat_window", json!({}));
+    assert_eq!(latest().unwrap_err(), "No recent chat windows to reopen.");
+    let stale = remember(older);
+    let first = remember(older);
+    let second = remember(newer);
+    assert!(undo(stale).is_err());
+    assert_eq!(app.webview_windows().len(), 1);
+    assert!(rx.try_recv().is_err());
+    undo(first).unwrap();
+    assert_eq!(notice(), json!({"receipt":first}));
+    assert_eq!(app.webview_windows().len(), 2);
+    let child = app
+        .webview_windows()
+        .into_values()
+        .find(|w| chat_window::is_label(w.label()))
+        .unwrap();
+    assert_eq!(
+        invoke_ipc(&child, "read_chat_window", json!({})).unwrap()["session_id"],
+        older.to_string()
+    );
+    assert_eq!(
+        invoke_ipc(&child, "reopen_chat_window", json!({"receipt":second})).unwrap_err(),
+        "This command is unavailable from this window."
+    );
+    assert!(undo(first).is_err());
+    assert_eq!(db.recent_chat_windows().unwrap().len(), 1);
+    latest().unwrap();
+    assert_eq!(notice(), json!({"receipt":second}));
+    assert_eq!(app.webview_windows().len(), 3);
+    assert!(undo(second).is_err());
+    assert!(db.recent_chat_windows().unwrap().is_empty());
+    let manual = db
+        .remember_chat_window(
+            live.id,
+            &workspace_key(&fixture.workspace),
+            live.created_at,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    invoke_ipc(&main,"open_chat_window",json!({"sessionId":live.id,"workspacePath":workspace_key(&fixture.workspace),"createdAt":live.created_at})).unwrap();
+    assert_eq!(notice(), json!({"receipt":manual}));
+    assert!(undo(manual).is_err());
+    assert!(rx.try_recv().is_err());
+    let snapshot = runtime.bootstrap().await.unwrap();
+    assert_eq!(snapshot.workspace_path, workspace_key(&fixture.workspace));
+    assert_eq!(snapshot.session.unwrap().id, live.id);
+    chat_window::disconnect(app.handle());
+    assert!(db.recent_chat_windows().unwrap().is_empty());
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

@@ -191,7 +191,7 @@ export function resolveClosedLookup(
   return { overview: fresh.overview, owners };
 }
 
-// Opening the picker itself refreshes Home. Carry verified rows across
+// Opening the picker itself refreshes Home. Carry native owners across
 // an unchanged project refresh so the keyboard selection stays put. A
 // project activity change requires a fresh check. The host still verifies
 // the exact primary, workspace and creation time on every navigation.
@@ -201,7 +201,11 @@ export function retainClosedLookup(s: Scope, overview: HomeOverview, now = Date.
       previous.overview.workspace_path !== overview.workspace_path) return null;
   const owners = new Map<ClosedTab, Owner>();
   for (const [tab, owner] of previous.owners) {
-    if (!s.closedTabs.includes(tab) || restoredOwner(s, tab, now) !== owner ||
+    // A native response can precede the workspace digest. Retain it to
+    // avoid issuing duplicate IPC while verification is still in flight.
+    // Only restoredOwner can admit the resulting view for navigation.
+    if (!s.closedTabs.includes(tab) || candidateOwner(s, tab, now) !== owner ||
+        (s.closedWorkspaceIds.has(owner.workspace) && s.closedWorkspaceIds.get(owner.workspace) !== tab.restored?.workspaceId) ||
         closedOwner({ board: s.board, overview }, tab.sessionId) !== undefined) continue;
     const prior = previous.overview.projects.find((p) => p.path === owner.workspace);
     const current = overview.projects.find((p) => p.path === owner.workspace);
@@ -242,13 +246,24 @@ function excluded(s: Scope, id: string) {
     s.emptySessionIds.includes(id) || s.pendingDelete?.hiddenIds.includes(id);
 }
 
-export function restoredOwner(s: Scope, tab: ClosedTab, now = Date.now()): Owner | undefined {
+function candidateOwner(s: Scope, tab: ClosedTab, now: number): Owner | undefined {
   const saved = tab.restored;
-  if (!saved || !s.closedMetadataReady || !fresh(saved.closedAt, now) || excluded(s, tab.sessionId) ||
-      s.preferences.openTabs.some((open) => open.id === tab.id)) return;
+  if (!s.closedMetadataReady || !validReceipt(saved, now) || saved.id !== tab.id || saved.sessionId !== tab.sessionId ||
+      excluded(s, tab.sessionId) || s.preferences.openTabs.some((open) => open.id === tab.id)) return;
   const owner = ownerForView(s, tab);
-  if (owner && saved.createdAt === owner.createdAt &&
-      s.closedWorkspaceIds.get(owner.workspace) === saved.workspaceId) return owner;
+  if (owner && saved.createdAt === owner.createdAt) return owner;
+}
+
+export function checkingClosedTabs(s: Scope, now = Date.now()) {
+  return s.closedTabs.some((tab) => {
+    const owner = candidateOwner(s, tab, now);
+    return owner && !s.closedWorkspaceIds.has(owner.workspace);
+  });
+}
+
+export function restoredOwner(s: Scope, tab: ClosedTab, now = Date.now()): Owner | undefined {
+  const owner = candidateOwner(s, tab, now);
+  if (owner && tab.restored && s.closedWorkspaceIds.get(owner.workspace) === tab.restored.workspaceId) return owner;
 }
 
 export function availableClosedTabs(s: Scope, now = Date.now()) {

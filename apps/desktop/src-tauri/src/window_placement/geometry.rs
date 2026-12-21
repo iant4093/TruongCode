@@ -51,7 +51,7 @@ pub(super) enum Mode {
 /// display names, drafts or commands to interpret at startup.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Frame {
+pub(crate) struct Frame {
     monitor: [i32; 2],
     offset: [i32; 2],
     client: [u32; 2],
@@ -127,6 +127,14 @@ pub(super) fn observe(
 /// centered fallback. Every axis fits the usable area, including frames
 /// saved before the taskbar, Dock, scaling or resolution changed.
 pub(super) fn fit(saved: Option<Frame>, screens: &[Screen]) -> Option<Plan> {
+    fit_for(saved, screens, MINIMUM)
+}
+
+pub(super) fn fit_for(
+    saved: Option<Frame>,
+    screens: &[Screen],
+    minimum_size: [u32; 2],
+) -> Option<Plan> {
     let saved = saved.filter(Frame::valid);
     let exact = saved.and_then(|frame| {
         screens
@@ -148,7 +156,7 @@ pub(super) fn fit(saved: Option<Frame>, screens: &[Screen]) -> Option<Plan> {
         // Even an old frame from a differently decorated window must
         // leave enough client area to reach the controls.
         let available = screen.size[i] - chrome.min(screen.size[i] / 4);
-        let minimum = (f64::from(MINIMUM[i]) * scale).ceil() as u32;
+        let minimum = (f64::from(minimum_size[i]) * scale).ceil() as u32;
         let client = ((f64::from(desired[i]) * scale).round() as u32)
             .clamp(minimum.min(available), available);
         plan.client[i] = client;

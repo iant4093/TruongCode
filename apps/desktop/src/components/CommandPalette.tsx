@@ -153,6 +153,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   settings: SettingsIcon,
   'settings-window': AppWindow,
   'chat-window': AppWindow,
+  'reopen-window': RotateCcw,
   'rename-session': Pencil,
   'generate-title': Sparkles,
   'export-session': FileJson,
@@ -333,6 +334,7 @@ export function CommandPalette({
       archived, recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked],
   );
   const entries = results.entries;
+  const checkingClosed = currentMode === 'closed' && closedSearch?.checking === true;
 
   // Resolve the active entry from its stable key; fall back to the first
   // selectable row (new session) whenever the query changes or a row disappears.
@@ -345,8 +347,11 @@ export function CommandPalette({
       // Arrow keys still select a fresh row from the updated list.
       if (currentMode === 'closed') return -1;
     }
+    // A recent chat must not receive Enter while the most recently
+    // closed view is awaiting verification. Explicit selections work.
+    if (checkingClosed && entries[0]?.kind === 'recent') return -1;
     return firstSelectableIndex(entries);
-  }, [entries, activeKey, currentMode]);
+  }, [entries, activeKey, currentMode, checkingClosed]);
   const activeEntry = activeIndex >= 0 ? entries[activeIndex] : undefined;
   const activeOptionId = activeEntry ? optionDomId(paletteEntryKey(activeEntry)) : undefined;
 
@@ -449,7 +454,7 @@ export function CommandPalette({
   const filtered = query.trim().length > 0;
   // While the first file search is in flight an empty command/session list is
   // not "no matches" yet — the subtle Files loading row is shown instead.
-  const nothing = entries.length === 0 && !(fileQuery && filesLoading);
+  const nothing = entries.length === 0 && !checkingClosed && !(fileQuery && filesLoading);
   const headings: Record<PaletteGroup, string> = {
     worker: 'Chat and workers',
     closed: 'Recently closed',
@@ -639,6 +644,7 @@ export function CommandPalette({
           role="listbox"
           aria-label={hint}
         >
+          {checkingClosed && <div className="palette-files-status" role="status">Checking closed tabs…</div>}
           {nothing ? (
             <div className="palette-empty" role="status">
               <p className="palette-empty-title">{currentMode === 'closed' && !filtered

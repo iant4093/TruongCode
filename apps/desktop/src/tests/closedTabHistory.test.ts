@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
 import {
-  CLOSED_TABS_KEY, CLOSED_TAB_AGE, availableClosedTabs, closedOwner, closedWorkspaceId, closedWorkspacePaths,
+  CLOSED_TABS_KEY, CLOSED_TAB_AGE, availableClosedTabs, checkingClosedTabs, closedOwner, closedWorkspaceId, closedWorkspacePaths,
   loadClosedTabs, matchesRestoredSnapshot, missingClosedTabs, resolveClosedLookup, restoredOwner,
   retainClosedLookup, retainedClosedTabs, saveClosedTabs, type ClosedTab,
 } from '../lib/closedTabHistory';
@@ -268,4 +268,27 @@ it('never widens a bounded lookup past ten canonical chat IDs', () => {
   expect(request.sessionIds).toEqual(views.slice(0, 10).map((tab) => tab.sessionId));
   expect(resolveClosedLookup({ ...s, closedTabs: views.slice(0, 10) }, request,
     [{ ...row, id: views[0]!.sessionId }, { ...row, id: views[0]!.sessionId }], NOW)).toBeNull();
+});
+
+it('carries only unchanged pending owners and cannot authorize an unverified workspace', () => {
+  const before = { ...remoteBoard(), closedWorkspaceIds: new Map<string, string | null>() };
+  const closedLookup = resolveClosedLookup(before, missingClosedTabs(before, NOW)!, [row], NOW);
+  const origin = { ...before, closedLookup };
+  const overview = { ...before.overview };
+  const next = { ...origin, overview, closedLookup: retainClosedLookup(origin, overview, NOW) };
+  expect(missingClosedTabs(next, NOW)).toBeUndefined();
+  expect(checkingClosedTabs(next, NOW)).toBe(true);
+  expect(availableClosedTabs(next, NOW)).toEqual([]);
+  expect(restoredOwner(next, restored, NOW)).toBeUndefined();
+  expect(retainClosedLookup(next, { ...overview, projects: [] }, NOW)).toBeNull();
+  expect(retainClosedLookup(next, overview, NOW + CLOSED_TAB_AGE + 1)).toBeNull();
+  for (const value of [null, 'e'.repeat(64)]) {
+    const failed = { ...next, closedWorkspaceIds: new Map([[workspace, value]]) };
+    expect(checkingClosedTabs(failed, NOW)).toBe(false);
+    expect(availableClosedTabs(failed, NOW)).toEqual([]);
+    expect(retainClosedLookup(failed, overview, NOW)).toBeNull();
+  }
+  const verified = { ...next, closedWorkspaceIds: new Map([[workspace, receipt.workspaceId]]) };
+  expect(checkingClosedTabs(verified, NOW)).toBe(false);
+  expect(availableClosedTabs(verified, NOW)).toEqual([restored]);
 });

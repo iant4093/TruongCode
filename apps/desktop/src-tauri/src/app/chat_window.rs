@@ -5,19 +5,30 @@ use crate::chat_window::{Owner, Snapshot, UNAVAILABLE};
 use opencode_storage::repository::ChatWindowMessage;
 
 impl AppRuntime {
-    pub(crate) async fn check_window_origin(&self, owner: &Owner) -> Result<(), String> {
+    pub(crate) fn window_repository(
+        &self,
+    ) -> Option<opencode_storage::repository::SqliteRepository> {
+        self.shared_repository()
+    }
+
+    pub(crate) async fn check_window_origin(
+        &self,
+        owner: &Owner,
+        displayed: bool,
+    ) -> Result<(), String> {
         let state = self.inner.lock().await;
         let runtime = state.runtime.as_ref().ok_or(UNAVAILABLE)?;
         if state.retired
             || state.transitioning
             || state.display_switching
-            || runtime.workspace_key != owner.workspace
-            || state.session.as_ref().is_none_or(|s| {
-                s.id != owner.id
-                    || s.workspace_path != owner.workspace
-                    || s.parent_id.is_some()
-                    || s.created_at != owner.created_at
-            })
+            || (displayed
+                && (runtime.workspace_key != owner.workspace
+                    || state.session.as_ref().is_none_or(|s| {
+                        s.id != owner.id
+                            || s.workspace_path != owner.workspace
+                            || s.parent_id.is_some()
+                            || s.created_at != owner.created_at
+                    })))
         {
             return Err(UNAVAILABLE.into());
         }

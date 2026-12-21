@@ -257,9 +257,19 @@ async function closeForRestart(tabs = [{ id: localTab, sessionId: local.id }]) {
   localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
     openTabs: [...tabs, { id: liveTab, sessionId: main.id }], activeTabId: liveTab,
   }));
+  let observed = 0;
+  const settleIdentities = async () => {
+    // A later owner lookup can discover another workspace after mount.
+    // Drain actual WebCrypto work including any follow-up React effects.
+    while (observed < digests.mock.results.length) {
+      const pending = digests.mock.results.slice(observed);
+      observed += pending.length;
+      await act(async () => { await Promise.all(pending.map((result) => result.value)); });
+    }
+  };
   const start = async () => {
     await mount();
-    await act(async () => { await Promise.all(digests.mock.results.map((result) => result.value)); });
+    await settleIdentities();
   };
   await start();
   await type(get('.composer-input'), 'Private draft');
@@ -273,7 +283,7 @@ async function closeForRestart(tabs = [{ id: localTab, sessionId: local.id }]) {
     expect(tab(liveTab).getAttribute('aria-selected')).toBe('true');
     expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Private draft');
   };
-  return { restart, now, opens };
+  return { restart, now, opens, digests, settleIdentities };
 }
 
 it('reopens duplicate views in order across launches and consumes only the successful exact record', async () => {
@@ -446,7 +456,7 @@ it.each(['already listed', 'unlisted project', 'archived', 'empty', 'hidden', 'e
 );
 
 it('keeps the original draft and retries the bounded lookup after an older-host error', async () => {
-  const { restart, opens, lookup } = await olderChat();
+  const { restart, opens, lookup, settleIdentities } = await olderChat();
   lookup.mockRejectedValueOnce(new Error('unsupported'));
   await restart();
   await reopen();
@@ -454,6 +464,7 @@ it('keeps the original draft and retries the bounded lookup after an older-host 
   expect(loadClosedTabs()).toHaveLength(1);
   expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Private draft');
   await history();
+  await settleIdentities();
   expect(closed()).toHaveLength(1);
   expect(lookup).toHaveBeenCalledTimes(2);
   await key('Escape', query());
@@ -476,4 +487,45 @@ it('ignores a late older-chat result after a project disappears while the lookup
   expect(lookup).toHaveBeenCalledTimes(1);
   expect(bridge.open).not.toHaveBeenCalled();
   expect(tab(liveTab).getAttribute('aria-selected')).toBe('true');
+});
+
+it('keeps one verification across history refreshes and never redirects Enter to another chat', async () => {
+  const digest = crypto.subtle.digest.bind(crypto.subtle);
+  const { restart, opens, lookup, digests, settleIdentities } = await olderChat();
+  lookup.mockRejectedValueOnce(new Error('unsupported'));
+  await restart();
+  const initialCalls = digests.mock.calls.length;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  digests.mockImplementationOnce(async (algorithm, bytes) => {
+    const answer = await digest(algorithm, bytes);
+    await gate;
+    return answer;
+  });
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await history();
+      expect(closed()).toHaveLength(0);
+      expect(panel().textContent).toContain('Checking closed tabs');
+      expect(panel().outerHTML).not.toContain(remote);
+      expect(get('.palette-recent-row').textContent).toContain(local.title);
+      await key('Enter', query());
+      expect(panel()).not.toBeNull();
+      expect(opens).toEqual([]);
+      expect(tab(liveTab).getAttribute('aria-selected')).toBe('true');
+      if (attempt === 0) await key('Escape', query());
+    }
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(digests).toHaveBeenCalledTimes(initialCalls + 1);
+    expect(loadClosedTabs()).toHaveLength(1);
+    expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Private draft');
+  } finally {
+    release();
+    await settleIdentities();
+  }
+  expect(panel().textContent).not.toContain('Checking closed tabs');
+  expect(closed()).toHaveLength(1);
+  await key('Enter', query());
+  expect(opens).toEqual([{ sessionId: other.id, expectedWorkspace: remote, expectedCreatedAt: other.created_at }]);
+  expect(loadDrafts()[draftStorageKey(main.id)]).toBe('Private draft');
 });
