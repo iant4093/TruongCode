@@ -1,0 +1,147 @@
+//! A three-row footer with no paths, drafts, tool names, arguments,
+//! permission text or arbitrary notice content. The native cursor returns
+//! to its first column after each draw, independent of the shell's row.
+use super::history::{Protection, MAX_REPLY};
+use crate::tui::{
+    markdown::{char_display_width, truncate_display},
+    state::{AppState, NoticeKind, ToolStatus, TranscriptEntry},
+};
+use opencode_core::event::TurnStopReason;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+#[derive(Default)]
+pub(super) struct Preview {
+    stream: Option<(Uuid, usize)>,
+    protection: Option<Protection>,
+    last: Option<(Instant, usize, String)>,
+}
+
+fn tail(line: &str, limit: usize) -> &str {
+    let mut width = 0;
+    let mut start = line.len();
+    for (offset, c) in line.char_indices().rev() {
+        width += char_display_width(c);
+        if width > limit {
+            break;
+        }
+        start = offset;
+    }
+    &line[start..]
+}
+
+impl Preview {
+    fn partial(
+        &mut self,
+        state: &AppState,
+        protect: &impl Fn() -> Option<Protection>,
+    ) -> Option<String> {
+        let Some(message) = state
+            .stream_assistant
+            .filter(|_| state.busy && !state.cancelling)
+        else {
+            *self = Self::default();
+            return None;
+        };
+        let Some(TranscriptEntry::Assistant { message_id, text }) = state.transcript.last() else {
+            return None;
+        };
+        if *message_id != message || text.len() > MAX_REPLY {
+            return None;
+        }
+        let key = (message, state.transcript.len());
+        if self.stream != Some(key) {
+            self.stream = Some(key);
+            self.last = None;
+            // A notice, tool call or reasoning block may split one response.
+            // Never preview only its tail: it could start mid-credential.
+            // The final commit groups all parts before redaction.
+            let fragmented = state.transcript.iter().rev().skip(1)
+                .take_while(|entry| !matches!(entry,TranscriptEntry::User {..}))
+                .enumerate().any(|(index,entry)| index>=512 ||
+                    matches!(entry,TranscriptEntry::Assistant{message_id,..} if *message_id == message));
+            self.protection = if fragmented { None } else { protect() };
+        }
+        let guard = self.protection.as_ref()?;
+        if let Some((when, len, tail)) = &self.last {
+            if *len == text.len() || when.elapsed() < Duration::from_millis(60) {
+                return Some(tail.clone());
+            }
+        }
+        let safe = guard.preview(text)?;
+        let line = safe.lines().rev().find(|line| !line.trim().is_empty())?;
+        // Keep the recent end of the partial line. Never crop the raw
+        // source before checking the whole string for credentials.
+        let tail = tail(line, 120).to_owned();
+        self.last = Some((Instant::now(), text.len(), tail.clone()));
+        Some(tail)
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        state: &AppState,
+        width: u16,
+        protect: &impl Fn() -> Option<Protection>,
+    ) -> String {
+        let status = if state.cancelling {
+            "Stopping"
+        } else if state.busy && state.retrying.is_some() {
+            "Retrying"
+        } else if state.busy {
+            if state.stream_reasoning.is_some() {
+                "Thinking"
+            } else if matches!(state.transcript.last(),Some(TranscriptEntry::Tool(card)) if card.status==ToolStatus::Running)
+            {
+                "Running tool"
+            } else {
+                "Working"
+            }
+        } else {
+            match state.last_stop {
+                Some(TurnStopReason::Cancelled) => "Cancelled",
+                Some(TurnStopReason::Error) => "Error",
+                Some(TurnStopReason::MaxSteps) => "Step limit",
+                _ => "Ready",
+            }
+        };
+        let first = format!(
+            " Mini   {}   {}   F12 transcript",
+            state.mode.as_str(),
+            status
+        );
+        let action = if state.quit_armed {
+            " Press Ctrl+C or Esc again to quit"
+        } else if state.busy {
+            " Esc cancels   Type to edit a follow-up"
+        } else {
+            " > Type to edit   / commands   F1 help"
+        };
+        let room = usize::from(width.saturating_sub(2));
+        let detail = if let Some(partial) = self.partial(state, protect) {
+            format!(" | {}", tail(&partial, room.saturating_sub(3)))
+        } else if state.busy {
+            let mark = if state.view.animations {
+                ["-", "\\", "|", "/"][(state.tick % 4) as usize]
+            } else {
+                ">"
+            };
+            format!(" {mark} Waiting for the current step")
+        } else if matches!(
+            state.transcript.last(),
+            Some(TranscriptEntry::Notice {
+                kind: NoticeKind::Warning | NoticeKind::Error,
+                ..
+            })
+        ) {
+            " Notice available   F12 to review".to_owned()
+        } else {
+            " Scrollback on for the starting chat".to_owned()
+        };
+        format!(
+            "\x1b[38;2;255;176;102m{}\x1b[0m\r\n{}\r\n\x1b[38;2;96;214;199m{}\x1b[0m\r\x1b[2A",
+            truncate_display(&first, room),
+            truncate_display(&detail, room),
+            truncate_display(action, room)
+        )
+    }
+}

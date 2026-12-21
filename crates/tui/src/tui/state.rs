@@ -1390,6 +1390,8 @@ struct VariantRequest {
 pub struct AppState {
     /// Affects display only. The runner and fork paths use stored history.
     pub(crate) mini_replay: Option<usize>,
+    /// Changes when a restored transcript replaces the visible entries.
+    pub(super) transcript_epoch: u64,
     /// Workspace root the session operates in.
     pub workspace_root: PathBuf,
     /// Workspace directory name shown in the status rail.
@@ -1551,6 +1553,7 @@ impl AppState {
             .unwrap_or_else(|| workspace_root.display().to_string());
         Self {
             mini_replay: None,
+            transcript_epoch: 0,
             variant_request: None,
             debug: Box::default(),
             workspace_root,
@@ -1797,6 +1800,7 @@ impl AppState {
         // the persisted `session_agents` sidecar after loading (or when a new
         // session explicitly selects one).
         self.active_agent = None;
+        self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         self.transcript.clear();
         self.media_history = Default::default();
         self.folded_summaries.clear();

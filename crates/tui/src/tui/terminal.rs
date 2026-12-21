@@ -19,6 +19,7 @@
 //! can verify the "exactly once, including on Drop" contract without touching a
 //! real terminal or panicking the test harness.
 
+pub(super) mod inline;
 pub(super) mod title;
 
 use std::io::{self, Stdout, Write};
@@ -89,7 +90,15 @@ fn leave_screen() -> io::Result<()> {
     // mouse reporting was enabled. That mode was raw. Always restore cooked
     // input last, even if one of the display operations failed.
     let mouse = set_mouse_capture(&mut stdout, false);
-    let screen = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen, Show);
+    let screen = if inline::active() {
+        // No alternate screen to leave. Remove only our temporary footer,
+        // including on a panic or an interrupted draw.
+        let cleared = inline::finish(&mut stdout);
+        let restored = execute!(stdout, DisableBracketedPaste, Show);
+        cleared.and(restored)
+    } else {
+        execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen, Show)
+    };
     let cooked = disable_raw_mode();
     mouse.and(screen).and(cooked)
 }

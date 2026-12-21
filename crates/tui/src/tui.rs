@@ -92,6 +92,7 @@ mod fork_picker;
 mod lineage;
 mod mcp;
 mod media;
+mod mini;
 mod models;
 mod navigation;
 pub(crate) mod onboarding;
@@ -115,6 +116,8 @@ pub struct TuiOptions {
     pub model: Option<String>,
     /// Compact layout, with this many replayed messages (zero hides history).
     pub(crate) mini_replay: Option<usize>,
+    /// Opt-in terminal retention for a single Mini session.
+    pub(crate) mini_scrollback: bool,
     /// Root --auto is launch-local and is cleared when leaving this workspace.
     pub(crate) auto_approve: bool,
     /// Explicit config/auth roots (tests and embedders). `None` resolves them
@@ -133,6 +136,7 @@ impl TuiOptions {
             mode: AgentMode::Build,
             model: None,
             mini_replay: None,
+            mini_scrollback: false,
             auto_approve: false,
             paths: None,
             state_root: None,

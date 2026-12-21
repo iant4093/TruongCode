@@ -183,3 +183,49 @@ fn auto_is_explicit_on_the_root_or_run_and_cannot_leak_to_other_subcommands() {
         }
     }
 }
+
+#[test]
+fn mini_scrollback_requires_explicit_opt_in_and_preserves_replay_flags() {
+    let parsed = Cli::try_parse_from(["opencode-rs", "mini"]).unwrap();
+    assert!(matches!(parsed.command, Some(Command::Mini(options)) if !options.scrollback));
+    let parsed = Cli::try_parse_from([
+        "opencode-rs",
+        "mini",
+        "--scrollback",
+        "--no-replay",
+        "-p",
+        "hello",
+    ])
+    .unwrap();
+    let Some(Command::Mini(options)) = parsed.command else {
+        panic!("expected Mini")
+    };
+    assert!(options.scrollback && options.no_replay);
+    assert_eq!(options.interactive.prompt.as_deref(), Some("hello"));
+    let parsed = Cli::try_parse_from([
+        "opencode-rs",
+        "mini",
+        "--scrollback",
+        "--continue",
+        "--replay-limit",
+        "7",
+    ])
+    .unwrap();
+    assert!(
+        matches!(parsed.command, Some(Command::Mini(options)) if options.scrollback && options.replay_limit.get() == 7 && options.interactive.resume)
+    );
+    for cmd in [
+        vec!["--scrollback"],
+        vec!["tui", "--scrollback"],
+        vec!["run", "--scrollback"],
+        vec!["mini", "--scrollback", "--auto"],
+    ] {
+        assert!(Cli::try_parse_from(["opencode-rs"].into_iter().chain(cmd)).is_err());
+    }
+    let help = Cli::try_parse_from(["opencode-rs", "mini", "--help"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        help.contains("--scrollback") && help.contains("outlive") && help.contains("starting chat")
+    );
+}

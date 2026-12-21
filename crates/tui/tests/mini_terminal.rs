@@ -1,0 +1,338 @@
+//! Exercise the binary in a private pseudo-terminal. No real terminal,
+//! provider account, saved prompts or user clipboard are involved.
+#![cfg(unix)]
+
+mod support;
+
+use opencode_core::{normalize_path, Message, Role};
+use opencode_integrations::config::ConfigPaths;
+use opencode_storage::repository::{NewSession, SqliteRepository};
+use opencode_tui::runtime::{canonicalize_workspace, database_path};
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::process::CommandExt,
+    },
+    path::Path,
+    process::{Child, Command},
+    time::{Duration, Instant},
+};
+use support::MockCassetteServer;
+
+const ENTER: &str = "\x1b[?1049h";
+const LEAVE: &str = "\x1b[?1049l";
+const KEY: &str = "synthetic-pty-credential";
+const F12: &[u8] = b"\x1b[24~";
+
+struct Pty {
+    child: Child,
+    master: File,
+    slave: File,
+    initial: libc::tcflag_t,
+    bytes: Vec<u8>,
+    mark: usize,
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn flags(file: &File) -> libc::tcflag_t {
+    let mut value = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: a successful query initializes this owned terminal's attributes.
+    unsafe {
+        assert_eq!(libc::tcgetattr(file.as_raw_fd(), value.as_mut_ptr()), 0);
+        value.assume_init().c_lflag
+    }
+}
+
+fn geometry(rows: u16, cols: u16) -> libc::winsize {
+    libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+impl Pty {
+    fn launch(root: &Path, url: &str, args: &[&str]) -> Self {
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        let project = canonicalize_workspace(&project).unwrap();
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), project.clone());
+        fs::write(
+            &paths.project_config,
+            "default_model=\"fixture\"\n[permissions]\nread=\"ask\"\n",
+        )
+        .unwrap();
+        fs::write(project.join("greeting.txt"), "private tool payload").unwrap();
+        let models = root.join("models.toml");
+        fs::write(&models,format!(
+            "[[providers]]\nid=\"anthropic\"\nkind=\"anthropic\"\nbase_url=\"{url}\"\napi_key_env=\"PTY_TEST_KEY\"\n[[models]]\nid=\"fixture\"\nprovider=\"anthropic\"\ncontext_window=200000\nmax_output=16384\ninput_cost_per_mtok=1.0\noutput_cost_per_mtok=2.0\n"
+        )).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let session = db
+            .create_session(
+                &NewSession::new(normalize_path(&project), "fixture").with_title("private_title"),
+            )
+            .unwrap();
+        for (i, (role, text)) in [
+            (Role::User, "private_question"),
+            (Role::Assistant, "older_reply"),
+            (Role::User, "private_followup"),
+            (Role::Assistant, "RECENT_REPLY"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            db.append_message(&Message::text(
+                session.id,
+                role,
+                text,
+                session.created_at + i as i64,
+            ))
+            .unwrap();
+        }
+        drop(db);
+        let (mut a, mut b) = (-1, -1);
+        // SAFETY: valid descriptor outputs, no name buffer, default modes
+        // and a live winsize. Each returned fd is transferred exactly once.
+        let (master, slave) = unsafe {
+            assert_eq!(
+                libc::openpty(
+                    &mut a,
+                    &mut b,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::from_mut(&mut geometry(30, 120))
+                ),
+                0
+            );
+            (File::from_raw_fd(a), File::from_raw_fd(b))
+        };
+        for fd in [a, b] {
+            // SAFETY: these fresh fds are owned until the child is reaped.
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
+        }
+        let initial = flags(&slave);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_opencode-rs"));
+        cmd.current_dir(project)
+            .env_clear()
+            .env("HOME", root)
+            .env("TMPDIR", root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("TERM", "xterm-256color")
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("OPENCODE_RS_MODELS", models)
+            .env("PTY_TEST_KEY", KEY)
+            .args(["mini", "--scrollback", "-s", &session.id.to_string()])
+            .args(args)
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap());
+        // SAFETY: setsid is async-signal-safe. Detach from the invoking
+        // terminal and pass only the new slave as standard I/O. Keeping the
+        // PTY out of the child session avoids Darwin revoking it on exit,
+        // so its actual cooked flags remain inspectable by the parent.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Self {
+            child: cmd.spawn().unwrap(),
+            master,
+            slave,
+            initial,
+            bytes: Vec::new(),
+            mark: 0,
+        }
+    }
+
+    fn pump(&mut self) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: self.master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll exactly the single initialized master descriptor.
+        if unsafe { libc::poll(&mut pfd, 1, 25) } <= 0 {
+            return false;
+        }
+        let mut buf = [0u8; 8192];
+        let n = self.master.read(&mut buf).unwrap();
+        self.bytes.extend_from_slice(&buf[..n]);
+        assert!(self.bytes.len() < 4 * 1024 * 1024);
+        n > 0
+    }
+
+    fn wait(&mut self, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            if let Some(n) = self.bytes[self.mark..]
+                .windows(needle.len())
+                .position(|s| s == needle.as_bytes())
+            {
+                self.mark += n + needle.len();
+                return;
+            }
+            assert!(
+                Instant::now() < deadline && self.child.try_wait().unwrap().is_none(),
+                "missing {needle:?} in synthetic PTY output {:?}",
+                String::from_utf8_lossy(&self.bytes[self.mark..])
+                    .chars()
+                    .take(600)
+                    .collect::<String>()
+            );
+            self.pump();
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.master.write_all(bytes).unwrap();
+        self.master.flush().unwrap();
+    }
+
+    fn resize(&self, rows: u16, cols: u16) {
+        // SAFETY: the initialized winsize is live throughout this ioctl.
+        assert_eq!(
+            unsafe {
+                libc::ioctl(
+                    self.master.as_raw_fd(),
+                    libc::TIOCSWINSZ,
+                    &geometry(rows, cols),
+                )
+            },
+            0
+        );
+        // SAFETY: signal only our unreaped, positive child PID. There
+        // is no controlling terminal group to receive automatic SIGWINCH.
+        let pid = libc::pid_t::try_from(self.child.id()).unwrap();
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGWINCH) }, 0);
+    }
+
+    fn quit(&mut self) -> String {
+        self.send(b"\x03\x03");
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            self.pump();
+            if let Some(code) = self.child.try_wait().unwrap() {
+                assert!(code.success(), "{code:?}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Mini must terminate on double Ctrl+C"
+            );
+        }
+        while self.pump() {}
+        assert_eq!(flags(&self.slave), self.initial);
+        let text = String::from_utf8_lossy(&self.bytes);
+        assert!(!text.contains("\x1b[6n"));
+        assert!(!text.contains(KEY));
+        let mut public = String::new();
+        let mut tail = text.as_ref();
+        while let Some((outside, inside)) = tail.split_once(ENTER) {
+            public.push_str(outside);
+            tail = inside
+                .split_once(LEAVE)
+                .expect("alternate screen restored")
+                .1;
+        }
+        public.push_str(tail);
+        assert!(public.contains("\x1b[?2004l") && public.contains("\x1b[?25h"));
+        assert!(public.rfind("\x1b[J") > public.rfind("again to quit"));
+        assert!(!public.contains("\x1b[2J"));
+        for private in [
+            "private_title",
+            "private_question",
+            "private_followup",
+            "older_reply",
+        ] {
+            assert!(!public.contains(private));
+        }
+        public
+    }
+}
+
+#[test]
+fn mini_pty_replays_once_across_fullscreen_and_resize_then_restores_input() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--replay-limit", "1"]);
+    term.wait("RECENT_REPLY");
+    term.wait("Scrollback on");
+    term.send(F12);
+    term.wait(ENTER);
+    term.send(F12);
+    term.wait("Scrollback on");
+    term.resize(5, 30);
+    term.wait(ENTER);
+    term.resize(30, 100);
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert_eq!(public.matches("RECENT_REPLY").count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mini_pty_keeps_drafts_secret_entry_and_approval_details_on_the_alternate_screen() {
+    let root = tempfile::tempdir().unwrap();
+    let cassette = root.path().join("fixture.jsonl");
+    let turns = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+        .lines()
+        .collect::<Vec<_>>();
+    // Replay a single read and a final text response from the shared fixture.
+    fs::write(&cassette, format!("{}\n{}\n", turns[0], turns[3])).unwrap();
+    let server = MockCassetteServer::start(cassette).await;
+    let mut term = Pty::launch(root.path(), server.base_url(), &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"/secret PRIVATE_PTY_KEY\r");
+    term.wait("Save a shell secret");
+    term.send(b"\x1b[200~masked-secret-input\x1b[201~");
+    term.wait("••");
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    term.send(b"a");
+    term.wait(ENTER);
+    term.send(b"\x1b[200~bc_private_input\x1b[201~\r");
+    term.wait("permission required");
+    term.send(b"y");
+    term.wait("All done");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert!(!String::from_utf8_lossy(&term.bytes).contains("masked-secret-input"));
+    for private in [
+        "RECENT_REPLY",
+        "PRIVATE_PTY_KEY",
+        "abc_private_input",
+        "private tool payload",
+        "permission required",
+        "Save a shell secret",
+    ] {
+        assert!(!public.contains(private));
+    }
+    assert!(public.contains("All done"));
+    let requests = server.recorded_requests();
+    assert_eq!(server.request_count(), 2);
+    assert_eq!(server.remaining_turns(), 0);
+    assert_eq!(requests[0].method, "POST");
+    assert!(requests[0].path.ends_with("/messages"));
+    assert_eq!(requests[0].header("x-api-key"), Some(KEY));
+    assert!(requests[0].json().to_string().contains("abc_private_input"));
+    assert!(requests[1].body.contains("private tool payload"));
+    server.shutdown().await;
+}

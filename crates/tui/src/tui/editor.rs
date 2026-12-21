@@ -282,6 +282,18 @@ impl PromptEditor {
 }
 
 impl ProtectedValues {
+    #[cfg(test)]
+    pub(super) fn from_values(values: Vec<String>) -> Self {
+        Self {
+            credentials: AuthFile::default(),
+            values,
+        }
+    }
+
+    pub(super) fn output_redactor(&self) -> opencode_core::secret_redaction::Redactor {
+        self.credentials.output_redactor(&self.values)
+    }
+
     pub(super) fn contains(&self, text: &str) -> bool {
         self.credentials.contains_saved_key(text)
             || self

@@ -187,6 +187,7 @@ impl SqliteRepository {
         crate::session_effort::ensure_table(&connection)?;
         crate::archive::ensure_table(&connection)?;
         crate::closed_windows::ensure_table(&connection)?;
+        chat_window::revision::ensure_table(&connection)?;
         crate::fork_origin::ensure_table(&connection)?;
         crate::output_cache::ensure_table(&connection)?;
         crate::child_threads::ensure_table(&connection)?;

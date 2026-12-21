@@ -1,0 +1,263 @@
+use super::*;
+use crate::tui::state::{NoticeKind, Overlay, ToolCard, TranscriptEntry, UserShell};
+use crossterm::event::KeyEvent;
+use opencode_core::event::TurnStopReason;
+
+fn demo() -> AppState {
+    let mut state = AppState::new("/start");
+    state.mini_replay = Some(200);
+    state.session_id = Some(Uuid::new_v4());
+    state
+}
+
+fn protected() -> Option<Protection> {
+    Some(ProtectedValues::from_values(vec!["secret-canary".into(), "k0".into()]).into())
+}
+
+fn answer(id: Uuid, text: &str) -> TranscriptEntry {
+    TranscriptEntry::Assistant {
+        message_id: id,
+        text: text.into(),
+    }
+}
+
+fn paint(view: &mut Surface, state: &AppState, width: u16) -> String {
+    let mut out = Vec::new();
+    assert!(view.eligible(state, Size::new(width, 30)));
+    view.paint(
+        &mut out,
+        state,
+        !state.busy,
+        Size::new(width, 30),
+        protected,
+    )
+    .unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn scrollback_is_opt_in_and_only_for_the_original_idle_prompt() {
+    let mut state = demo();
+    assert!(Surface::new(&state, false).is_none());
+    state.mini_replay = None;
+    assert!(Surface::new(&state, true).is_none());
+    state.mini_replay = Some(0);
+    let mut view = Surface::new(&state, true).unwrap();
+    let size = Size::new(100, 25);
+    assert!(view.eligible(&state, size));
+    for narrow in [Size::new(1, 1), Size::new(39, 20), Size::new(80, 5)] {
+        assert!(!view.eligible(&state, narrow));
+    }
+    let id = state.session_id;
+    state.session_id = Some(Uuid::new_v4());
+    assert!(!view.eligible(&state, size));
+    state.session_id = id;
+    state.workspace_root = "/other".into();
+    assert!(!view.eligible(&state, size));
+    state.workspace_root = "/start".into();
+    state.worker_parent = Some(Uuid::new_v4());
+    assert!(!view.eligible(&state, size));
+    state.worker_parent = None;
+    state.user_shell = UserShell::Editing;
+    assert!(!view.eligible(&state, size));
+    state.user_shell = UserShell::Off;
+    state.composer.insert_str("private");
+    assert!(!view.eligible(&state, size));
+    state.composer.clear();
+    state.composer.rejected_setup = true;
+    assert!(!view.eligible(&state, size));
+    state.composer.clear();
+    state.open_help();
+    assert!(!view.eligible(&state, size));
+    let toggle = Event::Key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+    assert!(!view.toggle(&mut state, &toggle));
+    state.close_overlay();
+    view.primary = true;
+    assert!(view.toggle(&mut state, &toggle));
+    assert!(!view.eligible(&state, size));
+    view.primary = false;
+    assert!(view.toggle(&mut state, &toggle));
+    assert!(view.eligible(&state, size));
+    assert!(matches!(state.overlay, Overlay::None));
+}
+
+#[test]
+fn scrollback_excludes_private_sources_and_drops_control_payloads_before_clipping() {
+    let mut state = demo();
+    let id = Uuid::new_v4();
+    let mut card = ToolCard::new(
+        "private-call-id",
+        "private-tool",
+        serde_json::json!({"key":"private argument"}),
+    );
+    card.message_id = Some(id);
+    state.transcript = vec![
+        TranscriptEntry::User {
+            text: "private prompt".into(),
+        },
+        TranscriptEntry::Reasoning {
+            message_id: id,
+            text: "private reasoning".into(),
+        },
+        TranscriptEntry::Tool(Box::new(card)),
+        TranscriptEntry::Compaction {
+            summary: "private summary".into(),
+        },
+        TranscriptEntry::Notice {
+            kind: NoticeKind::Error,
+            text: "private notice".into(),
+        },
+        answer(id, "hello\r\nwide\t世界"),
+    ];
+    for value in [
+        "secret-canary",
+        "k0",
+        "x\x1b]52;c;payload\x07",
+        "x\u{9b}31m",
+        "y\u{202e}spoof",
+        "\x1b[2J",
+        "c2VjcmV0LWNhbmFyeQ==",
+    ] {
+        state.transcript.push(answer(Uuid::new_v4(), value));
+    }
+    let mut view = Surface::new(&state, true).unwrap();
+    let shown = paint(&mut view, &state, 80);
+    assert!(shown.contains("hello\r\n  wide    世界") && shown.contains("Tools used  1"));
+    for private in [
+        "private-",
+        "private prompt",
+        "private reasoning",
+        "private argument",
+        "private summary",
+        "private notice",
+        "secret-canary",
+        "k0",
+        "payload",
+        "spoof",
+        "\u{9b}",
+        "\x1b[2J",
+        "c2VjcmV0LWNhbmFyeQ==",
+    ] {
+        assert!(!shown.contains(private), "{private:?}");
+    }
+    assert!(shown.ends_with("\r\x1b[2A"));
+    assert!(paint(&mut view, &state, 80).is_empty());
+    assert!(!view.resized(Size::new(80, 30)));
+    assert!(view.resized(Size::new(46, 30)));
+    assert!(view.resized(Size::new(80, 5)));
+    assert!(!paint(&mut view, &state, 46).contains("hello"));
+    assert!(!view.resized(Size::new(46, 30)));
+    state.transcript_epoch += 1;
+    assert!(!paint(&mut view, &state, 80).contains("hello"));
+    state.transcript.push(answer(Uuid::new_v4(), "New answer"));
+    assert_eq!(
+        paint(&mut view, &state, 80).matches("New answer").count(),
+        1
+    );
+}
+
+#[test]
+fn streaming_footer_holds_split_credentials_and_commits_exactly_once() {
+    let mut state = demo();
+    let mut view = Surface::new(&state, true).unwrap();
+    let id = Uuid::new_v4();
+    state.busy = true;
+    state.stream_assistant = Some(id);
+    state
+        .transcript
+        .push(answer(id, "progress update, secret-can"));
+    let live = paint(&mut view, &state, 100);
+    assert!(live.contains("progress"));
+    assert!(!live.contains("secret") && !live.contains("Assistant\r\n"));
+    state.push_notice(NoticeKind::Info, "private output");
+    state.transcript.push(answer(id, "ary extended text"));
+    let split = paint(&mut view, &state, 100);
+    assert!(!split.contains("ary extended"));
+    state.busy = false;
+    state.stream_assistant = None;
+    let done = paint(&mut view, &state, 100);
+    assert!(!done.contains("secret") && !done.contains("ary extended"));
+    assert!(done.contains("Reply kept private"));
+    state
+        .transcript
+        .push(answer(Uuid::new_v4(), "safe next response"));
+    let committed = paint(&mut view, &state, 100);
+    assert_eq!(committed.matches("safe next response").count(), 1);
+    assert!(paint(&mut view, &state, 100).is_empty());
+    state.last_stop = Some(TurnStopReason::Cancelled);
+    state
+        .transcript
+        .push(answer(Uuid::new_v4(), "unfinished_canary"));
+    let cancelled = paint(&mut view, &state, 100);
+    assert!(cancelled.contains("Cancelled") && !cancelled.contains("unfinished_canary"));
+}
+
+#[test]
+fn replay_bounds_recent_records_and_failed_secret_lookup_hides_every_body() {
+    let mut state = demo();
+    for n in 0..1600 {
+        state.transcript.push(answer(
+            Uuid::new_v4(),
+            &format!("number-{n:04}-{}", "x".repeat(256)),
+        ));
+    }
+    let mut view = Surface::new(&state, true).unwrap();
+    let shown = paint(&mut view, &state, 80);
+    assert!(shown.contains("number-1599") && !shown.contains("number-0000"));
+    assert!(shown.contains("recent replies"));
+    assert!(shown.len() < 100 * 1024);
+    state.transcript_epoch += 1;
+    assert!(!paint(&mut view, &state, 100).contains("number-"));
+    state
+        .transcript
+        .push(answer(Uuid::new_v4(), "never expose on error"));
+    let mut out = Vec::new();
+    view.paint(&mut out, &state, true, Size::new(80, 30), || None)
+        .unwrap();
+    let protected = String::from_utf8(out).unwrap();
+    assert!(protected.contains("Reply kept private") && !protected.contains("never expose"));
+    state
+        .transcript
+        .push(answer(Uuid::new_v4(), &"overflow".repeat(10000)));
+    assert!(!paint(&mut view, &state, 80).contains("overflow"));
+}
+
+#[test]
+fn empty_after_backspace_stays_in_the_editor_until_submit_cancel_or_f12() {
+    for finish in [KeyCode::Enter, KeyCode::Esc, KeyCode::F(12)] {
+        let mut state = demo();
+        let mut view = Surface::new(&state, true).unwrap();
+        let size = Size::new(80, 25);
+        let now = std::time::Instant::now();
+        for code in [KeyCode::Char('a'), KeyCode::Backspace, KeyCode::Backspace] {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            assert!(!view.toggle(&mut state, &Event::Key(key)));
+            state.handle_key(key, now);
+            assert!(!view.eligible(&state, size));
+        }
+        assert!(state.composer.is_empty());
+        let key = KeyEvent::new(finish, KeyModifiers::NONE);
+        if !view.toggle(&mut state, &Event::Key(key)) {
+            state.handle_key(key, now);
+        }
+        assert!(view.eligible(&state, size));
+    }
+}
+
+#[test]
+fn streaming_footer_tracks_the_latest_safe_columns_on_a_narrow_screen() {
+    let mut state = demo();
+    let mut view = Surface::new(&state, true).unwrap();
+    let id = Uuid::new_v4();
+    state.busy = true;
+    state.stream_assistant = Some(id);
+    state.transcript.push(answer(
+        id,
+        &format!("older {} latest text held back", "界".repeat(50)),
+    ));
+    for cols in [40, 64, 42] {
+        let frame = paint(&mut view, &state, cols);
+        assert!(frame.contains("latest text") && !frame.contains("older"));
+        assert!(frame.contains("界"));
+    }
+}

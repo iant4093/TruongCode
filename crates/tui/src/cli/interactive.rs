@@ -53,6 +53,15 @@ pub struct MiniArgs {
     /// Hide prior messages without changing the model's conversation.
     #[arg(long)]
     pub no_replay: bool,
+    /// Keep assistant replies from this chat in the terminal's scrollback.
+    ///
+    /// Terminal history can outlive the app and replies can contain sensitive
+    /// information. Only the starting chat uses this
+    /// view. Prompts and tool contents stay in the compact full-screen view.
+    /// Type to edit there, or press F12 to switch views. Small terminals
+    /// use full screen automatically. Combine with --no-replay for new replies only.
+    #[arg(long)]
+    pub scrollback: bool,
     /// Maximum number of recent messages to display when replaying.
     #[arg(long, default_value = "200", value_name = "N")]
     pub replay_limit: std::num::NonZeroUsize,
@@ -84,12 +93,17 @@ pub(super) async fn launch_mini(args: MiniArgs) -> Result<i32, CliError> {
     } else {
         args.replay_limit.get()
     };
-    Box::pin(launch_with_layout(args.interactive, Some(limit), false)).await
+    Box::pin(launch_with_layout(
+        args.interactive,
+        Some((limit, args.scrollback)),
+        false,
+    ))
+    .await
 }
 
 async fn launch_with_layout(
     args: InteractiveArgs,
-    mini: Option<usize>,
+    mini: Option<(usize, bool)>,
     auto: bool,
 ) -> Result<i32, CliError> {
     let root = match args.directory {
@@ -118,7 +132,8 @@ async fn launch_with_layout(
     let mut options = TuiOptions::new(root)
         .with_paths(paths.clone())
         .with_mode(mode);
-    options.mini_replay = mini;
+    options.mini_replay = mini.map(|(limit, _)| limit);
+    options.mini_scrollback = mini.is_some_and(|(_, scrollback)| scrollback);
     options.auto_approve = auto;
     let runtime_options = options.runtime_options().with_repository(repository);
     tui::terminal::install_panic_hook();

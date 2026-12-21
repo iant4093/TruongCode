@@ -1,6 +1,7 @@
 //! A narrow, text-only view of recent chat activity. Never load media,
 //! reasoning, tools, system records or provider replay into a second window.
 
+pub(super) mod revision;
 use opencode_core::{MessagePart, Role};
 use serde::Serialize;
 use uuid::Uuid;
@@ -59,6 +60,8 @@ pub struct ChatWindowHistory {
     pub messages: Vec<ChatWindowMessage>,
     /// Older messages have been omitted.
     pub truncated: bool,
+    /// Native-only validity marker. Absent on read-only projections.
+    pub revision: Option<Uuid>,
 }
 
 impl ChatWindowHistory {
@@ -96,6 +99,27 @@ impl SqliteRepository {
         workspace: &str,
         created_at: i64,
     ) -> Result<Option<ChatWindowHistory>, StorageError> {
+        self.window_projection(id, workspace, created_at, false)
+    }
+
+    /// Read the same bounded history as a reader, marking this exact
+    /// transaction for revalidation before the user can submit a turn.
+    pub fn review_chat_window(
+        &self,
+        id: Uuid,
+        workspace: &str,
+        created_at: i64,
+    ) -> Result<Option<ChatWindowHistory>, StorageError> {
+        self.window_projection(id, workspace, created_at, true)
+    }
+
+    fn window_projection(
+        &self,
+        id: Uuid,
+        workspace: &str,
+        created_at: i64,
+        review: bool,
+    ) -> Result<Option<ChatWindowHistory>, StorageError> {
         let mut db = self.lock()?;
         let tx = db.transaction()?;
         let Some(session) = select_session(&tx, id)? else {
@@ -109,6 +133,11 @@ impl SqliteRepository {
             )?) {
             return Ok(None);
         }
+        let revision = if review {
+            revision::review(&tx, id)?
+        } else {
+            None
+        };
         let mut messages = Vec::new();
         let mut total = 0usize;
         let mut truncated = false;
@@ -179,6 +208,7 @@ impl SqliteRepository {
             session,
             messages,
             truncated,
+            revision,
         }))
     }
 }

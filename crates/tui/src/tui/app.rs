@@ -659,10 +659,20 @@ impl Host {
         let mut input = EventStream::new();
         let mut ticker = tokio::time::interval(TICK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Restoring Windows selection mode can disable ENABLE_WINDOW_INPUT
+        // and with it resize events. Poll only in idle Mini without capture.
+        let mut resize = tokio::time::interval(Duration::from_millis(500));
+        resize.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dirty = true;
         // enter_terminal enables capture on both Unix and Windows.
         let mut mouse_capture = true;
         let mut title_failed = false;
+        // Keep this binding outside Host. Project switches replace the
+        // host, but never inherit consent to retain another conversation.
+        let mut mini = super::mini::Surface::new(
+            &self.state,
+            self.options.mini_scrollback && super::terminal::inline::supported(),
+        );
         loop {
             if self.state.view.file_context && self.runtime.workspace_root == start_root {
                 if client.is_none() {
@@ -681,22 +691,41 @@ impl Host {
                         "Could not update this terminal's title.",
                     );
                 }
-                if mouse_capture != self.state.view.mouse_capture {
-                    if super::terminal::set_mouse_capture(
-                        terminal.backend_mut(),
-                        self.state.view.mouse_capture,
-                    )
-                    .is_ok()
-                    {
-                        mouse_capture = self.state.view.mouse_capture;
-                    } else {
-                        self.state.view.mouse_capture = mouse_capture;
-                        self.state.push_notice(NoticeKind::Warning, "Could not change mouse capture in this terminal. Use PgUp and PgDn to scroll.");
+                let native = if let Some(surface) = &mut mini {
+                    surface.draw(
+                        terminal,
+                        &self.state,
+                        !self.state.busy && self.active_job.is_none(),
+                        &mut mouse_capture,
+                        || {
+                            let stored = self
+                                .secret_store
+                                .redaction_values(&self.runtime.workspace_root)
+                                .ok()?;
+                            super::editor::protected_values(&self.runtime.loaded, stored).ok()
+                        },
+                    )?
+                } else {
+                    false
+                };
+                if !native {
+                    if mouse_capture != self.state.view.mouse_capture {
+                        if super::terminal::set_mouse_capture(
+                            terminal.backend_mut(),
+                            self.state.view.mouse_capture,
+                        )
+                        .is_ok()
+                        {
+                            mouse_capture = self.state.view.mouse_capture;
+                        } else {
+                            self.state.view.mouse_capture = mouse_capture;
+                            self.state.push_notice(NoticeKind::Warning, "Could not change mouse capture in this terminal. Use PgUp and PgDn to scroll.");
+                        }
                     }
+                    terminal
+                        .draw(|frame| render::draw_interactive(frame, &mut self.state))
+                        .map_err(TuiError::Io)?;
                 }
-                terminal
-                    .draw(|frame| render::draw_interactive(frame, &mut self.state))
-                    .map_err(TuiError::Io)?;
                 dirty = false;
             }
             if self.quitting {
@@ -707,11 +736,18 @@ impl Host {
                 maybe_input = input.next() => {
                     match maybe_input {
                         Some(Ok(event)) => {
+                            if mini.as_mut().is_some_and(|surface| surface.toggle(&mut self.state, &event)) {
+                                dirty = true;
+                                continue;
+                            }
                             self.handle_terminal_event(event).await;
                             if let Some(action) = self.terminal_action.take() {
                                 // Keep Crossterm's poller away from the editor and
                                 // the parent shell while they own the input stream.
                                 drop(input);
+                                if let Some(surface) = &mut mini {
+                                    surface.fullscreen(terminal)?;
+                                }
                                 self.handoff(action, terminal)?;
                                 // The editor and job-control handoffs re-enter
                                 // the screen with Crossterm defaults.
@@ -762,6 +798,11 @@ impl Host {
                 }
                 incoming = Client::next(&mut client) => {
                     dirty = self.receive_editor_selection(incoming);
+                }
+                _ = resize.tick(), if cfg!(windows) && mini.is_some() && !self.state.busy && !mouse_capture => {
+                    if let Some(surface) = &mini {
+                        dirty = surface.resized(terminal.size()?);
+                    }
                 }
                 _ = ticker.tick(), if self.state.busy => {
                     // Without animations, refresh elapsed tool time about
