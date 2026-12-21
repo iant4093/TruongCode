@@ -410,3 +410,5 @@ async fn wait_for_text(host: &mut Host, text: &str) {
     .await
     .expect("received a partial SSE reply");
 }
+
+mod models;

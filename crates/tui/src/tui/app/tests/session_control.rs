@@ -3,7 +3,7 @@ use serde_json::json;
 
 const ON: &str = "terminal_session_control = true\n";
 
-async fn request(host: &mut Host) {
+pub(super) async fn request(host: &mut Host) {
     let message = tokio::time::timeout(Duration::from_secs(8), host.bg_rx.recv())
         .await
         .unwrap()
@@ -34,7 +34,7 @@ fn paint(host: &mut Host, width: u16, height: u16) -> String {
     super::fork_picker::draw(host, width, height)
 }
 
-async fn approve(host: &mut Host) {
+pub(super) async fn approve(host: &mut Host) {
     super::excerpt::approval(host).await;
     let view = paint(host, 130, 45);
     assert!(

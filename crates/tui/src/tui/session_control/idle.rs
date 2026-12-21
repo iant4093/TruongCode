@@ -30,12 +30,47 @@ impl PartialEq for Foreground {
 #[derive(PartialEq)]
 pub(super) struct Start {
     pub(super) stamp: Uuid,
+    binding: Binding,
+    created: bool,
+}
+
+#[derive(PartialEq)]
+pub(super) struct Binding {
     foreground: Foreground,
     credentials: Guard,
     origin_created_at: i64,
     directory: DirectoryId,
     generation: u64,
+    model: Arc<opencode_core::ModelSpec>,
     effort: Option<ReasoningEffort>,
+}
+
+impl Binding {
+    pub(super) fn capture(
+        host: &Host,
+        origin_created_at: i64,
+        path: &std::path::Path,
+        model: &opencode_core::ModelSpec,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<Self, ToolError> {
+        Ok(Self {
+            foreground: Foreground(Arc::downgrade(&host.checkout_owner)),
+            credentials: Guard::new(&host.runtime, &host.secret_store).map_err(|_| stale())?,
+            origin_created_at,
+            directory: directory_id(path).map_err(|_| stale())?,
+            generation: host.runtime.mcp.tool_generation(),
+            model: Arc::new(model.clone()),
+            effort,
+        })
+    }
+
+    pub(super) fn initial(self, stamp: Uuid) -> Start {
+        Start {
+            binding: self,
+            stamp,
+            created: true,
+        }
+    }
 }
 
 pub(super) fn review(
@@ -53,7 +88,9 @@ pub(super) fn review(
     if id == source.id
         || runtime.permission_engine.mode() != PermissionMode::Interactive
         || !settings_current(&runtime.loaded)
-        || !waiting && (!host.idle_tab_target(&row) || host.state.tabs.running.contains_key(&id))
+        || !host.navigable_tab(&row)
+        || !waiting
+            && (host.live_tabs.contains_key(&id) || host.state.tabs.running.contains_key(&id))
         || !host.state.tabs.find(id).is_some_and(|t| t.owns(&row))
         || host.state.followups.waiting(id)
         || runtime.model.retirement_notice().is_some()
@@ -75,6 +112,8 @@ pub(super) fn review(
     } else {
         host.new_tab_runtime(row.mode)
     }
+    .map_err(|_| stale())?
+    .select_tab_model(&row.model_id)
     .map_err(|_| stale())?;
     let model = &next.model;
     let effort = next.chat_effort(Some(&row), "build", model);
@@ -124,14 +163,28 @@ pub(super) fn review(
         description,
         dispatch: Dispatch::Idle(Start {
             stamp,
-            foreground: Foreground(Arc::downgrade(&host.checkout_owner)),
-            credentials: Guard::new(runtime, &host.secret_store).map_err(|_| stale())?,
-            origin_created_at: source.created_at,
-            directory: directory_id(&path).map_err(|_| stale())?,
-            generation: runtime.mcp.tool_generation(),
-            effort,
+            created: false,
+            binding: Binding::capture(host, source.created_at, &path, model, effort)?,
         }),
     })
+}
+
+pub(super) fn created_error(id: Uuid) -> ToolError {
+    ToolError::InvalidInput(format!("Created chat {id}, but could not confirm its first prompt. Check the chat before retrying."))
+}
+
+// Once the new row exists, even an early failure or task cancellation
+// must not tell the caller that the approved creation never took place.
+struct Receipt {
+    channel: Option<Reply>,
+    created: Option<Uuid>,
+}
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        if let Some(tx) = self.channel.take() {
+            let _ = tx.send(Err(self.created.map_or_else(stale, created_error)));
+        }
+    }
 }
 
 impl Start {
@@ -141,10 +194,11 @@ impl Start {
             || !peer.state.tab_idle()
             || peer.state.has_files()
             || peer.mcp_runner_stale()
-            || peer.runner_mcp_generation != self.generation
+            || peer.runner_mcp_generation != self.binding.generation
             || peer.runtime.permission_engine.mode() != PermissionMode::Interactive
-            || peer.runner.config().reasoning_effort != self.effort
-            || peer.runner.config().model != host.runtime.model
+            || peer.runner.config().reasoning_effort != self.binding.effort
+            || peer.runner.config().model != *self.binding.model
+            || peer.runtime.model != *self.binding.model
             || primary(&peer.runtime, row.id)? != *row
             || !peer
                 .runtime
@@ -177,8 +231,11 @@ impl Start {
             let _ = reply.send(Err(stale()));
             return;
         };
+        let reply = Receipt {
+            channel: Some(reply),
+            created: self.created.then_some(id),
+        };
         let Ok(mut peer) = self.open(host, &row) else {
-            let _ = reply.send(Err(stale()));
             return;
         };
         let payload = message(ctx.session_id, &text);
@@ -200,7 +257,7 @@ impl Start {
             let failed = || {
                 AgentError::Storage("The chat changed before delivery. No prompt was sent.".into())
             };
-            let (tx, loaded) = reply
+            let (mut receipt, loaded) = reply
                 .lock()
                 .map_err(|_| failed())?
                 .take()
@@ -216,16 +273,16 @@ impl Start {
                 crate::runtime::cd::current(&repo, id, &root, &root).map_err(|_| failed())?;
             if !loaded.config.terminal_session_control
                 || !settings_current(&loaded)
-                || credentials != self.credentials
+                || credentials != self.binding.credentials
                 || !credentials.safe(text)
-                || self.foreground.0.strong_count() == 0
+                || self.binding.foreground.0.strong_count() == 0
                 || !repo.unarchived_session_owners(&[source_id],false).is_ok_and(|owners| {
-                    matches!(owners.as_slice(), [(owner,path,created)] if *owner==source_id && path==&row.workspace_path && *created==self.origin_created_at)
+                    matches!(owners.as_slice(), [(owner,path,created)] if *owner==source_id && path==&row.workspace_path && *created==self.binding.origin_created_at)
                 })
-                || directory_id(&path).ok()!=Some(self.directory)
-                || mcp.tool_generation()!=self.generation
+                || directory_id(&path).ok()!=Some(self.binding.directory)
+                || mcp.tool_generation()!=self.binding.generation
                 || cancelled.is_cancelled()
-                || tx.is_closed()
+                || receipt.channel.as_ref().is_none_or(Reply::is_closed)
                 || !repo.append_reviewed_prompt(&row,self.stamp,prompt).map_err(|_|failed())? {
                 return Err(failed());
             }
@@ -236,9 +293,15 @@ impl Start {
                 workspace_path: row.workspace_path.clone(),
                 text: text.clone(),
             });
-            let _ = tx.send(Ok(ToolOutput::text(format!(
-                "Started a new turn in chat {id}."
-            ))));
+            if let Some(tx) = receipt.channel.take() {
+                let mut result = ToolOutput::text(if self.created {
+                    format!("Created chat {id} and started its initial turn.")
+                } else {
+                    format!("Started a new turn in chat {id}.")
+                });
+                result.metadata = json!({"session_id":id});
+                let _ = tx.send(Ok(result));
+            }
             Ok(())
         }));
         peer.start_turn(payload, source);

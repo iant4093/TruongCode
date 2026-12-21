@@ -854,6 +854,7 @@ impl Host {
                 };
                 if native {
                     self.state.prompt_images = None;
+                    self.state.tab_pointer.clear();
                     self.state.scrollbar_input = None;
                 } else {
                     if mouse_capture != self.state.view.mouse_capture {
@@ -904,6 +905,7 @@ impl Host {
                         Some(Ok(event)) => {
                             bell.input(&event);
                             if !mouse_capture && matches!(event, Event::Mouse(_)) {
+                                self.state.tab_pointer.clear();
                                 self.state.scrollbar_input = None;
                                 continue;
                             }
@@ -1011,6 +1013,7 @@ impl Host {
     async fn handle_terminal_event(&mut self, event: Event) -> bool {
         use crossterm::event::MouseEventKind;
         if !matches!(event, Event::Mouse(_)) {
+            self.state.tab_pointer.clear();
             self.state.scrollbar_input = None;
         }
         let clipboard = self.active_clipboard.is_some();
@@ -1120,6 +1123,20 @@ impl Host {
                     || self.terminal_action.is_some()
                     || self.state.session_id != Some(self.session_id)
                     || self.state.workspace_root != self.runtime.workspace_root;
+                if blocked || wheel || !self.state.tab_pointer_ready() {
+                    self.state.tab_pointer.clear();
+                } else if let Some(effects) = self.state.tab_mouse(mouse, || {
+                    let directory =
+                        crate::runtime::canonicalize_workspace(&self.runtime.loaded.paths.data_dir)
+                            .ok()?;
+                    workspace_host::directory_id(&directory).ok()
+                }) {
+                    self.state.scrollbar_input = None;
+                    for effect in effects {
+                        self.execute_effect(effect).await;
+                    }
+                    return true;
+                }
                 if self.state.pending_permission.is_some() {
                     if blocked || !self.state.view.mouse_capture || !wheel {
                         return false;
@@ -3849,6 +3866,7 @@ mod tests {
     mod sidebar;
     mod stats;
     mod tab_history;
+    mod tab_pointer;
     mod tabs;
     mod todos;
     mod usage;

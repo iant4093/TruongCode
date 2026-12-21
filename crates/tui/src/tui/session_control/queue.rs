@@ -87,7 +87,9 @@ pub(super) fn prepare(
         || peer.quitting
         || runner.is_cancelled()
         || runner.mode() != row.mode
-        || runner.config().model != host.runtime.model
+        || runner.config().model != peer.runtime.model
+        || runner.config().model.id != row.model_id
+        || host.runtime.loaded.catalog.model(&row.model_id) != Some(&peer.runtime.model)
         || runner.config().workspace_root != host.runtime.workspace_root
         || peer.runtime.loaded.config.permissions != host.runtime.loaded.config.permissions
         || !peer.runtime.loaded.config.terminal_session_control

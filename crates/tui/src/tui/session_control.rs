@@ -205,11 +205,12 @@ impl Tool for SessionTool {
 
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(self.name(),
-            "Only when the user asks, propose an action on a primary chat in this project. Create starts an empty chat. Optional fields are title, existing directory in this project, primary agent and model (catalog ID or provider/ID, optionally #variant or #default). Rename requires a title. Omit session_id for this chat, new chats and worktree actions. Prompt forwards text to another open tab without collecting its reply. It starts a new billed turn in an idle tab. In a running tab it steers immediately unless queue is true. Queue waits up to 90 seconds for that turn to finish successfully, then starts one new billed turn. Interrupt stops the reviewed tab's current turn, workers and active background commands. Both require its exact session_id. Use worktree_list for managed checkouts and worktree_create with a short name to create one at the current commit without startup scripts or switching chats. Use worktree_remove only on explicit request to remove a clean, unused checkout by name. Its branch and commits are kept. Move takes another idle, unopened primary session_id and managed worktree name. The chat and its children move together, leaving files in place and clearing local history and saved goals. Each action requires individual approval. Never include credentials.",
+            "Only when the user asks, propose an action on a primary chat in this project. Create starts an empty chat unless prompt is supplied for a new paid turn in a separate tab. Optional fields are title, initial prompt, existing directory in this project, primary agent and model (catalog ID or provider/ID, optionally #variant or #default). Rename requires a title. Omit session_id for this chat, new chats and worktree actions. Prompt forwards text to another open tab without collecting its reply. It starts a new billed turn in an idle tab. In a running tab it steers immediately unless queue is true. Queue waits up to 90 seconds for that turn to finish successfully, then starts one new billed turn. Interrupt stops the reviewed tab's current turn, workers and active background commands. Both require its exact session_id. Use worktree_list for managed checkouts and worktree_create with a short name to create one at the current commit without startup scripts or switching chats. Use worktree_remove only on explicit request to remove a clean, unused checkout by name. Its branch and commits are kept. Move takes another idle, unopened primary session_id and managed worktree name. The chat and its children move together, leaving files in place and clearing local history and saved goals. Each action requires individual approval. Never include credentials.",
             json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
                 "action":{"type":"string","enum":["create","rename","prompt","interrupt","worktree_list","worktree_create","worktree_remove","move"]},
                 "session_id":{"type":"string","format":"uuid"},
                 "title":{"type":"string","minLength":1,"maxLength":TITLE_LIMIT},
+                "prompt":{"type":"string","minLength":1,"maxLength":live::MAX_TEXT,"description":"Create only. Initial message for a new Build or Plan tab with an available model."},
                 "agent":{"type":"string","minLength":1,"maxLength":64,"description":"Create only. build, plan, explore or a configured primary agent."},
                 "directory":{"type":"string","minLength":1,"maxLength":1024,"description":"Create only. Existing workspace folder, defaults to the current folder."},
                 "model":{"type":"string","minLength":1,"maxLength":256},
@@ -227,7 +228,7 @@ impl Tool for SessionTool {
         ctx.ensure_writable()?;
         // Never echo free-form input (including an invalid session ID) into the transcript.
         let mut action: Action = serde_json::from_value(args).map_err(|_| ToolError::InvalidArguments(
-            "Invalid arguments: use an optional title, model, agent and directory for create, a short title for rename, session_id and text for prompt, session_id for interrupt, no arguments for worktree_list, a name for worktree_create or worktree_remove, or session_id and name for move.".into()))?;
+            "Invalid arguments: use an optional title, model, agent, directory and prompt for create, a short title for rename, session_id and text for prompt, session_id for interrupt, no arguments for worktree_list, a name for worktree_create or worktree_remove, or session_id and name for move.".into()))?;
         match action {
             Action::Create(ref mut input) => input.resolve(self, ctx).await?,
             Action::Move { session_id, name } => {
@@ -395,7 +396,7 @@ fn apply(host: &mut Host, ctx: &ToolContext, review: Review, reply: Reply) {
             return start.launch(host, ctx, review.action, review.target, reply)
         }
         Dispatch::Rename => rename(host, review.action, review.target),
-        Dispatch::Create(selection) => selection.save(host, ctx),
+        Dispatch::Create(selection) => return selection.apply(host, ctx, reply),
     };
     let _ = reply.send(result);
 }

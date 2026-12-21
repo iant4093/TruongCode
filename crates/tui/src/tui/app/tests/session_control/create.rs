@@ -172,3 +172,209 @@ async fn terminal_creation_rejects_unknown_agent_ambiguous_input_and_unsupported
         provider.shutdown();
     }
 }
+
+#[tokio::test]
+async fn first_prompt_opens_one_paid_background_plan_only_after_review() {
+    let (_f, provider, mut host) = propose(json!({
+        "action":"create","title":"New plan","agent":"plan","prompt":FORWARD
+    }))
+    .await;
+    let source = host.session_id;
+    let repo = host.runtime.repository.clone();
+    host.state.composer.set_text("reserved local draft");
+    excerpt::approval(&mut host).await;
+    let view = paint(&mut host, 135, 48);
+    for hint in [
+        "New plan",
+        "new Plan chat",
+        "paid turn",
+        "Your draft stays unsent",
+        "Forwarded from chat",
+        "/new\\n!echo literal request",
+        &source.to_string(),
+    ] {
+        assert!(view.contains(hint), "{hint}: {view}");
+    }
+    assert!(host.live_tabs.is_empty());
+    assert_eq!(repo.list_sessions().unwrap().len(), 1);
+    assert_eq!(provider.turn_requests().len(), 1);
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    request(&mut host).await;
+    assert_eq!(host.live_tabs.len(), 1);
+    let target = *host.live_tabs.keys().next().unwrap();
+    assert_eq!(host.session_id, source);
+    assert_eq!(host.state.mode, AgentMode::Build);
+    assert_eq!(host.live_tabs[&target].state.mode, AgentMode::Plan);
+    assert!(host.state.tabs.find(target).is_some());
+    assert!(host.state.tabs.visits.step(source, false).is_none());
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    super::super::live_turns::wait_for_tab(&mut host, target, false).await;
+    let turns = provider.turn_requests();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(
+        turns
+            .iter()
+            .filter(|r| r.contains("Forwarded from chat"))
+            .count(),
+        1
+    );
+    let receipt = turns
+        .iter()
+        .find(|r| r.contains("and started its initial turn"))
+        .unwrap();
+    assert!(receipt.contains(&target.to_string()));
+    assert!(!receipt.contains("literal request"));
+    assert!(turns.iter().all(|r| !r.contains("reserved local draft")));
+    let messages = repo.load_messages(target).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert!(
+        matches!(messages[0].parts.as_slice(),[MessagePart::Text{text}]
+        if text.contains(&source.to_string()) && text.ends_with(FORWARD))
+    );
+    assert_eq!(host.state.composer.text(), "reserved local draft");
+    host.drain_events();
+    host_key(&mut host, KeyCode::Tab, KeyModifiers::CONTROL).await;
+    assert_eq!(host.session_id, target);
+    assert_eq!(host.state.mode, AgentMode::Plan);
+    assert!(host.state.composer.is_empty());
+    assert_eq!(
+        host.state.tabs.visits.step(target, false).unwrap().0,
+        source
+    );
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn first_prompt_has_no_silent_fallback_or_implicit_local_command() {
+    for input in [
+        json!({"agent":"explore","prompt":"Inspect this"}),
+        json!({"model":"absent/test-cheap","prompt":"Run this"}),
+        json!({"prompt":"/CONNECT=unsaved"}),
+        json!({"prompt":"/btw keep this private"}),
+        json!({"prompt":"/goal never run"}),
+        json!({"prompt":"/secret NAME=hidden"}),
+        json!({"prompt":"protected tui-test-key"}),
+    ] {
+        let mut args = input;
+        args["action"] = json!("create");
+        let (_f, provider, mut host) = propose(args).await;
+        next_turn(&mut host).await;
+        host.drain_events();
+        assert!(host.state.pending_permission.is_none());
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+        assert!(host.live_tabs.is_empty());
+        assert_eq!(provider.turn_requests().len(), 2);
+        assert!(!provider.turn_requests()[1].contains("tui-test-key"));
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn first_prompt_denial_or_superseded_approval_creates_nothing() {
+    for change in ["deny", "grant", "credentials", "owner"] {
+        let (f, provider, mut host) = propose(json!({"action":"create","prompt":FORWARD})).await;
+        excerpt::approval(&mut host).await;
+        let _ = paint(&mut host, 135, 48);
+        match change {
+            "owner" => host.checkout_owner = Arc::new(()),
+            "grant" => f.write_global_config("terminal_session_control=false"),
+            "credentials" => f
+                .paths
+                .auth_store()
+                .save_api_key("anthropic", "changed-elsewhere")
+                .unwrap(),
+            _ => {}
+        }
+        host_key_plain(
+            &mut host,
+            if change == "deny" {
+                KeyCode::Esc
+            } else {
+                KeyCode::Char('y')
+            },
+        )
+        .await;
+        if change != "deny" {
+            request(&mut host).await;
+        }
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        assert_eq!(
+            host.runtime.repository.list_sessions().unwrap().len(),
+            1,
+            "{change}"
+        );
+        assert!(host.live_tabs.is_empty());
+        assert_eq!(provider.turn_requests().len(), 2);
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn concurrent_insert_keeps_the_created_row_but_revokes_first_prompt_and_its_charge() {
+    let (_f, provider, mut host) =
+        propose(json!({"action":"create","prompt":"Only into an empty chat"})).await;
+    approve(&mut host).await;
+    let id = *host.live_tabs.keys().next().unwrap();
+    let repo = host.runtime.repository.clone();
+    let other = Message::text(
+        id,
+        Role::User,
+        "intervening edit",
+        opencode_core::now_millis(),
+    );
+    repo.append_message(&other).unwrap();
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    super::super::live_turns::wait_for_tab(&mut host, id, false).await;
+    let after = repo.load_messages(id).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, other.id);
+    let requests = provider.turn_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].contains(&format!("Created chat {id}, but could not confirm")));
+    assert!(!requests[1].contains("intervening edit"));
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn requested_alternate_model_runs_only_in_the_reviewed_new_chat() {
+    let (_fixture, provider, mut host) =
+        propose(json!({"action":"create","model":"test-cheap","prompt":"Run this"})).await;
+    let source = host.session_id;
+    excerpt::approval(&mut host).await;
+    let view = paint(&mut host, 130, 48);
+    assert!(
+        view.contains("test-cheap") && view.contains("Run this") && view.contains("paid turn"),
+        "{view}"
+    );
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    request(&mut host).await;
+    let id = *host.live_tabs.keys().next().unwrap();
+    assert_eq!(host.live_tabs[&id].runner.config().model.id, "test-cheap");
+    assert_eq!(host.runtime.model.id, "test-model");
+    next_turn(&mut host).await;
+    super::super::live_turns::wait_for_tab(&mut host, id, false).await;
+    let requests = provider.turn_requests();
+    assert_eq!(requests.len(), 3);
+    let destination = requests
+        .iter()
+        .find(|body| body.contains("Forwarded from chat"))
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(destination).unwrap()["model"],
+        "test-cheap"
+    );
+    assert!(destination.contains("Run this") && destination.contains(&source.to_string()));
+    for request in requests
+        .iter()
+        .filter(|body| !body.contains("Forwarded from chat"))
+    {
+        assert_eq!(
+            serde_json::from_str::<Value>(request).unwrap()["model"],
+            "test-model"
+        );
+        assert!(!request.contains("Run this"));
+    }
+    assert_eq!(host.runtime.repository.load_messages(id).unwrap().len(), 2);
+    assert_eq!(host.session_id, source);
+    provider.shutdown();
+}

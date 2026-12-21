@@ -21,17 +21,14 @@ impl Host {
         let in_use = !self.live_tabs.is_empty();
         let result = match *effect {
             Effect::NewSession if self.active_job.is_some() => self.change_live_tab(None),
-            Effect::LoadSession(id)
-                if self.active_job.is_some() || self.live_tabs.contains_key(&id) =>
-            {
-                self.runtime
-                    .repository
-                    .get_session(id)
-                    .ok()
-                    .flatten()
-                    .ok_or(INVALID)
-                    .and_then(|row| self.change_live_tab(Some(&row)))
-            }
+            Effect::LoadSession(id) if self.active_job.is_some() || in_use => self
+                .runtime
+                .repository
+                .get_session(id)
+                .ok()
+                .flatten()
+                .ok_or(INVALID)
+                .and_then(|row| self.change_live_tab(Some(&row))),
             Effect::DeleteSession { id }
             | Effect::SetSessionArchived { id, .. }
             | Effect::RenameSession { id, .. }
@@ -109,10 +106,13 @@ impl Host {
     }
 
     fn primary_tab_target(&self, row: &SessionRecord) -> bool {
+        row.model_id == self.runtime.model.id && self.navigable_tab(row)
+    }
+
+    pub(super) fn navigable_tab(&self, row: &SessionRecord) -> bool {
         row.parent_id.is_none()
             && row.workspace_path == self.runtime.workspace_key
             && matches!(row.mode, AgentMode::Build | AgentMode::Plan)
-            && row.model_id == self.runtime.model.id
             && matches!(self.runtime.repository.get_session_agent(row.id), Ok(None))
     }
 
@@ -173,8 +173,18 @@ impl Host {
         &self,
         target: Option<&SessionRecord>,
     ) -> Result<Box<Self>, &'static str> {
-        let runtime = self.new_tab_runtime(target.map_or(self.state.mode, |row| row.mode))?;
-        let host = Host::open(runtime, self.options.clone(), target.cloned(), None)
+        let mode = target.map_or(self.state.mode, |row| row.mode);
+        let mut runtime = if self.active_job.is_some() {
+            self.new_tab_runtime(mode)?
+        } else {
+            self.replacement_tab_runtime(mode)?
+        };
+        let mut options = self.options.clone();
+        if let Some(row) = target.filter(|row| row.model_id != self.runtime.model.id) {
+            runtime = runtime.select_tab_model(&row.model_id)?;
+            options = options.with_model(row.model_id.clone());
+        }
+        let host = Host::open(runtime, options, target.cloned(), None)
             .map_err(|_| "Could not open a second chat. The original turn is still running.")?;
         Ok(Box::new(host))
     }
@@ -199,7 +209,7 @@ impl Host {
             if row.id == previous {
                 return Ok(());
             }
-            if !self.primary_tab_target(row)
+            if !self.navigable_tab(row)
                 || self
                     .state
                     .tabs
@@ -226,7 +236,7 @@ impl Host {
             let (_, row) = load_checked_tab(&repo, row, |_| Ok(()))?;
             (self.live_tabs.remove(&row.id).ok_or(INVALID)?, row)
         } else {
-            if !parking {
+            if !parking && (self.live_tabs.is_empty() || target.is_none()) {
                 return Err(INVALID);
             }
             let (next, row) = if let Some(saved) = target {

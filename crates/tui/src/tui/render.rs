@@ -69,6 +69,7 @@ mod settings;
 mod sidebar;
 mod stash;
 mod stats;
+pub(super) mod tab_strip;
 mod todos;
 mod workers;
 mod workspace_chats;
@@ -97,6 +98,9 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    if !state.tab_pointer_ready() {
+        state.tab_pointer.clear();
+    }
     if !state.accepts_scrollbar() {
         state.scrollbar_input = None;
     }
@@ -165,8 +169,8 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
     } else {
         area.width - 2
     });
-    if matches!(state.overlay, Overlay::Tabs { closed: true, .. }) {
-        let visible = state.tab_switch_ready() && closed_tabs_fit(area);
+    if matches!(state.overlay, Overlay::Tabs { .. }) {
+        let visible = state.tab_switch_ready() && tab_picker_fits(area);
         if let Overlay::Tabs {
             matches,
             selected,
@@ -374,6 +378,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
     }
     let (viewport, modals) = draw_frame(frame, state, true);
     state.bind_scrollbar(viewport.as_ref().and_then(|view| view.track));
+    state.tab_pointer.bind(modals.tabs);
     state.permission_view = modals.permission;
     if let Some(help) = modals.help {
         state.help_scroll = help;
@@ -397,6 +402,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    tabs: Option<tab_strip::Projection>,
     permission: Option<PermissionViewport>,
     help: Option<HelpScroll>,
 }
@@ -422,18 +428,14 @@ fn draw_frame(
         return (
             None,
             ModalLayout {
+                tabs: None,
                 permission: render_permission_modal(frame, area, modal, state, &theme),
                 help: None,
             },
         );
     }
     let status_height = 1u16.min(area.height);
-    let tabs_height = u16::from(
-        state.view.tabs_visible(state.tabs.open.len())
-            && state.mini_replay.is_none()
-            && area.height >= 12
-            && area.width >= 30,
-    );
+    let tabs_height = u16::from(tab_strip_visible(area, state));
     let footer_height = u16::from(area.height > status_height && show_footer(state));
     let remaining = area
         .height
@@ -475,15 +477,19 @@ fn draw_frame(
     } else {
         render_status(frame, status_area, state, &theme);
     }
-    if tabs_height > 0 {
-        render_tab_strip(frame, tabs_area, state, &theme);
-    }
+    let tabs = if tabs_height > 0 {
+        render_tab_strip(frame, tabs_area, state, &theme, interactive)
+    } else {
+        None
+    };
     let transcript_area = sidebar::draw(frame, transcript_area, state, &theme);
     let offset = render_transcript(frame, transcript_area, state, &theme);
     render_composer(frame, composer_area, state, &theme, images);
     render_footer(frame, footer_area, state, &theme);
     render_completion_popups(frame, area, composer_area, state, &theme);
-    (offset, render_modal_overlays(frame, area, state, &theme))
+    let mut modals = render_modal_overlays(frame, area, state, &theme);
+    modals.tabs = tabs;
+    (offset, modals)
 }
 
 // ---------------------------------------------------------------------------
@@ -2047,6 +2053,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 add_key_hint(&mut spans, "Ctrl+L", "open tabs", theme);
             } else {
                 add_key_hint(&mut spans, "Enter", "switch", theme);
+                add_key_hint(&mut spans, "Shift+←/→", "move", theme);
                 add_key_hint(&mut spans, "Del", "close tab", theme);
                 add_key_hint(&mut spans, "Ctrl+L", "closed tabs", theme);
             }
@@ -2779,6 +2786,7 @@ fn render_modal_overlays(
         render_question_modal(frame, area, modal, theme);
     }
     ModalLayout {
+        tabs: None,
         permission: permission
             .filter(|_| state.pending_secret.is_none() && state.pending_question.is_none()),
         help,
@@ -3518,10 +3526,28 @@ fn render_view(frame: &mut Frame, area: Rect, state: &AppState, selected: usize,
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_tab_strip(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+fn tab_strip_visible(area: Rect, state: &AppState) -> bool {
+    state.view.tabs_visible(state.tabs.open.len())
+        && state.mini_replay.is_none()
+        && area.height >= 12
+        && area.width >= 30
+}
+
+fn render_tab_strip(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    interactive: bool,
+) -> Option<tab_strip::Projection> {
     let tabs = &state.tabs.open;
-    let Some(active) = tabs.iter().position(|tab| Some(tab.id) == state.session_id) else {
-        return;
+    let active = tabs
+        .iter()
+        .position(|tab| Some(tab.id) == state.session_id)?;
+    let mut map = if interactive {
+        tab_strip::Projection::new(area, state)
+    } else {
+        None
     };
     let width = usize::from(area.width);
     let cap = (width / 22).max(1);
@@ -3537,6 +3563,7 @@ fn render_tab_strip(frame: &mut Frame, area: Rect, state: &AppState, theme: &The
     if start > 0 {
         line.push(Span::styled(format!("‹{start} "), theme.muted_style()));
     }
+    let mut column = line.iter().map(Span::width).sum::<usize>();
     for (offset, tab) in tabs.iter().skip(start).take(count).enumerate() {
         let index = start + offset;
         let selected = index == active;
@@ -3562,13 +3589,23 @@ fn render_tab_strip(frame: &mut Frame, area: Rect, state: &AppState, theme: &The
         let title = format!(" {}{draft}{unread} {worker}{}", index + 1, tab.title);
         let clipped = truncate_display(&title, slot.saturating_sub(1));
         let pad = slot.saturating_sub(Span::raw(&clipped).width());
-        line.push(Span::styled(format!("{clipped}{}", " ".repeat(pad)), style));
+        let label = format!("{clipped}{}", " ".repeat(pad));
+        let cells = Span::raw(&label).width();
+        if let Some(map) = &mut map {
+            map.add(index, tab.identity(), column, cells);
+            if state.tab_pointer.highlighted(tab.id) {
+                style = style.fg(theme.accent).add_modifier(Modifier::UNDERLINED);
+            }
+        }
+        column += cells;
+        line.push(Span::styled(label, style));
     }
     let remaining = tabs.len().saturating_sub(start + count);
     if remaining > 0 {
         line.push(Span::styled(format!(" {remaining}›"), theme.muted_style()));
     }
     frame.render_widget(Paragraph::new(Line::from(line)), area);
+    map
 }
 
 fn queue_geometry(area: Rect, matches: usize) -> (Rect, usize, usize) {
@@ -3748,7 +3785,7 @@ fn render_lineage(frame: &mut Frame, area: Rect, menu: &super::lineage::Picker, 
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn closed_tabs_fit(area: Rect) -> bool {
+fn tab_picker_fits(area: Rect) -> bool {
     area.width >= 38 && area.height >= 8
 }
 
@@ -3776,10 +3813,24 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         if closed {
             format!("Recently closed tabs · {}", state.tabs.closed().count())
         } else {
-            format!(
+            let mut title = format!(
                 "Open tabs · {} · {unread_count} unread",
                 state.tabs.open.len()
-            )
+            );
+            if state.view.mouse_capture && tab_strip_visible(area, state) {
+                let available = usize::from(rect.width.saturating_sub(5));
+                for hint in [
+                    " · Drag to move",
+                    " · Middle-click closes",
+                    " · Right-click picks",
+                ] {
+                    if title.chars().count() + hint.chars().count() > available {
+                        break;
+                    }
+                    title.push_str(hint);
+                }
+            }
+            title
         },
         theme.accent,
         theme,
@@ -3787,7 +3838,7 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
-    if closed && !closed_tabs_fit(area) {
+    if closed && !tab_picker_fits(area) {
         frame.render_widget(Paragraph::new("Resize to reopen a tab"), inner);
         return;
     }
@@ -3861,9 +3912,9 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     let hint = if closed {
         "Enter reopens · Ctrl+L open tabs"
     } else if state.tabs.recently_closed().is_some() {
-        "Ctrl+L closed tabs · Ctrl+R reopen last"
+        "Shift+←/→ move · Ctrl+L closed tabs · Ctrl+R reopen last"
     } else {
-        "Closing a tab keeps the chat and unsent input"
+        "Shift+←/→ move · Closing a tab keeps the chat and unsent input"
     };
     lines.push(Line::styled(
         truncate_display(hint, width),

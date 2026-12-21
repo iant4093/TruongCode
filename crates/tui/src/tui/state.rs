@@ -144,13 +144,30 @@ pub enum TerminalAction {
 /// Navigation across currently open sessions in this workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TabAction {
-    Browse { query: String, focus: Option<Uuid> },
-    Closed { query: String, focus: Option<Uuid> },
+    Browse {
+        query: String,
+        focus: Option<Uuid>,
+    },
+    Closed {
+        query: String,
+        focus: Option<Uuid>,
+    },
     Restore(Uuid),
-    History { forward: bool },
+    Inspect(Uuid),
+    Move {
+        id: Uuid,
+        anchor: Uuid,
+        query: Option<String>,
+    },
+    History {
+        forward: bool,
+    },
     Select(Uuid),
     Slot(usize),
-    Cycle { reverse: bool, unread: bool },
+    Cycle {
+        reverse: bool,
+        unread: bool,
+    },
     Close(Uuid),
     Reopen,
 }
@@ -1464,6 +1481,7 @@ pub struct AppState {
     pub(super) wheel: super::display::Wheel,
     /// Coordinate mapping for the last unobscured interactive frame.
     pub(super) scrollbar_input: Option<scrollbar::Pointer>,
+    pub(super) tab_pointer: super::render::tab_strip::Pointer,
     /// Per-entry overrides belong to this replay only, never to settings.
     pub(super) folded_summaries: HashMap<usize, bool>,
     /// Slash-command palette (built-ins + loaded custom commands).
@@ -1659,6 +1677,7 @@ impl AppState {
             colors: Default::default(),
             wheel: Default::default(),
             scrollbar_input: None,
+            tab_pointer: Default::default(),
             folded_summaries: HashMap::new(),
             commands: tui_builtin_commands(),
             agents: Vec::new(),
@@ -1915,6 +1934,7 @@ impl AppState {
         self.active_agent = None;
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         self.scrollbar_input = None;
+        self.tab_pointer.clear();
         self.transcript.clear();
         self.restored_rows.clear();
         self.mini_turn = None;
@@ -3645,6 +3665,7 @@ impl AppState {
 
     fn interrupt_review(&mut self) {
         self.scrollbar_input = None;
+        self.tab_pointer.clear();
         self.variant_request = None;
         self.interrupt_queue();
         self.model_menu.invalidate();

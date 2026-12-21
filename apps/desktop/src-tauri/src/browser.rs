@@ -86,6 +86,9 @@ use crate::browser_downloads::{
 };
 use crate::browser_har::{har_json, write_har_file};
 
+mod target;
+pub(crate) use target::BrowserTarget;
+
 /// Tauri event carrying every [`BrowserState`] change (tabs + active page) to
 /// the main webview. Deduplicated: identical consecutive states emit once.
 pub const BROWSER_STATE_EVENT: &str = "browser-state";
@@ -747,20 +750,31 @@ impl BrowserInner {
         }
     }
 
+    fn target_tab(&self, tab_id: Option<&str>) -> Option<&BrowserTab> {
+        match tab_id {
+            Some(id) => self.tabs.iter().find(|tab| tab.id == id),
+            None => self.active_tab(),
+        }
+    }
+
     /// Snapshot for frontend/tool consumption: active tab projection + tab list.
     fn snapshot(&self) -> BrowserState {
-        let active = self.tabs.get(self.active);
+        self.snapshot_for(None)
+    }
+
+    fn snapshot_for(&self, tab_id: Option<&str>) -> BrowserState {
+        let target = self.target_tab(tab_id);
         BrowserState {
-            page_open: active.map(|tab| tab.state.page_open).unwrap_or(false),
-            url: active.map(|tab| tab.state.url.clone()).unwrap_or_default(),
-            title: active
+            page_open: target.map(|tab| tab.state.page_open).unwrap_or(false),
+            url: target.map(|tab| tab.state.url.clone()).unwrap_or_default(),
+            title: target
                 .map(|tab| tab.state.title.clone())
                 .unwrap_or_default(),
-            loading: active.map(|tab| tab.state.loading).unwrap_or(false),
-            can_go_back: active.map(|tab| tab.state.can_go_back).unwrap_or(false),
-            can_go_forward: active.map(|tab| tab.state.can_go_forward).unwrap_or(false),
-            error: active.and_then(|tab| tab.state.error.clone()),
-            zoom: active.map(|tab| tab.state.zoom).unwrap_or(1.0),
+            loading: target.map(|tab| tab.state.loading).unwrap_or(false),
+            can_go_back: target.map(|tab| tab.state.can_go_back).unwrap_or(false),
+            can_go_forward: target.map(|tab| tab.state.can_go_forward).unwrap_or(false),
+            error: target.and_then(|tab| tab.state.error.clone()),
+            zoom: target.map(|tab| tab.state.zoom).unwrap_or(1.0),
             tabs: self
                 .tabs
                 .iter()
@@ -775,7 +789,7 @@ impl BrowserInner {
                     zoom: tab.state.zoom,
                 })
                 .collect(),
-            active_tab_id: active.map(|tab| tab.id.clone()),
+            active_tab_id: self.active_tab().map(|tab| tab.id.clone()),
         }
     }
 }
@@ -1137,22 +1151,7 @@ impl BrowserManager {
     /// tab when omitted). `tabs`/`active_tab_id` still describe the real
     /// active tab. Used by tools that target an explicit tab.
     pub fn state_of(&self, tab_id: Option<&str>) -> BrowserState {
-        let inner = lock_inner(&self.inner);
-        let mut state = inner.snapshot();
-        if let Some(target) = tab_id {
-            if let Some(index) = inner.tab_index(target) {
-                let tab = &inner.tabs[index];
-                state.page_open = tab.state.page_open;
-                state.url = tab.state.url.clone();
-                state.title = tab.state.title.clone();
-                state.loading = tab.state.loading;
-                state.can_go_back = tab.state.can_go_back;
-                state.can_go_forward = tab.state.can_go_forward;
-                state.error = tab.state.error.clone();
-                state.zoom = tab.state.zoom;
-            }
-        }
-        state
+        lock_inner(&self.inner).snapshot_for(tab_id)
     }
 
     /// T95: newest-first managed download history (manager-level: survives tab
@@ -1322,6 +1321,11 @@ impl BrowserManager {
     ///   rolls the fresh tab back so a failed open changes nothing.
     /// * At [`MAX_BROWSER_TABS`] returns [`TOO_MANY_TABS_ERROR`].
     pub fn open_tab(&self, url: Option<&str>) -> Result<BrowserState, String> {
+        self.open_tab_id(url)?;
+        Ok(self.state())
+    }
+
+    fn open_tab_id(&self, url: Option<&str>) -> Result<String, String> {
         let parsed = match url.map(str::trim).filter(|raw| !raw.is_empty()) {
             Some(raw) => Some(validate_browser_url(raw).map_err(|error| error.to_string())?),
             None => None,
@@ -1331,46 +1335,51 @@ impl BrowserManager {
             if inner.tabs.len() >= MAX_BROWSER_TABS {
                 return Err(TOO_MANY_TABS_ERROR.to_owned());
             }
-            let previous_active = inner.active;
+            let previous_active = inner.active_tab().map(|tab| tab.id.clone());
             let id = inner.new_tab();
             inner.active = inner.tabs.len() - 1;
             (id, previous_active)
         };
         if let Some(url) = parsed {
             let url_string = url.as_str().to_owned();
-            let index = {
-                let inner = lock_inner(&self.inner);
-                inner.tab_index(&tab_id)
-            };
-            let result = match index {
-                Some(index) => self.navigate_index(index, url, url_string),
-                None => Err("The browser tab was closed.".to_owned()),
-            };
-            if let Err(error) = result {
-                // Roll the fresh tab back so a failed open changes nothing.
-                let removed = {
-                    let mut inner = lock_inner(&self.inner);
-                    let removed = inner
-                        .tab_index(&tab_id)
-                        .map(|index| inner.tabs.remove(index));
-                    if inner.tabs.is_empty() {
-                        inner.active = 0;
-                    } else {
-                        inner.active = previous_active.min(inner.tabs.len() - 1);
-                    }
-                    removed.and_then(|mut tab| tab.webview.take())
-                };
-                if let Some(webview) = removed {
-                    let _ = webview.close();
-                }
-                self.sync_webviews();
-                self.publish();
+            if let Err(error) = self.navigate_tab(&tab_id, url, url_string, None) {
+                self.rollback_open(&tab_id, previous_active.as_deref());
                 return Err(error);
             }
         }
         self.sync_webviews();
         self.publish();
-        Ok(self.state())
+        Ok(tab_id)
+    }
+
+    /// Only remove the tab this operation created. Another open, focus or
+    /// close can finish while a native child is being constructed.
+    fn rollback_open(&self, tab_id: &str, previous: Option<&str>) {
+        let removed = {
+            let mut inner = lock_inner(&self.inner);
+            let Some(index) = inner.tab_index(tab_id) else {
+                return;
+            };
+            if inner.tabs[index].webview.is_some() {
+                return;
+            }
+            let keep = if inner.active == index {
+                previous.map(str::to_owned)
+            } else {
+                inner.active_tab().map(|tab| tab.id.clone())
+            };
+            let removed = inner.tabs.remove(index);
+            inner.active = keep
+                .as_deref()
+                .and_then(|id| inner.tab_index(id))
+                .unwrap_or_else(|| index.min(inner.tabs.len().saturating_sub(1)));
+            removed.webview
+        };
+        if let Some(webview) = removed {
+            let _ = webview.close();
+        }
+        self.sync_webviews();
+        self.publish();
     }
 
     /// Make `tab_id` the active tab: hide the previous tab's webview, show the
@@ -1654,45 +1663,42 @@ impl BrowserManager {
     /// tabs exist) after validating the URL. Validation happens before any side
     /// effect. On a tab without a webview this creates the child webview.
     pub fn navigate_in(&self, tab_id: Option<&str>, raw: &str) -> Result<BrowserState, String> {
+        self.navigate_bound(tab_id, raw, None)?;
+        Ok(self.state())
+    }
+
+    fn navigate_bound(
+        &self,
+        tab_id: Option<&str>,
+        raw: &str,
+        expected: Option<&BrowserTarget>,
+    ) -> Result<String, String> {
         let url = validate_browser_url(raw).map_err(|error| error.to_string())?;
         let url_string = url.as_str().to_owned();
-        let (index, created) = {
+        let (id, created) = {
             let mut inner = lock_inner(&self.inner);
+            if let Some(expected) = expected {
+                expected.verify(&inner, true)?;
+            }
             match tab_id {
-                Some(id) => match inner.tab_index(id) {
-                    Some(index) => (index, false),
-                    None => return Err(UNKNOWN_TAB_ERROR.to_owned()),
-                },
-                None => {
-                    if inner.tabs.is_empty() {
-                        let _ = inner.new_tab();
+                Some(id) => (id.to_owned(), false),
+                None => match inner.active_tab() {
+                    Some(tab) => (tab.id.clone(), false),
+                    None => {
+                        let id = inner.new_tab();
                         inner.active = 0;
-                        (0, true)
-                    } else {
-                        (inner.active, false)
+                        (id, true)
                     }
-                }
+                },
             }
         };
-        match self.navigate_index(index, url, url_string) {
-            Ok(state) => Ok(state),
-            Err(error) => {
-                if created {
-                    let removed = {
-                        let mut inner = lock_inner(&self.inner);
-                        let removed = inner.tabs.pop();
-                        inner.active = 0;
-                        removed.and_then(|mut tab| tab.webview.take())
-                    };
-                    if let Some(webview) = removed {
-                        let _ = webview.close();
-                    }
-                    self.sync_webviews();
-                    self.publish();
-                }
-                Err(error)
+        if let Err(error) = self.navigate_tab(&id, url, url_string, expected.filter(|_| !created)) {
+            if created {
+                self.rollback_open(&id, None);
             }
+            return Err(error);
         }
+        Ok(id)
     }
 
     /// Navigate the active tab (creating a blank tab first when none exist).
@@ -1700,38 +1706,35 @@ impl BrowserManager {
         self.navigate_in(None, raw)
     }
 
-    fn navigate_index(
+    fn navigate_tab(
         &self,
-        index: usize,
+        tab_id: &str,
         url: Url,
         url_string: String,
+        expected: Option<&BrowserTarget>,
     ) -> Result<BrowserState, String> {
-        let tab_id = {
-            let inner = lock_inner(&self.inner);
-            inner.tabs.get(index).map(|tab| tab.id.clone())
-        }
-        .ok_or_else(|| UNKNOWN_TAB_ERROR.to_owned())?;
-
         // Existing page: record history, update this tab's state synchronously,
         // then ask the platform webview to load the URL.
         let existing = {
             let mut inner = lock_inner(&self.inner);
-            match inner.tabs.get_mut(index) {
-                Some(tab) if tab.id == tab_id => {
-                    if let Some(webview) = tab.webview.clone() {
-                        tab.history.record(&url_string);
-                        tab.state.url = url_string.clone();
-                        tab.state.title.clear();
-                        tab.state.loading = true;
-                        tab.state.error = None;
-                        tab.sync_history_flags();
-                        tab.nav_generation = tab.nav_generation.wrapping_add(1);
-                        Some(webview)
-                    } else {
-                        None
-                    }
-                }
-                _ => return Err(UNKNOWN_TAB_ERROR.to_owned()),
+            if let Some(expected) = expected {
+                expected.verify(&inner, true)?;
+            }
+            let index = inner
+                .tab_index(tab_id)
+                .ok_or_else(|| UNKNOWN_TAB_ERROR.to_owned())?;
+            let tab = &mut inner.tabs[index];
+            if let Some(webview) = tab.webview.clone() {
+                tab.history.record(&url_string);
+                tab.state.url = url_string.clone();
+                tab.state.title.clear();
+                tab.state.loading = true;
+                tab.state.error = None;
+                tab.sync_history_flags();
+                tab.nav_generation = tab.nav_generation.wrapping_add(1);
+                Some(webview)
+            } else {
+                None
             }
         };
         if let Some(webview) = existing {
@@ -1746,7 +1749,7 @@ impl BrowserManager {
             if let Err(error) = webview.navigate(url) {
                 {
                     let mut inner = lock_inner(&self.inner);
-                    if let Some(index) = inner.tab_index(&tab_id) {
+                    if let Some(index) = inner.tab_index(tab_id) {
                         inner.tabs[index]
                             .set_error(format!("Could not navigate to the page: {error}"));
                     }
@@ -1758,7 +1761,7 @@ impl BrowserManager {
             return Ok(self.state());
         }
 
-        self.create_webview_for_tab(&tab_id, url, url_string)
+        self.create_webview_for_tab(tab_id, url, url_string, expected)
     }
 
     fn create_webview_for_tab(
@@ -1766,6 +1769,7 @@ impl BrowserManager {
         tab_id: &str,
         url: Url,
         url_string: String,
+        expected: Option<&BrowserTarget>,
     ) -> Result<BrowserState, String> {
         let Some(app) = self.app.clone() else {
             return Err(NO_WINDOW_ERROR.to_owned());
@@ -1781,6 +1785,9 @@ impl BrowserManager {
 
         let (label, bounds, already_exists) = {
             let mut inner = lock_inner(&self.inner);
+            if let Some(expected) = expected {
+                expected.verify(&inner, true)?;
+            }
             let Some(index) = inner.tab_index(tab_id) else {
                 return Err("The browser tab was closed.".to_owned());
             };
@@ -2034,6 +2041,7 @@ impl BrowserManager {
                 });
             };
             tab.state.url = target.clone();
+            tab.nav_generation = tab.nav_generation.wrapping_add(1);
             tab.state.error = None;
             tab.state.loading = true;
             tab.sync_history_flags();
@@ -2113,6 +2121,7 @@ impl BrowserManager {
             let index = resolve_page_index(&inner, tab_id)?;
             let tab = &mut inner.tabs[index];
             tab.state.loading = true;
+            tab.nav_generation = tab.nav_generation.wrapping_add(1);
             tab.state.error = None;
             tab.state.title.clear();
             let Some(webview) = tab.webview.clone() else {
@@ -2776,8 +2785,30 @@ impl BrowserManager {
         tab_id: Option<&str>,
         script: &str,
     ) -> Result<Value, BrowserToolError> {
+        self.eval_document(tab_id, None, script).await
+    }
+
+    pub(crate) async fn eval_reviewed(
+        &self,
+        target: &BrowserTarget,
+        script: &str,
+    ) -> Result<Value, BrowserToolError> {
+        self.eval_document(target.id(), Some(target), script).await
+    }
+
+    async fn eval_document(
+        &self,
+        tab_id: Option<&str>,
+        expected: Option<&BrowserTarget>,
+        script: &str,
+    ) -> Result<Value, BrowserToolError> {
         let webview = {
             let inner = lock_inner(&self.inner);
+            if let Some(expected) = expected {
+                expected
+                    .verify(&inner, false)
+                    .map_err(BrowserToolError::InvalidInput)?;
+            }
             match resolve_page_index(&inner, tab_id) {
                 Ok(index) => inner.tabs[index]
                     .webview
@@ -2829,17 +2860,26 @@ impl BrowserManager {
         tab_id: Option<&str>,
         query: &ConsoleQuery,
     ) -> Result<ConsoleDiagnostics, BrowserToolError> {
-        let resolved = self.tab_id_for(tab_id);
+        let target = self.review_target(tab_id);
+        self.confirm_target(&target, true)?;
+        self.console_diagnostics_reviewed(&target, query).await
+    }
+
+    pub(crate) async fn console_diagnostics_reviewed(
+        &self,
+        target: &BrowserTarget,
+        query: &ConsoleQuery,
+    ) -> Result<ConsoleDiagnostics, BrowserToolError> {
         let value = self
-            .eval_json_in(tab_id, &console_read_script(query))
+            .eval_reviewed(target, &console_read_script(query))
             .await?;
-        let mut result =
-            parse_console_diagnostics(&value, resolved.as_deref().unwrap_or_default(), query);
+        let mut result = parse_console_diagnostics(&value, target.id().unwrap_or_default(), query);
         if result.url.is_empty() {
-            let state = self.state_of(tab_id);
+            let state = self.tool_state(target.id())?;
             result.url = state.url;
             result.title = state.title;
         }
+        self.confirm_document(target)?;
         Ok(result)
     }
 
@@ -2850,17 +2890,26 @@ impl BrowserManager {
         tab_id: Option<&str>,
         query: &NetworkQuery,
     ) -> Result<NetworkDiagnostics, BrowserToolError> {
-        let resolved = self.tab_id_for(tab_id);
+        let target = self.review_target(tab_id);
+        self.confirm_target(&target, true)?;
+        self.network_diagnostics_reviewed(&target, query).await
+    }
+
+    pub(crate) async fn network_diagnostics_reviewed(
+        &self,
+        target: &BrowserTarget,
+        query: &NetworkQuery,
+    ) -> Result<NetworkDiagnostics, BrowserToolError> {
         let value = self
-            .eval_json_in(tab_id, &network_read_script(query))
+            .eval_reviewed(target, &network_read_script(query))
             .await?;
-        let mut result =
-            parse_network_diagnostics(&value, resolved.as_deref().unwrap_or_default(), query);
+        let mut result = parse_network_diagnostics(&value, target.id().unwrap_or_default(), query);
         if result.url.is_empty() {
-            let state = self.state_of(tab_id);
+            let state = self.tool_state(target.id())?;
             result.url = state.url;
             result.title = state.title;
         }
+        self.confirm_document(target)?;
         Ok(result)
     }
 
@@ -2895,20 +2944,34 @@ impl BrowserManager {
         self.tool_navigate_in(None, raw)
     }
 
+    pub(crate) fn tool_navigate_bound(
+        &self,
+        expected: &BrowserTarget,
+        raw: &str,
+    ) -> Result<String, BrowserToolError> {
+        self.tool_show_tab(self.navigate_bound(expected.id(), raw, Some(expected)))
+    }
+
+    fn tool_show_tab(&self, result: Result<String, String>) -> Result<String, BrowserToolError> {
+        match result {
+            Ok(id) => {
+                self.emit_show_panel();
+                Ok(id)
+            }
+            Err(error) if error == NO_WINDOW_ERROR => Err(BrowserToolError::Unavailable(error)),
+            Err(error) => Err(BrowserToolError::InvalidInput(error)),
+        }
+    }
+
+    pub(crate) fn tool_open_tab_id(&self, url: Option<&str>) -> Result<String, BrowserToolError> {
+        self.tool_show_tab(self.open_tab_id(url))
+    }
+
     /// Open a tab from the agent tool (validates the optional URL first) and
     /// show the Browser panel.
     pub fn tool_open_tab(&self, url: Option<&str>) -> Result<BrowserState, BrowserToolError> {
-        match self.open_tab(url) {
-            Ok(state) => {
-                self.emit_show_panel();
-                Ok(state)
-            }
-            Err(error) => Err(if error == NO_WINDOW_ERROR {
-                BrowserToolError::Unavailable(error)
-            } else {
-                BrowserToolError::InvalidInput(error)
-            }),
-        }
+        self.tool_open_tab_id(url)?;
+        Ok(self.state())
     }
 
     /// Focus a tab from the agent tool and show the Browser panel.
@@ -2934,24 +2997,19 @@ impl BrowserManager {
     pub async fn wait_for_idle_in(&self, tab_id: Option<&str>, timeout: Duration) -> BrowserState {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let (loading, state) = {
+            {
                 let inner = lock_inner(&self.inner);
-                let loading = match tab_id {
-                    Some(id) => inner
-                        .tab_index(id)
-                        .map(|index| inner.tabs[index].state.loading)
-                        .unwrap_or(false),
-                    None => inner
-                        .active_tab()
-                        .map(|tab| tab.state.loading)
-                        .unwrap_or(false),
-                };
-                (loading, inner.snapshot())
-            };
-            if !loading || tokio::time::Instant::now() >= deadline {
-                return state;
+                let loading = inner
+                    .target_tab(tab_id)
+                    .is_some_and(|tab| tab.state.loading);
+                if !loading || tokio::time::Instant::now() >= deadline {
+                    return inner.snapshot_for(tab_id);
+                }
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(50)),
+            )
+            .await;
         }
     }
 

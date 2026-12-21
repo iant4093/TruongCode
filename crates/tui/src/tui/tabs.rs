@@ -84,7 +84,22 @@ pub(super) struct Tab {
     seen: i64,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) struct Identity {
+    pub id: Uuid,
+    parent: Option<Uuid>,
+    created: i64,
+}
+
 impl Tab {
+    pub(super) fn identity(&self) -> Identity {
+        Identity {
+            id: self.id,
+            parent: self.parent,
+            created: self.created,
+        }
+    }
+
     fn from_record(record: &SessionRecord) -> Self {
         Self {
             id: record.id,
@@ -171,6 +186,16 @@ impl Tabs {
             .filter(|input| input.owner.owns(row))
     }
 
+    /// A new handoff is open in the background but has never been visited.
+    /// Do not consume a draft or change back/forward or recent ordering.
+    pub(super) fn register_handoff(&mut self, row: &SessionRecord) -> bool {
+        if self.find(row.id).is_some() || !self.accepts_chat(row) {
+            return false;
+        }
+        self.open.push(Tab::from_record(row));
+        true
+    }
+
     pub(super) fn seed_fork(&mut self, row: &SessionRecord, history: Vec<String>) {
         let mut composer = Composer::default();
         for prompt in history {
@@ -185,6 +210,19 @@ impl Tabs {
                 scroll_back: 0,
             },
         );
+    }
+
+    // Moving slots does not focus a chat or take ownership of its input.
+    pub(super) fn move_tab(&mut self, id: Uuid, anchor: Uuid) -> bool {
+        let index = |id| self.open.iter().position(|tab| tab.id == id);
+        let (Some(from), Some(to)) = (index(id), index(anchor)) else {
+            return false;
+        };
+        if from != to {
+            let tab = self.open.remove(from);
+            self.open.insert(to, tab);
+        }
+        true
     }
 
     pub(super) fn close(&mut self, id: Uuid) {

@@ -51,6 +51,8 @@ pub(super) fn message(source: Uuid, text: &str) -> String {
 
 pub(super) fn prompt_text(text: &str) -> bool {
     if crate::tui::goal::command(text)
+        || crate::tui::aside::command(text)
+        || crate::tui::credentials::reserved(text)
         || text.is_empty()
         || text.trim() != text
         || text.chars().count() > MAX_TEXT
@@ -252,6 +254,14 @@ mod tests {
     #[test]
     fn goal_commands_are_never_forwarded_to_running_or_idle_chats() {
         for line in ["/goal", "/GoAl resume", "/goal\nmultiline", "/goal clear"] {
+            assert!(!super::prompt_text(line));
+        }
+        for line in [
+            "/btw hidden",
+            "/BTW\nanother",
+            "/secret NAME=value",
+            "/Connect=raw",
+        ] {
             assert!(!super::prompt_text(line));
         }
         assert!(super::prompt_text("Explain /goal without starting it"));

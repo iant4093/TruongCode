@@ -52,7 +52,11 @@
 //! screenshots; those are listed in the README.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
+
+mod execution;
+use execution::{cancellable, poll_until};
 
 use async_trait::async_trait;
 use opencode_core::{PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
@@ -60,7 +64,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::browser::{
-    validate_browser_url, BrowserManager, BrowserState, BrowserToolError, MAX_BROWSER_TABS,
+    validate_browser_url, BrowserManager, BrowserState, BrowserTarget, BrowserToolError,
+    MAX_BROWSER_TABS,
 };
 use crate::browser_diag::{ConsoleDiagnostics, ConsoleQuery, NetworkDiagnostics, NetworkQuery};
 
@@ -182,15 +187,6 @@ const JS_FIND: &str = r#"(() => {
     if (count >= 500) break;
   }
   return JSON.stringify({ count: count, truncated: count >= 500, matches: matches, url: String(location.href) });
-})()"#;
-
-const JS_EVALUATE_WRAPPER: &str = r#"(() => {
-  try {
-    const value = (0, eval)(__SCRIPT__);
-    return JSON.stringify({ ok: true, value: value === undefined ? null : value });
-  } catch (error) {
-    return JSON.stringify({ ok: false, error: String((error && error.message) || error) });
-  }
 })()"#;
 
 /// Resolves `ref` (from a snapshot) or `selector` to a DOM element. Shared
@@ -635,8 +631,11 @@ fn target_detail(args: &TargetArgs) -> Result<String, ToolError> {
 
 /// Shared permission gate: parse → validate → `ctx.check_permission(Browser)`.
 async fn gate(ctx: &ToolContext, target: String) -> Result<(), ToolError> {
-    ctx.check_permission(PermissionAction::Browser, target)
-        .await
+    cancellable(ctx, ctx.check_permission(PermissionAction::Browser, target)).await??;
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    Ok(())
 }
 
 fn target_spec(reference: Option<&str>, selector: Option<&str>) -> Result<Value, ToolError> {
@@ -1241,12 +1240,21 @@ impl BrowserTool {
     ) -> Result<ToolOutput, ToolError> {
         // Optional `tab_id` accepted by every page tool (backward compatible;
         // omitted = the active tab). Tab tools take their own explicit ids.
-        let tab_id: Option<String> = args
-            .get("tab_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
+        let tab_id = match args.get("tab_id") {
+            None => None,
+            Some(value) => {
+                let id = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        ToolError::InvalidInput(
+                            "tab_id must be a nonempty string from browser_tabs_list.".to_owned(),
+                        )
+                    })?;
+                Some(id.to_owned())
+            }
+        };
         let tab_id = tab_id.as_deref();
         match op {
             BrowserOp::Navigate => self.navigate(args, tab_id, ctx).await,
@@ -1259,18 +1267,22 @@ impl BrowserTool {
                     BrowserOp::Forward => "forward",
                     _ => "reload",
                 };
-                gate(ctx, permission_target(op, "")).await?;
+                let target = self
+                    .authorize(ctx, permission_target(op, ""), tab_id, true)
+                    .await?;
+                let tab_id = target.id();
                 let result = match op {
                     BrowserOp::Back => self.bridge.back_in(tab_id),
                     BrowserOp::Forward => self.bridge.forward_in(tab_id),
                     _ => self.bridge.reload_in(tab_id),
                 };
                 result.map_err(|error| self.map_manager_error(error))?;
-                let _ = self
-                    .bridge
-                    .wait_for_idle_in(tab_id, DEFAULT_NAVIGATE_WAIT)
-                    .await;
-                let state = self.bridge.state_of(tab_id);
+                cancellable(
+                    ctx,
+                    self.bridge.wait_for_idle_in(tab_id, DEFAULT_NAVIGATE_WAIT),
+                )
+                .await?;
+                let state = self.bridge.tool_state(tab_id).map_err(tool_error)?;
                 Ok(ToolOutput::text(format!(
                     "Browser {label} done.\n{}{}",
                     page_notice_block(&state),
@@ -1280,18 +1292,14 @@ impl BrowserTool {
             BrowserOp::Snapshot => {
                 let _: serde_json::Map<String, Value> =
                     serde_json::from_value(args).map_err(invalid_args)?;
-                gate(ctx, permission_target(op, "")).await?;
-                self.require_page(tab_id)?;
-                let value = self
-                    .bridge
-                    .eval_json_in(tab_id, JS_SNAPSHOT)
-                    .await
+                let target = self
+                    .authorize(ctx, permission_target(op, ""), tab_id, true)
+                    .await?;
+                let value = cancellable(ctx, self.bridge.eval_reviewed(&target, JS_SNAPSHOT))
+                    .await?
                     .map_err(tool_error)?;
-                let resolved = self.bridge.tab_id_for(tab_id);
-                Ok(ToolOutput::text(format_snapshot(
-                    &value,
-                    resolved.as_deref(),
-                )))
+                self.bridge.confirm_document(&target).map_err(tool_error)?;
+                Ok(ToolOutput::text(format_snapshot(&value, target.id())))
             }
             BrowserOp::Screenshot => self.screenshot(args, tab_id, ctx).await,
             BrowserOp::Find => self.find(args, tab_id, ctx).await,
@@ -1369,12 +1377,15 @@ impl BrowserTool {
         )
         .map_err(ToolError::InvalidInput)?;
         // 2) Browser permission with a predictable per-mode target.
-        gate(ctx, mode.permission_target().to_owned()).await?;
-        self.require_page(tab_id)?;
-        self.settle_for_screenshot(tab_id).await?;
+        let target = self
+            .authorize(ctx, mode.permission_target().to_owned(), tab_id, true)
+            .await?;
+        let tab_id = target.id();
+        cancellable(ctx, self.settle_for_screenshot(tab_id)).await??;
+        self.bridge.confirm_document(&target).map_err(tool_error)?;
 
-        let state = self.bridge.state_of(tab_id);
-        let resolved = self.bridge.tab_id_for(tab_id);
+        let state = self.bridge.tool_state(tab_id).map_err(tool_error)?;
+        let resolved = tab_id;
 
         // 3) Capture per mode. Text below is untrusted page data only in the
         //    title/URL, which are clipped and prefixed with the notice.
@@ -1394,7 +1405,7 @@ impl BrowserTool {
             ScreenshotMode::FullPage => {
                 let raw = self
                     .bridge
-                    .eval_json_in(tab_id, JS_SCREENSHOT_METRICS)
+                    .eval_reviewed(&target, JS_SCREENSHOT_METRICS)
                     .await
                     .map_err(tool_error)?;
                 let metrics = ViewMetrics::parse(&raw).map_err(ToolError::InvalidInput)?;
@@ -1451,7 +1462,7 @@ impl BrowserTool {
                 let script = element_screenshot_script(selector.as_deref(), reference.as_deref())?;
                 let raw = self
                     .bridge
-                    .eval_json_in(tab_id, &script)
+                    .eval_reviewed(&target, &script)
                     .await
                     .map_err(tool_error)?;
                 let resolution = parse_element_resolution(&raw);
@@ -1469,6 +1480,7 @@ impl BrowserTool {
                     .map_err(ToolError::InvalidInput)?;
                 // Let the scrolled position paint before the clipped snapshot.
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                self.bridge.confirm_document(&target).map_err(tool_error)?;
                 let clip =
                     SnapshotClip::new(plan.clip.x, plan.clip.y, plan.clip.width, plan.clip.height);
                 let capture = self
@@ -1484,8 +1496,8 @@ impl BrowserTool {
                 // failed or timed out.
                 let _ = self
                     .bridge
-                    .eval_json_in(
-                        tab_id,
+                    .eval_reviewed(
+                        &target,
                         &crate::browser::scroll_restore_script(metrics.scroll_x, metrics.scroll_y),
                     )
                     .await;
@@ -1507,7 +1519,7 @@ impl BrowserTool {
             ScreenshotMode::Region(region) => {
                 let raw = self
                     .bridge
-                    .eval_json_in(tab_id, JS_SCREENSHOT_METRICS)
+                    .eval_reviewed(&target, JS_SCREENSHOT_METRICS)
                     .await
                     .map_err(tool_error)?;
                 let metrics = ViewMetrics::parse(&raw).map_err(ToolError::InvalidInput)?;
@@ -1540,6 +1552,7 @@ impl BrowserTool {
             }
         };
 
+        self.bridge.confirm_document(&target).map_err(tool_error)?;
         let title = if state.title.trim().is_empty() {
             "(untitled)".to_owned()
         } else {
@@ -1586,7 +1599,7 @@ impl BrowserTool {
         self.bridge
             .wait_for_idle_in(tab_id, std::time::Duration::from_millis(1_500))
             .await;
-        if self.bridge.state_of(tab_id).loading {
+        if self.bridge.tool_state(tab_id).map_err(tool_error)?.loading {
             return Err(ToolError::InvalidInput(
                 "The page is still loading. Wait for it to finish, then take the screenshot again."
                     .to_owned(),
@@ -1606,8 +1619,32 @@ impl BrowserTool {
         }
     }
 
-    fn require_page(&self, tab_id: Option<&str>) -> Result<(), ToolError> {
-        self.bridge.ensure_page(tab_id).map_err(tool_error)
+    /// Capture selection before consent without revealing page data or changing
+    /// the persistent rule target. Only the transient description names the tab.
+    async fn authorize(
+        &self,
+        ctx: &ToolContext,
+        action: String,
+        tab_id: Option<&str>,
+        require_page: bool,
+    ) -> Result<BrowserTarget, ToolError> {
+        let target = self.bridge.review_target(tab_id);
+        cancellable(
+            ctx,
+            ctx.check_permission_with_description(
+                PermissionAction::Browser,
+                action,
+                target.description(),
+            ),
+        )
+        .await??;
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        self.bridge
+            .confirm_target(&target, require_page)
+            .map_err(tool_error)?;
+        Ok(target)
     }
 
     async fn navigate(
@@ -1619,16 +1656,25 @@ impl BrowserTool {
         let args: NavigateArgs = serde_json::from_value(args).map_err(invalid_args)?;
         let url = validate_browser_url(&args.url)
             .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
-        gate(ctx, permission_target(BrowserOp::Navigate, url.as_str())).await?;
-        self.bridge
-            .tool_navigate_in(tab_id, url.as_str())
-            .map_err(tool_error)?;
-        let target_id = self.bridge.tab_id_for(tab_id).unwrap_or_default();
-        let _ = self
+        let target = self
+            .authorize(
+                ctx,
+                permission_target(BrowserOp::Navigate, url.as_str()),
+                tab_id,
+                false,
+            )
+            .await?;
+        let target_id = self
             .bridge
-            .wait_for_idle_in(tab_id, DEFAULT_NAVIGATE_WAIT)
-            .await;
-        let state = self.bridge.state_of(tab_id);
+            .tool_navigate_bound(&target, url.as_str())
+            .map_err(tool_error)?;
+        let tab_id = Some(target_id.as_str());
+        cancellable(
+            ctx,
+            self.bridge.wait_for_idle_in(tab_id, DEFAULT_NAVIGATE_WAIT),
+        )
+        .await?;
+        let state = self.bridge.tool_state(tab_id).map_err(tool_error)?;
         let mut out = format!("Navigated tab {target_id}.\n");
         out.push_str(&page_notice_block(&state));
         out.push_str(loading_note(&state));
@@ -1651,14 +1697,14 @@ impl BrowserTool {
                 "text must not be empty.".to_owned(),
             ));
         }
-        gate(ctx, permission_target(BrowserOp::Find, text)).await?;
-        self.require_page(tab_id)?;
+        let target = self
+            .authorize(ctx, permission_target(BrowserOp::Find, text), tab_id, true)
+            .await?;
         let script = JS_FIND.replace("__NEEDLE__", &js_string(text)?);
-        let value = self
-            .bridge
-            .eval_json_in(tab_id, &script)
-            .await
+        let value = cancellable(ctx, self.bridge.eval_reviewed(&target, &script))
+            .await?
             .map_err(tool_error)?;
+        self.bridge.confirm_document(&target).map_err(tool_error)?;
         Ok(ToolOutput::text(format_find(&value)))
     }
 
@@ -1680,14 +1726,15 @@ impl BrowserTool {
                 "script is too long (limit 20000 characters).".to_owned(),
             ));
         }
-        gate(ctx, permission_target(BrowserOp::Evaluate, script)).await?;
-        self.require_page(tab_id)?;
-        let wrapped = JS_EVALUATE_WRAPPER.replace("__SCRIPT__", &js_string(script)?);
-        let value = self
-            .bridge
-            .eval_json_in(tab_id, &wrapped)
-            .await
-            .map_err(tool_error)?;
+        let target = self
+            .authorize(
+                ctx,
+                permission_target(BrowserOp::Evaluate, script),
+                tab_id,
+                true,
+            )
+            .await?;
+        let value = execution::evaluate(ctx, &self.bridge, &target, script).await?;
         Ok(ToolOutput::text(format_evaluate(&value)?))
     }
 
@@ -1713,38 +1760,37 @@ impl BrowserTool {
             (None, Some(ms)) => format!("{ms}ms"),
             _ => unreachable!(),
         };
-        gate(ctx, permission_target(BrowserOp::Wait, &detail)).await?;
-        self.require_page(tab_id)?;
+        let target = self
+            .authorize(
+                ctx,
+                permission_target(BrowserOp::Wait, &detail),
+                tab_id,
+                true,
+            )
+            .await?;
+        let tab_id = target.id();
         let started = Instant::now();
         if let Some(text) = text {
             let timeout =
                 Duration::from_millis(args.timeout_ms.unwrap_or(5000).clamp(100, MAX_WAIT_MS));
             let needle = js_string(text)?;
             let poll = JS_WAIT_TEXT.replace("__NEEDLE__", &needle);
-            let mut found = false;
-            while started.elapsed() < timeout {
-                if ctx.cancel.is_cancelled() {
-                    return Err(ToolError::Cancelled);
+            let found = poll_until(ctx, timeout, Duration::from_millis(120), || async {
+                let value = self
+                    .bridge
+                    .eval_json_in(tab_id, &poll)
+                    .await
+                    .map_err(tool_error)?;
+                match value.get("found").and_then(Value::as_bool) {
+                    Some(found) => Ok(found.then_some(())),
+                    None => Err(ToolError::Other(
+                        "The page did not return a text match result.".to_owned(),
+                    )),
                 }
-                match self.bridge.eval_json_in(tab_id, &poll).await {
-                    Ok(value) => {
-                        found = value.get("found").and_then(Value::as_bool).unwrap_or(false);
-                        if found {
-                            break;
-                        }
-                    }
-                    Err(BrowserToolError::NoPage) => {
-                        return Err(tool_error(BrowserToolError::NoPage))
-                    }
-                    Err(_) => {}
-                }
-                tokio::time::sleep(Duration::from_millis(120)).await;
-            }
-            let _ = self
-                .bridge
-                .wait_for_idle_in(tab_id, Duration::from_millis(250))
-                .await;
-            let state = self.bridge.state_of(tab_id);
+            })
+            .await?
+            .is_some();
+            let state = self.bridge.tool_state(tab_id).map_err(tool_error)?;
             let elapsed = started.elapsed().as_millis();
             let outcome = if found {
                 format!("Found {:?} on the page after {elapsed} ms.", clip(text, 80))
@@ -1760,19 +1806,8 @@ impl BrowserTool {
             )));
         }
         let ms = args.ms.unwrap_or(500).min(MAX_WAIT_MS);
-        let deadline = started + Duration::from_millis(ms);
-        while Instant::now() < deadline {
-            if ctx.cancel.is_cancelled() {
-                return Err(ToolError::Cancelled);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
-        }
-        let _ = self
-            .bridge
-            .wait_for_idle_in(tab_id, Duration::from_millis(250))
-            .await;
-        let state = self.bridge.state_of(tab_id);
+        cancellable(ctx, tokio::time::sleep(Duration::from_millis(ms))).await?;
+        let state = self.bridge.tool_state(tab_id).map_err(tool_error)?;
         Ok(ToolOutput::text(format!(
             "Waited.\n{}",
             page_notice_block(&state)
@@ -1787,26 +1822,35 @@ impl BrowserTool {
     ) -> Result<ToolOutput, ToolError> {
         let args: TargetArgs = serde_json::from_value(args).map_err(invalid_args)?;
         let detail = target_detail(&args)?;
-        gate(ctx, permission_target(BrowserOp::Click, &detail)).await?;
-        self.require_page(tab_id)?;
+        let target = self
+            .authorize(
+                ctx,
+                permission_target(BrowserOp::Click, &detail),
+                tab_id,
+                true,
+            )
+            .await?;
+        let tab_id = target.id();
         let spec = target_spec(args.reference.as_deref(), args.selector.as_deref())?;
         let resolve = JS_RESOLVE_TARGET.replace(
             "__TARGET__",
             &serde_json::to_string(&spec).map_err(invalid_args)?,
         );
         let script = JS_CLICK_PRELUDE.replace("__RESOLVE__", &resolve);
-        let value = self.run_action(tab_id, &script).await?;
+        let value = self.run_action(ctx, &target, &script).await?;
         if value.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(ToolError::Other(format!(
                 "Could not click: {}",
                 read_string(&value, "error")
             )));
         }
-        let _ = self
-            .bridge
-            .wait_for_idle_in(tab_id, Duration::from_millis(2500))
-            .await;
-        let state = self.bridge.state_of(tab_id);
+        cancellable(
+            ctx,
+            self.bridge
+                .wait_for_idle_in(tab_id, Duration::from_millis(2500)),
+        )
+        .await?;
+        let state = self.bridge.tool_state(tab_id).map_err(tool_error)?;
         let label = read_string(&value, "label");
         let tag = read_string(&value, "tag");
         Ok(ToolOutput::text(format!(
@@ -1839,8 +1883,15 @@ impl BrowserTool {
             selector: args.selector.clone(),
         };
         let detail = target_detail(&target)?;
-        gate(ctx, permission_target(BrowserOp::Fill, &detail)).await?;
-        self.require_page(tab_id)?;
+        let target = self
+            .authorize(
+                ctx,
+                permission_target(BrowserOp::Fill, &detail),
+                tab_id,
+                true,
+            )
+            .await?;
+        let tab_id = target.id();
         let spec = target_spec(args.reference.as_deref(), args.selector.as_deref())?;
         let resolve = JS_RESOLVE_TARGET.replace(
             "__TARGET__",
@@ -1849,14 +1900,14 @@ impl BrowserTool {
         let script = JS_FILL
             .replace("__RESOLVE__", &resolve)
             .replace("__TEXT__", &js_string(&args.text)?);
-        let value = self.run_action(tab_id, &script).await?;
+        let value = self.run_action(ctx, &target, &script).await?;
         if value.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(ToolError::Other(format!(
                 "Could not fill: {}",
                 read_string(&value, "error")
             )));
         }
-        let state = self.bridge.state_of(tab_id);
+        let state = self.bridge.tool_state(tab_id).map_err(tool_error)?;
         Ok(ToolOutput::text(format!(
             "Filled {detail} ({} chars).\n{}",
             args.text.chars().count(),
@@ -1875,21 +1926,25 @@ impl BrowserTool {
         if key.is_empty() {
             return Err(ToolError::InvalidInput("key must not be empty.".to_owned()));
         }
-        gate(ctx, permission_target(BrowserOp::Press, key)).await?;
-        self.require_page(tab_id)?;
+        let target = self
+            .authorize(ctx, permission_target(BrowserOp::Press, key), tab_id, true)
+            .await?;
+        let tab_id = target.id();
         let script = JS_PRESS.replace("__KEY__", &js_string(key)?);
-        let value = self.run_action(tab_id, &script).await?;
+        let value = self.run_action(ctx, &target, &script).await?;
         if value.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(ToolError::Other(format!(
                 "Could not press the key: {}",
                 read_string(&value, "error")
             )));
         }
-        let _ = self
-            .bridge
-            .wait_for_idle_in(tab_id, Duration::from_millis(1200))
-            .await;
-        let state = self.bridge.state_of(tab_id);
+        cancellable(
+            ctx,
+            self.bridge
+                .wait_for_idle_in(tab_id, Duration::from_millis(1200)),
+        )
+        .await?;
+        let state = self.bridge.tool_state(tab_id).map_err(tool_error)?;
         let action = read_string(&value, "action");
         Ok(ToolOutput::text(format!(
             "Pressed {:?}{}.\n{}{}",
@@ -1928,19 +1983,26 @@ impl BrowserTool {
         } else {
             format!("to {mode}")
         };
-        gate(ctx, permission_target(BrowserOp::Scroll, &detail)).await?;
-        self.require_page(tab_id)?;
+        let target = self
+            .authorize(
+                ctx,
+                permission_target(BrowserOp::Scroll, &detail),
+                tab_id,
+                true,
+            )
+            .await?;
+        let tab_id = target.id();
         let script = JS_SCROLL
             .replace("__MODE__", &js_string(mode)?)
             .replace("__DY__", &format!("{}", dy.round() as i64));
-        let value = self.run_action(tab_id, &script).await?;
+        let value = self.run_action(ctx, &target, &script).await?;
         if value.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(ToolError::Other(format!(
                 "Could not scroll: {}",
                 read_string(&value, "error")
             )));
         }
-        let state = self.bridge.state_of(tab_id);
+        let state = self.bridge.tool_state(tab_id).map_err(tool_error)?;
         Ok(ToolOutput::text(format!(
             "Scrolled to y={} (page height {}, viewport {}).\n{}",
             value.get("y").and_then(Value::as_i64).unwrap_or(0),
@@ -2015,18 +2077,19 @@ impl BrowserTool {
             ),
         )
         .await?;
-        let state = self
+        let new_id = self
             .bridge
-            .tool_open_tab(normalized.as_ref().map(|url| url.as_str()))
+            .tool_open_tab_id(normalized.as_ref().map(|url| url.as_str()))
             .map_err(tool_error)?;
-        let new_id = state.active_tab_id.clone().unwrap_or_default();
         let mut out = String::new();
         if normalized.is_some() {
-            let _ = self
-                .bridge
-                .wait_for_idle_in(Some(&new_id), DEFAULT_NAVIGATE_WAIT)
-                .await;
-            let viewed = self.bridge.state_of(Some(&new_id));
+            cancellable(
+                ctx,
+                self.bridge
+                    .wait_for_idle_in(Some(&new_id), DEFAULT_NAVIGATE_WAIT),
+            )
+            .await?;
+            let viewed = self.bridge.tool_state(Some(&new_id)).map_err(tool_error)?;
             out.push_str(&format!("Opened tab {new_id}.\n"));
             out.push_str(&page_notice_block(&viewed));
             out.push_str(loading_note(&viewed));
@@ -2046,9 +2109,15 @@ impl BrowserTool {
                 "tab_id is required (see browser_tabs_list).".to_owned(),
             ));
         }
-        gate(ctx, permission_target(BrowserOp::TabsFocus, id)).await?;
+        self.authorize(
+            ctx,
+            permission_target(BrowserOp::TabsFocus, id),
+            Some(id),
+            false,
+        )
+        .await?;
         self.bridge.tool_focus_tab(id).map_err(tool_error)?;
-        let state = self.bridge.state_of(Some(id));
+        let state = self.bridge.tool_state(Some(id)).map_err(tool_error)?;
         let mut out = format!("Focused tab {id}.\n");
         out.push_str(&page_notice_block(&state));
         out.push_str(loading_note(&state));
@@ -2066,7 +2135,13 @@ impl BrowserTool {
                 "tab_id is required (see browser_tabs_list).".to_owned(),
             ));
         }
-        gate(ctx, permission_target(BrowserOp::TabsClose, id)).await?;
+        self.authorize(
+            ctx,
+            permission_target(BrowserOp::TabsClose, id),
+            Some(id),
+            false,
+        )
+        .await?;
         let was_last = self.bridge.list_tabs().len() == 1;
         let state = self.bridge.tool_close_tab(id).map_err(tool_error)?;
         let active = state.active_tab_id.clone().unwrap_or_default();
@@ -2075,7 +2150,7 @@ impl BrowserTool {
                 "Closed the last tab {id}. A fresh blank tab {active} is now open; the Browser panel stays open.\n"
             )));
         }
-        let viewed = self.bridge.state_of(None);
+        let viewed = state;
         let mut out = format!("Closed tab {id}. The active tab is now {active}.\n");
         out.push_str(&page_notice_block(&viewed));
         out.push_str(loading_note(&viewed));
@@ -2096,12 +2171,20 @@ impl BrowserTool {
         let query = ConsoleQuery::new(args.clear, args.limit, args.level.as_deref())
             .map_err(ToolError::InvalidInput)?;
         let detail = if query.clear { "clear" } else { "read" };
-        gate(ctx, permission_target(BrowserOp::Console, detail)).await?;
-        let diag = self
-            .bridge
-            .console_diagnostics_in(tab_id, &query)
-            .await
-            .map_err(tool_error)?;
+        let target = self
+            .authorize(
+                ctx,
+                permission_target(BrowserOp::Console, detail),
+                tab_id,
+                true,
+            )
+            .await?;
+        let diag = cancellable(
+            ctx,
+            self.bridge.console_diagnostics_reviewed(&target, &query),
+        )
+        .await?
+        .map_err(tool_error)?;
         Ok(ToolOutput::text(format_console(&diag)))
     }
 
@@ -2124,27 +2207,30 @@ impl BrowserTool {
         )
         .map_err(ToolError::InvalidInput)?;
         let detail = if query.clear { "clear" } else { "read" };
-        gate(ctx, permission_target(BrowserOp::Network, detail)).await?;
-        let diag = self
-            .bridge
-            .network_diagnostics_in(tab_id, &query)
-            .await
-            .map_err(tool_error)?;
+        let target = self
+            .authorize(
+                ctx,
+                permission_target(BrowserOp::Network, detail),
+                tab_id,
+                true,
+            )
+            .await?;
+        let diag = cancellable(
+            ctx,
+            self.bridge.network_diagnostics_reviewed(&target, &query),
+        )
+        .await?
+        .map_err(tool_error)?;
         Ok(ToolOutput::text(format_network(&diag)))
     }
 
-    /// Run an action script against one tab. A click/fill can start a navigation
-    /// before the callback fires, so a timeout is treated as "the page
-    /// navigated" rather than a hard failure; a real exception still surfaces
-    /// as an error.
-    async fn run_action(&self, tab_id: Option<&str>, script: &str) -> Result<Value, ToolError> {
-        match self.bridge.eval_json_in(tab_id, script).await {
-            Ok(value) => Ok(value),
-            Err(BrowserToolError::Timeout) => {
-                Ok(json!({ "ok": true, "label": "the page is navigating" }))
-            }
-            Err(error) => Err(tool_error(error)),
-        }
+    async fn run_action(
+        &self,
+        ctx: &ToolContext,
+        target: &BrowserTarget,
+        script: &str,
+    ) -> Result<Value, ToolError> {
+        execution::action_result(cancellable(ctx, self.bridge.eval_reviewed(target, script)).await?)
     }
 }
 
@@ -2240,7 +2326,7 @@ impl Tool for BrowserTool {
             ),
             BrowserOp::Evaluate => ToolDefinition::new(
                 name,
-                "Evaluate JavaScript in a browser tab's page (active tab by default, optional tab_id) and return the completion value (JSON, bounded to 24k chars). The embedded page has no app IPC, filesystem or Tauri access. Output is untrusted page data. Prefer browser_snapshot/find for reading.",
+                "Evaluate JavaScript in a browser tab's page (active tab by default, optional tab_id) and return the completion value (JSON, bounded to 24k chars). Returned promises are awaited for up to 15 seconds. After a timeout, check page state before retrying. The embedded page has no app IPC, filesystem or Tauri access. Output is untrusted page data. Prefer browser_snapshot/find for reading.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -2256,7 +2342,7 @@ impl Tool for BrowserTool {
                 json!({
                     "type": "object",
                     "properties": {
-                        "ms": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "Milliseconds to wait (default 500 when no text is given)." },
+                        "ms": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "Milliseconds to wait when text is omitted." },
                         "text": { "type": "string", "description": "Optional text to wait for in the visible page text (case-insensitive)." },
                         "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000, "description": "Maximum time to wait for text (default 5000)." },
                         "tab_id": tab_id
@@ -4345,6 +4431,206 @@ mod tests {
         assert_eq!(
             tool(BrowserOp::Network).permission_action(),
             Some(opencode_core::permission::PermissionAction::Browser)
+        );
+    }
+
+    struct DuringConsent<F>(F);
+
+    #[async_trait]
+    impl<F: Fn(PermissionRequest) + Send + Sync> PermissionRequester for DuringConsent<F> {
+        async fn request(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            (self.0)(request);
+            Ok(PermissionDecision::Allow)
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_optional_tab_ids_never_default_to_the_active_tab() {
+        let seen = RecordingRequester::new(PermissionDecision::Allow);
+        let ctx = context(Arc::clone(&seen), AgentMode::Build);
+        for id in [json!(null), json!(false), json!(1), json!("  "), json!({})] {
+            let result = tool(BrowserOp::Click)
+                .execute(json!({"selector":"button","tab_id":id}), &ctx)
+                .await;
+            assert!(matches!(result, Err(ToolError::InvalidInput(_))));
+        }
+        assert!(seen.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn switching_tabs_while_consent_is_pending_cannot_redirect_a_page_tool() {
+        for (op, args) in [
+            (
+                BrowserOp::Navigate,
+                json!({"url":"https://example.invalid/"}),
+            ),
+            (BrowserOp::Back, json!({})),
+            (BrowserOp::Forward, json!({})),
+            (BrowserOp::Reload, json!({})),
+            (BrowserOp::Screenshot, json!({})),
+            (BrowserOp::Snapshot, json!({})),
+            (BrowserOp::Evaluate, json!({"script":"1"})),
+            (BrowserOp::Find, json!({"text":"x"})),
+            (BrowserOp::Wait, json!({"text":"x"})),
+            (BrowserOp::Click, json!({"selector":"button"})),
+            (BrowserOp::Fill, json!({"selector":"input","text":"x"})),
+            (BrowserOp::Scroll, json!({"to":"bottom"})),
+            (BrowserOp::Press, json!({"key":"Enter"})),
+            (BrowserOp::Console, json!({"clear":true})),
+            (BrowserOp::Network, json!({"clear":true})),
+        ] {
+            let manager = Arc::new(BrowserManager::detached());
+            let first = manager.open_tab(None).unwrap().active_tab_id.unwrap();
+            let mut ctx = context(
+                RecordingRequester::new(PermissionDecision::Allow),
+                AgentMode::Build,
+            );
+            let bridge = Arc::clone(&manager);
+            ctx.permission_requester =
+                Arc::new(DuringConsent(move |request: PermissionRequest| {
+                    assert!(request
+                        .description
+                        .is_some_and(|label| label.contains(&first)));
+                    bridge.open_tab(None).unwrap();
+                }));
+            let error = BrowserTool::new(Arc::clone(&manager), op)
+                .execute(args, &ctx)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("changed"),
+                "{}: {error}",
+                op.name()
+            );
+            assert_eq!(manager.list_tabs().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn tab_closure_denies_a_replacement_document_and_post_consent_cancel_runs_nothing() {
+        let manager = Arc::new(BrowserManager::detached());
+        let id = manager.open_tab(None).unwrap().active_tab_id.unwrap();
+        let mut ctx = context(
+            RecordingRequester::new(PermissionDecision::Allow),
+            AgentMode::Build,
+        );
+        let bridge = Arc::clone(&manager);
+        let selected = id.clone();
+        ctx.permission_requester = Arc::new(DuringConsent(move |_| {
+            bridge.seed_tab_state_for_test(&selected, "https://example.invalid/new", "", false);
+        }));
+        let result = BrowserTool::new(Arc::clone(&manager), BrowserOp::TabsClose)
+            .execute(json!({"tab_id":id}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(result.to_string().contains("changed"));
+        let cancel = ctx.cancel.clone();
+        ctx.permission_requester = Arc::new(DuringConsent(move |_| cancel.cancel()));
+        let result = BrowserTool::new(Arc::clone(&manager), BrowserOp::TabsClose)
+            .execute(json!({"tab_id":id}), &ctx)
+            .await;
+        assert!(matches!(result, Err(ToolError::Cancelled)));
+        assert_eq!(manager.tab_id_for(None), Some(id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_deadline_bounds_a_hung_callback_and_shortens_the_last_sleep() {
+        let ctx = context(
+            RecordingRequester::new(PermissionDecision::Allow),
+            AgentMode::Build,
+        );
+        let duration = Duration::from_millis(100);
+        let interval = Duration::from_millis(120);
+        let start = Instant::now();
+        let slow = poll_until(&ctx, duration, interval, || async {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            Ok(Some(()))
+        })
+        .await;
+        assert!(matches!(slow, Err(ToolError::Timeout(_))));
+        assert_eq!(start.elapsed(), duration);
+        let start = Instant::now();
+        let absent = poll_until(&ctx, duration, interval, || async { Ok(None::<()>) }).await;
+        assert_eq!(absent.unwrap(), None);
+        assert_eq!(start.elapsed(), duration);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_cancels_inside_a_native_callback_and_during_sleep() {
+        for pending in [true, false] {
+            let ctx = context(
+                RecordingRequester::new(PermissionDecision::Allow),
+                AgentMode::Build,
+            );
+            let start = Instant::now();
+            let waiting = poll_until(
+                &ctx,
+                Duration::from_secs(15),
+                Duration::from_millis(120),
+                || async {
+                    if pending {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(None::<()>)
+                },
+            );
+            let cancel = async {
+                tokio::time::sleep(Duration::from_millis(7)).await;
+                ctx.cancel.cancel();
+            };
+            let (result, ()) = tokio::join!(waiting, cancel);
+            assert!(matches!(result, Err(ToolError::Cancelled)));
+            assert_eq!(start.elapsed(), Duration::from_millis(7));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delayed_promise_can_settle_after_five_seconds_without_rerunning_the_script() {
+        let ctx = context(
+            RecordingRequester::new(PermissionDecision::Allow),
+            AgentMode::Build,
+        );
+        let start = Instant::now();
+        let mut calls = 0;
+        let result = poll_until(
+            &ctx,
+            Duration::from_secs(15),
+            Duration::from_millis(75),
+            || {
+                calls += 1;
+                let current = calls;
+                async move {
+                    if current == 1 {
+                        return Ok(None);
+                    }
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    Ok(Some(json!({"ok":true,"value":42})))
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["value"], 42);
+        assert_eq!(calls, 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(6075));
+    }
+
+    #[test]
+    fn an_unacknowledged_click_fill_press_or_scroll_is_never_reported_as_success() {
+        let result = execution::action_result(Err(BrowserToolError::Timeout));
+        assert!(
+            matches!(result, Err(ToolError::Timeout(message)) if message.contains("before retrying"))
+        );
+        let value = json!({"ok":true, "label":"done"});
+        assert_eq!(execution::action_result(Ok(value.clone())).unwrap(), value);
+        let failure = json!({"ok":false, "error":"unknown element"});
+        assert_eq!(
+            execution::action_result(Ok(failure.clone())).unwrap(),
+            failure
         );
     }
 }

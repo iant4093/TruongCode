@@ -1743,7 +1743,7 @@ impl AppState {
                 selected,
                 matches,
                 closed,
-                ..
+                painted,
             } if !alt => {
                 let closed = *closed;
                 let focus = matches.get(*selected).copied();
@@ -1756,6 +1756,28 @@ impl AppState {
                     KeyCode::Up if !ctrl => self.move_overlay_selection(-1),
                     KeyCode::Down if !ctrl => self.move_overlay_selection(1),
                     KeyCode::Enter if !ctrl && press => return self.accept_overlay_selection(),
+                    KeyCode::Left | KeyCode::Right
+                        if !closed
+                            && press
+                            && *painted == focus
+                            && key.modifiers == KeyModifiers::SHIFT =>
+                    {
+                        let adjacent = if key.code == KeyCode::Left {
+                            selected.checked_sub(1)
+                        } else {
+                            selected.checked_add(1)
+                        };
+                        if let (Some(id), Some(&anchor)) =
+                            (focus, adjacent.and_then(|i| matches.get(i)))
+                        {
+                            let action = TabAction::Move {
+                                id,
+                                anchor,
+                                query: Some(query.clone()),
+                            };
+                            return self.tab_request(action, false);
+                        }
+                    }
                     KeyCode::Delete if !ctrl && press && !closed => {
                         if let Some(id) = focus {
                             return self.tab_request(TabAction::Close(id), false);

@@ -116,6 +116,8 @@ pub mod aside;
 pub(crate) mod cd;
 pub mod goal;
 pub use cd::ReviewedDirectory;
+mod chat_models;
+use chat_models::ChatModels;
 mod child_models;
 mod decisions;
 mod history;
@@ -734,146 +736,23 @@ impl Runtime {
     ) -> Result<Self, RuntimeError> {
         let workspace_root = options.workspace_root;
         let workspace_key = opencode_core::normalize_path(&workspace_root);
-        // --- model + provider for the selected mode / --model override -------
-        let (provider_spec, model) = match options.model.as_deref() {
-            Some(model_id) => {
-                let resolved = loaded.resolve_model(model_id)?;
-                (resolved.provider.clone(), resolved.model.clone())
-            }
-            None => {
-                let resolved = loaded.resolve_mode_model(options.mode)?;
-                (resolved.provider.clone(), resolved.model.clone())
-            }
-        };
-        // Reasoning effort: an explicit options override wins; otherwise the
-        // persisted global/per-project `reasoning_effort` is used when the
-        // selected model supports it. Unsupported/invalid persisted values fall
-        // back to Default (None) safely instead of failing startup.
-        let reasoning_effort = options
-            .reasoning_effort
-            .or(loaded.config.reasoning_effort)
-            .filter(|effort| model.reasoning_efforts().contains(effort));
-        let api_key = loaded.resolve_api_key_for_provider(&provider_spec.id)?;
-        let provider = build_provider(&provider_spec, &api_key, &workspace_root);
-
-        // --- cheap explore model/provider (T41) ------------------------------
-        // `[agents.explore] model` is the Explore subagent / compaction /
-        // Automatic-title model. Missing = Automatic (the selected chat model).
-        // A stale preference (unknown model/provider or a provider key that is
-        // unavailable) must never block startup: log a warning and fall back to
-        // the selected chat model, exactly like an unavailable `title_model`.
-        let (explore_provider_spec, explore_provider, explore_model) = match resolve_explore_model(
+        let ChatModels {
+            provider,
+            model,
+            reasoning_effort,
+            explore_provider,
+            explore_model,
+            general_provider,
+            general_model,
+            custom_agents,
+            title_generation,
+        } = ChatModels::resolve(
             &loaded,
             &workspace_root,
-            &provider_spec,
-            &provider,
-        ) {
-            Ok(Some(wiring)) => (wiring.provider_spec, wiring.provider, wiring.model),
-            Ok(None) => (provider_spec.clone(), Arc::clone(&provider), model.clone()),
-            Err(reason) => {
-                tracing::warn!(
-                    model = loaded.config.agents.explore.as_deref().unwrap_or_default(),
-                    %reason,
-                    "configured subagent model is unavailable; falling back to Automatic (the chat model)"
-                );
-                (provider_spec.clone(), Arc::clone(&provider), model.clone())
-            }
-        };
-
-        // --- general subagent model/provider (T47) ----------------------------
-        // `[agents.general] model` is used only by the write-capable General
-        // child of the `subagent` tool. Missing = Automatic (the selected chat
-        // model). A stale preference (unknown model/provider or a provider key
-        // that is unavailable) must never block startup: log a warning and fall
-        // back to the selected chat model, exactly like `[agents.explore]`.
-        let (general_provider, general_model) = match resolve_general_model(
-            &loaded,
-            &workspace_root,
-            &provider_spec,
-            &provider,
-            &explore_provider_spec,
-            &explore_provider,
-        ) {
-            Ok(Some(wiring)) => (wiring.provider, wiring.model),
-            Ok(None) => (Arc::clone(&provider), model.clone()),
-            Err(reason) => {
-                tracing::warn!(
-                    model = loaded.config.agents.general.as_deref().unwrap_or_default(),
-                    %reason,
-                    "configured general subagent model is unavailable; falling back to Automatic (the chat model)"
-                );
-                (Arc::clone(&provider), model.clone())
-            }
-        };
-
-        // --- custom subagents (T52) -------------------------------------------
-        // Each loaded `.opencode/agents/*.md` definition's optional `model`
-        // override is resolved against the catalog. Missing = Automatic (the
-        // selected chat model). A stale/unknown model or a provider without a
-        // key never blocks startup: log a warning and fall back to Automatic.
-        // Custom agents never affect the main turn, Explore, General,
-        // compaction or titling.
-        let custom_agents: Vec<ResolvedCustomAgent> = loaded
-            .custom_agents
-            .values()
-            .map(|definition| {
-                let (provider, model) = match definition.model.as_deref() {
-                    Some(model_id) => match resolve_agent_model_wiring(
-                        &loaded,
-                        &workspace_root,
-                        model_id,
-                        &provider_spec,
-                        &provider,
-                        &explore_provider_spec,
-                        &explore_provider,
-                    ) {
-                        Ok(wiring) => (wiring.provider, wiring.model),
-                        Err(reason) => {
-                            tracing::warn!(
-                                agent = %definition.name,
-                                model = %model_id,
-                                %reason,
-                                "configured custom agent model is unavailable; falling back to Automatic (the chat model)"
-                            );
-                            (Arc::clone(&provider), model.clone())
-                        }
-                    },
-                    None => (Arc::clone(&provider), model.clone()),
-                };
-                ResolvedCustomAgent {
-                    definition: definition.clone(),
-                    provider,
-                    model,
-                }
-            })
-            .collect();
-
-        // --- optional dedicated title-generation model (T19) -------------------
-        // `title_model` missing = Automatic (unchanged explore/subagent wiring).
-        // A stale preference (unknown model/provider or missing key) must never
-        // block startup: log a warning and fall back to Automatic titling.
-        let title_generation = match loaded.config.title_model.as_deref() {
-            Some(model_id) => match resolve_title_model(
-                &loaded,
-                &workspace_root,
-                model_id,
-                &provider_spec,
-                &provider,
-                &explore_provider_spec,
-                &explore_provider,
-            ) {
-                Ok(resolved) => Some(resolved),
-                Err(reason) => {
-                    tracing::warn!(
-                        %model_id,
-                        %reason,
-                        "title model unavailable; falling back to Automatic title generation"
-                    );
-                    None
-                }
-            },
-            None => None,
-        };
+            options.mode,
+            options.model.as_deref(),
+            options.reasoning_effort,
+        )?;
 
         // --- system prompt: model-optimized prompt + skills + background shells
         // The model addendum is selected from the effective model chosen above

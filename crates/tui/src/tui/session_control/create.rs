@@ -1,15 +1,18 @@
 //! Session settings are resolved under the active workspace and shown to the
 //! user before any new chat or per-chat preference can be written.
 use super::{
-    announce, excerpt_host, origin, safe_text, stale, Action, AgentMode, Dispatch, Host,
-    NewSession, Review, SessionRecord, SessionTool, Step, ToolContext, ToolError, ToolOutput,
+    announce, excerpt_host, idle, live, origin, safe_text, stale, Action, AgentMode, Dispatch,
+    Host, NewSession, Reply, Review, SessionRecord, SessionTool, Step, ToolContext, ToolError,
     PRIVATE, TITLE_LIMIT,
 };
 use crate::{
-    runtime::{aside::Guard, NewChatModel, ReviewedDirectory},
+    runtime::{NewChatModel, ReviewedDirectory},
     tui::editor::ProtectedValues,
 };
-use opencode_core::{normalize_path, ReasoningEffort};
+use opencode_core::{
+    normalize_path, permission::engine::PermissionMode, PermissionAction, PermissionEffect,
+    ReasoningEffort,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -21,6 +24,7 @@ pub(super) struct Input {
     directory: Option<String>,
     agent: Option<String>,
     model: Option<String>,
+    prompt: Option<String>,
     #[serde(skip)]
     folder: Option<Arc<ReviewedDirectory>>,
 }
@@ -32,7 +36,8 @@ pub(super) struct Selection {
     agent: String,
     model: NewChatModel,
     folder: Option<Arc<ReviewedDirectory>>,
-    credentials: Guard,
+    binding: idle::Binding,
+    prompt: Option<String>,
 }
 
 fn private() -> ToolError {
@@ -122,7 +127,12 @@ impl Input {
         if !safe(relative, 4096) {
             return Err(private());
         }
-        let target = host.replacement_tab_runtime(mode).map_err(|_| stale())?;
+        let target = if self.prompt.is_some() {
+            host.new_tab_runtime(mode)
+        } else {
+            host.replacement_tab_runtime(mode)
+        }
+        .map_err(|_| stale())?;
         let model = target.handoff_model(agent, requested)?;
         if !safe(&model.stored, 256)
             || !safe(&model.effective.id, 256)
@@ -131,11 +141,54 @@ impl Input {
             return Err(private());
         }
         let effort = model.effort.map_or("default", ReasoningEffort::as_str);
+        let (action, details) = if let Some(text) = self.prompt.as_deref() {
+            let payload = live::message(source.id, text);
+            if !live::prompt_text(text)
+                || protected.contains_diff_value(&payload)
+                || !runtime.can_forward_verbatim(&payload)
+            {
+                return Err(private());
+            }
+            if runtime.permission_engine.mode() != PermissionMode::Interactive
+                || runtime
+                    .permission_engine
+                    .evaluate(PermissionAction::Subagent, "session://start/new")
+                    == PermissionEffect::Deny
+                || agent != "build"
+                || !matches!(mode, AgentMode::Plan | AgentMode::Build)
+                || target
+                    .select_tab_model(&model.stored)
+                    .map_err(|_| stale())?
+                    .model
+                    != model.effective
+            {
+                return Err(ToolError::InvalidInput("An initial prompt needs an interactive Build or Plan tab with the selected model available. Omit prompt to create a different chat.".into()));
+            }
+            (format!("Create a new {mode:?} chat and start a paid turn in a separate tab."),format!(
+                "\nIt can use its permitted tools. Your draft stays unsent.\nForward this text once?\n{}",json!(payload)))
+        } else {
+            (
+                format!("Create an empty {mode:?} chat. No prompt will be sent."),
+                String::new(),
+            )
+        };
         let description=format!(
-            "Workspace: {}\nFrom chat {}\nCreate an empty {mode:?} chat. No prompt will be sent.\nTitle: {}\nPrimary agent: {}\nBase model: {}\nModel: {} / {} (effort: {effort})\nWorking directory: {}",
+            "Workspace: {}\nFrom chat {}\n{action}\nTitle: {}\nPrimary agent: {}\nBase model: {}\nModel: {} / {} (effort: {effort})\nWorking directory: {}{details}",
             json!(runtime.workspace_key),source.id,json!(title),json!(agent),json!(model.stored),
             json!(model.effective.provider),json!(model.effective.id),json!(relative)
         );
+        let path = if relative == "." {
+            runtime.workspace_root.clone()
+        } else {
+            runtime.workspace_root.join(relative)
+        };
+        let binding = idle::Binding::capture(
+            host,
+            source.created_at,
+            &path,
+            &model.effective,
+            model.effort,
+        )?;
         if protected.contains_diff_value(&description)
             || !runtime.can_forward_verbatim(&description)
         {
@@ -154,17 +207,67 @@ impl Input {
                 agent: agent.to_owned(),
                 model,
                 folder: self.folder.clone(),
-                credentials: Guard::new(runtime, &host.secret_store).map_err(|_| stale())?,
+                binding,
+                prompt: self.prompt.clone(),
             })),
         })
     }
 }
 
 impl Selection {
-    pub(super) fn save(self, host: &Host, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    pub(super) fn apply(self, host: &mut Host, ctx: &ToolContext, reply: Reply) {
+        let row = match self.save(host, ctx) {
+            Ok(row) => row,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let output = announce(&host.runtime, &row, "Created");
+        let Some(text) = self.prompt else {
+            let _ = reply.send(Ok(output));
+            return;
+        };
+        let id = row.id;
+        let Some(stamp) = host
+            .runtime
+            .repository
+            .review_empty_prompt(&row)
+            .ok()
+            .flatten()
+        else {
+            let _ = reply.send(Err(idle::created_error(id)));
+            return;
+        };
+        if ctx.cancel.is_cancelled()
+            || reply.is_closed()
+            || host
+                .runtime
+                .permission_engine
+                .evaluate(PermissionAction::Subagent, &format!("session://start/{id}"))
+                == PermissionEffect::Deny
+            || !host.state.tabs.register_handoff(&row)
+        {
+            let _ = reply.send(Err(idle::created_error(id)));
+            return;
+        }
+        self.binding.initial(stamp).launch(
+            host,
+            ctx,
+            Action::Prompt {
+                session_id: id,
+                text,
+                queue: false,
+            },
+            Some(row),
+            reply,
+        );
+    }
+
+    fn save(&self, host: &Host, ctx: &ToolContext) -> Result<SessionRecord, ToolError> {
         let runtime = &host.runtime;
         let new = NewSession::new(&runtime.workspace_key, &self.model.stored)
-            .with_title(self.title)
+            .with_title(&self.title)
             .with_mode(self.mode);
         if let Some(folder) = self.folder.as_deref() {
             folder.recheck(ctx)?;
@@ -187,6 +290,6 @@ impl Selection {
             )
         }
         .map_err(|_| stale())?;
-        Ok(announce(runtime, &row, "Created"))
+        Ok(row)
     }
 }

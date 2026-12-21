@@ -171,6 +171,7 @@ impl Host {
         {
             return Err(STALE);
         }
+        let before = self.state.tabs.open.len();
         self.state.tabs.refresh(&rows, session);
         self.protect_tab_titles();
 
@@ -197,6 +198,24 @@ impl Host {
                     return Ok(());
                 };
                 (id, false)
+            }
+            TabAction::Inspect(id) => {
+                if before != self.state.tabs.open.len() || self.state.tabs.find(id).is_none() {
+                    return Err(STALE);
+                }
+                self.state.browse_tabs(String::new(), Some(id), false);
+                return Ok(());
+            }
+            TabAction::Move { id, anchor, query } => {
+                // Another process closing or moving a tab can shift every
+                // numbered slot. Require a new selection after pruning.
+                if before != self.state.tabs.open.len() || !self.state.tabs.move_tab(id, anchor) {
+                    return Err(STALE);
+                }
+                if let Some(query) = query {
+                    self.state.browse_tabs(query, Some(id), false);
+                }
+                return Ok(());
             }
             TabAction::History { forward } => {
                 let Some((id, next)) = self.state.tabs.visits.step(session, forward) else {
@@ -262,7 +281,7 @@ impl Host {
             return Ok(());
         }
         let next = rows.iter().find(|row| row.id == target).ok_or(STALE)?;
-        if self.active_job.is_some() || self.live_tabs.contains_key(&target) {
+        if self.active_job.is_some() || !self.live_tabs.is_empty() {
             self.change_live_tab(Some(next))?;
         } else {
             let (messages, next) = load_checked_tab(&repo, next, |row| {
