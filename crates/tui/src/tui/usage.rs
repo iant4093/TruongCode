@@ -148,7 +148,7 @@ fn money(value: f64, precision: usize) -> String {
     }
 }
 
-fn percent(used: u64, limit: u64) -> String {
+pub(super) fn percent(used: u64, limit: u64) -> String {
     if limit == 0 {
         return "unknown".into();
     }

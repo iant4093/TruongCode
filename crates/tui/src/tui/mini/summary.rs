@@ -1,0 +1,250 @@
+//! Live turn summaries. Only an owned foreground runner can start a
+//! measurement. Keep the clock and one running token total separate from
+//! session totals, which can be partial after bounded history replay.
+use crate::tui::{
+    state::{format_tokens, AppState, TranscriptEntry},
+    usage::percent,
+};
+use opencode_core::{
+    agent::{context_tokens, AgentRunner, TurnOutcome},
+    event::TurnStopReason,
+    AgentMode, TokenUsage,
+};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+#[derive(Debug)]
+pub(in crate::tui) struct Measurement {
+    job: u64,
+    session: Uuid,
+    epoch: u64,
+    workspace: PathBuf,
+    started: Instant,
+    model: String,
+    mode: AgentMode,
+    adapter: Option<&'static str>,
+    limit: u32,
+    reports: u32,
+    latest: Option<Uuid>,
+    totals: Option<Totals>,
+    finished: Option<(u32, TurnStopReason)>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Totals {
+    tokens: u64,
+    context: u64,
+}
+
+impl Measurement {
+    pub(in crate::tui) fn missed(&mut self) {
+        self.totals = None;
+    }
+
+    // Caller deduplicates against the same assistant IDs as the usage meter.
+    pub(in crate::tui) fn step(&mut self, id: Uuid, step: u32, model: &str, usage: TokenUsage) {
+        let Some(adapter) = self.adapter else {
+            self.missed();
+            return;
+        };
+        if self.finished.is_some()
+            || model != self.model
+            || self.reports.checked_add(1) != Some(step)
+        {
+            self.missed();
+            return;
+        }
+        let context = context_tokens(adapter, usage);
+        if context <= u64::from(usage.output_tokens) {
+            // A missing prompt measurement is not a zero-token prompt.
+            self.missed();
+            return;
+        }
+        self.reports = step;
+        self.latest = Some(id);
+        self.totals = self.totals.and_then(|previous| {
+            Some(Totals {
+                tokens: previous.tokens.checked_add(context)?,
+                context,
+            })
+        });
+    }
+
+    pub(in crate::tui) fn finished(&mut self, steps: u32, reason: TurnStopReason) {
+        if self.finished.replace((steps, reason)).is_some() {
+            self.missed();
+        }
+    }
+}
+
+/// A local Mini receipt. It contains no prompt, model ID, agent name,
+/// provider, workspace name, tool metadata or arbitrary printable text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnSummary {
+    pub(super) id: Uuid,
+    session: Uuid,
+    epoch: u64,
+    visible: bool,
+    pub(super) reason: TurnStopReason,
+    elapsed: Duration,
+    steps: Option<u32>,
+    mode: AgentMode,
+    totals: Option<Totals>,
+    limit: u32,
+}
+
+impl TurnSummary {
+    pub(in crate::tui) fn visible(&self, state: &AppState) -> bool {
+        self.visible
+            && state.view.show_turn_summary()
+            && state.mini_replay.is_some()
+            && state.worker_parent.is_none()
+            && state.session_id == Some(self.session)
+            && state.transcript_epoch == self.epoch
+    }
+
+    pub(in crate::tui) fn line(&self, width: usize, mono: bool, native: bool) -> String {
+        let label = match self.reason {
+            TurnStopReason::Completed => "Done",
+            TurnStopReason::Cancelled => "Cancelled",
+            TurnStopReason::Error => "Error",
+            TurnStopReason::MaxSteps => "Step limit",
+        };
+        let mut text = String::new();
+        let mut add = |value: &str| {
+            let sep = if text.is_empty() {
+                ""
+            } else if mono {
+                " - "
+            } else {
+                " · "
+            };
+            if text.chars().count() + sep.chars().count() + value.len() <= width {
+                text.push_str(sep);
+                text.push_str(value);
+            }
+        };
+        // The full transcript keeps explicit cancellation and error notices.
+        if native || self.reason == TurnStopReason::Completed {
+            add(label);
+        }
+        let secs = self.elapsed.as_secs();
+        let millis = self.elapsed.as_millis();
+        if millis == 0 {
+            add("<1ms");
+        } else if secs == 0 {
+            add(&format!("{millis}ms"));
+        } else if secs < 60 {
+            add(&format!("{secs}.{}s", self.elapsed.subsec_millis() / 100));
+        } else {
+            add(&format!("{}m {:02}s", secs / 60, secs % 60));
+        }
+        // The step-limit warning in the full transcript already includes
+        // the exact number of attempts. Native output excludes notices.
+        if let Some(n) = self
+            .steps
+            .filter(|_| native || self.reason != TurnStopReason::MaxSteps)
+        {
+            add(&format!("{n} {}", if n == 1 { "step" } else { "steps" }));
+        }
+        if let Some(totals) = self.totals {
+            add(&format!("{} tok", format_tokens(totals.tokens)));
+            if self.limit > 0 {
+                add(&format!(
+                    "ctx {}",
+                    percent(totals.context, u64::from(self.limit))
+                ));
+            }
+        }
+        add(self.mode.as_str());
+        text
+    }
+}
+
+impl AppState {
+    pub(in crate::tui) fn begin_mini_turn(&mut self, job: u64, runner: &AgentRunner) {
+        self.mini_turn = None;
+        let config = runner.config();
+        if self.mini_replay.is_none()
+            || self.worker_parent.is_some()
+            || self.session_id != Some(config.session_id)
+            || self.workspace_root != config.workspace_root
+        {
+            return;
+        }
+        self.mini_turn = Some(Measurement {
+            job,
+            started: Instant::now(),
+            session: config.session_id,
+            workspace: config.workspace_root.clone(),
+            epoch: self.transcript_epoch,
+            mode: runner.mode(),
+            model: config.model.id.clone(),
+            adapter: match config.provider.name() {
+                "anthropic" => Some("anthropic"),
+                "openai_compat" => Some("openai_compat"),
+                _ => None,
+            },
+            limit: config.model.context_window,
+            reports: 0,
+            latest: None,
+            totals: Some(Totals::default()),
+            finished: None,
+        });
+    }
+
+    pub(in crate::tui) fn finish_mini_turn(&mut self, job: u64, outcome: Option<&TurnOutcome>) {
+        if self.mini_turn.as_ref().is_none_or(|turn| turn.job != job) {
+            return;
+        }
+        let Some(turn) = self.mini_turn.take() else {
+            return;
+        };
+        if self.mini_replay.is_none()
+            || self.worker_parent.is_some()
+            || self.session_id != Some(turn.session)
+            || self.workspace_root != turn.workspace
+            || self.transcript_epoch != turn.epoch
+            || outcome.is_some_and(|result| result.session_id != turn.session)
+        {
+            return;
+        }
+        let (reason, steps) = match outcome {
+            Some(result) => (result.reason, Some(result.steps)),
+            None => (
+                TurnStopReason::Error,
+                turn.finished
+                    .and_then(|(count, reason)| (reason == TurnStopReason::Error).then_some(count)),
+            ),
+        };
+        // When a provider omits usage, the bus drops a step, or the last
+        // report cannot be tied to the actual persisted answer, omit usage.
+        let totals = turn.totals.filter(|_| {
+            outcome.is_some_and(|result| {
+                turn.reports > 0
+                    && result.steps == turn.reports
+                    && result.final_message_id == turn.latest
+                    && turn.finished == Some((result.steps, result.reason))
+            })
+        });
+        self.transcript
+            .push(TranscriptEntry::TurnSummary(TurnSummary {
+                id: Uuid::new_v4(),
+                session: turn.session,
+                epoch: turn.epoch,
+                visible: self.view.show_turn_summary(),
+                elapsed: turn.started.elapsed(),
+                mode: turn.mode,
+                limit: turn.limit,
+                reason,
+                steps,
+                totals,
+            }));
+    }
+}
+
+#[cfg(test)]
+mod tests;

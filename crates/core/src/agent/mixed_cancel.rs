@@ -294,7 +294,7 @@ mod tests {
         }
         fn job(&self, label: &str) -> (CancellationToken, tokio::sync::watch::Sender<State>) {
             let mut ctx = self.ctx.clone();
-            let (_, state) = self
+            let (_, state, _) = self
                 .controller
                 .register(label, &mut ctx, "explore", false, |_| Ok(()))
                 .unwrap();

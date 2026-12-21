@@ -43,9 +43,20 @@ pub(super) enum Report {
     Deferred,
 }
 
+/// Set once, immediately after the session is created or re-opened. The
+/// binding survives transitions from Starting to Running to Done, including
+/// failures after the parent received the ID.
+pub(super) struct WorkerSession {
+    pub(super) id: Uuid,
+    pub(super) model: Option<String>,
+}
+
+pub(super) type SessionSender = watch::Sender<Option<WorkerSession>>;
+
 #[derive(Clone)]
 pub(super) struct Job {
     deferred: bool,
+    session: watch::Receiver<Option<WorkerSession>>,
     pub(super) role: String,
     pub(super) write_capable: bool,
     pub(super) cancel: CancellationToken,
@@ -195,7 +206,7 @@ impl Delegation {
         role: &str,
         write_capable: bool,
         reserve: impl FnOnce(&ToolContext) -> Result<T, ToolError>,
-    ) -> Result<(T, watch::Sender<State>), ToolError> {
+    ) -> Result<(T, watch::Sender<State>, SessionSender), ToolError> {
         let mut guard = self.lock();
         let turn = guard
             .as_mut()
@@ -214,20 +225,41 @@ impl Delegation {
         let claim = reserve(ctx)?;
         ctx.cancel = ctx.cancel.child_token();
         let (tx, progress) = watch::channel(State::Starting);
+        let (launch, session) = watch::channel(None);
         turn.jobs.insert(
             label.to_owned(),
             Job {
                 deferred: false,
+                session,
                 role: role.to_owned(),
                 write_capable,
                 cancel: ctx.cancel.clone(),
                 progress,
             },
         );
-        Ok((claim, tx))
+        Ok((claim, tx, launch))
+    }
+
+    pub(super) fn session_job(&self, ctx: &ToolContext, id: Uuid) -> Option<(String, Job)> {
+        let guard = self.lock();
+        let turn = guard
+            .as_ref()
+            .filter(|t| t.parent == ctx.session_id && t.workspace == ctx.workspace_root)?;
+        turn.jobs
+            .iter()
+            .find(|(_, job)| job.session_id() == Some(id))
+            .map(|(k, v)| (k.clone(), v.clone()))
     }
 
     pub(super) fn inventory(&self, ctx: &ToolContext) -> BTreeMap<String, String> {
+        self.inventory_with_ids(ctx, false)
+    }
+
+    pub(super) fn inventory_with_ids(
+        &self,
+        ctx: &ToolContext,
+        include_ids: bool,
+    ) -> BTreeMap<String, String> {
         let guard = self.lock();
         let Some(turn) = guard
             .as_ref()
@@ -242,7 +274,12 @@ impl Delegation {
                     State::Starting | State::Running(_) => "running",
                     State::Done(_) => "ready to collect",
                 };
-                (name.clone(), format!("{} · {status}", job.role))
+                let id = job
+                    .session_id()
+                    .filter(|_| include_ids)
+                    .map(|id| format!(" · sessionID={id}"))
+                    .unwrap_or_default();
+                (name.clone(), format!("{} · {status}{id}", job.role))
             })
             .collect()
     }
@@ -290,6 +327,7 @@ impl Delegation {
         &self,
         ctx: &ToolContext,
         label: &str,
+        expected: Option<&Job>,
         action: Action,
         prompt: &str,
     ) -> Result<ToolOutput, ToolError> {
@@ -302,7 +340,13 @@ impl Delegation {
                 })
                 .ok_or_else(missing)?;
             (
-                turn.jobs.get(label).cloned().ok_or_else(missing)?,
+                turn.jobs
+                    .get(label)
+                    .filter(|current| {
+                        expected.is_none_or(|job| job.progress.same_channel(&current.progress))
+                    })
+                    .cloned()
+                    .ok_or_else(missing)?,
                 turn.steer.clone(),
             )
         };
@@ -481,6 +525,15 @@ impl Delegation {
 }
 
 impl Job {
+    fn session_id(&self) -> Option<Uuid> {
+        self.session.borrow().as_ref().map(|s| s.id)
+    }
+    pub(super) fn matches_model(&self, id: &str) -> bool {
+        self.session
+            .borrow()
+            .as_ref()
+            .is_some_and(|session| session.model.as_deref() == Some(id))
+    }
     pub(super) fn display_role(&self) -> &str {
         match self.role.as_str() {
             "explore" => "Explore",
@@ -556,6 +609,60 @@ mod report_tests {
                 .map(|response| response.text)
         }
     }
+    #[tokio::test]
+    async fn stale_session_control_does_not_cancel_a_replacement_even_for_the_same_child() {
+        let f = Fixture::new();
+        let id = Uuid::new_v4();
+        let start = || {
+            let (_, tx, launch) = f
+                .owner
+                .register("worker", &mut f.ctx.clone(), "explore", false, |_| Ok(()))
+                .unwrap();
+            launch.send_replace(Some(WorkerSession {
+                id,
+                model: Some("fast".into()),
+            }));
+            tx
+        };
+        let first = start();
+        assert!(f.owner.session_job(&f.ctx, Uuid::new_v4()).is_none());
+        let mut stranger = f.ctx.clone();
+        stranger.session_id = Uuid::new_v4();
+        assert!(f.owner.session_job(&stranger, id).is_none());
+        stranger = f.ctx.clone();
+        stranger.workspace_root = "/elsewhere".into();
+        assert!(f.owner.session_job(&stranger, id).is_none());
+        let (label, job) = f.owner.session_job(&f.ctx, id).unwrap();
+        assert_eq!(label, "worker");
+        assert!(job.matches_model("fast"));
+        first.send_replace(done("first answer"));
+        assert_eq!(
+            f.owner
+                .control(&f.ctx, &label, Some(&job), Action::Wait, "")
+                .await
+                .unwrap()
+                .content,
+            "first answer"
+        );
+        let second = start();
+        second.send_replace(done("second answer"));
+        assert!(f
+            .owner
+            .control(&f.ctx, &label, Some(&job), Action::Cancel, "")
+            .await
+            .is_err());
+        let (_, new) = f.owner.session_job(&f.ctx, id).unwrap();
+        assert!(!new.cancel.is_cancelled());
+        assert_eq!(
+            f.owner
+                .control(&f.ctx, &label, Some(&new), Action::Wait, "")
+                .await
+                .unwrap()
+                .content,
+            "second answer"
+        );
+    }
+
     fn done(text: &str) -> State {
         State::Done(Ok(ToolOutput::text(text)))
     }
@@ -609,7 +716,7 @@ mod report_tests {
         assert!(f.report(Report::Ready).await.is_none());
         let result = f
             .owner
-            .control(&f.ctx, "ready", Action::Wait, "")
+            .control(&f.ctx, "ready", None, Action::Wait, "")
             .await
             .unwrap();
         assert!(result.content.contains("interrupted"));
@@ -619,7 +726,7 @@ mod report_tests {
         assert!(f.owner.finish_pending(&cancel, Report::All).await.is_none());
         assert_eq!(
             f.owner
-                .control(&f.ctx, "ready", Action::Wait, "")
+                .control(&f.ctx, "ready", None, Action::Wait, "")
                 .await
                 .unwrap()
                 .content,
@@ -638,7 +745,7 @@ mod report_tests {
         old.send_replace(done("claimed"));
         assert_eq!(
             f.owner
-                .control(&f.ctx, "reusable", Action::Wait, "")
+                .control(&f.ctx, "reusable", None, Action::Wait, "")
                 .await
                 .unwrap()
                 .content,
@@ -684,7 +791,7 @@ mod report_tests {
         slow.send_replace(done("late finding"));
         assert_eq!(
             f.owner
-                .control(&f.ctx, "slow", Action::Wait, "")
+                .control(&f.ctx, "slow", None, Action::Wait, "")
                 .await
                 .unwrap()
                 .content,

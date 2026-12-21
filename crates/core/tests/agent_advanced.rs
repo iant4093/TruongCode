@@ -5302,6 +5302,8 @@ mod background_explore {
     /// work. No sleeps or ordering assumptions about spawned tasks.
     #[derive(Default)]
     struct Gate {
+        parked: Notify,
+        resume: Notify,
         started: Notify,
         release: Notify,
         children: Mutex<Vec<CancellationToken>>,
@@ -5333,6 +5335,9 @@ mod background_explore {
                     _ = self.release.notified() => {}
                     _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
                 }
+            } else if args["park"] == true {
+                self.parked.notify_one();
+                self.resume.notified().await;
             } else if args["release"] == true {
                 self.release.notify_waiters();
             } else {
@@ -5369,6 +5374,217 @@ mod background_explore {
         assert_eq!(outcome.reason, TurnStopReason::Completed);
         assert_eq!(outcome.final_text.as_deref(), Some("parent answer"));
         collect_tool_results(&h.messages(h.session_id))
+    }
+
+    #[tokio::test]
+    async fn worker_id_controls_live_work_then_resumes_only_its_own_answer() {
+        let gate = Arc::new(Gate::default());
+        let permissions = Arc::new(Permissions::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("hold", "gate", json!({})),
+            answer("first finding"),
+            answer("next finding"),
+            call("last", "gate", json!({})),
+        ]));
+        let h = harness(
+            Options::new(vec![
+                call("park", "gate", json!({"park":true})),
+                answer("parent answer"),
+            ])
+            .with_tools(vec![gate.clone()])
+            .with_subagent(SubagentConfig::new(child.clone(), cheap_model())),
+        );
+        let tool = h
+            .runner
+            .config()
+            .tools
+            .iter()
+            .find(|tool| tool.name() == SUBAGENT_TOOL_NAME)
+            .unwrap();
+        let ctx = direct_context(
+            h.session_id,
+            h.workspace.clone(),
+            AgentMode::Build,
+            h.cancel.clone(),
+            permissions.clone(),
+        );
+        let controls = async {
+            gate.parked.notified().await;
+            let launch = tool
+                .execute(
+                    json!({"background":true,"description":"Audit login","prompt":"inspect"}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            let id = launch.metadata["session_id"].as_str().unwrap();
+            let label = launch.metadata["thread"].as_str().unwrap();
+            assert!(launch.content.contains(&format!("sessionID={id}")));
+            assert!(label.starts_with("worker-"));
+            gate.started.notified().await;
+            let list = json!({"action":"list","include_session_ids":true});
+            let live = tool.execute(list.clone(), &ctx).await.unwrap();
+            assert_eq!(
+                live.content,
+                format!("{label} · explore · running · sessionID={id}")
+            );
+            let mut wrong = ctx.clone();
+            wrong.session_id = Uuid::new_v4();
+            assert!(tool
+                .execute(json!({"sessionID":id,"action":"cancel"}), &wrong)
+                .await
+                .is_err());
+            assert!(tool
+                .execute(json!({"sessionID":id,"prompt":"forbidden"}), &ctx)
+                .await
+                .is_err());
+            assert!(tool
+                .execute(
+                    json!({"sessionID":id,"agent":"general","prompt":"wrong role"}),
+                    &ctx
+                )
+                .await
+                .is_err());
+            let sent=tool.execute(json!({"sessionID":id,"agent":"explore","description":"Extra","prompt":"focus on tests"}),&ctx).await.unwrap();
+            assert!(sent.content.contains("Steered"));
+            gate.release.notify_waiters();
+            let result = tool
+                .execute(json!({"sessionID":id,"action":"wait"}), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(result.content, "first finding");
+            assert!(child.requests()[1]
+                .messages
+                .iter()
+                .any(|m| text_of(m).contains("focus on tests")));
+            assert_eq!(
+                tool.execute(list, &ctx).await.unwrap().content,
+                format!("{label} · explore · resumable · sessionID={id}")
+            );
+            assert!(tool
+                .execute(json!({"sessionID":id,"prompt":"wrong parent"}), &wrong)
+                .await
+                .is_err());
+            wrong = ctx.clone();
+            wrong.workspace_root = h.workspace.join("sibling");
+            assert!(tool
+                .execute(json!({"sessionID":id,"prompt":"wrong project"}), &wrong)
+                .await
+                .is_err());
+            let resumed = tool
+                .execute(json!({"session_id":id,"prompt":"confirm"}), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(resumed.content, "next finding");
+            assert_eq!(resumed.metadata["session_id"], id);
+            assert_eq!(resumed.metadata["resumed"], true);
+            assert!(child.requests()[2]
+                .messages
+                .iter()
+                .any(|m| text_of(m).contains("first finding")));
+            assert_eq!(h.store.created_sessions().len(), 1);
+            assert!(tool
+                .execute(
+                    json!({"sessionID":id,"background":true,"prompt":"cancel this"}),
+                    &ctx
+                )
+                .await
+                .is_ok());
+            gate.started.notified().await;
+            let cancel = tool
+                .execute(json!({"sessionID":id,"action":"cancel"}), &ctx)
+                .await
+                .unwrap();
+            assert!(cancel.content.contains("Cancelled"));
+            assert!(tool
+                .execute(json!({"sessionID":id,"prompt":"stale"}), &ctx)
+                .await
+                .is_err());
+            assert_eq!(child.requests().len(), 4);
+            gate.resume.notify_one();
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(h.runner.run_turn("coordinate"), controls)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.unwrap().final_text.as_deref(),
+            Some("parent answer")
+        );
+        let asked = permissions.0.lock().unwrap();
+        for target in [
+            "explore: forbidden",
+            "explore: focus on tests",
+            "explore: confirm",
+        ] {
+            assert!(asked.iter().any(|p| p.target == target));
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_id_refuses_ambiguous_selectors_and_plan_writes_without_a_new_child() {
+        let writer = Arc::new(ScriptedProvider::new(vec![answer("done")]));
+        let h = harness(
+            Options::new(vec![])
+                .with_subagent(SubagentConfig::new(
+                    Arc::new(ScriptedProvider::new(vec![])),
+                    cheap_model(),
+                ))
+                .with_general_subagent(SubagentConfig::new(writer.clone(), general_model())),
+        );
+        let tool = h
+            .runner
+            .config()
+            .tools
+            .iter()
+            .find(|tool| tool.name() == SUBAGENT_TOOL_NAME)
+            .unwrap();
+        let mut ctx = direct_context(
+            h.session_id,
+            h.workspace.clone(),
+            AgentMode::Build,
+            h.cancel.clone(),
+            Arc::new(AllowAllPermissionRequester),
+        );
+        let output = tool
+            .execute(
+                json!({"agent":"general","thread":"changes","prompt":"first"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let id = output.metadata["session_id"].as_str().unwrap();
+        for args in [
+            json!({"sessionID":null,"prompt":"fresh"}),
+            json!({"sessionID":id.replace('-',""),"prompt":"fresh"}),
+            json!({"sessionID":h.session_id,"prompt":"parent"}),
+            json!({"sessionID":id,"session_id":id,"prompt":"twice"}),
+            json!({"sessionID":id,"resume":true,"prompt":"ambiguous"}),
+            json!({"sessionID":id,"thread":"changes","prompt":"conflict"}),
+            json!({"sessionID":id,"agent":"explore","prompt":"switch"}),
+            json!({"sessionID":id,"model":"new","prompt":"switch"}),
+            json!({"sessionID":id,"action":"cancel","ids":["changes"]}),
+            json!({"sessionID":id,"action":"list"}),
+            json!({"sessionID":id,"action":"wait","include_shells":true}),
+            json!({"sessionID":id,"prompt":"write","background":true}),
+        ] {
+            assert!(tool.execute(args.clone(), &ctx).await.is_err(), "{args}");
+        }
+        ctx.agent_mode = AgentMode::Plan;
+        assert!(tool
+            .execute(json!({"sessionID":id,"prompt":"write"}), &ctx)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("plan mode"));
+        let list = tool
+            .execute(json!({"action":"list","include_session_ids":true}), &ctx)
+            .await
+            .unwrap();
+        assert!(!list.content.contains(id));
+        assert_eq!(h.store.created_sessions().len(), 1);
+        assert_eq!(writer.requests().len(), 1);
     }
 
     #[tokio::test]

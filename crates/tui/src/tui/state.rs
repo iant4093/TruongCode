@@ -492,6 +492,8 @@ impl ToolCard {
     }
 }
 
+pub use super::mini::summary::TurnSummary;
+
 /// One entry of the scrollable transcript.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TranscriptEntry {
@@ -523,6 +525,8 @@ pub enum TranscriptEntry {
         /// Notice text.
         text: String,
     },
+    /// Ephemeral Mini completion statistics, separate from model history.
+    TurnSummary(TurnSummary),
     /// A context-compaction summary block.
     Compaction {
         /// Summary text emitted by `ContextCompacted`.
@@ -1390,6 +1394,7 @@ struct VariantRequest {
 pub struct AppState {
     /// Affects display only. The runner and fork paths use stored history.
     pub(crate) mini_replay: Option<usize>,
+    pub(super) mini_turn: Option<super::mini::summary::Measurement>,
     /// Changes when a restored transcript replaces the visible entries.
     pub(super) transcript_epoch: u64,
     /// Workspace root the session operates in.
@@ -1554,6 +1559,7 @@ impl AppState {
             .unwrap_or_else(|| workspace_root.display().to_string());
         Self {
             mini_replay: None,
+            mini_turn: None,
             transcript_epoch: 0,
             variant_request: None,
             debug: Box::default(),
@@ -1804,6 +1810,7 @@ impl AppState {
         self.active_agent = None;
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         self.transcript.clear();
+        self.mini_turn = None;
         self.media_history = Default::default();
         self.folded_summaries.clear();
         self.tokens = TokenTotals::default();
@@ -2178,11 +2185,29 @@ impl AppState {
                 model_id,
                 usage,
                 cost_usd,
+                step,
                 ..
             } => {
+                if !self.usage.has_report(*message_id) {
+                    if let Some(turn) = &mut self.mini_turn {
+                        turn.step(*message_id, *step, model_id, *usage);
+                    }
+                }
                 self.usage_step(*message_id, model_id, *usage, *cost_usd);
             }
             AgentEvent::TurnFinished { steps, reason, .. } => {
+                if self.mini_replay.is_some()
+                    && self.turn_finished_seen
+                    && self.last_stop.is_some()
+                    && !self.busy
+                {
+                    // The host may already have reconciled this completion
+                    // from its authoritative task result after a lag.
+                    return;
+                }
+                if let Some(turn) = &mut self.mini_turn {
+                    turn.finished(*steps, *reason);
+                }
                 if let Some(id) = self.stream_assistant.or(self.stream_reasoning) {
                     self.usage.finish_stream(id);
                 }
@@ -2201,6 +2226,9 @@ impl AppState {
                 self.stream_assistant = None;
                 self.stream_reasoning = None;
                 match reason {
+                    // The host issues a single Mini summary after the owned
+                    // task settles, including when a queued prompt follows.
+                    TurnStopReason::Completed if self.mini_turn.is_some() => {}
                     TurnStopReason::Completed => {
                         let noun = if *steps == 1 { "step" } else { "steps" };
                         self.push_notice(

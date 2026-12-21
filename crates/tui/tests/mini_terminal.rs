@@ -346,7 +346,15 @@ async fn mini_pty_keeps_drafts_secret_entry_and_approval_details_on_the_alternat
     term.send(b"y");
     term.wait("All done");
     term.wait("Scrollback on");
+    term.send(F12);
+    term.wait(ENTER);
+    term.wait("140 tok");
+    term.send(F12);
+    term.wait("Scrollback on");
     let public = term.quit();
+    assert_eq!(public.matches("2 steps").count(), 1);
+    assert_eq!(public.matches("140 tok").count(), 1);
+    assert_eq!(public.matches("ctx <1%").count(), 1);
     assert!(!String::from_utf8_lossy(&term.bytes).contains("masked-secret-input"));
     for private in [
         "RECENT_REPLY",
@@ -512,4 +520,66 @@ fn settings_change_color_live_under_no_color_then_restore_auto() {
         .map(has_ansi_colors)
         .collect::<Vec<_>>();
     assert_eq!(frames, [false, true, false]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hidden_mini_summary_stays_out_of_both_views_and_live_controls_still_work() {
+    let root = tempfile::tempdir().unwrap();
+    let cassette = root.path().join("turn.jsonl");
+    let final_answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+        .lines()
+        .nth(3)
+        .unwrap();
+    fs::write(&cassette, format!("{final_answer}\n")).unwrap();
+    let server = MockCassetteServer::start(cassette).await;
+    let mut term = Pty::launch(root.path(), server.base_url(), &["--no-replay", "--mono"]);
+    term.wait("Scrollback on");
+    term.send(b"\x1bOR\x1b[F\x1b[A");
+    term.wait("Mini turn summary");
+    term.send(b"\x1b[C\x1b");
+    term.wait("Scrollback on");
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(paths.data_dir.join("tui-view.json")).unwrap()).unwrap();
+    assert_eq!(saved["turn_summary"], "hide");
+    term.send(b"private_question\r");
+    term.wait("All done");
+    term.wait("Scrollback on");
+    term.send(F12);
+    term.wait(ENTER);
+    // With default backgrounds Ratatui can move over a blank cell instead
+    // of writing it. Verify the contiguous logical line below.
+    let review_start = term.mark;
+    term.wait("All");
+    term.wait("done:");
+    term.send(F12);
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert!(public.contains("All done"));
+    let output = String::from_utf8_lossy(&term.bytes);
+    let review = String::from_utf8_lossy(&term.bytes[review_start..]);
+    let mut words = String::new();
+    for part in review.split("\x1b[") {
+        let Some(index) = part.find(|c: char| c.is_ascii_alphabetic()) else {
+            continue;
+        };
+        if part.as_bytes()[index] == b'H' {
+            words.push(' ');
+        }
+        words.push_str(&part[index + 1..]);
+    }
+    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(line.contains("All done:"));
+    for hidden in ["Turn complete", "98 tok", "1 step"] {
+        assert!(
+            !output.contains(hidden) && !line.contains(hidden),
+            "{hidden}"
+        );
+    }
+    assert_eq!(server.request_count(), 1);
+    server.shutdown().await;
 }

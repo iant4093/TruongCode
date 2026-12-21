@@ -3,6 +3,7 @@
 //! non-editable footer is repainted on the normal terminal surface.
 mod footer;
 mod history;
+pub(super) mod summary;
 
 #[cfg(test)]
 mod tests;
@@ -188,7 +189,10 @@ impl Surface {
         } else {
             replay.map(|(_, n)| n)
         };
-        let saved = end.map_or_else(String::new, |n| self.history.append(state, n, &protect));
+        let saved = end.map_or_else(String::new, |n| {
+            self.history
+                .append(state, n, usize::from(size.width), &protect)
+        });
         let frame = self.preview.draw(state, size.width, &protect);
         if saved.is_empty() && !self.resized(size) && self.last.as_ref() == Some(&frame) {
             return Ok(());

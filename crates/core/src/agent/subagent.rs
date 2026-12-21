@@ -89,12 +89,18 @@ use crate::provider::{Provider, ReasoningEffort};
 use crate::snapshot::SnapshotManager;
 use crate::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 
-use super::delegation::{Action, Delegation, State};
+use super::delegation::{Action, Delegation, Job, SessionSender, State, WorkerSession};
 use super::runner::{AgentRunner, AgentRunnerConfig};
 use super::store::{MessageStore, SessionSpec};
 use super::title::fallback_title;
 
 mod nested;
+mod session;
+
+struct Progress {
+    state: tokio::sync::watch::Sender<State>,
+    launch: SessionSender,
+}
 
 /// Tool name of the built-in subagent tool.
 pub const SUBAGENT_TOOL_NAME: &str = "subagent";
@@ -491,7 +497,7 @@ impl SubagentTool {
         task: &ChildTask,
         ctx: &ToolContext,
         existing: Option<Uuid>,
-        progress: Option<tokio::sync::watch::Sender<State>>,
+        progress: Option<Progress>,
     ) -> Result<(Uuid, Uuid, ToolOutput), ToolError> {
         let runtime = &self.runtime;
         let agent = &task.agent;
@@ -632,6 +638,15 @@ impl SubagentTool {
         // The child token is derived from the parent's: cancelling the parent
         // turn propagates to the child runner (and its provider stream).
         let _active = self.active_children.enter(child_id);
+        // Pass the ID back before the provider has to make progress. Keep
+        // the same binding across a failure or cancellation after launch.
+        let progress = progress.map(|progress| {
+            progress.launch.send_replace(Some(WorkerSession {
+                id: child_id,
+                model: task.requested.clone(),
+            }));
+            progress.state
+        });
         let child_cancel = ctx.cancel.child_token();
         let child_config = AgentRunnerConfig {
             session_id: child_id,
@@ -847,6 +862,15 @@ struct SubagentArgs {
     #[serde(default)]
     agent: Option<String>,
     thread: Option<String>,
+    #[serde(
+        default,
+        rename = "sessionID",
+        alias = "session_id",
+        deserialize_with = "session::parse_id"
+    )]
+    session_id: Option<Uuid>,
+    #[serde(default)]
+    include_session_ids: bool,
     #[serde(default)]
     resume: bool,
 }
@@ -895,8 +919,10 @@ impl Tool for SubagentTool {
             json!({
                 "type": "object",
                 "properties": {
-                    "action":{"type":"string","enum":["run","list","models","wait","steer","cancel"],"description":"Default run requires prompt. Use list for thread names or models for available overrides. For a background thread, wait collects its answer, steer adds a prompt while running, cancel stops it. Omit thread on wait to collect the next completed job. Other controls require a thread."},
-                    "description":{"type":"string","description":"Optional short title for a new child session."},
+                    "action":{"type":"string","enum":["run","list","models","wait","steer","cancel"],"description":"Default run requires prompt. Use list for thread names or models for available overrides. For a background thread, wait collects its answer, steer adds a prompt while running, cancel stops it. Omit thread on wait to collect the next completed job. Other controls require a thread or sessionID."},
+                    "description":{"type":"string","description":"Optional short title for a new child session. With background=true, provide a description or a thread name."},
+                    "sessionID":{"type":"string","description":"Direct worker ID from a background launch or list. With prompt, steer the running worker or continue its collected answer with the same agent and model. Also valid for wait, steer and cancel. Do not combine with thread, ids or resume."},
+                    "include_session_ids":{"type":"boolean","description":"With action=list, include the sessionID for each worker."},
                     "query":{"type":"string","description":"Filter action=models by a provider or model name fragment."},
                     "limit":{"type":"integer","minimum":1,"maximum":50,"description":"Model list page size (default 20)."},
                     "offset":{"type":"integer","minimum":1,"description":"1-based model list position."},
@@ -944,22 +970,12 @@ impl Tool for SubagentTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let args: SubagentArgs = serde_json::from_value(args)
+        let mut args: SubagentArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
         if ctx.agent_mode == AgentMode::Explore {
             return Err(ToolError::Other(format!(
                 "the `{SUBAGENT_TOOL_NAME}` tool cannot be invoked from explore mode"
             )));
-        }
-        if args.thread.as_ref().is_some_and(|label| {
-            !(1..=48).contains(&label.len())
-                || !label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        }) {
-            return Err(ToolError::InvalidArguments(
-                "invalid subagent thread name".into(),
-            ));
         }
         if args.ids.is_some() && (args.action != Action::Cancel || args.thread.is_some()) {
             return Err(ToolError::InvalidArguments(
@@ -985,8 +1001,27 @@ impl Tool for SubagentTool {
                 ));
             }
         }
+        if args.include_session_ids && args.action != Action::List {
+            return Err(ToolError::InvalidArguments(
+                "Use include_session_ids only with action=list.".into(),
+            ));
+        }
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let exact = self.route_session(&mut args, ctx)?;
+        if args.thread.as_ref().is_some_and(|label| {
+            !(1..=48).contains(&label.len())
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        }) {
+            return Err(ToolError::InvalidArguments(
+                "invalid subagent thread name".into(),
+            ));
+        }
         if args.action != Action::Run {
-            return self.manage(args, ctx).await;
+            return self.manage(args, ctx, exact).await;
         }
         if args.include_shells
             || args.timeout_ms.is_some()
@@ -1000,9 +1035,12 @@ impl Tool for SubagentTool {
             ));
         }
         if args.background && args.thread.is_none() {
-            return Err(ToolError::InvalidArguments(
-                "Background work requires a thread".into(),
-            ));
+            if args.description.is_none() {
+                return Err(ToolError::InvalidArguments(
+                    "Background work requires a thread or a short description".into(),
+                ));
+            }
+            args.thread = Some(format!("worker-{}", Uuid::new_v4().simple()));
         }
         if args.prompt.trim().is_empty() {
             return Err(ToolError::InvalidArguments(
@@ -1109,10 +1147,10 @@ impl Tool for SubagentTool {
         if args.background {
             let mut owned = ctx.clone();
             let role = task.agent.name();
-            let (claim, progress) =
+            let (claim, progress, launch) =
                 self.delegation
                     .register(&label, &mut owned, role, write_capable, |context| {
-                        self.reserve(context, &label, &task, args.resume)
+                        self.reserve(context, &label, &task, args.resume, args.session_id)
                     })?;
             let tool = self.clone();
             let display = if role == EXPLORE_AGENT {
@@ -1120,15 +1158,37 @@ impl Tool for SubagentTool {
             } else {
                 role
             };
-            let reply=ToolOutput::text(format!(
+            let mut ready = launch.subscribe();
+            let mut reply=ToolOutput::text(format!(
                 "Started background {display} thread {label}. Work independently, then collect its summary with action=wait and thread={label}."
             ));
+            reply.metadata = json!({"thread":label,"agent":role});
             tokio::spawn(async move {
                 let result = tool
-                    .named(&owned, &label, &task, claim, Some(progress.clone()))
+                    .named(
+                        &owned,
+                        &label,
+                        &task,
+                        claim,
+                        Some(Progress {
+                            state: progress.clone(),
+                            launch,
+                        }),
+                    )
                     .await;
                 progress.send_replace(State::Done(result.map_err(|error| error.to_string())));
             });
+            // If creation failed, the existing job still delivers the error
+            // through wait or the parent's automatic result collection.
+            let id = tokio::select! {
+                biased;
+                _=ctx.cancel.cancelled()=>return Err(ToolError::Cancelled),
+                result=ready.wait_for(Option::is_some)=>result.ok().and_then(|session|session.as_ref().map(|s|s.id)),
+            };
+            if let Some(id) = id {
+                reply.metadata["session_id"] = json!(id);
+                reply.content.push_str(&format!(" sessionID={id}"));
+            }
             return Ok(reply);
         }
         if self.delegation.inventory(ctx).contains_key(&label) {
@@ -1136,13 +1196,18 @@ impl Tool for SubagentTool {
                 "Collect this background thread with action=wait before resuming it.".into(),
             ));
         }
-        let claim = self.reserve(ctx, &label, &task, args.resume)?;
+        let claim = self.reserve(ctx, &label, &task, args.resume, args.session_id)?;
         self.named(ctx, &label, &task, claim, None).await
     }
 }
 
 impl SubagentTool {
-    async fn manage(&self, args: SubagentArgs, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn manage(
+        &self,
+        args: SubagentArgs,
+        ctx: &ToolContext,
+        exact: Option<Job>,
+    ) -> Result<ToolOutput, ToolError> {
         if args.background
             || args.allow_writes
             || args.resume
@@ -1185,7 +1250,7 @@ impl SubagentTool {
             }
             ctx.check_permission(PermissionAction::Subagent, "list")
                 .await?;
-            return self.inventory(ctx);
+            return self.inventory(ctx, args.include_session_ids);
         }
         if args.action == Action::Steer && args.prompt.trim().is_empty() {
             return Err(ToolError::InvalidArguments(
@@ -1215,7 +1280,7 @@ impl SubagentTool {
             match args.thread {
                 Some(label) => {
                     self.delegation
-                        .control(ctx, &label, args.action, &args.prompt)
+                        .control(ctx, &label, exact.as_ref(), args.action, &args.prompt)
                         .await
                 }
                 None if args.action == Action::Wait => self.delegation.wait_any(ctx).await,
@@ -1239,8 +1304,8 @@ impl SubagentTool {
             })
     }
 
-    fn inventory(&self, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let ready = if let Some(resolver) = &self.resolver {
+    fn completed(&self, ctx: &ToolContext) -> Result<Vec<super::ChildThreadSummary>, ToolError> {
+        Ok(if let Some(resolver) = &self.resolver {
             resolver.completed(ctx)?
         } else {
             let slots = self.threads.lock().unwrap_or_else(|e| e.into_inner());
@@ -1251,6 +1316,7 @@ impl SubagentTool {
                     let child = state.as_ref()?;
                     (child.parent == ctx.session_id && child.workspace == ctx.workspace_root).then(
                         || super::ChildThreadSummary {
+                            session_id: child.id,
                             label: label.clone(),
                             agent: child.agent.name().to_owned(),
                             model: child.model.clone(),
@@ -1258,11 +1324,16 @@ impl SubagentTool {
                     )
                 })
                 .collect()
-        };
+        })
+    }
+
+    fn inventory(&self, ctx: &ToolContext, include_ids: bool) -> Result<ToolOutput, ToolError> {
+        let ready = self.completed(ctx)?;
         // A completion may have been persisted just before its result
         // became collectable. Show it once, as an outstanding job first.
         let mut rows = std::collections::BTreeMap::new();
         for super::ChildThreadSummary {
+            session_id,
             label,
             agent: role,
             model,
@@ -1279,10 +1350,15 @@ impl SubagentTool {
             };
             if allowed {
                 let route = model.map_or_else(String::new, |name| format!(" · model={name}"));
-                rows.insert(label, format!("{role}{route} · resumable"));
+                let id = if include_ids {
+                    format!(" · sessionID={session_id}")
+                } else {
+                    String::new()
+                };
+                rows.insert(label, format!("{role}{route} · resumable{id}"));
             }
         }
-        for (label, status) in self.delegation.inventory(ctx) {
+        for (label, status) in self.delegation.inventory_with_ids(ctx, include_ids) {
             rows.insert(label, status);
         }
         if rows.is_empty() {
@@ -1302,7 +1378,7 @@ impl SubagentTool {
         label: &str,
         task: &ChildTask,
         claim: super::ChildThreadClaim,
-        progress: Option<tokio::sync::watch::Sender<State>>,
+        progress: Option<Progress>,
     ) -> Result<ToolOutput, ToolError> {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
@@ -1328,10 +1404,22 @@ impl SubagentTool {
         label: &str,
         task: &ChildTask,
         resume: bool,
+        expected: Option<Uuid>,
     ) -> Result<super::ChildThreadClaim, ToolError> {
         let agent = &task.agent;
         let model = task.requested.clone();
         if let Some(resolve) = &self.resolver {
+            if let Some(session_id) = expected {
+                return resolve.claim_session(
+                    ctx,
+                    &super::ChildThreadSummary {
+                        label: label.to_owned(),
+                        session_id,
+                        agent: agent.name().to_owned(),
+                        model,
+                    },
+                );
+            }
             return resolve.claim(ctx, label, agent.name(), model.as_deref(), resume);
         }
         let mut slot = self.thread(label, resume)?.try_lock_owned().map_err(|_| {
@@ -1348,6 +1436,7 @@ impl SubagentTool {
             }
             (true, Some(child))
                 if child.parent == ctx.session_id
+                    && expected.is_none_or(|id| id == child.id)
                     && child.workspace == ctx.workspace_root
                     && &child.agent == agent
                     && child.model == model =>

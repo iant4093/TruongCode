@@ -84,6 +84,7 @@ struct Reply<'a> {
     prompt: bool,
     text: Option<Cow<'a, str>>,
     tools: usize,
+    summary: Option<&'a super::summary::TurnSummary>,
 }
 
 impl Reply<'_> {
@@ -137,6 +138,7 @@ impl History {
         &mut self,
         state: &AppState,
         end: usize,
+        width: usize,
         protect: impl FnOnce() -> Option<Protection>,
     ) -> String {
         let epoch = state.transcript_epoch;
@@ -166,6 +168,23 @@ impl History {
                     boundary = false;
                     continue;
                 }
+                TranscriptEntry::TurnSummary(summary) => {
+                    // An owned completion record has no model-provided text.
+                    // Keep its position to protect interrupted replies even
+                    // when multiple jobs finish under an overlay.
+                    prompt = false;
+                    boundary = false;
+                    if !self.seen.contains(&summary.id) {
+                        pending.push(Reply {
+                            id: summary.id,
+                            prompt: false,
+                            text: None,
+                            tools: 0,
+                            summary: Some(summary),
+                        });
+                    }
+                    continue;
+                }
                 TranscriptEntry::Notice { .. }
                 | TranscriptEntry::Reasoning { .. }
                 | TranscriptEntry::Compaction { .. } => continue,
@@ -189,6 +208,7 @@ impl History {
                     prompt: std::mem::take(&mut prompt),
                     text: Some(Cow::Borrowed("")),
                     tools: 0,
+                    summary: None,
                 });
                 index
             });
@@ -215,7 +235,7 @@ impl History {
         let mut bytes = 0;
         let mut output = Vec::new();
         let mut exhausted = false;
-        let interrupted = matches!(
+        let mut interrupted = matches!(
             state.last_stop,
             Some(TurnStopReason::Cancelled | TurnStopReason::Error)
         );
@@ -230,7 +250,21 @@ impl History {
             if exhausted {
                 continue;
             }
-            let mut rendered = reply.display(guard.as_ref(), interrupted);
+            let mut rendered = if let Some(summary) = reply.summary {
+                interrupted = matches!(
+                    summary.reason,
+                    TurnStopReason::Cancelled | TurnStopReason::Error
+                );
+                if !summary.visible(state) {
+                    continue;
+                }
+                format!(
+                    "  {}\r\n",
+                    summary.line(width.saturating_sub(3), state.monochrome(), true)
+                )
+            } else {
+                reply.display(guard.as_ref(), interrupted)
+            };
             if rendered.lines().count() > MAX_LINES {
                 rendered = format!("  {OMITTED}\r\n");
             }

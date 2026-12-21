@@ -17,6 +17,7 @@ impl TranscriptEntry {
             Self::Assistant { text, .. } => ("Reply", text),
             Self::Reasoning { text, .. } => ("Thought", text),
             Self::Compaction { summary } => ("Summary", summary),
+            Self::TurnSummary(_) => ("", ""),
             Self::Notice { text, .. } => ("Notice", text),
             // Never include raw arguments, binary attachments, or hidden output.
             Self::Tool(card) => ("Tool", &card.name),
@@ -292,8 +293,9 @@ impl AppState {
             .enumerate()
             .rev()
             .filter_map(|(index, entry)| {
-                if (!self.view.thought_visible()
-                    && matches!(entry, TranscriptEntry::Reasoning { .. }))
+                if matches!(entry, TranscriptEntry::TurnSummary(_))
+                    || (!self.view.thought_visible()
+                        && matches!(entry, TranscriptEntry::Reasoning { .. }))
                     || (matches!(entry, TranscriptEntry::Compaction { .. })
                         && self.summary_folded(index))
                 {

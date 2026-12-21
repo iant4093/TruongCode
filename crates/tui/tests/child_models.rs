@@ -915,3 +915,75 @@ async fn saved_variant_does_not_override_general_or_nested_explore_defaults() {
         mock.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn worker_session_id_after_restart_keeps_model_and_discards_foreign_or_ambiguous_prompts() {
+    let temp = TempDir::new().unwrap();
+    let child = server(
+        temp.path(),
+        "worker",
+        &[answer("first observation"), answer("second observation")],
+    )
+    .await;
+    let parent = server(
+        temp.path(),
+        "parent",
+        &[
+            delegate(
+                "first",
+                json!({"thread":"audit","model":"vendor/family","prompt":"inspect"}),
+            ),
+            delegate(
+                "identify",
+                json!({"action":"list","include_session_ids":true}),
+            ),
+            answer("parent done"),
+        ],
+    )
+    .await;
+    let (owner, worker) = {
+        let first = runtime(temp.path(), parent.base_url(), child.base_url()).await;
+        run(&first).await;
+        let sessions = first.repository.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+        let worker = sessions.iter().find(|s| s.parent_id.is_some()).unwrap();
+        let ids = (worker.parent_id.unwrap(), worker.id);
+        assert!(parent.recorded_requests()[2]
+            .body
+            .contains(&format!("sessionID={}", worker.id)));
+        first.shutdown().await;
+        ids
+    };
+    parent.shutdown().await;
+    let next=server(temp.path(),"reopened",&[
+        delegate("foreign",json!({"sessionID":worker,"prompt":"foreign prompt"})),
+        answer("parent done"),
+        delegate("wrong",json!({"sessionID":worker,"prompt":"switch model","model":"muse-ember-1.1"})),
+        delegate("again",json!({"sessionID":worker,"agent":"explore","prompt":"confirm observation","description":"More checks"})),
+        answer("all done")
+    ]).await;
+    let second = runtime(temp.path(), next.base_url(), child.base_url()).await;
+    run(&second).await;
+    assert_eq!(child.request_count(), 1);
+    let original = second.repository.get_session(owner).unwrap().unwrap();
+    let outcome = second
+        .runner_for(&original)
+        .run_turn("finish")
+        .await
+        .unwrap();
+    assert_eq!(outcome.final_text.as_deref(), Some("all done"));
+    assert_eq!(second.repository.list_sessions().unwrap().len(), 3);
+    let calls = child.recorded_requests();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].json()["model"], "vendor/family");
+    assert!(calls[1].body.contains("first observation"));
+    assert!(calls[1].body.contains("confirm observation"));
+    assert!(!calls[1].body.contains("foreign prompt"));
+    assert!(!calls[1].body.contains("switch model"));
+    assert!(next.recorded_requests()[4]
+        .body
+        .contains("second observation"));
+    second.shutdown().await;
+    next.shutdown().await;
+    child.shutdown().await;
+}

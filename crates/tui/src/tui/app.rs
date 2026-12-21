@@ -1508,6 +1508,7 @@ impl Host {
             .begin(self.session_id, job_id, source == TurnSource::Queue);
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
         let runner = self.runner.clone();
+        self.state.begin_mini_turn(job_id, &runner);
         self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
         let files = self.state.pending_files.take();
@@ -1595,6 +1596,7 @@ impl Host {
         self.state.debug.start();
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
         let runner = self.runner.clone();
+        self.state.begin_mini_turn(job_id, &runner);
         self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
         tokio::spawn(async move {
@@ -2478,6 +2480,7 @@ impl Host {
         self.active_job = Some(job_id);
         self.state.debug.start();
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
+        self.state.begin_mini_turn(job_id, &runner);
         self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
         let prompt = invocation.prompt.clone();
@@ -2783,6 +2786,9 @@ impl Host {
 
     fn missed_events(&mut self, skipped: u64) {
         self.state.usage.missed();
+        if let Some(turn) = &mut self.state.mini_turn {
+            turn.missed();
+        }
         self.state.push_notice(
             NoticeKind::Warning,
             format!("Event stream lagged. {skipped} events were dropped."),
@@ -2923,6 +2929,7 @@ impl Host {
                         if !self.state.turn_finished_seen {
                             self.state.finish_turn_from_outcome(&outcome);
                         }
+                        self.state.finish_mini_turn(job_id, Some(&outcome));
                         if outcome.reason == TurnStopReason::Cancelled || self.runner.is_cancelled()
                         {
                             // The cancellation token is spent; rebuild the runner
@@ -2935,6 +2942,7 @@ impl Host {
                         if !self.state.turn_finished_seen {
                             self.state.finish_turn_with_error(&error.to_string());
                         }
+                        self.state.finish_mini_turn(job_id, None);
                         self.rebuild_runner();
                     }
                 }

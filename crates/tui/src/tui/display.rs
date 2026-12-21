@@ -44,6 +44,15 @@ enum Summaries {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
+enum TurnSummaries {
+    #[default]
+    Auto,
+    Show,
+    Hide,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum TabStrip {
     #[default]
     Auto,
@@ -68,6 +77,7 @@ pub(super) struct TranscriptDisplay {
     pub file_context: bool,
     pub paste_summary: bool,
     pub colors: ColorMode,
+    turn_summary: TurnSummaries,
     pub prompt_hints: bool,
     tab_strip: TabStrip,
     pub mouse_capture: bool,
@@ -93,6 +103,7 @@ impl Default for TranscriptDisplay {
             file_context: true,
             paste_summary: true,
             colors: ColorMode::Auto,
+            turn_summary: TurnSummaries::Auto,
             prompt_hints: true,
             tab_strip: TabStrip::default(),
             mouse_capture: true,
@@ -124,11 +135,12 @@ pub(super) enum Setting {
     Title,
     FileContext,
     PasteSummary,
+    TurnSummary,
     Colors,
 }
 
 impl Setting {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -148,6 +160,7 @@ impl Setting {
         Self::Title,
         Self::FileContext,
         Self::PasteSummary,
+        Self::TurnSummary,
         Self::Colors,
     ];
 
@@ -172,6 +185,7 @@ impl Setting {
             Self::Title => "Terminal title",
             Self::FileContext => "File context",
             Self::PasteSummary => "Paste summary",
+            Self::TurnSummary => "Mini turn summary",
             Self::Colors => "Terminal colors",
         }
     }
@@ -200,6 +214,7 @@ impl Setting {
             Self::Title => "Show TruongCode and current activity in the terminal title. Chat names and paths stay private.",
             Self::FileContext => "Show file references and local editor selections. Ctrl+X A reviews saved lines. Ctrl+X H clears the selection.",
             Self::PasteSummary => "Fold large pastes while editing. Ctrl+X V reveals them. The prompt keeps the full text.",
+            Self::TurnSummary => "Mini shows time, steps, tokens and final context when reported. Auto hides at low verbosity. Existing scrollback is unchanged.",
             Self::Colors => "Auto follows NO_COLOR. Launch flags --mono and --color override this setting.",
             Self::Leader => "Wait 250 to 10000 milliseconds for a shortcut after Ctrl+X.",
         }
@@ -247,9 +262,11 @@ impl TranscriptDisplay {
         // Auto is the old on-disk behavior. Omit it only after merging,
         // so changing an unrelated setting cannot lose another terminal's
         // explicit choice or reintroduce a color it just reset.
-        if next.get("colors").is_some_and(|value| value == "auto") {
-            if let Some(values) = next.as_object_mut() {
-                values.remove("colors");
+        if let Some(values) = next.as_object_mut() {
+            for key in ["colors", "turn_summary"] {
+                if values.get(key).is_some_and(|value| value == "auto") {
+                    values.remove(key);
+                }
             }
         }
         preference_store::replace(
@@ -258,6 +275,11 @@ impl TranscriptDisplay {
             &serde_json::to_vec(&next)?,
             MAX_SETTINGS_BYTES,
         )
+    }
+
+    pub(super) fn show_turn_summary(self) -> bool {
+        self.turn_summary == TurnSummaries::Show
+            || (self.turn_summary == TurnSummaries::Auto && self.verbosity != Verbosity::Low)
     }
 
     pub fn value(self, option: Setting) -> String {
@@ -324,6 +346,11 @@ impl TranscriptDisplay {
             Setting::Title => toggle(self.terminal_title),
             Setting::FileContext => toggle(self.file_context),
             Setting::PasteSummary => toggle(self.paste_summary),
+            Setting::TurnSummary => match self.turn_summary {
+                TurnSummaries::Auto => "Auto",
+                TurnSummaries::Show => "Show",
+                TurnSummaries::Hide => "Hide",
+            },
             Setting::Colors => self.colors.label(),
             Setting::Hints => toggle(self.prompt_hints),
             Setting::Tabs => match self.tab_strip {
@@ -385,6 +412,15 @@ impl TranscriptDisplay {
             Setting::Title => self.terminal_title = !self.terminal_title,
             Setting::FileContext => self.file_context = !self.file_context,
             Setting::PasteSummary => self.paste_summary = !self.paste_summary,
+            Setting::TurnSummary => cycle(
+                &mut self.turn_summary,
+                [
+                    TurnSummaries::Auto,
+                    TurnSummaries::Hide,
+                    TurnSummaries::Show,
+                ],
+                reverse,
+            ),
             Setting::Colors => cycle(
                 &mut self.colors,
                 [ColorMode::Auto, ColorMode::Never, ColorMode::Always],
@@ -496,6 +532,7 @@ impl AppState {
                 | Setting::Scrollbar
                 | Setting::Exploration
                 | Setting::Summaries
+                | Setting::TurnSummary
                 | Setting::Thinking
                 | Setting::Tools
                 | Setting::Markdown

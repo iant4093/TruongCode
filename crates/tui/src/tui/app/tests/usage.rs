@@ -374,3 +374,49 @@ async fn manual_budget_mini_workers_zero_usage_and_invalid_cost_never_reuse_a_fu
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn mini_queue_has_one_summary_per_job_and_never_sends_or_replays_them() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.mini_replay = Some(0);
+    host.options.mini_replay = Some(0);
+    host.rename_session(host.session_id, "Named".into());
+    submit_draft(&mut host, "first mini request").await;
+    queue_text(&mut host, "second mini request").await;
+    next_turn(&mut host).await;
+    next_turn(&mut host).await;
+    assert!(host.state.mini_turn.is_none());
+    let screen = rendered_screen(&host.state);
+    assert_eq!(screen.matches("1 step").count(), 2, "{screen}");
+    assert_eq!(screen.matches("17 tok").count(), 2, "{screen}");
+    assert!(!screen.contains("Turn complete"));
+    let rows = host
+        .state
+        .transcript
+        .iter()
+        .filter(|entry| matches!(entry, TranscriptEntry::TurnSummary(_)))
+        .count();
+    assert_eq!(rows, 2);
+    let requests = endpoint.turn_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1].contains("first mini request") && requests[1].contains("second mini request")
+    );
+    assert!(!requests[1].contains("17 tok"));
+    let saved = host
+        .runtime
+        .repository
+        .load_messages(host.session_id)
+        .unwrap();
+    assert!(!serde_json::to_string(&saved).unwrap().contains("17 tok"));
+    let mut replay = AppState::new(&host.runtime.workspace_root);
+    replay.mini_replay = Some(200);
+    replay.load_messages(&saved);
+    assert!(!replay
+        .transcript
+        .iter()
+        .any(|entry| matches!(entry, TranscriptEntry::TurnSummary(_))));
+    endpoint.shutdown();
+}

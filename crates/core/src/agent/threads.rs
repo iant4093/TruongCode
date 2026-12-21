@@ -1,5 +1,5 @@
 //! Scoped continuation of named child sessions. Hosts may persist the
-//! association, but the model can only supply a parent-local label.
+//! association. Both local names and session IDs require the same verified binding.
 use crate::{ToolContext, ToolError};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -8,6 +8,8 @@ use uuid::Uuid;
 /// A completed name and its explicit routing choice, without message content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChildThreadSummary {
+    /// The verified direct child. A name alone is not a stable identity.
+    pub session_id: Uuid,
     pub label: String,
     pub agent: String,
     pub model: Option<String>,
@@ -24,6 +26,18 @@ pub trait ChildThreadResolver: Send + Sync {
         model: Option<&str>,
         resume: bool,
     ) -> Result<ChildThreadClaim, ToolError>;
+    /// Reserve exactly this completed binding after the permission check.
+    /// A host must check the ID atomically with the usual scope and route
+    /// checks so a recycled name can never redirect a follow-up.
+    fn claim_session(
+        &self,
+        _ctx: &ToolContext,
+        _child: &ChildThreadSummary,
+    ) -> Result<ChildThreadClaim, ToolError> {
+        Err(ToolError::InvalidInput(
+            "This host cannot resume workers by session ID.".into(),
+        ))
+    }
     /// Return only completed labels in this parent.
     fn completed(&self, ctx: &ToolContext) -> Result<Vec<ChildThreadSummary>, ToolError>;
 }

@@ -127,7 +127,11 @@ impl Preview {
             };
             format!(" {mark} Waiting for the current step")
         } else if matches!(
-            state.transcript.last(),
+            state
+                .transcript
+                .iter()
+                .rev()
+                .find(|entry| !matches!(entry, TranscriptEntry::TurnSummary(_))),
             Some(TranscriptEntry::Notice {
                 kind: NoticeKind::Warning | NoticeKind::Error,
                 ..

@@ -90,7 +90,7 @@ impl SqliteRepository {
             parent,
             caller,
             (workspace, "."),
-            label,
+            (label, None),
             (agent, None),
             resume,
         )
@@ -101,12 +101,12 @@ impl SqliteRepository {
         parent: Uuid,
         caller: Uuid,
         (workspace, directory): (&str, &str),
-        label: &str,
+        target: (&str, Option<Uuid>),
         route: (&str, Option<&str>),
         resume: bool,
     ) -> Result<ChildThreadClaim, ToolError> {
         let lease = self
-            .reserve_thread(parent, caller, workspace, label, route, resume)
+            .reserve_thread(parent, caller, workspace, target, route, resume)
             .map_err(|_| unavailable())?
             .ok_or_else(unavailable)?;
         let repo = self.clone();
@@ -128,7 +128,7 @@ impl SqliteRepository {
         parent: Uuid,
         caller: Uuid,
         workspace: &str,
-        label: &str,
+        (label, expected): (&str, Option<Uuid>),
         (agent, model): (&str, Option<&str>),
         resume: bool,
     ) -> Result<Option<Lease>, StorageError> {
@@ -157,9 +157,10 @@ impl SqliteRepository {
             let previous = tx.query_row(
                 "UPDATE child_threads SET lease=?1, updated_at=?2, caller=?3
                  WHERE parent=?4 AND label=?5 AND agent=?6 AND workspace=?7 AND model IS ?8 AND lease IS NULL
+                 AND (?9 IS NULL OR child=?9)
                  AND (SELECT seq FROM messages WHERE id=caller)<=(SELECT seq FROM messages WHERE id=?3)
                  RETURNING child",
-                params![token, now, caller, parent, label, agent, workspace,model],
+                params![token, now, caller, parent, label, agent, workspace,model,expected.map(|id|id.to_string())],
                 |row| row.get::<_, String>(0),
             ).optional()?;
             let existing = previous.as_deref().and_then(|id| Uuid::parse_str(id).ok());
@@ -247,7 +248,7 @@ impl SqliteRepository {
 
 // Automatic compaction can append a user-role summary after the final
 // assistant. No other later message, even an empty one, is safe to resume.
-const VERIFIED: &str = "SELECT t.label,t.agent,t.model,t.lease,t.parent,t.workspace FROM child_threads t
+const VERIFIED: &str = "SELECT t.label,t.agent,t.model,t.lease,t.parent,t.workspace,t.child FROM child_threads t
              JOIN sessions s ON s.id=t.child AND s.workspace_path=t.workspace AND s.parent_id=t.parent
              JOIN messages a ON a.id=t.answer AND a.session_id=t.child AND a.role='assistant'
              WHERE t.parent<>t.child
@@ -276,13 +277,22 @@ impl SqliteRepository {
     ) -> Result<Vec<ChildThreadSummary>, StorageError> {
         let db = self.lock()?;
         let mut query = db.prepare(&format!(
-            "SELECT label,agent,model FROM ({VERIFIED})
+            "SELECT label,agent,model,child FROM ({VERIFIED})
              WHERE parent=?1 AND workspace=?2 AND lease IS NULL
              AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND workspace_path=?2)
              ORDER BY label LIMIT ?3"
         ))?;
         let names = query.query_map(params![parent.to_string(), workspace, MAX_NAMES], |row| {
+            let raw: String = row.get(3)?;
+            let session_id = Uuid::parse_str(&raw).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    3,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
             Ok(ChildThreadSummary {
+                session_id,
                 label: row.get(0)?,
                 agent: row.get(1)?,
                 model: row.get(2)?,
@@ -317,9 +327,28 @@ impl opencode_core::agent::ChildThreadResolver for SqliteRepository {
                 &opencode_core::normalize_path(&ctx.workspace_root),
                 &directory,
             ),
-            label,
+            (label, None),
             (agent, model),
             resume,
+        )
+    }
+    fn claim_session(
+        &self,
+        ctx: &opencode_core::ToolContext,
+        child: &ChildThreadSummary,
+    ) -> Result<ChildThreadClaim, ToolError> {
+        // Existing workers retain their own saved directory. Check the
+        // caller's workspace before acquiring the same exclusive lease.
+        ctx.working_dir
+            .strip_prefix(&ctx.workspace_root)
+            .map_err(|_| unavailable())?;
+        self.claim_routed_thread(
+            ctx.session_id,
+            ctx.message_id,
+            (&opencode_core::normalize_path(&ctx.workspace_root), "."),
+            (&child.label, Some(child.session_id)),
+            (&child.agent, child.model.as_deref()),
+            true,
         )
     }
     fn completed(
@@ -359,7 +388,7 @@ mod tests {
             parent,
             caller,
             "/project",
-            "audit",
+            ("audit", None),
             ("explore", None),
             resume,
         )
@@ -389,7 +418,7 @@ mod tests {
                 parent,
                 caller,
                 "/project",
-                "parse",
+                ("parse", None),
                 ("explore", model),
                 resume,
             )
@@ -416,6 +445,40 @@ mod tests {
     }
 
     #[test]
+    fn exact_follow_up_rejects_reused_label_without_claiming_or_erasing_replacement() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let (parent, caller, old, _) = completed(&db);
+        let stale = db.completed_names(parent, "/project").unwrap().remove(0);
+        assert_eq!(stale.session_id, old);
+        let abandoned = claim(&db, parent, caller, true).unwrap();
+        assert!(db.finish_thread(&abandoned.token, None).unwrap());
+        let new = claim(&db, parent, caller, false).unwrap();
+        let child = session(&db, Some(parent), "/project");
+        assert!(db
+            .finish_thread(&new.token, Some((child, turn(&db, child))))
+            .unwrap());
+        let exact = |id| {
+            db.reserve_thread(
+                parent,
+                caller,
+                "/project",
+                (&stale.label, Some(id)),
+                (&stale.agent, stale.model.as_deref()),
+                true,
+            )
+            .unwrap()
+        };
+        assert!(exact(old).is_none());
+        assert_eq!(
+            db.completed_names(parent, "/project").unwrap()[0].session_id,
+            child
+        );
+        let lease = exact(child).unwrap();
+        assert_eq!(lease.existing, Some(child));
+        assert!(exact(child).is_none());
+    }
+
+    #[test]
     fn inventory_excludes_foreign_stale_and_reserved_threads() {
         let db = SqliteRepository::open_in_memory().unwrap();
         let (parent, caller, child, _) = completed(&db);
@@ -423,6 +486,7 @@ mod tests {
         assert_eq!(
             list(),
             vec![ChildThreadSummary {
+                session_id: child,
                 label: "audit".to_owned(),
                 agent: "explore".to_owned(),
                 model: None

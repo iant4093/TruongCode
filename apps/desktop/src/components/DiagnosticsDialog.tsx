@@ -3,6 +3,8 @@ import { Activity, Copy, FileDown, FolderOpen, RefreshCw, X } from 'lucide-react
 import { openDiagnosticsCapture, saveDiagnosticsCapture } from '../contract';
 import { copyToClipboard } from '../lib/clipboard';
 import { captureJson, type DiagnosticAction, type DiagnosticCapture } from '../lib/diagnostics';
+import type { DiagnosticHistory } from '../lib/diagnosticHistory';
+import { DiagnosticSummary, DiagnosticsReplay } from './DiagnosticsReplay';
 import { getContextMenuRequest } from './ContextMenu';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { Badge } from './ui';
@@ -12,6 +14,8 @@ interface Props {
   capture: DiagnosticCapture;
   onRefresh: () => DiagnosticCapture;
   onClose: () => void;
+  replay?: boolean;
+  recording?: { history: DiagnosticHistory; onRecord: (resume: boolean) => void };
 }
 
 type Operation = 'open' | 'save' | 'copy';
@@ -22,29 +26,10 @@ const errors = {
 };
 const pendingText = { open: 'Opening…', save: 'Saving…', copy: 'Copying…' };
 
-function Summary({ data }: { data: DiagnosticCapture }) {
-  const count = (n: number) => n === 65535 ? '65535+' : String(n);
-  const platforms = { mac: 'macOS', windows: 'Windows', other: 'Other' };
-  const activities = { running: 'Running', idle: 'Idle', cancelling: 'Stopping' };
-  const capabilities = [
-    data.thinking && 'Thinking', data.caching && 'Caching', data.fast && 'Fast mode',
-  ].filter(Boolean).join(', ');
-  return <dl className="diagnostics-summary">
-    <dt>App version</dt><dd>{data.version === 'unavailable' ? 'Unavailable' : data.version}</dd>
-    <dt>Platform</dt><dd>{platforms[data.platform]} · {data.runtime === 'desktop' ? 'Desktop' : 'Preview'}</dd>
-    <dt>Layout</dt><dd>{data.layout === 'compact' ? 'Compact' : 'Regular'}</dd>
-    <dt>Activity</dt><dd>{activities[data.activity]} · {count(data.running)} running</dd>
-    <dt>Startup warnings</dt><dd>{count(data.warnings)}</dd>
-    <dt>Loaded models</dt><dd>{count(data.models)}</dd>
-    <dt>Model capabilities</dt><dd>{capabilities || 'None reported'}</dd>
-    <dt>Custom agents</dt><dd>{count(data.agents)}</dd>
-    <dt>Language server</dt><dd>{count(data.lsp_errors)} errors · {count(data.lsp_warnings)} warnings</dd>
-  </dl>;
-}
-
 /** Local snapshots stay still while the user reviews them. Copy and Save
  * always use exactly the displayed capture, including after opening a file. */
-export function DiagnosticsDialog({ action, capture, onRefresh, onClose }: Props) {
+export function DiagnosticsDialog({ action, capture, onRefresh, onClose, replay, recording }: Props) {
+  const [review, setReview] = useState(!!recording && !!replay && action === 'inspect');
   const panel = useRef<HTMLDivElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const active = useRef(false);
@@ -103,35 +88,45 @@ export function DiagnosticsDialog({ action, capture, onRefresh, onClose }: Props
       <header>
         <Activity size={17} aria-hidden="true" />
         <h3 id="diagnostics-title">Diagnostics</h3>
-        <Badge tone="muted">{shown.fromFile ? 'Saved file' : 'This window'} · v1</Badge>
+        <Badge tone="muted">{review ? 'In memory' : (shown.fromFile ? 'Saved file' : 'This window') + ' · v1'}</Badge>
         <button ref={close} type="button" className="icon-button" aria-label="Close diagnostics"
           title="Close (Esc)" onClick={onClose}><X size={16} aria-hidden="true" /></button>
       </header>
+      {recording && <div className="segmented-control" role="group" aria-label="Diagnostics view">
+        <button type="button" className="button" disabled={!!pending} aria-pressed={!review}
+          onClick={() => setReview(false)}>Snapshot</button>
+        <button type="button" className="button" disabled={!!pending} aria-pressed={review}
+          onClick={() => setReview(true)}>Replay</button>
+      </div>}
       <p id="diagnostics-privacy">
-        This snapshot excludes prompts, logs, paths, names and credentials. Nothing is uploaded.
+        {review
+          ? 'Replay stays in memory. No prompts, paths, keys or logs are stored. Nothing is uploaded.'
+          : 'This snapshot excludes prompts, logs, paths, names and credentials. Nothing is uploaded.'}
       </p>
-      <Summary data={shown.data} />
-      <div className="diagnostics-notice muted" role={notice?.error ? 'alert' : 'status'}>
-        {pending ? pendingText[pending] : notice?.text ?? (files
-          ? 'Refresh to capture the current window again.' : 'Open and Save are available in the desktop app.')}
-      </div>
-      <footer>
-        <button className="button button-quiet" type="button" disabled={!!pending} onClick={() => {
-          setShown({ data: onRefresh(), fromFile: false });
-          setNotice({ error: false, text: 'Captured the current window.' });
-        }}>
-          <RefreshCw size={14} aria-hidden="true" /> {shown.fromFile ? 'Show current' : 'Refresh'}
-        </button>
-        <button className="button" type="button" disabled={!!pending || !files} onClick={() => void perform('open')}>
-          <FolderOpen size={14} aria-hidden="true" /> Open…
-        </button>
-        <button className="button" type="button" disabled={!!pending || !files} onClick={() => void perform('save')}>
-          <FileDown size={14} aria-hidden="true" /> Save…
-        </button>
-        <button className="button button-primary" type="button" disabled={!!pending} onClick={() => void perform('copy')}>
-          <Copy size={14} aria-hidden="true" /> Copy JSON
-        </button>
-      </footer>
+      {review && recording ? <DiagnosticsReplay {...recording} /> : <>
+        <DiagnosticSummary data={shown.data} />
+        <div className="diagnostics-notice muted" role={notice?.error ? 'alert' : 'status'}>
+          {pending ? pendingText[pending] : notice?.text ?? (files
+            ? 'Refresh to capture the current window again.' : 'Open and Save are available in the desktop app.')}
+        </div>
+        <footer>
+          <button className="button button-quiet" type="button" disabled={!!pending} onClick={() => {
+            setShown({ data: onRefresh(), fromFile: false });
+            setNotice({ error: false, text: 'Captured the current window.' });
+          }}>
+            <RefreshCw size={14} aria-hidden="true" /> {shown.fromFile ? 'Show current' : 'Refresh'}
+          </button>
+          <button className="button" type="button" disabled={!!pending || !files} onClick={() => void perform('open')}>
+            <FolderOpen size={14} aria-hidden="true" /> Open…
+          </button>
+          <button className="button" type="button" disabled={!!pending || !files} onClick={() => void perform('save')}>
+            <FileDown size={14} aria-hidden="true" /> Save…
+          </button>
+          <button className="button button-primary" type="button" disabled={!!pending} onClick={() => void perform('copy')}>
+            <Copy size={14} aria-hidden="true" /> Copy JSON
+          </button>
+        </footer>
+      </>}
     </div>
   </div>;
 }

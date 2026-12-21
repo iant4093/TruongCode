@@ -214,6 +214,8 @@ import {
 import { BrandWordmark } from './components/BrandWordmark';
 import { ArtifactLibrary, type ArtifactOwner } from './components/ArtifactLibrary';
 import { DiagnosticsDialog } from './components/DiagnosticsDialog';
+import { RecordingIndicator } from './components/DiagnosticsReplay';
+import { DiagnosticHistory } from './lib/diagnosticHistory';
 import { ContextMeter, UsageDialog } from './components/ContextMeter';
 import { contextDetails } from './lib/contextUsage';
 import { createDiagnosticCapture, type DiagnosticAction, type DiagnosticCapture } from './lib/diagnostics';
@@ -1075,7 +1077,7 @@ interface AppState {
   mcpPickerOpen: boolean;
   messageNavSession: string | null;
   artifactLibrary: ArtifactOwner | null;
-  diagnostics: { action: DiagnosticAction; capture: DiagnosticCapture } | null;
+  diagnostics: { action: DiagnosticAction; capture: DiagnosticCapture; replay: boolean } | null;
   usageSession: string | null;
   messageNavAnnouncement: { sessionId: string; turnId?: string; text: string } | null;
   /** T17 in-session find (⌘F): query, active match, total + overlay rectangles. */
@@ -1616,6 +1618,8 @@ function initialAppState(): AppState {
 export function App() {
   const [state, setState] = useState<AppState>(initialAppState);
   const ref = useRef<AppState>(state);
+  const [diagnosticHistory] = useState(() => new DiagnosticHistory());
+  useEffect(() => () => diagnosticHistory.clear(), [diagnosticHistory]);
   const panelClosedAt = useRef<number | null>(null);
   const [draftBook, setDraftBook] = useState(() => loadWorkspaceDrafts());
   const draftBookRef = useRef(draftBook);
@@ -1720,7 +1724,14 @@ export function App() {
         next.diagnostics || next.paletteOpen || diagnosticsBlocked(next))) {
       next = { ...next, usageSession: null };
     }
-    if (next.diagnostics && (next.paletteOpen || diagnosticsBlocked(next))) {
+    // Revoke the timer synchronously, including a rapid A → B → A switch.
+    // A paused recording never resumes on its own after a private prompt.
+    const clearRecording = prior.board.workspacePath !== next.board.workspacePath ||
+      next.phase !== 'ready' || next.setupReconfigure;
+    if (clearRecording) diagnosticHistory.clear();
+    else if (next.secretEditor || next.secretRequests.pending.length || next.questions.pending.length ||
+        next.permissionPending || currentPermission(next.board.permissions)) diagnosticHistory.pause(true);
+    if (next.diagnostics && (clearRecording || next.paletteOpen || diagnosticsBlocked(next))) {
       next = { ...next, diagnostics: null };
     }
     if (next.artifactLibrary && (next.artifactLibrary.sessionId !== next.board.activeSessionId ||
@@ -9949,14 +9960,14 @@ export function App() {
     void handleCompact();
   }
 
-  function openDiagnostics(action: DiagnosticAction, anchor: HTMLElement | null) {
+  function openDiagnostics(action: DiagnosticAction, anchor: HTMLElement | null, replay = false) {
     const cur = ref.current;
     if (cur.diagnostics || cur.paletteOpen || diagnosticsBlocked(cur) ||
         (action !== 'inspect' && !isTauri())) return;
     diagnosticsFocus.current = anchor;
     const capture = snapshotDiagnostics();
     update((s) => ({
-      ...s, diagnostics: { action, capture },
+      ...s, diagnostics: { action, capture, replay },
       projectMenuAnchor: null, sessionMenu: null, worktreeMenuAnchor: null,
     }));
   }
@@ -16158,6 +16169,8 @@ export function App() {
         <main className="workspace panel-shell">
           <div className="panel-drag-strip" data-tauri-drag-region aria-hidden="true" />
           {body}
+          <RecordingIndicator history={diagnosticHistory} blocked={!!diagnosticsBlocked(state)}
+            onReview={(anchor) => openDiagnostics('inspect', anchor, true)} />
           {state.phase === 'ready' && !state.setupReconfigure && (
             <TerminalPanel
               blocked={modalOpen || !!activeQuestion || !!activeSecretRequest || state.workspaceBusy ||
@@ -16505,6 +16518,16 @@ export function App() {
         <DiagnosticsDialog
           {...state.diagnostics}
           onRefresh={snapshotDiagnostics}
+          recording={{
+            history: diagnosticHistory,
+            onRecord: (resume) => {
+              const cur = ref.current;
+              if (!cur.diagnostics || cur.diagnostics !== state.diagnostics || cur.secretEditor ||
+                  cur.permissionPending || diagnosticsBlocked(cur)) return;
+              if (resume) diagnosticHistory.resume(snapshotDiagnostics);
+              else diagnosticHistory.start(snapshotDiagnostics);
+            },
+          }}
           onClose={closeDiagnostics}
         />
       )}

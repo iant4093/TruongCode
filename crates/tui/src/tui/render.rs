@@ -797,6 +797,14 @@ fn transcript_layout(
                 render_tool_card(&mut out, card, state, selected, width, theme);
                 card_ranges.push((start, out.len()));
             }
+            TranscriptEntry::TurnSummary(summary) => {
+                if summary.visible(state) {
+                    let line = summary.line(width, state.monochrome(), false);
+                    if !line.is_empty() {
+                        out.push(Line::styled(line, theme.muted_style()));
+                    }
+                }
+            }
             TranscriptEntry::Notice { kind, text } => {
                 render_notice(&mut out, *kind, text, width, theme);
             }

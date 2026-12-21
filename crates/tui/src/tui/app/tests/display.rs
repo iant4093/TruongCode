@@ -67,11 +67,18 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
         Overlay::Transcript { selected: 0 }
     ));
     press(&mut host, KeyCode::End).await;
+    press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
         Overlay::Transcript { selected: 19 }
     ));
-    assert_eq!(Setting::ALL[19], Setting::Colors);
+    assert_eq!(Setting::ALL[19], Setting::TurnSummary);
+    press(&mut host, KeyCode::End).await;
+    assert!(matches!(
+        host.state.overlay,
+        Overlay::Transcript { selected: 20 }
+    ));
+    assert_eq!(Setting::ALL[20], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -137,6 +144,7 @@ async fn palette_finds_display_toggles_without_editing_or_sending_drafts() {
         Setting::Title,
         Setting::FileContext,
         Setting::PasteSummary,
+        Setting::TurnSummary,
         Setting::Colors,
     ] {
         let before = host.state.view;
