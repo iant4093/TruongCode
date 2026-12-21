@@ -7,6 +7,7 @@ import {
 import { getContextMenuRequest, hideContextMenu, openGenericContextMenu } from './ContextMenu';
 import type { FileContextActions } from './FileSource';
 import { MarkdownView } from './MarkdownView';
+import { retainMarkdownFocus } from '../lib/markdownHeadings';
 
 export function MarkdownFilePreview({ file, text, mermaid, context, revision, blocked, ready, onClick }: {
   file: WorkspaceFileContent;
@@ -26,6 +27,11 @@ export function MarkdownFilePreview({ file, text, mermaid, context, revision, bl
   const latest = useRef({ context, ready });
   latest.current = { context, ready };
   const [selection, setSelection] = useState<MarkdownSelection | null>(null);
+
+  useLayoutEffect(() => {
+    const region = root.current;
+    if (region && !blocked) return retainMarkdownFocus(region, () => latest.current.ready());
+  }, [file, text, revision, blocked]);
 
   function read() {
     return live.current === owner && active && latest.current.ready() && root.current
@@ -101,7 +107,7 @@ export function MarkdownFilePreview({ file, text, mermaid, context, revision, bl
   };
   return (
     <>
-      <div className="file-preview-scroll" onClick={onClick}>
+      <div className="file-preview-scroll" onClick={onClick} onAuxClick={onClick}>
         <div ref={root} className="file-preview-markdown" data-markdown-preview role="region"
           aria-label={'Markdown preview of ' + file.path} tabIndex={0} onContextMenu={menuAtPointer}>
           <MarkdownView key={file.path} text={text} mermaid={mermaid} />

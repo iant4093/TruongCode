@@ -120,7 +120,7 @@ impl Host {
         !self.live_tabs.contains_key(&row.id) && self.primary_tab_target(row)
     }
 
-    fn tab_owner_matches(&self, row: &SessionRecord) -> bool {
+    pub(super) fn tab_owner_matches(&self, row: &SessionRecord) -> bool {
         self.session_id == row.id
             && self.state.session_id == Some(row.id)
             && self.state.worker_parent.is_none()
@@ -237,6 +237,10 @@ impl Host {
         self.state
             .followups
             .transfer_paused(parking.then_some(previous), &mut next.state.followups);
+        // An old screen's completion must not follow its host across a
+        // switch. Keep the request IDs so existing prompts stay quiet.
+        self.bells.hidden.clear();
+        next.bells.hidden.clear();
         self.state.exchange_tab_ui(&mut next.state);
         mem::swap(&mut self.workspaces, &mut next.workspaces);
         mem::swap(&mut self.live_tabs, &mut next.live_tabs);
@@ -337,6 +341,11 @@ impl Host {
             }
             let failed = done && peer.state.last_exit_code != 0;
             if done {
+                if peer.session_id == id
+                    && peer.take_local_bell(self.state.view.bell != crate::tui::display::Bell::Off)
+                {
+                    self.bells.hidden.push(id);
+                }
                 peer.state
                     .followups
                     .transfer_paused(None, &mut self.state.followups);

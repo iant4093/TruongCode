@@ -210,6 +210,40 @@ fn paths_from_env_lookup_uses_appdata_on_windows() {
 }
 
 #[test]
+fn background_compaction_requires_global_opt_in_and_both_automatic_layers() {
+    let on = "background_compaction = true";
+    let off = "background_compaction = false";
+    let manual = "auto_compaction = false";
+    for (global, project, expected) in [
+        ("", "", false),
+        ("", on, false),
+        (off, on, false),
+        (on, "", true),
+        (on, on, true),
+        (on, off, false),
+        (on, manual, false),
+        (
+            "background_compaction=true\nauto_compaction=false",
+            on,
+            false,
+        ),
+        (on, "compaction_threshold=0.95", true),
+    ] {
+        let fixture = Fixture::new();
+        fixture.write_global(global);
+        fixture.write_project(project);
+        assert_eq!(
+            fixture.load().config.background_compaction,
+            expected,
+            "{global} {project}"
+        );
+    }
+    let fixture = Fixture::new();
+    fixture.write_global("background_compaction = 'yes'");
+    assert!(fixture.load_result().is_err());
+}
+
+#[test]
 fn automatic_compaction_preserves_explicit_thresholds_and_global_opt_out() {
     for (global, project, expected, threshold) in [
         ("auto_compaction = true", "", AutoCompaction::Metered, 0.8),

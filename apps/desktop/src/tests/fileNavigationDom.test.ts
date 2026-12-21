@@ -146,6 +146,181 @@ it('opens encoded Markdown only on activation through the guarded viewer and res
   expect(bridge.external).not.toHaveBeenCalled();
 });
 
+const preview = '[data-markdown-preview]';
+const previewLink = preview + ' a[href]';
+
+function markdown(path: string, content: string): WorkspaceFileContent {
+  return { ...source(path), extension: 'md', language: 'Markdown', content };
+}
+
+async function openGuide(content: string) {
+  bridge.read.mockResolvedValueOnce(markdown('docs/guide.md', content));
+  await mount('[Guide](docs/guide.md)');
+  await activate(link);
+  expect(container.querySelector(previewLink)).not.toBeNull();
+}
+
+it('moves within the displayed preview, including colliding duplicate names, without a second read or global ID', async () => {
+  const hash = window.location.hash;
+  await openGuide('[**Jump**](#usage-2) [Unicode](./guide.md#%C3%9CBER%20%E5%89%8D%E7%AB%AF) [Miss](#absent)\n\n' +
+    '# Usage\n\n## Usage-1\n\n~~~md\n# Usage\n~~~\n\n### **Usage**\n\nÜBER 前端!\n---');
+  const viewer = container.querySelector<HTMLElement>('.file-preview-scroll')!;
+  const duplicate = viewer.querySelector<HTMLElement>('h3')!;
+  const unicode = viewer.querySelectorAll('h2')[1];
+  const outside = document.createElement('h3');
+  outside.id = 'usage-2';
+  outside.textContent = 'Usage';
+  container.prepend(outside);
+  vi.spyOn(duplicate, 'getBoundingClientRect').mockReturnValue({ top: 524 } as DOMRect);
+  expect((await activate(previewLink + ' strong')).defaultPrevented).toBe(true);
+  expect(viewer.scrollTop).toBe(500);
+  expect(document.activeElement).toBe(duplicate);
+  expect(duplicate.hasAttribute('id')).toBe(false);
+  await activate(preview + ' a[href^="./guide"]');
+  expect(document.activeElement).toBe(unicode);
+  await activate(preview + ' a[href="#absent"]');
+  expect(document.activeElement).toBe(unicode);
+  expect(window.location.hash).toBe(hash);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith('docs/guide.md');
+  expect(bridge.external).not.toHaveBeenCalled();
+  expect(window.open).not.toHaveBeenCalled();
+});
+
+it('opens an encoded relative document at a rendered heading even after its tab was saved in Source mode', async () => {
+  const linkText = '[Details](../notes/plan%20%232.md?raw=1#Unique%20%C3%A9tape)';
+  const plan = markdown('notes/plan #2.md', 'Intro\n\n### Unique *étape*');
+  await openGuide(linkText);
+  bridge.read.mockResolvedValueOnce(plan);
+  await activate(previewLink);
+  expect(bridge.read).toHaveBeenLastCalledWith(plan.path);
+  expect(document.activeElement).toBe(container.querySelector(preview + ' h3'));
+  await activate('.file-viewer-mode button:last-child');
+  expect(container.querySelector('.file-viewer-line')).not.toBeNull();
+  bridge.read.mockResolvedValueOnce(markdown('docs/guide.md', linkText));
+  await activate('.file-tab-label[aria-label="docs/guide.md"]');
+  bridge.read.mockResolvedValueOnce({ ...plan });
+  await activate(previewLink);
+  expect(document.activeElement).toBe(container.querySelector(preview + ' h3'));
+  expect(document.activeElement?.textContent).toBe('Unique étape');
+  expect(JSON.stringify(localStorage)).not.toContain('Unique');
+  expect(bridge.read).toHaveBeenCalledTimes(4);
+  expect(bridge.external).not.toHaveBeenCalled();
+});
+
+it.each(['#L3', 'other.rs#L3-L4'])('keeps source navigation for %s', async (href) => {
+  await openGuide('[Line](' + href + ')\n\ntarget');
+  if (href.startsWith('#')) {
+    bridge.read.mockResolvedValueOnce(markdown('docs/guide.md', '[Line](#L3)\n\ntarget'));
+  }
+  await activate(previewLink);
+  expect(bridge.read).toHaveBeenLastCalledWith(href.startsWith('#') ? 'docs/guide.md' : 'docs/other.rs');
+  expect(container.querySelector('.file-viewer-line[data-jump]')?.textContent)
+    .toContain(href.startsWith('#') ? 'target' : 'three');
+  expect(container.querySelector(preview)).toBeNull();
+});
+
+it('repeats the same source jump after switching back to rendered Markdown', async () => {
+  const text = '[Line](#L3)\n\ntarget';
+  await openGuide(text);
+  bridge.read.mockResolvedValue(markdown('docs/guide.md', text));
+  await activate(previewLink);
+  expect(container.querySelector('.file-viewer-line[data-jump]')?.textContent).toContain('target');
+  await activate('[data-file-view-mode="preview"]');
+  await activate(previewLink);
+  expect(container.querySelector('.file-viewer-line[data-jump]')?.textContent).toContain('target');
+});
+
+it('keeps plain text in Source mode and consumes unsafe or middle clicks without a browser fallback', async () => {
+  await openGuide('[Text](notes.txt#target)');
+  expect((await activate(previewLink, 'auxclick', { button: 1 })).defaultPrevented).toBe(true);
+  const anchor = container.querySelector(previewLink)!;
+  for (const href of ['../../outside.md#fragment', 'javascript:alert(1)', 'file:///outside.md', '%2Fetc#inside']) {
+    anchor.setAttribute('href', href);
+    expect((await activate(previewLink)).defaultPrevented).toBe(true);
+  }
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  anchor.setAttribute('href', 'notes.txt#target');
+  bridge.read.mockResolvedValueOnce({ ...source('docs/notes.txt'), extension: 'txt', content: '# Target' });
+  await activate(previewLink);
+  expect(container.querySelector('.file-viewer-line')?.textContent).toContain('# Target');
+  expect(container.querySelector('.file-viewer-line[data-jump]')).toBeNull();
+  expect(container.querySelector(preview)).toBeNull();
+  expect(bridge.external).not.toHaveBeenCalled();
+  expect(window.open).not.toHaveBeenCalled();
+});
+
+it('binds heading seeks to a winning read, ignoring late results and same-tick clicks after tab switches', async () => {
+  let finish!: (file: WorkspaceFileContent) => void;
+  const guide = markdown('docs/guide.md', '[Next](next.md#target)');
+  await openGuide(guide.content);
+  bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>((resolve) => { finish = resolve; }));
+  await activate(previewLink);
+  bridge.read.mockResolvedValueOnce(guide);
+  await activate('.file-tab-label[aria-label="docs/guide.md"]');
+  await act(async () => finish(markdown('docs/next.md', '# Target\n\nLate output')));
+  expect(container.textContent).not.toContain('Late output');
+  expect(document.activeElement).not.toBe(container.querySelector(preview + ' h1'));
+  const old = container.querySelector<HTMLElement>(previewLink)!;
+  bridge.read.mockResolvedValueOnce(markdown('docs/next.md', '# Target'));
+  await act(async () => {
+    container.querySelector<HTMLElement>('.file-tab-label[aria-label="docs/next.md"]')!.click();
+    old.click();
+  });
+  expect(bridge.read).toHaveBeenCalledTimes(4);
+  expect(container.querySelector(preview + ' h1')).not.toBeNull();
+  expect(document.activeElement).not.toBe(container.querySelector(preview + ' h1'));
+});
+
+it('drops a requested jump after a load error, even if Retry opens the same target', async () => {
+  await openGuide('[Next](next.md#target)');
+  bridge.read.mockRejectedValueOnce(new Error('Missing'));
+  await activate(previewLink);
+  expect(container.querySelector('.file-viewer-message.is-error')).not.toBeNull();
+  bridge.read.mockResolvedValueOnce(markdown('docs/next.md', '# Target'));
+  await activate('.file-viewer-message.is-error button');
+  expect(container.querySelector(preview + ' h1')).not.toBeNull();
+  expect(document.activeElement).not.toBe(container.querySelector(preview + ' h1'));
+});
+
+it('clears a pending heading through a permission interruption and ignores clicks under a modal', async () => {
+  const request = { id: 'prompt', action: 'read', target: 'docs/guide.md', session_id: SESSION_ID } as const;
+  const ask = (id: string) => act(async () => bridge.agent?.({
+    payload: { type: 'permission_requested', request: { ...request, id } },
+  }));
+  const dismiss = (id: string) => act(async () => bridge.agent?.({
+    payload: { type: 'permission_resolved', request_id: id, decision: 'allow' },
+  }));
+  await openGuide('[Next](next.md#target)');
+  await ask('first');
+  expect(container.querySelector('.file-viewer-layer[inert]')).not.toBeNull();
+  await activate(previewLink);
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  await dismiss('first');
+  let finish!: (file: WorkspaceFileContent) => void;
+  bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>((resolve) => { finish = resolve; }));
+  await activate(previewLink);
+  await ask('second');
+  await dismiss('second');
+  await act(async () => finish(markdown('docs/next.md', '# Target')));
+  expect(container.querySelector(preview + ' h1')).not.toBeNull();
+  expect(document.activeElement).not.toBe(container.querySelector(preview + ' h1'));
+});
+
+it('never applies a late heading in another chat or workspace', async () => {
+  await openGuide('[Next](next.md#target)');
+  let finish!: (file: WorkspaceFileContent) => void;
+  bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>((resolve) => { finish = resolve; }));
+  await activate(previewLink);
+  const next = session({ id: SESSION_ID_2 });
+  displayed = snapshot({ workspace_path: '/work/next', session: next, sessions: [next] });
+  await act(async () => bridge.agent?.({
+    payload: { type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 },
+  }));
+  await act(async () => finish(markdown('docs/next.md', '# Target\n\nRetired document')));
+  expect(container.querySelector('.file-viewer-layer')).toBeNull();
+  expect(container.textContent).not.toContain('Retired document');
+});
+
 it('normalizes Windows separators and rejects another drive in an actual Markdown reply', async () => {
   await mount('[source](D:\\Repo\\Src/main.rs:3) [outside](C:/Repo/other.rs:3)', false, 'D:\\Repo');
   expect(container.querySelectorAll(link)).toHaveLength(1);

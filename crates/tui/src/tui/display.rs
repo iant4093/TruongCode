@@ -44,6 +44,15 @@ pub(super) enum DiffLayout {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub(super) enum Bell {
+    #[default]
+    Off,
+    Unfocused,
+    Always,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum Summaries {
     #[default]
     Auto,
@@ -86,6 +95,7 @@ pub(super) struct TranscriptDisplay {
     pub keep_position: bool,
     pub animations: bool,
     pub terminal_title: bool,
+    pub bell: Bell,
     pub file_context: bool,
     pub paste_summary: bool,
     pub colors: ColorMode,
@@ -115,6 +125,7 @@ impl Default for TranscriptDisplay {
             keep_position: false,
             animations: true,
             terminal_title: false,
+            bell: Bell::default(),
             file_context: true,
             paste_summary: true,
             colors: ColorMode::Auto,
@@ -154,11 +165,12 @@ pub(super) enum Setting {
     Colors,
     DiffLayout,
     DiffTree,
+    Bell,
     Sidebar,
 }
 
 impl Setting {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -180,6 +192,7 @@ impl Setting {
         Self::PasteSummary,
         Self::DiffLayout,
         Self::DiffTree,
+        Self::Bell,
         Self::Sidebar,
         // Keep the Mini controls anchored to End and End, Up.
         Self::TurnSummary,
@@ -207,6 +220,7 @@ impl Setting {
             Self::Acceleration => "Scroll acceleration",
             Self::Leader => "Ctrl+X timeout",
             Self::Title => "Terminal title",
+            Self::Bell => "Terminal bell",
             Self::FileContext => "File context",
             Self::PasteSummary => "Paste summary",
             Self::TurnSummary => "Mini turn summary",
@@ -243,6 +257,10 @@ impl Setting {
             Self::Speed => "Lines per wheel tick, from 0.25 to 10. Fractions accumulate until a full line is reached.",
             Self::Acceleration => "Quick wheel gestures scroll farther. Pickers still move one item at a time.",
             Self::Title => "Show TruongCode and current activity in the terminal title. Chat names and paths stay private.",
+            Self::Bell => match view.bell {
+                Bell::Unfocused => "Ring for input and completed chats when your terminal reports losing focus.",
+                _ => "Ring for questions, approvals and successful chats in open tabs. Silent in Mini scrollback.",
+            },
             Self::FileContext => "Show file references and local editor selections. Ctrl+X A reviews saved lines. Ctrl+X H clears the selection.",
             Self::PasteSummary => "Fold large pastes while editing. Ctrl+X V reveals them. The prompt keeps the full text.",
             Self::TurnSummary => "Mini shows time, steps, tokens and final context when reported. Auto hides at low verbosity. Existing scrollback is unchanged.",
@@ -299,6 +317,9 @@ impl TranscriptDisplay {
             }
             if values.get("diff_layout").is_some_and(|v| v == "unified") {
                 values.remove("diff_layout");
+            }
+            if values.get("bell").is_some_and(|v| v == "off") {
+                values.remove("bell");
             }
             for key in ["colors", "turn_summary"] {
                 if values.get(key).is_some_and(|value| value == "auto") {
@@ -387,6 +408,11 @@ impl TranscriptDisplay {
             }
             Setting::Animations => toggle(self.animations),
             Setting::Title => toggle(self.terminal_title),
+            Setting::Bell => match self.bell {
+                Bell::Off => "Off",
+                Bell::Unfocused => "Unfocused",
+                Bell::Always => "Always",
+            },
             Setting::FileContext => toggle(self.file_context),
             Setting::PasteSummary => toggle(self.paste_summary),
             Setting::TurnSummary => match self.turn_summary {
@@ -461,6 +487,11 @@ impl TranscriptDisplay {
             Setting::OnSend => self.keep_position = !self.keep_position,
             Setting::Animations => self.animations = !self.animations,
             Setting::Title => self.terminal_title = !self.terminal_title,
+            Setting::Bell => cycle(
+                &mut self.bell,
+                [Bell::Off, Bell::Unfocused, Bell::Always],
+                reverse,
+            ),
             Setting::FileContext => self.file_context = !self.file_context,
             Setting::PasteSummary => self.paste_summary = !self.paste_summary,
             Setting::TurnSummary => cycle(

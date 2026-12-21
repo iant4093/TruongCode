@@ -104,7 +104,7 @@ import {
   QUICKTIME_MIME,
   VIDEO_PLAYBACK_ERROR,
   autoRefreshAllowed,
-  classifyPreviewLink,
+  previewDestination,
   htmlPreviewModel,
   imagePreviewMeta,
   isMediaPreviewKind,
@@ -154,7 +154,6 @@ import {
 } from '../lib/fileLiveRefresh';
 import type { WorkspaceWatchMatch } from '../lib/workspaceWatch';
 import {
-  fileQueryTarget,
   formatFileSize,
   viewerLanguageLabel,
 } from '../lib/files';
@@ -175,8 +174,10 @@ import {
 } from '../lib/imageViewer';
 import { ImageZoomViewer } from './ImageZoomViewer';
 import { MarkdownFilePreview } from './MarkdownFilePreview';
+import { scrollToMarkdownHeading } from '../lib/markdownHeadings';
 import { MermaidDiagram } from './MermaidDiagram';
 import {
+  getContextMenuRequest,
   showContextMenu,
   toContextSections,
   type ContextMenuIcon,
@@ -202,6 +203,9 @@ export function FileViewer({
   tabs,
   suspended = false,
   initialLine,
+  initialHeading,
+  currentFile,
+  onHeadingHandled,
   position,
   onRemember,
   path,
@@ -225,6 +229,10 @@ export function FileViewer({
   tabs?: FileTabControls;
   suspended?: boolean;
   initialLine?: number;
+  /** One destination from the winning read of a linked Markdown document. */
+  initialHeading?: string;
+  currentFile?: () => boolean;
+  onHeadingHandled?: () => void;
   position?: FilePosition;
   onRemember?: (position: FilePosition) => void;
   fileContext?: FileContextActions;
@@ -260,7 +268,7 @@ export function FileViewer({
   /** Reveal the loaded file in Finder / File Explorer / the file manager. */
   onReveal: (path: string) => void;
   /** T59: open a workspace-relative link from a Markdown preview in the viewer. */
-  onOpenFile: (path: string, line?: number) => void;
+  onOpenFile: (path: string, line?: number, heading?: string) => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -276,10 +284,11 @@ export function FileViewer({
   // T59 preview state. `auto` follows the default for the current kind; a
   // click on Preview/Source pins an explicit choice for this open file.
   const previewKind: FilePreviewKind = previewKindForFile(file);
-  const initialMode = initialLine ? 'source' : position?.mode ?? 'auto';
+  const headingTarget = !initialLine && previewKind === 'markdown' && !!initialHeading;
+  const initialMode = initialLine ? 'source' : headingTarget ? 'preview' : position?.mode ?? 'auto';
   const [modeChoice, setModeChoice] = useState<FileViewModeChoice>(initialMode);
   const [line, setLine] = useState(initialLine);
-  const mode = resolveFileViewMode(previewKind, modeChoice);
+  const mode = headingTarget ? 'preview' : resolveFileViewMode(previewKind, modeChoice);
   const showModeToggle = previewToggleVisible(previewKind);
   const [mediaState, setMediaState] = useState<MediaState>({ status: 'idle' });
   const [mediaAttempt, setMediaAttempt] = useState(0);
@@ -483,6 +492,27 @@ export function FileViewer({
       if (scroll) onRemember({ mode, top: scroll.scrollTop, left: scroll.scrollLeft });
     };
   }, [ready, mode, path]);
+
+  function currentMarkdown() {
+    if (!ready || file.path !== path || previewKind !== 'markdown' || mode !== 'preview' || suspended ||
+        refreshing || checkingPreview || freshness !== 'current' || refreshInFlightRef.current ||
+        activePathRef.current !== path || (tabs && tabs.tabs.active !== path) ||
+        getContextMenuRequest() || (currentFile && !currentFile())) return null;
+    const region = panelRef.current?.querySelector<HTMLElement>('[data-markdown-preview]');
+    return region?.isConnected && !region.closest('[hidden], [inert]') ? region : null;
+  }
+
+  // Seek after restoring the tab's saved position. Only this read may use
+  // the fragment, even on a missing heading, failed render or interruption.
+  useLayoutEffect(() => {
+    if (!initialHeading || loading) return;
+    const root = currentMarkdown();
+    if (root && headingTarget) {
+      setModeChoice('preview');
+      scrollToMarkdownHeading(root, initialHeading);
+    }
+    onHeadingHandled?.();
+  }, [initialHeading, loading]);
 
   // T83 stat poll: only while the snapshot is loaded, the viewer is mounted,
   // the document is visible and the window has focus. Blur/visibility changes
@@ -726,26 +756,33 @@ export function FileViewer({
     setMediaAttempt((value) => value + 1);
   }
 
-  /**
-   * T59 preview links: never let the WebView navigate. External http(s) /
-   * mailto links go through the shared `openExternalUrl` helper (the same
-   * scoped shell allowlist as the rest of the app); workspace-relative links
-   * open in the viewer; anchors and everything else are no-ops.
-   */
+  /** Cancel browser navigation even on a stale click, including an aux-click.
+   * Only a current Markdown link may open a file or the scoped external helper. */
   function handlePreviewClick(event: ReactMouseEvent<HTMLDivElement>) {
     const target = event.target instanceof Element ? event.target : null;
     const anchor = target?.closest<HTMLAnchorElement>('a[href]');
     if (!anchor || !event.currentTarget.contains(anchor)) return;
     event.preventDefault();
     event.stopPropagation();
-    const href = anchor.getAttribute('href') ?? '';
-    const action = classifyPreviewLink(href, displayPath);
+    if (event.type !== 'click' || event.button !== 0 || anchor.closest('[data-md-mermaid]')) return;
+    const root = currentMarkdown();
+    if (!root?.contains(anchor)) return;
+    const action = previewDestination(anchor.getAttribute('href') ?? '', displayPath);
     if (action.kind === 'external') {
       void openExternalUrl(action.url).catch(() => undefined);
+    } else if (action.kind === 'line') {
+      // The same file and line reuse the viewer key if the user switched
+      // back to Preview after an earlier source jump.
+      if (action.path === path && action.line === initialLine) {
+        setLine(action.line);
+        setModeChoice('source');
+      }
+      onOpenFile(action.path, action.line);
+    } else if (action.kind === 'heading') {
+      if (action.path === displayPath) scrollToMarkdownHeading(root, action.heading);
+      else onOpenFile(action.path, undefined, action.heading);
     } else if (action.kind === 'file') {
-      const jump = href.includes('#L') ? fileQueryTarget(href).line : undefined;
-      if (jump) onOpenFile(action.path, jump);
-      else onOpenFile(action.path);
+      onOpenFile(action.path);
     }
   }
 
@@ -820,7 +857,7 @@ export function FileViewer({
             blocked={loaded.truncated ? 'Switch to Source to quote complete lines from a partial file.'
               : refreshing || checkingPreview ? 'Checking this file…'
               : freshness !== 'current' ? 'Refresh the file before quoting.' : undefined}
-            ready={() => !refreshInFlightRef.current && activePathRef.current === loaded.path}
+            ready={() => currentMarkdown() !== null}
             onClick={handlePreviewClick}
           />
         )}

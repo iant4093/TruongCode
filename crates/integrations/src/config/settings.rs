@@ -9,6 +9,8 @@
 //!   `max_steps_per_turn`, `reasoning_effort`, `title_model`) override global
 //!   scalars when present;
 //! * `auto_compaction = false` in either layer disables automatic summaries.
+//! * `background_compaction = true` only in the global layer permits an
+//!   early summary request while tools run. A project can disable it.
 //!   A project cannot opt back in after a global veto. Explicit thresholds
 //!   use the full model window, including an explicit value of `0.80`.
 //! * Only a global `[experimental] subagent_depth = 2` allows a built-in
@@ -155,6 +157,9 @@ pub struct Config {
     pub compaction_threshold: f64,
     /// Effective automatic summary policy after resolving both layers.
     pub auto_compaction: AutoCompaction,
+    /// Allow at most one potentially billable advance summary in a primary
+    /// user turn. False unless the global configuration explicitly opts in.
+    pub background_compaction: bool,
     /// Maximum provider calls per turn. Default `50`.
     pub max_steps_per_turn: usize,
     /// Persisted reasoning-effort preference (T6.1): top-level
@@ -217,6 +222,7 @@ impl Default for Config {
             default_model: None,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
             auto_compaction: AutoCompaction::default(),
+            background_compaction: false,
             max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
             reasoning_effort: None,
             project_effort: false,
@@ -366,6 +372,7 @@ struct RawConfig {
     default_model: Option<String>,
     compaction_threshold: Option<f64>,
     auto_compaction: Option<bool>,
+    background_compaction: Option<bool>,
     max_steps_per_turn: Option<usize>,
     /// Raw string so `"default"` (and blank) can map to `None` cleanly while
     /// unknown values fail with a helpful message.
@@ -423,6 +430,7 @@ struct ConfigLayer {
     default_model: Option<String>,
     compaction_threshold: Option<f64>,
     auto_compaction: Option<bool>,
+    background_compaction: Option<bool>,
     max_steps_per_turn: Option<usize>,
     // None inherits. Some(None) explicitly asks for the provider default.
     reasoning_effort: Option<Option<ReasoningEffort>>,
@@ -450,6 +458,7 @@ fn load_layer(
             default_model: None,
             compaction_threshold: None,
             auto_compaction: None,
+            background_compaction: None,
             max_steps_per_turn: None,
             reasoning_effort: None,
             title_model: None,
@@ -593,6 +602,7 @@ fn parse_layer(
         default_model,
         compaction_threshold,
         auto_compaction: raw.auto_compaction,
+        background_compaction: raw.background_compaction,
         max_steps_per_turn: raw.max_steps_per_turn,
         reasoning_effort,
         title_model,
@@ -818,6 +828,9 @@ fn merge_layers(
         default_model,
         compaction_threshold: threshold.unwrap_or(DEFAULT_COMPACTION_THRESHOLD),
         auto_compaction,
+        background_compaction: auto_compaction != AutoCompaction::Manual
+            && global.background_compaction == Some(true)
+            && project.background_compaction != Some(false),
         max_steps_per_turn,
         reasoning_effort,
         project_effort: project_effort.is_some(),

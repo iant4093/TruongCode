@@ -65,6 +65,7 @@ use crate::tui::state::{
 use crate::tui::terminal::TuiTerminal;
 use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, UndoError};
 
+mod attention;
 mod clipboard;
 #[path = "credentials_host.rs"]
 mod credentials_host;
@@ -233,6 +234,7 @@ pub(crate) struct Host {
     worker_review: Option<Box<workers_host::Active>>,
     deferred_shell: Option<Uuid>,
     file_index: search_host::Index,
+    bells: attention::Signals,
     job_seq: u64,
     active_job: Option<u64>,
     /// T98: session's persisted primary agent (`None` = Build).
@@ -568,6 +570,7 @@ impl Host {
             worker_review: None,
             deferred_shell: None,
             file_index,
+            bells: Default::default(),
             job_seq: 0,
             active_job: None,
             active_agent: agent,
@@ -745,6 +748,7 @@ impl Host {
         // enter_terminal enables capture on both Unix and Windows.
         let mut mouse_capture = true;
         let mut title_failed = false;
+        let mut bell = super::terminal::attention::Screen::default();
         let mut colors = super::theme::colors::ColorOverride::default();
         // Keep this binding outside Host. Project switches replace the
         // host, but never inherit consent to retain another conversation.
@@ -810,6 +814,22 @@ impl Host {
                         .draw(|frame| render::draw_interactive(frame, &mut self.state))
                         .map_err(TuiError::Io)?;
                 }
+                let mode = if native
+                    || self.quitting
+                    || self.options.mini_scrollback
+                    || self.options.mini_replay.is_some()
+                {
+                    super::display::Bell::Off
+                } else {
+                    self.state.view.bell
+                };
+                let signal = self.take_bell(mode != super::display::Bell::Off);
+                if bell.update(mode, signal).is_err() {
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        "Terminal alerts are unavailable for this run.",
+                    );
+                }
                 dirty = false;
             }
             if self.quitting {
@@ -820,6 +840,7 @@ impl Host {
                 maybe_input = input.next() => {
                     match maybe_input {
                         Some(Ok(event)) => {
+                            bell.input(&event);
                             if !mouse_capture && matches!(event, Event::Mouse(_)) {
                                 self.state.scrollbar_input = None;
                                 continue;
@@ -839,6 +860,7 @@ impl Host {
                                 if let Some(surface) = &mut mini {
                                     surface.fullscreen(terminal)?;
                                 }
+                                bell.handoff();
                                 self.handoff(action, terminal)?;
                                 // The editor and job-control handoffs re-enter
                                 // the screen with Crossterm defaults.
@@ -2464,6 +2486,7 @@ impl Host {
     /// Cancel whichever turn/subtask is active and drop the per-turn runner
     /// handles (used before creating or switching sessions).
     fn cancel_active_work(&mut self) {
+        self.bells = Default::default();
         self.state.shell_turn = None;
         self.state.live_tab_job = None;
         self.file_index.cancel();
@@ -2978,17 +3001,20 @@ impl Host {
                 self.state.present_permission(request.clone());
                 return;
             }
+            self.track_input(request.session_id, request.id);
         }
         if let AgentEvent::PermissionResolved {
             request_id,
-            decision: PermissionDecision::Deny,
+            decision,
         } = &event
         {
-            if self
-                .state
-                .pending_permission
-                .as_ref()
-                .is_some_and(|modal| modal.request.id == *request_id)
+            self.bells.resolve(*request_id);
+            if *decision == PermissionDecision::Deny
+                && self
+                    .state
+                    .pending_permission
+                    .as_ref()
+                    .is_some_and(|modal| modal.request.id == *request_id)
             {
                 self.state.followups.pause();
             }
@@ -3023,9 +3049,13 @@ impl Host {
                 }
                 self.active_excerpt = None;
                 self.state.exit_excerpt();
+                self.track_input(pending.session_id, pending.id);
                 self.state.present_question(pending);
             }
-            QuestionEvent::Resolved(resolved) => self.state.resolve_question(&resolved),
+            QuestionEvent::Resolved(resolved) => {
+                self.bells.resolve(resolved.id);
+                self.state.resolve_question(&resolved);
+            }
         }
     }
 
@@ -3207,6 +3237,8 @@ impl Host {
                         runner.config().session_id == self.session_id && !runner.is_cancelled()
                     })
                     && matches!(&result, Ok(outcome) if outcome.reason == TurnStopReason::Completed && outcome.session_id == self.session_id);
+                let notify = can_continue && self.bell_turn(job_id);
+                self.bells.end_turn();
                 self.active_job = None;
                 self.state.shell_turn = None;
                 self.state.live_tab_job = None;
@@ -3269,6 +3301,12 @@ impl Host {
                     .finish_followups(self.session_id, job_id, eligible)
                 {
                     self.start_turn(prompt, TurnSource::Queue);
+                } else if notify
+                    && !denied
+                    && self.state.last_exit_code == 0
+                    && self.state.last_stop == Some(TurnStopReason::Completed)
+                {
+                    self.bells.finished = Some((self.session_id, job_id));
                 }
             }
             Background::Compact { job_id, result } => {
@@ -3432,6 +3470,7 @@ pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
 
 #[cfg(test)]
 mod tests {
+    mod attention;
     mod clipboard_image;
     mod credentials;
     mod debug;

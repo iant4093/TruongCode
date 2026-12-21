@@ -685,7 +685,7 @@ export type PreviewLinkAction =
  *
  *  * `http:`, `https:` and `mailto:` → `external` (opened through the shared
  *    `openExternalUrl` helper, never by letting the WebView navigate);
- *  * `#fragment` → `anchor` (no-op — Markdown headings get no generated ids);
+ *  * `#fragment` → `anchor` in the current preview;
  *  * a workspace-relative path → `file`, resolved against the current file's
  *    directory; `..` may not escape the workspace root and root-absolute,
  *    protocol-relative and backslash paths are blocked;
@@ -707,7 +707,8 @@ export function classifyPreviewLink(href: string, currentPath: string): PreviewL
   } catch {
     return { kind: 'blocked' };
   }
-  if (decoded.startsWith('/')) return { kind: 'blocked' };
+  if (decoded.startsWith('/') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded) ||
+      /[\\\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(decoded)) return { kind: 'blocked' };
 
   const segments = currentPath.split('/').slice(0, -1).filter((part) => part.length > 0);
   for (const part of decoded.split('/')) {
@@ -720,6 +721,37 @@ export function classifyPreviewLink(href: string, currentPath: string): PreviewL
     segments.push(part);
   }
   const path = segments.join('/');
-  if (path.length === 0) return { kind: 'blocked' };
+  if (path.length === 0 || path.length > 4096 || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(path)) {
+    return { kind: 'blocked' };
+  }
   return { kind: 'file', path };
+}
+
+export type PreviewDestination = PreviewLinkAction
+  | { kind: 'line'; path: string; line: number }
+  | { kind: 'heading'; path: string; heading: string };
+
+/** Split the fragment before decoding either side. A literal %23 in a local
+ * filename must not become a delimiter. Never reinterpret a blocked target,
+ * external URL or its query as a local path. */
+export function previewDestination(href: string, currentPath: string): PreviewDestination {
+  const action = classifyPreviewLink(href, currentPath);
+  if (action.kind !== 'anchor' && action.kind !== 'file') return action;
+  const raw = href.trim();
+  const hash = raw.indexOf('#');
+  if (hash === -1 || hash === raw.length - 1) return action;
+  let heading: string;
+  try {
+    heading = decodeURIComponent(raw.slice(hash + 1));
+  } catch {
+    return { kind: 'blocked' };
+  }
+  if (/[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(heading)) return { kind: 'blocked' };
+  const path = action.kind === 'file' ? action.path : currentPath;
+  // The source reader jumps to one line, including the start of #L3-L7.
+  const lines = /^L(\d+)(?:-L?(\d+))?$/.exec(heading);
+  if (lines && Number(lines[1]) <= 0xffff_ffff && (!lines[2] || Number(lines[2]) <= 0xffff_ffff)) {
+    return { kind: 'line', path, line: Math.max(1, Number(lines[1])) };
+  }
+  return { kind: 'heading', path, heading };
 }

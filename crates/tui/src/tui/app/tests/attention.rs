@@ -1,0 +1,306 @@
+use super::*;
+use crate::tui::display::{Bell, Setting, TranscriptDisplay};
+use opencode_core::{PermissionAction, PermissionRequest};
+
+fn turn(host: &mut Host) {
+    host.state.view.bell = Bell::Always;
+    prepare_queue_job(host);
+    host.state.live_tab_job = host.active_job;
+}
+
+fn permission(host: &Host) -> PermissionRequest {
+    PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: host.session_id,
+        action: PermissionAction::Read,
+        target: "private path".into(),
+        description: Some("private reason".into()),
+    }
+}
+
+fn ask(host: &mut Host, request: &PermissionRequest) {
+    host.handle_agent_event(AgentEvent::PermissionRequested {
+        request: request.clone(),
+    });
+}
+
+fn resolve(host: &mut Host, request: &PermissionRequest) {
+    host.handle_agent_event(AgentEvent::PermissionResolved {
+        request_id: request.id,
+        decision: PermissionDecision::Allow,
+    });
+}
+
+#[tokio::test]
+async fn terminal_bell_is_opt_in_searchable_and_uses_only_trusted_display_preferences() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_workspace_file("tui-view.json", r#"{"bell":"always"}"#);
+    let mut host = test_host(&f).await;
+    assert_eq!(host.state.view.bell, Bell::Off);
+    let path = f.paths.data_dir.join("tui-view.json");
+    submit_draft(&mut host, "/settings notifications").await;
+    assert!(!path.exists());
+    assert!(
+        matches!(&host.state.overlay,Overlay::Settings(menu) if menu.choice()==Some(Setting::Bell))
+    );
+    for mode in [Bell::Unfocused, Bell::Always, Bell::Off] {
+        assert!(fork_picker::draw(&mut host, 104, 26).contains("Terminal bell"));
+        super::display::press(&mut host, KeyCode::Right).await;
+        assert_eq!(host.state.view.bell, mode);
+        assert_eq!(TranscriptDisplay::load(&f.paths.data_dir).bell, mode);
+    }
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("bell") && !saved.contains("notifications"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn terminal_bell_consumes_fifo_permissions_and_suppresses_duplicates_and_refocus() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    turn(&mut host);
+    let first = permission(&host);
+    let next = permission(&host);
+    ask(&mut host, &first);
+    ask(&mut host, &next);
+    assert!(host.take_bell(true));
+    for _ in 0..8 {
+        assert!(!host.take_bell(true));
+    }
+    resolve(&mut host, &first);
+    assert!(host.take_bell(true));
+    assert!(!host.take_bell(true));
+    resolve(&mut host, &next);
+    ask(&mut host, &first);
+    assert!(!host.take_bell(true));
+    resolve(&mut host, &first);
+    let muted = permission(&host);
+    ask(&mut host, &muted);
+    assert!(!host.take_bell(false));
+    assert!(!host.take_bell(true));
+    resolve(&mut host, &muted);
+    let retracted = permission(&host);
+    ask(&mut host, &retracted);
+    resolve(&mut host, &retracted);
+    ask(&mut host, &retracted);
+    assert!(!host.take_bell(true));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn terminal_bell_only_completes_once_for_authoritative_success() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "ok",
+        "cancel",
+        "failed",
+        "denied",
+        "limit",
+        "turned off",
+        "stale job",
+        "old owner",
+        "replaced project",
+        "archive",
+        "mini",
+        "child",
+        "runner cancelled",
+        "superseded",
+        "quit",
+    ] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        turn(&mut host);
+        let mut event = synthetic_turn(&host, TurnStopReason::Completed);
+        match case {
+            "ok" => {}
+            "cancel" => event = synthetic_turn(&host, TurnStopReason::Cancelled),
+            "failed" => {
+                event = Background::Turn {
+                    job_id: host.job_seq,
+                    result: Err(AgentError::Storage("dummy".into())),
+                }
+            }
+            "limit" => event = synthetic_turn(&host, TurnStopReason::MaxSteps),
+            "denied" => host.runtime.permission_tracker.record_denial(),
+            "turned off" => host.state.view.bell = Bell::Off,
+            "stale job" => host.active_job = Some(9),
+            "old owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "replaced project" => host.state.workspace_root.push("changed"),
+            "archive" => {
+                host.runtime
+                    .repository
+                    .set_session_archived(host.session_id, true)
+                    .unwrap();
+            }
+            "mini" => host.options.mini_scrollback = true,
+            "child" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "runner cancelled" => host.turn_runner.as_ref().unwrap().cancel(),
+            "superseded" => {}
+            "quit" => host.quitting = true,
+            _ => unreachable!(),
+        }
+        host.handle_background(event).await;
+        if case == "superseded" {
+            turn(&mut host);
+        }
+        assert_eq!(host.take_bell(true), case == "ok", "{case}");
+        assert!(!host.take_bell(true), "{case}");
+        if case == "ok" {
+            host.handle_background(synthetic_turn(&host, TurnStopReason::Completed))
+                .await;
+            assert!(!host.take_bell(true));
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_bell_hidden_question_and_foreground_completion_never_replay_on_switch() {
+    let provider = MockAnthropic::start_scripted(vec![
+        tool_use_sse("ask", "question", &question_args_one()),
+        text_sse("right"),
+        text_sse("left"),
+    ])
+    .await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    host.state.view.bell = Bell::Always;
+    let left = host.session_id;
+    submit_draft(&mut host, "first turn").await;
+    let right = super::live_turns::new_tab(&mut host).await;
+    super::live_turns::wait_for_tab(&mut host, left, true).await;
+    assert!(host.take_bell(true));
+    assert!(!host.take_bell(true));
+    submit_draft(&mut host, "second turn").await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    assert!(host.take_bell(true));
+    host_key(&mut host, KeyCode::Tab, KeyModifiers::CONTROL).await;
+    assert_eq!(host.session_id, left);
+    assert!(host.state.pending_question.is_some());
+    assert!(!host.take_bell(true));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    assert!(host.take_bell(true));
+    workspace_shortcut(&mut host, '2').await;
+    assert_eq!(host.session_id, right);
+    assert!(!host.take_bell(true));
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn terminal_bell_hidden_completion_is_coalesced_and_revalidated_before_delivery() {
+    let provider = MockAnthropic::start().await;
+    for archived in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.state.view.bell = Bell::Always;
+        let left = host.session_id;
+        submit_draft(&mut host, "run in background").await;
+        let right = super::live_turns::new_tab(&mut host).await;
+        super::live_turns::wait_for_tab(&mut host, left, false).await;
+        if archived {
+            host.runtime
+                .repository
+                .set_session_archived(left, true)
+                .unwrap();
+        }
+        assert_eq!(host.take_bell(true), !archived);
+        assert!(!host.take_bell(true));
+        assert_eq!(host.session_id, right);
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn terminal_bell_simultaneous_completions_ring_once_before_tab_changes() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    host.state.view.bell = Bell::Always;
+    let left = host.session_id;
+    submit_draft(&mut host, "left").await;
+    let right = super::live_turns::new_tab(&mut host).await;
+    submit_draft(&mut host, "right").await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    super::live_turns::wait_for_tab(&mut host, left, false).await;
+    assert_eq!(host.bells.finished, Some((right, host.job_seq)));
+    assert_eq!(host.bells.hidden, [left]);
+    assert!(host.take_bell(true));
+    assert!(!host.take_bell(true));
+    workspace_shortcut(&mut host, '1').await;
+    assert_eq!(host.session_id, left);
+    assert!(!host.take_bell(true));
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn terminal_bell_cancelled_or_stale_requests_cannot_replay() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "cancelled",
+        "answered",
+        "stale turn",
+        "archive",
+        "wrong owner",
+        "quit",
+        "off",
+        "lost project",
+    ] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        turn(&mut host);
+        let request = permission(&host);
+        ask(&mut host, &request);
+        match case {
+            "cancelled" => host.state.cancelling = true,
+            "answered" => {
+                host.state.pending_permission.as_mut().unwrap().answered =
+                    Some(PermissionDecision::Deny)
+            }
+            "stale turn" => host.active_job = Some(host.job_seq + 1),
+            "archive" => {
+                host.runtime
+                    .repository
+                    .set_session_archived(host.session_id, true)
+                    .unwrap();
+            }
+            "wrong owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "quit" => host.quitting = true,
+            "off" => host.state.view.bell = Bell::Off,
+            "lost project" => host.state.workspace_root.push("changed"),
+            _ => unreachable!(),
+        }
+        assert!(!host.take_bell(true), "{case}");
+        host.state.view.bell = Bell::Always;
+        host.state.cancelling = false;
+        host.runtime
+            .repository
+            .set_session_archived(host.session_id, false)
+            .unwrap();
+        assert!(!host.take_bell(true), "{case}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn terminal_bell_queued_prompts_only_ring_when_the_last_turn_finishes() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    host.state.view.bell = Bell::Always;
+    submit_draft(&mut host, "first").await;
+    queue_text(&mut host, "second").await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    assert!(host.state.busy);
+    assert!(!host.take_bell(true));
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    assert!(host.take_bell(true));
+    assert!(!host.take_bell(true));
+    provider.shutdown();
+}

@@ -13857,6 +13857,7 @@ button.file-viewer-ln[aria-pressed="true"] {
   user-select: text;
 }
 
+.file-preview-markdown :is(h1,h2,h3,h4,h5,h6)[tabindex='-1']:focus-visible,
 .file-preview-markdown:focus-visible {
   outline: 1px solid var(--border-strong);
   outline-offset: 6px;
@@ -13866,6 +13867,25 @@ button.file-viewer-ln[aria-pressed="true"] {
   min-width: 0;
   flex: 1 1 160px;
   overflow-wrap: anywhere;
+}
+
+/* Leave room to read below a heading after a jump in a short window. */
+@media (max-height: 460px) {
+  .file-viewer-layer:has([data-markdown-preview], .file-viewer-code-wrap) { padding: 5px; }
+  .file-viewer-panel.has-tabs:has([data-markdown-preview], .file-viewer-code-wrap) {
+    .file-tabs-bar { padding: 1px 6px; }
+    .file-viewer-head { padding: 4px 6px; gap: 3px 6px; }
+    .file-viewer-name-row { flex-wrap: nowrap; }
+    .file-viewer-name { font-size: 13px; }
+    .file-viewer-head .file-viewer-actions { gap: 1px; }
+    .file-viewer-actions .icon-button,
+    .file-viewer-actions .button { height: 24px; min-height: 24px; }
+    .file-viewer-actions [data-file-view-mode] { padding-inline: 6px; }
+    .file-context-bar { padding: 3px 8px; gap: 3px; }
+    [data-markdown-quote] > span { flex-basis: 96px; }
+    [data-markdown-quote] kbd { display: none; }
+    .file-preview-scroll { padding: 8px 14px 20px; }
+  }
 }
 
 .file-preview-markdown .md-body {

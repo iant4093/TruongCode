@@ -69,28 +69,30 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
+        Overlay::Transcript { selected: 24 }
+    ));
+    assert_eq!(Setting::ALL[24], Setting::Colors);
+    press(&mut host, KeyCode::Up).await;
+    assert!(matches!(
+        host.state.overlay,
         Overlay::Transcript { selected: 23 }
     ));
-    assert_eq!(Setting::ALL[23], Setting::Colors);
+    assert_eq!(Setting::ALL[23], Setting::TurnSummary);
     press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
         Overlay::Transcript { selected: 22 }
     ));
-    assert_eq!(Setting::ALL[22], Setting::TurnSummary);
-    press(&mut host, KeyCode::Up).await;
-    assert!(matches!(
-        host.state.overlay,
-        Overlay::Transcript { selected: 21 }
-    ));
-    assert_eq!(Setting::ALL[21], Setting::Sidebar);
+    assert_eq!(Setting::ALL[22], Setting::Sidebar);
     for (key, index, expected, label) in [
+        (KeyCode::Up, 21, Setting::Bell, "Terminal bell"),
         (KeyCode::Up, 20, Setting::DiffTree, "Diff file tree"),
         (KeyCode::Up, 19, Setting::DiffLayout, "Diff layout"),
         (KeyCode::Up, 18, Setting::PasteSummary, "Paste summary"),
         (KeyCode::Down, 19, Setting::DiffLayout, "Diff layout"),
         (KeyCode::Down, 20, Setting::DiffTree, "Diff file tree"),
-        (KeyCode::Down, 21, Setting::Sidebar, "Session sidebar"),
+        (KeyCode::Down, 21, Setting::Bell, "Terminal bell"),
+        (KeyCode::Down, 22, Setting::Sidebar, "Session sidebar"),
     ] {
         press(&mut host, key).await;
         let Overlay::Transcript { selected } = host.state.overlay else {
@@ -104,14 +106,14 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::Down).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 22 }
+        Overlay::Transcript { selected: 23 }
     ));
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 23 }
+        Overlay::Transcript { selected: 24 }
     ));
-    assert_eq!(Setting::ALL[23], Setting::Colors);
+    assert_eq!(Setting::ALL[24], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -179,6 +181,7 @@ async fn palette_finds_display_toggles_without_editing_or_sending_drafts() {
         Setting::PasteSummary,
         Setting::DiffLayout,
         Setting::DiffTree,
+        Setting::Bell,
         Setting::TurnSummary,
         Setting::Colors,
         Setting::Sidebar,

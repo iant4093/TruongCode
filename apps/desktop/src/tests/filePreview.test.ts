@@ -17,6 +17,7 @@ import {
   VIDEO_PLAYBACK_ERROR,
   autoRefreshAllowed,
   classifyPreviewLink,
+  previewDestination,
   defaultFileViewMode,
   formatMediaDuration,
   htmlPreviewModel,
@@ -612,6 +613,45 @@ describe('T83 live-refresh auto-refresh policy', () => {
     expect(isMediaPreviewKind('table')).toBe(false);
     expect(isMediaPreviewKind('html')).toBe(false);
     expect(isMediaPreviewKind('none')).toBe(false);
+  });
+});
+
+describe('Markdown preview destinations', () => {
+  const path = 'docs/guide #1.md';
+
+  it('decodes each component once and keeps a literal hash or question mark in the filename', () => {
+    expect(previewDestination('#%C3%9Cber%20API', path)).toEqual({ kind: 'heading', path, heading: 'Über API' });
+    expect(previewDestination('./guide%20%231.md#usage-1', path)).toEqual({ kind: 'heading', path, heading: 'usage-1' });
+    expect(previewDestination('sub/a%3Fb%23c.md?raw=true#%E6%BC%A2%E5%AD%97', path)).toEqual({
+      kind: 'heading', path: 'docs/sub/a?b#c.md', heading: '漢字',
+    });
+    expect(previewDestination('../ref%2523.md#%2520', path)).toEqual({
+      kind: 'heading', path: 'ref%23.md', heading: '%20',
+    });
+    expect(previewDestination('../file.md', path)).toEqual({ kind: 'file', path: 'file.md' });
+    expect(previewDestination('#', path)).toEqual({ kind: 'anchor' });
+    expect(previewDestination('https://project.example/doc#L3', path)).toEqual({
+      kind: 'external', url: 'https://project.example/doc#L3',
+    });
+  });
+
+  it('routes source lines and ranges without confusing ordinary headings', () => {
+    expect(previewDestination('#L0', path)).toEqual({ kind: 'line', path, line: 1 });
+    for (const suffix of ['#L17', '#L17-L23', '#L17-23', '?view=raw#L17']) {
+      expect(previewDestination('../src.rs' + suffix, path)).toEqual({ kind: 'line', path: 'src.rs', line: 17 });
+    }
+    expect(previewDestination('#L1-introduction', path)).toEqual({ kind: 'heading', path, heading: 'L1-introduction' });
+    expect(previewDestination('#L4294967296', path)).toEqual({ kind: 'heading', path, heading: 'L4294967296' });
+  });
+
+  it('does not grant a local route to encoded traversal, separators, control text or schemes', () => {
+    for (const raw of ['%2fother.md', '%2F%2Fhost/a', '%2e%2E/%2E%2e/out', 'sub%5C..%5Cout', '%00a',
+      'file%3A%2F%2Fother', '%43%3A%2Fwork%2Fout', 'javascript%3Aalert(1)', 'data%3Atext', '//example.org']) {
+      expect(previewDestination(raw + '#inside', path), raw).toEqual({ kind: 'blocked' });
+    }
+    for (const fragment of ['#%00', '#%0a', '#%E0%A4%A', '#%ED%A0%80']) {
+      expect(previewDestination('safe.md' + fragment, path), fragment).toEqual({ kind: 'blocked' });
+    }
   });
 });
 

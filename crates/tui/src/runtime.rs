@@ -1779,6 +1779,7 @@ impl Runtime {
             || Arc::new(InMemoryFileTracker::new()),
         )
         .with_primary_effort(reasoning_effort)
+        .with_background_compaction(self.loaded.config.background_compaction)
         .with_subagent_depth(depth)
         .with_reserved_final_step()
         .with_working_directory(Arc::new(move |id, root, launch| {

@@ -8,6 +8,7 @@
 //! * `EnterAlternateScreen` -> `LeaveAlternateScreen`
 //! * `EnableMouseCapture` -> `DisableMouseCapture`
 //! * EnableBracketedPaste -> DisableBracketedPaste
+//! * Optional EnableFocusChange -> DisableFocusChange
 //! * `Hide` -> `Show`
 //!
 //! [`install_panic_hook`] chains a hook that calls [`restore_terminal`] *before*
@@ -19,6 +20,7 @@
 //! can verify the "exactly once, including on Drop" contract without touching a
 //! real terminal or panicking the test harness.
 
+pub(super) mod attention;
 pub(super) mod inline;
 pub(super) mod title;
 
@@ -84,6 +86,7 @@ pub fn restore_terminal() {
 }
 
 fn leave_screen() -> io::Result<()> {
+    attention::restore();
     title::restore();
     let mut stdout = io::stdout();
     // On native Windows consoles Crossterm restores the mode captured when

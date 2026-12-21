@@ -7612,3 +7612,190 @@ async fn auxiliary_usage_records_detached_titles_without_waiting_for_a_second_tu
     );
     assert_eq!(state.auxiliary[0].usage.input_tokens, 7);
 }
+
+fn preparation_tool(id: &str, name: &str, measured: u32) -> Script {
+    Script::ok(vec![
+        call_start(id, name),
+        call_args(id, "{}"),
+        usage(measured, 1),
+        done(),
+    ])
+}
+
+#[tokio::test]
+async fn early_summary_overlaps_a_tool_before_the_threshold_and_bounds_the_committed_tail() {
+    for (oversized, due) in [(false, false), (false, true), (true, true)] {
+        let gate = Arc::new(CompactionRendezvous {
+            started: tokio::sync::Barrier::new(2),
+            requests: Mutex::default(),
+            oversized,
+        });
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![text("past"), usage(1000, 5), done()]),
+                preparation_tool("pending", "slow_probe", 110_000),
+                Script::ok(vec![
+                    text("finished"),
+                    usage(if due { 160_000 } else { 130_000 }, 1),
+                    done(),
+                ]),
+                Script::ok(vec![text("followup"), usage(1000, 5), done()]),
+            ])
+            .with_subagent(SubagentConfig::new(gate.clone(), cheap_model()))
+            .with_tools(vec![gate.clone()]),
+        );
+        h.runner = h.runner.with_background_compaction(true);
+        h.run("old instructions").await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(4), h.run("current instructions"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        let events = context_compacted(h.events());
+        assert_eq!(events.len(), usize::from(due));
+        if due {
+            assert_eq!(
+                events[0].1,
+                if oversized {
+                    "full summary"
+                } else {
+                    "prefix summary"
+                }
+            );
+        }
+        assert_eq!(
+            gate.requests.lock().unwrap().len(),
+            if oversized { 2 } else { 1 }
+        );
+        h.run("next").await.unwrap();
+        let calls = h.requests();
+        assert_eq!(calls.len(), 4);
+        // The foreground step before the threshold still saw original history.
+        assert!(calls[2]
+            .messages
+            .iter()
+            .any(|m| text_of(m) == "old instructions"));
+        assert_eq!(
+            calls[3]
+                .messages
+                .iter()
+                .any(|m| text_of(m) == "old instructions"),
+            !due
+        );
+        assert_eq!(
+            calls[3]
+                .messages
+                .iter()
+                .any(|m| text_of(m) == "current instructions"),
+            !oversized
+        );
+        assert!(!gate.requests.lock().unwrap()[0]
+            .messages
+            .iter()
+            .any(|m| text_of(m) == "current instructions"));
+        assert!(errors(h.events()).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn early_summary_keeps_tool_pairs_at_a_single_long_turn_boundary_and_reuses_only_once() {
+    let gate = Arc::new(CompactionRendezvous {
+        started: tokio::sync::Barrier::new(2),
+        requests: Mutex::default(),
+        oversized: false,
+    });
+    let mut h = harness(
+        Options::new(vec![
+            preparation_tool("first", "quick", 10),
+            preparation_tool("second", "slow_probe", 110_000),
+            preparation_tool("third", "quick", 135_000),
+            preparation_tool("fourth", "quick", 161_000),
+            Script::ok(vec![text("final"), usage(200, 2), done()]),
+        ])
+        .with_subagent(SubagentConfig::new(gate.clone(), cheap_model()))
+        .with_tools(vec![gate.clone(), ProbeTool::new("quick").tool()]),
+    );
+    h.runner = h.runner.with_background_compaction(true);
+    tokio::time::timeout(Duration::from_secs(4), h.run("one long task"))
+        .await
+        .unwrap()
+        .unwrap();
+    let requests = gate.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let summarized = collect_tool_results(&requests[0].messages);
+    assert_eq!(summarized.len(), 1);
+    assert_eq!(summarized[0].call_id, "first");
+    let calls = h.requests();
+    let retained = &calls[4].messages;
+    assert!(matches!(
+        retained[0].parts[0],
+        MessagePart::Compaction { .. }
+    ));
+    let pairs = collect_tool_results(retained);
+    assert_eq!(
+        pairs.iter().map(|p| p.call_id.as_str()).collect::<Vec<_>>(),
+        ["second", "third", "fourth"]
+    );
+    assert_eq!(
+        retained
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .count(),
+        3
+    );
+    assert_eq!(context_compacted(h.events()).len(), 1);
+    assert!(errors(h.events()).is_empty());
+}
+
+#[tokio::test]
+async fn early_summary_failure_still_allows_one_mandatory_attempt_at_the_threshold() {
+    let summary = Arc::new(ScriptedProvider::new(vec![
+        Script::ok(vec![usage(20, 1)]),
+        Script::ok(vec![text("recovered"), usage(20, 3), done()]),
+    ]));
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![text("past"), usage(50, 2), done()]),
+            preparation_tool("one", "quick", 110_000),
+            Script::ok(vec![text("final"), usage(165_000, 2), done()]),
+        ])
+        .with_subagent(SubagentConfig::new(summary.clone(), cheap_model()))
+        .with_tools(vec![ProbeTool::new("quick").tool()]),
+    );
+    h.runner = h.runner.with_background_compaction(true);
+    h.run("old").await.unwrap();
+    h.run("new").await.unwrap();
+    assert_eq!(summary.requests().len(), 2);
+    assert_eq!(context_compacted(h.events())[0].1, "recovered");
+    assert!(errors(h.events()).is_empty());
+    assert_eq!(h.store.state.lock().unwrap().auxiliary.len(), 2);
+}
+
+#[tokio::test]
+async fn early_summary_skips_default_disabled_unmeasured_and_far_below_threshold_turns() {
+    for (enable, initial, near) in [
+        (false, 200, 120_000),
+        (true, 0, 120_000),
+        (true, 100, 70_000),
+        (true, 130_000, 140_000),
+    ] {
+        let summary = Arc::new(ScriptedProvider::new(vec![]));
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![text("past"), usage(initial, 2), done()]),
+                preparation_tool("one", "quick", near),
+                Script::ok(vec![text("final"), usage(100, 2), done()]),
+            ])
+            .with_subagent(SubagentConfig::new(summary.clone(), cheap_model()))
+            .with_tools(vec![ProbeTool::new("quick").tool()]),
+        );
+        if enable {
+            h.runner = h.runner.with_background_compaction(true);
+        }
+        h.run("old").await.unwrap();
+        h.run("new").await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(summary.requests().is_empty(), "{enable} {initial} {near}");
+        assert!(context_compacted(h.events()).is_empty());
+    }
+}

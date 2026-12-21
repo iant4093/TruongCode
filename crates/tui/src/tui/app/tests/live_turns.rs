@@ -1,14 +1,14 @@
 use super::*;
 use crate::tui::state::TabAction;
 
-async fn new_tab(host: &mut Host) -> Uuid {
+pub(super) async fn new_tab(host: &mut Host) -> Uuid {
     let before = host.session_id;
     host_key(host, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
     assert_ne!(before, host.session_id, "{}", rendered_screen(&host.state));
     host.session_id
 }
 
-async fn wait_for_tab(host: &mut Host, id: Uuid, waiting: bool) {
+pub(super) async fn wait_for_tab(host: &mut Host, id: Uuid, waiting: bool) {
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             host.poll_live_tabs().await;

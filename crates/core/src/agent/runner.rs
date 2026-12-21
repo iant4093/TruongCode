@@ -792,6 +792,7 @@ pub struct AgentRunner {
     /// One-shot guard: titling is attempted at most once per runner.
     pub(crate) title_attempted: Arc<AtomicBool>,
     one_shot_titles: bool,
+    background_compaction: bool,
     /// T55: mid-turn steering channel shared by clones of this runner.
     pub(crate) steer: Arc<SteerChannel>,
     active_children: super::threads::ActiveChildren,
@@ -891,6 +892,15 @@ impl AgentRunner {
     /// the local prompt fallback. Only an explicit title model uses the network.
     pub fn with_one_shot_titles(mut self) -> Self {
         self.one_shot_titles = true;
+        self
+    }
+
+    /// Allow one optional summary before a multi-step user turn reaches
+    /// its automatic threshold. This may incur provider charges even if
+    /// the summary is not used. Disabled by default and never inherited
+    /// by delegated runners.
+    pub fn with_background_compaction(mut self, enabled: bool) -> Self {
+        self.background_compaction = enabled;
         self
     }
 
@@ -1130,6 +1140,7 @@ impl AgentRunner {
             todos: Arc::new(std::sync::Mutex::new(None)),
             title_attempted: Arc::new(AtomicBool::new(false)),
             one_shot_titles: false,
+            background_compaction: false,
             steer: Arc::new(SteerChannel::new()),
             active_children,
             delegation,
@@ -1552,6 +1563,8 @@ impl AgentRunner {
         // once per turn: the turn continues with the uncompacted context.
         let mut compaction_failed = false;
         let mut automatic = self.compaction_budget();
+        let mut can_prepare = self.background_compaction && prompt.is_some();
+        let mut early_summary = None;
         let reduced_window =
             automatic.is_some_and(|budget| budget.window < config.model.context_window);
         let mut overflow_retried = false;
@@ -1792,6 +1805,10 @@ impl AgentRunner {
                         && steps < max_steps
                         && is_context_overflow(&error)
                     {
+                        // Recovery uses its own split and must not overlap
+                        // a previous draft of the rejected context.
+                        drop(early_summary.take());
+                        can_prepare = false;
                         match self
                             .attempt_compaction(&mut history, CompactionTrigger::Overflow, None)
                             .await
@@ -2013,8 +2030,11 @@ impl AgentRunner {
                     // A large fixed prompt or retained tail can remain over
                     // a cost cap forever. Only one early summary per turn.
                     // A real provider context rejection can still recover.
-                    if compact_due && reduced_window {
-                        automatic = None;
+                    if compact_due {
+                        can_prepare = false;
+                        if reduced_window {
+                            automatic = None;
+                        }
                     }
 
                     if calls.is_empty() {
@@ -2023,7 +2043,7 @@ impl AgentRunner {
                                 .attempt_compaction(
                                     &mut history,
                                     CompactionTrigger::Automatic,
-                                    None,
+                                    early_summary.take(),
                                 )
                                 .await
                             {
@@ -2139,8 +2159,16 @@ impl AgentRunner {
                     }
 
                     let prepared = if compact_due {
-                        self.prepare_compaction(&history)
+                        early_summary
+                            .take()
+                            .or_else(|| self.prepare_compaction(&history))
                     } else {
+                        if can_prepare && steps < max_steps {
+                            early_summary = automatic.and_then(|budget| {
+                                self.prepare_early_summary(&history, budget, usage)
+                            });
+                            can_prepare = early_summary.is_none();
+                        }
                         None
                     };
                     let outcomes = self

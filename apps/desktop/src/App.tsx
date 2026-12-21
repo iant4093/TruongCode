@@ -1167,6 +1167,15 @@ interface AppState {
   fileViewerOpen: boolean;
   fileViewerPath: string;
   fileViewerLine?: number;
+  /** One local Markdown jump, never part of persisted file tabs or scroll positions. */
+  fileViewerHeading?: {
+    heading: string;
+    tabs: FileTabs;
+    tab: string | null;
+    owner: number;
+    watch: number;
+    file: WorkspaceFileContent | null;
+  };
   fileTabs: FileTabs[];
   sourceComments: StoredSourceComment[];
   fileViewerFile: WorkspaceFileContent | null;
@@ -1956,6 +1965,14 @@ export function App() {
         fileViewerLine: undefined, fileViewerFile: null, fileViewerLoading: false,
         fileViewerError: null,
       };
+    }
+    const jump = next.fileViewerHeading;
+    if (jump && (!fileLinkAvailable(next) || next.fileViewerError !== null || next.fileViewerLine !== undefined ||
+        jump.tab !== next.preferences.activeTabId || jump.owner !== next.composerOwner ||
+        jump.watch !== next.fileViewerWatch.seq || jump.tabs !== filesForBoard(next.fileTabs, next.board) ||
+        jump.tabs.active !== next.fileViewerPath || jump.file !== next.fileViewerFile ||
+        (jump.file && jump.file.path !== next.fileViewerPath))) {
+      next = { ...next, fileViewerHeading: undefined };
     }
     if (next.quickOpenOpen && (currentPermission(next.board.permissions) || next.secretRequests.pending.length)) {
       next = { ...next, quickOpenOpen: false };
@@ -11499,7 +11516,14 @@ export function App() {
     if (restoreFocus) restoreShellFocus(anchor);
   }
 
-  async function loadFileViewer(path: string, line?: number, changedTabs?: FileTabs) {
+  function fileLinkAvailable(cur: AppState) {
+    return cur.fileViewerOpen && cur.view === 'workbench' && !cur.quickOpenOpen && !settingsActionLocked(cur) &&
+      !cur.paletteOpen && !cur.modelPickerOpen && !cur.mcpPickerOpen && !cur.messageNavSession &&
+      !cur.usageSession && !cur.diagnostics && !cur.artifactLibrary && !cur.renameOpen &&
+      !cur.deleteTarget && !cur.rewindTarget && !cur.moveTarget && cur.fast?.status !== 'confirming';
+  }
+
+  async function loadFileViewer(path: string, line?: number, changedTabs?: FileTabs, heading?: string) {
     const cur = ref.current;
     if (cur.workspaceBusy || cur.pendingSessionId !== null || cur.phase !== 'ready' ||
         cur.view !== 'workbench') return;
@@ -11508,6 +11532,9 @@ export function App() {
       return;
     }
     const tabs = changedTabs ?? changeFileTabs(filesForBoard(cur.fileTabs, cur.board), { type: 'open', path });
+    const jump = heading && !line ? {
+      heading, tabs, tab: cur.preferences.activeTabId, owner: cur.composerOwner, watch: cur.fileViewerWatch.seq, file: null,
+    } : undefined;
     watchSchedulerRef.current?.cancelViewer();
     const token = ++fileViewerRequestRef.current;
     const current = () => token === fileViewerRequestRef.current && ref.current.fileViewerOpen &&
@@ -11518,6 +11545,7 @@ export function App() {
       fileViewerOpen: true,
       fileViewerPath: path,
       fileViewerLine: line,
+      fileViewerHeading: jump,
       fileViewerLoading: true,
       fileViewerError: null,
       fileViewerFile: null,
@@ -11527,6 +11555,7 @@ export function App() {
       if (!current()) return;
       update((s) => ({
         ...s,
+        fileViewerHeading: jump && s.fileViewerHeading === jump ? { ...jump, file } : undefined,
         fileViewerLoading: false,
         fileViewerFile: file,
         fileViewerError: null,
@@ -15131,6 +15160,16 @@ export function App() {
   const fileComments = useMemo(() => commentsForSource(state.sourceComments, sourceOwner),
     [state.sourceComments, sourceOwner]);
 
+  function currentFileLink() {
+    const cur = ref.current;
+    return fileLinkAvailable(cur) && !cur.fileViewerLoading && !!cur.fileViewerFile &&
+      cur.fileViewerHeading === state.fileViewerHeading &&
+      cur.fileViewerFile === state.fileViewerFile && cur.fileViewerPath === state.fileViewerPath &&
+      cur.fileViewerWatch.seq === state.fileViewerWatch.seq && cur.composerOwner === state.composerOwner &&
+      cur.preferences.activeTabId === state.preferences.activeTabId && sameComposerOrigin(cur.board, state.board) &&
+      filesForBoard(cur.fileTabs, cur.board) === openFiles && openFiles.active === cur.fileViewerPath;
+  }
+
   function currentFileContext() {
     const cur = ref.current;
     return cur.fileViewerOpen && !cur.quickOpenOpen && !cur.fileViewerLoading && cur.fileViewerFile &&
@@ -17962,6 +18001,10 @@ export function App() {
               key={filePositionKey + ':' + (state.fileViewerLine ?? '')}
               suspended={modalOpen || activeSecretRequest !== null}
               initialLine={state.fileViewerLine}
+              initialHeading={state.fileViewerHeading?.file ? state.fileViewerHeading.heading : undefined}
+              currentFile={currentFileLink}
+              onHeadingHandled={() => update((s) => s.fileViewerHeading === state.fileViewerHeading
+                ? { ...s, fileViewerHeading: undefined } : s)}
               position={filePositions.current.get(filePositionKey)}
               onRemember={(position) => rememberFilePosition(filePositions.current, filePositionKey, position)}
               tabs={{
@@ -18019,8 +18062,8 @@ export function App() {
               onReveal={(path) => {
                 void handleRevealInFiles(path);
               }}
-              onOpenFile={(next, line) => {
-                void loadFileViewer(next, line);
+              onOpenFile={(next, line, heading) => {
+                if (currentFileLink()) void loadFileViewer(next, line, undefined, heading);
               }}
             />
           )}

@@ -33,6 +33,8 @@
 //! after the last compaction. Include cached tokens only once. The working
 //! window never replaces the model's actual input or generation limits.
 
+mod early;
+
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -148,10 +150,11 @@ enum SummarizerStop {
     Failed(String),
 }
 
-/// A single tool batch owns the work. Dropping a cancelled or failed
-/// batch must also stop the provider request. Only the runner persists it.
+/// A single active turn owns this work. Dropping the turn also stops
+/// any outstanding provider request. Only the runner persists a result.
 pub(super) struct PreparedSummary {
     cutoff: Uuid,
+    early: Option<early::Boundary>,
     task: tokio::task::JoinHandle<SummarizerStop>,
 }
 
@@ -355,9 +358,9 @@ impl AgentRunner {
     /// At the threshold, overlap the required summary with tool latency.
     /// The current exchange cannot be summarized while its calls are still
     /// open. Only prepare an older prefix that ends before the newest user
-    /// request. No speculative requests below the threshold.
+    /// request. Optional earlier preparation is handled separately.
     pub(super) fn prepare_compaction(&self, history: &[Message]) -> Option<PreparedSummary> {
-        let mut view = provider_visible_messages(history);
+        let view = provider_visible_messages(history);
         let prefix = summary_prefix(
             &view,
             CompactionTrigger::Automatic,
@@ -366,11 +369,8 @@ impl AgentRunner {
         if prefix.len() == view.len() {
             return None;
         }
-        let cutoff = prefix.last()?.id;
-        view.truncate(prefix.len());
-        let runner = self.clone();
-        let task = tokio::spawn(async move { runner.summarize_prefix(&view).await });
-        Some(PreparedSummary { cutoff, task })
+        let split = prefix.len();
+        PreparedSummary::start(self, view, split, None)
     }
 
     async fn summarize_prefix(&self, prefix: &[Message]) -> SummarizerStop {
@@ -420,18 +420,16 @@ impl AgentRunner {
         let Some(cutoff) = prefix.last().map(|message| message.id) else {
             return CompactionAttempt::NothingToCompact;
         };
-        // The turn lock guarantees an append-only prefix here. New tool
-        // results (especially media) may exceed the retention budget. Never
-        // install a summary of a different range in that case.
-        let result = match prepared {
-            Some(mut draft) if draft.cutoff == cutoff => match (&mut draft.task).await {
-                Ok(result) => result,
-                Err(_) => SummarizerStop::Failed("background compaction was interrupted".into()),
-            },
-            stale => {
-                drop(stale);
-                self.summarize_prefix(prefix).await
+        let prepared = match prepared {
+            Some(draft) if trigger == CompactionTrigger::Automatic => {
+                draft.resolve(&view, cutoff).await
             }
+            _ => None,
+        };
+        let (cutoff, result) = match prepared {
+            Some(result) => result,
+            None if config.cancel.is_cancelled() => return CompactionAttempt::Cancelled,
+            None => (cutoff, self.summarize_prefix(prefix).await),
         };
         if config.cancel.is_cancelled() {
             return CompactionAttempt::Cancelled;

@@ -32,6 +32,9 @@ impl Setting {
             Self::Acceleration => "mouse wheel momentum",
             Self::Leader => "keyboard leader chord delay prefix shortcut",
             Self::Title => "terminal window activity",
+            Self::Bell => {
+                "alert sound notifications unfocused focus always input permission done completion"
+            }
             Self::FileContext => "editor selection source references",
             Self::PasteSummary => "clipboard multiline folded text",
             Self::TurnSummary => "mini turn summary time elapsed duration steps tokens context",
@@ -87,6 +90,7 @@ impl TranscriptDisplay {
             Setting::Acceleration => self.acceleration = initial.acceleration,
             Setting::Leader => self.leader_ms = initial.leader_ms,
             Setting::Title => self.terminal_title = initial.terminal_title,
+            Setting::Bell => self.bell = initial.bell,
             Setting::FileContext => self.file_context = initial.file_context,
             Setting::PasteSummary => self.paste_summary = initial.paste_summary,
             Setting::TurnSummary => self.turn_summary = initial.turn_summary,
