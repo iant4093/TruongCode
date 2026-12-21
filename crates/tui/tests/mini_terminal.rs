@@ -787,6 +787,11 @@ fn mini_pty_session_diff_keeps_review_and_help_out_of_scrollback() {
     term.wait(ENTER);
     term.wait("Live file changes");
     term.wait("No live changes");
+    term.send(b"sd");
+    term.wait("Worktree");
+    term.wait("Branch");
+    term.send(b"\x1b");
+    term.wait("No live changes");
     term.send(b"?");
     term.wait("keyboard shortcuts");
     term.send(b"\x1b");
@@ -798,6 +803,9 @@ fn mini_pty_session_diff_keeps_review_and_help_out_of_scrollback() {
         "/diff",
         "Live file changes",
         "No live changes",
+        "Change diff source",
+        "Worktree",
+        "Branch",
         "keyboard shortcuts",
     ] {
         assert!(!public.contains(private));

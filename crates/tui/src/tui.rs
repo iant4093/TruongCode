@@ -110,6 +110,26 @@ mod thumbnail;
 mod todos;
 mod usage;
 
+/// Create an inert Markdown transcript of the saved user and assistant text.
+/// Resolve credentials on every call so a save dialog never freezes the list
+/// of protected values. No reasoning, tool or media parts are projected.
+pub fn session_markdown(
+    runtime: &Runtime,
+    history: &opencode_storage::repository::ChatWindowHistory,
+) -> Result<std::sync::Arc<str>, &'static str> {
+    const PRIVATE: &str = "Could not verify saved credentials. Nothing was written.";
+    if history.session.workspace_path != runtime.workspace_key {
+        return Err("This session has moved. Reopen it before saving.");
+    }
+    let store =
+        opencode_integrations::env_secrets::EnvSecretStore::from_paths(&runtime.loaded.paths);
+    let values = store
+        .redaction_values(&runtime.workspace_root)
+        .map_err(|_| PRIVATE)?;
+    let protected = editor::protected_values(&runtime.loaded, values).map_err(|_| PRIVATE)?;
+    export::saved_markdown(history, &protected)
+}
+
 /// Render a bounded job tail for an explicitly authorized desktop review.
 /// Only the owner's in-memory ring is used, with the same live credential
 /// filtering and partial-line safeguards as the terminal job viewer.

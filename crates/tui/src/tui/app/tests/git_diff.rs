@@ -352,6 +352,7 @@ async fn git_diff_both_scopes_reopen_with_saved_split_and_tree_defaults() {
     for (query, setting) in [
         ("diff layout", Setting::DiffLayout),
         ("diff files", Setting::DiffTree),
+        ("continuous diff", Setting::DiffContinuous),
     ] {
         submit_draft(&mut host, &format!("/settings {query}")).await;
         assert!(
@@ -368,6 +369,7 @@ async fn git_diff_both_scopes_reopen_with_saved_split_and_tree_defaults() {
     let mut host = test_host(&f).await;
     assert_eq!(host.state.view.diff_layout, DiffLayout::Split);
     assert!(!host.state.view.diff_tree);
+    assert!(host.state.view.diff_continuous);
     for scope in ["/diff worktree", "/diff branch"] {
         open(&mut host, scope).await;
         let wide = fork_picker::draw(&mut host, 144, 30);
@@ -376,18 +378,91 @@ async fn git_diff_both_scopes_reopen_with_saved_split_and_tree_defaults() {
             "{wide}"
         );
         assert!(!panel(&host).tree);
+        assert!(panel(&host).continuous && wide.contains("All files"));
         let narrow = fork_picker::draw(&mut host, 46, 14);
         assert!(narrow.contains("Unified · narrow"));
         assert!(fork_picker::draw(&mut host, 84, 22).contains("Split · before / after"));
         super::display::press(&mut host, KeyCode::Char('b')).await;
         super::display::press(&mut host, KeyCode::Char('v')).await;
+        super::display::press(&mut host, KeyCode::Char('s')).await;
         let toggled = fork_picker::draw(&mut host, 144, 30);
+        assert!(!panel(&host).continuous && !toggled.contains("All files"));
         assert!(
             toggled.contains("Unified") && toggled.contains("›[ ] tracked.txt"),
             "{toggled}"
         );
         super::display::press(&mut host, KeyCode::Esc).await;
         assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn diff_source_picker_rechecks_git_access_and_rejects_cancelled_reads() {
+    use opencode_storage::review::ReviewSource;
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("[permissions]\nread = { '**/private.txt' = 'deny' }\n");
+    init(&f, &f.read_workspace_file("opencode.toml"));
+    git(&f, &["checkout", "-qb", "review"]);
+    f.write_workspace_file("feature.txt", "branch only\n");
+    git(&f, &["add", "feature.txt"]);
+    git(&f, &["commit", "-qm", "feature"]);
+    f.write_workspace_file("private.txt", "denied payload\n");
+    f.write_workspace_file("work.txt", "working copy\n");
+    let mut host = test_host(&f).await;
+    submit_draft(&mut host, "/diff").await;
+    for ch in ['s', 'b', 'v', 'd', 'j'] {
+        host_key_plain(&mut host, KeyCode::Char(ch)).await;
+    }
+    let picker = fork_picker::draw(&mut host, 110, 26);
+    assert!(picker.contains("› Worktree") && !picker.contains("working copy"));
+    assert!(panel(&host).loading.is_none() && host.bg_rx.try_recv().is_err());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(panel(&host).source, ReviewSource::Uncommitted);
+    let stale = response(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    submit_draft(&mut host, "/diff").await;
+    host.handle_background(stale).await;
+    assert_eq!(panel(&host).source, ReviewSource::Session);
+    assert!(panel(&host).files.is_empty());
+    for ch in ['s', 'b', 'v'] {
+        host_key_plain(&mut host, KeyCode::Char(ch)).await;
+    }
+    for source in [
+        ReviewSource::Uncommitted,
+        ReviewSource::Branch,
+        ReviewSource::Session,
+    ] {
+        host_key_plain(&mut host, KeyCode::Char('d')).await;
+        host_key_plain(&mut host, KeyCode::Tab).await;
+        fork_picker::draw(&mut host, 110, 26);
+        assert_eq!(panel(&host).visible_choice, Some(source));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        if source != ReviewSource::Session {
+            let message = response(&mut host).await;
+            host.handle_background(message).await;
+        }
+        assert_eq!(panel(&host).source, source);
+        let shown = fork_picker::draw(&mut host, 110, 26);
+        assert!(panel(&host).continuous && !panel(&host).tree && panel(&host).side_by_side);
+        assert!(panel(&host).files.iter().all(|f| !f.reviewed));
+        assert!(
+            !shown.contains("private.txt") && !shown.contains("denied payload"),
+            "{shown}"
+        );
+        assert_eq!(
+            shown.contains("branch only"),
+            source == ReviewSource::Branch,
+            "{shown}"
+        );
+        assert_eq!(
+            shown.contains("working copy"),
+            source != ReviewSource::Session,
+            "{shown}"
+        );
+        host_key_plain(&mut host, KeyCode::Char('m')).await;
     }
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();

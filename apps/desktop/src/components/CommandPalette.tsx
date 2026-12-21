@@ -170,6 +170,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'generate-title': Sparkles,
   'export-session': FileJson,
   'save-session-export': FileDown,
+  'save-session-markdown': FileText,
   'import-session': FileUp,
   'import-opencode': FileUp,
   'fork-session': GitFork,

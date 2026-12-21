@@ -460,6 +460,20 @@ pub async fn set_session_archived(
         .await
 }
 
+/// Change only previously verified owners with the opposite archive decision.
+#[tauri::command]
+pub async fn replay_session_archives(
+    state: State<'_, Arc<AppRuntime>>,
+    expected_workspace: String,
+    owners: Vec<(uuid::Uuid, String, i64)>,
+    archived: bool,
+) -> Result<bool, String> {
+    state
+        .inner()
+        .replay_session_archives(&expected_workspace, &owners, archived)
+        .await
+}
+
 /// Recent projects derived from session history plus the active workspace.
 #[tauri::command]
 pub async fn list_projects(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<ProjectDto>, String> {

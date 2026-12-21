@@ -168,6 +168,7 @@ export interface ReviewDiffProps {
   showComments: boolean;
   /** Anchor key whose composer is open (for active styling), or null. */
   activeAnchorKey?: string | null;
+  changeKey?: string | null;
   /** Open the inline composer for a line (ReviewPanel also reveals comments). */
   onCommentClick: (anchor: ReviewAnchorLine) => void;
   /**
@@ -191,6 +192,7 @@ export function ReviewDiff({
   threads,
   showComments,
   activeAnchorKey = null,
+  changeKey = null,
   onCommentClick,
   showWordDiff = true,
   split = false,
@@ -391,6 +393,8 @@ export function ReviewDiff({
                         style={gridRow ? { gridRow, gridColumn } : undefined}
                         data-review-column={column}
                         data-review-anchor={anchor.key}
+                        data-review-change={anchor.key === changeKey || undefined}
+                        tabIndex={anchor.key === changeKey ? -1 : undefined}
                         data-review-anchor-side={anchor.side}
                         data-review-anchor-line={anchor.line}
                       >

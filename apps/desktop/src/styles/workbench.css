@@ -1902,6 +1902,81 @@ html[data-resolved-scheme='light'] .md-body th {
   transform: rotate(90deg);
 }
 
+.tool-patch {
+  min-width: 0;
+  padding: 0 4px 4px 10px;
+}
+
+.tool-patch-toggle,
+.tool-patch-path {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-align: left;
+}
+
+.tool-patch-toggle[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+
+.tool-patch-toggle:hover,
+.tool-patch-path:hover {
+  background: var(--surface-hover, var(--border-subtle));
+  color: var(--text-primary);
+}
+
+.tool-patch-list {
+  margin: 2px 0 0;
+  padding: 0;
+  max-height: min(35vh, 240px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.tool-patch-list > li {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.tool-patch-path {
+  flex: 1;
+  min-width: 0;
+}
+
+.tool-patch-path bdi {
+  display: flex;
+  min-width: 0;
+}
+
+.tool-patch-path bdi > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-patch-path bdi > span + span {
+  flex: none;
+  max-width: 75%;
+}
+
+.tool-patch button {
+  scroll-margin-block: 4px;
+}
+
+.tool-patch button:focus-visible {
+  outline: 1px solid var(--info-text);
+  outline-offset: -1px;
+}
+
 .tool-preview {
   border-top: 1px solid var(--border-subtle);
   background: #1a1a1a;
@@ -17946,6 +18021,12 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   max-width: 100%;
   overflow: auto;
   outline: none;
+}
+
+.review-diff .diff-line[data-review-change] {
+  outline: 1px solid var(--info-text);
+  outline-offset: -1px;
+  box-shadow: inset 3px 0 var(--info-text);
 }
 
 .review-diff-pane:focus-visible {

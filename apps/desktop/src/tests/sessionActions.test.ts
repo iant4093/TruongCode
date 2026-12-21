@@ -47,6 +47,7 @@ describe('sessionMenuSections', () => {
       'copy-project',
       'copy-summary',
       'save-json',
+      'save-markdown',
       'import-json',
       'delete',
     ]);
@@ -64,6 +65,7 @@ describe('sessionMenuSections', () => {
       'Copy project path',
       'Copy sanitized summary',
       'Save session JSON…',
+      'Save session Markdown…',
       'Import session JSON…',
       'Delete session…',
     ]);
@@ -115,6 +117,7 @@ describe('sessionMenuSections', () => {
       'copy-project',
       'copy-summary',
       'save-json',
+      'save-markdown',
       'import-json',
       'delete',
     ]);
@@ -140,6 +143,7 @@ describe('sessionMenuSections', () => {
     expect(byId['copy-project']?.description).not.toContain('project ID');
     expect(byId['save-json']?.description).toMatch(/file/i);
     expect(byId['save-json']?.label).toBe('Save session JSON…');
+    expect(byId['save-markdown']?.description).toContain('without tool output or reasoning');
     expect(byId['import-json']?.description).toContain('new thread');
     expect(byId['import-json']?.label).toBe('Import session JSON…');
     expect(byId.archive?.description).toMatch(/nothing is deleted/i);
@@ -180,6 +184,7 @@ describe('sessionMenuSections', () => {
       'copy-title',
       'copy-project',
       'save-json',
+      'save-markdown',
       'import-json',
       'delete',
     ]);
@@ -208,6 +213,7 @@ describe('sessionMenuSections', () => {
       'copy-title',
       'copy-project',
       'save-json',
+      'save-markdown',
       'import-json',
       'delete',
     ]);

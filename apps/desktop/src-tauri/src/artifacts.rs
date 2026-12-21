@@ -122,16 +122,26 @@ fn is_device_name(name: &str) -> bool {
 }
 
 fn write_new_text(destination: &Path, body: &str) -> Result<(), String> {
+    write_document(destination, body, "txt")
+}
+
+pub(crate) fn write_transcript(destination: &Path, body: &str) -> Result<(), String> {
+    write_document(destination, body, "md")
+}
+
+fn write_document(destination: &Path, body: &str, extension: &str) -> Result<(), String> {
     if !destination.is_absolute()
         || !destination
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
         || destination
             .file_name()
             .and_then(|name| name.to_str())
-            .is_none_or(|name| name.contains(':') || is_device_name(name))
+            .is_none_or(|name| {
+                name.contains(':') || name.chars().any(char::is_control) || is_device_name(name)
+            })
     {
-        return Err("Choose a new .txt file.".into());
+        return Err(format!("Choose a new .{extension} file."));
     }
     // Publish only after writing and syncing the entire file. A failed
     // write must not leave a truncated document or reserve the chosen name.

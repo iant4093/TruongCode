@@ -94,6 +94,7 @@ use tokio::sync::Mutex;
 pub(crate) mod chat_window;
 mod draft_picks;
 pub(crate) mod jobs;
+pub(crate) mod markdown_export;
 mod reload;
 pub use draft_picks::DraftSelection;
 mod move_review;
@@ -3479,6 +3480,39 @@ impl AppRuntime {
             .map_err(|error| format!("failed to save session archive choice: {error}"))?;
         self.sink.refresh_session(id);
         Ok(())
+    }
+
+    /// Replay a single Home or Search archive batch without adopting a
+    /// different project. The window must still own the initiating workspace.
+    pub async fn replay_session_archives(
+        &self,
+        expected_workspace: &str,
+        owners: &[(Uuid, String, i64)],
+        archived: bool,
+    ) -> Result<bool, String> {
+        {
+            let state = self.inner.lock().await;
+            let Some(runtime) = state.runtime.as_ref().filter(|runtime| {
+                !state.retired
+                    && !state.transitioning
+                    && !state.display_switching
+                    && !expected_workspace.is_empty()
+                    && runtime.workspace_key == expected_workspace
+            }) else {
+                return Ok(false);
+            };
+            if !runtime
+                .repository
+                .replay_session_archives(owners, archived)
+                .map_err(|_| "Cannot save archive changes.")?
+            {
+                return Ok(false);
+            }
+        }
+        for (id, _, _) in owners {
+            self.sink.refresh_session(*id);
+        }
+        Ok(true)
     }
 
     /// Recent projects for the project switcher.

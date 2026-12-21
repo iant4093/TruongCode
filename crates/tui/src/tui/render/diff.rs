@@ -1,5 +1,5 @@
-//! A file-at-a-time review. Both layouts point to the same source row on
-//! resize. Titles and body content have already passed through the filter.
+//! One file or a continuous review of the same authorized rows. Both layouts
+//! keep the cursor on the same source row across resize and view changes.
 use super::{
     modal_block, truncate_display, Block, Clear, Frame, Line, Modifier, Paragraph, Rect, Span,
     Style, Theme,
@@ -34,8 +34,11 @@ fn layout(area: Rect, menu: &Menu) -> (bool, usize, usize) {
     (split, sidebar, page)
 }
 
-pub(super) fn prepare(area: Rect, menu: &mut Menu) {
+pub(super) fn prepare(area: Rect, menu: &mut Menu, idle: bool) {
     (menu.side_by_side, _, menu.page) = layout(area, menu);
+    menu.visible_choice = menu
+        .choice
+        .filter(|s| menu.page != 0 && (idle || *s == menu.source));
 }
 
 /// Keep whole display clusters when panning through tabs or wide characters.
@@ -147,6 +150,40 @@ fn sidebar(menu: &Menu, line: usize, width: usize, theme: &Theme) -> Span<'stati
     Span::styled(text, style)
 }
 
+/// Use the original source row as the anchor. Files without text get a
+/// selectable placeholder, headers get no cursor, and no patches are copied.
+fn viewport(
+    menu: &Menu,
+    split: bool,
+    current: usize,
+    page: usize,
+) -> impl Iterator<Item = (usize, Option<usize>)> + '_ {
+    let header = usize::from(menu.continuous);
+    let files = menu
+        .files
+        .iter()
+        .enumerate()
+        .filter(move |(section, _)| menu.continuous || *section == menu.selected);
+    let mut focus = current + header;
+    let mut total = 0;
+    for (section, file) in files.clone() {
+        let count = header + file.length(split).max(1);
+        total += count;
+        if section < menu.selected {
+            focus += count;
+        }
+    }
+    let before = if menu.continuous { page / 2 } else { 1 };
+    let start = focus.saturating_sub(before).min(total.saturating_sub(page));
+    files
+        .flat_map(move |(section, file)| {
+            let count = header + file.length(split).max(1);
+            (0..count).map(move |line| (section, line.checked_sub(header)))
+        })
+        .skip(start)
+        .take(page)
+}
+
 fn body(
     menu: &Menu,
     file: &File,
@@ -157,9 +194,7 @@ fn body(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let current = file.position(split, menu.cursor);
-    let start = current
-        .saturating_sub(1)
-        .min(file.length(split).saturating_sub(page));
+    let mut rows = viewport(menu, split, current, page);
     let first = menu
         .selected
         .saturating_sub(page / 2)
@@ -167,17 +202,43 @@ fn body(
     let content = width.saturating_sub(tree + 2);
     let mut lines = Vec::with_capacity(page);
     for i in 0..page {
-        let index = start + i;
         let mut spans = vec![];
         if tree != 0 {
             spans.push(sidebar(menu, first + i, tree, theme));
         }
-        let focus = index == current;
+        let Some((section, index)) = rows.next() else {
+            lines.push(Line::from(spans));
+            continue;
+        };
+        let file = &menu.files[section];
+        // A clipped tail above the selection must still be attributable.
+        let Some(index) = index.filter(|_| i != 0 || section == menu.selected) else {
+            let title = format!(
+                "{}/{} {} {}  {}",
+                section + 1,
+                menu.files.len(),
+                marker(file),
+                file.source,
+                file.path
+            );
+            spans.push(Span::styled(
+                window(&title, 0, content + 2),
+                Style::new().fg(theme.secondary).bold(),
+            ));
+            lines.push(Line::from(spans));
+            continue;
+        };
+        let focus = section == menu.selected && index == current;
+        let offset = if section == menu.selected {
+            menu.offset
+        } else {
+            0
+        };
         spans.push(Span::styled(
             if focus { "› " } else { "  " },
             Style::new().fg(theme.accent),
         ));
-        if file.rows.is_empty() && i == 0 {
+        if file.rows.is_empty() {
             spans.push(Span::styled(
                 if matches!(file.operation, "created" | "deleted") {
                     "Empty file"
@@ -194,19 +255,19 @@ fn body(
                     spans.push(cell(old, content, 0, true, theme));
                 } else {
                     let half = content.saturating_sub(1) / 2;
-                    spans.push(cell(old, half, menu.offset, true, theme));
+                    spans.push(cell(old, half, offset, true, theme));
                     spans.push(Span::styled("│", theme.muted_style()));
                     spans.push(cell(
                         new,
                         content.saturating_sub(1 + half),
-                        menu.offset,
+                        offset,
                         false,
                         theme,
                     ));
                 }
             }
         } else if let Some(row) = file.rows.get(index) {
-            spans.push(cell(Some(row), content, menu.offset, false, theme));
+            spans.push(cell(Some(row), content, offset, false, theme));
         }
         lines.push(Line::from(spans));
     }
@@ -229,10 +290,11 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
         "p n               Previous / next file · Alt+↑ / Alt+↓",
         "v                 Split or unified · narrow windows use unified",
         "b                 File list · save defaults in /settings diff",
+        "s                 Single file / all files",
+        "d                 Choose session, worktree or branch",
         "m                 Toggle reviewed for this change until close",
         "F7                Hide tool details and close",
         "? or Esc          Back to changes",
-        "",
         if git {
             "Read-only Git snapshot. Reopen the same comparison to refresh."
         } else {
@@ -256,8 +318,8 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
         "[ ]   Prev / next hunk",
         "m     Mark reviewed",
         "v b   Layout / list",
-        "↑↓ ←→ Scroll / pan",
-        "F7    Hide details",
+        "s One/all  d Source",
+        "↑↓ Move  ←→ Pan  F7 Hide",
     ];
     let rows = if usize::from(inner.height) < lines.len() || inner.width < 44 {
         compact.as_slice()
@@ -271,7 +333,64 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
     frame.render_widget(Paragraph::new(content), inner);
 }
 
-pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme) {
+fn sources(
+    frame: &mut Frame,
+    inner: Rect,
+    menu: &Menu,
+    choice: ReviewSource,
+    idle: bool,
+    theme: &Theme,
+) {
+    let mut lines = vec![Line::styled(
+        "Change diff source",
+        Style::new().fg(theme.accent).bold(),
+    )];
+    for source in Menu::SOURCES {
+        let (label, info) = match source {
+            ReviewSource::Session => ("Session", "Completed edits in this chat"),
+            ReviewSource::Uncommitted => ("Worktree", "Local changes against HEAD"),
+            ReviewSource::Branch => ("Branch", "Branch and local changes since the merge base"),
+        };
+        let mut name = format!("{} {label}", if source == choice { "›" } else { " " });
+        if source == menu.source {
+            name.push_str(" · current");
+        }
+        if inner.width >= 52 {
+            name.push_str("   ");
+            name.push_str(info);
+        }
+        let style = if source == choice {
+            Style::new().fg(theme.accent).bg(theme.selection_bg).bold()
+        } else {
+            theme.base()
+        };
+        lines.push(Line::styled(name, style));
+    }
+    let marked = menu.files.iter().any(|file| file.reviewed);
+    let note = if !idle {
+        "Git waits for idle"
+    } else if marked {
+        "Switch clears marks"
+    } else {
+        "Read-only review"
+    };
+    lines.push(Line::styled(
+        note,
+        if marked || !idle {
+            Style::new().fg(theme.warning)
+        } else {
+            theme.muted_style()
+        },
+    ));
+    lines.push(Line::styled(
+        "↑↓ Move  Enter Open",
+        Style::new().fg(theme.accent_soft),
+    ));
+    lines.push(Line::styled("Esc Back", Style::new().fg(theme.accent_soft)));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme, idle: bool) {
     let area = frame.area();
     frame.render_widget(Clear, area);
     frame.render_widget(Block::new().style(theme.base()), area);
@@ -301,6 +420,9 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme) {
     if page == 0 {
         frame.render_widget(Paragraph::new("Enlarge window · Esc"), inner);
         return;
+    }
+    if let Some(choice) = menu.choice {
+        return sources(frame, inner, menu, choice, idle, theme);
     }
     if menu.help {
         return help(frame, inner, theme, git);
@@ -345,8 +467,9 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme) {
         let reviewed = menu.files.iter().filter(|f| f.reviewed).count();
         let position = file.position(split, menu.cursor) + 1;
         let total = file.length(split).max(1);
+        let scope = if menu.continuous { "All files · " } else { "" };
         let name = format!(
-            "{}/{} {} {}  {}",
+            "{scope}{}/{} {} {}  {}",
             menu.selected + 1,
             menu.files.len(),
             marker(file),
@@ -396,10 +519,12 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme) {
         )
     };
     content.push(status);
-    let hint = if width < 60 {
-        "Esc Close  ? Help  n p File  [ ] Hunk  v View"
+    let hint = if width < 45 {
+        "Esc ? s One/all d Menu"
+    } else if width < 85 {
+        "Esc Close  ? Help  s One/all  d Source  n p File"
     } else {
-        "n p File  [ ] Hunk  v View  m Review  b List  ? Help  Esc Close"
+        "n p File  [ ] Hunk  s One/all  d Source  v View  m Review  b List  ? Help  Esc Close"
     };
     content.push(Line::styled(hint, Style::new().fg(theme.accent_soft)));
     frame.render_widget(Paragraph::new(content), inner);

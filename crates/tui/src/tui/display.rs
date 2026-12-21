@@ -93,6 +93,7 @@ pub(super) struct TranscriptDisplay {
     pub diff_wrap: DiffWrap,
     pub diff_layout: DiffLayout,
     pub diff_tree: bool,
+    pub diff_continuous: bool,
     pub keep_position: bool,
     pub animations: bool,
     pub terminal_title: bool,
@@ -124,6 +125,7 @@ impl Default for TranscriptDisplay {
             diff_wrap: DiffWrap::default(),
             diff_layout: DiffLayout::default(),
             diff_tree: true,
+            diff_continuous: false,
             keep_position: false,
             animations: true,
             terminal_title: false,
@@ -167,13 +169,14 @@ pub(super) enum Setting {
     Colors,
     DiffLayout,
     DiffTree,
+    DiffContinuous,
     Bell,
     ImagePreviews,
     Sidebar,
 }
 
 impl Setting {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -195,6 +198,7 @@ impl Setting {
         Self::PasteSummary,
         Self::DiffLayout,
         Self::DiffTree,
+        Self::DiffContinuous,
         Self::Bell,
         Self::ImagePreviews,
         Self::Sidebar,
@@ -215,6 +219,7 @@ impl Setting {
             Self::Diffs => "Diff wrapping",
             Self::DiffLayout => "Diff layout",
             Self::DiffTree => "Diff file tree",
+            Self::DiffContinuous => "Continuous diff",
             Self::OnSend => "Scroll on send",
             Self::Animations => "Animations",
             Self::Hints => "Shortcut hints",
@@ -254,6 +259,7 @@ impl Setting {
                 DiffLayout::Split => "Open /diff side by side. Narrow windows use one column.",
             },
             Self::DiffTree => "Show files beside /diff where space allows. Press b to toggle for this review.",
+            Self::DiffContinuous => "Scroll through all files in /diff. Press s to switch between one file and all files for this review.",
             Self::OnSend => "Keep your place while reading older replies, or jump to the latest. Ctrl+End resumes following.",
             Self::Animations => "Turn off moving spinners. Progress and elapsed time still update.",
             Self::Hints => "Hide idle prompt shortcuts. F1 opens help. Prompts for approval and busy controls stay visible.",
@@ -327,8 +333,10 @@ impl TranscriptDisplay {
             if values.get("bell").is_some_and(|v| v == "off") {
                 values.remove("bell");
             }
-            if values.get("image_previews").and_then(|v| v.as_bool()) == Some(false) {
-                values.remove("image_previews");
+            for key in ["image_previews", "diff_continuous"] {
+                if values.get(key).and_then(|v| v.as_bool()) == Some(false) {
+                    values.remove(key);
+                }
             }
             for key in ["colors", "turn_summary"] {
                 if values.get(key).is_some_and(|value| value == "auto") {
@@ -403,6 +411,7 @@ impl TranscriptDisplay {
                 DiffLayout::Split => "Split",
             },
             Setting::DiffTree => toggle(self.diff_tree),
+            Setting::DiffContinuous => toggle(self.diff_continuous),
             Setting::Diffs => match self.diff_wrap {
                 DiffWrap::Word => "Word",
                 DiffWrap::Column => "Column",
@@ -490,6 +499,7 @@ impl TranscriptDisplay {
                 reverse,
             ),
             Setting::DiffTree => self.diff_tree = !self.diff_tree,
+            Setting::DiffContinuous => self.diff_continuous = !self.diff_continuous,
             Setting::Diffs => cycle(
                 &mut self.diff_wrap,
                 [DiffWrap::Word, DiffWrap::Column, DiffWrap::Off],

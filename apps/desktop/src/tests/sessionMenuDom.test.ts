@@ -89,7 +89,7 @@ describe('SessionMenu — cross-project row policy (T62)', () => {
     for (const id of ['pin', 'unread', 'mute', 'hide', 'copy-id', 'copy-title', 'copy-project']) {
       expect(actionIds()).toContain(id);
     }
-    for (const id of ['rename', 'fork', 'save-json', 'delete']) {
+    for (const id of ['rename', 'fork', 'save-json', 'save-markdown', 'delete']) {
       expect(items().find((item) => item.getAttribute('data-session-action') === id)?.disabled).toBe(
         false,
       );
@@ -127,6 +127,7 @@ describe('SessionMenu — cross-project row policy (T62)', () => {
       'copy-title',
       'copy-project',
       'save-json',
+      'save-markdown',
       'import-json',
       'delete',
     ]);

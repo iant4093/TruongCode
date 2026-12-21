@@ -28,6 +28,7 @@ export type SessionActionId =
   | 'copy-project'
   | 'copy-summary'
   | 'save-json'
+  | 'save-markdown'
   | 'import-json'
   | 'delete';
 
@@ -274,6 +275,11 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
           id: 'save-json',
           label: 'Save session JSON…',
           description: 'Save JSON to a file',
+        },
+        {
+          id: 'save-markdown',
+          label: 'Save session Markdown…',
+          description: 'Save prompts and replies without tool output or reasoning',
         },
         {
           id: 'import-json',

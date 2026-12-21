@@ -3,6 +3,9 @@ import { act, createElement, useLayoutEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { ToolTimeline } from '../components/ToolTimeline';
+import type { ToolStepView } from '../lib/ledger';
+import { REVIEW_LAYOUT_KEY } from '../lib/reviewLayout';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import type { AgentEvent, PendingSecretRequest, SessionReview, WorkspaceFileContent, WorkspaceSnapshot } from '../contract';
 import type { TerminalLeaderConfig } from '../lib/terminalLeader';
@@ -41,6 +44,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 const originalScroll = Element.prototype.scrollIntoView;
 let displayed: WorkspaceSnapshot;
 let review: SessionReview;
+let pendingReview: Promise<SessionReview> | null;
 let root: Root;
 let container: HTMLDivElement;
 
@@ -61,6 +65,7 @@ beforeEach(() => {
   bridge.leader = undefined;
   bridge.external.mockReset().mockResolvedValue(undefined);
   bridge.read.mockReset().mockImplementation(async (path: string) => source(path));
+  pendingReview = null;
   review = {
     session_id: SESSION_ID, baseline: { snapshot_id: 'before', created_at: 1, snapshots: 1 },
     files: [{ path: 'src/a.rs', status: 'modified', additions: 1, deletions: 1,
@@ -74,7 +79,7 @@ beforeEach(() => {
       case 'read_workspace_file': return bridge.read(args.path);
       case 'browser_tabs_open': return { tabs: [{ id: '1' }], active_tab_id: '1', page_open: true };
       case 'workspace_file_stat': return { mtime_ms: 12, size: 14 };
-      case 'review_changes': return review;
+      case 'review_changes': return pendingReview ?? review;
       case 'get_home_overview': return { workspace_path: displayed.workspace_path, projects: [], sessions: [] };
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
       case 'list_empty_sessions':
@@ -710,4 +715,356 @@ it('does not offer a file action for review data from a different chat', async (
   await openReview();
   expect(container.querySelector('.review-open-file')).toBeNull();
   expect(bridge.read).not.toHaveBeenCalled();
+});
+
+async function mountEdit() {
+  displayed = snapshot({ workspace_path: '/work/demo', messages: [
+    userMessage('user', 'Update a line'),
+    assistantMessage('request', [toolCallPart('call', 'edit', {
+      path: 'src/a.rs', old_string: 'old', new_string: 'two',
+    })]),
+    toolMessage('result', [toolResultPart('call', 'edit', 'Edited src/a.rs (1 replacement)')]),
+    assistantMessage('reply', [textPart('Done.')]),
+  ] });
+  await act(async () => root.render(createElement(App)));
+  await activate('.tool-summary-toggle');
+}
+
+async function showChange() {
+  await activate('.tool-open-change');
+  await act(async () => { await vi.dynamicImportSettled(); });
+}
+
+function reviewCalls() {
+  return bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'review_changes');
+}
+
+function delayReview() {
+  let finish!: (value: SessionReview) => void;
+  pendingReview = new Promise<SessionReview>((resolve) => { finish = resolve; });
+  return async (result = review) => {
+    pendingReview = null;
+    await act(async () => finish(result));
+  };
+}
+
+async function escapeReview() {
+  await act(async () => {
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Escape', bubbles: true, cancelable: true,
+    }));
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1)); });
+}
+
+function typeDraft(input: HTMLTextAreaElement, value: string) {
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new InputEvent('input', { bubbles: true }));
+  });
+}
+
+it.each(['unified', 'split'])('reveals a completed edit in %s review and restores focus on Escape', async (layout) => {
+  localStorage.setItem(REVIEW_LAYOUT_KEY, layout);
+  const width = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockImplementation(function (this: Element) {
+    return this.hasAttribute('data-review-diff') ? 780 : 0;
+  });
+  try {
+    // A different file sorts first, with exactly the same hunk contents.
+    review.files.unshift({ ...review.files[0], path: 'first.rs',
+      diff: review.files[0].diff.replaceAll('src/a.rs', 'first.rs') });
+    review.totals.files++;
+    await mountEdit();
+    const input = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    typeDraft(input, 'keep the prompt');
+    expect(reviewCalls()).toHaveLength(0);
+    const trigger = container.querySelector<HTMLButtonElement>('.tool-open-change')!;
+    expect(trigger.getAttribute('aria-label')).toBe('Show change in src/a.rs');
+    expect(container.querySelector('.tool-step-main')?.getAttribute('title')).toContain('inspector');
+    expect(container.querySelector('.tool-open-file')).not.toBeNull();
+    await showChange();
+    expect(reviewCalls()).toEqual([['review_changes', {
+      source: 'session', base: null, sessionId: SESSION_ID, ignoreWhitespace: false,
+    }]]);
+    expect(container.querySelector('[data-review-diff]')?.getAttribute('data-review-path')).toBe('src/a.rs');
+    expect(container.querySelector('[data-review-layout]')?.getAttribute('data-review-layout')).toBe(layout);
+    const marker = container.querySelector('[data-review-change]');
+    expect(marker?.getAttribute('data-review-anchor')).toBe('new:2');
+    expect(marker?.querySelector('.diff-text')?.textContent).toBe('two');
+    expect(document.activeElement).toBe(marker);
+    expect(window.getSelection()?.toString()).toBe('');
+    expect(input.value).toBe('keep the prompt');
+    expect(bridge.read).not.toHaveBeenCalled();
+    await escapeReview();
+    expect(document.activeElement).toBe(trigger);
+    expect(container.querySelector('[data-review-change]')).toBeNull();
+    expect(input.value).toBe('keep the prompt');
+    await activate('.tool-open-file');
+    expect(bridge.read).toHaveBeenCalledExactlyOnceWith('src/a.rs');
+  } finally {
+    width.mockRestore();
+  }
+});
+
+it('returns to the Session source, reopens a collapsed diff and consumes the jump once', async () => {
+  await mountEdit();
+  await openReview();
+  await activate('[data-review-source="uncommitted"]');
+  expect(reviewCalls().at(-1)?.[1].source).toBe('uncommitted');
+  await showChange();
+  expect(reviewCalls().map(([, args]) => args.source)).toEqual(['session', 'uncommitted', 'session']);
+  expect(container.querySelector('[data-review-change]')).not.toBeNull();
+  await activate('[data-testid="review-collapse-file"]');
+  expect(container.querySelector('[data-review-change]')).toBeNull();
+  await showChange();
+  expect(container.querySelector('[data-review-collapsed="false"]')).not.toBeNull();
+  expect(container.querySelector('[data-review-change]')).not.toBeNull();
+  await activate('button[aria-label="Refresh changes"]');
+  expect(container.querySelector('[data-review-change]')).toBeNull();
+  expect(container.querySelector('[data-review-anchor="new:2"]')).not.toBeNull();
+});
+
+it('preserves unsaved review comments and pending delete confirmations without reloading', async () => {
+  await mountEdit();
+  await openReview();
+  await activate('[data-review-comment-button="new:2"]');
+  const draft = container.querySelector<HTMLTextAreaElement>('[data-review-comment-input]')!;
+  typeDraft(draft, 'keep the comment');
+  await showChange();
+  expect(reviewCalls()).toHaveLength(1);
+  expect(container.querySelector('[data-review-comment-input]')).toBe(draft);
+  expect(draft.value).toBe('keep the comment');
+  await activate('[data-review-comment-action="save-comment"]');
+  await activate('[data-review-comment-action="delete"]');
+  await showChange();
+  expect(reviewCalls()).toHaveLength(1);
+  expect(container.querySelector('[data-review-comment-confirm]')).not.toBeNull();
+  await activate('[data-review-comment-action="cancel-delete"]');
+  await showChange();
+  expect(reviewCalls()).toHaveLength(2);
+  expect(container.querySelector('[data-review-comment-id]')?.textContent).toContain('keep the comment');
+  expect(container.querySelector('[data-review-change]')).not.toBeNull();
+});
+
+it('reports unmatched or stale results without picking the first file', async () => {
+  await mountEdit();
+  review.files[0].truncated = true;
+  await showChange();
+  expect(container.querySelector('.review-no-file')?.textContent).toContain('current session diff');
+  expect(container.querySelector('[data-review-anchor]')).toBeNull();
+  review.files = [];
+  await showChange();
+  expect(container.querySelector('.review-empty')?.textContent).toContain('current session diff');
+  review.session_id = SESSION_ID_2;
+  await showChange();
+  expect(container.querySelector('.review-state-error')?.textContent).toContain('different review');
+  expect(container.querySelector('[data-review-change]')).toBeNull();
+  expect(bridge.read).not.toHaveBeenCalled();
+});
+
+it('does not resurrect a delayed change after Escape or a deliberate source switch', async () => {
+  await mountEdit();
+  let finish = delayReview();
+  await showChange();
+  expect(document.activeElement).toBe(container.querySelector('#dock-panel-review'));
+  await escapeReview();
+  await finish();
+  expect(document.activeElement).toBe(container.querySelector('.tool-open-change'));
+  expect(container.querySelector('[data-review-change]')).toBeNull();
+
+  finish = delayReview();
+  await showChange();
+  pendingReview = null;
+  await activate('[data-review-source="uncommitted"]');
+  await finish();
+  expect(container.querySelector('[data-review-source-current]')?.getAttribute('data-review-source-current'))
+    .toBe('uncommitted');
+  expect(container.querySelector('[data-review-change]')).toBeNull();
+});
+
+it('does not steal focus back when a delayed change finishes while typing a draft', async () => {
+  await mountEdit();
+  const finish = delayReview();
+  await showChange();
+  const input = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+  act(() => input.focus());
+  typeDraft(input, 'keep typing');
+  await finish();
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe('keep typing');
+  expect(container.querySelector('[data-review-change]')).not.toBeNull();
+});
+
+it('discards a delayed change after the active session and workspace switch', async () => {
+  await mountEdit();
+  const finish = delayReview();
+  await showChange();
+  const next = session({ id: SESSION_ID_2 });
+  displayed = snapshot({ workspace_path: '/work/next', session: next, sessions: [next] });
+  await act(async () => bridge.agent?.({
+    payload: { type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 },
+  }));
+  await finish();
+  expect(container.querySelector('.tool-open-change')).toBeNull();
+  expect(container.querySelector('[data-review-change]')).toBeNull();
+  expect(bridge.read).not.toHaveBeenCalled();
+});
+
+const deleted = '--- a/old.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-removed\n';
+const added = '--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1 @@\n+created\n';
+
+function patchKey(key: string) {
+  act(() => {
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', {
+      key, bubbles: true, cancelable: true,
+    }));
+  });
+}
+
+async function mountLivePatch() {
+  displayed = snapshot({
+    workspace_path: '/work/demo', busy: true, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID],
+    messages: [userMessage('user', 'Apply a patch')],
+  });
+  review.files.push(
+    { ...review.files[0], path: 'old.rs', status: 'deleted', additions: 0, diff: deleted },
+    { ...review.files[0], path: 'new.rs', status: 'added', deletions: 0, diff: added },
+  );
+  review.totals = { files: 3, additions: 2, deletions: 2, truncated: false };
+  await act(async () => root.render(createElement(App)));
+  const call = { session_id: SESSION_ID, message_id: 'assistant', call_id: 'patch', name: 'apply_patch' };
+  await act(async () => bridge.agent?.({
+    payload: { ...call, type: 'tool_call_started', arguments: { patch: '../untrusted' } },
+  }));
+  await activate('.tool-summary-toggle');
+  expect(container.querySelector('.tool-patch')).toBeNull();
+  await act(async () => bridge.agent?.({
+    payload: { ...call, type: 'tool_call_completed', output: 'Applied patch to 3 files',
+      is_error: false, truncated: false, diff: deleted + '\n' + review.files[0].diff + '\n' + added },
+  }));
+}
+
+it('opens exactly the chosen patch hunk and returns to its control before closing the list', async () => {
+  await mountLivePatch();
+  expect(container.querySelector('.tool-step-row .tool-open-file')).toBeNull();
+  expect(container.querySelector('.tool-step-row .tool-open-change')).toBeNull();
+  const toggle = container.querySelector<HTMLButtonElement>('.tool-patch-toggle')!;
+  expect(toggle.textContent).toBe('3 changed files');
+  toggle.focus();
+  patchKey('ArrowUp');
+  const rows = container.querySelectorAll('.tool-patch-list li');
+  expect(rows).toHaveLength(3);
+  expect(rows[0].querySelector('.tool-open-file')).toBeNull();
+  expect(document.activeElement).toBe(rows[2].querySelector('.tool-open-change'));
+  patchKey('Home');
+  expect(document.activeElement).toBe(rows[0].querySelector('.tool-open-change'));
+  patchKey('ArrowDown');
+  expect(document.activeElement).toBe(rows[1].querySelector('.tool-open-change'));
+  expect(reviewCalls()).toHaveLength(0);
+  expect(bridge.read).not.toHaveBeenCalled();
+  await activate('.tool-patch-list li:nth-child(2) .tool-open-change');
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(reviewCalls()).toHaveLength(1);
+  expect(container.querySelector('[data-review-diff]')?.getAttribute('data-review-path')).toBe('src/a.rs');
+  expect(document.activeElement?.getAttribute('data-review-anchor')).toBe('new:2');
+  await escapeReview();
+  expect(document.activeElement).toBe(rows[1].querySelector('.tool-open-change'));
+  patchKey('Escape');
+  expect(document.activeElement).toBe(toggle);
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  expect(container.querySelector('.tool-patch-list')).toBeNull();
+  expect(bridge.read).not.toHaveBeenCalled();
+  expect(container.querySelector('.tool-view-diff')).not.toBeNull();
+  expect(container.querySelector('.tool-step-main')?.getAttribute('title')).toContain('inspector');
+});
+
+it('distinguishes deleted old lines from live per-file source actions', async () => {
+  await mountLivePatch();
+  await activate('.tool-patch-toggle');
+  await activate('.tool-patch-list li:first-child .tool-open-change');
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(document.activeElement?.getAttribute('data-review-anchor')).toBe('old:1');
+  expect(container.querySelector('.review-open-file')).toBeNull();
+  await escapeReview();
+  await activate('.tool-patch-list li:last-child .tool-open-file');
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith('new.rs');
+  expect(container.querySelector('.file-viewer-line[data-jump]')?.textContent).toContain('one');
+});
+
+it('shows restored patch hints only through the matching session review', async () => {
+  const patch = [
+    '*** Begin Patch', '*** Update File: src/a.rs', '@@', ' one', '-old', '+two',
+    '*** Add File: new.rs', '+created', '*** End Patch',
+  ].join('\n');
+  displayed = snapshot({ workspace_path: '/work/demo', messages: [
+    userMessage('user', 'Apply a patch'),
+    assistantMessage('request', [toolCallPart('call', 'apply_patch', { patch })]),
+    toolMessage('result', [toolResultPart('call', 'apply_patch', 'Applied patch to 2 files')]),
+    assistantMessage('reply', [textPart('Done.')]),
+  ] });
+  await act(async () => root.render(createElement(App)));
+  await activate('.tool-summary-toggle');
+  await activate('.tool-patch-toggle');
+  expect(container.querySelector('.tool-open-file')).toBeNull();
+  await activate('.tool-patch-list li:last-child .tool-open-change');
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(container.querySelector('.review-no-file')?.textContent).toContain('current session diff');
+  expect(container.querySelector('[data-review-change]')).toBeNull();
+  await escapeReview();
+  await activate('.tool-patch-list li:first-child .tool-open-change');
+  expect(document.activeElement?.getAttribute('data-review-anchor')).toBe('new:2');
+  expect(bridge.read).not.toHaveBeenCalled();
+});
+
+it('bounds keyboard stops in long lists and discards open choices across owners', async () => {
+  const open = vi.fn();
+  const diff = Array.from({ length: 200 }, (_, i) => added.replace('new.rs', 'path-' + i + '.rs')).join('');
+  const tool: ToolStepView = {
+    callId: 'same-call', messageId: 'same-message', name: 'apply_patch', arguments: {}, argumentsText: '{}',
+    status: 'completed', progress: '', output: 'Applied patch to 200 files', isError: false, truncated: false,
+    images: [], diff, durationMs: null, startedAt: null, finishedAt: null, seq: 1,
+  };
+  const show = (sessionId: string | null, workspace = '/work/demo') => act(() => {
+    root.render(createElement(ToolTimeline, {
+      tools: [tool], selectedCallId: null, onSelectTool: vi.fn(), navigation: { workspace, sessionId, open },
+    }));
+  });
+  let resize: (() => void) | null = null;
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(readonly callback: () => void) {}
+    observe() { resize = this.callback; }
+    disconnect() { resize = null; }
+  });
+  const resized = () => resize?.();
+  show(null);
+  await activate('.tool-summary-toggle');
+  expect(container.querySelector('.tool-patch')).toBeNull();
+  show(SESSION_ID);
+  container.querySelector<HTMLButtonElement>('.tool-patch-toggle')!.focus();
+  patchKey('ArrowDown');
+  const first = container.querySelector<HTMLButtonElement>('.tool-open-change')!;
+  first.scrollIntoView = vi.fn();
+  resized();
+  expect(first.scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: 'nearest', inline: 'nearest' });
+  expect(resize).toBeNull();
+  expect(container.querySelectorAll('.tool-patch-list li')).toHaveLength(200);
+  expect(container.querySelectorAll('.tool-patch-list button[tabindex="0"]')).toHaveLength(2);
+  act(() => container.querySelector<HTMLButtonElement>('.tool-patch-list .tool-open-file')!.focus());
+  patchKey('End');
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Open path-199.rs at line 1');
+  const stale = container.querySelector<HTMLButtonElement>('.tool-open-change')!;
+  show(SESSION_ID_2);
+  expect(container.querySelector('.tool-patch-list')).toBeNull();
+  expect(stale.isConnected).toBe(false);
+  stale.click();
+  container.querySelector<HTMLButtonElement>('.tool-patch-toggle')!.focus();
+  patchKey('ArrowDown');
+  const next = container.querySelector<HTMLButtonElement>('.tool-open-change')!;
+  next.scrollIntoView = vi.fn();
+  act(() => container.querySelector<HTMLButtonElement>('.tool-step-main')!.focus());
+  resized();
+  expect(next.scrollIntoView).not.toHaveBeenCalled();
+  show(SESSION_ID_2, '/work/other');
+  expect(container.querySelector('.tool-patch-list')).toBeNull();
+  expect(open).not.toHaveBeenCalled();
 });

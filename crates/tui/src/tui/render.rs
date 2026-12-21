@@ -77,7 +77,7 @@ const MAX_COMPACTION_LINES: usize = 16;
 /// Render one complete frame of the TUI.
 pub fn draw(frame: &mut Frame, state: &AppState) {
     if let Some(menu) = state.displayed_diff() {
-        diff::draw(frame, menu, &Theme::default());
+        diff::draw(frame, menu, &Theme::default(), state.tab_idle());
     } else if super::debug::draw(frame, state).is_none() && todos::draw(frame, state).is_none() {
         draw_frame(frame, state, false);
     }
@@ -256,11 +256,14 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
         menu.page = page;
     }
     if state.displayed_diff().is_some() {
+        let idle = state.tab_idle();
         if let Overlay::Diff(menu) = &mut state.overlay {
-            diff::prepare(area, menu);
-            diff::draw(frame, menu, &Theme::default());
+            diff::prepare(area, menu, idle);
+            diff::draw(frame, menu, &Theme::default(), idle);
             return;
         }
+    } else if let Overlay::Diff(menu) = &mut state.overlay {
+        menu.visible_choice = None;
     }
     if let Overlay::Workers(menu) = &mut state.overlay {
         workers::prepare(

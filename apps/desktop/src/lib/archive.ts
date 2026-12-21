@@ -80,7 +80,36 @@ export class ArchiveSync {
     });
     this.writes.set(id, write);
     return write.then(() => {
-      if (this.writes.get(id) === write) this.writes.delete(id);
+      if (this.writes.get(id) !== write) return;
+      this.writes.delete(id);
+      return !this.localOnly.has(id);
     });
+  }
+
+  /** Reserve every member while prior writes settle, then issue one native
+   * compare-and-set. A newer toggle always gets the final say on its row. */
+  async replay(ids: string[], send: () => Promise<boolean>): Promise<boolean> {
+    if (!ids.length || new Set(ids).size !== ids.length) return false;
+    const previous = ids.map((id) => this.writes.get(id));
+    const current = () => ids.every((id) => this.writes.get(id) === write);
+    let committed = false;
+    const write: Promise<void> = Promise.all(previous).then(async () => {
+      if (!current() || ids.some((id) => this.localOnly.has(id))) return;
+      try {
+        committed = (await send()) === true;
+      } catch {
+        // The next shared read resolves a lost or unsupported IPC response.
+      }
+    });
+    for (const id of ids) {
+      this.read?.add(id);
+      this.writes.set(id, write);
+    }
+    await write;
+    const applied = committed && current();
+    for (const id of ids) {
+      if (this.writes.get(id) === write) this.writes.delete(id);
+    }
+    return applied;
   }
 }

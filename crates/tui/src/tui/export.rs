@@ -113,10 +113,44 @@ pub(super) fn document(
     if state.transcript.len() > MAX_ENTRIES {
         return Err(LARGE);
     }
+    render_document(
+        state.transcript.iter().filter_map(text_part),
+        format,
+        protected,
+    )
+}
+
+pub(super) fn saved_markdown(
+    history: &opencode_storage::repository::ChatWindowHistory,
+    protected: &ProtectedValues,
+) -> Result<Arc<str>, &'static str> {
+    use opencode_core::Role;
+    if history.truncated
+        || history.messages.len() > MAX_ENTRIES
+        || history.messages.iter().any(|m| m.clipped)
+    {
+        return Err("The full transcript is too large to save as Markdown.");
+    }
+    let lines = history.messages.iter().filter_map(|message| {
+        let role = match message.role {
+            Role::Assistant => "assistant",
+            Role::User if !message.text.contains("<background-result") => "user",
+            _ => return None,
+        };
+        Some((role, message.text.as_str()))
+    });
+    render_document(lines, Format::Markdown, protected).map(|doc| doc.text)
+}
+
+fn render_document<'a>(
+    lines: impl Iterator<Item = (&'static str, &'a str)>,
+    format: Format,
+    protected: &ProtectedValues,
+) -> Result<Document, &'static str> {
     let mut total = 0;
     let mut prompts = 0;
     let mut entries = Vec::new();
-    for (role, raw) in state.transcript.iter().filter_map(text_part) {
+    for (role, raw) in lines {
         total += raw.len();
         if total > MAX_BYTES {
             return Err(LARGE);

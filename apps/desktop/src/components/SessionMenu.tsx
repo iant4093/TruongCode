@@ -24,6 +24,7 @@ import {
   Eye,
   EyeOff,
   FileDown,
+  FileText,
   FileUp,
   Folder,
   FolderInput,
@@ -79,6 +80,7 @@ const ACTION_ICONS: Record<SessionActionId, typeof Pencil> = {
   'copy-project': Folder,
   'copy-summary': ShieldCheck,
   'save-json': FileDown,
+  'save-markdown': FileText,
   'import-json': FileUp,
   delete: Trash2,
 };

@@ -96,6 +96,45 @@ impl SqliteRepository {
         self.record_archive(id, Some(workspace), archived)
     }
 
+    /// Undo or redo one user archive group across Home or Search. Only the
+    /// exact top-level rows with the opposite explicit decision are eligible.
+    /// The first mismatch (including a duplicate ID) rolls back the whole group.
+    pub fn replay_session_archives(
+        &self,
+        owners: &[(Uuid, String, i64)],
+        archived: bool,
+    ) -> Result<bool, StorageError> {
+        if !(1..=50).contains(&owners.len()) {
+            return Ok(false);
+        }
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut update = tx.prepare(
+                "UPDATE session_archives SET archived=?4
+                 WHERE session_id=?1 AND archived=?5
+                   AND EXISTS (SELECT 1 FROM sessions
+                               WHERE id=?1 AND workspace_path=?2 AND created_at=?3
+                                 AND parent_id IS NULL)",
+            )?;
+            for (id, workspace, created_at) in owners {
+                if workspace.trim().is_empty()
+                    || update.execute(params![
+                        id.to_string(),
+                        workspace,
+                        created_at,
+                        archived,
+                        !archived
+                    ])? != 1
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     fn record_archive(
         &self,
         id: Uuid,
@@ -221,6 +260,108 @@ mod tests {
     use crate::repository::NewSession;
     use opencode_core::{Message, Role};
     use rusqlite::OpenFlags;
+
+    #[test]
+    fn archive_replay_fails_closed_on_cli_changes_without_partial_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let db = SqliteRepository::open(&path).unwrap();
+        let cli = SqliteRepository::open(&path).unwrap();
+        let first = db.create_session(&NewSession::new("/a", "model")).unwrap();
+        let second = db.create_session(&NewSession::new("/b", "model")).unwrap();
+        let mut owners = [
+            (first.id, first.workspace_path.clone(), first.created_at),
+            (second.id, second.workspace_path.clone(), second.created_at),
+        ];
+        let replay = |value| db.replay_session_archives(&owners, value).unwrap();
+        let both = |value| BTreeMap::from([(first.id, value), (second.id, value)]);
+        db.set_session_archived(first.id, true).unwrap();
+        // An absent archive record is never an explicit restore decision.
+        assert!(!replay(false));
+        assert_eq!(
+            cli.session_archives().unwrap(),
+            BTreeMap::from([(first.id, true)])
+        );
+        db.set_session_archived(second.id, true).unwrap();
+        assert!(replay(false));
+        assert_eq!(cli.session_archives().unwrap(), both(false));
+        assert!(!replay(false));
+        assert!(replay(true));
+        assert_eq!(cli.session_archives().unwrap(), both(true));
+
+        cli.set_workspace_session_archived(second.id, "/b", false)
+            .unwrap();
+        assert!(!replay(false));
+        assert_eq!(
+            cli.session_archives().unwrap(),
+            BTreeMap::from([(first.id, true), (second.id, false)])
+        );
+        cli.set_session_archived(second.id, true).unwrap();
+        cli.move_session_to_workspace(second.id, "/new").unwrap();
+        assert!(!replay(false));
+        assert_eq!(cli.session_archives().unwrap(), both(true));
+        owners[1].1 = "/new".into();
+        owners[1].2 += 1;
+        assert!(!db.replay_session_archives(&owners, false).unwrap());
+        assert_eq!(cli.session_archives().unwrap(), both(true));
+
+        owners[1].2 = second.created_at;
+        assert!(cli.delete_session(second.id).unwrap());
+        assert!(!db.replay_session_archives(&owners, false).unwrap());
+        assert_eq!(
+            cli.session_archives().unwrap(),
+            BTreeMap::from([(first.id, true)])
+        );
+    }
+
+    #[test]
+    fn archive_replay_rejects_children_duplicates_and_out_of_bounds_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteRepository::open(dir.path().join("sessions.db")).unwrap();
+        let spec = NewSession::new("/a", "model");
+        let mut owners = Vec::new();
+        for _ in 0..51 {
+            let row = db.create_session(&spec).unwrap();
+            db.set_session_archived(row.id, true).unwrap();
+            owners.push((row.id, row.workspace_path, row.created_at));
+        }
+        let child = db
+            .create_session(&spec.with_parent_id(owners[0].0))
+            .unwrap();
+        // Simulate a stale explicit decision surviving a parent change.
+        db.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO session_archives VALUES (?1,1)",
+                [child.id.to_string()],
+            )
+            .unwrap();
+        let before = db.session_archives().unwrap();
+        assert!(!db.replay_session_archives(&[], false).unwrap());
+        assert!(!db.replay_session_archives(&owners, false).unwrap());
+        assert!(!db
+            .replay_session_archives(&[owners[0].clone(), owners[0].clone()], false)
+            .unwrap());
+        assert!(!db
+            .replay_session_archives(
+                &[
+                    owners[0].clone(),
+                    (child.id, child.workspace_path, child.created_at)
+                ],
+                false
+            )
+            .unwrap());
+        assert_eq!(db.session_archives().unwrap(), before);
+        assert!(db.replay_session_archives(&owners[..50], false).unwrap());
+        assert_eq!(
+            db.session_archives()
+                .unwrap()
+                .values()
+                .filter(|&&v| v)
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn archive_decisions_survive_reopen_without_touching_metadata_or_history() {

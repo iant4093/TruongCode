@@ -844,6 +844,22 @@ describe('WorkspaceDock — one panel, real tabs, real tab bodies', () => {
     expect(visiblePanels()).toEqual([panel('browser')]);
   });
 
+  it('lets a later user focus or tab change supersede the pending focus-on-open timer', async () => {
+    await renderHarness({ open: false, tab: null, expanded: false });
+    click(container.querySelector('#harness-trigger-review') as HTMLElement);
+    const composer = container.querySelector<HTMLElement>('#harness-composer')!;
+    composer.focus();
+    await flushTimer();
+    expect(document.activeElement).toBe(composer);
+    click(container.querySelector('[data-dock-close]') as HTMLElement);
+    click(container.querySelector('#harness-trigger-review') as HTMLElement);
+    tabButton('review').focus();
+    press(tabButton('review'), 'ArrowRight');
+    await flushTimer();
+    expect(document.activeElement).toBe(tabButton('browser'));
+    expect(observed.dock.tab).toBe('browser');
+  });
+
   it('Files tree → onOpenFile and Review Expand / Esc order through the real dock', async () => {
     await renderHarness({ open: true, tab: 'files', expanded: false });
     await settle();

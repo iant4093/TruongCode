@@ -1494,6 +1494,15 @@ impl AppState {
             return self.switch_activity();
         }
         if matches!(self.overlay, Overlay::Diff(_)) {
+            if key.kind == KeyEventKind::Press
+                && key.code == KeyCode::Enter
+                && key.modifiers.is_empty()
+                && self
+                    .displayed_diff()
+                    .is_some_and(|menu| menu.choice.is_some())
+            {
+                return self.confirm_diff_source();
+            }
             self.handle_diff_key(key);
             return Vec::new();
         }

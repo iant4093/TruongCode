@@ -71,7 +71,7 @@
 // Session. Toggling reloads, drops collapse/composer state, keeps comments
 // (anchors recompute → changed/detached per T77/T97) and preserves the
 // selected path when it is still present in the filtered review.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -177,6 +177,7 @@ import {
   type ReviewComment,
   type ReviewThread,
 } from '../lib/reviewComments';
+import { resolveToolChange, type ToolChangeRequest } from '../lib/toolChange';
 import { ReviewDiff } from './ReviewDiff';
 import { useReviewLayout } from '../lib/reviewLayoutView';
 import { fileTargetLabel, reviewFileTarget, type FileNavigation } from '../lib/fileNavigation';
@@ -194,6 +195,7 @@ export interface ReviewPanelProps {
    */
   workspacePath?: string;
   navigation?: FileNavigation;
+  change?: ToolChangeRequest & { anchor: HTMLElement };
   /** Bumped by the shell after undo / a finished turn so an open review refreshes. */
   refreshKey: number;
   onClose: () => void;
@@ -246,6 +248,7 @@ export function ReviewPanel({
   sessionId,
   workspacePath,
   navigation,
+  change,
   refreshKey,
   onClose,
   onQuote,
@@ -330,6 +333,8 @@ export function ReviewPanel({
   const [selectionQuote, setSelectionQuote] = useState<ReviewSelectionQuote | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const requestRef = useRef(0);
+  const consumedChange = useRef<ToolChangeRequest | undefined>(undefined);
+  const [destination, setDestination] = useState<{ request: ToolChangeRequest; key: string | null } | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const diffRef = useRef<HTMLDivElement | null>(null);
   const layout = useReviewLayout(diffRef, open && phase === 'ready');
@@ -409,7 +414,29 @@ export function ReviewPanel({
   // switches, repeated refreshes, rapid source switches) are dropped by the
   // request sequence.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      consumedChange.current = undefined;
+      setDestination(null);
+      return;
+    }
+    const requested = change && change !== consumedChange.current &&
+      change.sessionId === sessionId && change.workspace === workspace ? change : undefined;
+    if (requested && (composer || confirmDeleteId || patchBusyRef.current)) {
+      consumedChange.current = requested;
+      emitToast('info', patchBusyRef.current ? 'Finish exporting the patch first' : 'Save or cancel the comment first');
+      return;
+    }
+    setDestination(null);
+    if (requested) {
+      // Escape works during a slow load. Moving focus elsewhere opts out
+      // of the eventual focus transfer to the line.
+      if (document.activeElement === requested.anchor) panelRef.current?.focus({ preventScroll: true });
+      if (source !== 'session' || base !== null) {
+        setSource('session');
+        setBase(null);
+        return;
+      }
+    }
     const sequence = requestRef.current + 1;
     requestRef.current = sequence;
     if (source === 'session' && sessionId === null) {
@@ -431,9 +458,24 @@ export function ReviewPanel({
     pending
       .then((next) => {
         if (cancelled || requestRef.current !== sequence) return;
+        if (requested && (next.session_id !== sessionId || (next.source ?? 'session') !== 'session')) {
+          consumedChange.current = requested;
+          setReview(null);
+          setPhase('error');
+          setError('This result belongs to a different review.');
+          return;
+        }
         loadedFor.current = { sessionId, workspace };
         setReview(next);
         setPhase('ready');
+        if (requested) {
+          consumedChange.current = requested;
+          const key = resolveToolChange(next, requested);
+          setDestination({ request: requested, key });
+          setSelectedPath(key ? requested.target.path : null);
+          if (key) setFileCollapsed(requested.target.path, false);
+          return;
+        }
         setSelectedPath((previous) => {
           const flat = flattenReviewFiles(next.files);
           return previous !== null && flat.some((file) => file.path === previous)
@@ -443,13 +485,14 @@ export function ReviewPanel({
       })
       .catch((reason: unknown) => {
         if (cancelled || requestRef.current !== sequence) return;
+        if (requested) consumedChange.current = requested;
         setPhase('error');
         setError(describeReviewError(reason));
       });
     return () => {
       cancelled = true;
     };
-  }, [open, sessionId, source, base, refreshKey, reloadKey, workspace, whitespaceActive]);
+  }, [open, sessionId, source, base, refreshKey, reloadKey, workspace, whitespaceActive, change]);
 
   // T72: surface the changed-file count for the dock's Review tab badge. The
   // last known count stays while a refetch is in flight; zero hides the badge.
@@ -610,6 +653,26 @@ export function ReviewPanel({
     selected !== null && !selected.binary && selected.diff.length > 0;
   const selectedCollapsed =
     selectedCollapsible && selected !== null && collapsedPaths.has(selected.path);
+  const changeKey = canOpenFile && source === 'session' && destination && destination.request === change &&
+    selected?.path === change.target.path ? destination.key : null;
+  useLayoutEffect(() => {
+    const pane = diffRef.current;
+    if (!changeKey || !pane || selectedCollapsed) return;
+    const row = pane.querySelector<HTMLElement>('[data-review-change]');
+    if (!row || (document.activeElement !== panelRef.current && document.activeElement !== row)) return;
+    // Keep the rest of the workbench stationary. A late switch to split
+    // layout changes row offsets, so remeasure while this row has focus.
+    row.focus({ preventScroll: true });
+    // In short windows the entire panel scrolls to keep the toolbar usable.
+    const frame = getComputedStyle(pane).overflowY === 'visible' ? panelRef.current : pane;
+    if (!frame) return;
+    const bounds = frame.getBoundingClientRect();
+    const scale = bounds.height / frame.offsetHeight || 1;
+    const header = pane.querySelector<HTMLElement>('.review-diff-head')?.offsetHeight ?? 0;
+    frame.scrollTop += (row.getBoundingClientRect().top - bounds.top) / scale - header -
+      Math.max(0, frame.clientHeight - header - row.offsetHeight) / 3;
+  }, [changeKey, destination, layout.split, selectedCollapsed]);
+
   // Patch assembly is pure and bounded by the review payload (≤512 KiB), so a
   // memoized build per review/selection is cheap and keeps buttons' disabled
   // states honest (`disabled` when there is nothing applicable to copy/export).
@@ -1254,7 +1317,9 @@ export function ReviewPanel({
   const availability = reviewSourceAvailability(review);
   const baseOptions = reviewBaseOptions(review, base);
   const baseValue = selectedReviewBase(review, base);
-  const emptyMessage = reviewEmptyMessage(source, review?.base ?? baseValue, whitespaceActive);
+  const missingChange = destination && destination.request === change && !destination.key
+    ? 'Couldn’t identify this change in the current session diff.' : null;
+  const emptyMessage = missingChange ?? reviewEmptyMessage(source, review?.base ?? baseValue, whitespaceActive);
   const sourceDisabled = (option: ReviewSource): boolean => {
     if (option === 'uncommitted') return !availability.uncommitted;
     if (option === 'branch') return !availability.branch;
@@ -1760,6 +1825,7 @@ export function ReviewPanel({
                   data-review-source={option}
                   onClick={() => {
                     if (disabled || active) return;
+                    consumedChange.current = change;
                     setSource(option);
                   }}
                 >
@@ -2389,6 +2455,7 @@ export function ReviewPanel({
                           showComments={showComments}
                           showWordDiff={inlineChanges}
                           split={layout.split}
+                          changeKey={changeKey}
                           activeAnchorKey={composerAnchorKey}
                           onCommentClick={openComposerForLine}
                           renderCommentSlot={renderCommentSlot}
@@ -2419,7 +2486,7 @@ export function ReviewPanel({
                   )}
                 </>
               ) : (
-                <div className="review-no-file muted">Select a file</div>
+                <div className="review-no-file muted" role="status">{missingChange ?? 'Select a file'}</div>
               )}
             </div>
           </div>

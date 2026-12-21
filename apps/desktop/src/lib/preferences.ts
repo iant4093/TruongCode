@@ -670,7 +670,25 @@ export function saveShortcutEdit(
 export function saveBackgroundTabs(
   before: UiPreferences, tabs: OpenTab[], storage: PreferenceStorage | null = defaultStorage(),
 ): boolean {
-  if (!storage || tabs.length !== before.openTabs.length + 1 || tabs.length > HARD_MAX_OPEN_TABS) return false;
+  return tabs.length === before.openTabs.length + 1 && saveTabInsertions(before, tabs, storage);
+}
+
+/** An archive undo may return multiple verified primary views. Keep every
+ * existing tab in order and never evict a newer view to make room. */
+export function saveArchiveTabs(
+  before: UiPreferences, tabs: OpenTab[], storage: PreferenceStorage | null = defaultStorage(),
+): boolean {
+  if (tabs.length <= before.openTabs.length || tabs.length > HARD_MAX_OPEN_TABS) return false;
+  const previous = new Set(before.openTabs.map((tab) => tab.id));
+  const kept = tabs.filter((tab) => previous.has(tab.id));
+  if (before.openTabs.some((tab, i) => kept[i]?.id !== tab.id)) return false;
+  return saveTabInsertions(before, tabs, storage);
+}
+
+function saveTabInsertions(
+  before: UiPreferences, tabs: OpenTab[], storage: PreferenceStorage | null,
+): boolean {
+  if (!storage || tabs.length > HARD_MAX_OPEN_TABS) return false;
   const same = (a: OpenTab, b?: OpenTab) =>
     a.id === b?.id && a.sessionId === b.sessionId && a.lastUsedAt === b.lastUsedAt;
   const openTabs = normalizeOpenTabs(tabs);

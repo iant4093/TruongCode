@@ -58,8 +58,9 @@ export function exportPathBasename(path: string): string {
 }
 
 /** Success toast after the backend confirms the final written path. */
-export function sessionExportSavedToast(savedPath: string): string {
-  return `Session JSON saved to ${exportPathBasename(savedPath)}.`;
+export function sessionExportSavedToast(savedPath: string, format: 'json' | 'markdown' = 'json'): string {
+  const label = format === 'markdown' ? 'Markdown' : 'Session JSON';
+  return `${label} saved to ${exportPathBasename(savedPath)}.`;
 }
 
 /**
@@ -71,4 +72,19 @@ export function sessionImportSuccessToast(title: string, messageCount: number): 
   const name = title.trim().length > 0 ? title.trim() : 'Untitled';
   const count = Math.max(0, Math.trunc(messageCount));
   return `Imported “${name}” (${count} ${count === 1 ? 'message' : 'messages'}).`;
+}
+
+/** Keep the row busy through navigation, picker dismissal and the final write. */
+export async function withSessionExport(
+  pending: Set<string>,
+  id: string,
+  save: () => Promise<void>,
+): Promise<void> {
+  if (pending.has(id)) return;
+  pending.add(id);
+  try {
+    await save();
+  } finally {
+    pending.delete(id);
+  }
 }

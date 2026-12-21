@@ -42,10 +42,14 @@ impl ChatWindowMessage {
 
     /// Append a stream fragment without splitting a UTF-8 character.
     pub fn append(&mut self, delta: &str) {
+        self.append_bounded(delta, PER_MESSAGE);
+    }
+
+    fn append_bounded(&mut self, delta: &str, maximum: usize) {
         if self.clipped {
             return;
         }
-        let limit = PER_MESSAGE.saturating_sub(self.text.len()).min(delta.len());
+        let limit = maximum.saturating_sub(self.text.len()).min(delta.len());
         self.text
             .push_str(&delta[..delta.floor_char_boundary(limit)]);
         self.clipped = limit < delta.len();
@@ -89,7 +93,27 @@ impl ChatWindowHistory {
     }
 }
 
+#[derive(Copy, Clone, PartialEq)]
+enum Projection {
+    Window,
+    Review,
+    Transcript,
+}
+
 impl SqliteRepository {
+    /// Text only, from the explicitly selected saved session (including
+    /// archived and child rows). A transcript may exceed the window's tail
+    /// and per-message caps. Consumers must reject a truncated or clipped
+    /// result instead of saving a partial document.
+    pub fn session_transcript(
+        &self,
+        id: Uuid,
+        workspace: &str,
+        created_at: i64,
+    ) -> Result<Option<ChatWindowHistory>, StorageError> {
+        self.window_projection(id, workspace, created_at, Projection::Transcript)
+    }
+
     /// Look up a single unarchived primary chat only while its project and
     /// creation timestamp still match. The query reads the newest rows first,
     /// so even very long chats do not require a full history load.
@@ -99,7 +123,7 @@ impl SqliteRepository {
         workspace: &str,
         created_at: i64,
     ) -> Result<Option<ChatWindowHistory>, StorageError> {
-        self.window_projection(id, workspace, created_at, false)
+        self.window_projection(id, workspace, created_at, Projection::Window)
     }
 
     /// Read the same bounded history as a reader, marking this exact
@@ -110,7 +134,7 @@ impl SqliteRepository {
         workspace: &str,
         created_at: i64,
     ) -> Result<Option<ChatWindowHistory>, StorageError> {
-        self.window_projection(id, workspace, created_at, true)
+        self.window_projection(id, workspace, created_at, Projection::Review)
     }
 
     fn window_projection(
@@ -118,22 +142,27 @@ impl SqliteRepository {
         id: Uuid,
         workspace: &str,
         created_at: i64,
-        review: bool,
+        projection: Projection,
     ) -> Result<Option<ChatWindowHistory>, StorageError> {
         let mut db = self.lock()?;
         let tx = db.transaction()?;
         let Some(session) = select_session(&tx, id)? else {
             return Ok(None);
         };
-        if session.parent_id.is_some() || session.workspace_path != workspace
-            || session.created_at != created_at
+        let transcript = projection == Projection::Transcript;
+        let rows_limit = if transcript { 10_000 } else { ROWS };
+        let message_limit = if transcript { TOTAL } else { PER_MESSAGE };
+        if session.workspace_path != workspace || session.created_at != created_at {
+            return Ok(None);
+        }
+        if !transcript && (session.parent_id.is_some()
             || (tx.table_exists(None, "session_archives")? && tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM session_archives WHERE session_id=?1 AND archived=1)",
                 [id.to_string()], |row| row.get::<_,bool>(0)
-            )?) {
+            )?)) {
             return Ok(None);
         }
-        let revision = if review {
+        let revision = if projection == Projection::Review {
             revision::review(&tx, id)?
         } else {
             None
@@ -152,12 +181,14 @@ impl SqliteRepository {
                 "SELECT payload_json FROM message_parts WHERE message_id=?1 AND kind='text'
                  ORDER BY seq LIMIT ?2",
             )?;
-            let mut rows = newest.query((id.to_string(), ROWS as i64 + 1))?;
+            let mut rows = newest.query((id.to_string(), rows_limit as i64 + 1))?;
+            let mut scanned = 0;
             while let Some(row) = rows.next()? {
-                if messages.len() == ROWS || total == TOTAL {
+                if scanned == rows_limit || total == TOTAL {
                     truncated = true;
                     break;
                 }
+                scanned += 1;
                 let key: String = row.get(0)?;
                 let mut message = ChatWindowMessage {
                     id: parse_uuid("messages.id", &key)?,
@@ -184,9 +215,9 @@ impl SqliteRepository {
                         });
                     };
                     if !message.text.is_empty() && !text.is_empty() {
-                        message.append("\n");
+                        message.append_bounded("\n", message_limit);
                     }
-                    message.append(&text);
+                    message.append_bounded(&text, message_limit);
                     if message.clipped {
                         break;
                     }
@@ -218,6 +249,46 @@ mod tests {
     use super::*;
     use crate::repository::NewSession;
     use opencode_core::Message;
+
+    #[test]
+    fn transcript_is_a_scoped_text_projection_beyond_the_window_tail() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let root = db.create_session(&NewSession::new("/p", "model")).unwrap();
+        let row = db
+            .create_session(&NewSession::new("/p", "model").with_parent_id(root.id))
+            .unwrap();
+        let read = || {
+            db.session_transcript(row.id, "/p", row.created_at)
+                .unwrap()
+                .unwrap()
+        };
+        let long = "a".repeat(PER_MESSAGE + 19);
+        db.append_message(&Message::text(row.id, Role::User, long.clone(), 1))
+            .unwrap();
+        for i in 0..ROWS {
+            db.append_message(&Message::text(row.id, Role::Assistant, i.to_string(), 2))
+                .unwrap();
+        }
+        db.append_message(&Message::text(row.id, Role::System, "internal", 3))
+            .unwrap();
+        let transcript = read();
+        assert!(transcript.revision.is_none() && !transcript.truncated);
+        assert_eq!(transcript.messages.len(), ROWS + 1);
+        assert_eq!(transcript.messages[0].text, long);
+        assert!(transcript.messages.iter().all(|m| !m.clipped));
+        assert!(db
+            .session_transcript(row.id, "/other", row.created_at)
+            .unwrap()
+            .is_none());
+        assert!(db
+            .session_transcript(row.id, "/p", row.created_at + 1)
+            .unwrap()
+            .is_none());
+        db.append_message(&Message::text(row.id, Role::User, "b".repeat(TOTAL + 1), 4))
+            .unwrap();
+        let over = read();
+        assert!(over.truncated && over.messages[0].clipped);
+    }
 
     #[test]
     fn chat_window_filters_roles_private_parts_moved_workers_and_archives() {

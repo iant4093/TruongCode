@@ -1,6 +1,7 @@
 // File links are hints for the workspace viewer. Only read_workspace_file
 // decides whether a real path exists and is contained after following links.
 import type { ReviewFile } from '../contract';
+import type { ToolChangeTarget } from './toolChange';
 import type { ToolStepView } from './ledger';
 import { parseUnifiedDiff, type DiffFile } from './diff';
 import { validTabPath } from './fileTabs';
@@ -9,7 +10,9 @@ export type FileTarget = { kind: 'file'; path: string; line?: number; endLine?: 
 export type ReplyTarget = FileTarget | { kind: 'external'; url: string };
 export interface FileNavigation {
   workspace: string;
-  open: (target: ReplyTarget, anchor: HTMLElement) => void;
+  /** Review jumps require an active session. Source links work without one. */
+  sessionId?: string | null;
+  open: (target: ReplyTarget | ToolChangeTarget, anchor: HTMLElement) => void;
 }
 
 const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/u;
@@ -23,7 +26,7 @@ function positiveLine(value: unknown): number | undefined {
 
 /** Accept absolute paths only below the named workspace and on segment
  * boundaries. Never hand an absolute or drive-relative path to the viewer. */
-function fileTarget(raw: unknown, workspace: string, line?: number): FileTarget | null {
+export function fileTarget(raw: unknown, workspace: string, line?: number): FileTarget | null {
   if (typeof raw !== 'string' || raw.length > 8192 || raw !== raw.trim() || UNSAFE.test(raw)) return null;
   let path = raw.replaceAll('\\', '/');
   if (!workspace || path.startsWith('//') || path.startsWith('~')) return null;

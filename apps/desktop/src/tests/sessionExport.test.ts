@@ -9,6 +9,7 @@ import {
   exportPathBasename,
   sessionExportFilename,
   sessionExportSavedToast,
+  withSessionExport,
 } from '../lib/sessionExport';
 
 describe('sessionExportFilename', () => {
@@ -93,5 +94,29 @@ describe('exportPathBasename / sessionExportSavedToast', () => {
     expect(sessionExportSavedToast('C:\\exports\\thread.json')).toBe(
       'Session JSON saved to thread.json.',
     );
+  });
+});
+
+describe('native Markdown transcript', () => {
+  it('identifies the selected file without showing the full directory', () => {
+    expect(sessionExportSavedToast('C:\\Private\\Answer.md', 'markdown')).toBe('Markdown saved to Answer.md.');
+  });
+
+  it('serializes JSON and Markdown saves per session through cancellation and failure', async () => {
+    const pending = new Set<string>();
+    const calls: string[] = [];
+    let dismiss = () => {};
+    const modal = new Promise<void>((resolve) => { dismiss = resolve; });
+    const first = withSessionExport(pending, 'a', async () => { calls.push('a-json'); await modal; });
+    await withSessionExport(pending, 'a', async () => { calls.push('a-md'); });
+    await withSessionExport(pending, 'b', async () => { calls.push('b-md'); });
+    expect(calls).toEqual(['a-json', 'b-md']);
+    expect([...pending]).toEqual(['a']);
+    dismiss();
+    await first;
+    await expect(withSessionExport(pending, 'a', async () => { throw new Error('busy'); })).rejects.toThrow('busy');
+    await withSessionExport(pending, 'a', async () => { calls.push('a-md'); });
+    expect(calls).toEqual(['a-json', 'b-md', 'a-md']);
+    expect(pending.size).toBe(0);
   });
 });

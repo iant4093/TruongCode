@@ -481,3 +481,185 @@ async fn session_diff_auto_resizes_without_moving_the_cursor_or_writing_transien
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn continuous_diff_scrolls_across_empty_files_and_keeps_the_selected_source_row() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    change(&mut host, "apply_patch", PATCH);
+    submit_draft(&mut host, "/diff").await;
+    let initial = screen(&mut host);
+    assert!(!panel(&host).continuous && !initial.contains("retired"));
+    assert!(initial.contains("s One/all") && initial.contains("d Source"));
+    key(&mut host, 's').await;
+    let all = screen(&mut host);
+    assert!(
+        all.contains("All files") && all.contains("retired") && all.contains("Empty file"),
+        "{all}"
+    );
+    assert!(!all.contains("private arguments") && !all.contains("private result"));
+    key(&mut host, ']').await;
+    key(&mut host, 'v').await;
+    assert!(screen(&mut host).contains("Split · before / after"));
+    assert_eq!(panel(&host).cursor, 5);
+    host_key_plain(&mut host, KeyCode::Down).await;
+    let anchored = panel(&host).cursor;
+    assert_eq!(panel(&host).files[0].rows[anchored].text, "old value");
+    let thin = fork_picker::draw(&mut host, 35, 10);
+    assert!(
+        thin.contains("old value") && thin.contains("Unified"),
+        "{thin}"
+    );
+    assert_eq!(panel(&host).cursor, anchored);
+    key(&mut host, 's').await;
+    assert_eq!(panel(&host).cursor, anchored);
+    assert!(!screen(&mut host).contains("retired"));
+    key(&mut host, 's').await;
+    host_key_plain(&mut host, KeyCode::Down).await;
+    assert_eq!((panel(&host).selected, panel(&host).cursor), (1, 0));
+    key(&mut host, 'm').await;
+    assert!(!panel(&host).files[1].reviewed);
+    let page = screen(&mut host);
+    assert!(
+        page.contains("old value") && page.contains("› Empty file") && page.contains("retired"),
+        "{page}"
+    );
+    key(&mut host, 'm').await;
+    assert!(panel(&host).files[1].reviewed);
+    host_key_plain(&mut host, KeyCode::Down).await;
+    assert_eq!((panel(&host).selected, panel(&host).cursor), (2, 0));
+    key(&mut host, '[').await;
+    assert_eq!((panel(&host).selected, panel(&host).cursor), (0, 5));
+    key(&mut host, ']').await;
+    assert_eq!((panel(&host).selected, panel(&host).cursor), (2, 0));
+    host_key_plain(&mut host, KeyCode::End).await;
+    assert_eq!((panel(&host).selected, panel(&host).cursor), (2, 1));
+    host_key_plain(&mut host, KeyCode::Home).await;
+    assert_eq!((panel(&host).selected, panel(&host).cursor), (0, 0));
+    assert!(screen(&mut host).contains("[x] apply_patch  empty.txt"));
+    key(&mut host, 'q').await;
+    submit_draft(&mut host, "/diff").await;
+    assert!(!panel(&host).continuous && !host.state.view.diff_continuous);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn diff_source_picker_needs_a_visible_row_and_keeps_marks_and_drafts_when_cancelled() {
+    use opencode_storage::review::ReviewSource;
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    change(&mut host, "edit", EDIT);
+    host.state.composer.set_text("draft review comment");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    let [Effect::Diff(id)] = host.state.request_diff(false)[..] else {
+        panic!("expected review ticket")
+    };
+    host.open_diff(id);
+    screen(&mut host);
+    key(&mut host, 'm').await;
+    key(&mut host, 's').await;
+    key(&mut host, 'd').await;
+    let picker = screen(&mut host);
+    for label in [
+        "Change diff source",
+        "Session",
+        "Worktree",
+        "Branch",
+        "Switch clears marks",
+    ] {
+        assert!(picker.contains(label), "{picker}");
+    }
+    for private in ["file.rs", "before", "after", "draft review comment"] {
+        assert!(!picker.contains(private), "{picker}");
+    }
+    host_key_plain(&mut host, KeyCode::Down).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(panel(&host).choice, Some(ReviewSource::Uncommitted));
+    assert_eq!(panel(&host).source, ReviewSource::Session);
+    assert!(fork_picker::draw(&mut host, 18, 6).contains("Enlarge"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(panel(&host).loading.is_none() && panel(&host).visible_choice.is_none());
+    let narrow = fork_picker::draw(&mut host, 24, 9);
+    assert!(
+        narrow.contains("› Worktree") && narrow.contains("Esc Back"),
+        "{narrow}"
+    );
+    host.state.busy = true;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(screen(&mut host).contains("Git waits for idle"));
+    host.state.busy = false;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(panel(&host).choice.is_none());
+    assert!(panel(&host).continuous && panel(&host).files[0].reviewed);
+    key(&mut host, 'd').await;
+    screen(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(panel(&host).choice.is_none() && panel(&host).files[0].reviewed);
+    assert!(host.bg_rx.try_recv().is_err());
+    key(&mut host, 'd').await;
+    key(&mut host, 'j').await;
+    screen(&mut host);
+    host.state.session_id = Some(Uuid::new_v4());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.state.composer.text(), "draft review comment");
+    assert_eq!(host.state.composer.cursor(), cursor);
+    assert!(host.bg_rx.try_recv().is_err());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn continuous_diff_filters_neighboring_files_and_yields_to_a_permission_request() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    change(
+        &mut host,
+        "write",
+        "--- /dev/null\n+++ b/change.txt\n@@ -0,0 +1,2 @@\n+visible neighbor\n+tui-test-key\n",
+    );
+    change(&mut host, "edit", EDIT);
+    submit_draft(&mut host, "/diff").await;
+    key(&mut host, 's').await;
+    for _ in 0..2 {
+        let page = screen(&mut host);
+        assert!(
+            page.contains("visible neighbor") && page.contains("[!] write"),
+            "{page}"
+        );
+        assert!(!page.contains("tui-test-key"));
+        key(&mut host, 'v').await;
+    }
+    key(&mut host, 'n').await;
+    screen(&mut host);
+    key(&mut host, 'm').await;
+    assert!(!panel(&host).files[1].reviewed);
+    key(&mut host, 'd').await;
+    key(&mut host, 'j').await;
+    screen(&mut host);
+    assert!(panel(&host).visible_choice.is_some());
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: host.session_id,
+        action: PermissionAction::Read,
+        target: "waiting".into(),
+        description: None,
+    });
+    assert!(host.state.displayed_diff().is_none());
+    assert!(host.state.confirm_diff_source().is_empty());
+    assert!(host
+        .state
+        .pending_permission
+        .as_ref()
+        .unwrap()
+        .answered
+        .is_none());
+    assert!(host.bg_rx.try_recv().is_err());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

@@ -64,6 +64,8 @@ import {
   deleteMcpServer,
   deleteSession,
   exportSessionJson,
+  saveSessionMarkdown,
+  type SessionExportTarget,
   exportSanitizedSessionJson,
   forkSession,
   forkSessionFromMessage,
@@ -146,6 +148,7 @@ import {
   setPermission,
   setWebsearchProvider,
   setReasoningEffort,
+  replaySessionArchives,
   setSessionArchived,
   setSubagentModel,
   setTitleModel,
@@ -582,6 +585,7 @@ import {
   applyPreferencesToDocument,
   loadPreferences,
   PREFS_STORAGE_KEY,
+  saveArchiveTabs,
   saveBackgroundTabs,
   savePreferences,
   saveShortcutEdit,
@@ -662,6 +666,9 @@ import {
   type QueuedPrompt,
 } from './lib/followups';
 import { ArchiveSync, mergeSessionArchives } from './lib/archive';
+import {
+  ARCHIVE_TOAST_MS, ArchiveHistory, restoredArchiveTabs, type ArchiveBatch,
+} from './lib/archiveHistory';
 import type { SessionActionId } from './lib/sessionActions';
 import {
   IMAGE_ERRORS,
@@ -684,6 +691,7 @@ import type { DirectSubmit, QueueIntent } from './lib/composerKeys';
 import {
   defaultSessionExportPath,
   sessionExportSavedToast,
+  withSessionExport,
   sessionImportSuccessToast,
 } from './lib/sessionExport';
 import {
@@ -732,6 +740,7 @@ import { composerFallback, pointFromElement } from './lib/fieldEdit';
 import { subscribeToasts } from './lib/toastBus';
 import { isTauri, openExternalUrl } from './lib/tauri';
 import type { FileNavigation } from './lib/fileNavigation';
+import type { ToolChangeRequest } from './lib/toolChange';
 import { normalizeBrowserUrl } from './lib/browser';
 import { isTerminalFocusTarget } from './lib/terminal';
 import type { TerminalLeaderConfig } from './lib/terminalLeader';
@@ -846,6 +855,7 @@ type ToastKind = NoticeKind;
 
 interface ToastAction {
   windowUndo?: boolean;
+  archive?: boolean;
   label: string;
   onClick: () => void;
   /** Accessible name when the visible label is short (e.g. Undo). */
@@ -1069,6 +1079,8 @@ interface AppState {
   reviewChangedFiles: number | null;
   /** T30: read-only session-wide Review + its refresh trigger. */
   reviewRefreshKey: number;
+  /** Transient tool navigation belongs only to the originating conversation. */
+  reviewChange?: ToolChangeRequest & { tab: string | null; owner: number; anchor: HTMLElement };
   narrow: boolean;
   workspaceOpen: boolean;
   workspaceBusy: boolean;
@@ -1092,6 +1104,7 @@ interface AppState {
     session?: SessionDto;
     workspacePath?: string;
     sectionWorkspace?: string;
+    exportTarget?: SessionExportTarget;
     pinned: boolean;
     pinOwner?: PinOwner;
     pinMove?: PinGesture;
@@ -1417,6 +1430,12 @@ function sectionActionBlocked(state: AppState) {
     s.fileViewerOpen || s.quickOpenOpen || s.paletteOpen || s.usageSession || s.modelPickerOpen ||
     s.findOpen || s.mcpPickerOpen || s.artifactLibrary || s.messageNavSession || s.diagnostics ||
     s.renameOpen || s.deleteTarget || s.rewindTarget || s.moveTarget || s.fast?.status === 'confirming';
+}
+
+function archiveBlocked(s: AppState) {
+  return !!(sectionActionBlocked(s) || s.tabSelection || s.tabSectionDialog || s.sessionMenu ||
+    s.projectMenuAnchor || s.worktreeMenuAnchor || s.setupFromComposer || s.secretReview ||
+    s.view === 'settings' || s.shellMode || s.workspaceDock.expanded);
 }
 
 function currentSectionSelection(s: AppState, target: Pick<TabSelection, 'workspace' | 'ids'>) {
@@ -1866,6 +1885,9 @@ export function App() {
   const pinRevision = useRef(0);
   const homeReadRevision = useRef(0);
   const [sectionHistory] = useState(() => new TabSectionHistory());
+  const [archiveHistory] = useState(() => new ArchiveHistory());
+  const archiveToast = useRef<{ id: number; batch: ArchiveBatch; direction: SectionDirection } | null>(null);
+  const archiveReplay = useRef<ArchiveBatch | null>(null);
   const sectionToast = useRef<{ token: number; id: number } | null>(null);
   const [diagnosticHistory] = useState(() => new DiagnosticHistory());
   useEffect(() => () => diagnosticHistory.clear(), [diagnosticHistory]);
@@ -2001,6 +2023,14 @@ export function App() {
         fileViewerError: null,
       };
     }
+    const change = next.reviewChange;
+    if (change && (!dockTabOpen(next.workspaceDock, 'review') || next.view !== 'workbench' ||
+        next.phase !== 'ready' || next.setupReconfigure || next.workspaceBusy || next.navigating ||
+        next.pendingSessionId !== null || change.sessionId !== next.board.activeSessionId ||
+        change.workspace !== next.board.workspacePath || change.tab !== next.preferences.activeTabId ||
+        change.owner !== next.composerOwner)) {
+      next = { ...next, reviewChange: undefined };
+    }
     const jump = next.fileViewerHeading;
     if (jump && (!fileLinkAvailable(next) || next.fileViewerError !== null || next.fileViewerLine !== undefined ||
         jump.tab !== next.preferences.activeTabId || jump.owner !== next.composerOwner ||
@@ -2026,6 +2056,15 @@ export function App() {
     // Project the incoming owner's pending buckets before the first paint.
     // Named chats keep their globally unique ids through moves and switches.
     if (changedWorkspace) {
+      archiveHistory.clear();
+      archiveReplay.current = null;
+      if (archiveToast.current) {
+        const { id } = archiveToast.current;
+        window.clearTimeout(toastTimersRef.current.get(id));
+        toastTimersRef.current.delete(id);
+        archiveToast.current = null;
+        next = { ...next, toasts: next.toasts.filter((toast) => toast.id !== id) };
+      }
       const pending = draftAt(draftBookRef.current, workspace);
       draftsRef.current = projectPending(draftsRef.current, pending?.text);
       setDraftsRevision((revision) => revision + 1);
@@ -2536,6 +2575,7 @@ export function App() {
   const jobsTrigger = useRef<HTMLButtonElement | null>(null);
   const jobsMounted = useRef(true);
   const pendingStops = useRef(new Set<string>());
+  const pendingExports = useRef(new Set<string>());
   const revokeJobCopy = useCallback(() => {
     const review = ref.current.sessionJobs;
     if (!review?.copy) return;
@@ -4032,11 +4072,7 @@ export function App() {
     const seq = (overviewSeqRef.current += 1);
     // This refresh also runs at bootstrap, after setup and on focus resync.
     // Keep it independent from overview failures and startup readiness.
-    const archives = archiveSync.refresh((overrides, protectedIds) => {
-      const current = ref.current.sessionUi;
-      const next = mergeSessionArchives(current, overrides, protectedIds);
-      if (next !== current) commitSessionUi(next);
-    });
+    const archives = refreshSessionArchives();
     update((s) => (s.phase === 'ready' ? { ...s, overviewLoading: true } : s));
     try {
       // The legacy empty-session list is independent of the overview. Start
@@ -7694,6 +7730,8 @@ export function App() {
     }
     hideContextMenu();
     const sectionWorkspace = sectionOwnersFor(cur).get(sessionId)?.workspace;
+    const exportRow = override?.session ?? cur.board.sessions.find((entry) => entry.id === sessionId)
+      ?? (cur.board.activeSession?.id === sessionId ? cur.board.activeSession : undefined);
     const selection = cur.tabSelection;
     if (selection?.surface === 'recent' && selection.workspace === sectionWorkspace &&
         selection.ids.length > 1 && selection.ids.includes(sessionId) && anchor.closest('.session-row-wrap')) {
@@ -7713,6 +7751,11 @@ export function App() {
         sessionId,
         anchor,
         sectionWorkspace,
+        exportTarget: exportRow?.id === sessionId ? {
+          sessionId,
+          createdAt: exportRow.created_at,
+          workspace: override?.workspacePath ?? cur.board.workspacePath,
+        } : undefined,
         pinned: cur.sessionUi.pinned.includes(sessionId),
         pinOwner: currentPin(cur, sessionId),
         pinMove: override?.pinMove,
@@ -7862,7 +7905,12 @@ export function App() {
         void handleCopySanitizedSummary(sessionId);
         return;
       case 'save-json':
-        void handleSaveSessionExport(sessionId);
+      case 'save-markdown':
+        if (menu.exportTarget) {
+          void handleSaveSessionExport(action === 'save-markdown' ? 'markdown' : 'json', menu.exportTarget);
+        } else {
+          pushToast('info', 'Choose the session again before saving.');
+        }
         return;
       case 'import-json':
         void handleImportSession();
@@ -8135,18 +8183,139 @@ export function App() {
     pushToast('success', nowPinned ? 'Session pinned.' : 'Session unpinned.');
   }
 
+  function refreshSessionArchives(afterReplay = false) {
+    return archiveSync.refresh((overrides, protectedIds) => {
+      const current = ref.current.sessionUi;
+      // Another window can edit unrelated legacy flags during an IPC call.
+      const stored = afterReplay && readSessionState();
+      const base = stored ? { ...current, archived: stored.archived } : current;
+      const next = mergeSessionArchives(base, overrides, protectedIds);
+      if (next !== current) commitSessionUi(next);
+    });
+  }
+
+  function dismissArchiveToast() {
+    const notice = archiveToast.current;
+    if (!notice) return;
+    archiveToast.current = null;
+    dismissToast(notice.id);
+  }
+
+  function offerArchive(batch: ArchiveBatch, direction: SectionDirection, tabsRestored = true) {
+    dismissArchiveToast();
+    const undo = direction === 'undo';
+    const count = batch.owners.length;
+    const subject = count === 1 ? 'Session' : count + ' sessions';
+    const label = undo ? 'Undo' : 'Redo';
+    const message = subject + (undo ? ' archived.' : ' restored.') +
+      (tabsRestored ? '' : ' Could not reopen the background tabs.');
+    const id = pushToast(tabsRestored ? 'success' : 'info', message, {
+      duration: ARCHIVE_TOAST_MS,
+      action: {
+        archive: true,
+        label,
+        ariaLabel: label + ' archive' + (count === 1 ? '' : ' of ' + count + ' sessions'),
+        onClick: () => {
+          if (archiveToast.current?.id === id && ref.current.toasts.some((toast) => toast.id === id)) {
+            void replayArchive(batch, direction);
+          }
+        },
+      },
+    });
+    archiveToast.current = { id, batch, direction };
+  }
+
+  function forgetArchive(id: string) {
+    archiveHistory.forget(id);
+    if (archiveToast.current?.batch.owners.some((owner) => owner.id === id)) dismissArchiveToast();
+  }
+
+  function restoreArchiveTabs(batch: ArchiveBatch) {
+    const cur = ref.current;
+    const tabs = restoredArchiveTabs(cur.preferences.openTabs, batch);
+    if (!tabs) return false;
+    if (tabs === cur.preferences.openTabs) return true;
+    const openTabs = orderedSectionTabs(tabs, cur.tabSections, sectionOwnersFor(cur));
+    if (!saveArchiveTabs(cur.preferences, openTabs)) return false;
+    update((s) => ({ ...s, preferences: { ...s.preferences, openTabs } }));
+    return true;
+  }
+
+  async function replayArchive(batch: ArchiveBatch, direction: SectionDirection) {
+    const start = ref.current;
+    if (archiveReplay.current || archiveBlocked(start) || batch !== archiveHistory.latest(direction)) return;
+    archiveReplay.current = batch;
+    if (archiveToast.current?.batch === batch) dismissArchiveToast();
+    const archived = direction === 'redo';
+    const ids = batch.owners.map((owner) => owner.id);
+
+    // Recheck after any older saves finish, and again before adopting the
+    // response. The native transaction independently verifies all live rows.
+    function source() {
+      const cur = ref.current;
+      if (archiveReplay.current !== batch || cur.composerOwner !== start.composerOwner ||
+          cur.board.workspacePath !== batch.workspace || archiveBlocked(cur) ||
+          batch !== archiveHistory.latest(direction)) return;
+      const stored = readSessionState();
+      if (!stored) return;
+      for (const { id, workspace_path, created_at } of batch.owners) {
+        const owner = closedOwner(cur, id);
+        if (owner?.workspace !== workspace_path || owner.createdAt !== created_at ||
+            cur.pendingDelete?.hiddenIds.includes(id) || stored.hidden.includes(id) ||
+            cur.sessionUi.hidden.includes(id) || stored.archived.includes(id) === archived ||
+            cur.sessionUi.archived.includes(id) === archived) return;
+      }
+      return { ...cur.sessionUi, archived: stored.archived };
+    }
+
+    let sent = false;
+    const committed = await archiveSync.replay(ids, async () => {
+      if (!source()) return false;
+      sent = true;
+      return replaySessionArchives(batch.workspace, batch.owners, archived);
+    });
+    if (archiveReplay.current !== batch) return;
+    const base = committed && source();
+    archiveReplay.current = null;
+    const next = archiveHistory.finish(batch, direction, !!base, Date.now(), start.preferences.openTabs);
+    if (!base || !next) {
+      if (sent) void refreshSessionArchives(true);
+      if (start.composerOwner === ref.current.composerOwner) {
+        pushToast('warning', 'Could not verify the archive change. Check archived sessions in Search.');
+      }
+      return;
+    }
+    commitSessionUi(mergeSessionArchives(base, Object.fromEntries(ids.map((id) => [id, archived]))));
+    offerArchive(next, archived ? 'undo' : 'redo', archived || restoreArchiveTabs(batch));
+  }
+
   function handleToggleArchived(sessionId: string, checkedRestore = false) {
     const cur = ref.current;
     const nowArchived = !isSessionArchived(cur.sessionUi, sessionId);
     const next = mergeSessionArchives(cur.sessionUi, { [sessionId]: nowArchived });
     if (!commitSessionUi(next, checkedRestore ? 'restore' : false)) return;
-    void archiveSync.set(sessionId, nowArchived);
-    pushToast(
-      'success',
-      nowArchived
+    const owner = nowArchived && closedOwner(cur, sessionId);
+    const saved = archiveSync.set(sessionId, nowArchived);
+    if (!owner) {
+      forgetArchive(sessionId);
+      pushToast('success', nowArchived
         ? 'Session archived. Restore it from Search sessions → Show archived.'
-        : 'Session unarchived.',
-    );
+        : 'Session unarchived.');
+      return;
+    }
+    const notice = archiveToast.current;
+    const open = notice?.direction === 'undo' && cur.toasts.some((toast) => toast.id === notice.id)
+      ? notice.batch : undefined;
+    const batch = archiveHistory.record(cur.board.workspacePath, {
+      id: sessionId, workspace_path: owner.workspace, created_at: owner.createdAt,
+    }, open, Date.now(), cur.preferences.openTabs);
+    offerArchive(batch, 'undo');
+    void saved.then((ok) => {
+      if (ok !== false || ref.current.board.workspacePath !== batch.workspace) return;
+      const visible = archiveToast.current?.batch.owners.some((item) => item.id === sessionId);
+      forgetArchive(sessionId);
+      if (visible) pushToast('warning', 'Could not sync the archive. Restore it from Search sessions → Show archived.');
+    });
   }
 
   /** Search → Show archived → Unarchive: restore a hidden session. */
@@ -9749,6 +9918,7 @@ export function App() {
       return;
     }
     const token = scope ? sectionHistory.record(scope, next, tabs) : undefined;
+    archiveHistory.section(token);
     if (!scope) sectionHistory.invalidate(cur.tabSections, next);
     applySections(next, tabs);
     return token;
@@ -9802,6 +9972,7 @@ export function App() {
     const saved = saveSectionLayout(scope, action.sections, action.tabs, cur.preferences.activeTabId);
     if (saved !== 'ok') return sectionWriteFailure(saved);
     sectionHistory.accept(scope, action);
+    archiveHistory.section(sectionHistory.latest(workspace, direction === 'undo' ? 'redo' : 'undo'));
     applySections(action.sections, action.tabs);
     pushToast('info', direction === 'undo' ? 'Tab section change undone.' : 'Tab section change redone.');
     // Regrouping can remount the focused tab. Resolve its exact view ID.
@@ -12148,7 +12319,8 @@ export function App() {
         void handleExportSession();
         return;
       case 'save-session-export':
-        void handleSaveSessionExport();
+      case 'save-session-markdown':
+        void handleSaveSessionExport(id === 'save-session-markdown' ? 'markdown' : 'json');
         return;
       case 'import-opencode':
         void handleImportSession(true);
@@ -12350,47 +12522,51 @@ export function App() {
     }
   }
 
-  /**
-   * Save a session's deterministic JSON export to a real file (T20): fetch the
-   * export for the active thread (or the row that opened the menu), ask the
-   * native save picker (default `<workspace>/<sanitized-title>.json`), then
-   * atomically write through `write_session_export`. Cancelling the picker is a
-   * silent no-op; failures toast cleanly. Clipboard export is unchanged.
-   */
-  async function handleSaveSessionExport(sessionId?: string) {
-    let cur = ref.current;
-    const targetId = sessionId ?? cur.board.activeSessionId;
-    if (targetId === null) {
+  async function handleSaveSessionExport(format: 'json' | 'markdown', origin?: SessionExportTarget) {
+    const board = ref.current.board;
+    const active = board.activeSession ?? board.sessions.find((row) => row.id === board.activeSessionId);
+    const target = origin ?? (active && active.id === board.activeSessionId
+      ? { sessionId: active.id, createdAt: active.created_at, workspace: board.workspacePath }
+      : null);
+    if (!target) {
       pushToast('info', 'Start a conversation before exporting.');
       return;
     }
-    const inBoard =
-      cur.board.sessions.some((entry) => entry.id === targetId) ||
-      cur.board.activeSessionId === targetId;
-    if (!inBoard) {
-      // Cross-workspace Home/Search row: switch first so the export and the
-      // default `<workspace>/<title>.json` path use the right runtime.
-      if (cur.board.busy || cur.board.cancelling) {
-        pushToast('info', 'Turn is running.');
-        return;
-      }
-      await handleOpenSession(targetId);
-      cur = ref.current;
-      if (cur.board.activeSessionId !== targetId) return;
-    }
-    const session =
-      cur.board.sessions.find((entry) => entry.id === targetId) ??
-      (cur.board.activeSession?.id === targetId ? cur.board.activeSession : null);
+    const { sessionId } = target;
     try {
-      const json = await exportSessionJson(targetId);
-      const selected = await pickSessionExportPath(
-        defaultSessionExportPath(cur.board.workspacePath, sessionTitle(session)),
-      );
-      if (selected === null) return;
-      const savedPath = await writeSessionExport(selected, json);
-      pushToast('success', sessionExportSavedToast(savedPath));
+      await withSessionExport(pendingExports.current, sessionId, async () => {
+        let current = ref.current.board;
+        if (!current.sessions.some((entry) => entry.id === sessionId) && current.activeSessionId !== sessionId) {
+          if (current.busy || current.cancelling) {
+            pushToast('info', 'Turn is running.');
+            return;
+          }
+          await handleOpenSession(sessionId);
+          current = ref.current.board;
+          if (current.activeSessionId !== sessionId) return;
+        }
+        const session = current.sessions.find((entry) => entry.id === sessionId)
+          ?? (current.activeSession?.id === sessionId ? current.activeSession : null);
+        if (!session || session.created_at !== target.createdAt || current.workspacePath !== target.workspace) {
+          pushToast('info', 'The session or project changed. Choose the session again.');
+          return;
+        }
+        if (format === 'markdown') {
+          const saved = await saveSessionMarkdown(target);
+          if (saved) pushToast('success', sessionExportSavedToast(saved, format));
+          return;
+        }
+        const json = await exportSessionJson(sessionId);
+        const selected = await pickSessionExportPath(
+          defaultSessionExportPath(target.workspace, sessionTitle(session)),
+        );
+        if (selected === null) return;
+        const saved = await writeSessionExport(selected, json);
+        pushToast('success', sessionExportSavedToast(saved));
+      });
     } catch (reason) {
-      pushToast('error', `Could not save the session JSON: ${describeError(reason)}`);
+      const label = format === 'markdown' ? 'Markdown' : 'session JSON';
+      pushToast('error', `Could not save the ${label}. ${describeError(reason)}`);
     }
   }
 
@@ -13963,23 +14139,32 @@ export function App() {
       panelClosedAt.current = null;
     }
 
-    // Only a focused tab, Recent row or section heading owns section undo.
-    // Leave text editing, the terminal and custom bindings untouched.
-    if (!action && key === 'z' && !event.altKey &&
+    // Only tab and session anchors own section undo. Archive history also
+    // works from the workbench itself, leaving editors and native forms alone.
+    const redoKey = !IS_MAC_PLATFORM && key === 'y' && !event.shiftKey;
+    if (!action && (key === 'z' || redoKey) && !event.altKey &&
         (IS_MAC_PLATFORM ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)) {
       const anchor = event.target;
       if (!(anchor instanceof HTMLElement) || document.activeElement !== anchor ||
-          anchor.closest('input,textarea,select,[contenteditable],[role="textbox"]') ||
-          document.querySelector('[role="menu"], [aria-modal="true"], .dropdown-menu, .composer-popup')) return;
+          anchor.closest('form,input,textarea,select,[contenteditable],[role="textbox"],[role="combobox"],' +
+            '[role="searchbox"],[role="dialog"],.xterm,.cm-editor,.monaco-editor') ||
+          document.querySelector('[role="menu"], [aria-modal="true"], .dropdown-menu, .composer-popup, .prompt-history')) return;
+      const direction = event.shiftKey || redoKey ? 'redo' : 'undo';
       const row = anchor.closest<HTMLElement>('[role=tab][data-tab-id], .session-row[data-session-id], .tab-section-heading');
-      if (!row) return;
-      const workspace = row.dataset.sectionId
+      const workspace = row?.dataset.sectionId
         ? cur.tabSections.find((s) => s.id === row.dataset.sectionId)?.workspace
-        : sectionOwnersFor(cur).get(row.dataset.sessionId ?? '')?.workspace;
-      const offer = workspace && sectionOffer(cur, workspace, event.shiftKey ? 'redo' : 'undo');
-      if (!offer) return;
-      event.preventDefault();
-      if (!event.repeat) replaySections(offer, anchor);
+        : row && sectionOwnersFor(cur).get(row.dataset.sessionId ?? '')?.workspace;
+      const offer = workspace ? sectionOffer(cur, workspace, direction) : undefined;
+      const safe = anchor === document.body || row ||
+        anchor.closest('.app-sidebar,.workbench-scroll,[data-archive-action]');
+      const batch = safe && cur.view !== 'search' && !archiveBlocked(cur) && archiveHistory.latest(direction);
+      if (batch && (!offer || batch.sectionToken >= offer.token)) {
+        event.preventDefault();
+        if (!event.repeat) void replayArchive(batch, direction);
+      } else if (offer) {
+        event.preventDefault();
+        if (!event.repeat) replaySections(offer, anchor);
+      }
       return;
     }
 
@@ -15174,6 +15359,7 @@ export function App() {
         isArchivedTree(sessionId),
     );
     if (closed.length === 0) return;
+    archiveHistory.autoClosed(prefs.openTabs, closed);
     const activeStillOpen = nextTabs.some((tab) => tab.id === prefs.activeTabId);
     updatePreferences({
       openTabs: nextTabs,
@@ -15184,6 +15370,7 @@ export function App() {
     state.setupReconfigure,
     state.board.activeSessionId,
     archivedTabKey,
+    archiveHistory,
     tabRunningKey,
     state.board.sessions,
     state.overview?.sessions,
@@ -15550,8 +15737,11 @@ export function App() {
   );
   const fileNavigation = useMemo<FileNavigation>(() => {
     const origin = { workspacePath: board.workspacePath, activeSessionId: board.activeSessionId };
+    const owner = state.composerOwner;
+    const tab = state.preferences.activeTabId;
     return {
       workspace: origin.workspacePath,
+      sessionId: origin.activeSessionId,
       open(target, anchor) {
         const available = () => {
           const cur = ref.current;
@@ -15561,6 +15751,25 @@ export function App() {
             !cur.questions.pending.length && !cur.secretRequests.pending.length;
         };
         if (!available()) return;
+        if (target.kind === 'change') {
+          const cur = ref.current;
+          const sessionId = origin.activeSessionId;
+          if (!sessionId || cur.composerOwner !== owner || cur.preferences.activeTabId !== tab) return;
+          if (document.querySelector('[data-review-comment-input], [data-review-comment-confirm]')) {
+            pushToast('info', 'Save or cancel the comment first');
+            return;
+          }
+          anchor.focus({ preventScroll: true });
+          reviewReturnFocusRef.current = anchor;
+          update((s) => ({
+            ...s,
+            workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'review'),
+            reviewChange: { sessionId, workspace: origin.workspacePath, target, tab, owner, anchor },
+            sessionMenu: null,
+            projectMenuAnchor: null,
+          }));
+          return;
+        }
         if (target.kind === 'external') {
           void openExternalUrl(target.url).catch(() => {
             if (!available()) return;
@@ -15596,7 +15805,7 @@ export function App() {
         void loadFileViewer(target.path, target.line, undefined, target);
       },
     };
-  }, [board.activeSessionId, board.workspacePath]);
+  }, [board.activeSessionId, board.workspacePath, state.composerOwner, state.preferences.activeTabId]);
   // T44: id → title/workspace lookup for clickable `@session:` chips. The
   // cross-workspace overview covers other projects; board sessions and the
   // active thread cover a just-created local thread before the next refresh.
@@ -16141,11 +16350,11 @@ export function App() {
   // tiny bridge; forward them to the existing toast stack (one subscription).
   useEffect(() => subscribeToasts((kind, text) => pushToast(kind, text)), []);
 
-  // Multiple recent window closes can otherwise cover the draft or Stop
-  // button. Keep ordinary toasts and the centered new-thread editor as-is.
-  const windowUndos = state.toasts.length > 0 && state.toasts.every((toast) => toast.action?.windowUndo);
+  // Archive and window undo actions stay clear of the draft and Stop button.
+  const floatingUndos = state.toasts.length > 0 &&
+    state.toasts.every((toast) => toast.action?.windowUndo || toast.action?.archive);
   useLayoutEffect(() => {
-    if (!windowUndos || state.view !== 'workbench') return;
+    if (!floatingUndos || state.view !== 'workbench') return;
     const stack = toastStackRef.current;
     const composer = document.querySelector('.composer-stage .composer-dock');
     if (!stack || !composer) return;
@@ -16165,7 +16374,7 @@ export function App() {
       window.removeEventListener('resize', place);
       stack.style.removeProperty('bottom');
     };
-  }, [windowUndos, state.view, state.composerOwner, state.workspaceDock, turns.length > 0]);
+  }, [floatingUndos, state.view, state.composerOwner, state.workspaceDock, turns.length > 0]);
 
   // T31: opening/viewing the workbench thread clears its unread mark. Runs only
   // when the route/session changes (not when the mark itself changes), so
@@ -16724,6 +16933,9 @@ export function App() {
     return () => {
       disposed = true;
       archiveSync.invalidate();
+      archiveHistory.clear();
+      archiveReplay.current = null;
+      archiveToast.current = null;
       mediaQuery.removeEventListener('change', applyNarrow);
       schemeQuery?.removeEventListener?.('change', onSchemeChange);
       window.removeEventListener('keydown', onKeydown);
@@ -17789,6 +18001,7 @@ export function App() {
         tab={state.workspaceDock.tab}
         expanded={state.workspaceDock.expanded}
         reviewCount={state.reviewChangedFiles}
+        reviewHasFocusTarget={!!state.reviewChange}
         inspectorReady={hasSelectedTool}
         tabTitles={{
           files: shortcutTitle('Workspace files', shortcuts.files),
@@ -17817,6 +18030,7 @@ export function App() {
           sessionId={board.activeSessionId}
           workspacePath={board.workspacePath}
           refreshKey={state.reviewRefreshKey}
+          change={state.reviewChange}
           expanded={state.workspaceDock.expanded && reviewDockActive}
           onExpandedChange={setReviewExpanded}
           onCountChange={handleReviewCountChange}
@@ -18648,8 +18862,10 @@ export function App() {
                 <button
                   type="button"
                   className="toast-action"
+                  data-archive-action={toast.action.archive || undefined}
                   aria-label={toast.action.ariaLabel ?? toast.action.label}
-                  disabled={toast.action.windowUndo && (state.paletteOpen || !!windowActionBlocked(state))}
+                  disabled={toast.action.archive ? archiveBlocked(state)
+                    : toast.action.windowUndo && (state.paletteOpen || !!windowActionBlocked(state))}
                   onClick={toast.action.onClick}
                 >
                   {toast.action.label}

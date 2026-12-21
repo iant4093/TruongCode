@@ -59,6 +59,8 @@ export interface WorkspaceDockProps {
   chatScope?: string;
   /** Changed-file count shown as a quiet badge on the Review tab. */
   reviewCount?: number | null;
+  /** A tool jump transfers focus directly to Review as its diff loads. */
+  reviewHasFocusTarget?: boolean;
   /** A tool/diff is selected and the Inspector tab is not the active one (dot). */
   inspectorReady?: boolean;
   /** Per-tab tooltip bodies (App appends the effective shortcut hints). */
@@ -80,6 +82,7 @@ export function WorkspaceDock({
   expanded = false,
   chatScope,
   reviewCount = null,
+  reviewHasFocusTarget = false,
   inspectorReady = false,
   tabTitles,
   onTabChange,
@@ -131,11 +134,13 @@ export function WorkspaceDock({
     const recalled = previousScope.current !== chatScope;
     previousScope.current = chatScope;
     if (!open || wasOpen || tab === null || recalled) return undefined;
+    if (tab === 'review' && reviewHasFocusTarget) return undefined;
+    const origin = document.activeElement;
     const timer = window.setTimeout(() => {
-      tabRefs.current.get(tab)?.focus();
+      if (document.activeElement === origin) tabRefs.current.get(tab)?.focus();
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [open, tab, chatScope]);
+  }, [open, tab, chatScope, reviewHasFocusTarget]);
 
   // The workbench shell's `margin-right` reads `--workspace-dock-width` from
   // `.workspace-body`, so the single dock margin follows the same variable as

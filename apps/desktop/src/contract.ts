@@ -1620,6 +1620,19 @@ export function setSessionArchived(sessionId: string, archived: boolean): Promis
   return invoke<void>('set_session_archived', { sessionId, archived });
 }
 
+/** Replay one group only if every stored owner and previous choice still match. */
+export function replaySessionArchives(
+  expectedWorkspace: string,
+  owners: ClosedChatOwner[],
+  archived: boolean,
+): Promise<boolean> {
+  return invoke<boolean>('replay_session_archives', {
+    expectedWorkspace,
+    owners: owners.map((owner) => [owner.id, owner.workspace_path, owner.created_at]),
+    archived,
+  });
+}
+
 export function listSessions(): Promise<SessionDto[]> {
   return invoke<SessionDto[]>('list_sessions');
 }
@@ -2801,6 +2814,17 @@ export function workspaceRelativePath(path: string): Promise<string> {
  */
 export function exportSessionJson(sessionId?: string): Promise<string> {
   return invoke<string>('export_session_json', { sessionId: sessionId ?? null });
+}
+
+export interface SessionExportTarget {
+  sessionId: string;
+  workspace: string;
+  createdAt: number;
+}
+
+/** The host projects text and owns both the destination picker and the write. */
+export function saveSessionMarkdown({ sessionId, workspace, createdAt }: SessionExportTarget): Promise<string | null> {
+  return invoke<string | null>('save_session_markdown', { sessionId, workspace, createdAt });
 }
 
 /** Non-restorable structural diagnostics. Never request the full export for this action. */

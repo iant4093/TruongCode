@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { SessionDto, WorkspaceSnapshot } from '../contract';
+import { PREFS_STORAGE_KEY, loadPreferences } from '../lib/preferences';
 import { emptySessionUiState, loadSessionState, saveSessionState } from '../lib/sessionState';
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -50,12 +51,23 @@ afterEach(() => {
   localStorage.clear();
 });
 
-async function mount(load?: () => Promise<Record<string, boolean>>) {
-  invoke.mockImplementation(async (command: string) => {
+type Replay = {
+  expectedWorkspace: string;
+  owners: [string, string, number][];
+  archived: boolean;
+};
+
+async function mount(load?: () => Promise<Record<string, boolean>>, controls: {
+  replay?: (args: Replay) => Promise<boolean>;
+  persist?: (id: string, archived: boolean) => Promise<void>;
+  bootstrap?: () => WorkspaceSnapshot;
+} = {}) {
+  invoke.mockImplementation(async (command: string, args: Replay & { sessionId: string }) => {
     switch (command) {
-      case 'bootstrap': return snapshot;
+      case 'bootstrap': return controls.bootstrap?.() ?? snapshot;
       case 'get_session_archives': if (load) return load(); break;
-      case 'set_session_archived': if (load) return; break;
+      case 'set_session_archived': if (load) return controls.persist?.(args.sessionId, args.archived); break;
+      case 'replay_session_archives': if (controls.replay) return controls.replay(args); break;
       case 'get_home_overview': return { workspace_path: '/work/demo', sessions: [], projects: [] };
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
       case 'prune_empty_sessions':
@@ -113,5 +125,292 @@ describe('workbench archive sync', () => {
     await toggle();
     expect(loadSessionState().archived).toEqual([active.id]);
     expect(container.querySelector('.composer-dock textarea')).not.toBeNull();
+  });
+});
+
+function button(selector: string) {
+  const target = document.querySelector<HTMLButtonElement>(selector);
+  expect(target, selector).not.toBeNull();
+  return target!;
+}
+
+async function archiveOther() {
+  const actions = button('.session-row-wrap[data-session-id="' + other.id + '"] .session-row-actions');
+  await act(async () => actions.click());
+  await act(async () => button('[data-session-action="archive"]').click());
+}
+
+async function chord(options: KeyboardEventInit = {}, target: HTMLElement = document.body) {
+  const event = new KeyboardEvent('keydown', {
+    key: 'z', code: 'KeyZ', ctrlKey: true, cancelable: true, bubbles: true, ...options,
+  });
+  await act(async () => {
+    if (target === document.body) (document.activeElement as HTMLElement)?.blur();
+    else target.focus();
+    target.dispatchEvent(event);
+  });
+  return event.defaultPrevented;
+}
+
+const undo = () => button('.toast-action[aria-label^="Undo archive"]');
+const redo = () => button('.toast-action[aria-label^="Redo archive"]');
+const archived = () => loadSessionState().archived;
+const owner = (row: SessionDto) => [row.id, snapshot.workspace_path, row.created_at];
+
+describe('grouped archive undo', () => {
+  it('offers one exact group, ignores old and duplicate actions, and preserves focus and unrelated choices', async () => {
+    const replay = vi.fn(async (_args: Replay) => true);
+    saveSessionState({ ...emptySessionUiState(), pinned: ['pinned'], archived: ['legacy'] });
+    await mount(async () => ({}), { replay });
+    await archiveOther();
+    const old = undo();
+    await toggle();
+    expect(archived()).toEqual(['legacy', other.id, active.id]);
+    expect(document.querySelectorAll('.toast-action')).toHaveLength(1);
+    expect(undo().getAttribute('aria-label')).toBe('Undo archive of 2 sessions');
+    await act(async () => old.click());
+    expect(replay).not.toHaveBeenCalled();
+    const action = undo();
+    await act(async () => { action.click(); action.click(); });
+    expect(replay).toHaveBeenCalledTimes(1);
+    expect(replay).toHaveBeenCalledWith({
+      expectedWorkspace: snapshot.workspace_path, owners: [owner(other), owner(active)], archived: false,
+    });
+    expect(archived()).toEqual(['legacy']);
+    expect(loadSessionState().pinned).toEqual(['pinned']);
+    expect(await chord({ shiftKey: true })).toBe(true);
+    expect(replay.mock.calls.at(-1)?.[0].archived).toBe(true);
+    expect(archived()).toEqual(['legacy', other.id, active.id]);
+    expect(await chord()).toBe(true);
+    expect(await chord({ key: 'y', code: 'KeyY' })).toBe(true);
+    expect(archived()).toEqual(['legacy', other.id, active.id]);
+    expect(invoke.mock.calls.filter(([name]) =>
+      ['open_session', 'open_workspace', 'send_prompt', 'delete_session'].includes(name))).toEqual([]);
+  });
+
+  it('leaves ordinary editing, menus, composition, repeats and stale targets alone', async () => {
+    const replay = vi.fn(async () => true);
+    await mount(async () => ({}), { replay });
+    await toggle();
+    const draft = container.querySelector<HTMLTextAreaElement>('.composer-dock textarea')!;
+    expect(await chord({}, draft)).toBe(false);
+    expect(await chord({ shiftKey: true }, draft)).toBe(false);
+    const editor = document.createElement('div');
+    editor.tabIndex = 0;
+    editor.setAttribute('contenteditable', 'true');
+    container.appendChild(editor);
+    expect(await chord({}, editor)).toBe(false);
+    editor.remove();
+    const form = document.createElement('form');
+    const native = document.createElement('button');
+    form.appendChild(native);
+    container.querySelector('.app-sidebar')!.appendChild(form);
+    expect(await chord({}, native)).toBe(false);
+    form.remove();
+    const modal = document.createElement('dialog');
+    modal.setAttribute('aria-modal', 'true');
+    container.appendChild(modal);
+    expect(await chord()).toBe(false);
+    modal.remove();
+    expect(await chord({ isComposing: true })).toBe(false);
+    expect(await chord({ altKey: true })).toBe(false);
+    expect(await chord({ metaKey: true })).toBe(false);
+    expect(await chord({ repeat: true })).toBe(true);
+    expect(replay).not.toHaveBeenCalled();
+    expect(archived()).toEqual([active.id]);
+    expect(await chord()).toBe(true);
+    expect(archived()).toEqual([]);
+    await act(async () => redo().click());
+    expect(archived()).toEqual([active.id]);
+  });
+
+  it('keeps keyboard undo after dismissal, separates dismissed groups and clears redo after an edit', async () => {
+    const replay = vi.fn(async (_args: Replay) => true);
+    await mount(async () => ({}), { replay });
+    await archiveOther();
+    const close = undo().closest('.toast')!.querySelector<HTMLButtonElement>('.toast-close')!;
+    await act(async () => close.click());
+    await toggle();
+    expect(undo().getAttribute('aria-label')).toBe('Undo archive');
+    await act(async () => undo().click());
+    expect(replay.mock.calls.at(-1)?.[0].owners).toEqual([owner(active)]);
+    expect(archived()).toEqual([other.id]);
+    await toggle();
+    expect(await chord({ shiftKey: true })).toBe(false);
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 301_000);
+    expect(await chord()).toBe(false);
+    expect(archived()).toEqual([other.id, active.id]);
+  });
+
+  it('drops a failed initial write without replaying the rest of its group', async () => {
+    let reject!: () => void;
+    const wait = new Promise<void>((_resolve, fail) => { reject = () => fail(new Error('offline')); });
+    const replay = vi.fn(async () => true);
+    await mount(async () => ({}), {
+      replay, persist: (id) => id === other.id ? wait : Promise.resolve(),
+    });
+    await archiveOther();
+    await toggle();
+    await act(async () => undo().click());
+    expect(replay).not.toHaveBeenCalled();
+    await act(async () => reject());
+    expect(archived()).toEqual([other.id, active.id]);
+    expect(replay).not.toHaveBeenCalled();
+    expect(await chord({ shiftKey: true })).toBe(false);
+  });
+
+  it('lets a manual restore retire the group and rejects a lost native reply', async () => {
+    const replay = vi.fn(async () => { throw new Error('unavailable'); });
+    await mount(async () => ({}), { replay });
+    await toggle();
+    await toggle();
+    expect(archived()).toEqual([]);
+    expect(await chord()).toBe(false);
+    expect(replay).not.toHaveBeenCalled();
+    await toggle();
+    await act(async () => undo().click());
+    expect(archived()).toEqual([active.id]);
+    expect(document.querySelector('.toast-action[aria-label*="archive"]')).toBeNull();
+    expect(await chord({ shiftKey: true })).toBe(false);
+    expect(replay).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not issue an undo for a changed local archive', async () => {
+    const replay = vi.fn(async () => true);
+    await mount(async () => ({}), { replay });
+    await toggle();
+    saveSessionState({ ...loadSessionState(), archived: ['elsewhere'] });
+    await act(async () => undo().click());
+    expect(replay).not.toHaveBeenCalled();
+    expect(archived()).toEqual(['elsewhere']);
+    expect(await chord({ shiftKey: true })).toBe(false);
+  });
+
+  it('rechecks every row after a native conflict and never authorizes redo on rejection', async () => {
+    const current: Record<string, boolean> = {};
+    const replay = vi.fn(async () => {
+      current[active.id] = false;
+      return false;
+    });
+    await mount(async () => ({ ...current }), {
+      replay, persist: async (id, value) => { current[id] = value; },
+    });
+    await archiveOther();
+    await toggle();
+    await act(async () => undo().click());
+    expect(replay).toHaveBeenCalledTimes(1);
+    expect(archived()).toEqual([other.id]);
+    expect(await chord({ shiftKey: true })).toBe(false);
+    expect(invoke.mock.calls.filter(([name]) => name === 'set_session_archived')).toHaveLength(2);
+  });
+
+  it('orders a later manual toggle after a pending replay and rejects its obsolete response', async () => {
+    let finish!: (ok: boolean) => void;
+    const response = new Promise<boolean>((resolve) => { finish = resolve; });
+    const replay = vi.fn(() => response);
+    const persist = vi.fn(async () => {});
+    await mount(async () => ({}), { replay, persist });
+    await toggle();
+    await act(async () => undo().click());
+    expect(replay).toHaveBeenCalledTimes(1);
+    await toggle();
+    expect(archived()).toEqual([]);
+    expect(persist).toHaveBeenCalledTimes(1);
+    await act(async () => finish(true));
+    expect(persist).toHaveBeenCalledTimes(2);
+    expect(persist).toHaveBeenLastCalledWith(active.id, false);
+    expect(archived()).toEqual([]);
+    expect(await chord({ shiftKey: true })).toBe(false);
+  });
+});
+
+describe('archive replay scope and tabs', () => {
+  function seedTabs() {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      activeTabId: 'active',
+      openTabs: [
+        { id: 'before', sessionId: other.id, lastUsedAt: 9 },
+        { id: 'active', sessionId: active.id, lastUsedAt: 13 },
+        { id: 'after', sessionId: other.id, lastUsedAt: 11 },
+      ],
+    }));
+  }
+
+  const tabs = () => loadPreferences().openTabs.map((tab) => tab.id);
+
+  it('returns both auto-closed primary tabs without selecting a chat, including after redo', async () => {
+    seedTabs();
+    await mount(async () => ({}), { replay: async () => true });
+    expect(tabs()).toEqual(['before', 'active', 'after']);
+    await archiveOther();
+    expect(tabs()).toEqual(['active']);
+    await act(async () => undo().click());
+    expect(tabs()).toEqual(['before', 'active', 'after']);
+    expect(loadPreferences().activeTabId).toBe('active');
+    await act(async () => redo().click());
+    expect(tabs()).toEqual(['active']);
+    expect(await chord()).toBe(true);
+    expect(tabs()).toEqual(['before', 'active', 'after']);
+    expect(invoke.mock.calls.filter(([name]) => ['open_session', 'open_workspace'].includes(name))).toEqual([]);
+  });
+
+  it('leaves a concurrent tab change alone and still reflects the committed restore', async () => {
+    seedTabs();
+    await mount(async () => ({}), { replay: async () => {
+      const current = loadPreferences();
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+        ...current, openTabs: [...current.openTabs, { id: 'new', sessionId: 'later' }],
+      }));
+      return true;
+    } });
+    await archiveOther();
+    await act(async () => undo().click());
+    expect(archived()).toEqual([]);
+    expect(tabs()).toEqual(['active', 'new']);
+    expect(redo().closest('.toast')?.textContent).toContain('Could not reopen the background tabs.');
+  });
+
+  it.each(['deleted', 'changed'] as const)('rejects a %s second owner before dispatching the batch', async (change) => {
+    let display = snapshot;
+    const replay = vi.fn(async () => true);
+    await mount(async () => ({}), { replay, bootstrap: () => display });
+    await archiveOther();
+    await toggle();
+    display = {
+      ...snapshot, sessions: change === 'deleted' ? [active] : [active, { ...other, created_at: 98 }],
+    };
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2000);
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await act(async () => undo().click());
+    expect(replay).not.toHaveBeenCalled();
+    expect(archived()).toEqual([other.id, active.id]);
+  });
+
+  it.each(['saving', 'replaying'] as const)('retires pending work after switching away and back while %s', async (phase) => {
+    let display = snapshot;
+    let finish!: (result: boolean) => void;
+    const pause = new Promise<boolean>((resolve) => { finish = resolve; });
+    const replay = vi.fn(() => pause);
+    await mount(async () => ({}), {
+      replay, bootstrap: () => display,
+      persist: async () => { if (phase === 'saving') await pause; },
+    });
+    await toggle();
+    await act(async () => undo().click());
+    const expected = phase === 'replaying' ? 1 : 0;
+    expect(replay).toHaveBeenCalledTimes(expected);
+    const clock = vi.spyOn(Date, 'now');
+    for (const current of [
+      { ...snapshot, workspace_path: '/elsewhere', session: null, sessions: [], messages: [] }, snapshot,
+    ]) {
+      display = current;
+      clock.mockReturnValue(Date.now() + 2000);
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+    }
+    await act(async () => finish(true));
+    expect(replay).toHaveBeenCalledTimes(expected);
+    expect(archived()).toEqual([active.id]);
+    expect(document.querySelector('.toast-action[aria-label*="archive"]')).toBeNull();
+    expect(await chord({ shiftKey: true })).toBe(false);
   });
 });

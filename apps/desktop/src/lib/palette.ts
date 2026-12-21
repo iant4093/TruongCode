@@ -60,6 +60,7 @@ export type PaletteCommandId =
   | 'generate-title'
   | 'export-session'
   | 'save-session-export'
+  | 'save-session-markdown'
   | 'import-session'
   | 'import-opencode'
   | 'fork-session'
@@ -384,6 +385,14 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       label: 'Save session JSON…',
       description: 'Save session JSON',
       keywords: ['file', 'disk', 'save', 'dialog', 'json', 'export', 'backup'],
+      disabled: !hasSession,
+      disabledReason: noSession,
+    },
+    {
+      id: 'save-session-markdown',
+      label: 'Save session Markdown…',
+      description: 'Save prompts and replies without tool output or reasoning',
+      keywords: ['file', 'disk', 'md', 'export markdown', 'transcript', 'conversation'],
       disabled: !hasSession,
       disabledReason: noSession,
     },

@@ -36498,12 +36498,14 @@ async fn context_policy_follows_the_selected_runner_without_creating_one_for_a_d
     runtime.shutdown().await;
 }
 
+mod archive_replay;
 mod chat_window;
 mod closed_tabs;
 mod draft_picks;
 mod empty_sessions;
 mod fork_origin;
 mod jobs;
+mod markdown_export;
 mod move_review;
 mod reload;
 mod remote_target;

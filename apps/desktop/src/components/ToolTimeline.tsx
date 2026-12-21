@@ -6,8 +6,9 @@
 // inspector without expanding the group. `todowrite` rows are hidden entirely;
 // the working plan lives in the inspector. Errors show a `N failed` marker and
 // auto-expand so they are never silent.
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, CircleCheck, CircleX, FileText, GitCompare, Loader2 } from 'lucide-react';
+import { toolChangeTarget, toolPatchChanges, type PatchChange } from '../lib/toolChange';
 import { fileTargetLabel, toolFileTarget, type FileNavigation } from '../lib/fileNavigation';
 import { visibleToolRows, type ToolStepView } from '../lib/ledger';
 import { summarizeTools } from '../lib/toolSummary';
@@ -48,7 +49,15 @@ export function ToolTimeline({
   const summary = summarizeTools(tools);
   const rows = visibleToolRows(tools);
   const targets = useMemo(() => open && navigation
-    ? new Map(tools.map((tool) => [tool.callId, toolFileTarget(tool, navigation.workspace)]))
+    ? new Map(tools.map((tool) => {
+      const patch = toolPatchChanges(tool, navigation.workspace);
+      const single = patch?.length === 1 ? patch[0] : null;
+      return [tool, {
+        file: patch ? single?.file : toolFileTarget(tool, navigation.workspace),
+        change: navigation.sessionId && (patch ? single?.target : toolChangeTarget(tool, navigation.workspace)),
+        choices: navigation.sessionId && patch && patch.length > 1 ? patch : null,
+      }];
+    }))
     : null, [open, tools, navigation]);
   // The collapsed label names the last visible running call. Never borrow
   // an older call's timestamp when the named call has no known start.
@@ -119,7 +128,7 @@ export function ToolTimeline({
       {open && (
         <ol id={listId} className="tool-steps">
           {rows.map((tool) => {
-            const file = targets?.get(tool.callId);
+            const { file, change, choices } = targets?.get(tool) ?? {};
             const callSummary = summarizeToolCall(tool.name, tool.arguments);
             const selected = selectedCallId === tool.callId;
             const previewOpen = previews[tool.callId] === true;
@@ -175,6 +184,17 @@ export function ToolTimeline({
                       <span className="tool-duration tabular">{formatDuration(tool.durationMs)}</span>
                     )}
                   </button>
+                  {change && navigation && (
+                    <button
+                      type="button"
+                      className="icon-button tool-expand tool-open-change"
+                      aria-label={'Show change in ' + change.path}
+                      title={'Show change in ' + change.path}
+                      onClick={(event) => navigation.open(change, event.currentTarget)}
+                    >
+                      <GitCompare size={14} aria-hidden="true" />
+                    </button>
+                  )}
                   {file && navigation && (
                     <button
                       type="button"
@@ -208,6 +228,14 @@ export function ToolTimeline({
                     </button>
                   )}
                 </div>
+
+                {choices && navigation && (
+                  <PatchChoices
+                    key={JSON.stringify([navigation.workspace, navigation.sessionId, tool.messageId, tool.callId])}
+                    choices={choices}
+                    navigation={navigation}
+                  />
+                )}
 
                 {tool.images.length > 0 && (
                   <div className="tool-step-images">
@@ -266,5 +294,109 @@ export function ToolTimeline({
         </ol>
       )}
     </section>
+  );
+}
+
+function patchPath(path: string) {
+  const name = path.lastIndexOf('/') + 1;
+  return (
+    <bdi className="mono">
+      {name > 0 && <span>{path.slice(0, name)}</span>}
+      <span>{path.slice(name)}</span>
+    </bdi>
+  );
+}
+
+function PatchChoices({ choices, navigation }: { choices: PatchChange[]; navigation: FileNavigation }) {
+  const id = useId();
+  const toggle = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLOListElement>(null);
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(0);
+  const focusOnOpen = useRef<number | null>(null);
+  const tabStop = Math.min(active, choices.length - 1);
+
+  // One tab stop per action, even at the 200-file review limit. Keep the
+  // disclosure mounted so Escape from Review can return to the exact row.
+  const focusRow = (index: number, source = false) => {
+    const row = list.current?.children.item(index);
+    const file = source && row?.querySelector<HTMLButtonElement>('.tool-open-file');
+    (file || row?.querySelector<HTMLButtonElement>('.tool-open-change'))?.focus();
+  };
+  useLayoutEffect(() => {
+    if (open && focusOnOpen.current !== null) focusRow(focusOnOpen.current);
+    focusOnOpen.current = null;
+    // The transcript follows the latest reply on resize. After the list
+    // expands, keep the chosen control visible without moving focus again.
+    const focused = document.activeElement;
+    if (!open || !list.current || !focused || typeof ResizeObserver === 'undefined' ||
+        (focused !== toggle.current && !list.current.contains(focused))) return;
+    const observer = new ResizeObserver(() => {
+      observer.disconnect();
+      if (document.activeElement === focused) focused.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    });
+    observer.observe(list.current);
+    return () => observer.disconnect();
+  }, [open]);
+  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    const target = event.target;
+    if (event.key === 'Escape' && open) {
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      toggle.current?.focus();
+      return;
+    }
+    const last = choices.length - 1;
+    const fromToggle = target === toggle.current;
+    let next: number;
+    if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = last;
+    else if (event.key === 'ArrowDown') next = fromToggle ? 0 : Math.min(active + 1, last);
+    else if (event.key === 'ArrowUp') next = fromToggle ? last : Math.max(active - 1, 0);
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (open) focusRow(next, target instanceof HTMLElement && target.classList.contains('tool-open-file'));
+    else {
+      focusOnOpen.current = next;
+      setOpen(true);
+    }
+  };
+  return (
+    <div className="tool-patch" onKeyDown={onKeyDown}>
+      <button type="button" className="tool-patch-toggle" ref={toggle}
+        aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)}>
+        <ChevronRight size={13} aria-hidden="true" />
+        {choices.length} changed files
+      </button>
+      {open && (
+        <ol className="tool-patch-list" id={id} ref={list} aria-label="Files changed by this patch">
+          {choices.map(({ target, file, status }, index) => (
+            <li key={target.path} onFocus={() => setActive(index)}>
+              <button type="button" className="tool-patch-path tool-open-change"
+                tabIndex={index === tabStop ? 0 : -1}
+                title={'Show change in ' + target.path}
+                aria-label={'Show change in ' + target.path + ' (' + status + ')'}
+                onClick={(event) => navigation.open(target, event.currentTarget)}>
+                <span className={'review-mark review-mark-' + status} aria-hidden="true">
+                  {status === 'added' ? 'A' : status === 'deleted' ? 'D' : 'M'}
+                </span>
+                {patchPath(target.path)}
+              </button>
+              {file && (
+                <button type="button" className="icon-button tool-expand tool-open-file"
+                  tabIndex={index === tabStop ? 0 : -1}
+                  title={fileTargetLabel(file)} aria-label={fileTargetLabel(file)}
+                  onClick={(event) => navigation.open(file, event.currentTarget)}>
+                  <FileText size={14} aria-hidden="true" />
+                </button>
+              )}
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
   );
 }

@@ -379,3 +379,35 @@ fn diff_defaults_merge_disjoint_updates_without_losing_resets_or_unknown_data() 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
     }
 }
+
+#[test]
+fn continuous_diff_is_opt_in_and_merges_without_overwriting_a_second_terminal() {
+    let folder = tempfile::tempdir().unwrap();
+    let dir = folder.path();
+    let path = dir.join(SETTINGS);
+    let original = TranscriptDisplay::load(dir);
+    assert!(!original.diff_continuous);
+    let mut all = original;
+    all.change(Setting::DiffContinuous, false);
+    assert!(all.diff_continuous);
+    all.save(dir, Some(original)).unwrap();
+    let mut single = original;
+    single.change(Setting::DiffTree, false);
+    single.save(dir, Some(original)).unwrap();
+    assert_eq!(
+        TranscriptDisplay::load(dir),
+        TranscriptDisplay {
+            diff_continuous: true,
+            ..single
+        }
+    );
+    original.save(dir, Some(all)).unwrap();
+    assert_eq!(TranscriptDisplay::load(dir), single);
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("diff_continuous"));
+    let bad = r#"{"diff_continuous":"all"}"#;
+    std::fs::write(&path, bad).unwrap();
+    assert!(all.save(dir, Some(original)).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+}

@@ -104,6 +104,9 @@ pub struct Menu {
     pub(in crate::tui) offset: usize,
     pub(in crate::tui) layout: DiffLayout,
     pub(in crate::tui) tree: bool,
+    pub(in crate::tui) continuous: bool,
+    pub(in crate::tui) choice: Option<ReviewSource>,
+    pub(in crate::tui) visible_choice: Option<ReviewSource>,
     pub(in crate::tui) help: bool,
     pub(in crate::tui) page: usize,
     pub(in crate::tui) side_by_side: bool,
@@ -125,25 +128,61 @@ impl Menu {
         self.origin.session
     }
 
-    pub(in crate::tui) fn scroll(&mut self, down: bool, distance: usize) {
-        let Some(file) = self.current().filter(|_| !self.help) else {
+    /// The file header is a physical row between files, never a cursor
+    /// target. Empty changes such as a rename still have one selectable row.
+    pub(in crate::tui) fn scroll(&mut self, down: bool, mut distance: usize) {
+        if self.help || self.choice.is_some() || self.current().is_none() {
             return;
-        };
-        let last = file.length(self.side_by_side).saturating_sub(1);
-        let current = file.position(self.side_by_side, self.cursor);
-        let next = if down {
-            current.saturating_add(distance).min(last)
-        } else {
-            current.saturating_sub(distance)
-        };
-        self.cursor = if self.side_by_side {
-            file.pairs
-                .get(next)
-                .and_then(|(a, b)| a.or(*b))
-                .unwrap_or(0)
-        } else {
-            next
-        };
+        }
+        let split = self.side_by_side;
+        let mut index = self.selected;
+        let mut line = self.files[index].position(split, self.cursor);
+        loop {
+            let last = self.files[index].length(split).saturating_sub(1);
+            let available = if down {
+                last.saturating_sub(line)
+            } else {
+                line
+            };
+            let step = distance.min(available);
+            line = if down { line + step } else { line - step };
+            if !self.continuous
+                || step == distance
+                || (down && index + 1 == self.files.len())
+                || (!down && index == 0)
+            {
+                break;
+            }
+            distance = distance.saturating_sub(step + 2);
+            if down {
+                index += 1;
+                line = 0;
+            } else {
+                index -= 1;
+                line = self.files[index].length(split).saturating_sub(1);
+            }
+        }
+        self.select(index);
+        let file = &self.files[index];
+        if file.position(split, self.cursor) != line {
+            self.cursor = if split {
+                file.pairs
+                    .get(line)
+                    .and_then(|(a, b)| a.or(*b))
+                    .unwrap_or(0)
+            } else {
+                line
+            };
+        }
+    }
+
+    fn select(&mut self, index: usize) {
+        if index != self.selected {
+            self.selected = index;
+            self.offset = 0;
+            self.page = 0;
+            self.cursor = 0;
+        }
     }
 
     fn file(&mut self, next: bool) {
@@ -151,26 +190,63 @@ impl Menu {
         if count == 0 {
             return;
         }
-        self.selected = (self.selected + if next { 1 } else { count - 1 }) % count;
+        self.select((self.selected + if next { 1 } else { count - 1 }) % count);
         self.cursor = 0;
         self.offset = 0;
         self.page = 0;
     }
 
     fn hunk(&mut self, next: bool) {
-        let Some(file) = self.current() else { return };
-        let mut positions = file
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, row)| (row.kind == Kind::Hunk).then_some(i));
-        self.cursor = if next {
-            positions.find(|i| *i > self.cursor).unwrap_or(0)
-        } else {
-            let last = positions.clone().next_back();
-            positions.rfind(|i| *i < self.cursor).or(last).unwrap_or(0)
+        let here = (self.selected, self.cursor);
+        let target = {
+            let mut positions =
+                self.files
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| self.continuous || *i == self.selected)
+                    .flat_map(|(index, file)| {
+                        file.rows.iter().enumerate().filter_map(move |(i, row)| {
+                            (row.kind == Kind::Hunk).then_some((index, i))
+                        })
+                    });
+            if next {
+                let first = positions.clone().next();
+                positions.find(|p| *p > here).or(first)
+            } else {
+                let last = positions.clone().next_back();
+                positions.rfind(|p| *p < here).or(last)
+            }
         };
-        self.offset = 0;
+        if let Some((file, row)) = target {
+            self.select(file);
+            self.cursor = row;
+            self.offset = 0;
+        }
+    }
+
+    pub(in crate::tui) const SOURCES: [ReviewSource; 3] = [
+        ReviewSource::Session,
+        ReviewSource::Uncommitted,
+        ReviewSource::Branch,
+    ];
+
+    fn choose(&mut self, key: KeyEvent) {
+        use KeyCode::*;
+        let Some(source) = self.choice else { return };
+        let plain = key.modifiers.is_empty();
+        let prev = plain && matches!(key.code, Up | Char('k'))
+            || key.code == BackTab && key.modifiers == KeyModifiers::SHIFT;
+        let next = plain && matches!(key.code, Down | Tab | Char('j'));
+        if plain && key.code == Char('d') && key.kind == KeyEventKind::Press {
+            self.choice = None;
+        } else if prev || next {
+            let index = Self::SOURCES.iter().position(|s| *s == source).unwrap_or(0);
+            let len = Self::SOURCES.len();
+            self.choice = Some(Self::SOURCES[(index + if prev { len - 1 } else { 1 }) % len]);
+        } else {
+            return;
+        }
+        self.visible_choice = None;
     }
 
     fn key(&mut self, key: KeyEvent) {
@@ -181,6 +257,10 @@ impl Menu {
         let letter = plain || key.modifiers == KeyModifiers::SHIFT;
         let press = key.kind == KeyEventKind::Press;
         let g = std::mem::take(&mut self.first_g);
+        if self.choice.is_some() {
+            self.choose(key);
+            return;
+        }
         if press && letter && matches!(key.code, Char('?')) {
             self.help = !self.help;
             return;
@@ -204,9 +284,9 @@ impl Menu {
                 Down | Char('j') => self.scroll(true, 1),
                 Up | Char('k') => self.scroll(false, 1),
                 PageDown | PageUp => self.scroll(key.code == PageDown, page),
-                Home => self.cursor = 0,
+                Home => self.scroll(false, usize::MAX),
                 End => self.scroll(true, usize::MAX),
-                Char('g') if g => self.cursor = 0,
+                Char('g') if g => self.scroll(false, usize::MAX),
                 Char('g') => self.first_g = true,
                 Char('n' | 'p') => self.file(key.code == Char('n')),
                 Char('[' | ']') => self.hunk(key.code == Char(']')),
@@ -233,6 +313,11 @@ impl Menu {
                     };
                 }
                 Char('b') if press => self.tree = !self.tree,
+                Char('s') if press => self.continuous = !self.continuous,
+                Char('d') if press => {
+                    self.choice = Some(self.source);
+                    self.visible_choice = None;
+                }
                 _ => {}
             }
         }
@@ -339,6 +424,9 @@ impl AppState {
             offset: 0,
             layout: self.view.diff_layout,
             tree: self.view.diff_tree,
+            continuous: self.view.diff_continuous,
+            choice: None,
+            visible_choice: None,
             side_by_side: false,
             page: 0,
             first_g: false,
@@ -360,6 +448,37 @@ impl AppState {
         .then_some(menu)
     }
 
+    /// Selecting an existing source keeps its exact snapshot and marks.
+    /// A different source always goes through the normal host authorization
+    /// path with a fresh ticket. No file or review mark crosses that boundary.
+    pub(in crate::tui) fn confirm_diff_source(&mut self) -> Vec<Effect> {
+        let Some(menu) = self.displayed_diff() else {
+            return Vec::new();
+        };
+        let Some(source) = menu.choice.filter(|s| Some(*s) == menu.visible_choice) else {
+            return Vec::new();
+        };
+        self.suppress_repeat = true;
+        let Overlay::Diff(menu) = &mut self.overlay else {
+            return Vec::new();
+        };
+        if source == menu.source {
+            menu.choice = None;
+            menu.visible_choice = None;
+            return Vec::new();
+        }
+        let view = (menu.layout, menu.tree, menu.continuous);
+        if !self.tab_idle() || !self.native_diff("/diff") {
+            return Vec::new();
+        }
+        self.close_overlay();
+        let effects = self.request_diff_source(false, source);
+        if let Overlay::Diff(menu) = &mut self.overlay {
+            (menu.layout, menu.tree, menu.continuous) = view;
+        }
+        effects
+    }
+
     pub(in crate::tui) fn handle_diff_key(&mut self, key: KeyEvent) {
         let plain = key.modifiers.is_empty();
         let hide = plain && key.code == KeyCode::F(7);
@@ -370,7 +489,17 @@ impl AppState {
         if (close || hide) && key.kind != KeyEventKind::Press {
             return;
         }
-        if close && plain && self.displayed_diff().is_some_and(|menu| menu.help) {
+        if close
+            && plain
+            && self
+                .displayed_diff()
+                .is_some_and(|menu| menu.choice.is_some())
+        {
+            if let Overlay::Diff(menu) = &mut self.overlay {
+                menu.choice = None;
+                menu.visible_choice = None;
+            }
+        } else if close && plain && self.displayed_diff().is_some_and(|menu| menu.help) {
             if let Overlay::Diff(menu) = &mut self.overlay {
                 menu.help = false;
             }
