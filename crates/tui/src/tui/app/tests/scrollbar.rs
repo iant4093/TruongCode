@@ -1,0 +1,290 @@
+use super::*;
+use crate::tui::{state::MOUSE_SCROLL_LINES, theme::Theme};
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use opencode_core::{PermissionAction, PermissionRequest};
+
+const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+const DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
+const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
+
+fn rows(host: &mut Host, count: usize) {
+    host.state.view.scrollbar = true;
+    host.state.transcript = (0..count)
+        .map(|i| TranscriptEntry::User {
+            text: format!("row {i}"),
+        })
+        .collect();
+    host.state.follow_latest();
+}
+
+fn thumb(host: &mut Host, width: u16, height: u16) -> Vec<u16> {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut host.state))
+        .unwrap();
+    let screen = terminal.backend().buffer();
+    (0..height)
+        .filter(|&y| {
+            screen
+                .cell((width - 1, y))
+                .is_some_and(|cell| cell.symbol() == "┃")
+        })
+        .collect()
+}
+
+fn max_scroll(host: &Host, width: u16) -> usize {
+    render::transcript_lines(&host.state, usize::from(width - 1), &Theme::default())
+        .0
+        .len()
+        .saturating_sub(host.state.viewport_rows)
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16, modifiers: KeyModifiers) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers,
+    })
+}
+
+async fn pointer(host: &mut Host, kind: MouseEventKind, x: u16, y: u16) -> bool {
+    host.handle_terminal_event(mouse(kind, x, y, KeyModifiers::NONE))
+        .await
+}
+
+#[tokio::test]
+async fn scrollbar_real_thumb_preserves_grab_offset_pages_once_and_releases_anywhere() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    rows(&mut host, 22);
+    host.state.composer.set_text("draft stays here");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    let painted = thumb(&mut host, 80, 28);
+    assert!(painted.len() > 2);
+    let page = host.state.viewport_rows;
+    let bottom = *painted.last().unwrap();
+    let start = bottom + 1 - page as u16;
+    let grip = (painted.len() / 2) as u16;
+    let pressed = painted[0] + grip;
+    assert!(!pointer(&mut host, DOWN, 79, pressed).await);
+    assert!(!pointer(&mut host, DRAG, 79, pressed).await);
+    assert!(host.state.follow_latest);
+    assert!(pointer(&mut host, DRAG, 64, start + grip + 3).await);
+    assert_eq!(thumb(&mut host, 80, 28)[0], start + 3);
+    assert!(!host.state.follow_latest);
+    assert!(pointer(&mut host, DRAG, 32, 0).await);
+    assert_eq!(host.state.scroll_back, max_scroll(&host, 80));
+    assert_eq!(thumb(&mut host, 80, 28)[0], start);
+    assert!(!pointer(&mut host, UP, 1, 0).await);
+    assert!(!pointer(&mut host, DRAG, 79, bottom).await);
+    let head = host.state.scroll_back;
+    assert!(pointer(&mut host, DOWN, 79, bottom).await);
+    assert_eq!(host.state.scroll_back, head - page);
+    thumb(&mut host, 80, 28);
+    assert!(!pointer(&mut host, DRAG, 79, start).await);
+    assert!(!pointer(&mut host, UP, 79, start).await);
+    assert!(pointer(&mut host, DOWN, 79, start).await);
+    assert_eq!(host.state.scroll_back, head);
+    thumb(&mut host, 80, 28);
+    assert!(!pointer(&mut host, DOWN, 79, start).await);
+    assert!(pointer(&mut host, DRAG, 1, 100).await);
+    assert_eq!(host.state.scroll_back, 0);
+    assert!(host.state.follow_latest);
+    assert_eq!(host.state.composer.text(), "draft stays here");
+    assert_eq!(host.state.composer.cursor(), cursor);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn scrollbar_wrapped_filtered_geometry_keeps_anchor_while_new_content_arrives() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    rows(&mut host, 14);
+    host.state.transcript.insert(
+        2,
+        TranscriptEntry::Reasoning {
+            message_id: Uuid::new_v4(),
+            text: "private ".repeat(200),
+        },
+    );
+    host.state.transcript.push(TranscriptEntry::User {
+        text: "wrap wide 界 ".repeat(220),
+    });
+    let unfiltered = max_scroll(&host, 33);
+    host.state.view.hide_thinking = true;
+    let painted = thumb(&mut host, 33, 19);
+    let filtered = max_scroll(&host, 33);
+    assert!(unfiltered > filtered);
+    assert!(filtered > max_scroll(&host, 92));
+    assert_eq!(painted.len(), 1);
+    let y = painted[0];
+    assert!(!pointer(&mut host, DOWN, 32, y).await);
+    assert!(pointer(&mut host, DRAG, 32, 0).await);
+    assert_eq!(host.state.scroll_back, filtered);
+    assert!(!pointer(&mut host, UP, 32, 0).await);
+    thumb(&mut host, 33, 19);
+    let anchor = (host.state.viewport_entry, host.state.viewport_line);
+    host.state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text: "new rows".repeat(50),
+    });
+    thumb(&mut host, 33, 19);
+    assert_eq!(
+        (host.state.viewport_entry, host.state.viewport_line),
+        anchor
+    );
+    assert_eq!(host.state.scroll_back, max_scroll(&host, 33));
+    assert!(!host.state.follow_latest);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn scrollbar_excludes_nonprimary_buttons_modifiers_off_track_and_idle_movement() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    rows(&mut host, 2200);
+    let bar = thumb(&mut host, 100, 20);
+    assert_eq!(bar.len(), 1);
+    let y = bar[0];
+    for (kind, column, row, modifier) in [
+        (DOWN, 98, y, KeyModifiers::NONE),
+        (DOWN, 99, 0, KeyModifiers::NONE),
+        (DOWN, 99, y + 1, KeyModifiers::NONE),
+        (DOWN, 99, y, KeyModifiers::SHIFT),
+        (
+            MouseEventKind::Down(MouseButton::Right),
+            99,
+            y,
+            KeyModifiers::NONE,
+        ),
+    ] {
+        assert!(
+            !host
+                .handle_terminal_event(mouse(kind, column, row, modifier))
+                .await
+        );
+        assert!(!pointer(&mut host, DRAG, 99, 2).await);
+    }
+    // Idle motion must not trigger another full transcript layout.
+    for _ in 0..1024 {
+        assert!(!pointer(&mut host, MouseEventKind::Moved, 99, 2).await);
+    }
+    assert!(!pointer(&mut host, DOWN, 99, y).await);
+    assert!(!pointer(&mut host, DRAG, 99, y).await);
+    assert!(pointer(&mut host, MouseEventKind::ScrollUp, 99, y).await);
+    assert_eq!(host.state.scroll_back, MOUSE_SCROLL_LINES);
+    assert!(!pointer(&mut host, DRAG, 99, 1).await);
+    assert!(pointer(&mut host, MouseEventKind::ScrollDown, 99, y).await);
+    assert!(host.state.follow_latest);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn scrollbar_loses_grip_on_interruption_without_acting_on_the_new_owner() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for reason in [
+        "resize",
+        "focus",
+        "capture",
+        "toggle",
+        "filter",
+        "session",
+        "workspace",
+        "epoch",
+        "overlay",
+        "approval",
+        "cancel",
+        "rejected",
+        "quit",
+        "leader",
+        "shell",
+    ] {
+        let mut host = test_host(&fixture).await;
+        rows(&mut host, 60);
+        let row = thumb(&mut host, 90, 20)[0];
+        assert!(!pointer(&mut host, DOWN, 89, row).await, "{reason}");
+        match reason {
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(94, 27)).await;
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "capture" => host.state.view.mouse_capture = false,
+            "toggle" => host.state.view.scrollbar = false,
+            "filter" => host.state.view.hide_thinking = !host.state.view.hide_thinking,
+            "session" => host.state.session_id = Some(Uuid::new_v4()),
+            "workspace" => host.state.workspace_root.push("different"),
+            "epoch" => host.state.transcript_epoch += 1,
+            "overlay" => host.state.open_help(),
+            "approval" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: host.session_id,
+                action: PermissionAction::Read,
+                target: "pending".into(),
+                description: None,
+            }),
+            "cancel" => host.state.cancelling = true,
+            "rejected" => host.state.composer.rejected_setup = true,
+            "quit" => host.state.quit_armed = true,
+            "leader" => host.state.leader_at = Some(Instant::now()),
+            "shell" => host.state.user_shell = UserShell::Editing,
+            _ => unreachable!(),
+        }
+        pointer(&mut host, DRAG, 89, 1).await;
+        assert!(host.state.scrollbar_input.is_none(), "{reason}");
+        assert_eq!(host.state.scroll_back, 0, "{reason}");
+        assert!(host.state.follow_latest, "{reason}");
+        if reason == "approval" {
+            assert!(host
+                .state
+                .pending_permission
+                .as_ref()
+                .is_some_and(|p| p.answered.is_none()));
+        }
+        if reason == "quit" {
+            assert!(host.state.quit_armed);
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn scrollbar_repaint_discards_stale_grips_and_unpainted_tracks() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    rows(&mut host, 64);
+    let row = thumb(&mut host, 90, 20)[0];
+    assert!(!pointer(&mut host, DOWN, 89, row).await);
+    let replacement = thumb(&mut host, 90, 17)[0];
+    assert!(!pointer(&mut host, DRAG, 89, 0).await);
+    assert!(host.state.follow_latest);
+    assert!(!pointer(&mut host, DOWN, 89, replacement).await);
+    thumb(&mut host, 5, 17);
+    assert!(host.state.scrollbar_input.is_none());
+    assert!(!pointer(&mut host, DRAG, 4, 0).await);
+    assert!(host.state.follow_latest);
+    rows(&mut host, 1);
+    thumb(&mut host, 90, 20);
+    assert!(host.state.scrollbar_input.is_none());
+    assert!(!pointer(&mut host, DOWN, 89, 3).await);
+    rows(&mut host, 60);
+    host.state.view.mouse_capture = false;
+    assert!(!thumb(&mut host, 90, 20).is_empty());
+    assert!(host.state.scrollbar_input.is_none());
+    assert!(!pointer(&mut host, DOWN, 89, 3).await);
+    assert!(host.state.follow_latest);
+    provider.shutdown();
+}

@@ -6,6 +6,10 @@ const field = 'input[data-result-input]';
 const excluded = '[inert], [hidden], [aria-hidden="true"], [aria-disabled="true"], :disabled';
 const overlays = '[aria-modal="true"], [role="menu"], [role="dialog"], [role="alertdialog"], dialog[open]';
 
+export function resultFieldBlocked(target: HTMLElement) {
+  return target.ownerDocument.hidden || !!target.closest(excluded) || !!target.ownerDocument.querySelector(overlays);
+}
+
 function focusResult(target: HTMLElement) {
   if (target.closest(excluded)) return false;
   target.focus({ preventScroll: true });
@@ -24,7 +28,7 @@ function navigate(event: KeyboardEvent<HTMLElement>) {
       nativeEvent.isComposing || nativeEvent.keyCode === 229 || nativeEvent.getModifierState('AltGraph') ||
       nativeEvent.getModifierState('OS') || nativeEvent.getModifierState('Hyper') || nativeEvent.getModifierState('Super') ||
       !(target instanceof HTMLElement) || !group.contains(target) || target.ownerDocument.activeElement !== target ||
-      group.ownerDocument.hidden || target.closest(excluded) || group.ownerDocument.querySelector(overlays)) return;
+      resultFieldBlocked(target)) return;
 
   const fromInput = target.matches(field);
   if (fromInput ? key !== 'ArrowDown' : !target.matches(row)) return;

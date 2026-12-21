@@ -803,3 +803,52 @@ fn mini_pty_session_diff_keeps_review_and_help_out_of_scrollback() {
         assert!(!public.contains(private));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mini_pty_scrollbar_drag_tracks_only_the_fullscreen_transcript() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data/opencode-rs");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("tui-view.json"), r#"{"scrollbar":true}"#).unwrap();
+    // A synthetic response with genuinely scrollable content. No desktop,
+    // real terminal or real mouse input is involved.
+    let mut turn: serde_json::Value = serde_json::from_str(
+        include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap(),
+    )
+    .unwrap();
+    let text = format!(
+        "\x60\x60\x60text\n{}MIDDLE_ROW\n{}END_ROW\n\x60\x60\x60\n",
+        "a\n".repeat(38),
+        "b\n".repeat(40)
+    );
+    let event = serde_json::json!({"type":"content_block_delta","index":0,
+        "delta":{"type":"text_delta","text":text}});
+    turn["sse_frames"][2] = format!("event: content_block_delta\ndata: {event}\n\n").into();
+    let cassette = root.path().join("fixture.jsonl");
+    fs::write(&cassette, format!("{turn}\n")).unwrap();
+    let server = MockCassetteServer::start(cassette).await;
+    let mut term = Pty::launch(root.path(), server.base_url(), &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"\x1b[200~PRIVATE_POINTER_PROMPT\x1b[201~\r");
+    term.wait("END_ROW");
+    term.wait("Scrollback on");
+    term.send(F12);
+    term.wait(ENTER);
+    term.wait("┃");
+    // SGR coordinates are one-based. Grab the painted thumb, drag it to
+    // the top, then release outside the track and page down with a click.
+    term.send(b"\x1b[<0;120;26M\x1b[<32;120;2M\x1b[<0;2;2m");
+    term.wait("PRIVATE_POINTER_PROMPT");
+    term.send(b"\x1b[<0;120;26M\x1b[<0;120;26m");
+    term.wait("MIDDLE_ROW");
+    term.send(F12);
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert_eq!(server.request_count(), 1);
+    assert!(!public.contains("PRIVATE_POINTER_PROMPT"));
+    assert_eq!(public.matches("MIDDLE_ROW").count(), 1);
+    server.shutdown().await;
+}

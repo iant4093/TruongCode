@@ -630,6 +630,8 @@ mod edit;
 pub(super) mod jobs;
 mod marks;
 mod recall;
+#[path = "scrollbar.rs"]
+pub(super) mod scrollbar;
 #[path = "workers.rs"]
 pub(super) mod workers;
 
@@ -1311,6 +1313,8 @@ pub struct AppState {
     pub(super) view: super::display::TranscriptDisplay,
     pub(super) colors: super::theme::colors::LaunchColors,
     pub(super) wheel: super::display::Wheel,
+    /// Coordinate mapping for the last unobscured interactive frame.
+    pub(super) scrollbar_input: Option<scrollbar::Pointer>,
     /// Per-entry overrides belong to this replay only, never to settings.
     pub(super) folded_summaries: HashMap<usize, bool>,
     /// Slash-command palette (built-ins + loaded custom commands).
@@ -1468,6 +1472,7 @@ impl AppState {
             view: Default::default(),
             colors: Default::default(),
             wheel: Default::default(),
+            scrollbar_input: None,
             folded_summaries: HashMap::new(),
             commands: tui_builtin_commands(),
             agents: Vec::new(),
@@ -1701,6 +1706,7 @@ impl AppState {
         // session explicitly selects one).
         self.active_agent = None;
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
+        self.scrollbar_input = None;
         self.transcript.clear();
         self.mini_turn = None;
         self.media_history = Default::default();
@@ -3337,6 +3343,7 @@ impl AppState {
     }
 
     fn interrupt_review(&mut self) {
+        self.scrollbar_input = None;
         self.variant_request = None;
         self.interrupt_queue();
         self.model_menu.invalidate();

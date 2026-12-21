@@ -1010,9 +1010,10 @@ impl AppState {
         Some(prompt)
     }
 
-    /// Translate a mouse wheel event into transcript scrolling. Other mouse
-    /// events (clicks, drags) are intentionally ignored.
+    /// Translate a wheel event into transcript or overlay scrolling. The
+    /// host routes coordinate-bearing scrollbar gestures separately.
     pub fn handle_mouse(&mut self, kind: MouseEventKind) {
+        self.scrollbar_input = None;
         if !self.view.mouse_capture
             || matches!(self.overlay, Overlay::Credentials(_))
             || self.pending_question.is_some()

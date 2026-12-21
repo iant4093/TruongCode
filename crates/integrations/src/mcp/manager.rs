@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 use std::time::Duration;
 
 use opencode_core::tool::Tool;
@@ -216,10 +216,30 @@ struct ServerEntry {
 #[derive(Default)]
 struct ManagerState {
     entries: Vec<ServerEntry>,
+    // Only changes that require rebuilding a turn's tools and instructions.
+    // Resource events can arrive continuously while a server is connected.
+    tool_generation: u64,
     reserved: BTreeSet<String>,
     // Permissions target the exposed tool namespace. Keep disconnected
     // servers' namespaces unavailable to peers for this manager's lifetime.
     parked: BTreeMap<String, String>,
+}
+
+impl ManagerState {
+    fn park(&mut self, index: usize) -> ServerEntry {
+        let entry = self.entries.remove(index);
+        self.tool_generation = self.tool_generation.wrapping_add(1);
+        // The public API also accepts duplicate display names. Retain a
+        // displaced namespace until shutdown so a similarly named server
+        // can never acquire the previous connection's permission patterns.
+        if let Some(old) = self
+            .parked
+            .insert(entry.info.name.clone(), entry.info.namespace.clone())
+        {
+            self.reserved.insert(old);
+        }
+        entry
+    }
 }
 
 /// Shared manager state. The `Drop` here runs only when the last [`McpManager`] clone (and
@@ -390,6 +410,13 @@ impl McpManager {
     /// the previous cache and leaves the generation unchanged.
     pub fn catalog_generation(&self) -> u64 {
         self.inner.catalog_generation.load(Ordering::SeqCst)
+    }
+
+    /// Revision of the tool and instruction inventory. Updated under the
+    /// inventory lock on connect, disconnect and applied tool list changes.
+    /// A resource notification alone never invalidates a prepared turn.
+    pub fn tool_generation(&self) -> u64 {
+        self.lock_state().tool_generation
     }
 
     /// T87: subscribe to live catalog changes (tool/prompt/resource refreshes, resource updates
@@ -1044,22 +1071,22 @@ impl McpManager {
             if matches.next().is_some() {
                 return false;
             }
-            let departing = state.entries.remove(index);
-            state
-                .parked
-                .insert(name.to_owned(), departing.info.namespace.clone());
-            departing
+            state.park(index)
         };
         entry.worker.abort();
         let _ = entry.worker.await;
         entry.client.close().await;
+        self.publish_departure(name, !entry.subscriptions.is_empty());
+        true
+    }
+
+    fn publish_departure(&self, name: &str, subscribed: bool) {
         self.publish_change(name, McpCatalogChangeKind::Tools, None, None);
         self.publish_change(name, McpCatalogChangeKind::Prompts, None, None);
         self.publish_change(name, McpCatalogChangeKind::Resources, None, None);
-        if !entry.subscriptions.is_empty() {
+        if subscribed {
             self.publish_change(name, McpCatalogChangeKind::Subscriptions, None, None);
         }
-        true
     }
 
     /// Close every connection and remove all registered tools. Idempotent; the manager may be
@@ -1069,6 +1096,9 @@ impl McpManager {
             let mut state = self.lock_state();
             state.reserved.clear();
             state.parked.clear();
+            if !state.entries.is_empty() {
+                state.tool_generation = state.tool_generation.wrapping_add(1);
+            }
             std::mem::take(&mut state.entries)
         };
         let closes = entries.iter().map(|entry| entry.client.close());
@@ -1160,11 +1190,6 @@ impl McpManager {
             tokio::time::timeout(timeout, startup)
                 .await
                 .map_err(|_| timeout_error())??;
-        let worker = spawn_notification_worker(
-            name.to_owned(),
-            notification_rx,
-            Arc::downgrade(&self.inner),
-        );
         let extras = self
             .fetch_extras(&client, name, initialized.capabilities)
             .await;
@@ -1187,7 +1212,23 @@ impl McpManager {
             resource_template_count: extras.templates.len(),
             has_instructions: initialized.instructions.is_some(),
         };
+        if config.transport == McpTransport::Stdio && notification_rx.0.is_closed() {
+            client.close().await;
+            return Err(McpError::TransportClosed {
+                server: name.to_owned(),
+                message: "server exited during discovery".to_owned(),
+            });
+        }
         let mut state = self.lock_state();
+        // Incoming notifications have been coalescing since initialization.
+        // Register and start the worker under the same lock. Even an
+        // immediate EOF can now only address the installed client.
+        let worker = spawn_notification_worker(
+            name.to_owned(),
+            Arc::downgrade(&client),
+            notification_rx,
+            Arc::downgrade(&self.inner),
+        );
         state.reserved.remove(namespace);
         if state
             .parked
@@ -1196,6 +1237,7 @@ impl McpManager {
         {
             state.parked.remove(name);
         }
+        state.tool_generation = state.tool_generation.wrapping_add(1);
         state.entries.push(ServerEntry {
             info: info.clone(),
             client,
@@ -1597,6 +1639,7 @@ impl DirtyCatalog {
 /// manager alive; a failed/empty channel drains and exits.
 fn spawn_notification_worker(
     server: String,
+    client: Weak<McpClient>,
     queue: (mpsc::Receiver<()>, Arc<StdMutex<DirtyCatalog>>),
     inner: std::sync::Weak<ManagerInner>,
 ) -> JoinHandle<()> {
@@ -1604,7 +1647,10 @@ fn spawn_notification_worker(
         let (mut receiver, pending) = queue;
         while receiver.recv().await.is_some() {
             tokio::time::sleep(NOTIFICATION_DEBOUNCE).await;
-            let mut dirty = {
+            if receiver.is_closed() {
+                break;
+            }
+            let dirty = {
                 let mut changes = pending.lock().unwrap_or_else(PoisonError::into_inner);
                 let _ = receiver.try_recv();
                 changes.take()
@@ -1613,7 +1659,13 @@ fn spawn_notification_worker(
                 break;
             };
             let manager = McpManager { inner };
-            manager.apply_catalog_refresh(&server, &mut dirty).await;
+            let Some(target) = manager.refresh_snapshot(&client) else {
+                return;
+            };
+            manager.apply_catalog_refresh(&server, &target, dirty).await;
+        }
+        if let Some(inner) = inner.upgrade() {
+            McpManager { inner }.retire_lost_stdio(&client).await;
         }
     })
 }
@@ -1644,12 +1696,29 @@ impl McpManager {
         });
     }
 
-    fn refresh_snapshot(&self, server: &str) -> Option<RefreshTarget> {
+    async fn retire_lost_stdio(&self, client: &Weak<McpClient>) {
+        let entry = {
+            let mut state = self.lock_state();
+            let Some(index) = state.entries.iter().position(|entry| {
+                entry.info.transport == McpTransport::Stdio
+                    && std::ptr::eq(Arc::as_ptr(&entry.client), client.as_ptr())
+            }) else {
+                return;
+            };
+            state.park(index)
+        };
+        // This is the departing connection's own worker. Do not abort or
+        // await its JoinHandle. Signal retirement before reaping the child.
+        self.publish_departure(&entry.info.name, !entry.subscriptions.is_empty());
+        entry.client.close().await;
+    }
+
+    fn refresh_snapshot(&self, client: &Weak<McpClient>) -> Option<RefreshTarget> {
         let state = self.lock_state();
         state
             .entries
             .iter()
-            .find(|entry| entry.info.name == server)
+            .find(|entry| std::ptr::eq(Arc::as_ptr(&entry.client), client.as_ptr()))
             .map(|entry| RefreshTarget {
                 client: Arc::clone(&entry.client),
                 capabilities: entry.capabilities,
@@ -1661,27 +1730,30 @@ impl McpManager {
     /// success (a slow/error refetch keeps the previous cache and does not bump the generation);
     /// `resources/updated` is published without refetching because resource content is always
     /// read live and only the URI catalog is cached.
-    async fn apply_catalog_refresh(&self, server: &str, dirty: &mut DirtyCatalog) {
-        let pending = dirty.take();
-        if pending.tools || pending.prompts || pending.resources {
-            // A notification can arrive between `initialize` and the entry being pushed by
-            // `connect_reserved`; wait briefly for the connection to become visible.
-            let mut waited = 0;
-            while self.refresh_snapshot(server).is_none() && waited < 20 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                waited += 1;
-            }
-            if pending.tools {
-                self.refresh_tools(server).await;
-            }
-            if pending.prompts {
-                self.refresh_prompts(server).await;
-            }
-            if pending.resources {
-                self.refresh_resources(server).await;
-            }
+    async fn apply_catalog_refresh(
+        &self,
+        server: &str,
+        target: &RefreshTarget,
+        pending: DirtyCatalog,
+    ) {
+        if pending.tools {
+            self.refresh_tools(server, target).await;
+        }
+        if pending.prompts {
+            self.refresh_prompts(server, target).await;
+        }
+        if pending.resources {
+            self.refresh_resources(server, target).await;
         }
         for (uri, subscription_id) in pending.updated {
+            if !self
+                .lock_state()
+                .entries
+                .iter()
+                .any(|e| Arc::ptr_eq(&e.client, &target.client))
+            {
+                return;
+            }
             self.publish_change(
                 server,
                 McpCatalogChangeKind::ResourceUpdated,
@@ -1691,10 +1763,7 @@ impl McpManager {
         }
     }
 
-    async fn refresh_tools(&self, server: &str) {
-        let Some(target) = self.refresh_snapshot(server) else {
-            return;
-        };
+    async fn refresh_tools(&self, server: &str, target: &RefreshTarget) {
         let timeout = self.inner.request_timeout;
         let descriptors = match call_with_timeout(
             timeout,
@@ -1730,6 +1799,7 @@ impl McpManager {
                 Some(entry) => {
                     entry.info.tool_count = tools.len();
                     entry.tools = tools;
+                    state.tool_generation = state.tool_generation.wrapping_add(1);
                     true
                 }
                 None => false,
@@ -1740,10 +1810,7 @@ impl McpManager {
         }
     }
 
-    async fn refresh_prompts(&self, server: &str) {
-        let Some(target) = self.refresh_snapshot(server) else {
-            return;
-        };
+    async fn refresh_prompts(&self, server: &str, target: &RefreshTarget) {
         if !target.capabilities.prompts {
             return;
         }
@@ -1785,10 +1852,7 @@ impl McpManager {
         }
     }
 
-    async fn refresh_resources(&self, server: &str) {
-        let Some(target) = self.refresh_snapshot(server) else {
-            return;
-        };
+    async fn refresh_resources(&self, server: &str, target: &RefreshTarget) {
         if !target.capabilities.resources {
             return;
         }

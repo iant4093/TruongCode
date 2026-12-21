@@ -1,0 +1,206 @@
+// @vitest-environment jsdom
+import { act, createElement, type ComponentProps } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
+import { HomeView } from '../components/HomeView';
+import { QUICK_TITLE_LIMIT } from '../lib/homeQuick';
+import { loadPreferences } from '../lib/preferences';
+import { session, snapshot, userMessage, NOW, MESSAGE_ID } from './fixtures';
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const here = 'C:/work/app';
+const away = 'D:/work/app';
+const projects = [here, away].map((path) => ({ path, name: 'app', session_count: 10, updated_at: NOW }));
+const rows = Array.from({ length: 14 }, (_, i) => ({
+  ...session({ id: String(10000000 + i) + '-1111-4111-8111-111111111111', title: 'Topic ' + i, updated_at: NOW - i }),
+  workspace_path: i === 0 ? here : away,
+}));
+const first = rows[0]!;
+const other = rows[1]!;
+const overview = { workspace_path: here, projects, sessions: rows };
+const board = { workspacePath: here, sessions: [first], activeSession: first };
+const input = () => document.querySelector<HTMLInputElement>('.home-search-input')!;
+const choices = () => [...document.querySelectorAll<HTMLButtonElement>('button.home-quick-row')];
+const list = () => document.querySelector<HTMLElement>('.home-quick');
+const active = () => document.getElementById(input().getAttribute('aria-activedescendant') ?? '');
+const full = vi.fn();
+const pick = vi.fn();
+const background = vi.fn();
+const render = (extra?: Partial<ComponentProps<typeof HomeView>>) => act(async () => root.render(
+  createElement(HomeView, {
+    overview, quickBoard: board, currentWorkspacePath: here, loading: false, error: null, pendingSessionId: null,
+    projectDisabled: false, newSessionShortcut: '', onCreateSession: vi.fn(), onImportSession: vi.fn(),
+    onOpenFolder: vi.fn(), onOpenProject: vi.fn(), onOpenSession: vi.fn(), onSearch: full,
+    onPickTitle: pick, onBackground: background, onRetry: vi.fn(), ...extra,
+  }),
+));
+function key(name: string, init?: KeyboardEventInit, el: EventTarget = input()) {
+  const event = new KeyboardEvent('keydown', { key: name, ...init, bubbles: true, cancelable: true });
+  act(() => { el.dispatchEvent(event); });
+  return event.defaultPrevented;
+}
+const type = (text: string) => act(async () => {
+  const field = input();
+  field.focus();
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(field, text);
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+});
+const compose = (type: string) => act(() => {
+  input().dispatchEvent(new CompositionEvent(type, { bubbles: true }));
+});
+
+let host: HTMLDivElement;
+let root: Root;
+beforeEach(() => {
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  localStorage.clear();
+  vi.clearAllMocks();
+  invoke.mockReset();
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+});
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  localStorage.clear();
+  vi.unstubAllGlobals();
+  expect(invoke.mock.calls.filter(([command]) => ['search_sessions', 'load_session', 'send_prompt', 'new_session']
+    .includes(command))).toEqual([]);
+});
+
+describe('Home title matches', () => {
+  it('shows bounded visible roots and distinct project paths, keeping Enter for global Search until a pick', async () => {
+    const excluded = { archivedIds: [rows[2]!.id], hiddenIds: [rows[3]!.id], pendingDeletedIds: [rows[4]!.id] };
+    const worker = { ...rows[5]!, parent_id: other.id };
+    const mixed = [...rows.slice(0, 5), worker, ...rows.slice(6)];
+    await render({ ...excluded, overview: { ...overview, sessions: mixed }, pinnedIds: [rows[13]!.id] });
+    await type('TOPIC');
+    expect(input().getAttribute('role')).toBe('combobox');
+    expect(input().getAttribute('aria-expanded')).toBe('true');
+    expect(input().getAttribute('aria-controls')).toBe(list()!.id);
+    expect(choices()).toHaveLength(QUICK_TITLE_LIMIT);
+    expect(choices().map((row) => row.firstElementChild!.textContent)).toEqual(
+      [13, 0, 1, 6, 7, 8, 9, 10].map((i) => 'Topic ' + i));
+    expect(choices()[0]!.textContent).toContain(away);
+    expect(choices()[1]!.textContent).toContain(here);
+    expect(active()).toBeNull();
+    expect(key('Enter')).toBe(false);
+    act(() => { input().form!.requestSubmit(); });
+    expect(full).toHaveBeenCalledWith('TOPIC');
+    input().setSelectionRange(1, 4, 'backward');
+    expect(key('ArrowUp')).toBe(true);
+    expect(active()).toBe(choices().at(-1));
+    expect(key('ArrowDown')).toBe(true);
+    expect(active()).toBe(choices()[0]);
+    expect(key('ArrowDown')).toBe(true);
+    expect(key('Enter')).toBe(true);
+    expect(pick).toHaveBeenCalledWith(first);
+    expect(full).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(input());
+    expect([input().selectionStart, input().selectionEnd, input().selectionDirection]).toEqual([1, 4, 'backward']);
+  });
+
+  it('keeps IME, modifiers and menus in control, then dismisses on Escape, outside pointer, blur or Tab', async () => {
+    await render();
+    await type('Topic');
+    compose('compositionstart');
+    expect(list()).toBeNull();
+    expect(key('ArrowDown')).toBe(false);
+    expect(key('Escape')).toBe(false);
+    act(() => { input().form!.requestSubmit(); });
+    expect(full).not.toHaveBeenCalled();
+    compose('compositionend');
+    expect(list()).not.toBeNull();
+    for (const init of [{ isComposing: true }, { keyCode: 229 }, { altKey: true }, { shiftKey: true }]) {
+      expect(key('ArrowDown', init)).toBe(false);
+    }
+    const menu = document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    document.body.append(menu);
+    try {
+      expect(key('ArrowDown')).toBe(false);
+    } finally {
+      menu.remove();
+    }
+    expect(active()).toBeNull();
+    expect(key('Tab')).toBe(false);
+    act(() => input().blur());
+    expect(list()).toBeNull();
+    act(() => input().focus());
+    expect(list()).not.toBeNull();
+    act(() => { document.body.dispatchEvent(new Event('pointerdown', { bubbles: true })); });
+    expect(list()).toBeNull();
+    act(() => input().click());
+    expect(key('Escape')).toBe(true);
+    expect(input().value).toBe('');
+    expect(list()).toBeNull();
+    expect(pick).not.toHaveBeenCalled();
+  });
+
+  it('abandons the active descendant when visibility, exact ownership or the query changes', async () => {
+    await render();
+    await type('Topic');
+    key('ArrowDown');
+    expect(active()).toBe(choices()[0]);
+    expect(key('Home')).toBe(false);
+    expect(active()).toBeNull();
+    key('ArrowDown');
+    await render({ hiddenIds: [first.id] });
+    expect(active()).toBeNull();
+    expect(key('Enter')).toBe(false);
+    await render({ quickBoard: { ...board, sessions: [], activeSession: null } });
+    expect(choices()[0]!.textContent).toContain('Topic 1');
+    await render({ overview: { ...overview, sessions: [first, first, { ...other, workspace_path: '/unknown' }] } });
+    expect(choices()).toHaveLength(0);
+    await render({ quickBoard: { ...board, workspacePath: away } });
+    expect(choices()).toHaveLength(0);
+    await render();
+    key('ArrowDown');
+    await type('new');
+    expect(active()).toBeNull();
+    expect(pick).not.toHaveBeenCalled();
+  });
+
+  it('verifies a background tab without navigating, then passes the exact owner for foreground activation', async () => {
+    invoke.mockImplementation(async (name: string) => {
+      switch (name) {
+        case 'bootstrap': return snapshot({ workspace_path: here, session: first, sessions: [first] });
+        case 'get_home_overview': return overview;
+        case 'closed_chat_owners': return [{ id: other.id, workspace_path: away, created_at: other.created_at }];
+        case 'open_session_anywhere': return snapshot({ workspace_path: away, session: other, sessions: [other],
+          messages: [userMessage(MESSAGE_ID, 'Opened', NOW, other.id)] });
+        case 'get_session_archives': return {};
+        case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+        case 'pending_questions': case 'pending_secret_requests': case 'list_projects':
+        case 'list_empty_sessions': return [];
+        default: throw new Error('Unexpected IPC ' + name);
+      }
+    });
+    await act(async () => root.render(createElement(App)));
+    await act(async () => { key('b', { ctrlKey: true }, window); });
+    await type('Topic 1');
+    input().setSelectionRange(1, 3);
+    expect(invoke.mock.calls.some(([name]) => name === 'closed_chat_owners')).toBe(false);
+    await act(async () => {
+      choices()[0]!.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, button: 1, cancelable: true }));
+    });
+    expect(loadPreferences().openTabs.map((row) => row.sessionId)).toContain(other.id);
+    expect([input().selectionStart, input().selectionEnd]).toEqual([1, 3]);
+    expect(document.activeElement).toBe(input());
+    expect(invoke.mock.calls.some(([name]) => name === 'open_session_anywhere')).toBe(false);
+    await act(async () => choices()[0]!.click());
+    expect(invoke.mock.calls).toContainEqual(['open_session_anywhere', {
+      sessionId: other.id, expectedWorkspace: away, expectedCreatedAt: other.created_at,
+    }]);
+    expect(list()).toBeNull();
+    expect(input()).toBeNull();
+  });
+});

@@ -3,6 +3,7 @@
 import { Home, Menu, PanelLeftOpen, Plus, Search, Settings as SettingsIcon } from 'lucide-react';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
+import type { SidebarActivity } from '../lib/tabActivity';
 import type { useSidebarPeek } from '../lib/sidebarPeek';
 import { isTauri } from '../lib/tauri';
 import type { AppView, ShortcutAria, ShortcutHints } from '../lib/view';
@@ -23,7 +24,9 @@ export function SidebarRail({
   onOpenSettings,
   onShowSidebar,
   peek,
+  activity,
 }: {
+  activity?: SidebarActivity;
   peek?: ReturnType<typeof useSidebarPeek>;
   /** T50: effective shortcut hints (follows user rebinds). */
   hints?: ShortcutHints;
@@ -41,6 +44,9 @@ export function SidebarRail({
 }) {
   const ready = phase === 'ready';
   const disabled = !ready || locked;
+  const mark = ready && !peek?.visible ? activity : undefined;
+  const detail = mark === 'failed' ? 'Unread chat with a failed turn' : mark === 'unread' ? 'Unread chat' : undefined;
+  const show = hints?.toggleSidebar ? `Show sidebar (${hints.toggleSidebar})` : 'Show sidebar';
   return (
     <aside className="sidebar-rail" aria-label="Navigation rail">
       {isTauri() && nativeMacTitlebar && (
@@ -124,14 +130,16 @@ export function SidebarRail({
       )}
       <button
         type="button"
-        className="sidebar-rail-button"
+        className="sidebar-rail-button sidebar-rail-toggle"
         aria-label="Show sidebar"
+        aria-description={detail}
         aria-keyshortcuts={ariaShortcuts?.toggleSidebar}
-        title={hints && hints.toggleSidebar ? `Show sidebar (${hints.toggleSidebar})` : 'Show sidebar'}
+        title={detail ? `${show} · ${detail}` : show}
         disabled={disabled}
         onClick={onShowSidebar}
       >
         <Menu size={16} strokeWidth={1.7} aria-hidden="true" />
+        {mark && <span className="sidebar-rail-mark" data-sidebar-activity={mark} aria-hidden="true" />}
       </button>
     </aside>
   );

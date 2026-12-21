@@ -1,7 +1,8 @@
-import { closedOwner, type ClosedOwner } from './closedTabHistory';
+import { canonicalTabId, closedOwner, type ClosedOwner } from './closedTabHistory';
 import type { InboxWaitingKind, InboxWaitingSource } from './inbox';
 import type { SessionUiState } from './sessionState';
-import type { OpenTab } from './tabs';
+import type { OpenTab, TabView } from './tabs';
+import { backgroundOwner, type BackgroundTab } from './tabBackground';
 
 type Scope = Parameters<typeof closedOwner>[0] & {
   preferences: { openTabs: readonly OpenTab[] };
@@ -72,4 +73,47 @@ export function waitingTabs(
     if (waiting.get(current.sessionId) !== 'approval') waiting.set(current.sessionId, source.kind);
   }
   return { waiting, owners };
+}
+
+export type SidebarActivity = 'unread' | 'failed';
+
+/** Check ownership when the session lists change, separately from the live
+ * busy flags. An unread id alone cannot identify a visible primary chat. */
+export function sidebarUnreadMarks(s: Scope & Parameters<typeof backgroundOwner>[0] & {
+  sessionUi: Pick<SessionUiState, 'muted'>;
+  tabFailures: readonly TabFailure[];
+  backgroundTabs: readonly BackgroundTab[];
+}) {
+  const marks = new Map<string, SidebarActivity>();
+  for (const { sessionId: id } of s.preferences.openTabs) {
+    if (marks.has(id) || !s.sessionUi.unread.includes(id) || s.sessionUi.muted.includes(id) ||
+        !canonicalTabId('tab:' + id, id)) continue;
+    const background = s.backgroundTabs.find((row) => row.id === id);
+    const owner = background ? backgroundOwner(s, background) : visibleOwner(s, id);
+    if (!owner || (owner.workspace !== s.board.workspacePath && s.overview?.workspace_path !== s.board.workspacePath)) continue;
+    const failure = s.tabFailures.some((stamp) => stamp.sessionId === id &&
+      stamp.workspace === owner.workspace && stamp.createdAt === owner.createdAt);
+    marks.set(id, failure ? 'failed' : 'unread');
+  }
+  return marks;
+}
+
+/** Only a generic priority mark crosses into the rail. Exclude every copy
+ * of the selected chat, including a temporarily different displayed owner. */
+export function sidebarActivity(
+  marks: ReadonlyMap<string, SidebarActivity> | undefined,
+  tabs: readonly Pick<TabView, 'sessionId' | 'active' | 'busy' | 'stopping' | 'waiting' | 'failed' | 'unread'>[],
+  displayed: string | null,
+): SidebarActivity | undefined {
+  if (!marks?.size) return;
+  const selected = tabs.find((tab) => tab.active)?.sessionId;
+  let result: SidebarActivity | undefined;
+  for (const tab of tabs) {
+    if (tab.sessionId === selected || tab.sessionId === displayed || !tab.unread ||
+        tab.busy || tab.stopping || tab.waiting) continue;
+    const mark = marks.get(tab.sessionId);
+    if (mark === 'failed' && tab.failed) return 'failed';
+    if (mark) result = 'unread';
+  }
+  return result;
 }

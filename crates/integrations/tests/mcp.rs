@@ -110,7 +110,10 @@ fn run_mock_stdio_server(mode: &str) {
     let mut out = stdout.lock();
     // T87: `live*` modes start with a small catalog, then push the four catalog/resource
     // notifications right after the first `tools/call` and serve the updated lists afterwards.
-    let live = matches!(mode, "live" | "live_broken" | "live_slow");
+    let live = matches!(
+        mode,
+        "live" | "live_broken" | "live_slow" | "live_idle_exit" | "live_drop_call"
+    );
     let mut live_changed = false;
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
@@ -129,6 +132,12 @@ fn run_mock_stdio_server(mode: &str) {
             continue;
         };
         let params = message.get("params").cloned().unwrap_or(Value::Null);
+        if mode == "live_drop_call" && method == "tools/call" {
+            // Retire before replying, even with a queued catalog refresh.
+            let _ = writeln!(out, "{}", live_notifications()[0]);
+            let _ = out.flush();
+            break;
+        }
         let response = if mode == "modern" {
             modern_reply(&id, method, &params)
         } else if live {
@@ -148,6 +157,13 @@ fn run_mock_stdio_server(mode: &str) {
         };
         let _ = writeln!(out, "{response}");
         let _ = out.flush();
+        if mode == "live_idle_exit" && method == "resources/subscribe" {
+            // The parent waits for the success response before requesting
+            // EOF. No MCP request is in flight when this process exits.
+            let mut connection = lifeline.as_ref().unwrap();
+            std::io::Read::read_exact(&mut connection, &mut [0]).unwrap();
+            break;
+        }
         if live && method == "tools/call" && !live_changed {
             live_changed = true;
             for notification in live_notifications() {
@@ -5169,4 +5185,145 @@ async fn discovery_bounds_http_responses_and_rejects_uncorrelated_modern_errors_
         server.await.unwrap();
         manager.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_stdio_exit_publishes_retirement_and_parks_the_namespace_until_reconnect() {
+    let (listener, address) = start_lifeline().await;
+    let mut config = stdio_config("demo.one", "live_idle_exit", None);
+    config.env.insert(MOCK_LIFELINE_ENV.to_owned(), address);
+    let (manager, info) = connected_manager(config, SMALL_TIMEOUT).await;
+    let mut connection = accept_lifeline(listener).await;
+    assert_eq!(info.namespace, "demo_one");
+    let old_ping = find_tool(&manager.tools(), "demo_one_ping");
+    manager
+        .subscribe_resource("demo.one", "file:///demo.txt")
+        .await
+        .unwrap();
+    assert_eq!(manager.subscriptions(None).len(), 1);
+    assert_eq!(manager.prompts().len(), 1);
+    assert_eq!(manager.instructions().len(), 1);
+    let mut changes = manager.subscribe_changes();
+    let previous = manager.catalog_generation();
+    connection.write_all(&[1]).await.unwrap();
+    let events = collect_catalog_changes(&mut changes, previous + 4).await;
+    assert_eq!(events.len(), 4);
+    assert!(events
+        .iter()
+        .all(|e| e.server == "demo.one" && e.uri.is_none() && e.subscription_id.is_none()));
+    for kind in [
+        McpCatalogChangeKind::Tools,
+        McpCatalogChangeKind::Prompts,
+        McpCatalogChangeKind::Resources,
+        McpCatalogChangeKind::Subscriptions,
+    ] {
+        assert_eq!(events.iter().filter(|event| event.kind == kind).count(), 1);
+    }
+    assert_lifeline_closed(connection).await;
+    assert!(manager.tools().is_empty() && manager.servers().is_empty());
+    assert!(manager.instructions().is_empty() && manager.prompts().is_empty());
+    assert!(manager.cached_resources(None).is_empty());
+    assert!(manager.subscriptions(None).is_empty());
+    assert!(!manager.disconnect("demo.one").await);
+    let peer = manager
+        .connect(&stdio_config("demo/one", "live", None))
+        .await
+        .unwrap();
+    assert_eq!(peer.namespace, "demo_one_2");
+    let restored = manager
+        .connect(&stdio_config("demo.one", "live", None))
+        .await
+        .unwrap();
+    assert_eq!(restored.namespace, info.namespace);
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allowing_context(&temp);
+    assert!(old_ping.execute(json!({}), &ctx).await.is_err());
+    assert_eq!(
+        find_tool(&manager.tools(), "demo_one_ping")
+            .execute(json!({}), &ctx)
+            .await
+            .unwrap()
+            .content,
+        "pong"
+    );
+    assert_eq!(manager.servers().len(), 2);
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_eof_interrupts_pending_call_without_stealing_identically_named_peer() {
+    let (manager, first) =
+        connected_manager(stdio_config("peer", "live", None), SMALL_TIMEOUT).await;
+    let second = manager
+        .connect(&stdio_config("peer", "live_drop_call", None))
+        .await
+        .unwrap();
+    assert_ne!(first.namespace, second.namespace);
+    let mut changes = manager.subscribe_changes();
+    let tool = find_tool(&manager.tools(), "peer_2_ping");
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allowing_context(&temp);
+    let error = tokio::time::timeout(Duration::from_secs(3), tool.execute(json!({}), &ctx))
+        .await
+        .expect("pending call must not await the 30s request timeout")
+        .unwrap_err();
+    assert!(!matches!(error, ToolError::Timeout(_)));
+    let events = collect_catalog_changes(&mut changes, 3).await;
+    assert_eq!(events.len(), 3);
+    assert_eq!(manager.servers(), [first]);
+    assert_eq!(
+        tool_names(&manager.tools()),
+        BTreeSet::from(["peer_ping".to_owned()])
+    );
+    assert_eq!(manager.prompts().len(), 1);
+    assert_eq!(
+        find_tool(&manager.tools(), "peer_ping")
+            .execute(json!({}), &ctx)
+            .await
+            .unwrap()
+            .content,
+        "pong"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_notification_targets_the_connected_client_even_for_duplicate_display_names() {
+    let (manager, first) =
+        connected_manager(stdio_config("peer", "live", None), SMALL_TIMEOUT).await;
+    let second = manager
+        .connect(&stdio_config("peer", "live", None))
+        .await
+        .unwrap();
+    let mut changes = manager.subscribe_changes();
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allowing_context(&temp);
+    let ping = find_tool(&manager.tools(), "peer_2_ping");
+    ping.execute(json!({}), &ctx).await.unwrap();
+    wait_for_catalog_change(&mut changes, "duplicate-name refresh", |change| {
+        change.kind == McpCatalogChangeKind::Resources
+    })
+    .await;
+    let servers = manager.servers();
+    assert_eq!(
+        servers
+            .iter()
+            .find(|server| server.namespace == first.namespace),
+        Some(&first)
+    );
+    let refreshed = servers
+        .iter()
+        .find(|server| server.namespace == second.namespace)
+        .unwrap();
+    assert_eq!(
+        (
+            refreshed.tool_count,
+            refreshed.prompt_count,
+            refreshed.resource_count
+        ),
+        (2, 2, 2)
+    );
+    let names = tool_names(&manager.tools());
+    assert!(names.contains("peer_2_pong") && !names.contains("peer_pong"));
+    manager.shutdown().await;
 }

@@ -13,6 +13,8 @@ fn picker_stdio_peer() {
         return;
     }
     let mut stdout = std::io::stdout().lock();
+    let action = std::env::var("TRUONGCODE_MCP_PICKER_CHANGE").unwrap_or_default();
+    let mut changed = false;
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -23,6 +25,13 @@ fn picker_stdio_peer() {
                 "protocolVersion":"2025-06-18", "capabilities":{"tools":{},"prompts":{},"resources":{}},
                 "serverInfo":{"name":"demo","version":"1"},"instructions":"Picker instruction"
             }),
+            Some("tools/list") if changed => json!({"tools":[
+                {"name":"replacement","description":"Replacement","inputSchema":{"type":"object"}},
+                {"name":"other","description":"Other","inputSchema":{"type":"object"}}
+            ]}),
+            Some("prompts/get") => {
+                json!({"messages":[{"role":"user","content":{"type":"text","text":"Review"}}]})
+            }
             Some("tools/list") => {
                 json!({"tools":[{"name":"ping","description":"A ping tool","inputSchema":{"type":"object"}}]})
             }
@@ -38,6 +47,21 @@ fn picker_stdio_peer() {
         )
         .unwrap();
         stdout.flush().unwrap();
+        if msg["method"] == "prompts/get" && !changed {
+            if action == "exit" {
+                break;
+            }
+            if action == "refresh" {
+                changed = true;
+                writeln!(
+                    stdout,
+                    "{}",
+                    json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})
+                )
+                .unwrap();
+                stdout.flush().unwrap();
+            }
+        }
     }
     std::process::exit(0);
 }
@@ -228,4 +252,75 @@ async fn mcp_picker_hides_raw_failures_and_ignores_ambiguous_names() {
     assert!(view.contains("Connection failed") && !view.contains(PRIVATE));
     assert!(host.runtime.mcp.servers().is_empty());
     assert!(provider.turn_requests().is_empty());
+}
+
+async fn change_picker_peer(host: &mut Host) {
+    host.runtime
+        .mcp
+        .get_prompt("demo", "review", &Default::default())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), host.mcp_changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mcp_process_exit_expires_visible_confirmation_and_disappears_from_default_turn() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(
+        &(entry("demo", true) + "TRUONGCODE_MCP_PICKER_CHANGE = 'exit'\n" + &entry("peer", true)),
+    );
+    let mut host = test_host(&fixture).await;
+    submit_draft(&mut host, "/mcps demo").await;
+    assert!(draw(&mut host).contains("Connected"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    draw(&mut host);
+    let stale = menu(&host).ticket.unwrap();
+    change_picker_peer(&mut host).await;
+    assert!(host.sync_mcp_picker());
+    assert!(draw(&mut host).contains("Disconnected"));
+    assert_eq!(menu(&host).query, "demo");
+    assert_eq!(menu(&host).selection().unwrap().name, "demo");
+    assert!(menu(&host).ticket.is_none());
+    host.execute_effect(Effect::ToggleMcp(stale)).await;
+    assert_eq!(host.runtime.mcp.connected_servers(), ["peer"]);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    submit_draft(&mut host, "Inspect").await;
+    next_turn(&mut host).await;
+    let request = request_json(&provider.turn_requests()[0]);
+    assert!(!tool_names(&request).contains(&"demo_ping".to_owned()));
+    assert!(tool_names(&request).contains(&"peer_ping".to_owned()));
+    assert!(!system_text(&request).contains("## MCP server: demo"));
+    assert!(system_text(&request).contains("## MCP server: peer"));
+    assert!(!host.mcp_runner_stale());
+    host.runtime.mcp.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_tool_change_updates_next_turn_even_if_input_precedes_picker_refresh() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture
+        .write_global_config(&(entry("demo", true) + "TRUONGCODE_MCP_PICKER_CHANGE = 'refresh'\n"));
+    let mut host = test_host(&fixture).await;
+    assert!(!host.mcp_runner_stale());
+    let old_runner = host.runner.clone();
+    change_picker_peer(&mut host).await;
+    assert!(host.mcp_runner_stale());
+    submit_draft(&mut host, "Inspect the new tools").await;
+    next_turn(&mut host).await;
+    let request = request_json(&provider.turn_requests()[0]);
+    let names = tool_names(&request);
+    assert!(!names.contains(&"demo_ping".to_owned()));
+    assert!(names.contains(&"demo_replacement".to_owned()));
+    assert!(names.contains(&"demo_other".to_owned()));
+    assert!(system_text(&request).contains("## MCP server: demo"));
+    assert!(!host.mcp_runner_stale());
+    assert!(!old_runner.is_cancelled());
+    host.runtime.mcp.shutdown().await;
+    provider.shutdown();
 }

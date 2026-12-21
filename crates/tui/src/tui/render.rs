@@ -41,6 +41,7 @@ use crate::tui::sessions::{
     format_session_age, session_display_title, session_subtree_ids, SessionAction,
     SessionTitleEditor,
 };
+use crate::tui::state::scrollbar::{Track, THUMB};
 use crate::tui::state::{
     AppState, NoticeKind, Overlay, PermissionModal, PermissionViewport, QuestionModal, SecretModal,
     ToolCard, ToolStatus, TranscriptEntry, UserShell, MAX_COMPOSER_ROWS,
@@ -81,6 +82,9 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    if !state.accepts_scrollbar() {
+        state.scrollbar_input = None;
+    }
     if let Some(layout) = super::debug::draw(frame, state) {
         if let Overlay::Debug(view) = &mut state.overlay {
             view.rendered(layout);
@@ -269,6 +273,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
             && state.pending_secret.is_none();
     }
     let (viewport, permission) = draw_frame(frame, state);
+    state.bind_scrollbar(viewport.as_ref().and_then(|view| view.track));
     state.permission_view = permission;
     if let Some(viewport) = viewport {
         state.viewport_rows = viewport.height;
@@ -280,6 +285,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
 }
 
 struct Viewport {
+    track: Option<Track>,
     height: usize,
     offset: usize,
     entry: Option<usize>,
@@ -653,11 +659,11 @@ fn render_transcript(
         Paragraph::new(Text::from(visible)).style(theme.base()),
         content,
     );
-    if scrollbar && total > height {
+    let track = if scrollbar && total > height {
         let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
             .end_symbol(None)
-            .thumb_symbol("┃")
+            .thumb_symbol(THUMB)
             .thumb_style(Style::new().fg(theme.accent))
             .track_symbol(Some("│"))
             .track_style(theme.border_style());
@@ -665,11 +671,19 @@ fn render_transcript(
             .position(top)
             .viewport_content_length(height);
         frame.render_stateful_widget(bar, area, &mut scroll);
-    }
+        if state.accepts_scrollbar() {
+            Track::painted(frame.buffer_mut(), area, total)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // Clamp the stored offset at the first visible line so reversing
     // direction immediately scrolls even after holding PageUp.
     let entry = starts.partition_point(|&start| start <= top).checked_sub(1);
     Some(Viewport {
+        track,
         height,
         offset: total.saturating_sub(height.saturating_add(top)),
         entry,

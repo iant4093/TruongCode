@@ -7,6 +7,7 @@ import { hideContextMenu } from '../components/ContextMenu';
 import type { AgentEvent } from '../contract';
 import { draftStorageKey, saveDrafts } from '../lib/drafts';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { saveCollapsedGroups, SIDEBAR_COLLAPSED_STORAGE_KEY } from '../lib/sidebarCollapse';
 import { saveSidebarWidth, SIDEBAR_WIDTH_STORAGE_KEY } from '../lib/sidebarLayout';
 import { MESSAGE_ID, NOW, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
@@ -79,10 +80,10 @@ afterEach(() => {
   localStorage.clear();
 });
 
-async function mount(layout = 'side', busy = false) {
+async function mount(layout = 'side', busy = false, running: string[] = busy ? [SESSION_ID] : []) {
   const display = (index: number) => snapshot({
-    session: chats[index]!, sessions: chats, busy, running_session_id: busy ? SESSION_ID : null,
-    running_session_ids: busy ? [SESSION_ID] : [],
+    session: chats[index]!, sessions: chats, busy, running_session_id: running[0] ?? null,
+    running_session_ids: [...running],
     messages: [userMessage(MESSAGE_ID, 'Keep this thread', NOW, chats[index]!.id)],
   });
   localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
@@ -269,5 +270,61 @@ it('returns from the already selected chat without a reload or layout change', a
   expect(preview()).toBeNull();
   expect(trigger().getAttribute('aria-expanded')).toBe('false');
   expect(composer().value).toBe('Keep this draft');
+  noSideEffects();
+});
+
+const show = () => element<HTMLButtonElement>('[aria-label="Show sidebar"]');
+const marks = () => document.querySelectorAll<HTMLElement>('[data-sidebar-activity]');
+const hasActivity = (mark: 'unread' | 'failed') => {
+  expect(marks()).toHaveLength(1);
+  expect(marks()[0]?.dataset.sidebarActivity).toBe(mark);
+  expect(marks()[0]?.getAttribute('aria-hidden')).toBe('true');
+  expect(show().getAttribute('aria-description')).toBe(mark === 'unread' ? 'Unread chat' : 'Unread chat with a failed turn');
+  expect(show().outerHTML).not.toMatch(/Alpha|Beta|Keep this|11111111|22222222|work\/demo/);
+};
+
+it('keeps one generic unread signal on the collapsed toggle and clears it on opening the chat', async () => {
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ unread: [SESSION_ID, SESSION_ID_2] }));
+  await mount();
+  hasActivity('unread');
+  const shortcut = show().getAttribute('aria-keyshortcuts');
+  expect(shortcut).toBeTruthy();
+  await click(trigger());
+  expect(marks()).toHaveLength(0);
+  expect(show().getAttribute('aria-description')).toBeNull();
+  await escape();
+  hasActivity('unread');
+  expect(show().getAttribute('aria-keyshortcuts')).toBe(shortcut);
+  noSideEffects();
+  await click(trigger());
+  await click(row(SESSION_ID_2));
+  expect(marks()).toHaveLength(0);
+  expect(show().getAttribute('aria-description')).toBeNull();
+});
+
+it('reports a verified background failure without persisting details or consuming the show action', async () => {
+  const running = [SESSION_ID_2];
+  await mount('side', false, running);
+  expect(marks()).toHaveLength(0);
+  running.pop();
+  await act(async () => host.receive!({ payload: {
+    type: 'turn_finished', session_id: SESSION_ID_2, reason: 'error', steps: 1,
+  } }));
+  hasActivity('failed');
+  expect(localStorage.getItem(SESSION_STATE_STORAGE_KEY)).not.toContain('failed');
+  await click(show());
+  expect(marks()).toHaveLength(0);
+  expect(element('.sidebar-resizer')).toBeTruthy();
+  expect(composer().value).toBe('Keep this draft');
+  noSideEffects();
+});
+
+it.each(['muted', 'archived', 'hidden'])('does not expose %s unread chats on the rail', async (flag) => {
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({
+    unread: [SESSION_ID, SESSION_ID_2], [flag]: [SESSION_ID_2],
+  }));
+  await mount();
+  expect(marks()).toHaveLength(0);
+  expect(show().getAttribute('aria-description')).toBeNull();
   noSideEffects();
 });

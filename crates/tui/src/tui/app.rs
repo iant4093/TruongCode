@@ -201,6 +201,8 @@ pub(crate) struct Host {
     session_id: Uuid,
     state: AppState,
     events: broadcast::Receiver<AgentEvent>,
+    mcp_changes: broadcast::Receiver<opencode_integrations::mcp::McpCatalogChange>,
+    runner_mcp_generation: u64,
     bg_tx: mpsc::UnboundedSender<Background>,
     bg_rx: mpsc::UnboundedReceiver<Background>,
     active_preview: Option<Uuid>,
@@ -430,6 +432,8 @@ impl Host {
         let secret_store = EnvSecretStore::from_paths(&runtime.loaded.paths);
         runtime.attach_request_secret_tool(Arc::clone(&secrets), secret_store.clone());
         let events = runtime.events.subscribe();
+        let mcp_changes = runtime.mcp.subscribe_changes();
+        let runner_mcp_generation = runtime.mcp.tool_generation();
         let (session, messages) = if let Some(session) = existing {
             let messages = load_replay(&runtime.repository, &session, options.mini_replay)
                 .map_err(crate::runtime::RuntimeError::from)?;
@@ -522,6 +526,8 @@ impl Host {
             session_id: session.id,
             state,
             events,
+            mcp_changes,
+            runner_mcp_generation,
             bg_tx,
             bg_rx,
             active_preview: None,
@@ -738,7 +744,9 @@ impl Host {
                 } else {
                     false
                 };
-                if !native {
+                if native {
+                    self.state.scrollbar_input = None;
+                } else {
                     if mouse_capture != self.state.view.mouse_capture {
                         if super::terminal::set_mouse_capture(
                             terminal.backend_mut(),
@@ -766,11 +774,18 @@ impl Host {
                 maybe_input = input.next() => {
                     match maybe_input {
                         Some(Ok(event)) => {
+                            if !mouse_capture && matches!(event, Event::Mouse(_)) {
+                                self.state.scrollbar_input = None;
+                                continue;
+                            }
                             if mini.as_mut().is_some_and(|surface| surface.toggle(&mut self.state, &event)) {
+                                self.state.scrollbar_input = None;
                                 dirty = true;
                                 continue;
                             }
-                            self.handle_terminal_event(event).await;
+                            if !self.handle_terminal_event(event).await {
+                                continue;
+                            }
                             if let Some(action) = self.terminal_action.take() {
                                 // Keep Crossterm's poller away from the editor and
                                 // the parent shell while they own the input stream.
@@ -801,6 +816,11 @@ impl Host {
                     }
                     self.drain_events();
                     dirty = true;
+                }
+                change = self.mcp_changes.recv() => {
+                    if !matches!(change, Err(broadcast::error::RecvError::Closed)) {
+                        dirty |= self.sync_mcp_picker();
+                    }
                 }
                 maybe_question = self.question_rx.recv() => {
                     // T101: ask-user form lifecycle (asked / resolved). Placed
@@ -845,9 +865,16 @@ impl Host {
         Ok(self.state.last_exit_code)
     }
 
-    async fn handle_terminal_event(&mut self, event: Event) {
+    // The event loop can skip transcript layout for hover, release and
+    // repeated drag reports that leave the viewport unchanged.
+    async fn handle_terminal_event(&mut self, event: Event) -> bool {
+        use crossterm::event::MouseEventKind;
+        if !matches!(event, Event::Mouse(_)) {
+            self.state.scrollbar_input = None;
+        }
+        let clipboard = self.active_clipboard.is_some();
         if self.interrupt_clipboard(&event) {
-            return;
+            return true;
         }
         match event {
             Event::Key(key) => {
@@ -891,7 +918,28 @@ impl Host {
                 );
             }
             Event::Paste(text) => self.state.handle_paste(&zeroize::Zeroizing::new(text)),
-            Event::Mouse(mouse) if self.state.view.mouse_capture => {
+            Event::Mouse(mouse) => {
+                if !self.state.view.mouse_capture {
+                    self.state.scrollbar_input = None;
+                    return false;
+                }
+                if self.state.overlay.is_none()
+                    && !matches!(
+                        mouse.kind,
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    )
+                {
+                    if clipboard
+                        || self.quitting
+                        || self.terminal_action.is_some()
+                        || self.state.session_id != Some(self.session_id)
+                        || self.state.workspace_root != self.runtime.workspace_root
+                    {
+                        self.state.scrollbar_input = None;
+                        return clipboard && self.active_clipboard.is_none();
+                    }
+                    return self.state.scrollbar_pointer(mouse);
+                }
                 self.state.handle_mouse(mouse.kind);
                 self.start_preview();
             }
@@ -910,6 +958,7 @@ impl Host {
         self.sync_file_search();
         self.sync_workers();
         self.sync_jobs();
+        true
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
@@ -1573,7 +1622,9 @@ impl Host {
         self.turn_children.clear();
         // A cancelled runner has a spent cancellation token; rebuild it before
         // starting the next turn so it can actually run.
-        if source != TurnSource::ConfirmedFast && self.runner.is_cancelled() {
+        if source != TurnSource::ConfirmedFast
+            && (self.runner.is_cancelled() || self.mcp_runner_stale())
+        {
             self.rebuild_runner();
         }
         // T58: accepting a new turn invalidates any pending redo (OpenCode
@@ -1616,7 +1667,7 @@ impl Host {
             return;
         }
         self.turn_children.clear();
-        if self.runner.is_cancelled() {
+        if self.runner.is_cancelled() || self.mcp_runner_stale() {
             self.rebuild_runner();
         }
         self.job_seq = self.job_seq.wrapping_add(1);
@@ -1670,7 +1721,7 @@ impl Host {
             );
         }
         self.turn_children.clear();
-        if self.runner.is_cancelled() {
+        if self.runner.is_cancelled() || self.mcp_runner_stale() {
             self.rebuild_runner();
         }
         self.runtime
@@ -2231,6 +2282,7 @@ impl Host {
         let old_runtime = std::mem::replace(&mut self.runtime, new_runtime);
         self.options = options;
         self.events = new_events;
+        self.mcp_changes = self.runtime.mcp.subscribe_changes();
         self.state.reset_diagnostics();
         self.state.usage.catalog(&self.runtime.loaded.catalog);
         self.state.catalog_models = self
@@ -2249,6 +2301,7 @@ impl Host {
     /// Rebuild the runner for the current session (fresh cancellation token,
     /// same live mode). Used after cancellation/errors and after a model switch.
     fn rebuild_runner(&mut self) {
+        let generation = self.runtime.mcp.tool_generation();
         match self.runtime.repository.get_session(self.session_id) {
             Ok(Some(session)) => {
                 let runner = self
@@ -2258,6 +2311,7 @@ impl Host {
                     runner.set_mode(self.state.mode);
                 }
                 self.runner = runner;
+                self.runner_mcp_generation = generation;
             }
             Ok(None) => self.state.push_notice(
                 NoticeKind::Error,
@@ -3249,6 +3303,7 @@ mod tests {
     mod palette;
     mod queue;
     mod recall;
+    mod scrollbar;
     mod stats;
     mod tabs;
     mod usage;

@@ -197,7 +197,7 @@ impl Setting {
                 Verbosity::Medium => "Show tools and group related reads.",
                 Verbosity::High => "Show individual calls and full summaries.",
             },
-            Self::Scrollbar => "Show your position along the right edge.",
+            Self::Scrollbar => "With mouse capture on, click to page or drag the thumb.",
             Self::Exploration => "Group adjacent reads and searches at low or medium detail.",
             Self::Summaries => "Auto follows verbosity. This does not compact the chat.",
             Self::Thinking => "Low verbosity summarizes thoughts even when shown.",

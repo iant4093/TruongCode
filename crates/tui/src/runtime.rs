@@ -950,12 +950,14 @@ impl Runtime {
         } else {
             mcp.connect_all(&enabled_servers).await
         };
-        let mut mcp_managed_tool_names: BTreeSet<String> = mcp
-            .tools()
+        // Keep the list and its exclusion set on the same snapshot even
+        // when a server replaces its tools during startup.
+        let initial_mcp_tools = mcp.tools();
+        let mut mcp_managed_tool_names: BTreeSet<String> = initial_mcp_tools
             .iter()
             .map(|tool| tool.name().to_owned())
             .collect();
-        tools.extend(mcp.tools());
+        tools.extend(initial_mcp_tools);
         // T57: read-only MCP resource tools exist only when at least one server
         // connected, so a workspace without MCP keeps the exact built-in tool
         // list. They are read-only, so Plan/Explore keep them.
@@ -1038,9 +1040,8 @@ impl Runtime {
         render_instructions_section(&self.mcp.instructions())
     }
 
-    /// Settle an explicit idle connection change. Default-model turns reuse
-    /// the composed prompt, so refresh that snapshot alongside the live tools.
-    /// Custom primaries, command overrides and children compose on demand.
+    /// Keep the public startup snapshot current after an explicit idle
+    /// connection change. New turns use live server instructions.
     pub(crate) fn update_mcp_connection(&mut self, outcome: McpServerOutcome) {
         self.mcp_outcomes.retain(|old| old.name() != outcome.name());
         self.mcp_outcomes.push(outcome);
@@ -1598,7 +1599,8 @@ impl Runtime {
                 // Build prompt composition (skills, background shells, MCP and
                 // AGENTS.md) but optimizes the base prompt for the effective
                 // model; the session runtime model is unchanged.
-                let system_prompt = if model.id == self.model.id {
+                let system_prompt = if model.id == self.model.id && self.mcp.tool_generation() == 0
+                {
                     self.system_prompt.clone()
                 } else {
                     self.main_system_prompt_for_model(mcp_section.as_deref(), &model.id)
@@ -1723,9 +1725,9 @@ impl Runtime {
     /// T98: compose the main-chat system prompt for an arbitrary effective
     /// model id: model-optimized base prompt + model addenda → skills listing →
     /// background-shell guidance → MCP instructions section → layered
-    /// `AGENTS.md` instructions (project instructions always last). Used for a
-    /// Build turn whose command `model:` override differs from the runtime's
-    /// selected model; the runtime-model path keeps [`Runtime::system_prompt`].
+    /// `AGENTS.md` instructions (project instructions always last). Used for
+    /// command model overrides and any runtime with MCP connection history.
+    /// A lost server must leave the next prompt as well as the tool list.
     fn main_system_prompt_for_model(&self, mcp_section: Option<&str>, model_id: &str) -> String {
         let with_mcp = self.main_prompt_before_instructions(mcp_section, model_id);
         compose_system_prompt(&with_mcp, &self.loaded.instructions.text)

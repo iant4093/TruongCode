@@ -14,6 +14,7 @@ impl Host {
     fn fast_scope(&self, session: Uuid) -> Result<FastScope, &'static str> {
         let chat = self.check_workspace_owner(session).map_err(|_| STALE)?;
         if self.runner.is_cancelled()
+            || self.mcp_runner_stale()
             || self.state.active_agent != self.active_agent
             || self.state.model_id != self.runtime.model.id
             || chat.model_id != self.runtime.model.id
@@ -80,7 +81,9 @@ impl Host {
     }
 
     pub(super) fn review_fast(&mut self, session: Uuid, slash: bool) {
-        if self.runner.is_cancelled() && self.check_workspace_owner(session).is_ok() {
+        if (self.runner.is_cancelled() || self.mcp_runner_stale())
+            && self.check_workspace_owner(session).is_ok()
+        {
             self.rebuild_runner();
         }
         let scope = match self.fast_scope(session) {

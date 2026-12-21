@@ -5,8 +5,9 @@
 // followed by Today / Older recents (title + muted project inline; the
 // relative time stays in the tooltip). Search submits to the Search view.
 import { useMemo, useState } from 'react';
-import type { FormEvent } from 'react';
-import { FileUp, Folder, FolderOpen, Plus, Search } from 'lucide-react';
+import { FileUp, Folder, FolderOpen, Plus } from 'lucide-react';
+import type { HomeBoard } from '../lib/homeQuick';
+import { HomeSearch } from './HomeSearch';
 import type { HomeOverview, HomeSession, ProjectDto } from '../contract';
 import { groupSessionRecents } from '../lib/home';
 import { projectActivityLabel, type HomeProjectActivity } from '../lib/homeUnread';
@@ -39,6 +40,8 @@ export function HomeView({
   onOpenSession,
   onBackground,
   onSearch,
+  quickBoard,
+  onPickTitle,
   onRetry,
   pinnedIds = [],
   archivedIds = [],
@@ -70,6 +73,8 @@ export function HomeView({
   onBackground?: BackgroundOpen;
   /** Open the dedicated Search sessions view with this query. */
   onSearch: (query: string) => void;
+  quickBoard?: HomeBoard;
+  onPickTitle?: (row: HomeSession) => void;
   onRetry: () => void;
   /** T58: pick a session JSON export and import it as a new thread. */
   onImportSession: () => void;
@@ -132,11 +137,6 @@ export function HomeView({
   const resultKeys = useResultKeys();
   const hasResults = groups.some(({ sessions }) => sessions.some((row) => row.id !== pendingSessionId));
   const initialLoading = loading && overview === null;
-
-  function submitSearch(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    onSearch(query);
-  }
 
   return (
     <div className="content-viewport home-viewport">
@@ -252,40 +252,19 @@ export function HomeView({
 
             <section className="home-recents" aria-labelledby="home-recents-title" {...resultKeys}>
               <div className="home-recents-head">
-                <form className="home-search" role="search" onSubmit={submitSearch}>
-                  <Search size={15} className="home-search-icon" aria-hidden="true" />
-                  <input
-                    type="search"
-                    className="home-search-input"
-                    data-result-input=""
-                    aria-keyshortcuts={hasResults ? 'ArrowDown' : undefined}
-                    aria-description={hasResults ? 'Press Down Arrow to focus recent sessions.' : undefined}
-                    placeholder="Search sessions"
-                    aria-label="Search sessions"
-                    value={query}
-                    onChange={(event) => setQuery(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Escape' && query.length > 0) {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        setQuery('');
-                      }
-                    }}
-                    autoComplete="off"
-                    spellCheck={false}
-                    enterKeyHint="search"
-                  />
-                  {query.length > 0 && (
-                    <button
-                      type="button"
-                      className="home-search-submit"
-                      onClick={() => onSearch(query)}
-                      title="Search all sessions"
-                    >
-                      Search
-                    </button>
-                  )}
-                </form>
+                <HomeSearch
+                  query={query}
+                  onQuery={setQuery}
+                  onSearch={onSearch}
+                  onPick={onPickTitle}
+                  onBackground={onBackground}
+                  overview={overview}
+                  board={!loading && !error && !projectDisabled && !pendingSessionId ? quickBoard : undefined}
+                  sessions={sessions}
+                  pinnedIds={pinnedIds}
+                  labels={projectLabels}
+                  hasResults={hasResults}
+                />
                 <button
                   type="button"
                   className="home-new"

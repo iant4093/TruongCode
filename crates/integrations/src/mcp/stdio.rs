@@ -79,6 +79,17 @@ impl StdioShared {
         }
     }
 
+    /// The manager owns the other end of the notification channel. Losing
+    /// either pipe retires this exact connection even while no tool is active.
+    fn lost(&self, message: &str) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.fail_pending(message);
+        self.notification_handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
     /// Serialize one JSON-RPC message as a single line and write it to the child's stdin.
     async fn write_value(&self, value: &Value) -> Result<(), McpError> {
         let mut line = serde_json::to_string(value).map_err(|error| {
@@ -86,18 +97,23 @@ impl StdioShared {
         })?;
         line.push('\n');
         let mut guard = self.stdin.lock().await;
+        // A request can race with EOF between its initial check and
+        // insertion into the pending map. Never wait for a lost reply.
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(self.transport_closed("transport is closed"));
+        }
         let Some(stdin) = guard.as_mut() else {
             return Err(self.transport_closed("stdin is closed"));
         };
         if let Err(error) = stdin.write_all(line.as_bytes()).await {
-            self.closed.store(true, Ordering::SeqCst);
+            self.lost("server stdin is unavailable");
             return Err(McpError::Io(format!(
                 "failed to write to MCP server `{}`: {error}",
                 self.server
             )));
         }
         if let Err(error) = stdin.flush().await {
-            self.closed.store(true, Ordering::SeqCst);
+            self.lost("server stdin is unavailable");
             return Err(McpError::Io(format!(
                 "failed to flush MCP server `{}` stdin: {error}",
                 self.server
@@ -258,13 +274,11 @@ impl StdioTransport {
                         }
                     }
                     Ok(None) => {
-                        reader_shared.closed.store(true, Ordering::SeqCst);
-                        reader_shared.fail_pending("server closed stdout");
+                        reader_shared.lost("server closed stdout");
                         break;
                     }
                     Err(error) => {
-                        reader_shared.closed.store(true, Ordering::SeqCst);
-                        reader_shared.fail_pending(&format!("failed to read stdout: {error}"));
+                        reader_shared.lost(&format!("failed to read stdout: {error}"));
                         break;
                     }
                 }
@@ -400,11 +414,14 @@ impl RpcTransport for StdioTransport {
     }
 
     fn set_notification_handler(&self, handler: Option<NotificationHandler>) {
-        *self
+        let mut slot = self
             .shared
             .notification_handler
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = handler;
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.shared.closed.load(Ordering::SeqCst) {
+            *slot = handler;
+        }
     }
 
     async fn close(&self) {

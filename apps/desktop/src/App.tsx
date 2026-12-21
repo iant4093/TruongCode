@@ -317,7 +317,9 @@ import { SearchView } from './components/SearchView';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
 import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
 import { TabSnoozeDialog, returnTime, type SnoozeChoice } from './components/TabMenu';
-import { retainTabFailures, tabFailure, waitingTabs, type TabFailure, type WaitingOwners } from './lib/tabActivity';
+import {
+  retainTabFailures, sidebarActivity, sidebarUnreadMarks, tabFailure, waitingTabs, type TabFailure, type WaitingOwners,
+} from './lib/tabActivity';
 import {
   backgroundOwner, backgroundPlan, unavailableBackground, verifyBackground, type BackgroundTab,
 } from './lib/tabBackground';
@@ -8870,7 +8872,8 @@ export function App() {
         s.composerOwner === before.composerOwner && s.preferences.activeTabId === before.preferences.activeTabId &&
         s.preferences.interfaceLayout === before.preferences.interfaceLayout &&
         !s.sessionMenu && !s.tabSectionDialog && !sectionActionBlocked(s) &&
-        !document.hidden && anchor.isConnected && anchor.matches('button.session-result-row:enabled');
+        !document.hidden && anchor.isConnected &&
+        anchor.matches('button.session-result-row:enabled, button.home-quick-row:enabled');
     }
     if (!ready(before) || backgroundLookups.current.has(anchor)) return;
     const intent = backgroundPlan(before, row);
@@ -8920,6 +8923,7 @@ export function App() {
       fromHistory?: boolean;
       restoredTab?: ClosedTab;
       backgroundTab?: BackgroundTab;
+      homeResult?: HomeSession;
     } = {},
   ) {
     const fromMention = options.fromMention === true;
@@ -8952,7 +8956,16 @@ export function App() {
       if (cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy) return;
     }
     const background = options.backgroundTab;
-    const expected = background ? backgroundOwner(cur, background) : restored && restoredOwner(cur, restored);
+    const quick = options.homeResult;
+    const expected = quick ? backgroundOwner(cur, quick)
+      : background ? backgroundOwner(cur, background) : restored && restoredOwner(cur, restored);
+    if (quick && (!expected || cur.view !== 'home' || !sameComposerOrigin(cur.board, origin) ||
+        cur.composerOwner !== originOwner || cur.overviewLoading || cur.overviewError ||
+        cur.overview?.workspace_path !== cur.board.workspacePath || !cur.overview.sessions.includes(quick) ||
+        quick.id !== sessionId || previousHidden.current.includes(sessionId) || sectionActionBlocked(cur))) {
+      pushToast('info', 'The recent chats changed. Try again.');
+      return;
+    }
     if (background && (!expected || cur.composerOwner !== originOwner || background.id !== sessionId ||
         !cur.backgroundTabs.includes(background))) return;
     if (restored && (!expected || cur.composerOwner !== originOwner || restored.sessionId !== sessionId ||
@@ -8979,7 +8992,7 @@ export function App() {
       const snapshot = await openSessionAnywhere(sessionId, expected && {
         expectedWorkspace: expected.workspace, expectedCreatedAt: expected.createdAt,
       });
-      if (background && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) {
+      if ((background || quick) && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) {
         throw new Error('This chat has moved or changed.');
       }
       if (restored && expected) {
@@ -15067,6 +15080,13 @@ export function App() {
     };
   }, [state.sessionUi, state.composerOwner, state.preferences.interfaceLayout, board.workspacePath, board.activeSession, board.sessions,
     state.overview?.sessions, state.pendingDelete, sectionsBlocked, state.tabSelection, waitingByTab, state.tabFailures]);
+  const railMarks = useMemo(() => {
+    if (state.preferences.interfaceLayout !== 'side' || state.preferences.sidebarVisible ||
+        state.phase !== 'ready' || state.setupReconfigure || !state.sessionUi.unread.length) return;
+    return sidebarUnreadMarks(state);
+  }, [state.preferences.interfaceLayout, state.preferences.sidebarVisible, state.preferences.openTabs,
+    state.phase, state.setupReconfigure, state.sessionUi, state.tabFailures, state.backgroundTabs,
+    state.pendingDelete, state.overview, board.workspacePath, board.sessions, board.activeSession]);
   const tabViews: SessionPreviewTab[] = state.preferences.openTabs.map((tab) => {
     const active = tab.id === state.preferences.activeTabId;
     const muted = state.sessionUi.muted.includes(tab.sessionId);
@@ -17073,6 +17093,8 @@ export function App() {
       onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
       onBackground={openBackgroundTab}
       onSearch={handleOpenSearch}
+      quickBoard={board}
+      onPickTitle={(row) => void handleOpenSession(row.id, { homeResult: row })}
       onRetry={() => void refreshHomeOverview(true)}
       pinnedIds={state.sessionUi.pinned}
       archivedIds={state.sessionUi.archived}
@@ -17231,6 +17253,7 @@ export function App() {
         {showRail && (
           <SidebarRail
             peek={sidebarPeek}
+            activity={sidebarActivity(railMarks, tabViews, board.activeSessionId)}
             onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}
             ariaShortcuts={shortcutAriaMap}

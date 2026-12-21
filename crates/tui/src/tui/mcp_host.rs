@@ -13,6 +13,47 @@ fn count(n: usize, noun: &str) -> String {
 }
 
 impl Host {
+    pub(super) fn mcp_runner_stale(&self) -> bool {
+        self.runner_mcp_generation != self.runtime.mcp.tool_generation()
+    }
+
+    /// Refresh only a visible picker. Running turns own their original
+    /// runner until they finish. A changed row invalidates its confirmation.
+    pub(super) fn sync_mcp_picker(&mut self) -> bool {
+        // One connection loss invalidates several catalogs. A bounded drain
+        // keeps bursts from competing with input. Lag also requests a refresh.
+        for _ in 0..64 {
+            if self.mcp_changes.try_recv().is_err() {
+                break;
+            }
+        }
+        let Overlay::Mcp(menu) = &self.state.overlay else {
+            return false;
+        };
+        if menu.working || menu.session != self.session_id {
+            return false;
+        }
+        let mut next = self.mcp_picker(menu.session, &menu.query);
+        if menu.rows == next.rows {
+            return false;
+        }
+        if let Some(row) = menu.selection() {
+            if let Some(index) = next
+                .matches
+                .iter()
+                .position(|&i| next.rows[i].name == row.name)
+            {
+                next.selected = index;
+                if next.selection() == Some(row) {
+                    next.ticket = menu.ticket;
+                    next.visible = menu.visible;
+                }
+            }
+        }
+        self.state.overlay = Overlay::Mcp(Box::new(next));
+        true
+    }
+
     fn mcp_picker(&self, session: Uuid, query: &str) -> Picker {
         let config = &self.runtime.loaded.config.mcp_servers;
         let servers = self.runtime.mcp.servers();
