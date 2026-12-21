@@ -5201,6 +5201,64 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   color: var(--text-primary);
 }
 
+.quick-switch-tabs {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.quick-switch-tabs button {
+  flex: none;
+  border: 0;
+  border-radius: 6px;
+  padding: 5px 9px;
+  color: var(--text-secondary);
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.quick-switch-tabs button:hover,
+.palette-panel[data-quick-scope="quick"] .palette-command-row:not(.is-disabled):hover,
+.palette-panel[data-quick-scope="archived"] .palette-session-row:hover {
+  background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+}
+
+.quick-switch-tabs button[aria-selected="true"] {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--text-primary) 12%, transparent);
+  font-weight: 550;
+}
+
+.quick-switch-tabs button:focus-visible {
+  outline: 1px solid var(--text-secondary);
+}
+
+.palette-results {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+@media (max-width: 560px) {
+  .quick-switch-tabs {
+    gap: 1px;
+    padding: 5px;
+  }
+  .quick-switch-tabs button {
+    font-size: 11px;
+    padding-inline: 6px;
+  }
+  .palette-panel[data-quick-scope] .palette-footer-brand {
+    display: none;
+  }
+}
+
 .palette-list {
   flex: 1 1 auto;
   min-height: 0;
@@ -17313,6 +17371,66 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   overflow: auto;
 }
 
+.review-diff-view[data-review-layout="split"] .diff-lines,
+.review-column-labels {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 1px;
+  background-image: linear-gradient(to right, transparent calc(50% - .5px),
+    var(--border-subtle) calc(50% - .5px), var(--border-subtle) calc(50% + .5px), transparent calc(50% + .5px));
+}
+
+.review-column-labels,
+.review-layout-note {
+  color: var(--text-secondary);
+  font-size: 11px;
+  border-bottom: 1px solid var(--border-subtle);
+  user-select: none;
+}
+
+.review-column-labels span,
+.review-layout-note {
+  padding: 6px 12px;
+}
+
+.review-diff-view[data-review-layout="split"] .diff-line {
+  min-width: 0;
+  width: 100%;
+}
+
+.review-diff-view[data-review-layout="split"] .diff-text {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.review-diff-view[data-review-layout="split"] .diff-ln {
+  width: auto;
+  min-width: 5ch;
+}
+
+.review-diff-view[data-review-layout="split"] .diff-nonl {
+  padding-left: 26px;
+}
+
+.review-old-context {
+  padding-left: 26px;
+}
+
+.review-diff-view .diff-line[data-review-column="old"] [data-line-side="new"],
+.review-diff-view .diff-line[data-review-column="new"] [data-line-side="old"] {
+  display: none;
+}
+
+/* A drag can span both columns in DOM order. Mirror the side used for
+   copying and quoting rather than visually selecting unrelated code. */
+.review-diff-view[data-review-layout="split"][data-selecting="old"] [data-review-column="new"]::selection,
+.review-diff-view[data-review-layout="split"][data-selecting="old"] [data-review-column="new"] ::selection,
+.review-diff-view[data-review-layout="split"][data-selecting="new"] [data-review-column="old"]::selection,
+.review-diff-view[data-review-layout="split"][data-selecting="new"] [data-review-column="old"] ::selection {
+  background: transparent;
+}
+
 .review-diff-truncated {
   margin: 8px 10px 0;
   font-size: 11px;
@@ -18323,6 +18441,115 @@ html[data-resolved-scheme='light'] .settings-worktree-startup-output > pre {
   line-height: 1.4;
   pointer-events: none;
   user-select: none;
+}
+
+.composer-dictation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.composer-dictation .dictation-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: auto;
+  color: var(--text-primary);
+}
+
+.composer-dictation .dictation-elapsed {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.composer-dictation [role="alert"] {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.dictation-summary {
+  display: none;
+}
+
+.dictation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+@container workbench-shell (max-width: 380px) {
+  .dictation-summary { display: inline; }
+  .dictation-detail { display: none; }
+}
+
+.composer-dictation .button,
+.composer-dictation-undo {
+  min-height: 26px;
+  padding: 3px 7px;
+  font-size: 12px;
+}
+
+.composer-dictation-undo {
+  align-self: flex-start;
+}
+
+/* Reserve space for the microphone controls and toolbar in short windows.
+   The editor also sets an inline overflow rule for its ordinary 192px cap. */
+@media (max-height: 560px) {
+  .composer-card:has(.composer-plus) {
+    max-height: max(148px, calc(100dvh / var(--ui-zoom, 1) - 154px));
+  }
+
+  .composer-card:has(.composer-plus) > .composer-input {
+    min-height: 35px;
+    flex: 0 1 auto;
+    overflow-y: auto !important;
+  }
+
+  .composer-card > .composer-attachments,
+  .composer-card > .composer-quotes {
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+
+  .composer-card:has(.dictation-status):not(:has(.composer-stop)) > .composer-toolbar {
+    display: none;
+  }
+}
+
+@media (max-height: 460px) {
+  .composer-card > .composer-attachments {
+    flex: none;
+    flex-wrap: nowrap;
+    padding: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .composer-card .composer-attachment {
+    flex: none;
+    max-width: 100%;
+    padding: 2px 4px;
+    gap: 4px;
+  }
+
+  .composer-card .composer-attachment-size,
+  .composer-card .composer-attachment-note {
+    display: none;
+  }
+
+  .composer-attachment .composer-attachment-thumb,
+  .composer-attachment .composer-document-icon {
+    width: 20px;
+    height: 20px;
+  }
 }
 
 .composer-mcp-hint {
@@ -23196,6 +23423,15 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   row-gap: 4px;
 }
 
+/* Keep even the disabled source and action buttons visible at high zoom. */
+.review-toolbar .review-source-tabs,
+.review-toolbar-end,
+.review-toolbar-actions,
+.review-comment-composer-actions {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
 .review-toolbar .review-sources-note {
   margin-left: 0;
 }
@@ -23360,6 +23596,72 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
 
 @container workbench-shell (max-width: 540px) {
   .session-status {
+    display: none;
+  }
+}
+
+
+.session-panel-header .header-more {
+  display: none;
+}
+
+/* Narrow transcript columns cannot afford a second toolbar row. Keep the
+   session menu, context meter and terminal within reach. The shared menu
+   exposes the commands folded by each container query below. */
+@container workbench-shell (max-width: 920px) {
+  .session-panel-header:has(.header-more) {
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+
+  .session-panel-header:has(.header-more) .session-navigation {
+    margin-right: 0;
+  }
+
+  .session-panel-header:has(.header-more) .session-panel-crumb {
+    flex: 1 1 0;
+  }
+
+  .session-panel-controls:has(.header-more),
+  .session-header-actions-group {
+    flex-wrap: nowrap;
+    gap: 2px;
+  }
+
+  .session-panel-header .header-more {
+    display: inline-flex;
+  }
+
+  .session-panel-header .header-more[aria-expanded='true'] {
+    background: var(--surface-input);
+    color: var(--text-primary);
+  }
+
+  .header-more .topbar-action-dot {
+    top: 3px;
+    right: 3px;
+    background: var(--warn-text);
+  }
+
+  .session-panel-controls:has(.header-more) > :is(.badge, .session-status),
+  .session-header-actions-group > :is(.worker-picker-trigger, .artifact-trigger, .history-action-group, .topbar-action-sep) {
+    display: none;
+  }
+}
+
+@container workbench-shell (max-width: 475px) {
+  .session-panel-header:has(.header-more) {
+    padding-inline: 8px;
+    gap: 4px;
+  }
+
+  .session-panel-header:has(.header-more) .session-navigation {
+    display: none;
+  }
+}
+
+@container workbench-shell (max-width: 320px) {
+  .session-header-actions-group .dock-trigger-group {
     display: none;
   }
 }
@@ -25438,6 +25740,7 @@ html[data-resolved-scheme='light'] .browser-diag-error {
 }
 
 .review-diff-meta {
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
@@ -25450,6 +25753,8 @@ html[data-resolved-scheme='light'] .browser-diag-error {
 
 .review-diff-actions {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   align-items: center;
   gap: 1px;
   flex: none;
@@ -25461,6 +25766,46 @@ html[data-resolved-scheme='light'] .browser-diag-error {
   height: 23px;
   min-height: 23px;
   color: var(--text-muted);
+}
+
+/* A short dock can otherwise leave only the sticky file toolbar visible.
+   Scroll the entire Review tab here so both code and comments stay reachable. */
+@media (max-height: 540px) {
+  .dock-panel.review-panel {
+    overflow-y: auto;
+  }
+
+  .review-panel .review-body,
+  .review-panel .review-diff-pane {
+    flex: 1 0 auto;
+    overflow: visible;
+  }
+
+  .review-panel .review-groups {
+    max-height: 26vh;
+    padding-block: 2px;
+  }
+
+  .review-panel .review-toolbar {
+    padding-block: 3px;
+    row-gap: 1px;
+  }
+
+  .review-panel .review-diff-head {
+    padding-block: 3px;
+  }
+}
+
+.review-diff-actions .review-layout {
+  width: auto;
+  gap: 4px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+.review-diff-actions .review-layout[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--text-primary) 12%, transparent);
+  color: var(--text-primary);
 }
 
 .review-diff-action:focus-visible {

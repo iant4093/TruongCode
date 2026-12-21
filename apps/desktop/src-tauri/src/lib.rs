@@ -39,6 +39,7 @@ mod chat_window;
 pub mod clipboard;
 pub mod commands;
 mod diagnostics_capture;
+mod dictation;
 pub mod dto;
 pub mod export_file;
 pub mod mcp_auth;
@@ -345,6 +346,7 @@ fn create_main_window<R: tauri::Runtime>(
     let window = builder
         .on_page_load(|window, load| {
             if matches!(load.event(), tauri::webview::PageLoadEvent::Started) {
+                dictation::cancel(window.app_handle());
                 chat_window::disconnect(window.app_handle());
                 settings_window::disconnect(window.app_handle());
             }
@@ -356,6 +358,7 @@ fn create_main_window<R: tauri::Runtime>(
     let handle = app.handle().clone();
     window.on_window_event(move |event| {
         window_placement::on_event(&handle, event);
+        dictation::window_event(&handle, event);
         if matches!(event, tauri::WindowEvent::Destroyed) {
             #[cfg(windows)]
             trace_window("destroyed");
@@ -388,7 +391,10 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .plugin(tauri_plugin_notification::init())
         .manage(chat_window::Bridge::default())
         .manage(settings_window::Bridge::default())
+        .manage(dictation::Sessions::default())
         .invoke_handler(settings_window::scoped(tauri::generate_handler![
+            dictation::begin_dictation,
+            dictation::end_dictation,
             chat_window::open_chat_window,
             chat_window::reopen_chat_window,
             chat_window::subscribe_chat_window,
@@ -413,6 +419,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             steer_prompt,
             steer_session_prompt,
             reply_permission,
+            commands::check_permission_pending,
             pending_questions,
             answer_question,
             skip_question,

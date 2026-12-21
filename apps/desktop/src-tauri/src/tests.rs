@@ -1165,6 +1165,24 @@ impl SetupFixture {
 // Runtime helpers
 // ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn dictation_target_requires_the_same_project_runtime_and_displayed_chat() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (app, _) = start_runtime(&fixture).await;
+    let workspace = app.bootstrap().await.unwrap().workspace_path;
+    assert!(app.dictation_target("other-project").await.is_none());
+    let first = app.new_session().await.unwrap();
+    let before = app.dictation_target(&workspace).await.unwrap();
+    assert!(before.owns(&app.dictation_target(&workspace).await.unwrap()));
+    let second = app.new_session().await.unwrap();
+    assert_ne!(first.session.id, second.session.id);
+    assert!(!before.owns(&app.dictation_target(&workspace).await.unwrap()));
+    assert_eq!(provider.request_count(), 0);
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
 async fn start_runtime(fixture: &WorkspaceFixture) -> (Arc<AppRuntime>, Arc<RecordingSink>) {
     let sink = Arc::new(RecordingSink::new());
     let event_sink: Arc<dyn EventSink> = sink.clone();
@@ -9940,6 +9958,30 @@ async fn tauri_ipc_commands_and_agent_event_channel_work_end_to_end() {
         .to_owned();
     assert_eq!(fixture.read_workspace_file("ipc.txt"), "before\n");
 
+    // Reading status discloses only whether this exact id is still awaiting
+    // a decision. A child webview cannot probe even a known pending id.
+    let check = |id: &str| {
+        invoke_ipc(
+            &webview,
+            "check_permission_pending",
+            json!({"requestId": id}),
+        )
+    };
+    assert_eq!(check(&request_id), Ok(json!(true)));
+    assert_eq!(check(&Uuid::new_v4().to_string()), Ok(json!(false)));
+    let invalid = check("sensitive invalid request").expect_err("reject invalid request");
+    assert!(!invalid.to_string().contains("sensitive"));
+    let settings = WebviewWindowBuilder::new(&app, "settings", Default::default())
+        .build()
+        .expect("create settings webview");
+    assert!(invoke_ipc(
+        &settings,
+        "check_permission_pending",
+        json!({"requestId": request_id})
+    )
+    .is_err());
+    assert_eq!(check(&request_id), Ok(json!(true)));
+
     // T55: `steer_prompt` is registered over IPC and returns the snake_case
     // `{session_id, message_id}` receipt while the turn is busy (the tool is
     // waiting on its permission answer, so the steer waits for the boundary).
@@ -9991,6 +10033,7 @@ async fn tauri_ipc_commands_and_agent_event_channel_work_end_to_end() {
     )
     .await;
     assert_eq!(finished["steps"], 2);
+    assert_eq!(check(&request_id), Ok(json!(false)));
     assert_eq!(fixture.read_workspace_file("ipc.txt"), "via ipc\n");
 
     // Every event travelled through the real Tauri emitter under "agent-event".
@@ -10133,6 +10176,7 @@ async fn tauri_ipc_commands_and_agent_event_channel_work_end_to_end() {
     );
 
     runtime.shutdown().await;
+    assert!(check(&request_id).is_err(), "retired state is not absence");
     provider.shutdown().await;
 }
 

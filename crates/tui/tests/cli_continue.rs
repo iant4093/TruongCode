@@ -4166,6 +4166,83 @@ fn use_responses(env: &TestEnv, server: &MockCassetteServer) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_responses_cli_selection_is_scoped_to_one_turn_and_never_exported_as_chat() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let reply = responses_completed(json!([{"type": "message", "role": "assistant",
+        "content": [{"type":"output_text", "text":"Done."}]}]));
+    let server =
+        MockCassetteServer::start(write_cassette(&env, "persistent", &[reply.clone(), reply]))
+            .await;
+    use_responses(&env, &server);
+    let catalog = std::fs::read_to_string(&env.models_path).unwrap().replacen(
+        "supports_thinking = false",
+        "supports_thinking = true\nreasoning_efforts = [\"persistent\"]",
+        1,
+    );
+    std::fs::write(&env.models_path, catalog).unwrap();
+
+    let run = |args: &[&str]| {
+        let mut command = env.command_in(&env.workspace, args);
+        command.env("OPENAI_API_KEY", TEST_API_KEY);
+        command
+    };
+    let model = format!("{TEST_MODEL}#persistent");
+    let output = run_child(
+        run(&[
+            "run",
+            "Verify this",
+            "--model",
+            &model,
+            "--json",
+            "--title",
+            "Check",
+        ]),
+        "persistent",
+        None,
+    )
+    .await;
+    assert_exit(&output, 0, "persistent");
+    assert!(!stdout_of(&output).contains("rolling 24-hour"));
+    let session = first_session_id(&parse_events(&stdout_of(&output)));
+    let output = run_child(
+        run(&[
+            "run",
+            "Another",
+            "--session",
+            &session.to_string(),
+            "--json",
+        ]),
+        "normal",
+        None,
+    )
+    .await;
+    assert_exit(&output, 0, "normal");
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    let first = requests[0].json();
+    assert_eq!(first["reasoning"]["effort"], "disabled");
+    assert!(first["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("Persistent mode"));
+    assert_eq!(
+        first["input"].as_array().unwrap().last().unwrap()["role"],
+        "system"
+    );
+    assert!(first["input"].to_string().contains("rolling 24-hour"));
+    let next = requests[1].json();
+    assert!(next.get("reasoning").is_none());
+    assert!(!next.to_string().contains("Persistent mode"));
+    assert!(!next.to_string().contains("rolling 24-hour"));
+    let history = env.repository().load_messages(session).unwrap();
+    assert!(!serde_json::to_string(&history)
+        .unwrap()
+        .contains("rolling 24-hour"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn responses_replay_survives_restart_and_stays_out_of_events_exports_and_rotated_keys() {
     let env = TestEnv::new();
     env.write_project_config("ask");

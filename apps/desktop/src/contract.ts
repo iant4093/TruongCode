@@ -12,6 +12,21 @@ import type { ImageMime } from './lib/attachments';
 import { captureJson, checkedCapture, type DiagnosticCapture } from './lib/diagnostics';
 import { normalizeUpdateFeed, normalizeUpdateProgress } from './lib/update';
 
+/** The native recognizer only returns final text. Audio stays out of the webview. */
+export type DictationEvent =
+  | { type: 'ready' }
+  | { type: 'finished'; text: string }
+  | { type: 'failed'; message: string }
+  | { type: 'cancelled' };
+
+export function beginDictation(expectedWorkspace: string, receive: (event: DictationEvent) => void): Promise<string> {
+  return invoke('begin_dictation', { expectedWorkspace, events: new Channel(receive) });
+}
+
+export function endDictation(id: string, cancel: boolean): Promise<void> {
+  return invoke('end_dictation', { id, cancel });
+}
+
 export interface ChatWindowTarget {
   sessionId: string;
   workspacePath: string;
@@ -144,7 +159,7 @@ export type AgentMode = 'build' | 'plan' | 'explore';
  * Reasoning-effort values on the wire/config (snake_case; `xhigh`/`max` match
  * OpenAI's `reasoning_effort` spelling). `Default` is represented by `null`.
  */
-export type ReasoningEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type ReasoningEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'persistent';
 
 /** Variant id accepted by `set_reasoning_effort` (`default` = no explicit effort). */
 export type ReasoningVariantId = 'default' | ReasoningEffort;
@@ -152,7 +167,7 @@ export type ReasoningVariantId = 'default' | ReasoningEffort;
 /** One selectable reasoning variant (T6.1): `Default` first, then Low–Max. */
 export interface ReasoningVariant {
   id: ReasoningVariantId;
-  /** Human label: `Default`, `Low`, `Medium`, `High`, `XHigh`, `Max`. */
+  /** Human label: `Default`, `Low`, `Medium`, `High`, `XHigh`, `Max`, `Persistent`. */
   label: string;
 }
 export type PermissionAction =
@@ -1391,7 +1406,12 @@ export function backgroundSessionShells(
   return invoke<number>('background_session_shells', { sessionId, workspace, messageId, callIds });
 }
 
-/** Answer a pending `permission_requested` event. Resolves to whether it was delivered. */
+/** Read the status of one permission already shown in the main window. */
+export function checkPermissionPending(requestId: string): Promise<boolean> {
+  return invoke<boolean>('check_permission_pending', { requestId });
+}
+
+/** A false delivery result can also mean a one-time prompt rejected Always. */
 export function replyPermission(
   requestId: string,
   decision: PermissionDecision,

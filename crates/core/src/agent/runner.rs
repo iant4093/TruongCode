@@ -1544,6 +1544,8 @@ impl AgentRunner {
         // First user prompt of the session, used for the title fallback.
         let first_user_prompt = first_user_prompt(&history);
         let mut steps: u32 = 0;
+        let persistent_start =
+            (config.reasoning_effort == Some(ReasoningEffort::Persistent)).then(now_millis);
         let mut last_assistant: Option<Message> = None;
         let mut previous_header = None;
         // After a summarizer failure, automatic compaction is attempted at most
@@ -1665,6 +1667,16 @@ impl AgentRunner {
             let step_number = steps;
             let assistant_id = Uuid::new_v4();
             let mut request = build_completion_request(config, &tool_definitions, &history);
+            if let Some(start) = persistent_start {
+                super::request::describe_persistent_turn(
+                    &mut request,
+                    session_id,
+                    start,
+                    now_millis(),
+                    step_number,
+                    max_steps,
+                );
+            }
             let report_only = self.reserve_final_step && step_number == max_steps;
             if step_number == max_steps && !tool_definitions.is_empty() {
                 // Keep prior tool schemas available for replaying tool results.

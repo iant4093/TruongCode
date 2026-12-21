@@ -66,7 +66,7 @@ fn picker_stdio_peer() {
     std::process::exit(0);
 }
 
-fn entry(name: &str, enabled: bool) -> String {
+pub(super) fn entry(name: &str, enabled: bool) -> String {
     let exe = std::env::current_exe().unwrap();
     format!(
         r#"

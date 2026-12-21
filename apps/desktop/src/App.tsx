@@ -51,6 +51,7 @@ import {
   bootstrap,
   reloadWorkspace,
   cancelTurn,
+  checkPermissionPending,
   checkUpdateFeed,
   closeAllBrowserTabs,
   compactNow,
@@ -247,6 +248,7 @@ import {
   type SelectionRequest,
 } from './lib/modelSelection';
 import { fastTarget, sameFastTarget, type FastChoice } from './lib/fast';
+import { focusHeaderAction, HeaderActions, HEADER_MENU_ID } from './components/HeaderActions';
 import { BrowserPanel } from './components/BrowserPanel';
 import { CommandPalette } from './components/CommandPalette';
 import {
@@ -467,14 +469,17 @@ import {
 } from './lib/navigationHistory';
 import { paletteCommands, type PaletteCommandId, type PaletteMode } from './lib/palette';
 import type { PaletteInventory } from './lib/paletteProject';
+import { quickScopeRows } from './lib/quickSwitch';
 import { closedSearchRows, sameClosedHit, type ClosedHit, type ClosedSearch } from './lib/closedTabs';
 import {
   CLOSED_TAB_AGE, availableClosedTabs, checkingClosedTabs, closedOwner, closedWorkspaceId, closedWorkspacePaths, loadClosedTabs,
   matchesRestoredSnapshot, missingClosedTabs, resolveClosedLookup, restoredOwner, retainClosedLookup,
   retainedClosedTabs, saveClosedTabs, type ClosedLookup, type ClosedTab,
 } from './lib/closedTabHistory';
+import { PendingReply, type ReplyProgress } from './lib/pendingReply';
 import {
   applyQuestionResolved,
+  checkedQuestionQueue,
   initialQuestionsState,
   isNewQuestionArrival,
   isPendingQuestionPayload,
@@ -657,7 +662,7 @@ import {
 } from './lib/sendRecovery';
 import { reviewMedia, stagedMedia } from './lib/inputMedia';
 import { mcpCatalogRefresh } from './lib/mcpCatalog';
-import { bindMcpDraft, resolveMcpDraft } from './lib/mcpDraft';
+import { bindMcpDraft, checkedMcpResult, McpDrafts, resolveMcpDraft } from './lib/mcpDraft';
 import type { DirectSubmit, QueueIntent } from './lib/composerKeys';
 import {
   defaultSessionExportPath,
@@ -1722,6 +1727,27 @@ function initialAppState(): AppState {
 export function App() {
   const [state, setState] = useState<AppState>(initialAppState);
   const ref = useRef<AppState>(state);
+  const [mcpDrafts] = useState(() => new McpDrafts());
+  const [permissionProgress, setPermissionProgress] = useState<ReplyProgress<PermissionRequest> | null>(null);
+  const [questionProgress, setQuestionProgress] = useState<ReplyProgress<PendingQuestion> | null>(null);
+  const [permissionReplies] = useState(() => new PendingReply<PermissionRequest>(15_000, setPermissionProgress));
+  const [questionReplies] = useState(() => new PendingReply<PendingQuestion>(30_000, setQuestionProgress));
+  const automaticReplies = useRef(new Map<string, {
+    root: string; sessionId: string; sender: PendingReply<PermissionRequest>;
+  }>());
+  const [automaticProgress, setAutomaticProgress] = useState(new Map<string, ReplyProgress<PermissionRequest>>());
+  const lastAllowed = useRef<string | null>(null);
+  const replyMount = useRef(0);
+  const questionLoad = useRef(0);
+  useEffect(() => () => {
+    replyMount.current += 1;
+    questionLoad.current += 1;
+    lastAllowed.current = null;
+    permissionReplies.clear();
+    questionReplies.clear();
+    for (const reply of automaticReplies.current.values()) reply.sender.clear();
+    automaticReplies.current.clear();
+  }, [permissionReplies, questionReplies]);
   const pinRevision = useRef(0);
   const homeReadRevision = useRef(0);
   const [sectionHistory] = useState(() => new TabSectionHistory());
@@ -1939,8 +1965,9 @@ export function App() {
       };
     }
     if (changedOwner || next.draft !== previous.draft || next.composerMenu !== previous.composerMenu) {
-      const binding = bindMcpDraft(changedOwner ? null : previous.mcpBinding,
-        next.draft, next.composerMenu?.mcp_prompts ?? []);
+      const binding = changedOwner
+        ? mcpDrafts.switch(previous.board, previous.mcpBinding, next.board, next.draft)
+        : bindMcpDraft(previous.mcpBinding, next.draft, next.composerMenu?.mcp_prompts ?? []);
       if (binding !== next.mcpBinding) next = { ...next, mcpBinding: binding };
     }
     // Draft replacements outside the editor have no trustworthy edit range.
@@ -2035,6 +2062,23 @@ export function App() {
     // Once interrupted, the queued keyboard switch must stay cancelled.
     const pending = keyboardTab.current;
     if (pending && next.pendingSessionId !== null && !pending.valid(next)) pending.load.cancel();
+    if (changedOwner) lastAllowed.current = null;
+    if (previous.board.permissions !== next.board.permissions) {
+      for (const item of previous.board.permissions) {
+        if (!next.board.permissions.includes(item)) {
+          permissionReplies.retire(item.id);
+          automaticReplies.current.get(item.id)?.sender.clear();
+        }
+      }
+    }
+    if (previous.questions.pending !== next.questions.pending) {
+      for (const item of previous.questions.pending) {
+        if (!next.questions.pending.includes(item)) questionReplies.retire(item.id);
+      }
+      if (previous.questions.pending[0] !== next.questions.pending[0] && next.questions.error !== null) {
+        next = { ...next, questions: { ...next.questions, error: null } };
+      }
+    }
     ref.current = next;
     setState(next);
     if (restore) {
@@ -2310,6 +2354,8 @@ export function App() {
   const scrollContentRef = useRef<HTMLDivElement>(null);
   // T17 find / Quick Open / file viewer focus + request bookkeeping.
   const findInputRef = useRef<HTMLInputElement>(null);
+  const focusReturnTicket = useRef(0);
+  useLayoutEffect(() => () => { focusReturnTicket.current += 1; }, []);
   const findReturnFocusRef = useRef<HTMLElement | null>(null);
   const quickOpenReturnFocusRef = useRef<HTMLElement | null>(null);
   const fileViewerReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -2548,7 +2594,14 @@ export function App() {
   function getAutoAcceptController(): AutoAcceptController {
     if (autoAcceptControllerRef.current === null) {
       autoAcceptControllerRef.current = createAutoAcceptController({
-        reply: replyPermission,
+        reply: async (id, decision) => {
+          try {
+            return await replyPermission(id, decision);
+          } catch (error) {
+            if (!automaticReplies.current.has(id) || permissionReplies.retired(id)) return false;
+            throw error;
+          }
+        },
         toast: (kind, text) => pushToast(kind, text),
       });
     }
@@ -3627,7 +3680,7 @@ export function App() {
         match.prompt,
         validated.arguments,
       );
-      return { text: result.text, overrides: null };
+      return checkedMcpResult(match.prompt, ref.current.composerMenu?.mcp_prompts ?? [], result);
     } catch (reason) {
       return { error: describeError(reason) };
     } finally {
@@ -3971,7 +4024,7 @@ export function App() {
 
   function accessActionPending(): boolean {
     return !!(drainingRef.current || sendInFlightRef.current || mcpPromptBusyRef.current ||
-      firstSendRef.current || autoAcceptControllerRef.current?.inFlight());
+      firstSendRef.current || automaticReplies.current.size);
   }
 
   function openWorkspaceAccess(fromPalette = false) {
@@ -5451,19 +5504,27 @@ export function App() {
   }
 
   // --- T43: structured questions ------------------------------------------
-  /** Re-read the host's pending queue (mount/reload, stale answer, focus). */
+  /** A bootstrap snapshot may arrive after a live ask, reply or cancellation. */
   async function refreshPendingQuestions() {
+    const ticket = ++questionLoad.current;
+    const before = ref.current.questions;
     try {
-      const pending = (await pendingQuestions()).filter(isPendingQuestionPayload);
-      update((s) => {
-        const questions = reconcileQuestions(s.questions, pending);
-        return questions === s.questions ? s : { ...s, questions };
-      });
-      if (pending.length > 0 && ref.current.phase === 'ready') {
-        update((s) => (s.view === 'workbench' ? s : { ...s, view: 'workbench' }));
+      const result = await pendingQuestions();
+      if (ticket !== questionLoad.current || ref.current.phase !== 'ready') return;
+      const current = ref.current.questions;
+      const queue = checkedQuestionQueue(result, current.pending);
+      if (!queue) return;
+      const pending = queue.filter((item) => !questionReplies.retired(item.id));
+      // Concurrent activity owns the dock. An older read can fill in a missed
+      // entry, but cannot drop a live one, reorder it or overwrite a draft.
+      const list = before === current && !current.busyId ? pending
+        : [...current.pending, ...pending.filter((item) => !current.pending.includes(item))];
+      const next = reconcileQuestions(current, list);
+      if (next !== current) {
+        update((s) => ({ ...s, questions: next, view: next.pending.length ? 'workbench' : s.view }));
       }
     } catch {
-      // Best effort: the live event still delivers, and a reload retries.
+      // Live events still deliver. Only an authoritative result can remove a question.
     }
   }
 
@@ -5472,7 +5533,7 @@ export function App() {
    *  prompt). Terminal/Files/Review/find stay open; the native browser view is
    *  hidden through `browserObscured` while a question is pending. */
   function handleQuestionAsked(payload: PendingQuestion) {
-    if (!isPendingQuestionPayload(payload)) return;
+    if (!isPendingQuestionPayload(payload) || questionReplies.retired(payload.id)) return;
     if (ref.current.phase !== 'ready') return;
     // T69: a duplicate `question-asked` event (or one racing the pending-queue
     // reload) must not chime or notify a second time — only a newly queued
@@ -5513,90 +5574,37 @@ export function App() {
    *  or cancelled). The command return value is handled the same way. */
   function handleQuestionResolved(payload: QuestionResolvedEvent) {
     if (!isQuestionResolvedPayload(payload)) return;
+    questionReplies.retire(payload.id);
     update((s) => {
       const questions = applyQuestionResolved(s.questions, payload);
       return questions === s.questions ? s : { ...s, questions };
     });
   }
 
-  /** Submit the dock's validated answers through `answer_question`. */
-  async function handleQuestionSubmit(answers: QuestionAnswerInput[]) {
+  /** The component submits for the exact form it rendered, never the next head. */
+  async function handleQuestionReply(pending: PendingQuestion, answers?: QuestionAnswerInput[]) {
     const cur = ref.current;
-    const pending = cur.questions.pending[0];
-    if (pending === undefined || cur.questions.busyId !== null) return;
-    const id = pending.id;
+    if (cur.phase !== 'ready' || cur.questions.pending[0] !== pending ||
+        cur.questions.busyId !== null || currentPermission(cur.board.permissions) !== null) return;
+    const { id } = pending;
     update((s) => ({ ...s, questions: { ...s.questions, busyId: id, error: null } }));
-    try {
-      const resolved = await answerQuestion(id, answers);
-      update((s) => {
-        const questions = applyQuestionResolved(s.questions, resolved);
-        return {
-          ...s,
-          questions: {
-            ...questions,
-            busyId: questions.busyId === id ? null : questions.busyId,
-            error: questions.pending.length === 0 ? null : questions.error,
-          },
-        };
-      });
-    } catch (reason) {
-      const message = describeError(reason);
-      pushToast('error', `Could not send answers: ${message}`);
-      update((s) => ({
-        ...s,
-        questions: {
-          ...s.questions,
-          busyId: s.questions.busyId === id ? null : s.questions.busyId,
-          error: s.questions.pending.some((entry) => entry.id === id)
-            ? message
-            : s.questions.error,
-        },
-      }));
-      // A stale answer means the question was already resolved/cancelled
-      // elsewhere: re-read the host queue so the dock does not linger.
-      void refreshPendingQuestions();
-    }
-  }
-
-  /** Skip the active question; the turn resumes with a "declined" result. */
-  async function handleQuestionSkip() {
-    const cur = ref.current;
-    const pending = cur.questions.pending[0];
-    if (pending === undefined || cur.questions.busyId !== null) return;
-    const id = pending.id;
-    update((s) => ({ ...s, questions: { ...s.questions, busyId: id, error: null } }));
-    try {
-      const resolved = await skipQuestion(id);
-      update((s) => {
-        const questions = applyQuestionResolved(s.questions, resolved);
-        return {
-          ...s,
-          questions: {
-            ...questions,
-            busyId: questions.busyId === id ? null : questions.busyId,
-            error: questions.pending.length === 0 ? null : questions.error,
-          },
-        };
-      });
-    } catch (reason) {
-      const message = describeError(reason);
-      pushToast('error', `Could not skip the question: ${message}`);
-      update((s) => ({
-        ...s,
-        questions: {
-          ...s.questions,
-          busyId: s.questions.busyId === id ? null : s.questions.busyId,
-          error: s.questions.pending.some((entry) => entry.id === id)
-            ? message
-            : s.questions.error,
-        },
-      }));
-      void refreshPendingQuestions();
-    }
+    const result = await questionReplies.submit(pending, async () => {
+      const receipt = answers ? await answerQuestion(id, answers) : await skipQuestion(id);
+      return isQuestionResolvedPayload(receipt) && receipt.id === id &&
+        receipt.status === (answers ? 'answered' : 'skipped');
+    }, async () => checkedQuestionQueue(await pendingQuestions(), [pending])?.includes(pending));
+    if (result === 'discarded' || ref.current.questions.pending[0] !== pending) return;
+    update((s) => ({
+      ...s,
+      questions: result === 'retry'
+        ? { ...s.questions, busyId: null, error: 'The question is still open. Review your answers and try again.' }
+        : applyQuestionResolved(s.questions, pending),
+    }));
   }
 
   /** Clear the inline backend error as soon as the user edits an answer. */
-  function clearQuestionError() {
+  function clearQuestionError(pending: PendingQuestion) {
+    if (ref.current.questions.pending[0] !== pending) return;
     update((s) =>
       s.questions.error === null ? s : { ...s, questions: { ...s.questions, error: null } },
     );
@@ -5774,6 +5782,91 @@ export function App() {
     ));
   }
 
+  function presentPermission(request: PermissionRequest) {
+    const cur = ref.current;
+    // Real prompts use a subtle chime while focused and an OS
+    // notification only when the app is unfocused/hidden and Permissions
+    // notifications are enabled. Bodies never include the full target.
+    maybePlaySound('permissions', request.session_id);
+    maybeNotifyDesktop(
+      'permissions',
+      { toolLabel: permissionActionLabel(request.action) },
+      request.session_id,
+    );
+    // One modal owns focus: close the workspace dialog, back out of an
+    // unconfirmed update restart, dismiss the palette / rename dialog / project
+    // menu and bring the workbench into view if the user is in Settings.
+    const nextUpdate =
+      cur.update.phase === 'confirming'
+        ? updateReducer(cur.update, { type: 'install-cancelled' })
+        : cur.update;
+    const closeWorkspace = cur.workspaceOpen && !cur.workspaceBusy;
+    paletteReturnFocusRef.current = null;
+    modelPickerReturnFocusRef.current = null;
+    update((s) => ({
+      ...s,
+      update: nextUpdate,
+      workspaceOpen: closeWorkspace ? false : s.workspaceOpen,
+      workspaceError: closeWorkspace ? null : s.workspaceError,
+      paletteOpen: false,
+      modelPickerOpen: false,
+      renameOpen: false,
+      renameBusy: false,
+      renameError: null,
+      projectMenuAnchor: null,
+      worktreeMenuAnchor: null,
+      worktreeCreateError: null,
+      worktreeActionError: null,
+      moveTarget: s.moving ? s.moveTarget : null,
+      moveError: s.moving ? s.moveError : null,
+      view: 'workbench',
+    }));
+  }
+
+  /** A failed automatic decision must return to manual review, never another
+   * automatic attempt. Successful auto-accepts stay entirely silent. */
+  async function autoAcceptPermission(request: PermissionRequest, owner: { root: string; workspace: string }) {
+    const { id } = request;
+    const mount = replyMount.current;
+    const current = () => replyMount.current === mount && !permissionReplies.retired(id);
+    const show = () => {
+      const cur = ref.current;
+      const scope = permissionScope(cur.board, request.session_id);
+      if (!current() || cur.phase !== 'ready' || cur.workspaceBusy || isUpdateInFlight(cur.update.phase) ||
+          scope?.root !== owner.root || scope.workspace !== owner.workspace) return false;
+      if (!cur.board.permissions.includes(request)) {
+        presentPermission(request);
+        update((s) => ({ ...s, board: applyAgentEvent(s.board, { type: 'permission_requested', request }) }));
+      }
+      return true;
+    };
+    const sender = new PendingReply<PermissionRequest>(15_000, (progress) => {
+      if (!progress || progress.phase === 'sending') return;
+      if (progress.phase === 'checking' && !ref.current.board.permissions.includes(request)) return;
+      if (show()) setAutomaticProgress((prior) => new Map(prior).set(id, progress));
+    });
+    automaticReplies.current.set(id, { root: owner.root, sessionId: request.session_id, sender });
+    const result = await sender.submit(request,
+      () => getAutoAcceptController().accept(request), () => checkPermissionPending(id));
+    if (replyMount.current !== mount) return;
+    automaticReplies.current.delete(id);
+    setAutomaticProgress((prior) => {
+      if (!prior.has(id)) return prior;
+      const next = new Map(prior);
+      next.delete(id);
+      return next;
+    });
+    if (!current() || result === 'discarded') return;
+    if (result === 'retry') {
+      show();
+      return;
+    }
+    permissionReplies.retire(id);
+    if (ref.current.board.permissions.includes(request)) {
+      update((s) => ({ ...s, board: dismissPermission(s.board, id) }));
+    }
+  }
+
   function handleAgentEvent(event: AgentEvent) {
     if (ref.current.phase !== 'ready') return;
     if (event.type === 'session_handoff' || event.type === 'external_prompt') {
@@ -5846,9 +5939,27 @@ export function App() {
     const cur = ref.current;
     if (cur.phase !== 'ready') return;
 
+    if (event.type === 'permission_resolved') {
+      const { request_id: id, decision } = event;
+      if (permissionReplies.retired(id)) return;
+      permissionReplies.retire(id);
+      automaticReplies.current.get(id)?.sender.clear();
+      lastAllowed.current = currentPermission(cur.board.permissions)?.id === id && decision === 'allow'
+        ? id : null;
+    }
+    if (event.type === 'turn_finished') {
+      lastAllowed.current = null;
+      for (const [id, reply] of automaticReplies.current) {
+        if (event.session_id !== reply.root && event.session_id !== reply.sessionId) continue;
+        permissionReplies.retire(id);
+        reply.sender.clear();
+      }
+    }
     if (event.type === 'permission_requested') {
       const request = event.request;
-      if (cur.board.permissions.some((pending) => pending.id === request.id)) return;
+      if (permissionReplies.retired(request.id) || automaticReplies.current.has(request.id) ||
+          cur.board.permissions.some((pending) => pending.id === request.id)) return;
+      lastAllowed.current = null;
       // The release install owns the host until restart: a late prompt is
       // denied instead of stealing focus from the restart hand-off.
       if (isUpdateInFlight(cur.update.phase)) {
@@ -5896,55 +6007,19 @@ export function App() {
         void replyPermission(request.id, 'deny').catch(() => undefined);
         return;
       }
-      const requestRoot = permissionOwner(cur.board, request.session_id);
-      const requestAccess = requestAccessMode(cur, request, requestRoot);
-      if (permissionAutoApproved(requestAccess, request)) {
+      const owner = permissionScope(cur.board, request.session_id);
+      const requestAccess = requestAccessMode(cur, request, owner?.root ?? null);
+      if (owner && permissionAutoApproved(requestAccess, request)) {
         // T74: auto-accepted actions are quiet — answer allow-once with no
         // info toast, permission chime or OS notification. The composer's
         // Access badge (Accept edits / Accept all) is the status indicator;
         // only an auto-approval IPC failure toasts (coalesced when several
         // auto-accepts are in flight). Returning here also keeps these
         // requests away from the prompt-only sound/notification code below.
-        void getAutoAcceptController().accept(request);
+        void autoAcceptPermission(request, owner);
         return;
       }
-      // Real prompt (not auto-accepted): subtle chime while focused; an OS
-      // notification only when the app is unfocused/hidden and Permissions
-      // notifications are enabled. Bodies never include the full target.
-      maybePlaySound('permissions', request.session_id);
-      maybeNotifyDesktop(
-        'permissions',
-        { toolLabel: permissionActionLabel(request.action) },
-        request.session_id,
-      );
-      // One modal owns focus: close the workspace dialog, back out of an
-      // unconfirmed update restart, dismiss the palette / rename dialog / project
-      // menu and bring the workbench into view if the user is in Settings.
-      const nextUpdate =
-        cur.update.phase === 'confirming'
-          ? updateReducer(cur.update, { type: 'install-cancelled' })
-          : cur.update;
-      const closeWorkspace = cur.workspaceOpen && !cur.workspaceBusy;
-      paletteReturnFocusRef.current = null;
-      modelPickerReturnFocusRef.current = null;
-      update((s) => ({
-        ...s,
-        update: nextUpdate,
-        workspaceOpen: closeWorkspace ? false : s.workspaceOpen,
-        workspaceError: closeWorkspace ? null : s.workspaceError,
-        paletteOpen: false,
-        modelPickerOpen: false,
-        renameOpen: false,
-        renameBusy: false,
-        renameError: null,
-        projectMenuAnchor: null,
-        worktreeMenuAnchor: null,
-        worktreeCreateError: null,
-        worktreeActionError: null,
-        moveTarget: s.moving ? s.moveTarget : null,
-        moveError: s.moving ? s.moveError : null,
-        view: 'workbench',
-      }));
+      presentPermission(request);
     }
 
     // T70: keep every hidden running session's cached live view up to date.
@@ -6106,7 +6181,7 @@ export function App() {
               ...s,
               questions: {
                 pending,
-                busyId: null,
+                busyId: pending.some((item) => item.id === s.questions.busyId) ? s.questions.busyId : null,
                 error: pending.length === 0 ? null : s.questions.error,
               },
             };
@@ -7661,9 +7736,13 @@ export function App() {
   }
 
   /** Retain the local overlay even if native archive storage is unavailable. */
-  function commitSessionUi(next: SessionUiState, requireSave = false) {
+  function commitSessionUi(next: SessionUiState, requireSave: boolean | 'restore' = false) {
     const saved = saveSessionUpdate(ref.current.sessionUi, next);
     if (saved === 'stale') syncPinLayout();
+    if (requireSave === 'restore' && saved !== 'ok') {
+      pushToast('warning', 'Could not save the restored session. It remains archived.');
+      return false;
+    }
     if (requireSave && saved !== 'ok') {
       pushToast('warning', saved === 'stale' ? 'Pins changed in another window. Try again.'
         : 'Could not save pinned chats. Your previous pins are unchanged.');
@@ -7780,10 +7859,11 @@ export function App() {
     pushToast('success', nowPinned ? 'Session pinned.' : 'Session unpinned.');
   }
 
-  function handleToggleArchived(sessionId: string) {
+  function handleToggleArchived(sessionId: string, checkedRestore = false) {
     const cur = ref.current;
     const nowArchived = !isSessionArchived(cur.sessionUi, sessionId);
-    commitSessionUi(mergeSessionArchives(cur.sessionUi, { [sessionId]: nowArchived }));
+    const next = mergeSessionArchives(cur.sessionUi, { [sessionId]: nowArchived });
+    if (!commitSessionUi(next, checkedRestore ? 'restore' : false)) return;
     void archiveSync.set(sessionId, nowArchived);
     pushToast(
       'success',
@@ -7794,10 +7874,14 @@ export function App() {
   }
 
   /** Search → Show archived → Unarchive: restore a hidden session. */
-  function handleUnarchiveSession(sessionId: string) {
+  function handleUnarchiveSession(sessionId: string, checkedRestore = false) {
     const cur = ref.current;
     if (!isSessionArchived(cur.sessionUi, sessionId)) return;
-    handleToggleArchived(sessionId);
+    if (checkedRestore && !archiveCurrent(cur, sessionId)) {
+      pushToast('warning', 'Archived sessions changed. The archive was left unchanged.');
+      return;
+    }
+    handleToggleArchived(sessionId, checkedRestore);
   }
 
   /** Search → Show hidden → Unhide (T31): restore a hidden session. */
@@ -8959,6 +9043,25 @@ export function App() {
     pushToast('info', folded ? 'Opened in a collapsed tab section.' : 'Opened in a background tab.');
   }
 
+  function archiveCurrent(cur: AppState, id: string) {
+    const stored = readSessionState();
+    if (!stored || stored.hidden.includes(id) || cur.sessionUi.hidden.includes(id) ||
+        cur.pendingDelete?.hiddenIds.includes(id)) return false;
+    const saved = new Set(stored.archived);
+    return saved.has(id) && saved.size === cur.sessionUi.archived.length &&
+      cur.sessionUi.archived.every((item) => saved.has(item));
+  }
+
+  function archivedOwner(cur: AppState, row: HomeSession) {
+    if (!archiveCurrent(cur, row.id) || !quickScopeRows([row], {
+      board: cur.board, source: cur.overview ?? undefined,
+      loading: cur.overviewLoading, error: !!cur.overviewError, hidden: cur.sessionUi.hidden,
+      archived: cur.sessionUi.archived, pending: cur.pendingDelete?.hiddenIds ?? [],
+    }, true).length) return;
+    const owner = closedOwner(cur, row.id);
+    return owner?.workspace === row.workspace_path && owner.createdAt === row.created_at ? owner : undefined;
+  }
+
   // Open the cross-workspace session from Home/Search: the host switches the
   // runtime to the session's project when needed and returns the ready
   // snapshot, so workspace, sessions, models and transcript land together.
@@ -9010,10 +9113,11 @@ export function App() {
     const quick = options.homeResult;
     const project = options.projectResult;
     const candidate = project?.row ?? quick;
-    const expected = candidate ? backgroundOwner(cur, candidate)
+    const restoring = !!project && options.restoreArchived === true;
+    const expected = restoring ? archivedOwner(cur, project.row) : candidate ? backgroundOwner(cur, candidate)
       : background ? backgroundOwner(cur, background) : restored && restoredOwner(cur, restored);
     const stored = project && readSessionState();
-    if (project && (!expected || !stored || stored.archived.includes(sessionId) || stored.hidden.includes(sessionId) ||
+    if (project && (!expected || !stored || stored.archived.includes(sessionId) !== restoring || stored.hidden.includes(sessionId) ||
         project.row.id !== sessionId || cur.overview !== project.source ||
         cur.overview.workspace_path !== cur.board.workspacePath || cur.overviewLoading || cur.overviewError ||
         !cur.overview.projects.some((p) => p.path === project.row.workspace_path) ||
@@ -9107,7 +9211,7 @@ export function App() {
       }));
       // Do not unarchive a missing session or a failed workspace switch.
       if (options.restoreArchived && snapshot.session?.id === sessionId) {
-        handleUnarchiveSession(sessionId);
+        handleUnarchiveSession(sessionId, restoring);
       }
       // T31: opening a cross-workspace session marks it read too.
       clearSessionUnread(sessionId);
@@ -9276,9 +9380,8 @@ export function App() {
     paletteReturnFocusRef.current = null;
     update((s) => ({ ...s, paletteOpen: false }));
     if (restoreFocus && anchor) {
-      // One frame so the frame's `inert` attribute is removed before focusing.
-      requestAnimationFrame(() => {
-        if (anchor.isConnected) anchor.focus();
+      deferShellFocus(anchor, () => {
+        if (anchor.isConnected && !anchor.closest('[inert]')) anchor.focus();
       });
     }
   }
@@ -9292,11 +9395,39 @@ export function App() {
    */
   // --- T17: find, Quick Open, read-only file viewer -------------------------
 
+  // The frame lets React remove inert before returning focus. During that
+  // frame a selection, a new target, a navigation or another overlay wins.
+  function shellFocusGuard(anchor: HTMLElement | null) {
+    const ticket = ++focusReturnTicket.current;
+    const { composerOwner, view, focusSignal, fileViewerOpen, fileViewerPath } = ref.current;
+    return () => {
+      const cur = ref.current;
+      if (ticket !== focusReturnTicket.current || cur.composerOwner !== composerOwner ||
+          cur.view !== view || cur.focusSignal !== focusSignal || cur.fileViewerOpen !== fileViewerOpen ||
+          cur.fileViewerPath !== fileViewerPath || displayTransitionLocked(cur) || cur.findOpen ||
+          cur.quickOpenOpen || cur.paletteOpen || cur.modelPickerOpen || cur.questions.pending.length ||
+          cur.secretRequests.pending.length || cur.secretEditor || document.hidden) return false;
+      const active = document.activeElement;
+      if ((active && active !== document.body && active !== document.documentElement) ||
+          document.getSelection()?.isCollapsed === false || document.querySelector('[data-context-menu]')) return false;
+      // Quick Open can be nested in the file viewer. Only its viewer control
+      // can receive that return, and only while the viewer is interactive.
+      if (fileViewerOpen) return !!anchor?.isConnected && !!anchor.closest('.file-viewer-layer:not([inert])');
+      return !document.querySelector('[aria-modal="true"]');
+    };
+  }
+
+  function deferShellFocus(anchor: HTMLElement | null, restore: () => void) {
+    const allowed = shellFocusGuard(anchor);
+    requestAnimationFrame(() => {
+      if (allowed()) restore();
+    });
+  }
+
   /** Restore focus to a remembered element, falling back to the composer. */
   function restoreShellFocus(anchor: HTMLElement | null) {
-    requestAnimationFrame(() => {
-      if (ref.current.quickOpenOpen) return;
-      if (anchor && anchor.isConnected) {
+    deferShellFocus(anchor, () => {
+      if (anchor && anchor.isConnected && !anchor.closest('[inert]')) {
         anchor.focus();
         return;
       }
@@ -10075,6 +10206,12 @@ export function App() {
       s.fast?.status !== 'confirming';
   }
 
+  function dictationAvailable(s: AppState): boolean {
+    return workbenchInputAvailable(s) && !selectionTransition(s) && !s.attachmentRead &&
+      !s.board.cancelling && !s.workspaceDock.expanded && workerParentId(s.board) === null &&
+      (s.board.activeSession?.id ?? null) === s.board.activeSessionId;
+  }
+
   const composeInput = useTypeToCompose(state, () => {
     const cur = ref.current;
     if (!windowFocusedRef.current || !workbenchInputAvailable(cur) || cur.shellMode ||
@@ -10831,7 +10968,7 @@ export function App() {
     const anchor = usageFocus.current;
     usageFocus.current = null;
     update((s) => ({ ...s, usageSession: null }));
-    requestAnimationFrame(() => {
+    deferShellFocus(anchor, () => {
       const cur = ref.current;
       if (anchor?.isConnected && cur.view === 'workbench' && cur.board.activeSessionId === session &&
           !cur.usageSession && !cur.diagnostics && !cur.paletteOpen && !diagnosticsBlocked(cur)) {
@@ -10868,7 +11005,7 @@ export function App() {
     const anchor = diagnosticsFocus.current;
     diagnosticsFocus.current = null;
     update((s) => ({ ...s, diagnostics: null }));
-    requestAnimationFrame(() => {
+    deferShellFocus(anchor, () => {
       const cur = ref.current;
       if (cur.diagnostics || cur.paletteOpen || diagnosticsBlocked(cur)) return;
       (anchor?.isConnected ? anchor : scrollerRef.current)?.focus({ preventScroll: true });
@@ -10892,7 +11029,7 @@ export function App() {
     const anchor = artifactFocus.current;
     artifactFocus.current = null;
     update((s) => ({ ...s, artifactLibrary: null }));
-    requestAnimationFrame(() => {
+    deferShellFocus(anchor, () => {
       const cur = ref.current;
       if (artifactsBlocked(cur) || cur.board.activeSessionId !== origin.sessionId ||
           cur.board.workspacePath !== origin.workspace || !canUseWorkbenchOverlay()) return;
@@ -10942,9 +11079,10 @@ export function App() {
     const anchor = messageNavFocus.current;
     messageNavFocus.current = null;
     update((s) => ({ ...s, messageNavSession: null }));
+    const allowed = shellFocusGuard(anchor);
     requestAnimationFrame(() => {
       if (ref.current.board.activeSessionId !== id || !canUseWorkbenchOverlay()) return;
-      (anchor?.isConnected ? anchor : scrollerRef.current)?.focus({ preventScroll: true });
+      if (allowed()) (anchor?.isConnected ? anchor : scrollerRef.current)?.focus({ preventScroll: true });
       if (turnId) navigatePrompt(id, turnId);
     });
   }
@@ -11239,7 +11377,7 @@ export function App() {
     modelPickerReturnFocusRef.current = null;
     update((s) => ({ ...s, modelPickerOpen: false }));
     if (!restoreFocus) return;
-    requestAnimationFrame(() => {
+    deferShellFocus(anchor, () => {
       if (anchor && anchor.isConnected && !anchor.closest('[inert]')) {
         anchor.focus();
         return;
@@ -12200,73 +12338,69 @@ export function App() {
 
   async function handlePermissionDecision(
     request: PermissionRequest,
-    decision: PermissionDecision,
+    choice: PermissionDecision | 'accept-all',
   ): Promise<{ ok: boolean; message?: string }> {
-    const review = sessionReview(request);
-    if (decision === 'allow_always' && (requiresOneTimeConsent(request) ||
-        currentPermission(ref.current.board.permissions) !== request ||
-        !permissionScope(ref.current.board, request.session_id))) {
-      return { ok: false, message: 'Could not verify the chat. Allow this request once instead.' };
+    const origin = ref.current;
+    const mount = replyMount.current;
+    if (origin.phase !== 'ready' || currentPermission(origin.board.permissions) !== request ||
+        state.composerOwner !== origin.composerOwner || automaticReplies.current.has(request.id)) {
+      return { ok: false, message: 'Review the current request before responding.' };
     }
-    if (review) {
-      const current = ref.current;
-      if (currentPermission(current.board.permissions) !== request) {
-        return { ok: false, message: 'This request is no longer pending.' };
-      }
+    const owner = permissionScope(origin.board, request.session_id);
+    const localShell = origin.shellMode && request.action === 'shell' &&
+      request.session_id === origin.board.activeSessionId;
+    if ((choice === 'allow_always' || choice === 'accept-all') &&
+        (!owner || requiresOneTimeConsent(request) || localShell)) {
+      return { ok: false, message: 'Allow this request once instead.' };
+    }
+    const decision = choice === 'accept-all' ? 'allow' : choice;
+    const review = sessionReview(request);
+    if (review && decision !== 'deny') {
       const blocked = moveApprovalBlock(review.move);
-      if (decision !== 'deny' && blocked) return { ok: false, message: blocked };
-      if (decision !== 'deny' && (decision !== 'allow' || review.missingPreview ||
-          current.phase !== 'ready' || current.pendingSessionId !== null || current.workspaceBusy ||
-          state.composerOwner !== current.composerOwner)) {
+      if (blocked) return { ok: false, message: blocked };
+      if (decision !== 'allow' || review.missingPreview || origin.pendingSessionId !== null || origin.workspaceBusy) {
         return { ok: false, message: 'Review the request again after the chat finishes loading.' };
       }
     }
-    try {
-      const delivered = await replyPermission(request.id, decision);
-      if (!delivered) {
-        update((s) => {
-          if (review && !s.board.permissions.includes(request)) return s;
-          const next = dismissPermission(s.board, request.id);
-          if (review && state.composerOwner !== s.composerOwner) return { ...s, board: next };
-          return { ...s, board: pushAlert(next, 'error',
-            'That permission request is no longer pending — the runtime already resolved it.') };
-        });
-        return { ok: false, message: 'This request is no longer pending.' };
-      }
-      return { ok: true };
-    } catch (reason) {
-      return { ok: false, message: describeError(reason) };
-    }
-  }
 
-  /**
-   * T60: the modal's "Accept all in this chat" action — answer the current
-   * request allow-once and switch the request's ROOT chat (subagent children
-   * resolve to their parent) to `acceptAll`, persisted per chat. Only that
-   * chat is affected; the global auto-accept preference is untouched. One
-   * toast is shown on success; the modal's normal error path handles failures.
-   */
-  async function handlePermissionAcceptAllInChat(
-    request: PermissionRequest,
-  ): Promise<{ ok: boolean; message?: string }> {
-    const owner = permissionScope(ref.current.board, request.session_id);
-    if (requiresOneTimeConsent(request)) {
-      return { ok: false, message: 'This request needs a one-time decision.' };
+    const result = await permissionReplies.submit(request,
+      () => replyPermission(request.id, decision), () => checkPermissionPending(request.id));
+    if (result === 'discarded' || mount !== replyMount.current) return { ok: false };
+    const current = ref.current;
+    const head = currentPermission(current.board.permissions);
+    const sameView = current.phase === 'ready' && origin.composerOwner === current.composerOwner;
+    if (result === 'retry') {
+      return { ok: false, message: choice === 'allow_always'
+        ? 'The request is still open. This action may require a one-time decision.'
+        : 'The request is still open.' };
     }
-    if (!owner || currentPermission(ref.current.board.permissions) !== request) {
-      return { ok: false, message: 'Could not verify the chat. Allow this request once instead.' };
+    if (head === request) {
+      update((s) => ({
+        ...s,
+        board: result === 'absent' || !sameView
+          ? dismissPermission(s.board, request.id)
+          : applyAgentEvent(s.board, { type: 'permission_resolved', request_id: request.id, decision }),
+      }));
     }
-    const result = await handlePermissionDecision(request, 'allow');
-    if (result.ok) {
-      const current = permissionScope(ref.current.board, request.session_id);
-      if (current?.root === owner.root && current.workspace === owner.workspace) {
+    if (result === 'absent') {
+      if (head === request && sameView) pushToast('info', 'This permission request is no longer pending.');
+      return { ok: false };
+    }
+    // A matching event may win the race with the command. It dismisses the
+    // prompt but never grants persistent access without a timely receipt.
+    if (choice === 'accept-all' && owner && sameView &&
+        (head === request || (!head && lastAllowed.current === request.id))) {
+      const scope = permissionScope(current.board, request.session_id);
+      if (result === 'accepted' && current.accessModes === origin.accessModes &&
+          !current.workspaceBusy && !current.pendingSessionId && !current.setupReconfigure &&
+          scope?.root === owner.root && scope.workspace === owner.workspace) {
         applyAccessMode(owner.root, 'acceptAll');
         pushToast('success', ACCEPT_ALL_IN_CHAT_TOAST);
       } else {
-        pushToast('info', 'Allowed once. The chat changed before access could be saved.');
+        pushToast('info', 'Allowed once. Future requests still use your previous settings.');
       }
     }
-    return result;
+    return { ok: true };
   }
 
   // --- T72 unified Workspace dock: selection / Inspector --------------------
@@ -12354,9 +12488,7 @@ export function App() {
     });
     if (restoreFocus && anchor) {
       // One tick so the tabpanel is hidden before focusing.
-      window.setTimeout(() => {
-        if (anchor.isConnected) anchor.focus({ preventScroll: true });
-      }, 0);
+      window.setTimeout(() => focusHeaderAction(anchor, reviewTriggerRef.current), 0);
     }
   }
 
@@ -12431,9 +12563,7 @@ export function App() {
       return next === s.workspaceDock ? s : { ...s, workspaceDock: next };
     });
     if (restoreFocus && anchor) {
-      window.setTimeout(() => {
-        if (anchor.isConnected) anchor.focus({ preventScroll: true });
-      }, 0);
+      window.setTimeout(() => focusHeaderAction(anchor, browserTriggerRef.current), 0);
     }
   }
 
@@ -12463,10 +12593,7 @@ export function App() {
       case 'inspector':
         closeInspector();
         if (restoreFocus) {
-          window.requestAnimationFrame(() => {
-            const button = inspectorTriggerRef.current;
-            if (button && button.isConnected) button.focus();
-          });
+          window.requestAnimationFrame(() => focusHeaderAction(inspectorTriggerRef.current));
         }
         return;
       default:
@@ -13308,10 +13435,7 @@ export function App() {
       return next === s.workspaceDock ? s : { ...s, workspaceDock: next };
     });
     if (restoreFocus) {
-      window.requestAnimationFrame(() => {
-        const button = filesButtonRef.current;
-        if (button && button.isConnected) button.focus();
-      });
+      window.requestAnimationFrame(() => focusHeaderAction(filesButtonRef.current));
     }
   }
 
@@ -14231,6 +14355,12 @@ export function App() {
       state.selectionRevision === current.selectionRevision &&
       state.composerMenu === current.composerMenu;
   }, [state.composerOwner, state.composerRevision, state.selectionRevision, state.composerMenu]);
+  // The callback identity also marks the original draft revision. Revalidate
+  // live refs before accepting native events arriving between React commits.
+  const ownsDictation = useCallback(() =>
+    ownsAction() && state.preferences.activeTabId === ref.current.preferences.activeTabId &&
+    dictationAvailable(ref.current) && !sendInFlightRef.current && !mcpPromptBusyRef.current,
+  [ownsAction, state.preferences.activeTabId]);
   const onWorkspaceAccess = useCallback(() => {
     if (ownsAction()) openWorkspaceAccess();
   }, [ownsAction, state.workspaceAccess]);
@@ -15948,6 +16078,7 @@ export function App() {
     };
     const disarmPanelClose = () => { panelClosedAt.current = null; };
     const onBlur = () => {
+      focusReturnTicket.current += 1;
       disarmPanelClose();
       windowFocusedRef.current = false;
     };
@@ -16210,6 +16341,90 @@ export function App() {
   // undo and inspector stay at the right. No global top bar exists any more.
   const sessionMenuOpenForActive =
     board.activeSessionId !== null && state.sessionMenu?.sessionId === board.activeSessionId;
+
+  const undoDisabled = !board.activeSessionId || workerParent !== null || board.busy || state.undoing || state.resyncing;
+  const redoDisabled = !board.activeSessionId || workerParent !== null || board.busy || state.redoing || state.resyncing;
+  const artifactsDisabled = state.resyncing || !!artifactsBlocked(state);
+  const headerBadges = [
+    runBadge?.label, board.mode === 'explore' ? 'Explore' : '',
+    diagnosticsCount.total ? diagnosticsCount.total + ' diag' : '',
+    board.warnings.length ? pluralize(board.warnings.length, 'warning') : '',
+  ].filter((label): label is string => !!label);
+
+  function openHeaderActions(anchor: HTMLButtonElement) {
+    const header = anchor.closest('.session-panel-header');
+    const owner = state.composerOwner;
+    const current = () => {
+      const cur = ref.current;
+      return anchor.isConnected && !anchor.closest('[inert]') && cur.composerOwner === owner &&
+        cur.phase === 'ready' && cur.view === 'workbench' && !cur.setupReconfigure && !cur.workspaceBusy &&
+        cur.pendingSessionId === null && !cur.navigating && !currentPermission(cur.board.permissions);
+    };
+    if (!header || !current()) return;
+    // Measure only on demand. Container queries decide what fits in this
+    // particular chat column, including zoom, sidebar and open dock width.
+    const folded = (selector: string) => !header.querySelector(selector)?.getClientRects().length;
+    const navigation: ContextMenuItem[] = [];
+    if (folded('.session-navigation')) {
+      navigation.push(
+        { id: 'back', label: 'Go back', icon: ArrowLeft, enabled: canGoBack, shortcut: shortcuts.goBack,
+          onSelect: () => void navigateHistory('back') },
+        { id: 'forward', label: 'Go forward', icon: ArrowRight, enabled: canGoForward, shortcut: shortcuts.goForward,
+          onSelect: () => void navigateHistory('forward') },
+      );
+    }
+    if (breadcrumb.project !== null && folded('.session-crumb-project')) {
+      navigation.push({ id: 'project', label: 'Switch project…', icon: Folder, enabled: !projectSwitchLocked,
+        onSelect: () => openProjectMenu(anchor) });
+    }
+    navigation.push({ id: 'commands', label: 'Command palette', icon: Search, shortcut: shortcuts.palette,
+      onSelect: () => openPalette('all', anchor) });
+    const chat: ContextMenuItem[] = [];
+    if (family.rows.length) {
+      chat.push({ id: 'workers', label: 'Browse workers', icon: GitBranch, shortcut: shortcuts.workerSessions,
+        enabled: !workerBlocked, onSelect: () => browseWorkers(anchor) });
+    }
+    if (board.activeSessionId && workerParent === null) {
+      chat.push({ id: 'artifacts', label: 'Open chat artifacts', icon: Library,
+        enabled: !artifactsDisabled, onSelect: () => openArtifacts(anchor) });
+    }
+    const panels: ContextMenuItem[] = [];
+    if (folded('.dock-trigger-group')) {
+      panels.push(
+        { id: 'files', label: dockTriggerLabel('files', filesDockActive), icon: FolderTree,
+          shortcut: shortcuts.files, onSelect: toggleFilesPanel },
+        { id: 'review', label: dockTriggerLabel('review', reviewDockActive), icon: FileDiff,
+          shortcut: shortcuts.review, onSelect: () => reviewDockActive ? closeReview() : openReview(anchor) },
+        { id: 'browser', label: dockTriggerLabel('browser', browserDockActive), icon: Globe2,
+          shortcut: shortcuts.browser, onSelect: () => browserDockActive ? closeBrowser() : openBrowser(anchor) },
+        { id: 'inspector', label: dockTriggerLabel('inspector', inspectorDockActive), icon: Wrench,
+          onSelect: toggleInspector },
+        { id: 'dock', label: dockToggleLabel(state.workspaceDock.open, state.workspaceDock.tab),
+          icon: PanelRight, onSelect: toggleDock },
+      );
+    }
+    const history: ContextMenuItem[] = [
+      { id: 'undo', label: 'Undo snapshot', icon: Undo2, enabled: !undoDisabled,
+        onSelect: () => void handleUndo(), restoreFocusOnSelect: true },
+      { id: 'redo', label: 'Redo snapshot', icon: Redo2, enabled: !redoDisabled,
+        onSelect: () => void handleRedo(), restoreFocusOnSelect: true },
+    ];
+    const sections = [
+      { id: 'panels', items: panels }, { id: 'chat', items: chat },
+      { id: 'navigation', items: navigation }, { id: 'history', items: history },
+    ].filter((section) => section.items.length).map((section) => ({
+      ...section,
+      items: section.items.map((item) => ({
+        ...item, onSelect: () => current() ? item.onSelect() : undefined,
+      })),
+    }));
+    showContextMenu({
+      ...pointFromElement(anchor), anchor, label: 'More workspace actions', menuId: HEADER_MENU_ID,
+      header: { title: breadcrumb.title, meta: breadcrumb.project ?? undefined, badges: headerBadges },
+      sections, width: 254,
+    });
+  }
+
   const sessionHeader = (
     <header className="session-panel-header" data-tauri-drag-region>
       <div className="session-navigation" role="group" aria-label="Navigation history">
@@ -16323,7 +16538,7 @@ export function App() {
             {board.activeSessionId && workerParent === null && (
               <button type="button" className="icon-button topbar-action artifact-trigger"
                 aria-label="Open chat artifacts" title="Open chat artifacts" aria-haspopup="dialog"
-                disabled={state.resyncing || !!artifactsBlocked(state)}
+                disabled={artifactsDisabled}
                 onClick={(event) => openArtifacts(event.currentTarget)}>
                 <Library size={15} aria-hidden="true" /><span>Artifacts</span>
               </button>
@@ -16442,7 +16657,7 @@ export function App() {
                     ? 'Restoring the latest snapshot…'
                     : 'Undo — restore the latest file snapshot for this session'
                 }
-                disabled={!board.activeSessionId || workerParent !== null || board.busy || state.undoing || state.resyncing}
+                disabled={undoDisabled}
                 onClick={() => void handleUndo()}
               >
                 {state.undoing ? (
@@ -16460,7 +16675,7 @@ export function App() {
                     ? 'Restoring the undone snapshot…'
                     : 'Redo — restore the most recently undone file snapshot for this session'
                 }
-                disabled={!board.activeSessionId || workerParent !== null || board.busy || state.redoing || state.resyncing}
+                disabled={redoDisabled}
                 onClick={() => void handleRedo()}
               >
                 {state.redoing ? (
@@ -16475,6 +16690,12 @@ export function App() {
               shortcut={shortcuts.terminal}
               ariaShortcut={shortcutAriaMap?.toggleTerminal}
               onToggle={toggleTerminalPanel}
+            />
+            <HeaderActions
+              owner={state.composerOwner}
+              attention={board.warnings.length > 0 || diagnosticsCount.total > 0}
+              details={[...headerBadges, ...board.warnings].join('\n')}
+              onOpen={openHeaderActions}
             />
           </div>
         )}
@@ -16708,9 +16929,10 @@ export function App() {
             error={state.questions.error}
             submitKey={state.preferences.questionSubmitKey}
             isMac={IS_MAC_PLATFORM}
-            onSubmit={(answers) => void handleQuestionSubmit(answers)}
-            onSkip={() => void handleQuestionSkip()}
-            onClearError={clearQuestionError}
+            progress={questionProgress?.request === activeQuestion ? questionProgress : undefined}
+            onSubmit={(answers) => void handleQuestionReply(activeQuestion, answers)}
+            onSkip={() => void handleQuestionReply(activeQuestion)}
+            onClearError={() => clearQuestionError(activeQuestion)}
           />
         )}
         {workerParent !== null ? (
@@ -16772,6 +16994,7 @@ export function App() {
             ) : <Composer
               attachFileRef={attachFileRef}
               composeTarget={composeInput.target}
+              ownsDictation={dictationAvailable(state) ? ownsDictation : undefined}
               sessionId={board.activeSessionId}
               onShell={enterShell}
               value={state.draft}
@@ -17531,10 +17754,12 @@ export function App() {
         <PermissionModal
           key={sessionReview(permissionRequest) ? permissionRequest.id + ':' + state.composerOwner : permissionRequest.id}
           request={permissionRequest}
+          progress={permissionProgress?.request === permissionRequest
+            ? permissionProgress : automaticProgress.get(permissionRequest.id)}
           accessMode={permissionAccessMode}
           approvalBlocked={moveApprovalBlock(sessionReview(permissionRequest)?.move)}
           onceOnly={localShellRequest || permissionRoot === null}
-          onAcceptAllInChat={localShellRequest || permissionRoot === null ? undefined : () => handlePermissionAcceptAllInChat(permissionRequest)}
+          onAcceptAllInChat={localShellRequest || permissionRoot === null ? undefined : () => handlePermissionDecision(permissionRequest, 'accept-all')}
           onDecide={(decision) => handlePermissionDecision(permissionRequest, decision)}
         />
       )}
@@ -17789,6 +18014,17 @@ export function App() {
           projectBlocked={board.busy ? 'Finish the current turn' : navigationLocked(state) ? 'Workspace in use' : undefined}
           inventory={paletteInventory}
           onRefreshProjects={() => void refreshHomeOverview(true)}
+          archiveBlocked={state.pendingDelete ? 'Finish or undo the pending deletion first.'
+            : state.questions.pending.length || state.secretRequests.pending.length || state.permissionPending
+              ? 'Answer the pending request first.' : undefined}
+          onPickArchived={(row, source) => {
+            const cur = ref.current;
+            if (!cur.paletteOpen || cur.paletteMode !== 'quick' || cur.composerOwner !== state.composerOwner ||
+                cur.overview !== source || navigationLocked(cur) || cur.board.busy || cur.pendingDelete ||
+                cur.questions.pending.length || cur.secretRequests.pending.length || cur.permissionPending) return;
+            closePalette(false);
+            void handleOpenSession(row.id, { projectResult: { row, source }, restoreArchived: true });
+          }}
           onPickProjectChat={(row, source) => {
             const cur = ref.current;
             if (!cur.paletteOpen || cur.paletteMode !== state.paletteMode || cur.composerOwner !== state.composerOwner ||

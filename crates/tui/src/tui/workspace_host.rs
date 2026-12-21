@@ -592,6 +592,7 @@ impl Host {
             next.state.reset_diagnostics();
             next.state.clear_variant_request();
             next.state.commands = std::mem::take(&mut self.state.commands);
+            next.sync_prompt_catalog();
             next.state.agents = std::mem::take(&mut self.state.agents);
             next.state.catalog_models = std::mem::take(&mut self.state.catalog_models);
             // A reload may reassign the same model ID to another endpoint.

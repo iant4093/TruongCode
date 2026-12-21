@@ -72,6 +72,16 @@ export class AttachmentHistory {
     return this.steps[redo ? this.cursor : this.cursor - 1]?.kind === 'card';
   }
 
+  /** Read only the newest, unreplayed native edit of this exact live draft.
+   * A targeted reversal must never add, remove or reorder staged files. */
+  lastNative(text: string, files: Files) {
+    const step = this.steps.at(-1);
+    if (this.cursor !== this.steps.length || step?.kind !== 'native' || this.expected !== step.after ||
+        step.after.files !== files || step.after.text !== text || step.before.files.length !== files.length ||
+        step.before.files.some((file, index) => file.id !== files[index].id || file.data !== files[index].data)) return;
+    return step.before;
+  }
+
   /** Follow the browser's actual inputType and resulting string. The browser
    * may group ordinary keystrokes, but never skip past a media edit to find a
    * matching filename. If history diverged only the native text survives. */

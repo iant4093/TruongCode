@@ -43,6 +43,7 @@ import {
 import { copyToClipboard } from '../lib/clipboard';
 import { ensureHighlighter } from '../lib/highlight';
 import { loadReviewComments } from '../lib/reviewComments';
+import { REVIEW_LAYOUT_KEY } from '../lib/reviewLayout';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -393,6 +394,155 @@ afterEach(() => {
   document.documentElement.dataset.resolvedScheme = 'dark';
   document.documentElement.dataset.themePreset = 'default';
   vi.clearAllMocks();
+});
+
+describe('Responsive split Review', () => {
+  let resize: (width: number) => void;
+  const layout = () => q('.review-diff-view').dataset.reviewLayout;
+  const toggle = () => act(() => byTestId('review-layout').click());
+  const column = (side: 'old' | 'new') => qa('.diff-text[data-review-column="' + side + '"]');
+
+  beforeEach(() => {
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(readonly notify: (entries: unknown[]) => void) {}
+      observe(target: Element) {
+        if (!target.matches('.review-diff-pane')) return;
+        resize = (width) => act(() => this.notify([{ target, contentRect: { width } }]));
+      }
+      disconnect() {}
+    });
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('honors saved Split without changing anchors, words, tokens, comments, draft selection or patch bytes', async () => {
+    await renderPanel();
+    resize(800);
+    expect(layout()).toBe('unified');
+    expect(localStorage.getItem(REVIEW_LAYOUT_KEY)).toBeNull();
+    act(() => byTestId('review-copy-file-patch').click());
+    const patch = vi.mocked(copyToClipboard).mock.calls[0]![0];
+    const original = lineButton('old:2');
+    toggle();
+    expect(layout()).toBe('split');
+    expect(localStorage.getItem(REVIEW_LAYOUT_KEY)).toBe('split');
+    expect(lineButton('old:2')).toBe(original);
+    expect(column('old').map((item) => item.textContent)).toEqual([WORD_TEXTS[0], WORD_TEXTS[1], WORD_TEXTS[2], WORD_TEXTS[5]]);
+    expect(column('new').map((item) => item.textContent)).toEqual([WORD_TEXTS[0], WORD_TEXTS[3], WORD_TEXTS[4], WORD_TEXTS[5]]);
+    expect(qa('[data-review-anchor]')).toHaveLength(6);
+    expect(qa('[data-review-comment-button]')).toHaveLength(6);
+    expect(q('[data-review-anchor="old:2"]').style.gridRow).toBe(q('[data-review-anchor="new:2"]').style.gridRow);
+    expect(q('[data-review-anchor="old:2"] .diff-token.diff-word-remove').textContent).toBe('1');
+    expect(q('[data-review-anchor="new:2"] .diff-token.diff-word-add').textContent).toBe('2');
+    const parent = await addComment('old:2', 'Check this old value');
+    await addComment('new:2', 'Check this new value');
+    act(() => commentAction(parent, 'reply')!.click());
+    await flush();
+    const draft = q<HTMLTextAreaElement>('[data-review-comment-input]');
+    typeInto(draft, 'Reply about old');
+    draft.focus();
+    draft.setSelectionRange(2, 10, 'backward');
+    resize(679);
+    expect(layout()).toBe('unified');
+    expect(byTestId('review-layout').getAttribute('aria-pressed')).toBe('true');
+    expect(q('.review-layout-note').textContent).toContain('Widen Review for side-by-side diffs.');
+    resize(681.75);
+    expect(layout()).toBe('unified');
+    resize(682);
+    expect(layout()).toBe('split');
+    expect(localStorage.getItem(REVIEW_LAYOUT_KEY)).toBe('split');
+    expect(q('[data-review-comment-input]')).toBe(draft);
+    expect(document.activeElement).toBe(draft);
+    expect([draft.value, draft.selectionStart, draft.selectionEnd, draft.selectionDirection])
+      .toEqual(['Reply about old', 2, 10, 'backward']);
+    act(() => q<HTMLButtonElement>('[data-review-comment-action="save-comment"]').click());
+    await flush();
+    expect(q('[data-review-comment-thread="old:2"]').textContent).toContain('Reply about old');
+    expect(q('[data-review-comment-thread="new:2"]').textContent).not.toContain('Reply about old');
+    act(() => byTestId('review-copy-file-patch').click());
+    expect(vi.mocked(copyToClipboard).mock.calls.at(-1)![0]).toBe(patch);
+    vi.mocked(pickReviewPatchPath).mockResolvedValue('/repo/alpha/review.patch');
+    vi.mocked(exportReviewPatch).mockResolvedValue(exportResult());
+    act(() => byTestId('review-export-file-patch').click());
+    await flush();
+    expect(exportReviewPatch).toHaveBeenCalledWith('/repo/alpha/review.patch', {
+      source: 'session', base: null, sessionId: SESSION_ID, file: COUNTER_PATH,
+    });
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('copies or quotes just the selected side and waits through a selection or a live dock resize', async () => {
+    localStorage.setItem(REVIEW_LAYOUT_KEY, 'split');
+    await renderPanel();
+    resize(680);
+    expect(layout()).toBe('split');
+    const pane = q('.review-diff-pane');
+    pane.classList.add('is-dock-resizing');
+    resize(500);
+    expect(layout()).toBe('split');
+    pane.classList.remove('is-dock-resizing');
+    await act(async () => { window.dispatchEvent(new Event('pointerup')); });
+    expect(layout()).toBe('unified');
+    resize(900);
+    const select = (from: HTMLElement, to: HTMLElement) => {
+      const range = document.createRange();
+      range.setStart(from, 0);
+      range.setEnd(to, to.childNodes.length);
+      window.getSelection()!.removeAllRanges();
+      window.getSelection()!.addRange(range);
+      act(() => { document.dispatchEvent(new Event('selectionchange')); });
+    };
+    const copy = () => {
+      const event = new Event('copy', { bubbles: true, cancelable: true });
+      const setData = vi.fn();
+      Object.defineProperty(event, 'clipboardData', { value: { setData } });
+      act(() => { pane.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+      return setData;
+    };
+    select(column('old')[1]!, column('new')[2]!);
+    expect(byTestId('review-quote-action').disabled).toBe(true);
+    expect(copy()).not.toHaveBeenCalled();
+    for (const side of ['old', 'new'] as const) {
+      const items = column(side);
+      const text = items.map((item) => item.textContent).join('\n');
+      select(items[0]!, items.at(-1)!);
+      resize(450);
+      expect(layout()).toBe('split');
+      expect(copy()).toHaveBeenCalledWith('text/plain', text);
+      act(() => byTestId('review-quote-action').click());
+      expect(onQuote).toHaveBeenLastCalledWith(expect.objectContaining({ text, role: 'review', detail: COUNTER_PATH }));
+      await flush();
+      expect(layout()).toBe('unified');
+      resize(900);
+    }
+    const old = column('old');
+    select(old[0]!, old.at(-1)!);
+    expect(byTestId('review-quote-action').disabled).toBe(false);
+    localStorage.setItem(REVIEW_LAYOUT_KEY, 'unified');
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: REVIEW_LAYOUT_KEY })); });
+    expect(layout()).toBe('split');
+    expect(copy()).toHaveBeenCalledWith('text/plain', old.map((item) => item.textContent).join('\n'));
+    toggle();
+    expect(localStorage.getItem(REVIEW_LAYOUT_KEY)).toBe('unified');
+    expect(layout()).toBe('unified');
+    expect(window.getSelection()?.isCollapsed).toBe(true);
+    expect(byTestId('review-quote-action').disabled).toBe(true);
+  });
+
+  it('defaults safely when the saved mode is malformed and survives a failed preference write', async () => {
+    localStorage.setItem(REVIEW_LAYOUT_KEY, 'unknown');
+    await renderPanel();
+    resize(800);
+    expect(layout()).toBe('unified');
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota'); });
+    try {
+      toggle();
+      expect(layout()).toBe('split');
+      expect(toasts.some((toast) => toast.text.includes('Could not remember'))).toBe(true);
+    } finally {
+      write.mockRestore();
+    }
+  });
 });
 
 describe('T102 Review diff — word highlights with T92 tokens intact', () => {

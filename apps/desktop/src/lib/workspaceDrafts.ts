@@ -33,7 +33,7 @@ export interface DraftBook {
 }
 
 type Store = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
-const efforts = new Set(['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+const efforts = new Set(['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent']);
 const MAX_BOOK_LENGTH = 2_000_000;
 
 function local(): Store | null {

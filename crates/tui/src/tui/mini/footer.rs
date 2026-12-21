@@ -43,6 +43,15 @@ impl Preview {
             *self = Self::default();
             return None;
         };
+        // Wait through the first server burst. A short reply can otherwise
+        // appear once in the ephemeral status row and again above it on commit.
+        // The host's busy ticks wake us even if no further text arrives.
+        if state
+            .stream_text_since
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(180))
+        {
+            return None;
+        }
         let Some(TranscriptEntry::Assistant { message_id, text }) = state.transcript.last() else {
             return None;
         };

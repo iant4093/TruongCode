@@ -99,6 +99,7 @@ afterEach(() => {
 async function mount(
   busy: boolean, emptyPlan = false, primaryMode?: SessionDto['mode'], draft = false,
   models: WorkspaceSnapshot['models'] = [],
+  restored = 'My parent draft',
 ) {
   let displayed: WorkspaceSnapshot = snapshot(worker, busy);
   if (primaryMode) {
@@ -138,7 +139,7 @@ async function mount(
       default: throw new Error('Unexpected native request ' + command);
     }
   });
-  saveDrafts({ [draftStorageKey(owner.id)]: 'My parent draft' });
+  saveDrafts({ [draftStorageKey(owner.id)]: restored });
   saveQueueStore(enqueuePrompt(loadQueueStore(), worker.id, 'Earlier queued worker prompt').store);
   await act(async () => root.render(createElement(App)));
   return () => {
@@ -190,6 +191,47 @@ describe('MCP prompt delivery identity', () => {
       vi.useRealTimers();
     }
   }
+
+  it('never forwards a restored command to a freshly connected server without reselection', async () => {
+    bridge.prompts = [initial];
+    await mount(false, false, 'build', false, [], '/peer_one:review private');
+    const input = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    expect(input.value).toBe('/peer_one:review private');
+    await enterDraft();
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'invoke_mcp_prompt')).toBe(false);
+    expect(input.value).toBe('/peer_one:review private');
+    expectNoSubmissions();
+    await typeDraft('/peer_one:');
+    await typeDraft('/peer_one:review reviewed');
+    await enterDraft();
+    expect(bridge.invoke).toHaveBeenCalledWith('invoke_mcp_prompt', {
+      expectedWorkspace: '/work/demo', expected: initial, arguments: { topic: 'reviewed' },
+    });
+  });
+
+  it.each(['changed client', 'wrong server', 'incomplete', 'empty'])('does not enqueue a %s MCP result', async (cause) => {
+    bridge.prompts = [initial];
+    await mount(false, false, 'build');
+    const input = await typeDraft('/peer_one:review topic');
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) => {
+      if (name !== 'invoke_mcp_prompt') return host(name, ...args);
+      await pending;
+      return {
+        server: cause === 'wrong server' ? 'peer/one' : initial.server, name: initial.name,
+        text: cause === 'empty' ? '  ' : 'do not enqueue this', truncated: cause === 'incomplete',
+      };
+    });
+    await enterDraft(true);
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'invoke_mcp_prompt')).toBe(true);
+    if (cause === 'changed client') await change([{ ...initial, connection: 'second-client' }]);
+    await act(async () => { finish(); });
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    expect(input.value).toBe('/peer_one:review topic');
+    expectNoSubmissions();
+  });
 
   it.each(['send', 'queue', 'steer'])('keeps a removed prompt out of %s and preserves the draft', async (action) => {
     bridge.prompts = [initial];

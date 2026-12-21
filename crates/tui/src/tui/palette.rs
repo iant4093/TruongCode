@@ -28,6 +28,7 @@ enum Action {
     Debug(&'static str),
     Locate(Uuid),
     OpenChats,
+    McpPrompts,
     Stash,
     Latest,
     Previous,
@@ -94,6 +95,7 @@ impl Row {
             Jobs => ("Inspect background shell jobs", "Session", ""),
             Workers => ("Browse worker activity", "Session", ""),
             Diff => ("Review live file changes", "Session", ""),
+            Todos => ("Review session tasks", "Session", ""),
             Editor => ("Edit in external editor", "Prompt", "Ctrl+X E"),
             Fast => ("Review one Fast turn · est. 2×", "Prompt", "Ctrl+X F"),
             Copy => ("Copy reply or chat", "Session", ""),
@@ -204,6 +206,7 @@ impl Row {
                             | Timeline
                             | View
                             | Diagnostics
+                            | Todos
                             | Queue
                             | Workers
                             | Diff
@@ -236,6 +239,7 @@ impl Row {
                             | Timeline
                             | View
                             | Diagnostics
+                            | Todos
                             | Media
                             | Parent
                             | Child
@@ -258,6 +262,7 @@ impl Row {
             {
                 return Some("Commands changed. Reopen the palette.");
             }
+            Action::Native(Todos) if self.command.is_empty() => {}
             Action::Native(expected)
                 if !state
                     .commands
@@ -287,6 +292,7 @@ impl Row {
             Action::Setting(_) => "Open the setting without changing it.",
             Action::Locate(_) => "Find this exact session ID in the current workspace.",
             Action::OpenChats => "Search recent primary chats by title, ID or folder.",
+            Action::McpPrompts => "Browse connected servers. Fetch and send require separate confirmation.",
             Action::Native(Builtin::PasteImage) => {
                 "Press Enter again to read the local clipboard. Ctrl+X Y keeps your draft."
             }
@@ -412,11 +418,23 @@ impl AppState {
             }
         }
         add(Row::new(
+            Action::McpPrompts,
+            "Browse MCP prompts",
+            "Assistant",
+            "",
+        ));
+        add(Row::new(
             Action::OpenChats,
             "Open chats across projects",
             "Workspace",
             "",
         ));
+        // Project commands may own /todos. Keep the native task view reachable.
+        if !self.native_todos() {
+            let mut tasks = Row::native(Builtin::Todos);
+            tasks.command.clear();
+            add(tasks);
+        }
         // A project /debug command keeps its slash name. The native
         // information view remains reachable from the system palette.
         if !self
@@ -630,6 +648,7 @@ impl AppState {
                 View => self.open_view(),
                 Find | Timeline => self.open_navigation(native == Timeline, ""),
                 Diagnostics => self.open_diagnostics("", false),
+                Todos => self.open_todos(false),
                 Clear => return vec![Effect::NewSession],
                 Sessions => return vec![Effect::OpenSessions],
                 Status => return vec![Effect::ShowStatus],
@@ -682,6 +701,7 @@ impl AppState {
             Action::Debug(target) => return self.open_debug(target, false),
             Action::Setting(selected) => self.overlay = Overlay::Transcript { selected },
             Action::Locate(id) => return vec![Effect::FindSession { session, id }],
+            Action::McpPrompts => self.open_mcp_prompts(None),
             Action::OpenChats => {
                 return self.workspace_command(
                     Some(WorkspaceList::Chats { focus: None }),

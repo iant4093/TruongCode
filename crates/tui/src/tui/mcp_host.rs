@@ -17,7 +17,7 @@ impl Host {
         self.runner_mcp_generation != self.runtime.mcp.tool_generation()
     }
 
-    /// Refresh only a visible picker. Running turns own their original
+    /// Refresh slash commands and any visible picker. Running turns own their original
     /// runner until they finish. A changed row invalidates its confirmation.
     pub(super) fn sync_mcp_picker(&mut self) -> bool {
         // One connection loss invalidates several catalogs. A bounded drain
@@ -27,15 +27,16 @@ impl Host {
                 break;
             }
         }
+        let changed = self.sync_prompt_catalog();
         let Overlay::Mcp(menu) = &self.state.overlay else {
-            return false;
+            return changed;
         };
         if menu.working || menu.session != self.session_id {
-            return false;
+            return changed;
         }
         let mut next = self.mcp_picker(menu.session, &menu.query);
         if menu.rows == next.rows {
-            return false;
+            return changed;
         }
         if let Some(row) = menu.selection() {
             if let Some(index) = next
@@ -196,6 +197,7 @@ impl Host {
         let query = menu.query.clone();
         let name = outcome.name().to_owned();
         self.runtime.update_mcp_connection(outcome);
+        self.sync_prompt_catalog();
         self.rebuild_runner();
         let mut next = self.mcp_picker(self.session_id, &query);
         if let Some(i) = next.matches.iter().position(|&i| next.rows[i].name == name) {

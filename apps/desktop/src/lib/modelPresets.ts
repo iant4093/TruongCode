@@ -38,7 +38,7 @@ export function normalizePresets(value: unknown): ModelPreset[] {
     if (!row || typeof row !== 'object') continue;
     const { slot, modelId, provider, effort } = row;
     if (!MODEL_SLOTS.includes(slot) || slots.has(slot) || !validId(modelId) || !validId(provider)) continue;
-    if (![null, 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) continue;
+    if (![null, 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent'].includes(effort)) continue;
     slots.set(slot, { slot, modelId, provider, effort });
     if (slots.size === MODEL_SLOTS.length) break;
   }

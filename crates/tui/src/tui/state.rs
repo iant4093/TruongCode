@@ -176,6 +176,12 @@ pub enum Effect {
     SaveCredentials(Uuid),
     /// Inspect only the global server definitions already loaded by this runtime.
     OpenMcp { session: Uuid, query: String },
+    /// Review this exact typed command. Arguments stay out of effects.
+    ReviewMcpPrompt(Uuid),
+    /// Fetch from the reviewed server on an explicit confirmation.
+    FetchMcpPrompt(Uuid),
+    /// Submit the separately reviewed response as inert user text.
+    SendMcpPrompt(Uuid),
     /// Apply only the currently armed, displayed review.
     ToggleMcp(Uuid),
     /// Confirm or perform a workspace operation scoped to the displayed root.
@@ -459,6 +465,17 @@ impl ToolCard {
         }
     }
 
+    // Task arguments and failure details can include credentials or terminal
+    // escapes. Only the protected task view may display their labels.
+    fn for_transcript(call_id: &str, name: &str, arguments: &Value) -> Self {
+        let arguments = if name == "todowrite" {
+            Value::Null
+        } else {
+            arguments.clone()
+        };
+        Self::new(call_id, name, arguments)
+    }
+
     fn finish(
         &mut self,
         output: &str,
@@ -472,6 +489,16 @@ impl ToolCard {
             ToolStatus::Error
         } else {
             ToolStatus::Completed
+        };
+        let (output, images, diff) = if self.name == "todowrite" {
+            let message = if is_error {
+                "Task update failed."
+            } else {
+                "Task list updated."
+            };
+            (message, &[][..], None)
+        } else {
+            (output, images, diff)
         };
         self.output = output.to_owned();
         self.is_error = is_error;
@@ -651,6 +678,14 @@ pub struct Composer {
 }
 
 impl Composer {
+    pub(super) fn mcp_pin(&self) -> Option<&super::mcp_prompt::Pin> {
+        self.marks.mcp_pin.as_ref()
+    }
+
+    pub(super) fn set_mcp_pin(&mut self, pin: Option<super::mcp_prompt::Pin>) {
+        self.marks.mcp_pin = pin;
+    }
+
     pub(super) fn has_recall_draft(&self) -> bool {
         self.history_pos.is_some() && !self.draft.is_empty()
     }
@@ -716,6 +751,34 @@ impl Composer {
         self.record_submission(&prompt);
         self.clear();
         Some(prompt)
+    }
+}
+
+/// Help is measured in wrapped lines. Reconcile these on every resize.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HelpScroll {
+    pub offset: usize,
+    pub max: usize,
+    pub page: usize,
+}
+
+impl Default for HelpScroll {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            max: usize::MAX,
+            page: 10,
+        }
+    }
+}
+
+impl HelpScroll {
+    pub(super) fn advance(&mut self, rows: usize) {
+        self.offset = self.offset.saturating_add(rows).min(self.max);
+    }
+
+    pub(super) fn back(&mut self, rows: usize) {
+        self.offset = self.offset.saturating_sub(rows);
     }
 }
 
@@ -1068,6 +1131,8 @@ pub enum Overlay {
     Credentials(Box<super::credentials::Form>),
     /// Inspect and manage MCP connections for the loaded workspace.
     Mcp(Box<super::mcp::Picker>),
+    /// Browse, request, or review a connected MCP prompt.
+    McpPrompt(Box<super::mcp_prompt::Panel>),
     /// Filter recent projects or select an existing checkout.
     Workspaces(super::workspace::WorkspaceMenu),
     /// A live list of tab ids. Never copy parked drafts into this overlay.
@@ -1090,6 +1155,8 @@ pub enum Overlay {
     Media(super::media::MediaViewer),
     /// Search current-session diagnostics without changing the draft.
     Diagnostics(super::diagnostics::DiagnosticsMenu),
+    /// Read-only tasks for this chat. The view holds only scroll state.
+    Todos(super::todos::View),
     /// Local usage over retained workspace history.
     Stats(Box<super::stats::View>),
     /// In-memory system diagnostics for the current chat.
@@ -1216,6 +1283,7 @@ impl Overlay {
             self,
             Overlay::Model { .. }
                 | Overlay::Mcp(_)
+                | Overlay::McpPrompt(_)
                 | Overlay::Credentials(_)
                 | Overlay::Workspaces(_)
                 | Overlay::Tabs { .. }
@@ -1226,6 +1294,7 @@ impl Overlay {
                 | Overlay::Diff(_)
                 | Overlay::Diagnostics(_)
                 | Overlay::Stats(_)
+                | Overlay::Todos(_)
                 | Overlay::Lineage(_)
                 | Overlay::Debug(_)
                 | Overlay::Palette(_)
@@ -1361,7 +1430,7 @@ pub struct AppState {
     /// Wrapped line inside that entry. New streamed output below the
     /// viewport must not move a reader through an earlier message.
     pub(super) viewport_line: usize,
-    pub(super) help_offset: usize,
+    pub(super) help_scroll: HelpScroll,
     /// Lines scrolled above the latest line when `follow_latest` is false.
     pub scroll_back: usize,
     /// Height of the last interactive transcript after composer layout.
@@ -1390,8 +1459,10 @@ pub struct AppState {
     /// T111: pending secret requests queued behind the active prompt (shown
     /// one at a time, oldest first).
     pub secret_backlog: VecDeque<PendingSecretRequest>,
-    /// Latest todo list from `TodoListUpdated`.
+    /// Filtered task labels and statuses with local ordinal IDs.
     pub todos: Vec<TodoItem>,
+    pub(super) todo_scope: Option<super::todos::Scope>,
+    pub(super) mcp_overview: Option<super::sidebar::McpOverview>,
     /// Recent diagnostic counts by normalized workspace-relative path.
     pub diagnostics: BTreeMap<String, usize>,
     pub(super) problems: super::diagnostics::Problems,
@@ -1409,6 +1480,9 @@ pub struct AppState {
     pub quit_armed: bool,
     /// Message id of the assistant text currently being streamed.
     pub stream_assistant: Option<Uuid>,
+    /// Start of the current continuous text segment. Mini uses this to avoid
+    /// flashing a preview for a reply that is already about to be committed.
+    pub(super) stream_text_since: Option<Instant>,
     /// Message id of the reasoning block currently being streamed.
     pub stream_reasoning: Option<Uuid>,
 }
@@ -1503,7 +1577,7 @@ impl AppState {
             navigation_cursor: None,
             viewport_entry: None,
             viewport_line: 0,
-            help_offset: 0,
+            help_scroll: HelpScroll::default(),
             scroll_back: 0,
             viewport_rows: PAGE_LINES,
             composer_width: usize::MAX,
@@ -1519,6 +1593,8 @@ impl AppState {
             pending_secret: None,
             secret_backlog: VecDeque::new(),
             todos: Vec::new(),
+            todo_scope: None,
+            mcp_overview: None,
             diagnostics: BTreeMap::new(),
             problems: Default::default(),
             composer: Composer::default(),
@@ -1530,6 +1606,7 @@ impl AppState {
             last_interrupt_at: None,
             quit_armed: false,
             stream_assistant: None,
+            stream_text_since: None,
             stream_reasoning: None,
         }
     }
@@ -1684,6 +1761,15 @@ impl AppState {
     /// Used for startup, `/clear`, Ctrl+N and Ctrl+L session switches. The
     /// editor and its recall history are local to one workspace and chat.
     pub fn begin_session(&mut self, session: &SessionRecord, messages: &[Message]) {
+        self.begin_session_with(session, messages, || None);
+    }
+
+    pub(super) fn begin_session_with(
+        &mut self,
+        session: &SessionRecord,
+        messages: &[Message],
+        protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
+    ) {
         self.variant_request = None;
         self.editor_context = None;
         self.debug.reset_session();
@@ -1738,7 +1824,7 @@ impl AppState {
         self.question_backlog.clear();
         self.pending_secret = None;
         self.secret_backlog.clear();
-        self.todos.clear();
+        self.reset_todos();
         self.reset_diagnostics();
         self.wheel = Default::default();
         self.stream_assistant = None;
@@ -1762,15 +1848,26 @@ impl AppState {
             }
             _ => messages,
         };
-        self.load_messages(replay);
+        self.load_messages_with(replay, || local.then(protect).flatten());
         if local {
             self.enter_tab(session);
+        } else {
+            self.reset_todos();
         }
     }
 
     /// Rebuild transcript entries, tool cards and token totals from persisted
     /// messages (session switch / initial history load).
     pub fn load_messages(&mut self, messages: &[Message]) {
+        self.load_messages_with(messages, || None);
+    }
+
+    fn load_messages_with(
+        &mut self,
+        messages: &[Message],
+        protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
+    ) {
+        let mut latest_tasks: Option<(usize, Uuid, &Value)> = None;
         // A provider may restart call numbering at each step. Match results
         // in order within the owning batch, never by a global last-result map.
         // Keep references to IDs and transcript positions, not copies of
@@ -1843,13 +1940,12 @@ impl AppState {
                             pending.clear();
                             first_call = false;
                         }
-                        let mut card =
-                            ToolCard::new(call_id.clone(), name.clone(), arguments.clone());
+                        let mut card = ToolCard::for_transcript(call_id, name, arguments);
                         card.message_id = Some(message.id);
                         pending
                             .entry((message.session_id, call_id, name))
                             .or_default()
-                            .push_back((self.transcript.len(), message.created_at));
+                            .push_back((self.transcript.len(), message.created_at, arguments));
                         self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
                     }
                     (
@@ -1865,7 +1961,15 @@ impl AppState {
                     ) => {
                         let key = (message.session_id, call_id, name);
                         let slot = pending.get_mut(&key).and_then(VecDeque::pop_front);
-                        let (index, elapsed) = if let Some((index, at)) = slot {
+                        let (index, elapsed) = if let Some((index, at, arguments)) = slot {
+                            if name == "todowrite"
+                                && !is_error
+                                && self.session_id == Some(message.session_id)
+                                // Parallel results can arrive out of assistant call order.
+                                && latest_tasks.is_none_or(|(last, _, _)| index > last)
+                            {
+                                latest_tasks = Some((index, message.session_id, arguments));
+                            }
                             // Persistence timestamps bound the whole tool
                             // batch, the same interval used by the live UI.
                             let ms = message
@@ -1891,13 +1995,16 @@ impl AppState {
                     }
                     (Role::Assistant | Role::User, MessagePart::Compaction { summary, .. }) => {
                         self.transcript.push(TranscriptEntry::Compaction {
-                            summary: summary.clone(),
+                            summary: super::todos::display_summary(summary),
                         });
                     }
                     // Provider replay and non-display metadata stay private.
                     _ => {}
                 }
             }
+        }
+        if let Some((_, session, arguments)) = latest_tasks {
+            self.restore_todos(session, arguments, protect().as_ref());
         }
         self.stream_assistant = None;
         self.stream_reasoning = None;
@@ -1915,6 +2022,14 @@ impl AppState {
     /// Events without a session id (`PermissionResolved`, global
     /// `Error`) are always considered.
     pub fn apply_event(&mut self, event: &AgentEvent) {
+        self.apply_event_with(event, || None);
+    }
+
+    pub(super) fn apply_event_with(
+        &mut self,
+        event: &AgentEvent,
+        protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
+    ) {
         if let (Some(current), Some(event_session)) = (self.session_id, event_session(event)) {
             self.tabs.observe(event, current, event_session);
             if current != event_session {
@@ -1986,6 +2101,9 @@ impl AppState {
                 message_id, delta, ..
             } => {
                 self.stream_reasoning = None;
+                if self.stream_assistant != Some(*message_id) {
+                    self.stream_text_since = Some(Instant::now());
+                }
                 self.stream_assistant = Some(*message_id);
                 push_or_append_text(&mut self.transcript, *message_id, delta);
             }
@@ -2006,7 +2124,7 @@ impl AppState {
             } => {
                 self.stream_assistant = None;
                 self.stream_reasoning = None;
-                let mut card = ToolCard::new(call_id.clone(), name.clone(), arguments.clone());
+                let mut card = ToolCard::for_transcript(call_id, name, arguments);
                 card.message_id = Some(*message_id);
                 card.started_at = Some(Instant::now());
                 card.diff_origin = diff::Origin::start(self, *session_id, name);
@@ -2014,7 +2132,10 @@ impl AppState {
             }
             AgentEvent::ToolCallProgress { call_id, delta, .. } => {
                 if let Some(card) = self.tool_card_mut(call_id) {
-                    if card.status == ToolStatus::Running && card.started_at.is_some() {
+                    if card.name != "todowrite"
+                        && card.status == ToolStatus::Running
+                        && card.started_at.is_some()
+                    {
                         card.progress.push_str(delta);
                     }
                 }
@@ -2089,13 +2210,15 @@ impl AppState {
             } => {
                 self.usage.compacted(*compacted_up_to_message_id);
                 self.transcript.push(TranscriptEntry::Compaction {
-                    summary: summary.clone(),
+                    summary: super::todos::display_summary(summary),
                 });
                 self.stream_assistant = None;
                 self.stream_reasoning = None;
             }
-            AgentEvent::TodoListUpdated { todos, .. } => {
-                self.todos = todos.clone();
+            AgentEvent::TodoListUpdated { session_id, todos } => {
+                if self.session_id == Some(*session_id) {
+                    self.update_todos(*session_id, todos, protect().as_ref());
+                }
             }
             AgentEvent::StepFinished {
                 message_id,
@@ -2904,7 +3027,7 @@ impl AppState {
     /// Open the help overlay.
     pub fn open_help(&mut self) {
         self.reset_interrupt();
-        self.help_offset = 0;
+        self.help_scroll = HelpScroll::default();
         self.overlay = Overlay::Help;
     }
 
@@ -3122,7 +3245,9 @@ impl AppState {
         let Some(command) = self
             .commands
             .iter()
-            .find(|command| !command.is_builtin() && command.name == parsed.name)
+            .find(|command| {
+                matches!(command.kind, SlashCommandKind::Custom) && command.name == parsed.name
+            })
             .cloned()
         else {
             return CustomCommandSubmit::NotCommand;
@@ -3135,6 +3260,13 @@ impl AppState {
             return CustomCommandSubmit::NotCommand;
         };
         let prompt = expand_command_template(&template, parsed.args_text);
+        if super::mcp_prompt::command(&prompt).is_some() {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Use the MCP prompt directly. No prompt was sent.",
+            );
+            return CustomCommandSubmit::Rejected;
+        }
         if super::credentials::reserved(&prompt) {
             self.push_notice(
                 NoticeKind::Warning,
@@ -3248,9 +3380,9 @@ impl AppState {
         let Some(parsed) = parse_command_draft(&draft) else {
             return false;
         };
-        self.commands
-            .iter()
-            .any(|command| !command.is_builtin() && command.name == parsed.name)
+        self.commands.iter().any(|command| {
+            matches!(command.kind, SlashCommandKind::Custom) && command.name == parsed.name
+        })
     }
 
     /// T98: validate a custom command's `model` override against the loaded
@@ -3363,6 +3495,7 @@ impl AppState {
         if matches!(
             self.overlay,
             Overlay::Diagnostics(_)
+                | Overlay::McpPrompt(_)
                 | Overlay::Jobs(_)
                 | Overlay::Workers(_)
                 | Overlay::Diff(_)
@@ -3370,6 +3503,7 @@ impl AppState {
                 | Overlay::Export(_)
                 | Overlay::Fork(_)
                 | Overlay::Stats(_)
+                | Overlay::Todos(_)
                 | Overlay::Lineage(_)
                 | Overlay::Debug(_)
         ) {
@@ -3602,6 +3736,7 @@ impl AppState {
             Overlay::Credentials(_) => {}
             Overlay::Settings(menu) => menu.navigate(delta),
             Overlay::Mcp(menu) => menu.select(wrap_index(menu.selected, menu.matches.len(), delta)),
+            Overlay::McpPrompt(menu) => menu.step(delta),
             Overlay::Workspaces(menu) => {
                 menu.visible_chat = None;
                 menu.selected = wrap_index(menu.selected, menu.matches.len(), delta);
@@ -3616,6 +3751,7 @@ impl AppState {
             Overlay::Media(menu) => {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
+            Overlay::Todos(menu) => menu.scroll(delta),
             Overlay::Stats(menu) => menu.scroll(delta),
             Overlay::Debug(menu) => menu.scroll(delta),
             Overlay::Lineage(menu) => {
@@ -3748,6 +3884,7 @@ impl AppState {
             Overlay::Sessions { .. }
             | Overlay::Skills { .. }
             | Overlay::Mcp(_)
+            | Overlay::McpPrompt(_)
             | Overlay::Credentials(_)
             | Overlay::Workspaces(_)
             | Overlay::Queue(_)
@@ -3756,6 +3893,7 @@ impl AppState {
             | Overlay::Workers(_)
             | Overlay::Diff(_)
             | Overlay::Diagnostics(_)
+            | Overlay::Todos(_)
             | Overlay::Stats(_)
             | Overlay::Lineage(_)
             | Overlay::Debug(_)
@@ -3875,6 +4013,7 @@ impl AppState {
                         | BuiltinCommand::Tabs
                         | BuiltinCommand::Media
                         | BuiltinCommand::Diagnostics
+                        | BuiltinCommand::Todos
                         | BuiltinCommand::Stats
                         | BuiltinCommand::Debug
                         | BuiltinCommand::Timeline
@@ -3915,6 +4054,7 @@ impl AppState {
                         | BuiltinCommand::Diff
                         | BuiltinCommand::Media
                         | BuiltinCommand::Diagnostics
+                        | BuiltinCommand::Todos
                         | BuiltinCommand::Stats
                         | BuiltinCommand::Debug
                         | BuiltinCommand::Lineage
@@ -3977,6 +4117,10 @@ impl AppState {
                     BuiltinCommand::Workers => self.request_workers(true),
                     BuiltinCommand::Diff => self.request_diff(true),
                     BuiltinCommand::Export => self.request_export(true),
+                    BuiltinCommand::Todos => {
+                        self.open_todos(true);
+                        Vec::new()
+                    }
                     BuiltinCommand::Diagnostics => {
                         self.open_diagnostics("", true);
                         Vec::new()
@@ -4065,6 +4209,10 @@ impl AppState {
                     }
                 }
             }
+            SlashCommandKind::McpPrompt(binding) => {
+                self.insert_mcp_prompt(binding, false);
+                vec![]
+            }
             SlashCommandKind::Custom => {
                 if self.has_files() {
                     self.warn_files_with_command();
@@ -4111,7 +4259,10 @@ impl AppState {
             return;
         }
         self.file_menu.reset();
-        if self.composer.selection().is_some() {
+        let mcp = self.pin_mcp_draft();
+        if self.composer.selection().is_some()
+            || mcp && self.composer.chars().iter().any(|c| c.is_whitespace())
+        {
             self.overlay = Overlay::None;
             return;
         }

@@ -14,6 +14,7 @@ impl Setting {
         match self {
             Self::Verbosity => "messages detail density compact",
             Self::Scrollbar => "scroll bar viewport position",
+            Self::Sidebar => "side bar overview panel usage tasks todo progress mcp servers",
             Self::Exploration => "exploration collapse files searches read grep",
             Self::Summaries => "fold summaries condensed context",
             Self::Thinking => "reasoning thoughts visibility",
@@ -66,6 +67,7 @@ impl TranscriptDisplay {
         match option {
             Setting::Verbosity => self.verbosity = initial.verbosity,
             Setting::Scrollbar => self.scrollbar = initial.scrollbar,
+            Setting::Sidebar => self.sidebar = initial.sidebar,
             Setting::Exploration => self.separate_exploration = initial.separate_exploration,
             Setting::Summaries => self.summaries = initial.summaries,
             Setting::Thinking => self.hide_thinking = initial.hide_thinking,

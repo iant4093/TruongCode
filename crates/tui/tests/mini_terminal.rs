@@ -935,3 +935,84 @@ fn mini_pty_open_chat_switch_keeps_other_project_titles_and_replies_private() {
     }
     assert_eq!(db.list_sessions().unwrap().len(), 3);
 }
+
+#[test]
+fn mini_pty_mcp_prompt_peer() {
+    use serde_json::{json, Value};
+    use std::io::BufRead;
+
+    if std::env::var("TRUONGCODE_TEST_PROMPT").as_deref() != Ok("test-peer-pta") {
+        return;
+    }
+    for line in io::stdin().lock().lines().map_while(Result::ok) {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(id) = message.get("id") else {
+            continue;
+        };
+        let result = match message["method"].as_str() {
+            Some("initialize") => {
+                json!({"protocolVersion":"2025-06-18","capabilities":{"prompts":{},"tools":{}},
+                        "serverInfo":{"name":"demo","version":"1"}})
+            }
+            Some("tools/list") => json!({"tools":[]}),
+            Some("prompts/list") => {
+                json!({"prompts":[{"name":"review","arguments":[{"name":"topic","required":true}]}]})
+            }
+            Some("prompts/get")
+                if message["params"]["arguments"] == json!({"topic":"PRIVATE_ARGUMENT"}) =>
+            {
+                json!({"messages":[{"role":"user","content":{"type":"text","text":"PRIVATE_REPLY"}}]})
+            }
+            _ => json!({}),
+        };
+        println!("{}", json!({"jsonrpc":"2.0","id":id,"result":result}));
+        io::stdout().flush().unwrap();
+    }
+    std::process::exit(0);
+}
+
+#[test]
+fn mini_pty_mcp_prompt_request_and_reply_stay_on_private_screen() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+    fs::write(
+        paths.global_config,
+        format!(
+            r#"
+[mcp.servers.demo]
+transport="stdio"
+command={}
+args=["--exact","mini_pty_mcp_prompt_peer","--nocapture","--format","terse","--test-threads=1"]
+[mcp.servers.demo.env]
+TRUONGCODE_TEST_PROMPT="test-peer-pta"
+"#,
+            serde_json::json!(std::env::current_exe().unwrap())
+        ),
+    )
+    .unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"\x1b[200~/demo:review PRIVATE_ARGUMENT\x1b[201~\r");
+    term.wait(ENTER);
+    term.wait("Ctrl+Y fetch");
+    term.send(b"\x19");
+    term.wait("PRIVATE_REPLY");
+    term.send(b"\x03\x1b[20~"); // Cancel review and stash the intact command with F9.
+    term.wait("Scrollback on");
+    let public = term.quit();
+    for private in [
+        "/demo:review",
+        "PRIVATE_ARGUMENT",
+        "PRIVATE_REPLY",
+        "Ctrl+Y fetch",
+    ] {
+        assert!(!public.contains(private));
+    }
+}

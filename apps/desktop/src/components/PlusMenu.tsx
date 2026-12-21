@@ -2,18 +2,19 @@
 // popover anchored to the quiet + button, offering Commands (/), Context (@),
 // Attach file… (native picker → workspace-relative @mention), Attach image…
 // (native multi-select image picker → staged thumbnails) and Attach PDF…
-// (native multi-select PDF picker → staged PDF chips, T115). Only real actions
+// (native multi-select PDF picker → staged PDF chips, T115), and on-device
+// dictation for an editable primary chat draft. Only real actions
 // are listed. Focus moves to the first item, arrows/Home/End move, Enter/Space
 // activate, Esc/click-away/Tab close and return focus to the + button.
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { AtSign, FileText, ImagePlus, Paperclip, Terminal } from 'lucide-react';
+import { AtSign, FileText, ImagePlus, Mic, Paperclip, Terminal } from 'lucide-react';
 import { placePopover } from '../lib/popover';
 import type { InputMedia } from '../contract';
 import { mediaHints } from '../lib/inputMedia';
 
-export type PlusMenuAction = 'commands' | 'context' | 'attach' | 'attach-image' | 'attach-pdf';
+export type PlusMenuAction = 'commands' | 'context' | 'attach' | 'attach-image' | 'attach-pdf' | 'dictate';
 
 export const PLUS_MENU_ID = 'composer-plus-menu';
 
@@ -59,17 +60,26 @@ const ITEMS: ReadonlyArray<{
     description: 'Add a PDF document',
     icon: FileText,
   },
+  {
+    id: 'dictate',
+    label: 'Dictate',
+    hint: null,
+    description: 'Use on-device speech in this draft',
+    icon: Mic,
+  },
 ];
 
 export function PlusMenu({
   anchor,
   media,
+  dictation,
   attaching,
   onSelect,
   onClose,
 }: {
   anchor: HTMLElement;
   media?: InputMedia;
+  dictation?: boolean;
   /** Which native picker is currently open (that item shows a busy state). */
   attaching: PlusMenuAction | null;
   onSelect: (action: PlusMenuAction) => void;
@@ -92,7 +102,7 @@ export function PlusMenu({
       const placement = placePopover(
         anchor.getBoundingClientRect(),
         { width: window.innerWidth, height: window.innerHeight },
-        { minWidth: 272, preferredWidth: 288, maxHeight: 280, estimatedHeight: 210 },
+        { minWidth: 272, preferredWidth: 288, maxHeight: dictation ? 332 : 280, estimatedHeight: dictation ? 262 : 210 },
       );
       setPosition({
         left: placement.left,
@@ -108,7 +118,7 @@ export function PlusMenu({
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', place, true);
     };
-  }, [anchor]);
+  }, [anchor, dictation]);
 
   useEffect(() => {
     itemRefs.current[0]?.focus();
@@ -184,6 +194,7 @@ export function PlusMenu({
         Add to prompt
       </div>
       {ITEMS.map((item, index) => {
+        if (item.id === 'dictate' && !dictation) return null;
         const Icon = item.icon;
         const description = (item.id === 'attach-image' ? hints.images
           : item.id === 'attach-pdf' ? hints.pdf : '') || item.description;

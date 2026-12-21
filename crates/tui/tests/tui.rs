@@ -3912,6 +3912,41 @@ fn safety_shortcuts_remain_visible_above_a_long_custom_command_list() {
 }
 
 #[test]
+fn terminal_help_keeps_local_slash_actions_discoverable_with_safety_controls_first() {
+    let mut state = dashboard_state();
+    state.open_help();
+    let first = buffer_text(&render_at(&state, 150, 48));
+    assert_contains(
+        &first,
+        &[
+            "Permission modal",
+            "Question form",
+            "Secret prompt",
+            "/detach",
+            "Home End",
+        ],
+        "first help page",
+    );
+    let mut pages = first;
+    for _ in 0..30 {
+        state.handle_key(press(KeyCode::PageDown), Instant::now());
+        pages.push_str(&buffer_text(&render_at(&state, 150, 48)));
+    }
+    assert_contains(
+        &pages,
+        &[
+            "/workers",
+            "/mcps",
+            "/todos",
+            "/lineage",
+            "/jobs",
+            "Ctrl+X shortcuts",
+        ],
+        "local commands",
+    );
+}
+
+#[test]
 fn terminal_help_can_scroll_and_close_on_narrow_screens() {
     let now = Instant::now();
     let mut state = dashboard_state();

@@ -239,6 +239,10 @@ jobs:
           codesign --verify --deep --strict "$app"
           actual=$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")
           test "$actual" = "$VERSION"
+          for key in NSMicrophoneUsageDescription NSSpeechRecognitionUsageDescription; do
+            purpose=$(plutil -extract "$key" raw -o - "$app/Contents/Info.plist")
+            test -n "$purpose"
+          done
           executable=Contents/MacOS/truongcode-desktop
           test -x "$app/$executable"
           lipo "$app/$executable" -verify_arch arm64

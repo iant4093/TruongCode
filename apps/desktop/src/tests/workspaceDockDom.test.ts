@@ -15,6 +15,7 @@ import { act, createElement, useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { getContextMenuRequest } from '../components/ContextMenu';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { paletteSettings } from '../lib/settingsSearch';
 import { CHILD_SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
@@ -379,6 +380,73 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     await act(async () => root.render(createElement(App)));
     await act(async () => { await vi.dynamicImportSettled(); });
   }
+
+
+  const headerAction = (id: string) =>
+    document.querySelector<HTMLButtonElement>('#workspace-header-menu [data-menu-item="' + id + '"]');
+
+  it('keeps folded workspace actions keyboard accessible and restores the visible trigger after closing the dock', async () => {
+    await mount(false);
+    const more = element('.header-more');
+    vi.spyOn(more, 'getClientRects').mockReturnValue({ length: 1 } as DOMRectList);
+    act(() => {
+      more.focus();
+      more.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    });
+    expect(more.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement).toBe(headerAction('files'));
+    for (const id of ['files', 'review', 'browser', 'inspector', 'dock', 'workers', 'artifacts',
+      'back', 'forward', 'project', 'commands', 'undo', 'redo']) {
+      expect(headerAction(id), id).toBeTruthy();
+    }
+    await act(async () => headerAction('files')!.click());
+    expect(state().slice(0, 2)).toEqual(['open', 'files']);
+    expect(more.getAttribute('aria-expanded')).toBe('false');
+    await activate('[data-dock-close]');
+    await act(async () => { await new Promise<void>((done) => requestAnimationFrame(() => done())); });
+    expect(state()[0]).toBe('closed');
+    expect(document.activeElement).toBe(more);
+
+    // A wider column already shows the dock and navigation buttons.
+    for (const selector of ['.dock-trigger-group', '.session-navigation', '.session-crumb-project']) {
+      vi.spyOn(element(selector), 'getClientRects').mockReturnValue({ length: 1 } as DOMRectList);
+    }
+    await activate('.header-more');
+    for (const id of ['files', 'review', 'browser', 'inspector', 'dock', 'back', 'forward', 'project']) {
+      expect(headerAction(id), id).toBeNull();
+    }
+    expect(headerAction('commands')).toBeTruthy();
+    expect(headerAction('undo')?.disabled).toBe(false);
+  });
+
+  it('retires a compact menu on chat change and ignores its stale actions even upon return', async () => {
+    await mount(false);
+    await activate('.header-more');
+    const menu = getContextMenuRequest();
+    const saved = menu?.sections.flatMap((section) => section.items);
+    const undo = saved?.find((item) => item.id === 'undo');
+    const files = saved?.find((item) => item.id === 'files');
+    expect(undo?.enabled).toBe(true);
+    expect(files).toBeTruthy();
+    await choose(SESSION_ID_2);
+    expect(activeChat()).toBe(SESSION_ID_2);
+    expect(getContextMenuRequest()).toBeNull();
+    await choose(SESSION_ID);
+    expect(activeChat()).toBe(SESSION_ID);
+    const count = native.invoke.mock.calls.length;
+    await act(async () => { await files!.onSelect(); await undo!.onSelect(); });
+    expect(native.invoke.mock.calls.length).toBe(count);
+    expect(state()[0]).toBe('closed');
+  });
+
+  it('preserves the read-only worker restrictions in the compact menu', async () => {
+    await mount(false, CHILD_SESSION_ID);
+    await activate('.header-more');
+    expect(headerAction('undo')?.disabled).toBe(true);
+    expect(headerAction('redo')?.disabled).toBe(true);
+    expect(headerAction('artifacts')).toBeNull();
+    expect(headerAction('workers')).toBeTruthy();
+  });
 
   const activeChat = () => element('[role="tab"][aria-selected="true"][data-tab-id]')?.dataset.sessionId;
   const closeChoice = '[role="option"][aria-label="Close session tab"]';

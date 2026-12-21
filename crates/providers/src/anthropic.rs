@@ -403,6 +403,7 @@ impl PreparedRequest {
     ) -> Result<Self, ProviderError> {
         let adaptive = AdaptiveModel::from_id(&request.model_id);
         let (thinking, output_config) = match (adaptive, request.reasoning_effort) {
+            (_, Some(ReasoningEffort::Persistent)) => return Err(persistent_unsupported()),
             (Some(model), Some(effort)) => (
                 Some(WireThinking::Adaptive {
                     display: "summarized",
@@ -733,6 +734,12 @@ impl AdaptiveModel {
     }
 }
 
+fn persistent_unsupported() -> ProviderError {
+    ProviderError::Unsupported {
+        message: "Persistent requires a compatible Responses endpoint.".into(),
+    }
+}
+
 /// Deterministic mapping from [`ReasoningEffort`] to a valid Anthropic thinking budget.
 ///
 /// Anthropic requires `1024 <= budget_tokens < max_tokens`; budgets that would violate the
@@ -746,6 +753,7 @@ fn thinking_budget(effort: ReasoningEffort, max_tokens: u32) -> Result<u32, Prov
         ReasoningEffort::High => 8_192,
         ReasoningEffort::XHigh => 12_000,
         ReasoningEffort::Max => 16_000,
+        ReasoningEffort::Persistent => return Err(persistent_unsupported()),
     };
     let budget = desired.min(max_tokens.saturating_sub(1));
     if budget < MIN_THINKING_BUDGET {
@@ -1944,6 +1952,23 @@ mod tests {
             reasoning_effort: None,
             prompt_cache_breakpoints: Vec::new(),
         }
+    }
+
+    #[test]
+    fn persistent_never_maps_to_adaptive_or_budgeted_thinking() {
+        let mut req = request();
+        req.reasoning_effort = Some(ReasoningEffort::Persistent);
+        for id in ["claude-opus-5-5", "claude-sonnet-4-5"] {
+            req.model_id = id.to_owned();
+            assert!(matches!(
+                PreparedRequest::build(&config(), &req),
+                Err(ProviderError::Unsupported { .. })
+            ));
+        }
+        assert!(matches!(
+            thinking_budget(ReasoningEffort::Persistent, 8192),
+            Err(ProviderError::Unsupported { .. })
+        ));
     }
 
     #[test]

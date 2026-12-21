@@ -123,6 +123,11 @@ mod tests {
         let (name, variant) = resolve(&catalog, "muse-ember-1.1#minimal").unwrap();
         assert_eq!(name, "muse-ember-1.1");
         assert_eq!(variant.unwrap().0, Some(ReasoningEffort::Minimal));
+        let (_, persistent) = resolve(&catalog, "gpt-6.3-astra#persistent").unwrap();
+        assert_eq!(persistent.unwrap().0, Some(ReasoningEffort::Persistent));
+        assert!(resolve(&catalog, "openai/gpt-6.3-astra#persistent").is_err());
+        assert!(resolve(&catalog, "gpt-6.3-astra#disabled").is_err());
+        assert!(resolve(&catalog, "gpt-6.2-sol#persistent").is_err());
         assert!(resolve(&catalog, "google/gemini-4-carbon#max").is_err());
         assert!(resolve(&catalog, "groq/openai/gpt-oss-120b#max").is_err());
         assert!(resolve(&catalog, "grok-4.20-0309-reasoning#high").is_err());

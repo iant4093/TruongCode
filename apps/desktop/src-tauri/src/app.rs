@@ -1917,6 +1917,24 @@ impl AppRuntime {
         }
     }
 
+    /// Check just a request already displayed by the main webview. The
+    /// capture sink registers the id before forwarding its request and only
+    /// removes it on resolution. A retired or poisoned registry cannot
+    /// establish absence. Never copy a target or preview into this response.
+    pub async fn check_permission_pending(&self, request_id: &str) -> Result<bool, String> {
+        let id =
+            Uuid::parse_str(request_id).map_err(|_| "Invalid permission request id.".to_owned())?;
+        let state = self.inner.lock().await;
+        if state.retired {
+            return Err("The runtime has been shut down.".to_owned());
+        }
+        let pending = self
+            .pending_permissions
+            .lock()
+            .map_err(|_| "Could not verify the permission request.".to_owned())?;
+        Ok(pending.iter().any(|request| request.id == id))
+    }
+
     /// T43: questions currently awaiting a user answer, oldest first. This is
     /// the source of truth for a frontend reload (events may have been
     /// missed); empty on a fresh host or after every answer/skip/cancel.
@@ -6761,7 +6779,7 @@ impl AppRuntime {
     /// Change the reasoning-effort variant for the active model (T6.1).
     ///
     /// `effort` accepts the variant ids (`"default"`, `"minimal"`, `"low"`, `"medium"`,
-    /// `"high"`, `"xhigh"`, `"max"`); `None` and `"default"` both mean the
+    /// `"high"`, `"xhigh"`, `"max"`, `"persistent"`); `None` and `"default"` both mean the
     /// `Default` variant (no explicit effort sent to providers). The variant
     /// must be supported by the active model, otherwise a clean error is
     /// returned and nothing changes.
@@ -9378,6 +9396,27 @@ impl AppRuntime {
         )
     }
 
+    /// Identify this exact runtime and displayed chat without extending the
+    /// lifetime of a project switched away from during voice input.
+    pub(crate) async fn dictation_target(
+        &self,
+        workspace: &str,
+    ) -> Option<crate::dictation::Target> {
+        let state = self.inner.lock().await;
+        let runtime = state.runtime.as_ref()?;
+        if state.retired || runtime.workspace_key != workspace {
+            return None;
+        }
+        let session = state.session.as_ref();
+        if session.is_some_and(|row| row.parent_id.is_some()) {
+            return None;
+        }
+        Some(crate::dictation::Target {
+            runtime: Arc::downgrade(runtime),
+            chat: session.map(|row| (row.id, row.created_at)),
+        })
+    }
+
     /// Clone the active runtime or return the stored clean error.
     async fn require_runtime(&self) -> Result<Arc<Runtime>, String> {
         let state = self.inner.lock().await;
@@ -9854,7 +9893,7 @@ fn parse_reasoning_effort_arg(raw: Option<&str>) -> Result<Option<ReasoningEffor
     }
     ReasoningEffort::parse(trimmed).map(Some).ok_or_else(|| {
         format!(
-            "unknown reasoning effort `{trimmed}`; expected one of default, minimal, low, medium, high, xhigh, max"
+            "unknown reasoning effort `{trimmed}`; expected one of default, minimal, low, medium, high, xhigh, max, persistent"
         )
     })
 }

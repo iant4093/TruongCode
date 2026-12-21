@@ -84,6 +84,8 @@ mod jobs_host;
 mod local_commands;
 #[path = "mcp_host.rs"]
 mod mcp_host;
+#[path = "mcp_prompt_host.rs"]
+mod mcp_prompt_host;
 #[path = "media_host.rs"]
 mod media_host;
 #[path = "model_host.rs"]
@@ -137,6 +139,10 @@ struct SubtaskOutcome {
 
 /// Results sent back from background turn / compaction tasks.
 enum Background {
+    McpPrompt {
+        ticket: Uuid,
+        reply: Option<zeroize::Zeroizing<String>>,
+    },
     Clipboard {
         id: Uuid,
         image: Result<crate::cli::attachments::ClipboardImage, &'static str>,
@@ -471,8 +477,11 @@ impl Host {
             == opencode_core::permission::engine::PermissionMode::AutoApprove;
         state.view = super::display::TranscriptDisplay::load(&runtime.loaded.paths.data_dir);
         state.load_favorites(&runtime.loaded.paths.data_dir);
+        mcp_prompt_host::install_catalog(&mut state, &runtime);
         state.usage.catalog(&runtime.loaded.catalog);
-        state.begin_session(&session, &messages);
+        state.begin_session_with(&session, &messages, || {
+            excerpt_host::reference_protection(&runtime, &secret_store).ok()
+        });
         state.set_active_agent(agent.clone());
         // Reconstruct recents from a bounded sample of primary chats in
         // this workspace. Workers and unknown models must not become targets.
@@ -559,6 +568,13 @@ impl Host {
     /// prefixes. Interactive permission prompts still use the normal event loop.
     pub(crate) async fn submit_initial(&mut self, prompt: &str) {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        if super::mcp_prompt::command(prompt).is_some() {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Review MCP prompts in the terminal. Startup arguments are not accepted.",
+            );
+            return;
+        }
         if super::credentials::reserved(prompt) {
             self.state.push_notice(
                 NoticeKind::Warning,
@@ -649,7 +665,12 @@ impl Host {
                     Err(error) => Err(error),
                 };
                 match result {
-                    Ok(text) => self.state.composer.set_text(&text),
+                    Ok(text) => {
+                        let pin = self.state.composer.mcp_pin().cloned();
+                        self.state.composer.set_text(&text);
+                        self.state.composer.set_mcp_pin(pin);
+                        self.state.pin_mcp_draft();
+                    }
                     Err(error) => self.state.push_notice(NoticeKind::Warning, error),
                 }
             }
@@ -879,6 +900,7 @@ impl Host {
         match event {
             Event::Key(key) => {
                 let prior_view = self.state.view;
+                let viewing_tasks = matches!(self.state.overlay, Overlay::Todos(_));
                 let reset = matches!(self.state.overlay, Overlay::Transcript { .. })
                     && matches!(key.code, crossterm::event::KeyCode::Char('r' | 'R'));
                 let local = self.state.session_id == Some(self.session_id)
@@ -889,6 +911,18 @@ impl Host {
                     }
                     excerpt_host::reference_protection(&self.runtime, &self.secret_store)
                 });
+                if !viewing_tasks
+                    && matches!(self.state.overlay, Overlay::Todos(_))
+                    && !self.state.todos.is_empty()
+                {
+                    let guard = local
+                        .then(|| {
+                            excerpt_host::reference_protection(&self.runtime, &self.secret_store)
+                                .ok()
+                        })
+                        .flatten();
+                    self.state.recheck_todos(guard.as_ref());
+                }
                 if prior_view != self.state.view
                     && self
                         .state
@@ -944,6 +978,9 @@ impl Host {
                 self.start_preview();
             }
             Event::Resize(_, _) => {
+                if let Overlay::McpPrompt(menu) = &mut self.state.overlay {
+                    menu.visible = false;
+                }
                 if let Overlay::Workspaces(menu) = &mut self.state.overlay {
                     menu.visible_chat = None;
                 }
@@ -974,6 +1011,14 @@ impl Host {
             && !matches!(
                 effect,
                 Effect::CopyDebug(_) | Effect::Quit | Effect::CancelTurn
+            )
+        {
+            return;
+        }
+        if matches!(self.state.overlay, Overlay::McpPrompt(_))
+            && !matches!(
+                effect,
+                Effect::FetchMcpPrompt(_) | Effect::SendMcpPrompt(_) | Effect::Quit
             )
         {
             return;
@@ -1026,7 +1071,7 @@ impl Host {
         }
         if matches!(
             self.state.overlay,
-            Overlay::Diagnostics(_) | Overlay::Palette(_)
+            Overlay::Diagnostics(_) | Overlay::Todos(_) | Overlay::Palette(_)
         ) && !matches!(effect, Effect::Quit | Effect::CancelTurn)
         {
             return;
@@ -1110,6 +1155,9 @@ impl Host {
                 Effect::SendPrompt(_)
                     | Effect::EditorLines(_)
                     | Effect::OpenMcp { .. }
+                    | Effect::ReviewMcpPrompt(_)
+                    | Effect::FetchMcpPrompt(_)
+                    | Effect::SendMcpPrompt(_)
                     | Effect::ToggleMcp(_)
                     | Effect::Workspace { .. }
                     | Effect::RunShell { .. }
@@ -1158,6 +1206,9 @@ impl Host {
             Effect::OpenCredentials { session, command } => self.open_credentials(session, command),
             Effect::ConnectModel(ticket) => self.connect_model(ticket),
             Effect::SaveCredentials(ticket) => self.save_credentials(ticket),
+            Effect::ReviewMcpPrompt(session) => self.review_mcp_prompt(session),
+            Effect::FetchMcpPrompt(ticket) => self.fetch_mcp_prompt(ticket),
+            Effect::SendMcpPrompt(ticket) => self.send_mcp_prompt(ticket),
             Effect::OpenMcp { session, query } => self.show_mcp(session, query),
             Effect::ToggleMcp(ticket) => self.toggle_mcp(ticket),
             Effect::Workspace { session, action } => {
@@ -1705,6 +1756,7 @@ impl Host {
                     | Overlay::Workers(_)
                     | Overlay::Diff(_)
                     | Overlay::Diagnostics(_)
+                    | Overlay::Todos(_)
                     | Overlay::Stats(_)
                     | Overlay::Debug(_)
                     | Overlay::Lineage(_)
@@ -1886,7 +1938,9 @@ impl Host {
             // the worker's agent sidecar or reviving any pending shell.
             self.active_agent = None;
             self.session_id = session.id;
-            self.state.begin_session(&session, messages);
+            self.state.begin_session_with(&session, messages, || {
+                excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
+            });
             self.state.model_id = session.model_id;
             return;
         }
@@ -1944,7 +1998,9 @@ impl Host {
         self.runner = runner;
         self.active_agent = active_agent.clone();
         self.session_id = session.id;
-        self.state.begin_session(&session, messages);
+        self.state.begin_session_with(&session, messages, || {
+            excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
+        });
         self.state.set_model(&self.runtime.model.id);
         self.state.set_active_agent(active_agent);
         self.refresh_agent_choices();
@@ -2286,6 +2342,7 @@ impl Host {
         self.options = options;
         self.events = new_events;
         self.mcp_changes = self.runtime.mcp.subscribe_changes();
+        self.sync_prompt_catalog();
         self.state.reset_diagnostics();
         self.state.usage.catalog(&self.runtime.loaded.catalog);
         self.state.catalog_models = self
@@ -2862,7 +2919,14 @@ impl Host {
                 self.state.followups.pause();
             }
         }
-        self.state.apply_event(&event);
+        if matches!(&event, AgentEvent::TodoListUpdated { session_id, .. }
+            if self.session_id != *session_id || self.state.workspace_root != self.runtime.workspace_root)
+        {
+            return;
+        }
+        self.state.apply_event_with(&event, || {
+            excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
+        });
     }
 
     /// T101: fold a broker question lifecycle event into the ask-user overlay.
@@ -2936,6 +3000,7 @@ impl Host {
 
     fn missed_events(&mut self, skipped: u64) {
         self.state.usage.missed();
+        self.state.reset_todos();
         if let Some(turn) = &mut self.state.mini_turn {
             turn.missed();
         }
@@ -2989,6 +3054,7 @@ impl Host {
     async fn handle_background(&mut self, message: Background) {
         match message {
             Background::Clipboard { id, image } => self.finish_clipboard(id, image),
+            Background::McpPrompt { ticket, reply } => self.finish_mcp_prompt(ticket, reply),
             Background::Mcp { ticket, outcome } => self.finish_mcp(ticket, *outcome),
             Background::Files { id, result } => self.file_results(id, result),
             Background::Stats { id, report } => {
@@ -3301,6 +3367,7 @@ mod tests {
     mod jobs;
     mod lineage;
     mod mcp;
+    mod mcp_prompt;
     mod media;
     mod move_session;
     mod open_chat;
@@ -3308,8 +3375,10 @@ mod tests {
     mod queue;
     mod recall;
     mod scrollbar;
+    mod sidebar;
     mod stats;
     mod tabs;
+    mod todos;
     mod usage;
     mod workers;
 
@@ -5581,7 +5650,9 @@ mod tests {
             Background::Media { .. } => panic!("expected a turn result, got a preview"),
             Background::Excerpt { .. } => panic!("expected a turn result, got file lines"),
             Background::Jobs { .. } => panic!("expected a turn result, got job review"),
-            Background::Mcp { .. } => panic!("expected a turn result, got MCP"),
+            Background::McpPrompt { .. } | Background::Mcp { .. } => {
+                panic!("expected a turn result, got MCP")
+            }
             Background::Stats { .. } => panic!("expected a turn result, got statistics"),
             Background::Files { .. } => panic!("expected a turn result, got file names"),
         }
@@ -5611,7 +5682,9 @@ mod tests {
             Background::Media { .. } => panic!("expected a subtask result, got a preview"),
             Background::Excerpt { .. } => panic!("expected a subtask result, got file lines"),
             Background::Jobs { .. } => panic!("expected a subtask result, got job review"),
-            Background::Mcp { .. } => panic!("expected a subtask result, got MCP"),
+            Background::McpPrompt { .. } | Background::Mcp { .. } => {
+                panic!("expected a subtask result, got MCP")
+            }
             Background::Stats { .. } => panic!("expected a subtask result, got statistics"),
             Background::Files { .. } => panic!("expected a subtask result, got file names"),
             Background::ShellCompleted { .. } => {

@@ -119,6 +119,10 @@ impl AppState {
             "stats" => return Some(self.open_stats(args.trim(), true)),
             "mcps" => return Some(self.request_mcp(args.trim(), true)),
             "debug" => return Some(self.open_debug(args.trim(), true)),
+            "todos" => {
+                self.open_todos(true);
+                return Some(Vec::new());
+            }
             "diagnostics" => {
                 self.open_diagnostics(args.trim(), true);
                 return Some(Vec::new());

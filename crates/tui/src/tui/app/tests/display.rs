@@ -67,18 +67,34 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
         Overlay::Transcript { selected: 0 }
     ));
     press(&mut host, KeyCode::End).await;
+    assert!(matches!(
+        host.state.overlay,
+        Overlay::Transcript { selected: 21 }
+    ));
+    assert_eq!(Setting::ALL[21], Setting::Colors);
+    press(&mut host, KeyCode::Up).await;
+    assert!(matches!(
+        host.state.overlay,
+        Overlay::Transcript { selected: 20 }
+    ));
+    assert_eq!(Setting::ALL[20], Setting::TurnSummary);
     press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
         Overlay::Transcript { selected: 19 }
     ));
-    assert_eq!(Setting::ALL[19], Setting::TurnSummary);
-    press(&mut host, KeyCode::End).await;
+    assert_eq!(Setting::ALL[19], Setting::Sidebar);
+    press(&mut host, KeyCode::Down).await;
     assert!(matches!(
         host.state.overlay,
         Overlay::Transcript { selected: 20 }
     ));
-    assert_eq!(Setting::ALL[20], Setting::Colors);
+    press(&mut host, KeyCode::End).await;
+    assert!(matches!(
+        host.state.overlay,
+        Overlay::Transcript { selected: 21 }
+    ));
+    assert_eq!(Setting::ALL[21], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -146,6 +162,7 @@ async fn palette_finds_display_toggles_without_editing_or_sending_drafts() {
         Setting::PasteSummary,
         Setting::TurnSummary,
         Setting::Colors,
+        Setting::Sidebar,
     ] {
         let before = host.state.view;
         host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;

@@ -83,6 +83,22 @@ fn app_alias(root: &Path, directory: &Path, filename: &str) -> Option<PathBuf> {
     (ok != 0 && tags.ReparseTag == IO_REPARSE_TAG_APPEXECLINK).then_some(path)
 }
 
+fn installed_exe(root: &Path, program: PathBuf) -> Option<PathBuf> {
+    let real = verified_windows_program(&program, root).ok()?;
+    let clean = verified_windows_path(&real).ok()?;
+    program
+        .as_os_str()
+        .eq_ignore_ascii_case(clean.as_os_str())
+        .then_some(clean)
+}
+
+pub(crate) fn system_powershell(root: &Path) -> Option<PathBuf> {
+    installed_exe(
+        root,
+        system_directory()?.join(r"WindowsPowerShell\v1.0\powershell.exe"),
+    )
+}
+
 pub(super) fn installed(root: &Path) -> Vec<Terminal> {
     let Ok(root) = root
         .canonicalize()
@@ -90,16 +106,7 @@ pub(super) fn installed(root: &Path) -> Vec<Terminal> {
     else {
         return vec![];
     };
-    let installed_exe = |program: PathBuf| {
-        let real = verified_windows_program(&program, &root).ok()?;
-        let clean = verified_windows_path(&real).ok()?;
-        program
-            .as_os_str()
-            .eq_ignore_ascii_case(clean.as_os_str())
-            .then_some(clean)
-    };
-    let legacy = system_directory()
-        .and_then(|system| installed_exe(system.join(r"WindowsPowerShell\v1.0\powershell.exe")));
+    let legacy = system_powershell(&root);
     let aliases = known_folder(CSIDL_LOCAL_APPDATA).map(|base| base.join(r"Microsoft\WindowsApps"));
     let alias = |file| {
         aliases
@@ -109,7 +116,7 @@ pub(super) fn installed(root: &Path) -> Vec<Terminal> {
     let pwsh = [CSIDL_PROGRAM_FILES, CSIDL_PROGRAM_FILESX86]
         .into_iter()
         .filter_map(known_folder)
-        .find_map(|base| installed_exe(base.join(r"PowerShell\7\pwsh.exe")))
+        .find_map(|base| installed_exe(&root, base.join(r"PowerShell\7\pwsh.exe")))
         .or_else(|| alias("pwsh.exe"));
     [
         ("powershell", "Windows PowerShell", legacy),

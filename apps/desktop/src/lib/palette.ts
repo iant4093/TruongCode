@@ -28,7 +28,7 @@ export const PALETTE_FILE_LIMIT = 8;
 /** T69: debounce before the palette asks the host for workspace file matches. */
 export const PALETTE_FILE_DEBOUNCE_MS = 150;
 
-export type PaletteMode = 'all' | 'commands' | 'quick' | 'projects' | 'archived' | 'closed' | 'workers';
+export type PaletteMode = 'all' | 'commands' | 'quick' | 'sessions' | 'projects' | 'archived' | 'closed' | 'workers';
 
 export const PALETTE_PROJECT_LIMIT = 5;
 
@@ -750,7 +750,7 @@ export type PaletteEntry =
   | { kind: 'setting'; setting: SettingHit; disabledReason?: string }
   | { kind: 'project'; project: SidebarProject; disabledReason?: string }
   | { kind: 'command'; command: PaletteCommand }
-  | { kind: 'session'; session: HomeSession; scoped?: boolean; reference?: boolean }
+  | { kind: 'session'; session: HomeSession; scoped?: boolean; reference?: boolean; verified?: boolean }
   | { kind: 'file'; file: WorkspaceFileMatch };
 
 /** Stable React key / aria option id for an entry. */
@@ -761,6 +761,9 @@ export function paletteEntryKey(entry: PaletteEntry): string {
   if (entry.kind === 'setting') return 'setting:' + entry.setting.tab + ':' + entry.setting.label;
   if (entry.kind === 'project') return `project:${entry.project.path}`;
   if (entry.kind === 'command') return `command:${entry.command.id}`;
+  if (entry.kind === 'session' && entry.verified) {
+    return `quick-session:${entry.session.id}:${entry.session.created_at}:${entry.session.workspace_path}`;
+  }
   if (entry.kind === 'session' && entry.reference) {
     return `reference:${entry.session.id}:${entry.session.created_at}:${entry.session.workspace_path}`;
   }
@@ -791,6 +794,8 @@ export function boundPaletteFiles(
 
 export interface PaletteScope {
   inventory?: ReferenceInventory;
+  verifySelection?: boolean;
+  showQuickActions?: boolean;
   workers?: readonly WorkerChoice[];
   workerBlocked?: string;
   closedSearch?: ClosedSearch;
@@ -861,19 +866,25 @@ export function paletteResults(
     }
   }
   const available = mode === 'commands' ? commands.filter((c) => c.id !== 'search-commands')
+    : mode === 'quick' && scope.showQuickActions && needle ? commands
     : mode === 'projects' || mode === 'quick' ? commands.filter((c) => c.id === 'open-folder')
-    : mode === 'archived' ? [] : commands;
+    : mode === 'archived' || mode === 'sessions' ? [] : commands;
   const matchedCommands = filterPaletteCommands(available, query);
   const matchedSessions = mode === 'commands' || mode === 'projects' ? []
     : mode === 'archived' ? filterPaletteSessions(scope.archived ?? [], query, Number.MAX_SAFE_INTEGER, [], 'archived')
-    : filterPaletteSessions(sessions, query, mode === 'quick' && needle ? Number.MAX_SAFE_INTEGER : PALETTE_SESSION_LIMIT, pinned, scope.inventory);
-  const reference = (mode === 'all' || mode === 'quick') && matchedSessions[0]?.id === parseSessionReference(query)
+    : filterPaletteSessions(sessions, query, mode === 'sessions' || (mode === 'quick' && needle)
+      ? Number.MAX_SAFE_INTEGER : PALETTE_SESSION_LIMIT, pinned, scope.inventory);
+  const reference = (mode === 'all' || mode === 'quick' || mode === 'sessions') &&
+    matchedSessions[0]?.id === parseSessionReference(query)
     ? matchedSessions[0] : null;
   const matchedFiles = mode === 'all' || mode === 'quick'
     ? (needle ? boundPaletteFiles(files) : boundPaletteFiles(scope.recentFiles ?? [], 5))
     : [];
-  const sessionEntries = matchedSessions.map((session): PaletteEntry => session === reference
-    ? { kind: 'session', session, reference: true } : { kind: 'session', session });
+  const sessionEntries = matchedSessions.map((session): PaletteEntry => ({
+    kind: 'session', session,
+    ...(session === reference && { reference: true }),
+    ...(scope.verifySelection && { verified: true }),
+  }));
   const fileEntries = matchedFiles.map((file) => ({ kind: 'file' as const, file }));
   const settingEntries = needle && scope.includeSettings && (mode === 'all' || mode === 'quick')
     ? paletteSettings(query).map((setting) => ({ kind: 'setting' as const, setting, disabledReason: scope.settingsBlocked }))

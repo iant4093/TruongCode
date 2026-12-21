@@ -304,7 +304,9 @@ pub struct RunArgs {
     ///
     /// Exact catalog IDs take priority. Select #minimal, #low, #medium, #high,
     /// #xhigh or #max on supported models, or #default for the provider
-    /// default. The variant applies to this turn only.
+    /// default. #persistent asks eligible Responses models to follow through
+    /// and verify within the step limit. It can use more tokens.
+    /// The variant applies to this turn only.
     ///
     /// For a continued session, omitting `--model` keeps the model recorded on
     /// the session (falling back to the configured mode model when it is no

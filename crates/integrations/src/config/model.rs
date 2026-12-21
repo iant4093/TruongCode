@@ -142,6 +142,27 @@ pub fn catalog_for(paths: &ConfigPaths) -> Result<ModelCatalog, ConfigError> {
             None => bundled,
         }
     };
+    // Honor explicit support from a user catalog only on a Responses
+    // transport. A provider override may have changed the wire protocol.
+    for model in &mut catalog.models {
+        let Some(levels) = &mut model.reasoning_efforts else {
+            continue;
+        };
+        let responses = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.id == model.provider)
+            .is_some_and(|provider| {
+                provider.kind == opencode_core::ProviderKind::OpenAiCompat
+                    && provider
+                        .base_url
+                        .trim_end_matches('/')
+                        .ends_with("/responses")
+            });
+        if !responses {
+            levels.retain(|level| *level != opencode_core::ReasoningEffort::Persistent);
+        }
+    }
     gateway_pdf_notice(&mut catalog);
     Ok(catalog)
 }

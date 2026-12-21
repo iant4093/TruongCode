@@ -237,6 +237,15 @@ pub async fn reply_permission(
     state.inner().reply_permission(&request_id, decision).await
 }
 
+/// Main-only, read-only recovery for a delayed or lost permission reply.
+#[tauri::command]
+pub async fn check_permission_pending(
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: String,
+) -> Result<bool, String> {
+    state.inner().check_permission_pending(&request_id).await
+}
+
 /// T43: questions currently awaiting an answer, oldest first. The frontend
 /// calls this on mount so a pending question survives a reload even though the
 /// `question-asked` event was missed. The turn is still blocked in the tool.

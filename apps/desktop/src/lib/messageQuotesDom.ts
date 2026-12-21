@@ -269,6 +269,35 @@ function reviewSelectionAnchorForNode(node: Node | null): ReviewSelectionAnchor 
   return { pane, body, chunk };
 }
 
+/** Exact plain text for Copy in a split diff. A range may cross the other
+ * column in DOM order even when the pointer stayed on one side. Null means
+ * an ordinary selection; empty means the endpoints cannot describe one side.
+ * The caller normalizes only for quotes. */
+export function splitReviewSelectionText(range: Range): string | null {
+  const start = elementForNode(range.startContainer);
+  const end = elementForNode(range.endContainer);
+  const view = start?.closest('[data-review-layout="split"]');
+  if (!view && !end?.closest('[data-review-layout="split"]')) return null;
+  const a = start?.closest(REVIEW_TEXT_CHUNK_SELECTOR);
+  const b = end?.closest(REVIEW_TEXT_CHUNK_SELECTOR);
+  if (!a && !b) return null;
+  if (!view || !view.isConnected || !a || !b || !view.contains(b)) return '';
+  if (a === b) return a.hasAttribute('data-review-blank') ? '' : range.toString();
+  const side = a.getAttribute('data-review-column');
+  if ((side !== 'old' && side !== 'new') || b.getAttribute('data-review-column') !== side) return '';
+  try {
+    const fragment = range.cloneContents();
+    const chunks: string[] = [];
+    for (const node of fragment.querySelectorAll(REVIEW_TEXT_CHUNK_SELECTOR)) {
+      if (node.getAttribute('data-review-column') !== side && !node.matches('.diff-hunk-head')) continue;
+      chunks.push(node.hasAttribute('data-review-blank') ? '' : node.textContent ?? '');
+    }
+    return chunks.join('\n');
+  } catch {
+    return '';
+  }
+}
+
 function collectReviewChunks(node: Node, chunks: string[]): void {
   if (node.nodeType !== 1) return;
   const element = node as Element;
@@ -290,6 +319,8 @@ function collectReviewChunks(node: Node, chunks: string[]): void {
  *  - normalizes with the layout-preserving `normalizeQuotePassage`.
  */
 export function extractReviewDiffSelectionText(range: Range): string {
+  const split = splitReviewSelectionText(range);
+  if (split !== null) return normalizeQuotePassage(split);
   let fragment: DocumentFragment;
   try {
     fragment = range.cloneContents();

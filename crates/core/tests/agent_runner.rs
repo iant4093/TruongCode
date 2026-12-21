@@ -2138,6 +2138,52 @@ async fn cache_breakpoints_are_omitted_when_caching_is_disabled() {
 }
 
 #[tokio::test]
+async fn persistent_turn_is_request_local_and_keeps_the_step_cap_and_project_instructions() {
+    let (read, calls) = mock_read_tool("lookup", "value");
+    let mut model = model_with(false, true);
+    model.reasoning_efforts = Some(vec![ReasoningEffort::Persistent]);
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("read_1", "lookup"),
+                call_args("read_1", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![text("verified"), done()]),
+        ])
+        .with_model(model)
+        .with_tools(vec![read])
+        .with_system_prompt("Keep this project instruction last.")
+        .with_max_steps(2)
+        .with_reasoning_effort(Some(ReasoningEffort::Persistent)),
+    );
+    let outcome = h.run("Verify the value").await.unwrap();
+    assert_eq!(outcome.steps, 2);
+    assert_eq!(outcome.final_text.as_deref(), Some("verified"));
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    let requests = h.requests();
+    assert_eq!(requests.len(), 2);
+    for (index, req) in requests.iter().enumerate() {
+        assert_eq!(req.reasoning_effort, Some(ReasoningEffort::Persistent));
+        assert_eq!(req.system_prompt.matches("Persistent mode").count(), 1);
+        assert!(req
+            .system_prompt
+            .ends_with("Keep this project instruction last."));
+        let clocks: Vec<_> = req
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::System)
+            .collect();
+        assert_eq!(clocks.len(), 1);
+        assert_eq!(req.messages.last(), Some(clocks[0]));
+        assert!(matches!(&clocks[0].parts[0], MessagePart::Text {text}
+            if text.contains(&format!("Step {} of 2", index + 1)) && text.contains("UTC")));
+    }
+    assert!(requests[1].system_prompt.contains("last model response"));
+    assert!(h.messages().iter().all(|m| m.role != Role::System));
+}
+
+#[tokio::test]
 async fn thinking_models_force_temperature_none_and_keep_reasoning_effort() {
     let mut h = harness(
         Options::new(vec![Script::ok(vec![text("ok"), done()])])

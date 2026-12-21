@@ -13,6 +13,7 @@ import {
   resolveQuoteAnchor,
   resolveQuoteSelection,
   resolveReviewQuoteSelection,
+  splitReviewSelectionText,
 } from '../lib/messageQuotesDom';
 
 const FIXTURE = `
@@ -366,6 +367,30 @@ PASS  src/app.test.ts</div>
 function textLength(id: string): number {
   return (el(id).textContent ?? '').length;
 }
+
+describe('Split review selection resolution', () => {
+  it('collects only the selected side’s code and partial token endpoints, preserving raw blanks for Copy', () => {
+    document.body.insertAdjacentHTML('beforeend', REVIEW_FIXTURE);
+    const view = el('review-pane').querySelector<HTMLElement>('.diff-view')!;
+    view.dataset.reviewLayout = 'split';
+    const lines = view.querySelector('.diff-lines')!;
+    lines.innerHTML = `
+      <span class="diff-text" data-review-column="old">old</span>
+      <span class="diff-text" data-review-column="new"><span id="first-token">  ☕é</span><span>\t </span></span>
+      <span class="diff-text" data-review-column="old" id="opposite">removed</span>
+      <button>Comment</button><div data-review-comment-ui>Private note</div>
+      <span class="diff-text" data-review-column="new" data-review-blank> </span>
+      <span class="diff-text" data-review-column="new"><span id="last-token">  変更,😊</span></span>`;
+    const selection = selectText(el('first-token').firstChild!, 1, el('last-token').firstChild!, 4);
+    expect(splitReviewSelectionText(selection.getRangeAt(0))).toBe(' ☕é\t \n\n  変更');
+    expect(resolveReviewQuoteSelection(selection)?.text).toBe(' ☕é\n\n  変更');
+    const single = selectText(el('last-token').firstChild!, 2, el('last-token').firstChild!, 7);
+    expect(splitReviewSelectionText(single.getRangeAt(0))).toBe('変更,😊');
+    const crossed = selectText(el('opposite').firstChild!, 0, el('last-token').firstChild!, 7);
+    expect(splitReviewSelectionText(crossed.getRangeAt(0))).toBe('');
+    expect(resolveReviewQuoteSelection(crossed)).toBeNull();
+  });
+});
 
 describe('T49 Review diff selection resolution', () => {
   beforeEach(() => {

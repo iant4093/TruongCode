@@ -43,8 +43,8 @@ use crate::tui::sessions::{
 };
 use crate::tui::state::scrollbar::{Track, THUMB};
 use crate::tui::state::{
-    AppState, NoticeKind, Overlay, PermissionModal, PermissionViewport, QuestionModal, SecretModal,
-    ToolCard, ToolStatus, TranscriptEntry, UserShell, MAX_COMPOSER_ROWS,
+    AppState, HelpScroll, NoticeKind, Overlay, PermissionModal, PermissionViewport, QuestionModal,
+    SecretModal, ToolCard, ToolStatus, TranscriptEntry, UserShell, MAX_COMPOSER_ROWS,
 };
 use crate::tui::theme::Theme;
 
@@ -56,12 +56,15 @@ mod export;
 mod fork;
 mod jobs;
 mod mcp;
+mod mcp_prompt;
 mod media;
 mod models;
 mod move_session;
 mod palette;
 mod settings;
+mod sidebar;
 mod stats;
+mod todos;
 mod workers;
 mod workspace_chats;
 
@@ -73,7 +76,7 @@ const MAX_COMPACTION_LINES: usize = 16;
 pub fn draw(frame: &mut Frame, state: &AppState) {
     if let Some(menu) = state.displayed_diff() {
         diff::draw(frame, menu, &Theme::default());
-    } else if super::debug::draw(frame, state).is_none() {
+    } else if super::debug::draw(frame, state).is_none() && todos::draw(frame, state).is_none() {
         draw_frame(frame, state);
     }
     super::theme::colors::finish(frame, state.monochrome());
@@ -89,6 +92,10 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     if let Some(layout) = super::debug::draw(frame, state) {
         if let Overlay::Debug(view) = &mut state.overlay {
             view.rendered(layout);
+        }
+    } else if let Some(layout) = todos::draw(frame, state) {
+        if let Overlay::Todos(menu) = &mut state.overlay {
+            menu.layout = layout;
         }
     } else {
         draw_chat(frame, state);
@@ -155,6 +162,10 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
                 && state.pending_secret.is_none()
                 && move_session::fits(frame.area(), review);
         }
+    }
+    let prompt_idle = state.tab_idle() && state.worker_parent.is_none();
+    if let Overlay::McpPrompt(menu) = &mut state.overlay {
+        mcp_prompt::prepare(frame.area(), menu, prompt_idle);
     }
     if let Overlay::Mcp(menu) = &mut state.overlay {
         menu.visible = menu.ticket.is_some()
@@ -279,9 +290,12 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
             && state.pending_question.is_none()
             && state.pending_secret.is_none();
     }
-    let (viewport, permission) = draw_frame(frame, state);
+    let (viewport, modals) = draw_frame(frame, state);
     state.bind_scrollbar(viewport.as_ref().and_then(|view| view.track));
-    state.permission_view = permission;
+    state.permission_view = modals.permission;
+    if let Some(help) = modals.help {
+        state.help_scroll = help;
+    }
     if let Some(viewport) = viewport {
         state.viewport_rows = viewport.height;
         state.viewport_entry = viewport.entry;
@@ -299,14 +313,17 @@ struct Viewport {
     line: usize,
 }
 
-fn draw_frame(
-    frame: &mut Frame,
-    state: &AppState,
-) -> (Option<Viewport>, Option<PermissionViewport>) {
+#[derive(Default)]
+struct ModalLayout {
+    permission: Option<PermissionViewport>,
+    help: Option<HelpScroll>,
+}
+
+fn draw_frame(frame: &mut Frame, state: &AppState) -> (Option<Viewport>, ModalLayout) {
     let theme = Theme::default();
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
-        return (None, None);
+        return (None, ModalLayout::default());
     }
     frame.render_widget(Block::new().style(theme.base()), area);
 
@@ -351,6 +368,7 @@ fn draw_frame(
     if tabs_height > 0 {
         render_tab_strip(frame, tabs_area, state, &theme);
     }
+    let transcript_area = sidebar::draw(frame, transcript_area, state, &theme);
     let offset = render_transcript(frame, transcript_area, state, &theme);
     render_composer(frame, composer_area, state, &theme);
     render_footer(frame, footer_area, state, &theme);
@@ -452,14 +470,18 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
                 .add_modifier(Modifier::ITALIC),
         ),
     ]);
-    if !state.todos.is_empty() {
-        let done = state
-            .todos
+    let tasks = state.current_todos();
+    if !tasks.is_empty() {
+        let done = tasks
             .iter()
             .filter(|todo| matches!(todo.status, TodoStatus::Completed))
             .count();
         left.push(Span::styled(
-            format!("   ☑ {done}/{}", state.todos.len()),
+            format!(
+                "   ☑ {done}/{}{}",
+                tasks.len(),
+                if state.todos_limited() { "+" } else { "" }
+            ),
             Style::new().fg(theme.secondary).bg(theme.surface),
         ));
     }
@@ -1677,7 +1699,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
             add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
         }
-        Overlay::Debug(_) | Overlay::Credentials(_) => {}
+        Overlay::Debug(_) | Overlay::Todos(_) | Overlay::Credentials(_) => {}
         Overlay::Lineage(_) => {
             add_key_hint(&mut spans, "↑↓", "select", theme);
             add_key_hint(&mut spans, "Enter", "open chat", theme);
@@ -1790,8 +1812,18 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             }
             add_key_hint(&mut spans, "Esc", "cancel", theme);
         }
-        Overlay::Mcp(_) => {
+        Overlay::McpPrompt(_) => {
+            add_key_hint(&mut spans, "↑↓", "navigate", theme);
+            add_key_hint(&mut spans, "Esc", "cancel", theme);
+        }
+        Overlay::Mcp(menu) => {
             add_key_hint(&mut spans, "Enter", "review", theme);
+            if menu
+                .selection()
+                .is_some_and(|row| row.connected && !row.ambiguous)
+            {
+                add_key_hint(&mut spans, "Tab", "prompts", theme);
+            }
             add_key_hint(&mut spans, "↑↓", "choose", theme);
             add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
@@ -2354,17 +2386,19 @@ fn render_modal_overlays(
     area: Rect,
     state: &AppState,
     theme: &Theme,
-) -> Option<PermissionViewport> {
+) -> ModalLayout {
+    let mut help = None;
     match &state.overlay {
         Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
         Overlay::Credentials(form) if state.credential_owner() => {
             credentials::draw(frame, area, form, theme)
         }
+        Overlay::McpPrompt(menu) => mcp_prompt::draw(frame, area, menu, theme),
         Overlay::Mcp(menu) => mcp::draw(frame, area, menu, theme),
         Overlay::Workspaces(menu) => render_workspaces(frame, area, menu, theme),
         Overlay::Tabs { .. } => render_tab_picker(frame, area, state, theme),
-        Overlay::Debug(_) => {}
+        Overlay::Debug(_) | Overlay::Todos(_) => {}
         Overlay::Lineage(menu) => render_lineage(frame, area, menu, theme),
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
         Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),
@@ -2428,7 +2462,7 @@ fn render_modal_overlays(
         }
         Overlay::Transcript { selected } => render_view(frame, area, state, *selected, theme),
         Overlay::Settings(menu) => settings::draw(frame, area, menu, state.view, theme),
-        Overlay::Help => render_help(frame, area, state, theme),
+        Overlay::Help => help = render_help(frame, area, state, theme),
         _ => {}
     }
     let permission = state
@@ -2448,7 +2482,11 @@ fn render_modal_overlays(
     if let Some(modal) = &state.pending_question {
         render_question_modal(frame, area, modal, theme);
     }
-    permission.filter(|_| state.pending_secret.is_none() && state.pending_question.is_none())
+    ModalLayout {
+        permission: permission
+            .filter(|_| state.pending_secret.is_none() && state.pending_question.is_none()),
+        help,
+    }
 }
 
 fn modal_block(title: String, color: Color, theme: &Theme) -> Block<'static> {
@@ -3722,9 +3760,14 @@ fn append_help_rows(
     }
 }
 
-fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+fn render_help(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) -> Option<HelpScroll> {
     if area.width < 30 || area.height < 8 {
-        return;
+        return None;
     }
     let width = area.width.saturating_sub(6).clamp(44, 136).min(area.width);
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
@@ -3740,10 +3783,13 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             Span::styled(*action, Style::new().fg(theme.text)),
         ])
     };
+    // A bare "/" opens the palette. Named commands belong alongside
+    // the slash list, leaving shortcuts and permission controls together.
+    let named_command = |key: &str| key.starts_with('/') && key != "/";
     let keys = |leader: bool| {
         KEY_BINDINGS
             .iter()
-            .filter(move |(key, _)| key.starts_with("Ctrl+X ") == leader)
+            .filter(move |(key, _)| !named_command(key) && key.starts_with("Ctrl+X ") == leader)
             .map(binding)
     };
     append_help_rows(&mut content, inner_width, keys(false));
@@ -3778,6 +3824,14 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         ])
     });
     append_help_rows(&mut content, inner_width, commands);
+    append_help_rows(
+        &mut content,
+        inner_width,
+        KEY_BINDINGS
+            .iter()
+            .filter(|(key, _)| named_command(key))
+            .map(binding),
+    );
     content.push(Line::from(Span::styled(
         "Editing a draft",
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
@@ -3805,19 +3859,34 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         theme,
     );
     let inner = block.inner(rect);
-    frame.render_widget(block, rect);
     if inner.height == 0 || inner.width == 0 {
-        return;
+        return None;
     }
-    let offset = state
-        .help_offset
-        .min(wrapped.len().saturating_sub(usize::from(inner.height)));
-    let visible: Vec<Line<'static>> = wrapped
-        .into_iter()
-        .skip(offset)
-        .take(usize::from(inner.height))
-        .collect();
+    let rows = usize::from(inner.height);
+    let max = wrapped.len().saturating_sub(rows);
+    let offset = state.help_scroll.offset.min(max);
+    let block = if max > 0 {
+        let range = format!("{}–{} / {}", offset + 1, offset + rows, wrapped.len());
+        let hint = if inner.width >= 54 {
+            " · ↑↓ PgUp PgDn Home End"
+        } else {
+            " · ↑↓"
+        };
+        block.title_bottom(Line::styled(
+            format!(" {range}{hint} "),
+            Style::new().fg(theme.muted),
+        ))
+    } else {
+        block
+    };
+    frame.render_widget(block, rect);
+    let visible: Vec<_> = wrapped.into_iter().skip(offset).take(rows).collect();
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);
+    Some(HelpScroll {
+        offset,
+        max,
+        page: rows.saturating_sub(1).max(1),
+    })
 }
 
 fn render_permission_modal(

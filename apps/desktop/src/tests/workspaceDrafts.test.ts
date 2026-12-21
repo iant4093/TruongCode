@@ -21,6 +21,14 @@ const item = { id: 'one', text: 'Review', createdAt: 1 };
 beforeEach(() => localStorage.clear());
 
 describe('project draft records', () => {
+  it('keeps an explicitly chosen Persistent variant when restoring a project draft', () => {
+    const record = patchDraft({ entries: [] }, workspace, {
+      text: 'Verify', choice: { ...choice, effort: 'persistent' },
+    });
+    expect(saveWorkspaceDrafts(record)).toBe(true);
+    expect(draftAt(loadWorkspaceDrafts(), workspace)?.choice?.effort).toBe('persistent');
+  });
+
   it('retains exact canonical owners and projects only the requested pending bucket', () => {
     const first = patchDraft({ entries: [] }, workspace, { text: ' keep\n', access: 'acceptEdits', choice });
     const book = patchDraft(first, 'C:/work/demo', { queue: [item] });

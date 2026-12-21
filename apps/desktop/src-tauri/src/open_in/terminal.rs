@@ -6,6 +6,8 @@ use super::{resolve_workspace_target, OpenInEditor};
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::system_powershell;
 
 #[derive(Debug)]
 struct Terminal {

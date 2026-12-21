@@ -246,11 +246,13 @@ pub enum BuiltinCommand {
     Workers,
     /// Inspect verified file changes from this terminal's current chat.
     Diff,
+    /// Review the displayed chat’s task list.
+    Todos,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 46] = [
+    pub const ALL: [BuiltinCommand; 47] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -297,6 +299,7 @@ impl BuiltinCommand {
         BuiltinCommand::Jobs,
         BuiltinCommand::Workers,
         BuiltinCommand::Diff,
+        BuiltinCommand::Todos,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -327,6 +330,7 @@ impl BuiltinCommand {
                 | Self::Jobs
                 | Self::Workers
                 | Self::Diff
+                | Self::Todos
                 | Self::Media
                 | Self::Diagnostics
                 | Self::Export
@@ -380,6 +384,7 @@ impl BuiltinCommand {
             BuiltinCommand::Jobs => "jobs",
             BuiltinCommand::Workers => "workers",
             BuiltinCommand::Diff => "diff",
+            BuiltinCommand::Todos => "todos",
             BuiltinCommand::Diagnostics => "diagnostics",
             BuiltinCommand::Export => "export",
             BuiltinCommand::Stats => "stats",
@@ -431,6 +436,7 @@ impl BuiltinCommand {
             BuiltinCommand::Jobs => "Inspect or stop this chat's background shells",
             BuiltinCommand::Workers => "Browse this chat's active and inactive workers",
             BuiltinCommand::Diff => "Review recorded edits and patches in this chat",
+            BuiltinCommand::Todos => "Review tasks and progress in this chat",
             BuiltinCommand::Diagnostics => "Search language-server issues · Ctrl+X L or /problems",
             BuiltinCommand::Lineage => "Browse the fork source and direct copies in this workspace",
             BuiltinCommand::Debug => "View debug info · /debug panel or /debug console",
@@ -450,6 +456,8 @@ pub enum SlashCommandKind {
     Builtin(BuiltinCommand),
     /// A user/project command template loaded from `.opencode/commands/*.md`.
     Custom,
+    /// A cached prompt offered by a trusted, connected MCP server.
+    McpPrompt(super::mcp_prompt::Binding),
 }
 
 /// One entry of the slash-command palette.
@@ -1445,7 +1453,8 @@ mod tests {
                 "paste-image",
                 "jobs",
                 "workers",
-                "diff"
+                "diff",
+                "todos"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1469,7 +1478,8 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 46);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 47);
+        assert_eq!(filter_slash_commands(&palette, "todos").first(), Some(&46));
         assert_eq!(filter_slash_commands(&palette, "diff").first(), Some(&45));
         assert_eq!(
             filter_slash_commands(&palette, "workers").first(),

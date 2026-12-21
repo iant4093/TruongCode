@@ -1,0 +1,370 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
+import { loadAccessModes, saveAccessModes } from '../lib/accessMode';
+import { MESSAGE_ID, NOW, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
+
+const host = vi.hoisted(() => ({
+  invoke: vi.fn(), listeners: new Map<string, (event: { payload: unknown }) => void>(),
+}));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: host.invoke }));
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, fn: (event: { payload: unknown }) => void) => {
+    host.listeners.set(name, fn);
+    return () => host.listeners.delete(name);
+  },
+}));
+vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const owner = session({ title: 'Original' });
+const other = session({ title: 'Another', id: SESSION_ID_2 });
+const sessions = [owner, other];
+const board = (active = owner) => snapshot({
+  session: active, sessions, running_session_id: owner.id, running_session_ids: [owner.id, other.id],
+  busy: true, messages: [userMessage(MESSAGE_ID, 'Review', NOW, active.id)],
+});
+const request = { id: 'permission', session_id: owner.id, target: 'src/file.txt', action: 'edit' };
+const question = { id: 'question', session_id: owner.id, call_id: 'call', created_at: NOW,
+  questions: [{ question: 'What next?', options: [{ label: 'Start' }], multiple: false, custom: true }] };
+const queued = { ...question, id: 'queued', session_id: other.id, call_id: 'queued-call' };
+const permission = vi.fn();
+const answer = vi.fn();
+const skip = vi.fn();
+const checkPermission = vi.fn();
+const pending = vi.fn();
+const load = vi.fn();
+const scroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView');
+let root: Root;
+let container: HTMLElement;
+const mount = () => act(async () => root.render(createElement(App)));
+const get = (selector: string) => container.querySelector<HTMLButtonElement>(selector)!;
+const choice = (decision: string) => get('[data-decision="' + decision + '"]');
+const check = () => Array.from(container.querySelectorAll('button')).find((button) => button.textContent === 'Check status')!;
+const emit = (payload: unknown, channel = 'agent-event') => act(async () => {
+  host.listeners.get(channel)!({ payload });
+});
+const ask = (item = question) => emit(item, 'question-asked');
+const permit = (item = request) => emit({ type: 'permission_requested', request: item });
+const resolved = (decision = 'allow') => emit({ type: 'permission_resolved', request_id: request.id, decision });
+const elapsed = (time: number) => act(async () => { await vi.advanceTimersByTimeAsync(time); });
+
+function delayed<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  Object.defineProperty(Element.prototype, 'scrollIntoView', { value: vi.fn(), configurable: true });
+  localStorage.clear();
+  pending.mockReset().mockResolvedValue([]);
+  permission.mockReset().mockResolvedValue(true);
+  checkPermission.mockReset().mockResolvedValue(true);
+  answer.mockReset().mockResolvedValue({ id: question.id, status: 'answered' });
+  skip.mockReset().mockResolvedValue({ id: question.id, status: 'skipped' });
+  load.mockReset().mockResolvedValue(board(other));
+  host.invoke.mockReset().mockImplementation(async (name: string, args: unknown) => {
+    switch (name) {
+      case 'bootstrap': return board();
+      case 'load_session': return load(args);
+      case 'get_home_overview': return { workspace_path: '/work/demo', sessions: [], projects: [] };
+      case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+      case 'list_projects': case 'list_empty_sessions': case 'pending_secret_requests': return [];
+      case 'reply_permission': return permission(args);
+      case 'check_permission_pending': return checkPermission(args);
+      case 'answer_question': return answer(args);
+      case 'skip_question': return skip(args);
+      case 'pending_questions': return pending();
+      default: throw new Error('Unexpected IPC');
+    }
+  });
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  if (scroll) Object.defineProperty(Element.prototype, 'scrollIntoView', scroll);
+  else Reflect.deleteProperty(Element.prototype, 'scrollIntoView');
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  localStorage.clear();
+  expect(host.invoke.mock.calls.some(([name]) => ['cancel_turn', 'stop_session_turn', 'send_prompt'].includes(name))).toBe(false);
+});
+
+describe('Permission reply recovery', () => {
+  it('deduplicates automatic approvals and recovers a refused one into manual review', async () => {
+    saveAccessModes({ [owner.id]: 'acceptAll' });
+    const receipt = delayed<boolean>();
+    permission.mockReturnValueOnce(receipt.promise);
+    await mount();
+    await permit();
+    await permit();
+    expect(permission).toHaveBeenCalledTimes(1);
+    expect(get('.permission-dialog')).toBeNull();
+    await act(async () => { receipt.resolve(false); });
+    expect(checkPermission).toHaveBeenCalledWith({ requestId: request.id });
+    expect(choice('deny').disabled).toBe(false);
+    await permit();
+    expect(permission).toHaveBeenCalledTimes(1);
+    await act(async () => choice('deny').click());
+    expect(permission).toHaveBeenLastCalledWith({ requestId: request.id, decision: 'deny' });
+    expect(get('.permission-dialog')).toBeNull();
+  });
+
+  it('never submits another automatic or manual approval while the first is uncertain', async () => {
+    saveAccessModes({ [owner.id]: 'acceptAll' });
+    const receipt = delayed<boolean>();
+    permission.mockReturnValueOnce(receipt.promise);
+    await mount();
+    await permit();
+    await elapsed(15_000);
+    expect(choice('deny').disabled).toBe(true);
+    await permit();
+    await act(async () => check().click());
+    await act(async () => { receipt.resolve(true); });
+    await permit();
+    expect(permission).toHaveBeenCalledTimes(1);
+    expect(get('.permission-dialog')).toBeNull();
+  });
+
+  it('discards automatic recovery when its turn finishes first', async () => {
+    saveAccessModes({ [owner.id]: 'acceptAll' });
+    const receipt = delayed<boolean>();
+    permission.mockReturnValueOnce(receipt.promise);
+    await mount();
+    await permit();
+    await emit({ type: 'turn_finished', session_id: owner.id, reason: 'completed', steps: 1 });
+    await act(async () => { receipt.resolve(false); });
+    await permit();
+    expect(permission).toHaveBeenCalledTimes(1);
+    expect(checkPermission).not.toHaveBeenCalled();
+    expect(get('.permission-dialog')).toBeNull();
+  });
+
+  it('accepts a single same-tick keyboard choice and advances without waiting for the event', async () => {
+    await mount();
+    await permit();
+    await permit({ ...request, id: 'next', target: 'another.rs' });
+    await act(async () => {
+      for (const key of ['y', 'c', 'n']) window.dispatchEvent(new KeyboardEvent('keydown', { key }));
+    });
+    expect(permission.mock.calls).toEqual([[{ requestId: request.id, decision: 'allow' }]]);
+    expect(get('.permission-target').textContent).toBe('another.rs');
+    await resolved();
+    await permit();
+    await act(async () => choice('deny').click());
+    expect(get('.permission-dialog')).toBeNull();
+    expect(permission).toHaveBeenCalledTimes(2);
+    expect(checkPermission).not.toHaveBeenCalled();
+    expect(loadAccessModes()).toEqual({});
+  });
+
+  it('handles a refused Always without removing a still-open one-time review', async () => {
+    await mount();
+    await permit();
+    permission.mockResolvedValueOnce(false);
+    await act(async () => choice('allow_always').click());
+    expect(checkPermission).toHaveBeenCalledWith({ requestId: request.id });
+    expect(get('.permission-error').textContent).toContain('one-time');
+    expect(choice('allow').disabled).toBe(false);
+    expect(permission).toHaveBeenCalledTimes(1);
+    await act(async () => choice('allow').click());
+    expect(permission).toHaveBeenLastCalledWith({ requestId: request.id, decision: 'allow' });
+    expect(get('.permission-dialog')).toBeNull();
+  });
+
+  it('only offers a status check while the write or the result remains uncertain', async () => {
+    const receipt = delayed<boolean>();
+    permission.mockReturnValueOnce(receipt.promise);
+    checkPermission.mockRejectedValueOnce(new Error('private fragment'));
+    await mount();
+    await permit();
+    await act(async () => choice('accept-all').click());
+    await elapsed(14_999);
+    expect(checkPermission).not.toHaveBeenCalled();
+    await elapsed(1);
+    expect(container.textContent).not.toContain('private fragment');
+    expect(get('.permission-awaiting').textContent).toContain('verify delivery');
+    await act(async () => check().click());
+    expect(get('.permission-awaiting').textContent).toContain('still open');
+    expect(choice('deny').disabled).toBe(true);
+    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' })));
+    await act(async () => { receipt.resolve(true); });
+    expect(permission).toHaveBeenCalledTimes(1);
+    expect(get('.permission-dialog')).toBeNull();
+    expect(loadAccessModes()).toEqual({});
+  });
+
+  it('recovers an expired permission and never upgrades access on a late receipt', async () => {
+    const receipt = delayed<boolean>();
+    permission.mockReturnValueOnce(receipt.promise);
+    checkPermission.mockResolvedValueOnce(false);
+    await mount();
+    await permit();
+    await act(async () => choice('accept-all').click());
+    await elapsed(15_000);
+    expect(get('.permission-dialog')).toBeNull();
+    await permit({ ...request, id: 'next' });
+    await act(async () => { receipt.resolve(true); });
+    expect(loadAccessModes()).toEqual({});
+    expect(choice('deny').disabled).toBe(false);
+  });
+
+  it.each(['allow', 'deny'])('handles an earlier %s event without persisting before a timely receipt', async (decision) => {
+    const receipt = delayed<boolean>();
+    permission.mockReturnValueOnce(receipt.promise);
+    await mount();
+    await permit();
+    await act(async () => choice('accept-all').click());
+    await resolved(decision);
+    expect(get('.permission-dialog')).toBeNull();
+    expect(loadAccessModes()).toEqual({});
+    await act(async () => { receipt.resolve(true); });
+    expect(loadAccessModes()).toEqual(decision === 'allow' ? { [owner.id]: 'acceptAll' } : {});
+  });
+
+  it('ignores a stale upgrade after another chat replaces the sending view', async () => {
+    const change = delayed<ReturnType<typeof board>>();
+    const receipt = delayed<boolean>();
+    load.mockReturnValueOnce(change.promise);
+    permission.mockReturnValueOnce(receipt.promise);
+    await mount();
+    await act(async () => get('.session-row[data-session-id="' + other.id + '"]').click());
+    expect(load).toHaveBeenCalledTimes(1);
+    await permit();
+    await act(async () => choice('accept-all').click());
+    await act(async () => { change.resolve(board(other)); });
+    await act(async () => { receipt.resolve(true); });
+    expect(permission).toHaveBeenCalledTimes(1);
+    expect(loadAccessModes()).toEqual({});
+  });
+
+  it('invalidates outstanding grants on unmount', async () => {
+    const receipt = delayed<boolean>();
+    permission.mockReturnValueOnce(receipt.promise);
+    await mount();
+    await permit();
+    await act(async () => choice('accept-all').click());
+    await act(async () => root.render(null));
+    await mount();
+    await act(async () => { receipt.resolve(true); });
+    expect(loadAccessModes()).toEqual({});
+    expect(checkPermission).not.toHaveBeenCalled();
+  });
+});
+
+describe('Question reply recovery', () => {
+  it('rejects stale dock handlers before React commits the new head', async () => {
+    await mount();
+    await ask();
+    await ask(queued);
+    const staleSkip = get('.question-skip');
+    await act(async () => {
+      host.listeners.get('question-resolved')!({ payload: { id: question.id, status: 'cancelled' } });
+      staleSkip.click();
+    });
+    expect(skip).not.toHaveBeenCalled();
+    expect(get('.question-dock').dataset.questionId).toBe(queued.id);
+  });
+
+  it('keeps draft and submit lock when a queued background question finishes', async () => {
+    const receipt = delayed<unknown>();
+    answer.mockReturnValueOnce(receipt.promise);
+    await mount();
+    await ask();
+    await ask(queued);
+    await act(async () => get('.question-option input').click());
+    await act(async () => {
+      get('.question-submit').click();
+      get('.question-skip').click();
+    });
+    await emit({ type: 'turn_finished', session_id: other.id, reason: 'completed', steps: 1 });
+    expect(get('.question-submit').disabled).toBe(true);
+    expect(get('.question-skip').disabled).toBe(true);
+    expect(answer).toHaveBeenCalledTimes(1);
+    expect(skip).not.toHaveBeenCalled();
+    await act(async () => { receipt.resolve({ id: question.id, status: 'answered' }); });
+    expect(get('.question-dock')).toBeNull();
+  });
+
+  it('rejects mismatched receipts and verifies a still-open question before an explicit retry', async () => {
+    await mount();
+    await ask();
+    await ask(queued);
+    pending.mockResolvedValue([question, queued]);
+    answer.mockResolvedValueOnce({ id: queued.id, status: 'answered' });
+    await act(async () => get('.question-option input').click());
+    await act(async () => get('.question-submit').click());
+    expect(get('.question-dock').dataset.questionId).toBe(question.id);
+    expect(get('.question-error').textContent).toContain('still open');
+    expect((get('.question-option input') as unknown as HTMLInputElement).checked).toBe(true);
+    expect(answer).toHaveBeenCalledTimes(1);
+    await act(async () => get('.question-submit').click());
+    expect(get('.question-dock').dataset.questionId).toBe(queued.id);
+    expect(get('.question-error')).toBeNull();
+    expect(answer).toHaveBeenCalledTimes(2);
+  });
+
+  it('accepts read-only recovery after a lost skip and fences the late result from the next question', async () => {
+    const receipt = delayed<unknown>();
+    skip.mockReturnValueOnce(receipt.promise);
+    await mount();
+    await ask();
+    await ask(queued);
+    pending.mockResolvedValueOnce([question, { ...question, session_id: 'mismatch' }]);
+    await act(async () => get('.question-skip').click());
+    await elapsed(29_999);
+    expect(pending).toHaveBeenCalledTimes(1);
+    await elapsed(1);
+    expect(get('.question-skip').disabled).toBe(true);
+    pending.mockResolvedValueOnce([queued]);
+    await act(async () => check().click());
+    expect(get('.question-dock').dataset.questionId).toBe(queued.id);
+    await act(async () => { receipt.resolve({ id: queued.id, status: 'skipped' }); });
+    expect(get('.question-dock').dataset.questionId).toBe(queued.id);
+    expect(skip).toHaveBeenCalledTimes(1);
+    expect(get('.question-skip').disabled).toBe(false);
+  });
+
+  it('does not leak host errors or enable a retry with mismatched owner metadata', async () => {
+    await mount();
+    await ask();
+    pending.mockResolvedValueOnce([{ ...question, session_id: other.id }]);
+    skip.mockRejectedValueOnce(new Error('private fragment'));
+    await act(async () => get('.question-skip').click());
+    expect(container.textContent).not.toContain('private fragment');
+    expect(get('.question-skip').disabled).toBe(true);
+    pending.mockResolvedValueOnce([question]);
+    await act(async () => check().click());
+    expect(get('.question-skip').disabled).toBe(false);
+    expect(skip).toHaveBeenCalledTimes(1);
+    await act(async () => get('.question-skip').click());
+    expect(skip).toHaveBeenCalledTimes(2);
+    expect(get('.question-dock')).toBeNull();
+  });
+
+  it('does not resurrect a settled question or drop a newer live request on a late bootstrap snapshot', async () => {
+    const initial = delayed<unknown>();
+    pending.mockReturnValueOnce(initial.promise);
+    await mount();
+    await ask();
+    await emit({ id: question.id, status: 'cancelled' }, 'question-resolved');
+    await ask(queued);
+    await act(async () => { initial.resolve([question]); });
+    await ask();
+    expect(get('.question-dock').dataset.questionId).toBe(queued.id);
+    await emit({ id: queued.id, status: 'skipped' }, 'question-resolved');
+    expect(get('.question-dock')).toBeNull();
+    expect(answer).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
+  });
+});

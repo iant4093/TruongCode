@@ -147,6 +147,30 @@ export function isPendingQuestionPayload(value: unknown): value is PendingQuesti
   });
 }
 
+/**
+ * A malformed status read is never evidence of absence. Preserve the object
+ * identity of an existing question so older callbacks cannot be retargeted
+ * when a queued question arrives. A UUID cannot change owner or contents.
+ */
+export function checkedQuestionQueue(
+  payload: unknown,
+  known: readonly PendingQuestion[],
+): PendingQuestion[] | undefined {
+  if (!Array.isArray(payload)) return undefined;
+  const ids = new Set<string>();
+  const pending: PendingQuestion[] = [];
+  for (const entry of payload) {
+    if (!isPendingQuestionPayload(entry) || ids.has(entry.id)) return undefined;
+    ids.add(entry.id);
+    const current = known.find((item) => item.id === entry.id);
+    if (current && (entry.session_id !== current.session_id || entry.call_id !== current.call_id ||
+        entry.created_at !== current.created_at ||
+        JSON.stringify(entry.questions) !== JSON.stringify(current.questions))) return undefined;
+    pending.push(current ?? entry);
+  }
+  return pending;
+}
+
 /** True when `value` looks like a `QuestionResolvedEvent` Tauri payload. */
 export function isQuestionResolvedPayload(value: unknown): value is QuestionResolvedEvent {
   if (typeof value !== 'object' || value === null) return false;
@@ -223,7 +247,7 @@ export function reconcileQuestions(
   const ids = new Set(pending.map((entry) => entry.id));
   return {
     ...state,
-    pending: pending.map((entry) => ({ ...entry })),
+    pending: [...pending],
     busyId: state.busyId !== null && ids.has(state.busyId) ? state.busyId : null,
     error: pending.length === 0 ? null : state.error,
   };

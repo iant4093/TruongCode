@@ -79,6 +79,7 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   ClipboardCopy,
+  Columns2,
   Check,
   CheckCheck,
   Copy,
@@ -177,6 +178,7 @@ import {
   type ReviewThread,
 } from '../lib/reviewComments';
 import { ReviewDiff } from './ReviewDiff';
+import { useReviewLayout } from '../lib/reviewLayoutView';
 import { fileTargetLabel, reviewFileTarget, type FileNavigation } from '../lib/fileNavigation';
 import { NoticeBanner } from './Notice';
 import { Spinner } from './ui';
@@ -330,6 +332,7 @@ export function ReviewPanel({
   const requestRef = useRef(0);
   const listRef = useRef<HTMLDivElement | null>(null);
   const diffRef = useRef<HTMLDivElement | null>(null);
+  const layout = useReviewLayout(diffRef, open && phase === 'ready');
 
   // A different session starts from its own first changed file and the default
   // Session source, and leaves the full-width state (T61 reset).
@@ -476,12 +479,13 @@ export function ReviewPanel({
           : next;
       });
     };
+    recompute();
     document.addEventListener('selectionchange', recompute);
     return () => document.removeEventListener('selectionchange', recompute);
-  }, [open, selectedPath]);
+  }, [open, selectedPath, layout.split]);
 
   const quoteSelectedDiff = useCallback(() => {
-    const current = selectionQuote ?? resolveReviewQuoteSelection();
+    const current = layout.split ? resolveReviewQuoteSelection() : selectionQuote ?? resolveReviewQuoteSelection();
     if (current === null) return;
     onQuote({
       role: current.role,
@@ -492,7 +496,7 @@ export function ReviewPanel({
     });
     clearTranscriptSelection();
     setSelectionQuote(null);
-  }, [onQuote, selectionQuote]);
+  }, [onQuote, selectionQuote, layout.split]);
 
   const files = review?.files ?? [];
   const groups = useMemo(() => groupReviewFiles(files), [files]);
@@ -2232,6 +2236,14 @@ export function ReviewPanel({
                           </button>
                         )}
                         {selectedCollapsible && (
+                          <button type="button" className="icon-button review-diff-action review-layout"
+                            aria-label="Side-by-side diff" aria-pressed={layout.preferred}
+                            title={layout.preferred ? 'Return to a unified diff' : 'Show before and after side by side'}
+                            data-testid="review-layout" onClick={layout.toggle}>
+                            <Columns2 size={13} strokeWidth={1.9} aria-hidden="true" /> Split
+                          </button>
+                        )}
+                        {selectedCollapsible && (
                           <button
                             type="button"
                             className={`icon-button review-diff-action review-inline-changes${
@@ -2363,6 +2375,11 @@ export function ReviewPanel({
                           className="review-diff-truncated"
                         />
                       )}
+                      {layout.preferred && !layout.split && (
+                        <div className="review-layout-note" role="status">
+                          Widen Review for side-by-side diffs.
+                        </div>
+                      )}
                       <div className="review-diff" id="review-diff-body">
                         <ReviewDiff
                           path={selected.path}
@@ -2371,6 +2388,7 @@ export function ReviewPanel({
                           threads={visibleThreads}
                           showComments={showComments}
                           showWordDiff={inlineChanges}
+                          split={layout.split}
                           activeAnchorKey={composerAnchorKey}
                           onCommentClick={openComposerForLine}
                           renderCommentSlot={renderCommentSlot}

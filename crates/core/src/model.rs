@@ -160,16 +160,17 @@ impl ModelSpec {
         }
     }
 
-    /// Selectable non-default reasoning efforts, weakest → strongest.
+    /// Ordered effort levels, then any explicitly declared special variant.
     ///
     /// The implicit Default always omits the effort from the request.
     /// Custom catalogs without explicit levels retain the original choices.
     pub fn reasoning_efforts(&self) -> Vec<ReasoningEffort> {
-        use ReasoningEffort::{High, Low, Max, Medium, Minimal, XHigh};
+        use ReasoningEffort::{High, Low, Max, Medium, Minimal, Persistent, XHigh};
         let levels = [Minimal, Low, Medium, High, XHigh, Max];
         match &self.reasoning_efforts {
             Some(allowed) => levels
                 .into_iter()
+                .chain([Persistent])
                 .filter(|level| allowed.contains(level))
                 .collect(),
             None if self.supports_reasoning_effort() => levels[1..].to_vec(),

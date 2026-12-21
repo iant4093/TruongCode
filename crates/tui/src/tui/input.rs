@@ -184,7 +184,8 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+Home / End", "First message or follow latest"),
     ("?", "Open this help (empty composer)"),
     ("F1", "Open offline help · /help or /docs"),
-    ("/mcps", "Manage MCP servers for this workspace · also /mcp"),
+    ("/mcps", "Tab browses connected prompts · /server:prompt [arguments]"),
+    ("/todos", "Review the working plan and task progress"),
     ("/debug", "Private overview · /debug panel or /debug console"),
     ("/", "Slash command palette at the start of the composer"),
     ("@", "Insert path · @file#2-8 previews lines · Ctrl+Y inserts"),
@@ -731,6 +732,9 @@ impl AppState {
         }
 
         if key.code == KeyCode::Enter && !alt && !shift {
+            if let Some(effects) = self.typed_mcp_prompt(key.kind == KeyEventKind::Press) {
+                return effects;
+            }
             if let Some(effects) = self.typed_paste_image(key.kind == KeyEventKind::Press) {
                 return effects;
             }
@@ -977,7 +981,10 @@ impl AppState {
     // Shared by ordinary Enter and a confirmed Fast turn. Capture history
     // and file markers only after the host has accepted the paid request.
     pub(super) fn take_direct_prompt(&mut self) -> Option<String> {
-        if super::credentials::reserved(&self.composer.text()) || self.composer.rejected_setup {
+        if super::mcp_prompt::command(&self.composer.text()).is_some()
+            || super::credentials::reserved(&self.composer.text())
+            || self.composer.rejected_setup
+        {
             return None;
         }
         if !self.files_compatible() {
@@ -991,6 +998,11 @@ impl AppState {
             }
             None => return None,
         };
+        self.record_submission(&prompt);
+        Some(prompt)
+    }
+
+    pub(super) fn record_submission(&mut self, prompt: &str) {
         self.overlay = Overlay::None;
         self.on_submission();
         self.busy = true;
@@ -1003,11 +1015,10 @@ impl AppState {
         if !prompt.is_empty() {
             self.transcript
                 .push(crate::tui::state::TranscriptEntry::User {
-                    text: prompt.clone(),
+                    text: prompt.to_owned(),
                 });
         }
         self.show_staged_files();
-        Some(prompt)
     }
 
     /// Translate a wheel event into transcript or overlay scrolling. The
@@ -1024,6 +1035,14 @@ impl AppState {
         }
         if matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
             self.leader_at = None;
+        }
+        if matches!(self.overlay, Overlay::Help) {
+            match kind {
+                MouseEventKind::ScrollUp => self.help_scroll.back(3),
+                MouseEventKind::ScrollDown => self.help_scroll.advance(3),
+                _ => {}
+            }
+            return;
         }
         if let Overlay::Diff(menu) = &mut self.overlay {
             match kind {
@@ -1075,9 +1094,11 @@ impl AppState {
                 | Overlay::Model { .. }
                 | Overlay::Palette(_)
                 | Overlay::Stats(_)
+                | Overlay::Todos(_)
                 | Overlay::Debug(_)
                 | Overlay::Lineage(_)
                 | Overlay::Mcp(_)
+                | Overlay::McpPrompt(_)
                 | Overlay::Workspaces(_)
                 | Overlay::Tabs { .. }
                 | Overlay::Queue(_)
@@ -1418,6 +1439,9 @@ impl AppState {
         if matches!(self.overlay, Overlay::Palette(_)) {
             return self.handle_palette_key(key);
         }
+        if matches!(self.overlay, Overlay::McpPrompt(_)) {
+            return self.mcp_prompt_key(key);
+        }
         if matches!(self.overlay, Overlay::Mcp(_)) {
             return self.mcp_key(key);
         }
@@ -1426,6 +1450,10 @@ impl AppState {
         }
         if matches!(self.overlay, Overlay::Debug(_)) {
             return self.debug_key(key);
+        }
+        if matches!(self.overlay, Overlay::Todos(_)) {
+            self.handle_todo_key(key);
+            return Vec::new();
         }
         if matches!(self.overlay, Overlay::Stats(_)) {
             return self.handle_stats_key(key);
@@ -1553,11 +1581,12 @@ impl AppState {
                 }
                 if !ctrl && !alt {
                     match key.code {
-                        KeyCode::Down => self.help_offset = self.help_offset.saturating_add(1),
-                        KeyCode::Up => self.help_offset = self.help_offset.saturating_sub(1),
-                        KeyCode::PageDown => self.help_offset = self.help_offset.saturating_add(10),
-                        KeyCode::PageUp => self.help_offset = self.help_offset.saturating_sub(10),
-                        KeyCode::Home => self.help_offset = 0,
+                        KeyCode::Down => self.help_scroll.advance(1),
+                        KeyCode::Up => self.help_scroll.back(1),
+                        KeyCode::PageDown => self.help_scroll.advance(self.help_scroll.page),
+                        KeyCode::PageUp => self.help_scroll.back(self.help_scroll.page),
+                        KeyCode::Home => self.help_scroll.offset = 0,
+                        KeyCode::End => self.help_scroll.offset = self.help_scroll.max,
                         _ => {}
                     }
                 }
@@ -2240,6 +2269,44 @@ mod tests {
         state.open_help();
         assert!(state.handle_key(suspend, now).is_empty());
         assert_eq!(state.composer.text(), "keep");
+    }
+
+    #[test]
+    fn help_wheel_and_pages_clamp_to_wrapped_rows_after_resize() {
+        use crate::tui::render;
+        let mut state = state();
+        state.view.mouse_capture = true;
+        state.open_help();
+        let draw = |state: &mut AppState, width, height| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| render::draw_interactive(frame, state))
+                .unwrap();
+        };
+        let now = Instant::now();
+        draw(&mut state, 50, 12);
+        assert_eq!(state.help_scroll.page, 7);
+        state.handle_key(press(KeyCode::PageDown), now);
+        assert_eq!(state.help_scroll.offset, 7);
+        state.handle_mouse(MouseEventKind::ScrollUp);
+        assert_eq!(state.help_scroll.offset, 4);
+        state.handle_key(press(KeyCode::End), now);
+        let last = state.help_scroll.max;
+        assert_eq!(state.help_scroll.offset, last);
+        for _ in 0..20 {
+            state.handle_key(press(KeyCode::PageDown), now);
+        }
+        state.handle_key(press(KeyCode::Up), now);
+        assert_eq!(state.help_scroll.offset, last - 1);
+        state.handle_mouse(MouseEventKind::ScrollDown);
+        assert_eq!(state.help_scroll.offset, last);
+        draw(&mut state, 150, 48);
+        assert!(state.help_scroll.max < last);
+        assert_eq!(state.help_scroll.offset, state.help_scroll.max);
+        state.handle_key(press(KeyCode::Home), now);
+        assert_eq!(state.help_scroll.offset, 0);
+        assert_eq!(state.scroll_back, 0);
     }
 
     #[test]

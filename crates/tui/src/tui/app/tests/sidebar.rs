@@ -1,0 +1,253 @@
+use super::*;
+use crate::tui::display::{Setting, TranscriptDisplay};
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use opencode_core::{
+    todo::{TodoItem, TodoStatus},
+    PermissionAction, PermissionRequest, TokenUsage,
+};
+
+fn draw(host: &mut Host) -> String {
+    fork_picker::draw(host, 142, 29)
+}
+
+async fn press(host: &mut Host, code: KeyCode) {
+    host.handle_terminal_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+        .await;
+}
+
+#[tokio::test]
+async fn session_sidebar_opt_in_is_owned_by_the_user_and_preserves_drafts() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_workspace_file("tui-view.json", r#"{"sidebar":true}"#);
+    let mut host = test_host(&fixture).await;
+    assert!(!host.state.view.sidebar);
+    assert!(!draw(&mut host).contains("Session usage"));
+    host.state.composer.set_text("unsent draft");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+    host_type(&mut host, "toggle session sidebar").await;
+    press(&mut host, KeyCode::Enter).await;
+    let Overlay::Transcript { selected } = host.state.overlay else {
+        panic!("expected view control")
+    };
+    assert_eq!(Setting::ALL[selected], Setting::Sidebar);
+    assert!(!host.state.view.sidebar);
+    press(&mut host, KeyCode::Enter).await;
+    press(&mut host, KeyCode::Esc).await;
+    assert!(TranscriptDisplay::load(&fixture.paths.data_dir).sidebar);
+    assert!(draw(&mut host).contains("Session usage"));
+    assert_eq!(host.state.composer.text(), "unsent draft");
+    assert_eq!(host.state.composer.cursor(), cursor);
+    host.state.composer.clear();
+    submit_draft(&mut host, "/settings sidebar").await;
+    assert!(
+        matches!(&host.state.overlay,Overlay::Settings(menu) if menu.choice()==Some(Setting::Sidebar))
+    );
+    assert!(draw(&mut host).contains("Session sidebar"));
+    press(&mut host, KeyCode::Esc).await;
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_sidebar_disappears_in_narrow_short_mini_and_worker_frames_without_moving_editor() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("A selected 界 draft");
+    host.state.composer.select_all();
+    let selection = host.state.composer.selection();
+    assert!(selection.is_some());
+    let width = 121;
+    fork_picker::draw(&mut host, width, 29);
+    let composer = host.state.composer_width;
+    host.state.change_view(Setting::Sidebar, false);
+    assert!(fork_picker::draw(&mut host, width, 29).contains("Session usage"));
+    assert_eq!(host.state.composer_width, composer);
+    for (w, h) in [(120, 29), (144, 12), (1, 1), (48, 8)] {
+        assert!(!fork_picker::draw(&mut host, w, h).contains("Session usage"));
+    }
+    host.state.mini_replay = Some(3);
+    assert!(!draw(&mut host).contains("Session usage"));
+    host.state.mini_replay = None;
+    host.state.worker_parent = Some(Uuid::new_v4());
+    assert!(!draw(&mut host).contains("Session usage"));
+    host.state.worker_parent = None;
+    assert!(draw(&mut host).contains("Session usage"));
+    assert_eq!(host.state.composer.selection(), selection);
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: host.session_id,
+        action: PermissionAction::Read,
+        target: "requested.txt".into(),
+        description: None,
+    });
+    assert!(draw(&mut host)
+        .to_ascii_lowercase()
+        .contains("permission required"));
+    assert!(host.state.pending_permission.is_some());
+    assert!(host.state.view.sidebar);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_sidebar_uses_scoped_usage_and_task_counts_only() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.change_view(Setting::Sidebar, false);
+    let model = host.state.model_id.clone();
+    host.state.usage_step(
+        Uuid::new_v4(),
+        &model,
+        TokenUsage {
+            input_tokens: 200,
+            output_tokens: 50,
+            cache_read_tokens: 200,
+            cache_write_tokens: 0,
+        },
+        0.25,
+    );
+    let todos = [
+        TodoStatus::InProgress,
+        TodoStatus::Completed,
+        TodoStatus::Cancelled,
+        TodoStatus::Pending,
+        TodoStatus::Pending,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(n, status)| TodoItem {
+        id: format!("private-id-{n}"),
+        status,
+        content: "private command \u{1b}]0;do not expose".into(),
+    })
+    .collect();
+    host.state.apply_event(&AgentEvent::TodoListUpdated {
+        session_id: host.session_id,
+        todos,
+    });
+    host.state.apply_event(&AgentEvent::TodoListUpdated {
+        session_id: Uuid::new_v4(),
+        todos: vec![],
+    });
+    let screen = draw(&mut host);
+    for expected in [
+        "Tasks · 1 of 5 complete",
+        "1 in progress · 2 pending",
+        "1 cancelled",
+        "Tracked cost     $0.2500",
+        "Total            tok 450",
+        "Cache read       50%",
+    ] {
+        assert!(screen.contains(expected), "{expected}: {screen}");
+    }
+    assert!(!screen.contains("private-id") && !screen.contains("private command"));
+    host.state.usage.missed();
+    let partial = draw(&mut host);
+    assert!(partial.contains("tok ≥450") && partial.contains("Last context     Not reported"));
+    let mut other = host
+        .runtime
+        .repository
+        .get_session(host.session_id)
+        .unwrap()
+        .unwrap();
+    other.id = Uuid::new_v4();
+    host.state.begin_session(&other, &[]);
+    let switched = draw(&mut host);
+    assert!(switched.contains("No live task list") && !switched.contains("tok ≥450"));
+    assert!(!switched.contains("0.2500") && !switched.contains("2 pending"));
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_sidebar_connection_counts_refresh_without_names_commands_or_project_configuration()
+{
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(
+        &(mcp::entry("private-server", true) + &mcp::entry("private-disabled", false)),
+    );
+    fixture.write_workspace_file(
+        "opencode.toml",
+        &(fixture.read_workspace_file("opencode.toml") + &mcp::entry("untrusted", true)),
+    );
+    let mut host = test_host(&fixture).await;
+    host.state.change_view(Setting::Sidebar, false);
+    let view = draw(&mut host);
+    assert!(
+        view.contains("1 of 2 connected") && view.contains("Tools 1 · Prompts 1"),
+        "{view}"
+    );
+    for hidden in [
+        "private-server",
+        "private-disabled",
+        "local-transport-only",
+        "untrusted",
+        "picker_stdio_peer",
+    ] {
+        assert!(!view.contains(hidden));
+    }
+    assert!(host.runtime.mcp.disconnect("private-server").await);
+    assert!(host.sync_mcp_picker());
+    let view = draw(&mut host);
+    assert!(view.contains("0 of 2 connected") && view.contains("Tools 0 · Prompts 0"));
+    host.state.workspace_root = host.state.workspace_root.join("elsewhere");
+    assert!(draw(&mut host).contains("Status unavailable"));
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_sidebar_uses_the_actual_scrollbar_and_reanchors_on_resize() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.view.scrollbar = true;
+    host.state.change_view(Setting::Sidebar, false);
+    host.state.transcript = (0..80)
+        .map(|i| TranscriptEntry::User {
+            text: format!("Entry {i} {}", "two words ".repeat(i % 16)),
+        })
+        .collect();
+    host.state.follow_latest();
+    draw(&mut host);
+    let click = |column| {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    host.handle_terminal_event(click(141)).await;
+    assert!(host.state.follow_latest);
+    host.handle_terminal_event(click(141 - 42)).await;
+    assert!(!host.state.follow_latest && host.state.scroll_back > 0);
+    draw(&mut host);
+    let first = host.state.viewport_entry;
+    assert!(first.is_some());
+    host.handle_terminal_event(Event::Resize(120, 29)).await;
+    assert!(!fork_picker::draw(&mut host, 120, 29).contains("Session usage"));
+    assert_eq!(host.state.viewport_entry, first);
+    let back = host.state.scroll_back;
+    host.handle_terminal_event(click(119)).await;
+    assert!(host.state.scroll_back > back);
+    assert!(draw(&mut host).contains("Session usage"));
+    host.state.apply_event(&AgentEvent::ToolCallStarted {
+        session_id: host.session_id,
+        message_id: Uuid::new_v4(),
+        call_id: "session-selection".into(),
+        name: "selected-card".into(),
+        arguments: serde_json::json!({}),
+    });
+    host.state.selected_tool = Some(0);
+    for width in [142, 120, 121] {
+        let screen = fork_picker::draw(&mut host, width, 29);
+        assert!(screen.contains("selected-card"), "{screen}");
+        assert_eq!(host.state.selected_tool, Some(0));
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

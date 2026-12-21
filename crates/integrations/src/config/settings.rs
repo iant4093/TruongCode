@@ -643,7 +643,7 @@ fn parse_reasoning_effort(
         None => Err(ConfigError::Invalid {
             path: path.to_path_buf(),
             message: format!(
-                "`reasoning_effort` must be one of `default`, `low`, `medium`, `high`, `xhigh`, `max` or `minimal` (got `{trimmed}`)"
+                "`reasoning_effort` must be one of `default`, `low`, `medium`, `high`, `xhigh`, `max`, `minimal` or `persistent` (got `{trimmed}`)"
             ),
         }),
     }
@@ -777,10 +777,12 @@ fn merge_layers(
         .max_steps_per_turn
         .or(global.max_steps_per_turn)
         .unwrap_or(DEFAULT_MAX_STEPS_PER_TURN);
-    let reasoning_effort = project
+    // The project can narrow or reset an effort, but cannot choose a
+    // longer-running variant for anyone who opens the checkout.
+    let project_effort = project
         .reasoning_effort
-        .or(global.reasoning_effort)
-        .flatten();
+        .filter(|selection| *selection != Some(ReasoningEffort::Persistent));
+    let reasoning_effort = project_effort.or(global.reasoning_effort).flatten();
     let title_model = project.title_model.or(global.title_model);
     let agents = AgentModels {
         build: project.agents.build.or(global.agents.build),
@@ -818,7 +820,7 @@ fn merge_layers(
         auto_compaction,
         max_steps_per_turn,
         reasoning_effort,
-        project_effort: project.reasoning_effort.is_some(),
+        project_effort: project_effort.is_some(),
         title_model,
         agents,
         permissions,

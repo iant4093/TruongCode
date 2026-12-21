@@ -653,6 +653,11 @@ fn encode_for_endpoint(
     endpoint: &str,
     protocol: Option<ChatWire<'_>>,
 ) -> Result<Value, ProviderError> {
+    if request.reasoning_effort == Some(ReasoningEffort::Persistent) {
+        return Err(ProviderError::Unsupported {
+            message: "Persistent requires a compatible Responses endpoint.".into(),
+        });
+    }
     let mut prepared = build_request_body(request, protocol);
     if matches!(protocol, Some(ChatWire::Mistral(_))) {
         mistral::project(&mut prepared.messages)?;
@@ -2847,6 +2852,43 @@ mod reasoning_wire_tests {
             reasoning_effort: Some(effort),
             prompt_cache_breakpoints: Vec::new(),
         }
+    }
+
+    #[test]
+    fn persistent_is_disabled_effort_on_responses_and_rejected_for_chat() {
+        let provider = |url: &str| {
+            OpenAiCompatProvider::new(OpenAiCompatConfig {
+                base_url: url.into(),
+                api_key: String::new(),
+            })
+            .with_provider_id("openai")
+        };
+        let mut req = request(ReasoningEffort::Persistent);
+        req.model_id = "gpt-6.3-astra".into();
+        for url in [
+            "https://api.openai.com/v1/responses",
+            "https://example.org/local/responses/",
+        ] {
+            let (_, _, body) = provider(url).prepare(&req, false).unwrap();
+            assert_eq!(
+                body["reasoning"],
+                json!({"effort": "disabled", "summary":"auto"})
+            );
+            assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+            assert_eq!(body["store"], false);
+            assert!(body.get("reasoning_effort").is_none());
+            assert!(!body.to_string().contains("persistent"));
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "https://example.org/chat/completions",
+        ] {
+            assert!(matches!(
+                provider(url).prepare(&req, false),
+                Err(super::ProviderError::Unsupported { .. })
+            ));
+        }
+        assert_eq!(req.reasoning_effort, Some(ReasoningEffort::Persistent));
     }
 
     #[test]

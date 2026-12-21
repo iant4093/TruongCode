@@ -73,6 +73,13 @@ impl CatalogModels {
     }
 }
 
+fn worker_efforts(model: &ModelSpec) -> impl Iterator<Item = ReasoningEffort> {
+    model
+        .reasoning_efforts()
+        .into_iter()
+        .filter(|level| *level != ReasoningEffort::Persistent)
+}
+
 impl ChildModelResolver for CatalogModels {
     fn models(&self) -> Vec<String> {
         let mut available = BTreeMap::new();
@@ -116,7 +123,7 @@ impl ChildModelResolver for CatalogModels {
         }
         if model.supports_reasoning_effort() {
             description.push_str(" · #default");
-            for effort in model.reasoning_efforts() {
+            for effort in worker_efforts(model) {
                 description.push_str(" #");
                 description.push_str(effort.as_str());
             }
@@ -158,7 +165,7 @@ impl ChildModelResolver for CatalogModels {
             {
                 Some(
                     ReasoningEffort::parse(value)
-                        .filter(|effort| model.reasoning_efforts().contains(effort))
+                        .filter(|effort| worker_efforts(model).any(|allowed| allowed == *effort))
                         .ok_or_else(|| {
                             ToolError::InvalidInput(
                                 "Unsupported child model reasoning variant.".into(),
@@ -173,7 +180,7 @@ impl ChildModelResolver for CatalogModels {
             }
             None => self
                 .effort
-                .filter(|effort| model.reasoning_efforts().contains(effort)),
+                .filter(|effort| worker_efforts(model).any(|allowed| allowed == *effort)),
         };
         let provider = if spec.id == self.main.0 {
             self.main.1.clone()
@@ -214,6 +221,12 @@ mod tests {
     #[test]
     fn bundled_model_routes_have_unambiguous_spellings_for_each_provider() {
         let catalog = load_model_catalog(None).unwrap();
+        let astra = catalog.model("gpt-6.3-astra").unwrap();
+        assert!(astra
+            .reasoning_efforts()
+            .contains(&ReasoningEffort::Persistent));
+        assert!(!worker_efforts(astra).any(|level| level == ReasoningEffort::Persistent));
+        assert!(worker_efforts(astra).any(|level| level == ReasoningEffort::Max));
         let routes = routes(&catalog);
         for (i, model) in catalog.models.iter().enumerate() {
             let qualified = format!("{}/{}", model.provider, model.id);

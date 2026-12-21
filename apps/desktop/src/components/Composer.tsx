@@ -62,6 +62,7 @@ import {
   Sparkles,
   Square,
   Terminal,
+  Undo2,
   X,
   Zap,
 } from 'lucide-react';
@@ -170,6 +171,8 @@ import {
 } from '../lib/messageQuotes';
 import { QuoteCommentEditor } from './QuoteCommentEditor';
 import type { FollowUpBehavior } from '../lib/preferences';
+import { useDictation } from '../lib/dictation';
+import { DictationControls } from './DictationControls';
 import { isTauri } from '../lib/tauri';
 import type { ComposeTarget } from '../lib/typeToCompose';
 import { modelDisplayLabel, workspaceBasename, type ShortcutAria } from '../lib/view';
@@ -195,6 +198,7 @@ type PopupItem =
 function ComposerImpl({
   attachFileRef,
   composeTarget,
+  ownsDictation,
   sessionId,
   value,
   onChange,
@@ -289,6 +293,8 @@ function ComposerImpl({
   sessionId?: string | null;
   attachFileRef?: Ref<() => Promise<void>>;
   composeTarget?: Ref<ComposeTarget>;
+  /** Issued only to a primary prompt. Changes on every owner or input revision. */
+  ownsDictation?: () => boolean;
   onChange: (next: string, media?: MediaChange) => void;
   busy: boolean;
   cancelling: boolean;
@@ -557,8 +563,44 @@ function ComposerImpl({
   // Enter and Queue. With quotes and no prompt text the placeholder asks for a
   // question instead.
   const editingComment = editingQuoteComment(quotes);
-  const canSend = sendAllowed && !editingComment;
-  const hasText = !editingComment && hasSendablePrompt(value, attachments.length);
+  // WebKit can group several native edits in a single Undo. Let the user
+  // reverse just this insertion while the exact draft and caret still match.
+  const [dictated, setDictated] = useState<{ files: readonly PendingAttachment[]; caret: number } | null>(null);
+  const dictation = useDictation(textareaRef, workspacePath, sessionId, value,
+    isTauri() && !locked && !editingComment && !composing && !attachmentBusy && !plusBusy &&
+      !agentOpen && !accessOpen && !dragActive && !cancelling ? ownsDictation : undefined,
+    (field, range, text) => {
+      // One native edit, including padding. Keep untouched links and the
+      // original selection in the same history transaction as the draft.
+      const next = value.slice(0, range.start) + text + value.slice(range.end);
+      const caret = range.start + text.length;
+      const files = moveAttachmentMarks(attachments, value, next, range);
+      applyMediaEdit(field, {
+        value: next, replace: range, text, attachments: files,
+        selection: { start: caret, end: caret },
+      });
+      if (attachmentHistory.lastNative(next, files)) setDictated({ files, caret });
+    });
+  const canUndoDictation = dictated && dictated.files === attachments && dictation.available &&
+    !dictation.status && !plusOpen && historyCursor === null;
+  useLayoutEffect(() => {
+    if (!dictated) return;
+    const field = textareaRef.current;
+    const clear = () => setDictated(null);
+    if (!field || !canUndoDictation || !ownsDictation?.() ||
+        !attachmentHistory.lastNative(value, attachments)) return clear();
+    const moved = () => {
+      if (field.selectionStart !== dictated.caret || field.selectionEnd !== dictated.caret) clear();
+    };
+    field.addEventListener('select', moved);
+    field.addEventListener('beforeinput', clear);
+    return () => {
+      field.removeEventListener('select', moved);
+      field.removeEventListener('beforeinput', clear);
+    };
+  }, [canUndoDictation, dictated, ownsDictation, attachmentHistory, value, attachments]);
+  const canSend = sendAllowed && !editingComment && !dictation.recording;
+  const hasText = !editingComment && !dictation.recording && hasSendablePrompt(value, attachments.length);
   const hasQuotes = quotes.length > 0;
   const quoteWaitingForPrompt = hasQuotes && value.trim().length === 0;
   // T55: the busy Enter behavior follows the Follow-up behavior preference.
@@ -1000,6 +1042,24 @@ function ComposerImpl({
     if (operation) applyMediaEdit(field, operation);
   }
 
+  function undoDictation() {
+    setDictated(null);
+    const field = textareaRef.current;
+    if (!canUndoDictation || !dictated || !ownsDictation?.() || reader.current || !editablePrompt(field) ||
+        field.closest('[inert]') || document.querySelector('[aria-modal="true"]') || field.value !== value ||
+        field.selectionStart !== dictated.caret || field.selectionEnd !== dictated.caret) return;
+    const previous = attachmentHistory.lastNative(value, attachments);
+    if (!previous?.selection) return;
+    const { start, end, direction } = previous.selection;
+    const text = previous.text.slice(start, end);
+    if (value.slice(0, start) + text + value.slice(dictated.caret) !== previous.text) return;
+    applyMediaEdit(field, {
+      value: previous.text, text, replace: { start, end: dictated.caret },
+      attachments: [...previous.files], selection: previous.selection,
+    });
+    if (field.isConnected && field.value === previous.text) field.setSelectionRange(start, end, direction);
+  }
+
   function selectItem(index: number) {
     const item = items[index];
     if (!item || trigger === null) return;
@@ -1101,6 +1161,10 @@ function ComposerImpl({
 
   function selectPlusAction(action: PlusMenuAction) {
     setPlusOpen(false);
+    if (action === 'dictate') {
+      if (!reader.current) dictation.start();
+      return;
+    }
     if (action === 'commands') {
       const { start, end, base } = caretSpan();
       applyInsert(start, end, '/', base);
@@ -1525,6 +1589,12 @@ function ComposerImpl({
       return;
     }
     const binding = composerKey(event.nativeEvent, keymap);
+    if (dictation.recording && (binding || event.key === 'Enter')) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) dictation.finish();
+      return;
+    }
     // Native undo/redo owns every text change. Intercept only a file-only
     // removal at the top of this exact editor's undo or redo stack.
     const key = event.key.toLowerCase();
@@ -1878,6 +1948,7 @@ function ComposerImpl({
           anchor={plusRef.current}
           media={media?.input}
           attaching={plusBusy}
+          dictation={dictation.available}
           onSelect={selectPlusAction}
           onClose={(restoreFocus) => closePlus(restoreFocus)}
         />
@@ -2236,6 +2307,20 @@ function ComposerImpl({
           readOnly={locked && keepFocusWhileLocked}
           aria-disabled={locked || undefined}
         />
+        {dictation.status && (
+          <DictationControls
+            controls={dictation.controls}
+            status={dictation.status}
+            finish={dictation.finish}
+            cancel={dictation.cancel}
+          />
+        )}
+        {canUndoDictation && (
+          <button type="button" className="button button-quiet composer-dictation-undo" onClick={undoDictation}>
+            <Undo2 size={13} aria-hidden="true" />
+            Undo dictation
+          </button>
+        )}
         {setup && !setup.bare && (
           <div className="composer-mcp-hint" role="status">
             <span className="composer-popup-badge">Local</span>
@@ -2271,8 +2356,9 @@ function ComposerImpl({
               aria-haspopup="menu"
               aria-expanded={plusOpen}
               aria-controls={plusOpen ? PLUS_MENU_ID : undefined}
-              title="Add commands, context, a file, images or a PDF"
-              disabled={locked || plusBusy !== null || attachmentBusy !== null}
+              title={dictation.available ? 'Add commands, context, files or dictation' :
+                'Add commands, context, a file, images or a PDF'}
+              disabled={locked || dictation.recording || plusBusy !== null || attachmentBusy !== null}
               onClick={() => {
                 if (plusOpen) {
                   closePlus();
@@ -2419,7 +2505,9 @@ function ComposerImpl({
                 title={
                   reasoningPending
                     ? 'Applying reasoning variant…'
-                    : `Reasoning effort: ${reasoningEffort ?? 'default'} · ${modelId}`
+                    : reasoningEffort === 'persistent'
+                      ? 'Persistent asks the model to follow through and verify within the turn limit. It may use more tokens.'
+                      : `Reasoning effort: ${reasoningEffort ?? 'default'} · ${modelId}`
                 }
               />
             )}

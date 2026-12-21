@@ -285,3 +285,84 @@ fn mini_waits_for_host_settlement_before_announcing_scrollback_or_committing_a_r
     assert_eq!(saved.matches("completed answer").count(), 1);
     assert!(!paint(&mut view, &state, 100).contains("completed answer"));
 }
+
+#[test]
+fn rapid_reply_arriving_across_paints_is_only_printed_when_committed() {
+    use opencode_core::event::AgentEvent;
+    let mut state = demo();
+    let mut view = Surface::new(&state, true).unwrap();
+    state.busy = true;
+    let session_id = state.session_id.unwrap();
+    let message_id = Uuid::new_v4();
+    let mut output = String::new();
+    for delta in ["All done: the file was updated ", "and the checks passed."] {
+        state.apply_event(&AgentEvent::TextDelta {
+            session_id,
+            message_id,
+            delta: delta.into(),
+        });
+        output.push_str(&paint(&mut view, &state, 100));
+    }
+    state.apply_event(&AgentEvent::TurnFinished {
+        session_id,
+        reason: TurnStopReason::Completed,
+        steps: 1,
+    });
+    output.push_str(&paint(&mut view, &state, 100));
+    assert_eq!(output.matches("All done").count(), 1, "{output:?}");
+    assert!(output.contains("All done: the file was updated and the checks passed."));
+    assert_eq!(output.matches("Assistant\r\n").count(), 1);
+}
+
+#[test]
+fn sustained_text_stream_previews_redacted_progress_after_the_first_burst() {
+    use opencode_core::event::AgentEvent;
+    use std::time::{Duration, Instant};
+    let mut state = demo();
+    let mut view = Surface::new(&state, true).unwrap();
+    state.busy = true;
+    let session_id = state.session_id.unwrap();
+    let message_id = Uuid::new_v4();
+    let delta = |text: &str| AgentEvent::TextDelta {
+        session_id,
+        message_id,
+        delta: text.to_owned(),
+    };
+    state.apply_event(&delta("Building test results in the background "));
+    assert!(!paint(&mut view, &state, 100).contains("Building"));
+    let earlier = Instant::now() - Duration::from_millis(300);
+    state.stream_text_since = Some(earlier);
+    state.apply_event(&delta("secret-can"));
+    assert_eq!(state.stream_text_since, Some(earlier));
+    let preview = paint(&mut view, &state, 100);
+    assert!(preview.contains("Building test results"), "{preview:?}");
+    assert!(!preview.contains("secret") && !preview.contains("Assistant\r\n"));
+}
+
+#[test]
+fn todos_keep_task_labels_and_reviews_out_of_mini_scrollback() {
+    use opencode_core::{AgentEvent, TodoItem, TodoStatus};
+
+    let mut state = demo();
+    let id = state.session_id.unwrap();
+    let mut view = Surface::new(&state, true).unwrap();
+    state.apply_event_with(
+        &AgentEvent::TodoListUpdated {
+            session_id: id,
+            todos: vec![TodoItem {
+                id: "private-id".into(),
+                content: "private task label".into(),
+                status: TodoStatus::InProgress,
+            }],
+        },
+        || Some(ProtectedValues::from_values(Vec::new())),
+    );
+    assert_eq!(state.current_todos()[0].content, "private task label");
+    let first = paint(&mut view, &state, 100);
+    state.open_todos(false);
+    assert!(matches!(state.overlay, Overlay::Todos(_)));
+    assert!(!view.eligible(&state, Size::new(100, 25)));
+    state.handle_todo_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let later = paint(&mut view, &state, 100);
+    assert!(!first.contains("private") && !later.contains("private"));
+}

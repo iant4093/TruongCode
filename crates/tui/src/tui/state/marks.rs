@@ -23,6 +23,10 @@ struct Mark {
 
 #[derive(Clone, Default)]
 pub(super) struct Marks {
+    // Keep a typed command bound to its exact client through undo, prompt
+    // recall, stashing and restoring a draft. Never resolve it by name again
+    // after a reconnect or collision unless the user edits the command.
+    pub(super) mcp_pin: Option<crate::tui::mcp_prompt::Pin>,
     entries: Vec<Mark>,
     expanded: bool,
 }

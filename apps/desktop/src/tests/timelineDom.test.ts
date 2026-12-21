@@ -420,3 +420,103 @@ it('keeps the selected node through a send, delta and canonical saved turn id', 
   expect(get('.md-streaming')).toBeNull();
   expect(article.querySelector('.turn-feed strong')?.textContent).toBe('finish');
 });
+
+// Hold the exact frame between overlay unmount and the delayed focus return.
+function holdFocusFrames() {
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+  return () => act(() => {
+    for (const callback of frames.splice(0)) callback(performance.now());
+  });
+}
+
+it.each([
+  ['Find', 'f', 'KeyF', '.find-input'],
+  ['Quick Open', 'p', 'KeyP', '.quick-open-input'],
+  ['Commands', 'k', 'KeyK', '.palette-search-input'],
+  ['Models', "'", 'Quote', '.model-picker-search-input'],
+])('returns focus after %s only when the user has not moved on', async (_label, shortcut, code, selector) => {
+  await mount({}, { reply: 'Select this text' });
+  await type('.composer-input', 'Keep this draft');
+  const anchor = get('.composer-input');
+  const flush = holdFocusFrames();
+  const dismiss = async () => {
+    act(() => anchor.focus());
+    await key(shortcut, { ctrlKey: true, code }, anchor);
+    const panel = get(selector);
+    expect(panel).toBeTruthy();
+    await key('Escape', {}, panel);
+    expect(get(selector)).toBeNull();
+  };
+
+  await dismiss();
+  flush();
+  expect(document.activeElement).toBe(anchor);
+
+  await dismiss();
+  const text = get('.turn-feed .md-body p').firstChild!;
+  const selection = document.getSelection()!;
+  selection.setBaseAndExtent(text, 6, text, 0);
+  flush();
+  expect(selection.toString()).toBe('Select');
+  expect(document.activeElement).not.toBe(anchor);
+  selection.removeAllRanges();
+
+  await dismiss();
+  const destination = get('.turn-copy-button');
+  act(() => destination.focus());
+  expect(document.activeElement).toBe(destination);
+  flush();
+  expect(document.activeElement).toBe(destination);
+  expect((anchor as HTMLTextAreaElement).value).toBe('Keep this draft');
+});
+
+it('does not reclaim focus after a newer picker, permission request or window blur', async () => {
+  await mount();
+  const anchor = get('.composer-input');
+  const flush = holdFocusFrames();
+  const leaveFind = async () => {
+    act(() => anchor.focus());
+    await key('f', { ctrlKey: true, code: 'KeyF' }, anchor);
+    await key('Escape', {}, get('.find-input'));
+    expect(get('.find-input')).toBeNull();
+  };
+  await leaveFind();
+  await key('k', { ctrlKey: true, code: 'KeyK' });
+  flush();
+  const picker = get('.palette-search-input');
+  expect(document.activeElement).toBe(picker);
+  await key('Escape', {}, picker);
+  flush();
+
+  await leaveFind();
+  act(() => { window.dispatchEvent(new Event('blur')); });
+  flush();
+  expect(document.activeElement).not.toBe(anchor);
+
+  await leaveFind();
+  const request = { id: 'next', action: 'read' as const, target: 'note.txt', session_id: SESSION_ID };
+  await act(async () => bridge.agent?.({ payload: { type: 'permission_requested', request } }));
+  flush();
+  expect(get('[role=alertdialog] .permission-target')?.textContent).toBe('note.txt');
+  expect(document.activeElement).not.toBe(anchor);
+});
+
+it('does not apply a Find return to a new thread after its own focus request has run', async () => {
+  await mount();
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation((name: string, args: unknown) =>
+    name === 'begin_new_thread' ? Promise.resolve({ ...displayed, session: null, messages: [] }) : invoke(name, args));
+  const flush = holdFocusFrames();
+  act(() => get('.composer-input').focus());
+  await key('f', { ctrlKey: true, code: 'KeyF' });
+  await key('Escape', {}, get('.find-input'));
+  await key('n', { ctrlKey: true, code: 'KeyN' });
+  expect(bridge.invoke).toHaveBeenCalledWith('begin_new_thread');
+  expect(get('.turn')).toBeNull();
+  const next = get('.composer-input');
+  expect(document.activeElement).toBe(next);
+  act(() => next.blur());
+  flush();
+  expect(document.activeElement).toBe(document.body);
+});

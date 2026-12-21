@@ -115,7 +115,10 @@ impl AppState {
             }
             return;
         }
-        if matches!(self.overlay, super::state::Overlay::Diff(_)) {
+        if matches!(
+            self.overlay,
+            super::state::Overlay::Diff(_) | super::state::Overlay::Todos(_)
+        ) {
             return;
         }
         if let super::state::Overlay::Workers(menu) = &mut self.overlay {
@@ -145,6 +148,12 @@ impl AppState {
         if matches!(self.overlay, super::state::Overlay::Tabs { .. }) {
             if self.pending_permission.is_none() && text.len() <= MAX_PASTE_BYTES {
                 self.edit_tab_query(Some(text));
+            }
+            return;
+        }
+        if let super::state::Overlay::McpPrompt(menu) = &mut self.overlay {
+            if self.pending_permission.is_none() && text.len() <= MAX_PASTE_BYTES {
+                menu.edit(Some(text));
             }
             return;
         }

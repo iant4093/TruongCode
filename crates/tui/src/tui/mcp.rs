@@ -167,6 +167,15 @@ impl AppState {
                 self.close_overlay();
                 self.suppress_repeat = true;
             }
+            KeyCode::Tab if press && key.modifiers.is_empty() => {
+                if let Some(row) = menu
+                    .selection()
+                    .filter(|row| row.connected && !row.ambiguous)
+                {
+                    let server = row.name.clone();
+                    self.open_mcp_prompts(Some(&server));
+                }
+            }
             KeyCode::Up if plain => self.move_overlay_selection(-1),
             KeyCode::Down if plain => self.move_overlay_selection(1),
             KeyCode::Enter if plain && press => {

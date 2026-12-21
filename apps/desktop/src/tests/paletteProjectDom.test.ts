@@ -88,6 +88,244 @@ afterEach(() => {
   ].includes(command))).toEqual([]);
 });
 
+const scopeTab = (label: string) => host.querySelector<HTMLButtonElement>('#quick-switch-' + label)!;
+const chooseScope = (label: string) => click('#quick-switch-' + label);
+const selectedScope = () => host.querySelector<HTMLElement>('.quick-switch-tabs [aria-selected=true]')?.textContent;
+
+describe('Quick switcher tabs', () => {
+  it('preserves query, selection and focus across pointer and keyboard changes and ignores IME and modified edges', async () => {
+    await render({ commands: [{ id: 'home', label: 'Home', description: 'Local projects', keywords: [] }] });
+    expect(selectedScope()).toBe('All');
+    expect(scopeTab('quick').getAttribute('aria-controls')).toBe(host.querySelector('[role=tabpanel]')?.id);
+    await type('Local');
+    input().setSelectionRange(1, 4, 'backward');
+    await key('ArrowRight');
+    expect(selectedScope()).toBe('All');
+    await chooseScope('sessions');
+    expect(selectedScope()).toBe('Sessions');
+    expect(titles()).toEqual(['Local']);
+    expect(input().value).toBe('Local');
+    expect([input().selectionStart, input().selectionEnd, input().selectionDirection]).toEqual([1, 4, 'backward']);
+    expect(document.activeElement).toBe(input());
+    input().setSelectionRange(5, 5);
+    for (const init of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { ctrlKey: true },
+      { altKey: true }, { shiftKey: true }, { metaKey: true }]) {
+      await key('ArrowRight', init);
+      expect(selectedScope()).toBe('Sessions');
+    }
+    await key('ArrowRight');
+    expect(selectedScope()).toBe('Projects');
+    expect(titles()).toEqual([]);
+    await key('ArrowRight');
+    expect(selectedScope()).toBe('Commands');
+    expect(active()?.textContent).toContain('Home');
+    await key('ArrowRight');
+    expect(selectedScope()).toBe('All');
+    await type('>Local');
+    expect(selectedScope()).toBe('Commands');
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(files).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+    await key('Escape');
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps keyboard traversal independent of activation and requires a separate deliberate restore', async () => {
+    const restore = vi.fn();
+    const old = rows[3]!;
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ archived: [old.id] }));
+    const settings = { inventory: { ...inventory, source: { ...source, sessions: rows } }, onPickArchived: restore, archived: [old] };
+    await render(settings);
+    await type('chat');
+    await key('Tab', { shiftKey: true });
+    expect(document.activeElement).toBe(scopeTab('quick'));
+    await key('End', {}, scopeTab('quick'));
+    expect(document.activeElement).toBe(scopeTab('archived'));
+    expect(selectedScope()).toBe('All');
+    expect(titles()).not.toContain(old.title);
+    await key('Tab', { shiftKey: true }, scopeTab('archived'));
+    expect(document.activeElement).toBe(host.querySelector('.palette-clear'));
+    await key('Tab', {}, document.activeElement!);
+    expect(document.activeElement).toBe(scopeTab('quick'));
+    await key('ArrowLeft', {}, scopeTab('quick'));
+    expect(document.activeElement).toBe(scopeTab('archived'));
+    await key('Enter', { ctrlKey: true }, scopeTab('archived'));
+    expect(selectedScope()).toBe('All');
+    await key('Enter', {}, scopeTab('archived'));
+    expect(selectedScope()).toBe('Archived');
+    expect(document.activeElement).toBe(input());
+    expect(input().value).toBe('chat');
+    await type('Archived');
+    expect(titles()).toEqual(['Archived']);
+    expect(active()).toBeNull();
+    await key('Enter');
+    await key('ArrowDown');
+    for (const init of [{ repeat: true }, { altKey: true }, { metaKey: true }, { ctrlKey: true }, { shiftKey: true }]) {
+      await key('Enter', init);
+    }
+    expect(restore).not.toHaveBeenCalled();
+    await key('Enter');
+    expect(restore).toHaveBeenCalledWith(old, settings.inventory.source);
+    await render({ ...settings, archived: [{ ...old, created_at: old.created_at + 1 }] });
+    expect(active()).toBeNull();
+    await key('Enter');
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(pick).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('filters hidden, pending, child, ambiguous and stale chats and drops external visibility changes', async () => {
+    const archived = rows.slice(1);
+    const all = archived.map((row) => row.id);
+    const hidden = rows[4]!;
+    const child = { ...muted, parent_id: local.id };
+    const duplicate = { ...visible };
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ archived: all }));
+    const settings = { archived, onPickArchived: vi.fn(), inventory: {
+      ...inventory, archived: all, source: { ...source, sessions: [...rows.slice(0, 2), duplicate, child, ...rows.slice(3)] },
+    } };
+    await render(settings);
+    await chooseScope('archived');
+    expect(titles()).toEqual(['Archived']);
+    await key('ArrowDown');
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ archived: all, hidden: [hidden.id, rows[3]!.id] }));
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY })); });
+    expect(titles()).toEqual([]);
+    await key('Enter');
+    expect(settings.onPickArchived).not.toHaveBeenCalled();
+    await render({ ...settings, projectBlocked: 'Workspace in use' });
+    expect(host.textContent).toContain('Workspace in use');
+    expect(titles()).toEqual([]);
+    await render({ ...settings, archiveBlocked: 'Finish or undo the pending deletion first.' });
+    expect(host.textContent).toContain('Finish or undo the pending deletion first.');
+    expect(titles()).toEqual([]);
+    await render({ mode: 'archived' });
+    expect(host.querySelector('.quick-switch-tabs')).toBeNull();
+  });
+
+  it('appends actions to typed All queries without assigning Enter before or after a slow file result', async () => {
+    const onCommand = vi.fn();
+    const onOpenFile = vi.fn();
+    const action = { id: 'delete-session' as const, label: 'Delete chat', description: 'Remove', keywords: [] };
+    let resolve!: (rows: { name: string; path: string; dir: string }[]) => void;
+    await render({ onCommand, onOpenFile, commands: [action], searchFiles: () => new Promise((done) => { resolve = done; }) });
+    expect(host.querySelector('.palette-command-row')).toBeNull();
+    await type('Delete');
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(host.querySelector('.palette-command-row')?.textContent).toContain('Delete chat');
+    expect(active()).toBeNull();
+    await key('Enter');
+    await act(async () => resolve([{ name: 'Delete.rs', path: 'Delete.rs', dir: '' }]));
+    expect(active()?.textContent).toContain('Delete.rs');
+    await key('Enter');
+    expect(onOpenFile).toHaveBeenCalledWith('Delete.rs');
+    await type('Remove');
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    await act(async () => resolve([]));
+    act(() => { host.querySelector('.palette-command-row')!.dispatchEvent(new MouseEvent('mousemove', { bubbles: true })); });
+    expect(active()).toBeNull();
+    await key('Enter');
+    await key('ArrowDown');
+    await key('Enter', { ctrlKey: true });
+    expect(onCommand).not.toHaveBeenCalled();
+    await key('Enter');
+    expect(onCommand).toHaveBeenCalledExactlyOnceWith('delete-session');
+    await type('Delet');
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    await key('ArrowDown');
+    expect(active()?.textContent).toContain('Delete chat');
+    await act(async () => resolve([{ name: 'Delete.rs', path: 'Delete.rs', dir: '' }]));
+    expect(active()?.textContent).toContain('Delete chat');
+    expect(onCommand).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps late file results out of Sessions and project browsing returns to its original tab', async () => {
+    let complete!: (rows: { path: string; name: string; dir: string }[]) => void;
+    await render({ searchFiles: () => new Promise((resolve) => { complete = resolve; }) });
+    await type('app');
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    await chooseScope('sessions');
+    await act(async () => complete([{ path: 'app.rs', name: 'app.rs', dir: '' }]));
+    expect(host.querySelector('.palette-file-row')).toBeNull();
+    expect(titles()).toEqual(['Local']);
+    await key('Enter');
+    expect(pick).toHaveBeenCalledWith(local, source);
+    await chooseScope('projects');
+    await drill();
+    expect(host.querySelector('.quick-switch-tabs')).toBeNull();
+    expect(titles()).toEqual(['Visible', 'Muted']);
+    await key('Escape');
+    expect(selectedScope()).toBe('Projects');
+    expect(input().value).toBe('app');
+    expect(active()?.dataset.path).toBe(other);
+  });
+});
+
+describe('Quick switcher archive recovery in the desktop app', () => {
+  it.each(['restore', 'reject', 'moved', 'hidden', 'concurrent', 'storage'])(
+    'checks the owner and persisted visibility and restores only after a successful open (%s)',
+    async (outcome) => {
+      const target = rows[3]!;
+      const stored = (archived: string[], hidden: string[] = []) => {
+        localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ archived, hidden, pinned: [local.id] }));
+      };
+      stored([target.id]);
+      invoke.mockImplementation(async (name: string) => {
+        switch (name) {
+          case 'bootstrap': return snapshot({ workspace_path: here, session: local, sessions: [local],
+            messages: [userMessage(MESSAGE_ID, 'Original', NOW, local.id)] });
+          case 'get_home_overview': return { ...source, sessions: [local, target] };
+          case 'list_projects': return groups;
+          case 'open_session_anywhere': {
+            if (outcome === 'reject') throw new Error('Chat disappeared');
+            if (outcome === 'concurrent') stored([target.id, visible.id]);
+            return snapshot({ workspace_path: outcome === 'moved' ? 'E:/work/app' : other, session: target,
+              sessions: [target], messages: [userMessage(MESSAGE_ID, 'Recovered', NOW, target.id)] });
+          }
+          case 'get_session_archives': return {};
+          case 'set_session_archived': return;
+          case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+          case 'pending_questions': case 'pending_secret_requests': case 'list_empty_sessions': return [];
+          default: throw new Error('Unexpected IPC ' + name);
+        }
+      });
+      await act(async () => root.render(createElement(App)));
+      await key('o', { ctrlKey: true }, window);
+      expect(selectedScope()).toBe('All');
+      expect(titles()).not.toContain(target.title);
+      await chooseScope('archived');
+      expect(titles()).toEqual([target.title]);
+      const calls = (command: string) => invoke.mock.calls.filter(([name]) => name === command);
+      await key('Enter');
+      expect(calls('open_session_anywhere')).toEqual([]);
+      expect(calls('set_session_archived')).toEqual([]);
+      await key('ArrowDown');
+      if (outcome === 'hidden') stored([target.id], [target.id]);
+      const original = Storage.prototype.setItem;
+      const save = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+        if (key === SESSION_STATE_STORAGE_KEY && outcome === 'storage') throw new Error('Storage unavailable');
+        return original.call(this, key, value);
+      });
+      try {
+        await key('Enter');
+      } finally {
+        save.mockRestore();
+      }
+      expect(calls('open_session_anywhere')).toEqual(outcome === 'hidden' ? [] : [['open_session_anywhere', {
+        sessionId: target.id, expectedWorkspace: other, expectedCreatedAt: target.created_at,
+      }]]);
+      expect(calls('set_session_archived')).toEqual(outcome === 'restore'
+        ? [['set_session_archived', { sessionId: target.id, archived: false }]] : []);
+      const persisted = JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY)!);
+      expect(persisted.pinned).toEqual([local.id]);
+      expect(persisted.archived).toEqual(outcome === 'restore' ? []
+        : outcome === 'concurrent' ? [target.id, visible.id] : [target.id]);
+      if (outcome === 'storage') expect(host.textContent).toContain('Could not save the restored session.');
+    },
+  );
+});
+
 describe('project chat browsing in the desktop switcher', () => {
   it.each(['quick', 'all'] as const)('routes exact %s picks through the guarded owner and never reassigns stale Enter', async (mode) => {
     const onOpenSession = vi.fn();

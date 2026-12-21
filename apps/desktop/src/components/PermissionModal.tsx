@@ -1,6 +1,6 @@
 // Focus-trapped permission alertdialog. Stays mounted (and visible) while a
-// decision is in flight until the runtime's `permission_resolved` event
-// removes the request from the queue. The host keys this component by request
+// decision is in flight until the runtime confirms it by receipt or event.
+// The host keys this component by request
 // id, so a queued follow-up gets a fresh dialog.
 //
 // T60: besides the three wire decisions (allow / allow_always / deny), the
@@ -20,6 +20,7 @@ import {
   permissionActionLabel,
   type PermissionTone,
 } from '../lib/permission';
+import { replyStatusMessage, type ReplyStatus } from '../lib/pendingReply';
 import { Badge, Spinner } from './ui';
 
 function choiceClass(tone: PermissionTone): string {
@@ -35,6 +36,7 @@ function choiceClass(tone: PermissionTone): string {
 
 export function PermissionModal({
   request,
+  progress,
   onDecide,
   onceOnly: explicitOnceOnly = false,
   approvalBlocked,
@@ -42,6 +44,7 @@ export function PermissionModal({
   onAcceptAllInChat: acceptAll,
 }: {
   request: PermissionRequest;
+  progress?: ReplyStatus;
   onceOnly?: boolean;
   /** A live desktop constraint, such as unsent work in the proposed move. */
   approvalBlocked?: string;
@@ -65,7 +68,9 @@ export function PermissionModal({
   const approvalDisabled = !!approvalBlocked || !!review?.missingPreview;
   const onceOnly = explicitOnceOnly || requiresOneTimeConsent(request);
   const onAcceptAllInChat = onceOnly ? undefined : acceptAll;
-  const [submitting, setSubmitting] = useState(false);
+  const [sending, setSubmitting] = useState(false);
+  const submitting = sending || !!progress;
+  const claimed = useRef(false);
   const [awaiting, setAwaiting] = useState(false);
   const [chosen, setChosen] = useState<PermissionDecision | 'accept-all' | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -81,56 +86,31 @@ export function PermissionModal({
     return Array.from(panel.querySelectorAll<HTMLElement>('pre[tabindex="0"], button:not([disabled])'));
   }
 
-  async function decide(decision: PermissionDecision) {
-    if (submitting || awaiting || (approvalDisabled && decision !== 'deny')) return;
+  async function decide(decision: PermissionDecision | 'accept-all') {
+    // Both keyboard and pointer events can arrive before React re-renders.
+    if (claimed.current || submitting || awaiting ||
+        (approvalDisabled && decision !== 'deny') ||
+        (decision === 'accept-all' && !onAcceptAllInChat)) return;
+    claimed.current = true;
     setSubmitting(true);
     setChosen(decision);
     setError(null);
     try {
-      const result = await onDecide(decision);
+      const result = decision === 'accept-all' ? await onAcceptAllInChat?.() : await onDecide(decision);
       if (destroyed.current) return;
-      if (result.ok) {
+      if (result?.ok) {
         setSubmitting(false);
         setAwaiting(true);
         return;
       }
-      setSubmitting(false);
-      setAwaiting(false);
-      setChosen(null);
-      setError(result.message ?? 'The runtime did not accept that decision.');
+      setError(result?.message ?? 'The runtime did not accept that decision.');
     } catch {
       if (destroyed.current) return;
-      setSubmitting(false);
-      setAwaiting(false);
-      setChosen(null);
       setError('Unexpected error while sending the decision.');
     }
-  }
-
-  async function decideAcceptAllInChat() {
-    if (submitting || awaiting || onAcceptAllInChat === undefined) return;
-    setSubmitting(true);
-    setChosen('accept-all');
-    setError(null);
-    try {
-      const result = await onAcceptAllInChat();
-      if (destroyed.current) return;
-      if (result.ok) {
-        setSubmitting(false);
-        setAwaiting(true);
-        return;
-      }
-      setSubmitting(false);
-      setAwaiting(false);
-      setChosen(null);
-      setError(result.message ?? 'The runtime did not accept that decision.');
-    } catch {
-      if (destroyed.current) return;
-      setSubmitting(false);
-      setAwaiting(false);
-      setChosen(null);
-      setError('Unexpected error while sending the decision.');
-    }
+    claimed.current = false;
+    setSubmitting(false);
+    setChosen(null);
   }
 
   // Review handoffs before focusing a choice. Restore focus on dismissal.
@@ -196,12 +176,12 @@ export function PermissionModal({
       if (onAcceptAllInChat !== undefined && isAcceptAllInChatKey(event.key)) {
         event.preventDefault();
         event.stopPropagation();
-        void decideAcceptAllInChat();
+        void decide('accept-all');
       }
     };
     window.addEventListener('keydown', handleWindowKeydown, true);
     return () => window.removeEventListener('keydown', handleWindowKeydown, true);
-    // `decide` / `decideAcceptAllInChat` close over the current
+    // `decide` closes over the current
     // submitting/awaiting flags and the host callbacks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [submitting, awaiting, onDecide, onAcceptAllInChat, onceOnly, handoff, approvalDisabled]);
@@ -209,10 +189,10 @@ export function PermissionModal({
   // Keep focus inside the dialog while every button is disabled awaiting the
   // runtime. Failed handoffs need another explicit decision.
   useEffect(() => {
-    if (awaiting && focusableItems().length === 0) {
-      panelRef.current?.focus();
-    }
-  }, [awaiting]);
+    if (!(awaiting || submitting)) return;
+    const panel = panelRef.current;
+    if (panel && !panel.contains(document.activeElement)) panel.focus();
+  }, [awaiting, submitting, progress?.phase]);
 
   useEffect(() => {
     if (error !== null) {
@@ -310,8 +290,8 @@ export function PermissionModal({
                     data-decision="accept-all"
                     disabled={submitting || awaiting}
                     onClick={(event) => {
-                      if (reviewFile && event.detail > 1) return;
-                      void decideAcceptAllInChat();
+                      if (event.detail > 1) return;
+                      void decide('accept-all');
                     }}
                   >
                     <kbd className="keycap choice-key">{ACCEPT_ALL_IN_CHAT_HINT}</kbd>
@@ -337,7 +317,7 @@ export function PermissionModal({
                   data-decision={choice.decision}
                   disabled={submitting || awaiting || (approvalDisabled && choice.decision === 'allow')}
                   onClick={(event) => {
-                    if ((handoff || reviewFile) && event.detail > 1) return;
+                    if (event.detail > 1) return;
                     void decide(choice.decision);
                   }}
                 >
@@ -360,6 +340,21 @@ export function PermissionModal({
           <p className="permission-awaiting" role="status">
             <Spinner size={13} />
             <span>Decision sent — waiting for the runtime to confirm…</span>
+          </p>
+        )}
+
+        {progress?.phase === 'sending' && chosen === null && (
+          <p className="permission-awaiting" role="status">
+            <Spinner size={13} /> Sending your decision…
+          </p>
+        )}
+        {progress && progress.phase !== 'sending' && (
+          <p className="permission-awaiting" role="status">
+            <span>{replyStatusMessage(progress.phase)}</span>
+            <button type="button" className="button button-quiet"
+              disabled={progress.phase === 'checking'} onClick={progress.check}>
+              Check status
+            </button>
           </p>
         )}
 

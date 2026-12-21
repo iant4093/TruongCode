@@ -80,6 +80,8 @@ async fn detached_chat_is_bound_to_one_primary_and_never_invokes_workbench_comma
         "terminal_attach",
         "open_in_terminal",
         "list_mcp_prompts",
+        "begin_dictation",
+        "end_dictation",
         "get_settings_overview",
         "subscribe_settings_window",
         "read_image_attachment",

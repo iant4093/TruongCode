@@ -122,6 +122,22 @@ it.each([request, { ...removals[0], session_id: owner.id }])(
   },
 );
 
+it('preserves the submission lock across a worktree review remount', async () => {
+  await switchChat();
+  await emit(review);
+  const deny = get('[data-decision="deny"]');
+  await act(async () => deny.click());
+  await act(async () => finishSwitch(switched));
+  expect(deny.isConnected).toBe(false);
+  const current = get('[data-decision="allow"]') as HTMLButtonElement;
+  expect(current.disabled).toBe(true);
+  await act(async () => current.click());
+  expect(calls('reply_permission')).toEqual([['reply_permission', { requestId: request.id, decision: 'deny' }]]);
+  await act(async () => finishReply(true));
+  expect(get('[role=alertdialog]')).toBeNull();
+  expect(get('.turn-bubble-text').textContent).toBe('Different conversation');
+});
+
 it('keeps late worktree replies out of another chat and its next prompt', async () => {
   await emit(review);
   await act(async () => get('[data-decision="deny"]').click());

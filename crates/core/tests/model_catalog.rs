@@ -76,6 +76,19 @@ fn shipped_effort_controls_are_distinct_and_model_specific() {
         efforts("muse-ember-1.1"),
         [Minimal, Low, Medium, High, XHigh, Max]
     );
+    assert_eq!(
+        efforts("gpt-6.3-astra"),
+        [Low, Medium, High, XHigh, Max, Persistent]
+    );
+    let persistent = catalog
+        .models
+        .iter()
+        .filter(|m| m.reasoning_efforts().contains(&Persistent))
+        .map(|m| m.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(persistent, ["gpt-6.3-astra"]);
+    assert_eq!(Persistent.label(), "Persistent");
+    assert_eq!(opencode_core::ReasoningEffort::parse("disabled"), None);
     assert_eq!(efforts("gemini-3.5-flash"), [Minimal, Low, Medium, High]);
     assert_eq!(efforts("gemini-4-neon"), [Low, Medium, High, XHigh]);
     assert_eq!(efforts("deepseek-v4-pro"), [Low, High, Max]);

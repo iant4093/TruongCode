@@ -21,8 +21,9 @@ pub const RETRYABLE_STATUSES: [u16; 5] = [429, 500, 502, 503, 529];
 /// `Max`. The desktop exposes `Default` (no explicit effort, i.e. `None`)
 /// plus the levels declared by the selected model.
 ///
-/// Wire/config spelling follows OpenAI's `reasoning_effort` values: `xhigh`
-/// (not `x_high`) and `max`, alongside `minimal`/`low`/`medium`/`high`.
+/// `Persistent` is a separate opt-in variant on eligible Responses models.
+/// The stable selection name is `persistent`. Only the provider adapter
+/// translates this into the API's disabled reasoning effort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
@@ -35,10 +36,12 @@ pub enum ReasoningEffort {
     XHigh,
     /// Maximum reasoning (OpenAI-compatible wire value `max`).
     Max,
+    /// Follow through within the existing turn, permission and cost limits.
+    Persistent,
 }
 
 impl ReasoningEffort {
-    /// Canonical lowercase wire/config value (`low`, `medium`, `high`, `xhigh`, `max`, `minimal`).
+    /// Canonical lowercase selection name for config, IPC and saved chats.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Minimal => "minimal",
@@ -47,6 +50,7 @@ impl ReasoningEffort {
             Self::High => "high",
             Self::XHigh => "xhigh",
             Self::Max => "max",
+            Self::Persistent => "persistent",
         }
     }
 
@@ -59,11 +63,11 @@ impl ReasoningEffort {
             Self::High => "High",
             Self::XHigh => "XHigh",
             Self::Max => "Max",
+            Self::Persistent => "Persistent",
         }
     }
 
-    /// Parse a wire/config value (`low`, `medium`, `high`, `xhigh`, `max`,
-    /// `minimal`; `x_high` is accepted as an alias). Returns `None` for
+    /// Parse a selection name (`x_high` is accepted as an alias). Returns `None` for
     /// unknown values — `default` is handled by callers that accept it.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -73,6 +77,7 @@ impl ReasoningEffort {
             "high" => Some(Self::High),
             "xhigh" | "x_high" => Some(Self::XHigh),
             "max" => Some(Self::Max),
+            "persistent" => Some(Self::Persistent),
             _ => None,
         }
     }
@@ -296,6 +301,7 @@ mod tests {
             (ReasoningEffort::High, "\"high\""),
             (ReasoningEffort::XHigh, "\"xhigh\""),
             (ReasoningEffort::Max, "\"max\""),
+            (ReasoningEffort::Persistent, "\"persistent\""),
         ];
         for (effort, expected) in pairs {
             assert_eq!(

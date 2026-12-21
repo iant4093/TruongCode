@@ -9,6 +9,30 @@ const linked = { ...pdf, mentions: [{ start: 0, label: 'first.pdf' }] };
 const before = { text: '@first.pdf ', files: [linked] };
 const after = { text: '', files: [] };
 
+it('only exposes the last unreplayed native edit of the same text and tray, with unchanged file order', () => {
+  const history = new AttachmentHistory();
+  const spoken = { text: 'Explain', files: [pdf] };
+  history.record(before, spoken, 'native');
+  expect(history.lastNative(spoken.text, spoken.files)).toBe(before);
+  expect(history.lastNative('Different', spoken.files)).toBeUndefined();
+  expect(history.lastNative(spoken.text, [...spoken.files])).toBeUndefined();
+  const undo = history.replay(spoken.text, spoken.files, false, before.text)!;
+  expect(history.lastNative(spoken.text, spoken.files)).toBeUndefined();
+  const redo = history.replay(undo.text, undo.files, true, spoken.text)!;
+  expect(history.lastNative(spoken.text, redo.files)).toBeUndefined();
+  expect(history.lastNative(spoken.text, spoken.files)).toBeUndefined();
+  history.record(before, spoken, 'native');
+  const typed = { ...spoken, text: 'Explain this' };
+  history.record(spoken, typed, 'typing');
+  expect(history.lastNative(typed.text, typed.files)).toBeUndefined();
+  history.record(before, after, 'native');
+  expect(history.lastNative(after.text, after.files)).toBeUndefined();
+  const second = { ...pdf, id: 'second' };
+  const swapped = [second, pdf];
+  history.record({ ...before, files: [pdf, second] }, { ...spoken, files: swapped }, 'native');
+  expect(history.lastNative(spoken.text, swapped)).toBeUndefined();
+});
+
 it('traces native history across grouped typing without skipping a file edit', () => {
   const history = new AttachmentHistory();
   history.record(before, after, 'native');

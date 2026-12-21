@@ -89,7 +89,11 @@ fn input_body(request: &CompletionRequest, input: Vec<Value>, custom_patch: bool
     });
     body["input"] = Value::Array(input);
     if let Some(effort) = request.reasoning_effort {
-        body["reasoning"] = json!({"effort":effort,"summary":"auto"});
+        let wire = match effort {
+            super::ReasoningEffort::Persistent => "disabled",
+            level => level.as_str(),
+        };
+        body["reasoning"] = json!({"effort":wire,"summary":"auto"});
     } else if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);
     }

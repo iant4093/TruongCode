@@ -1696,6 +1696,50 @@ fn loader_can_reload_after_files_change() {
 }
 
 #[test]
+fn persistent_is_trusted_only_and_requires_an_explicit_responses_route() {
+    use ReasoningEffort::{High, Persistent};
+    let fixture = Fixture::new();
+    fixture.write_project(r#"reasoning_effort = "persistent""#);
+    assert_eq!(fixture.load().config.reasoning_effort, None);
+    assert!(!fixture.load().config.project_effort);
+    fixture.write_global(r#"reasoning_effort = "high""#);
+    assert_eq!(fixture.load().config.reasoning_effort, Some(High));
+    fixture.write_global(r#"reasoning_effort = "persistent""#);
+    assert_eq!(fixture.load().config.reasoning_effort, Some(Persistent));
+    fixture.write_project(r#"reasoning_effort = "default""#);
+    assert_eq!(fixture.load().config.reasoning_effort, None);
+    assert!(fixture.load().config.project_effort);
+
+    let file = fixture.dir.path().join("controlled.toml");
+    let paths = fixture.paths.clone().with_model_catalog(&file);
+    for (kind, suffix, expected) in [
+        ("openai_compat", "responses/", vec![High, Persistent]),
+        ("openai_compat", "chat/completions", vec![High]),
+        ("anthropic", "responses", vec![High]),
+    ] {
+        let source = format!(
+            r#"
+            [[providers]]
+            id = "custom"
+            kind = "{kind}"
+            base_url = "https://example.com/{suffix}"
+            api_key_env = "CUSTOM_API_KEY"
+            [[models]]
+            id = "test"
+            provider = "custom"
+            context_window = 8192
+            max_output = 1024
+            supports_thinking = true
+            reasoning_efforts = ["persistent", "high"]
+        "#
+        );
+        fs::write(&file, source).unwrap();
+        let catalog = catalog_for(&paths).unwrap();
+        assert_eq!(catalog.model("test").unwrap().reasoning_efforts(), expected);
+    }
+}
+
+#[test]
 fn reasoning_effort_parses_default_known_variants_and_project_override() {
     // Missing key (backward compatible) → None = Default variant.
     let fixture = Fixture::new();

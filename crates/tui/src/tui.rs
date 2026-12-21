@@ -91,6 +91,7 @@ mod fork;
 mod fork_picker;
 mod lineage;
 mod mcp;
+mod mcp_prompt;
 mod media;
 mod mini;
 mod models;
@@ -100,9 +101,11 @@ mod palette;
 mod paste;
 mod preference_store;
 mod queue;
+mod sidebar;
 mod stats;
 mod tabs;
 mod thumbnail;
+mod todos;
 mod usage;
 
 /// Launch parameters for the interactive TUI.

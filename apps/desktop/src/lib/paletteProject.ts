@@ -1,7 +1,6 @@
 import { useMemo } from 'react';
-import type { HomeSession } from '../contract';
 import { matchSessionTitles, type ReferenceInventory } from './sessionReference';
-import { quickCandidates } from './homeQuick';
+import { quickScopeRows } from './quickSwitch';
 import type { PaletteResults } from './palette';
 import { useSearchRecents } from './searchRecents';
 
@@ -34,14 +33,7 @@ export function useProjectChats(
   const rows = history?.status === 'ready' ? history.sessions : null;
   const visible = useMemo(() => {
     if (!rows || !inventory || !source || !path || inventory.loading) return [];
-    const excluded = new Set([...inventory.hidden, ...inventory.archived, ...inventory.pending]);
-    const known = new Map<string, HomeSession | null>();
-    for (const row of source.sessions) known.set(row.id, known.has(row.id) ? null : row);
-    return quickCandidates({ ...source, sessions: rows }, inventory.board, rows).filter((row) => {
-      const old = known.get(row.id);
-      return old !== null && !excluded.has(row.id) && row.workspace_path === path &&
-        (!old || (old.parent_id === null && old.workspace_path === path && old.created_at === row.created_at));
-    });
+    return quickScopeRows(rows, inventory).filter((row) => row.workspace_path === path);
   }, [rows, source, path, inventory]);
   const results = useMemo<PaletteResults | null>(() => {
     if (!project) return null;

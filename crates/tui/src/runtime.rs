@@ -1618,8 +1618,14 @@ impl Runtime {
         };
         // A reasoning variant selected for the chat model must not leak to a
         // custom primary whose model override does not support it.
-        let reasoning_effort = self.chat_effort(primary_chat, agent.unwrap_or("build"), &model);
-        let child_effort = self.chat_effort(None, "build", &model);
+        let reasoning_effort = self
+            .chat_effort(primary_chat, agent.unwrap_or("build"), &model)
+            .filter(|effort| *effort != ReasoningEffort::Persistent || session.parent_id.is_none());
+        // Follow-through belongs to the user's primary session. A worker's
+        // scope and budget are set by its own task.
+        let child_effort = self
+            .chat_effort(None, "build", &model)
+            .filter(|effort| *effort != ReasoningEffort::Persistent);
         let mut config = AgentRunnerConfig::new(session.id, provider, model, system_prompt, store)
             .with_tools(tools)
             .with_workspace(self.workspace_root.clone(), self.workspace_root.clone())
@@ -2071,7 +2077,9 @@ impl Runtime {
         let reasoning_effort = self
             .reasoning_effort
             .or(self.loaded.config.reasoning_effort)
-            .filter(|effort| model.reasoning_efforts().contains(effort));
+            .filter(|effort| {
+                *effort != ReasoningEffort::Persistent && model.reasoning_efforts().contains(effort)
+            });
         // Revalidate at construction too. The child has its own directory
         // sidecar and read tracker. Its initial directory is fixed at launch.
         let parent = session.parent_id.unwrap_or(session.id);

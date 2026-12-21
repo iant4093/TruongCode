@@ -44,10 +44,13 @@
 // Each rendered line maps 1:1 to a real parsed diff line: `+` and context rows
 // anchor to the new-file line number, `-` rows anchor to the old-file line
 // number (context is anchored to the new side — there is one marker per row).
-import { Fragment, useMemo } from 'react';
+import { Fragment, useEffect, useMemo, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { Check, MessageSquare, MessageSquarePlus } from 'lucide-react';
 import { parseUnifiedDiff } from '../lib/diff';
+import { reviewSplitRows } from '../lib/reviewLayout';
+import { splitReviewSelectionText } from '../lib/messageQuotesDom';
+import { emitToast } from '../lib/toastBus';
 import { HighlightedLine, tokenStyle, useCodeHighlight } from './CodeTokens';
 import {
   anchorForDiffLine,
@@ -172,6 +175,8 @@ export interface ReviewDiffProps {
    * "Inline changes" toggle can turn them off without touching the diff text.
    */
   showWordDiff?: boolean;
+  /** Already accounts for the measured pane width. */
+  split?: boolean;
   /** Render the thread and/or composer under a commented or active line. */
   renderCommentSlot?: (
     anchor: ReviewAnchorLine,
@@ -188,10 +193,31 @@ export function ReviewDiff({
   activeAnchorKey = null,
   onCommentClick,
   showWordDiff = true,
+  split = false,
   renderCommentSlot,
 }: ReviewDiffProps) {
   const files = useMemo(() => parseUnifiedDiff(diff), [diff]);
   const grouped = useMemo(() => groupThreadsByAnchor(threads), [threads]);
+  const grid = useMemo(() => split ? files.map((file) => file.hunks.map(reviewSplitRows)) : null, [files, split]);
+  const view = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const root = view.current;
+    if (!split || !root) return;
+    const copy = (event: ClipboardEvent) => {
+      if (event.defaultPrevented || (event.target instanceof Element &&
+          event.target.closest('textarea, input, [contenteditable], [data-review-comment-ui]'))) return;
+      const selection = window.getSelection();
+      if (!selection || selection.rangeCount !== 1 || selection.isCollapsed || !root.contains(selection.anchorNode)) return;
+      const text = splitReviewSelectionText(selection.getRangeAt(0));
+      if (text === null) return;
+      event.preventDefault();
+      if (!text) emitToast('info', 'Select text in one diff column to copy it.');
+      else event.clipboardData?.setData('text/plain', text);
+    };
+    document.addEventListener('copy', copy);
+    return () => document.removeEventListener('copy', copy);
+  }, [split, files]);
   // T102: token-level changed ranges for paired add/remove lines. Memoized on
   // the diff/parsed files/toggle, so comments, selection and collapse never
   // recompute it.
@@ -238,11 +264,22 @@ export function ReviewDiff({
   return (
     <div
       className="diff-view review-diff-view"
-      aria-label="Unified diff"
+      ref={view}
+      aria-label={split ? 'Side-by-side diff' : 'Unified diff'}
+      data-review-layout={split ? 'split' : 'unified'}
+      onPointerDownCapture={(event) => {
+        if (!split || !(event.target instanceof Element)) return;
+        const column = event.target.closest('[data-review-column]')?.getAttribute('data-review-column');
+        if (column) event.currentTarget.dataset.selecting = column;
+        else delete event.currentTarget.dataset.selecting;
+      }}
       data-review-highlight={highlightState}
       data-review-language={language ?? undefined}
       data-review-word-diff={wordDiff !== null ? 'on' : 'off'}
     >
+      {split && <div className="review-column-labels" aria-hidden="true" data-quote-ignore>
+        <span>Before</span><span>After</span>
+      </div>}
       {files.map((file, fileIndex) => (
         <section
           className="diff-file"
@@ -255,6 +292,10 @@ export function ReviewDiff({
               </div>
               <div className="diff-lines" role="group" aria-label={hunk.header}>
                 {hunk.lines.map((line, lineIndex) => {
+                  const gridRow = grid?.[fileIndex]?.[hunkIndex]?.[lineIndex];
+                  const side = line.kind === 'remove' ? 'old' : 'new';
+                  const column = split ? side : undefined;
+                  const gridColumn = side === 'old' ? 1 : 2;
                   const anchor = anchorForDiffLine(line, {
                     path,
                     oldPath,
@@ -281,7 +322,9 @@ export function ReviewDiff({
                       ? `Added line ${anchor.line}`
                       : line.kind === 'remove'
                         ? `Removed old line ${anchor.line}`
-                        : `Context line ${anchor.line}`;
+                        : split
+                          ? `Context old line ${line.oldLine}, new line ${anchor.line}`
+                          : `Context line ${anchor.line}`;
                   const segments = highlight?.get(
                     reviewHighlightKey(fileIndex, hunkIndex, lineIndex),
                   );
@@ -345,6 +388,8 @@ export function ReviewDiff({
                         }`}
                         role="group"
                         aria-label={rowLabel}
+                        style={gridRow ? { gridRow, gridColumn } : undefined}
+                        data-review-column={column}
                         data-review-anchor={anchor.key}
                         data-review-anchor-side={anchor.side}
                         data-review-anchor-line={anchor.line}
@@ -392,10 +437,10 @@ export function ReviewDiff({
                             </span>
                           )}
                         </button>
-                        <span className="diff-ln" aria-hidden="true">
+                        <span className="diff-ln" aria-hidden="true" data-line-side="old">
                           {line.oldLine ?? ''}
                         </span>
-                        <span className="diff-ln" aria-hidden="true">
+                        <span className="diff-ln" aria-hidden="true" data-line-side="new">
                           {line.newLine ?? ''}
                         </span>
                         <span className="diff-sign" aria-hidden="true">
@@ -403,6 +448,8 @@ export function ReviewDiff({
                         </span>
                         <span
                           className="diff-text"
+                          data-review-column={column}
+                          data-review-blank={split && !line.text ? '' : undefined}
                           data-review-highlighted={highlighted ? 'true' : 'false'}
                           data-review-word-diff={hasWordMarks ? 'true' : 'false'}
                         >
@@ -410,16 +457,33 @@ export function ReviewDiff({
                         </span>
                       </div>
                       {line.noNewline && (
-                        <div className="diff-nonl mono">\ No newline at end of file</div>
+                        <div className="diff-nonl mono" data-review-column={column}
+                          style={gridRow ? { gridRow: gridRow + 1, gridColumn } : undefined}>\ No newline at end of file</div>
                       )}
                       {showSlot && (
                         <div
                           className="review-comment-thread"
                           data-review-comment-thread={anchor.key}
+                          style={gridRow ? { gridRow: gridRow + (side === 'old' ? 2 : 3), gridColumn: '1 / -1' } : undefined}
                           data-review-comment-ui
                         >
                           {renderCommentSlot?.(anchor, lineThreads)}
                         </div>
+                      )}
+                      {/* Context gets a visual old-side copy. Its single real
+                          anchor, keyboard target and thread stay on the new side. */}
+                      {gridRow && line.kind === 'context' && (
+                        <>
+                          <div className="diff-line diff-line-context review-old-context" aria-hidden="true"
+                            style={{ gridRow, gridColumn: 1 }} data-review-column="old">
+                            <span className="diff-ln">{line.oldLine}</span>
+                            <span className="diff-sign"> </span>
+                            <span className="diff-text" data-review-column="old"
+                              data-review-blank={!line.text ? '' : undefined}>{content}</span>
+                          </div>
+                          {line.noNewline && <div className="diff-nonl mono" aria-hidden="true" data-review-column="old"
+                            style={{ gridRow: gridRow + 1, gridColumn: 1 }}>\ No newline at end of file</div>}
+                        </>
                       )}
                     </Fragment>
                   );

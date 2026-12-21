@@ -48,6 +48,45 @@ pub(crate) fn build_completion_request(
     }
 }
 
+/// A stateless Responses request gets exactly one current clock reading.
+/// Keep the changing part after history so the preceding input stays cacheable.
+/// This adds no conversation rows, timers, permissions or provider calls.
+pub(super) fn describe_persistent_turn(
+    request: &mut CompletionRequest,
+    session_id: uuid::Uuid,
+    start: i64,
+    now: i64,
+    step: u32,
+    limit: u32,
+) {
+    const HALF_DAY: i64 = 12 * 60 * 60 * 1_000;
+    let elapsed = now.saturating_sub(start).max(0);
+    let window_start = now.saturating_sub(elapsed % HALF_DAY);
+    let deadline = window_start.saturating_add(2 * HALF_DAY);
+    let clock = |ms: i64| {
+        let s = ms.div_euclid(1_000).rem_euclid(86_400);
+        format!("{:02}:{:02}:{:02} UTC", s / 3600, s / 60 % 60, s % 60)
+    };
+    request.system_prompt.insert_str(0, concat!(
+        "Persistent mode is active for this turn. Work through the user's request and verify the outcome. ",
+        "If a check fails, diagnose it and try another authorized approach. ",
+        "Report progress during long work. Finish when the result is verified or user input is essential. ",
+        "Honor all user limits, pauses, stops, permissions, and the remaining step budget.\n\n",
+    ));
+    let reminder = format!(
+        "Current time {} (Unix time {} seconds). Step {step} of {limit}. \
+         The rolling 24-hour work budget renews every 12 hours. Its current deadline is {} (Unix time {} seconds). \
+         Earlier user limits and the step cap take priority.",
+        clock(now), now.div_euclid(1_000), clock(deadline), deadline.div_euclid(1_000)
+    );
+    request.messages.push(Message::text(
+        session_id,
+        crate::Role::System,
+        reminder,
+        now,
+    ));
+}
+
 /// Configured temperature, dropped for thinking models.
 pub(crate) fn effective_temperature(model: &ModelSpec, configured: Option<f32>) -> Option<f32> {
     if model.supports_thinking {

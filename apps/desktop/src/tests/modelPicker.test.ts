@@ -246,6 +246,12 @@ describe('model picker navigation helpers', () => {
 });
 
 describe('Model presets', () => {
+  it('round-trips the Persistent selection and rejects its API wire value', () => {
+    const valid = { slot: 2, provider: 'openai', modelId: 'gpt-6.3-astra', effort: 'persistent' };
+    const invalid = { ...valid, slot: 1, effort: 'disabled' };
+    expect(parsePreferences({ modelPresets: [invalid, valid] }).modelPresets).toEqual([valid]);
+  });
+
   const profile = { modelId: 'muse-ember-1.1', provider: 'meta', effort: 'high' as const };
 
   it('retains stable numbers and distinct efforts across replacement, removal and reload', () => {

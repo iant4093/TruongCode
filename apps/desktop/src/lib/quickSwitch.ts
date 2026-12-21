@@ -1,0 +1,57 @@
+import type { HomeSession } from '../contract';
+import { quickCandidates } from './homeQuick';
+import type { ReferenceInventory } from './sessionReference';
+
+export const QUICK_SCOPES = ['quick', 'sessions', 'projects', 'commands', 'archived'] as const;
+export type QuickScope = typeof QUICK_SCOPES[number];
+export const SCOPE_LABELS: Record<QuickScope, string> = {
+  quick: 'All', sessions: 'Sessions', projects: 'Projects', commands: 'Commands', archived: 'Archived',
+};
+
+/** Native text editing wins inside a query, on selections, and for mixed
+ * direction text. Archived always requires explicitly activating its tab. */
+export function edgeScope(
+  scope: QuickScope,
+  key: string,
+  input: Pick<HTMLInputElement, 'selectionStart' | 'selectionEnd' | 'value'>,
+  rtl: boolean,
+  repeat: boolean,
+): QuickScope | null {
+  if (key !== 'ArrowLeft' && key !== 'ArrowRight') return null;
+  const { selectionStart, selectionEnd, value } = input;
+  const step = (key === 'ArrowRight') !== rtl ? 1 : -1;
+  if (selectionStart !== selectionEnd || selectionStart !== (step === 1 ? value.length : 0) ||
+      (repeat && value) || /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value)) return null;
+  for (const char of value) {
+    if (!/\p{L}/u.test(char)) continue;
+    const reversed = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u.test(char);
+    if (rtl !== reversed) return null;
+  }
+  const last = QUICK_SCOPES.indexOf('archived');
+  const next = QUICK_SCOPES.indexOf(scope) + step;
+  if (next >= 0 && next < last) return QUICK_SCOPES[next]!;
+  if (repeat) return null;
+  return step === 1 ? 'quick' : 'commands';
+}
+
+/** Recent global and project-specific rows can have overlapping IDs. The
+ * selected owner must agree everywhere it is already known. Local rows may
+ * be older than the bounded Home list. */
+export function quickScopeRows(
+  rows: readonly HomeSession[],
+  inventory: ReferenceInventory,
+  archived = false,
+): HomeSession[] {
+  const { board, source, loading, error } = inventory;
+  if (!source || loading || error) return [];
+  const known = new Map<string, HomeSession | null>();
+  for (const row of source.sessions) known.set(row.id, known.has(row.id) ? null : row);
+  const excluded = new Set([...inventory.hidden, ...inventory.pending]);
+  const archive = new Set(inventory.archived);
+  return quickCandidates({ ...source, sessions: [...rows] }, board, rows).filter((row) => {
+    const before = known.get(row.id);
+    return before !== null && !excluded.has(row.id) && archive.has(row.id) === archived &&
+      (!before || (before.parent_id === null && before.workspace_path === row.workspace_path &&
+        before.created_at === row.created_at));
+  });
+}

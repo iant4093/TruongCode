@@ -26,6 +26,7 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { CircleHelp, Loader2 } from 'lucide-react';
 import type { PendingQuestion, QuestionAnswerInput, QuestionPrompt } from '../contract';
+import { replyStatusMessage, type ReplyStatus } from '../lib/pendingReply';
 import { questionSubmitKeyNote, type QuestionSubmitKey } from '../lib/preferences';
 import {
   buildQuestionAnswers,
@@ -47,6 +48,7 @@ export interface QuestionDockProps {
   pendingCount: number;
   /** A submit/skip command for this question is in flight. */
   busy: boolean;
+  progress?: ReplyStatus;
   /** Last backend error for this question (shown inline). */
   error: string | null;
   onSubmit: (answers: QuestionAnswerInput[]) => void;
@@ -76,6 +78,7 @@ export function QuestionDock({
   pending,
   pendingCount,
   busy,
+  progress,
   error,
   onSubmit,
   onSkip,
@@ -89,6 +92,7 @@ export function QuestionDock({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const baseId = useId();
   const total = pending.questions.length;
+  const recovering = progress && progress.phase !== 'sending';
 
   // Focus the first answer control when the dock appears; restore the prior
   // focus (usually the composer) when it goes away.
@@ -197,6 +201,10 @@ export function QuestionDock({
     } else if (target.closest('button') !== null) {
       kind = 'button';
     }
+    if (kind === 'button' && event.repeat && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault();
+      return;
+    }
     const action = questionEnterAction({
       key: event.key,
       metaKey: event.metaKey,
@@ -232,7 +240,7 @@ export function QuestionDock({
       data-question-dock
       data-question-id={pending.id}
       aria-label={`${questionTitle(pending)} from the agent`}
-      aria-busy={busy || undefined}
+      aria-busy={(busy && !recovering) || undefined}
     >
       <header className="question-dock-head">
         <div className="question-dock-heading">
@@ -278,7 +286,8 @@ export function QuestionDock({
         )}
 
         <div className="question-actions">
-          <button type="submit" className="button button-primary question-submit" disabled={busy}>
+          <button type="submit" className="button button-primary question-submit" disabled={busy}
+            onClick={(event) => { if (event.detail > 1) event.preventDefault(); }}>
             {busy ? (
               <>
                 <Loader2 size={14} className="spin" aria-hidden="true" />
@@ -291,17 +300,29 @@ export function QuestionDock({
           <button
             type="button"
             className="button button-quiet question-skip"
-            onClick={handleSkip}
+            onClick={(event) => { if (event.detail < 2) handleSkip(); }}
             disabled={busy}
           >
             Skip
           </button>
-          <span className="question-keys-hint" data-question-keys-hint>
-            {questionSubmitKeyNote(submitKey, isMac)}
-          </span>
-          <span className="question-actions-hint">
-            Skip tells the agent to continue without these answers — the turn is not cancelled.
-          </span>
+          {recovering ? (
+            <>
+              <button type="button" className="button button-quiet"
+                disabled={progress.phase === 'checking'} onClick={progress.check}>
+                Check status
+              </button>
+              <span className="question-actions-hint" role="status">{replyStatusMessage(progress.phase)}</span>
+            </>
+          ) : (
+            <>
+              <span className="question-keys-hint" data-question-keys-hint>
+                {questionSubmitKeyNote(submitKey, isMac)}
+              </span>
+              <span className="question-actions-hint">
+                Skip tells the agent to continue without these answers — the turn is not cancelled.
+              </span>
+            </>
+          )}
         </div>
       </form>
     </section>

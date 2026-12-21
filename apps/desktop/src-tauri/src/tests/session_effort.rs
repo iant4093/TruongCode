@@ -2,6 +2,43 @@ use super::*;
 use opencode_storage::repository::SqliteRepository;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_selection_is_saved_per_chat_and_rejected_on_incompatible_models() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &format!("{}/responses", provider.base_url));
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let contents = std::fs::read_to_string(path).unwrap().replace(
+        "id = \"gpt-test\"",
+        "id = \"gpt-test\"\nreasoning_efforts = [\"persistent\"]",
+    );
+    std::fs::write(path, contents).unwrap();
+    let (app, _) = start_runtime(&fixture).await;
+    let session = app.new_session().await.unwrap().session.id;
+    app.rename_session("Test follow-through").await.unwrap();
+    assert!(app.set_reasoning_effort(Some("persistent")).await.is_err());
+    let selected = app.set_model("gpt-test").await.unwrap();
+    assert!(selected
+        .reasoning_variants
+        .iter()
+        .any(|item| item.id == "persistent" && item.label == "Persistent"));
+    let persistent = app.set_reasoning_effort(Some("persistent")).await.unwrap();
+    assert_eq!(
+        persistent.reasoning_effort,
+        Some(ReasoningEffort::Persistent)
+    );
+    app.new_session().await.unwrap();
+    app.set_reasoning_effort(Some("default")).await.unwrap();
+    app.shutdown().await;
+    let (restart, _) = start_runtime(&fixture).await;
+    let restored = restart.load_session(&session.to_string()).await.unwrap();
+    assert_eq!(restored.reasoning_effort, Some(ReasoningEffort::Persistent));
+    let disabled = restart.set_reasoning_effort(Some("default")).await.unwrap();
+    assert_eq!(disabled.reasoning_effort, None);
+    restart.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saved_chat_effort_survives_switch_fork_restart_and_hidden_turns() {
     let provider = MockProvider::start(vec![
         ScriptedTurn::new(text_turn("First response")),
