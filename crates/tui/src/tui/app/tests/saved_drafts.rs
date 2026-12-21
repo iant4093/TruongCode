@@ -276,6 +276,7 @@ async fn saved_drafts_are_scoped_to_the_workspace_and_recheck_credentials_at_con
     save(&mut host, "Original project prompt").await;
     let data = std::fs::read(&path).unwrap();
     submit_draft(&mut host, "/open ../second project").await;
+    paint_workspace_selection(&mut host);
     host_key_plain(&mut host, KeyCode::Enter).await;
     assert_eq!(host.runtime.workspace_root, target);
     let other_path = store_path(&host);

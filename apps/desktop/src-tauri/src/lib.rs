@@ -24,6 +24,7 @@
 //! installs behind an atomic lock, emit throttled download progress and call
 //! [`AppRuntime::shutdown`] before replacing the application bundle.
 
+mod activity;
 pub mod app;
 mod artifacts;
 pub mod attachments;
@@ -209,6 +210,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let application = with_commands(builder)
         .setup(|app| {
             let handle = app.handle().clone();
+            let activity = activity::Activity::desktop(handle.clone());
             let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(handle.clone()));
             // T38: the in-app browser manager is created before the runtime so
             // the runtime can register the browser agent tools against it. No
@@ -219,13 +221,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // `question-resolved` only to the `main` webview.
             let question_sink: Arc<dyn questions::QuestionEventSink> =
                 Arc::new(questions::TauriQuestionSink::new(handle.clone()));
-            let questions = Arc::new(questions::QuestionBroker::new(question_sink));
+            let questions = Arc::new(
+                questions::QuestionBroker::new(question_sink).with_activity(activity.clone()),
+            );
             // T111: pending-secret-request broker shared by the AppRuntime and
             // every runtime rebuild. The Tauri sink emits `secret-requested` /
             // `secret-resolved` only to the `main` webview.
             let secret_sink: Arc<dyn secret_requests::SecretRequestEventSink> =
                 Arc::new(secret_requests::TauriSecretRequestSink::new(handle.clone()));
-            let secret_requests = Arc::new(secret_requests::SecretRequestBroker::new(secret_sink));
+            let secret_requests = Arc::new(
+                secret_requests::SecretRequestBroker::new(secret_sink)
+                    .with_activity(activity.clone()),
+            );
             // T67: MCP OAuth sign-in state changes go only to the `main` webview.
             let mcp_auth_sink: Arc<dyn mcp_auth::McpAuthEventSink> =
                 Arc::new(mcp_auth::TauriMcpAuthSink::new(handle.clone()));
@@ -237,7 +244,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // Build the in-process runtime before the window is shown so the
             // event bridge is subscribed before any session can be created.
             // Missing config/auth is stored as a clean startup error.
-            let runtime = tauri::async_runtime::block_on(AppRuntime::start(
+            let runtime = tauri::async_runtime::block_on(AppRuntime::start_with_activity(
                 DesktopOptions::default()
                     .with_browser(Arc::clone(&browser))
                     .with_questions(Arc::clone(&questions))
@@ -245,6 +252,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .with_mcp_auth_sink(mcp_auth_sink)
                     .with_workspace_watch_sink(workspace_watch_sink),
                 sink,
+                activity,
             ));
             // T90: `AppRuntime::start` already returns an `Arc<AppRuntime>`
             // (the background-shell completion listener holds a weak handle).

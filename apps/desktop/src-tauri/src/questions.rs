@@ -483,6 +483,7 @@ impl QuestionEventSink for NullQuestionSink {
 }
 
 struct PendingEntry {
+    _wait: crate::activity::Lease,
     pending: PendingQuestion,
     responder: Option<oneshot::Sender<QuestionOutcome>>,
 }
@@ -499,6 +500,7 @@ struct BrokerInner {
 /// The internal lock is a `std::sync::Mutex` held only for short bookkeeping;
 /// event emission and oneshot delivery happen after it is released.
 pub struct QuestionBroker {
+    activity: crate::activity::Activity,
     sink: Arc<dyn QuestionEventSink>,
     inner: Mutex<BrokerInner>,
 }
@@ -552,9 +554,15 @@ impl QuestionBroker {
     /// Create a broker that emits its lifecycle events through `sink`.
     pub fn new(sink: Arc<dyn QuestionEventSink>) -> Self {
         Self {
+            activity: crate::activity::Activity::default(),
             sink,
             inner: Mutex::new(BrokerInner::default()),
         }
+    }
+
+    pub(crate) fn with_activity(mut self, activity: crate::activity::Activity) -> Self {
+        self.activity = activity;
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, BrokerInner> {
@@ -612,6 +620,9 @@ impl QuestionBroker {
         };
         let (sender, receiver) = oneshot::channel();
         inner.pending.push(PendingEntry {
+            // Bind the pause to the queue entry before publishing the ID.
+            // An answer may race the notification after this lock is released.
+            _wait: self.activity.wait(session_id),
             pending: pending.clone(),
             responder: Some(sender),
         });

@@ -203,6 +203,7 @@ async fn switched_workspaces_do_not_share_history_or_closed_drafts() {
     host.state.composer.set_text("present draft");
     workspace_shortcut(&mut host, 'p').await;
     host_type(&mut host, "second project").await;
+    paint_workspace_selection(&mut host);
     host_key_plain(&mut host, KeyCode::Enter).await;
     assert_eq!(host.session_id, foreign.id);
     for action in [
@@ -217,6 +218,7 @@ async fn switched_workspaces_do_not_share_history_or_closed_drafts() {
     assert!(host.state.composer.is_empty());
     workspace_shortcut(&mut host, 'p').await;
     host_type(&mut host, "latest at origin").await;
+    paint_workspace_selection(&mut host);
     host_key_plain(&mut host, KeyCode::Enter).await;
     assert_eq!(host.session_id, latest);
     history(&mut host, false).await;

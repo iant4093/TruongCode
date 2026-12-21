@@ -23,11 +23,50 @@ export const BROWSER_DOWNLOADS_EMPTY_COPY =
 
 /** Sheet footnote: untrusted-data warning + where Open/Reveal go. */
 export const BROWSER_DOWNLOADS_FOOTNOTE =
-  'Saved to ~/Downloads/TruongCode (managed, owner-only folder). Downloaded files are untrusted — Open uses your default app, Reveal shows the file in Finder. Nothing is opened automatically.';
+  'Default folder ~/Downloads/TruongCode. Downloaded files are untrusted. Nothing is opened automatically.';
 
 /** Notice after Clear history succeeds (files are never deleted). */
 export const BROWSER_DOWNLOADS_CLEARED_NOTICE =
   'Download history cleared. Files stay in Downloads/TruongCode.';
+
+export function downloadCopy(windows: boolean, mac: boolean) {
+  return {
+    manager: windows ? 'File Explorer' : mac ? 'Finder' : 'the file manager',
+    empty: windows
+      ? 'Files a page downloads are saved with a safe name in your TruongCode downloads folder.'
+      : BROWSER_DOWNLOADS_EMPTY_COPY,
+    footnote: windows
+      ? 'Downloaded files are untrusted. Nothing is opened automatically. Use Reveal to inspect files in File Explorer.'
+      : BROWSER_DOWNLOADS_FOOTNOTE,
+    stays: windows ? 'Files stay in your TruongCode downloads folder.' : 'Files stay in Downloads/TruongCode.',
+    cleared: windows ? 'Download history cleared. Files stay in your TruongCode downloads folder.' : BROWSER_DOWNLOADS_CLEARED_NOTICE,
+  };
+}
+
+/** Mirror the native Windows preview formats defensively. A name is never
+ * sufficient authorization, even if a stale or malformed event claims it is. */
+const WINDOWS_PREVIEW = /\.(?:txt|md|json|pdf|png|jpe?g|gif|webp|bmp|wav|mp3|m4a|mp4|mov|webm|ogg|flac)$/i;
+
+export function downloadActionReasons(entry: BrowserDownload, windows: boolean) {
+  const blocked = (reason: string) => ({ open: reason, reveal: reason });
+  if (entry.status === 'downloading') return blocked('Wait for the download to finish first.');
+  if (entry.status === 'failed') return blocked('This download failed, so there is no file to open.');
+  if (entry.status !== 'completed' || typeof entry.id !== 'string' || !/^dl_[\w-]+$/.test(entry.id) ||
+      typeof entry.filename !== 'string' || !entry.filename.trim() ||
+      /[<>:"/\\|?*\p{Cc}\p{Cf}]/u.test(entry.filename) || /[. ]$/.test(entry.filename) ||
+      !Number.isSafeInteger(entry.finished_at) || !Number.isSafeInteger(entry.size_bytes) ||
+      (entry.size_bytes ?? -1) < 0 || entry.error !== null ||
+      (hasRevision(entry) && !validRevision(entry))) {
+    return blocked('This download could not be verified. Refresh the list before trying again.');
+  }
+  if (windows && !WINDOWS_PREVIEW.test(entry.filename)) {
+    return { open: 'This file type can only be revealed in File Explorer.', reveal: '' };
+  }
+  if (entry.open_allowed !== true) {
+    return { open: 'Open is unavailable for this file. Use Reveal to inspect it.', reveal: '' };
+  }
+  return { open: '', reveal: '' };
+}
 
 /** Clear button label / accessible name. */
 export const BROWSER_DOWNLOADS_CLEAR_LABEL = 'Clear history';
@@ -156,24 +195,57 @@ export function downloadTimestampTitle(timestamp: number): string {
   return date.toLocaleString();
 }
 
-/**
- * Merge one live `browser-download` event into the newest-first list:
- * upsert by id (a finish replaces the downloading entry in place; a new request
- * is prepended), then trim to the history cap by dropping the oldest *finished*
- * entries (in-flight entries are never dropped by the UI, mirroring the host).
- */
+function hasRevision(entry: BrowserDownload): boolean {
+  return entry.sequence !== undefined || entry.requested_sequence !== undefined;
+}
+
+function validRevision(entry: BrowserDownload): entry is BrowserDownload & { sequence: number; requested_sequence: number } {
+  const { sequence, requested_sequence: requested } = entry;
+  return typeof sequence === 'number' && Number.isSafeInteger(sequence) &&
+    typeof requested === 'number' && Number.isSafeInteger(requested) && requested > 0 &&
+    (entry.status === 'downloading' ? sequence === requested : sequence > requested);
+}
+
+/** A complete read/clear subsumes events through its revision, including
+ * entries no longer retained. Preserve newer events received during IPC.
+ * Earlier hosts lack revisions and use the caller's existing request guard. */
+export function applyDownloadSnapshot(
+  current: BrowserDownloadsSnapshot,
+  next: BrowserDownloadsSnapshot,
+): BrowserDownloadsSnapshot {
+  const revision = next.sequence;
+  if (revision === undefined) {
+    return current.sequence === undefined && !current.entries.some(hasRevision) &&
+      !next.entries.some(hasRevision) ? next : current;
+  }
+  if (!Number.isSafeInteger(revision) || revision < 0 || revision <= (current.sequence ?? -1) ||
+      next.entries.some((row) => !validRevision(row) || row.sequence > revision)) return current;
+  return current.entries
+    .filter((row) => (row.sequence ?? 0) > revision)
+    .sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0))
+    .reduce(applyDownloadEvent, next);
+}
+
+/** Events for separate downloads can arrive out of order. Only a full
+ * snapshot can advance the global barrier. A terminal row never reopens. */
 export function applyDownloadEvent(
   snapshot: BrowserDownloadsSnapshot,
   entry: BrowserDownload,
 ): BrowserDownloadsSnapshot {
-  const existingIndex = snapshot.entries.findIndex((candidate) => candidate.id === entry.id);
-  let entries: BrowserDownload[];
-  if (existingIndex >= 0) {
-    entries = snapshot.entries.map((candidate, index) =>
-      index === existingIndex ? entry : candidate,
-    );
-  } else {
-    entries = [entry, ...snapshot.entries];
+  const existing = snapshot.entries.find((row) => row.id === entry.id);
+  if (existing && existing.status !== 'downloading') return snapshot;
+  if (hasRevision(entry)) {
+    if (!validRevision(entry) || entry.sequence <= (snapshot.sequence ?? 0) ||
+        (existing && (entry.sequence <= (existing.sequence ?? 0) ||
+          entry.requested_sequence !== existing.requested_sequence))) return snapshot;
+  } else if (snapshot.sequence !== undefined || snapshot.entries.some(hasRevision)) {
+    return snapshot;
+  }
+  let entries = existing
+    ? snapshot.entries.map((row) => row === existing ? entry : row)
+    : [entry, ...snapshot.entries];
+  if (!existing && entry.requested_sequence !== undefined) {
+    entries.sort((a, b) => (b.requested_sequence ?? 0) - (a.requested_sequence ?? 0));
   }
   const max = Math.max(1, snapshot.max_entries);
   while (entries.length > max) {
@@ -187,7 +259,7 @@ export function applyDownloadEvent(
     if (dropIndex < 0) break;
     entries = [...entries.slice(0, dropIndex), ...entries.slice(dropIndex + 1)];
   }
-  return { entries, max_entries: snapshot.max_entries };
+  return entries.includes(entry) ? { ...snapshot, entries } : snapshot;
 }
 
 /** True when the entry has a finished (terminal) status — the Clear history

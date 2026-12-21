@@ -246,6 +246,7 @@ async fn tabs_remain_project_local_through_reload_and_workspace_roundtrip() {
     assert_eq!(host.state.tabs.open.len(), 2);
     workspace_shortcut(&mut host, 'p').await;
     host_type(&mut host, "second project").await;
+    paint_workspace_selection(&mut host);
     host_key_plain(&mut host, KeyCode::Enter).await;
     assert_eq!(host.session_id, foreign.id);
     assert_eq!(host.state.tabs.open.len(), 1);
@@ -254,6 +255,7 @@ async fn tabs_remain_project_local_through_reload_and_workspace_roundtrip() {
     assert!(!rendered_screen(&host.state).contains("Original"));
     workspace_shortcut(&mut host, 'p').await;
     host_type(&mut host, "Original second").await;
+    paint_workspace_selection(&mut host);
     host_key_plain(&mut host, KeyCode::Enter).await;
     assert_eq!(host.session_id, second);
     assert_eq!(host.state.tabs.open.len(), 2);

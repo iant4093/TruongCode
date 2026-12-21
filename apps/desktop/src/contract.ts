@@ -4688,6 +4688,11 @@ export type BrowserDownloadStatus = 'downloading' | 'completed' | 'failed';
  * `~/Downloads/TruongCode/` directory. Downloaded files are untrusted data.
  */
 export interface BrowserDownload {
+  /** Request order and latest update order in the native download store. */
+  requested_sequence?: number;
+  sequence?: number;
+  /** Positive hint for the UI. Missing on older hosts. Native launch rechecks the file. */
+  open_allowed?: boolean;
   /** Stable id `dl_<uuid>`; accepted by `open_browser_download` / `reveal_browser_download`. */
   id: string;
   /** Browser tab id at request time. */
@@ -4713,6 +4718,8 @@ export interface BrowserDownload {
 
 /** `browser_downloads` / `clear_browser_downloads` result (newest-first). */
 export interface BrowserDownloadsSnapshot {
+  /** Revision of the latest full list. Individual events do not advance this barrier. */
+  sequence?: number;
   entries: BrowserDownload[];
   /** History cap (100); live event updates trim to this limit. */
   max_entries: number;

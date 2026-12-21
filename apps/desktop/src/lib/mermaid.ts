@@ -5,8 +5,9 @@
 //  * the `mermaid` npm package is imported dynamically only when the first
 //    diagram actually renders (it is a large chunk and must never sit in the
 //    initial bundle);
-//  * Mermaid runs with `securityLevel: 'strict'`, `htmlLabels: false` (SVG
-//    `<text>` labels, no `foreignObject` raw HTML), `startOnLoad: false` and
+//  * Mermaid 12 runs with `securityLevel: 'strict'`, `htmlLabels: false`.
+//    Mermaid 13 renders SVG text natively and runs with `stricter`, image
+//    labels disabled and no link schemes. Both use `startOnLoad: false` and
 //    `suppressErrorRendering: true` (Mermaid must not inject its own error SVG
 //    into `document.body`);
 //  * the `secure` list keeps diagram directives/frontmatter from overriding
@@ -40,7 +41,7 @@ import {
 
 /** Mermaid's own default text limit; pinned and protected via `secure`. */
 export const MERMAID_MAX_TEXT_SIZE = 50_000;
-/** Mermaid's own edge limit; pinned and protected via `secure`. */
+/** Keep the same edge limit even when a renderer has a higher default. */
 export const MERMAID_MAX_EDGES = 500;
 /** Sans stack matching the workbench UI (SVG text inherits no CSS font). */
 export const MERMAID_FONT_FAMILY =
@@ -61,6 +62,8 @@ export const MERMAID_SECURE_KEYS = [
   'maxEdges',
   'suppressErrorRendering',
   'htmlLabels',
+  'dompurifyConfig',
+  'arrowMarkerAbsolute',
   'theme',
   'themeVariables',
   'themeCSS',
@@ -257,8 +260,15 @@ export function mermaidThemeFor(scheme: ResolvedScheme, preset?: unknown): Merma
   };
 }
 
-/** Mermaid config for one resolved scheme; safe for untrusted diagrams. */
-export function mermaidConfigFor(scheme: ResolvedScheme, preset?: unknown): MermaidConfig {
+type StrictConfig = MermaidConfig & { securityLevel: 'strict'; htmlLabels: false };
+type SvgTextConfig = Omit<StrictConfig, 'securityLevel' | 'htmlLabels'> & {
+  securityLevel: 'stricter';
+  imageLabels: false;
+  linkSchemes: [];
+};
+
+/** Strict Mermaid 12 config and shared theme, limits and protections. */
+export function mermaidConfigFor(scheme: ResolvedScheme, preset?: unknown): StrictConfig {
   const theme = mermaidThemeFor(scheme, preset);
   return {
     startOnLoad: false,
@@ -268,6 +278,7 @@ export function mermaidConfigFor(scheme: ResolvedScheme, preset?: unknown): Merm
     // Root-level `htmlLabels` takes precedence over per-diagram settings.
     htmlLabels: false,
     suppressErrorRendering: true,
+    arrowMarkerAbsolute: false,
     maxTextSize: MERMAID_MAX_TEXT_SIZE,
     maxEdges: MERMAID_MAX_EDGES,
     secure: [...MERMAID_SECURE_KEYS],
@@ -275,6 +286,52 @@ export function mermaidConfigFor(scheme: ResolvedScheme, preset?: unknown): Merm
     fontFamily: MERMAID_FONT_FAMILY,
     themeVariables: theme.themeVariables,
   };
+}
+
+// Mermaid 13 replaced the legacy mermaidAPI surface with renderSync and
+// removed htmlLabels. Only accept a known API shape. We still render through
+// the async API and never register an HTML-label plugin on either version.
+type Renderer =
+  | { mermaidAPI: object; initialize(config: StrictConfig): void }
+  | { renderSync(text: string): unknown; initialize(config: SvgTextConfig): void };
+
+// Mermaid 12 decodes flowchart images while measuring nodes, before we
+// have an SVG to sanitize. Decline the image field and ambiguous metadata
+// (escaped YAML keys, nested maps or braces inside quotes). Keep ordinary
+// shapes and literal text outside metadata unaffected.
+function legacyImageMetadata(code: string): boolean {
+  for (const [, fields] of code.matchAll(/@\{([^}]*)/g)) {
+    if (/[{\\]|\bimg\b/.test(fields)) return true;
+    if (/["']/.test(fields.replace(/"[^"]*"|'[^']*'/g, ''))) return true;
+  }
+  return false;
+}
+
+function initializeMermaid(api: Renderer, config: StrictConfig, code: string): void {
+  if (
+    'mermaidAPI' in api &&
+    !('renderSync' in api) &&
+    typeof api.mermaidAPI === 'object' &&
+    api.mermaidAPI !== null
+  ) {
+    if (legacyImageMetadata(code)) {
+      throw new Error('This diagram may load an image. The raw source is shown below.');
+    }
+    api.initialize(config);
+    return;
+  }
+  if ('renderSync' in api && !('mermaidAPI' in api) && typeof api.renderSync === 'function') {
+    const { htmlLabels, ...shared } = config;
+    api.initialize({
+      ...shared,
+      securityLevel: 'stricter',
+      imageLabels: false,
+      linkSchemes: [],
+      secure: [...MERMAID_SECURE_KEYS, 'imageLabels', 'linkSchemes', 'limits'],
+    });
+    return;
+  }
+  throw new MermaidLoadError();
 }
 
 /**
@@ -301,7 +358,12 @@ export const MERMAID_SVG_SANITIZE_CONFIG: Config = {
   ],
   ALLOW_DATA_ATTR: true,
   ALLOW_ARIA_ATTR: true,
+  FORBID_ATTR: ['target', 'ping', 'tabindex', 'focusable', 'src', 'xml:base', 'data-mermaid-style'],
   FORBID_TAGS: [
+    'animate',
+    'animatemotion',
+    'animatetransform',
+    'set',
     'script',
     'foreignobject',
     'iframe',
@@ -318,6 +380,40 @@ export const MERMAID_SVG_SANITIZE_CONFIG: Config = {
   ],
 };
 
+// DOMPurify allows ordinary links, resource URLs and CSS. A passive diagram
+// should keep only local paint servers (markers, clips, gradients) and
+// embedded image data. Check CSS before nonce stamping and CSSOM replay.
+const localPaint = /url\(\s*(['"]?)#[\w.:-]+\1\s*\)/gi;
+const externalPaint = /\\|@import|(?:image(?:-set)?|url|src)\s*\(/i;
+
+function unsafePaint(value: string): boolean {
+  return externalPaint.test(value.replace(localPaint, ''));
+}
+
+function passiveSvg(svg: Element): void {
+  for (const element of [svg, ...svg.querySelectorAll('*')]) {
+    if (element.localName === 'style' && unsafePaint(element.textContent ?? '')) {
+      element.remove();
+      continue;
+    }
+    for (const attribute of Array.from(element.attributes)) {
+      const { name, value } = attribute;
+      if (name === 'href' || name === 'xlink:href') {
+        if (element.localName !== 'a' && /^#[\w.:-]+$/.test(value)) continue;
+        if (
+          element.localName === 'image' &&
+          /^data:image\/(?:png|gif|jpeg|webp|svg\+xml);base64,[\da-z+/]+={0,2}$/i.test(value)
+        ) {
+          continue;
+        }
+        element.removeAttributeNode(attribute);
+      } else if (!name.startsWith('aria-') && unsafePaint(value)) {
+        element.removeAttributeNode(attribute);
+      }
+    }
+  }
+}
+
 /**
  * Sanitize Mermaid's SVG output with DOMPurify's SVG profile. Returns `''`
  * when DOMPurify is unavailable (non-DOM environment) — callers must not
@@ -327,9 +423,15 @@ export function sanitizeMermaidSvg(svg: string): string {
   if (svg.length === 0) return '';
   if (!DOMPurify.isSupported) return '';
   try {
-    const clean = DOMPurify.sanitize(svg, MERMAID_SVG_SANITIZE_CONFIG);
-    if (typeof clean !== 'string' || !/<svg[\s>]/i.test(clean)) return '';
-    return clean;
+    const clean = DOMPurify.sanitize(svg, {
+      ...MERMAID_SVG_SANITIZE_CONFIG,
+      RETURN_DOM_FRAGMENT: true,
+    });
+    if (!clean) return '';
+    const diagram = clean.firstElementChild;
+    if (diagram?.localName !== 'svg' || clean.childElementCount !== 1) return '';
+    passiveSvg(diagram);
+    return diagram.outerHTML;
   } catch {
     return '';
   }
@@ -601,10 +703,14 @@ export function friendlyMermaidError(error: unknown): string {
   if (error instanceof MermaidLoadError) {
     return 'The Mermaid renderer could not be loaded. The raw source is shown below — Retry to try again.';
   }
+  const limit =
+    error instanceof Error && 'code' in error && error.code === 'LIMIT' && 'limit' in error
+      ? error.limit
+      : undefined;
   const raw = error instanceof Error ? error.message : String(error ?? '');
   const text = raw.trim();
-  if (isMermaidTooLargeError(text)) return mermaidTooLargeMessage();
-  if (/maximum edge|max ?edges|too many edges/i.test(text)) {
+  if (limit === 'maxSourceLength' || isMermaidTooLargeError(text)) return mermaidTooLargeMessage();
+  if (limit === 'maxEdges' || /maximum edge|max ?edges|too many edges/i.test(text)) {
     return `This diagram has too many edges to render (Mermaid's ${MERMAID_MAX_EDGES}-edge limit). The raw source is shown below.`;
   }
   const firstLine =
@@ -637,7 +743,7 @@ export async function renderMermaidDiagram(
     if (!loaded || mermaidApi === null) throw new MermaidLoadError();
     // `initialize` is global in Mermaid; running it immediately before each
     // serialized render keeps the theme/limits of this call authoritative.
-    mermaidApi.initialize(config);
+    initializeMermaid(mermaidApi, config, input.code);
     const result = await mermaidApi.render(id, input.code);
     const svg = sanitizeMermaidSvg(result.svg);
     if (svg.length === 0) {

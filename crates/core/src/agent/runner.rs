@@ -795,7 +795,7 @@ pub struct AgentRunner {
     background_compaction: bool,
     /// T55: mid-turn steering channel shared by clones of this runner.
     pub(crate) steer: Arc<SteerChannel>,
-    active_children: super::threads::ActiveChildren,
+    pub(super) active_children: super::threads::ActiveChildren,
     delegation: super::delegation::Delegation,
     nested_explore_steps: u32,
     pub(super) reserve_final_step: bool,
@@ -949,6 +949,29 @@ impl AgentRunner {
     /// child for which no new session creation event is emitted.
     pub fn is_active_child(&self, child: Uuid) -> bool {
         self.active_children.contains(child)
+    }
+
+    /// Install optional host resource factories once before running. Hold the
+    /// respective resources for the lifetime of each child (parent and child
+    /// IDs, and whether they run concurrently), each executing tool after lock
+    /// acquisition, and each suspended worker join (calling session ID). No
+    /// callback receives conversation, command or permission content.
+    pub fn install_execution_resources<T: Send + Sync + 'static>(
+        &self,
+        child: impl Fn(Uuid, Uuid, bool) -> T + Send + Sync + 'static,
+        call: impl Fn(Uuid) -> T + Send + Sync + 'static,
+        join: impl Fn(Uuid) -> T + Send + Sync + 'static,
+    ) -> bool {
+        self.active_children.install(child, call, join)
+    }
+
+    async fn collect_workers(&self, report: Report) -> Option<SteerMessage> {
+        self.active_children
+            .joining(
+                self.session_id(),
+                self.delegation.finish_pending(&self.config.cancel, report),
+            )
+            .await
     }
 
     /// Capture a one-use cancellation request for a currently running direct
@@ -1681,11 +1704,7 @@ impl AgentRunner {
             // If that consumed the penultimate step, preserve the last call
             // for the original siblings still awaiting automatic delivery.
             if steps + 1 == max_steps {
-                if let Some(results) = self
-                    .delegation
-                    .finish_pending(&config.cancel, Report::Deferred)
-                    .await
-                {
+                if let Some(results) = self.collect_workers(Report::Deferred).await {
                     if let Err(error) = self.persist_steers(&mut history, session_id, vec![results])
                     {
                         return Err(self.abort_turn(steps, error));
@@ -2172,9 +2191,7 @@ impl AgentRunner {
                             } else {
                                 Report::Ready
                             };
-                            if let Some(results) =
-                                self.delegation.finish_pending(&config.cancel, report).await
-                            {
+                            if let Some(results) = self.collect_workers(report).await {
                                 if let Err(error) =
                                     self.persist_steers(&mut history, session_id, vec![results])
                                 {

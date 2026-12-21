@@ -290,19 +290,24 @@ impl AgentRunner {
         };
 
         let execute = async {
-            if tool.is_read_only() {
+            // A tool waiting on another call's mutation lock is not yet working.
+            let run = |args| async {
+                let _resource = self.active_children.executing(context.session_id);
                 tool.execute(args, &context).await
+            };
+            if tool.is_read_only() {
+                run(args).await
             } else {
                 let keys = self.lock_keys(tool.as_ref(), &args, &context.working_dir);
                 if keys.is_empty() {
                     let _guard = self.locks.global.lock().await;
-                    tool.execute(args, &context).await
+                    run(args).await
                 } else {
                     let mut guards = Vec::with_capacity(keys.len());
                     for lock in MutationLocks::locks_for(&keys).await {
                         guards.push(lock.lock_owned().await);
                     }
-                    let result = tool.execute(args, &context).await;
+                    let result = run(args).await;
                     // Explicit drop keeps the lock ordering obvious: every path
                     // lock is held until the tool future has completed.
                     drop(guards);

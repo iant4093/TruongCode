@@ -4217,6 +4217,7 @@ async fn browser_tools_are_registered_on_the_desktop_runtime() {
         "browser_forward",
         "browser_reload",
         "browser_snapshot",
+        "browser_highlight",
         "browser_screenshot",
         "browser_find",
         "browser_evaluate",
@@ -36605,6 +36606,7 @@ async fn context_policy_follows_the_selected_runner_without_creating_one_for_a_d
     runtime.shutdown().await;
 }
 
+mod activity;
 mod archive_replay;
 mod aside;
 mod chat_window;

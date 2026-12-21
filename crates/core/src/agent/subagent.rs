@@ -637,7 +637,9 @@ impl SubagentTool {
 
         // The child token is derived from the parent's: cancelling the parent
         // turn propagates to the child runner (and its provider stream).
-        let _active = self.active_children.enter(child_id);
+        let _active = self
+            .active_children
+            .enter(ctx.session_id, child_id, progress.is_some());
         // Pass the ID back before the provider has to make progress. Keep
         // the same binding across a failure or cancellation after launch.
         let progress = progress.map(|progress| {
@@ -701,6 +703,7 @@ impl SubagentTool {
             }),
         };
         child.locks = runtime.locks.clone();
+        child.active_children = self.active_children.descendant();
         child.directory = runtime.directory.clone();
         if let Some(leaf) = &self.leaf {
             child.explore_budget = Some(leaf.budget.clone());
@@ -1307,7 +1310,7 @@ impl SubagentTool {
             return control.await;
         }
         let ms = args.timeout_ms.unwrap_or(120_000).min(120_000);
-        tokio::time::timeout(Duration::from_millis(ms), control)
+        tokio::time::timeout(Duration::from_millis(ms), self.active_children.joining(ctx.session_id,control))
             .await
             .unwrap_or_else(|_| {
                 let mut output = ToolOutput::text(format!(

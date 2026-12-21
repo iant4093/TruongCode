@@ -942,6 +942,67 @@ fn terminal_vertical_tabs_keep_session_titles_private_across_resize_and_keyboard
 }
 
 #[test]
+fn mini_pty_folder_selection_requires_the_complete_path_before_enter() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--replay-limit", "1"]);
+    term.wait("Scrollback on");
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let project = root.path().join("PRIVATE_WORKSPACE").join("LOCAL_SIBLING");
+    fs::create_dir_all(&project).unwrap();
+    let destination = canonicalize_workspace(&project).unwrap();
+    let row = db
+        .create_session(
+            &NewSession::new(normalize_path(&destination), "fixture")
+                .with_title("VISIBLE_DESTINATION"),
+        )
+        .unwrap();
+    db.append_message(&Message::text(
+        row.id,
+        Role::Assistant,
+        "ZQZQZQZQZQ",
+        row.created_at,
+    ))
+    .unwrap();
+
+    term.send(b"\x18p");
+    term.wait("Recent projects");
+    term.send(b"\x1b[200~local_sibling\x1b[201~");
+    term.wait("local_sibling");
+    term.resize(8, 42);
+    term.wait("Enlarge terminal");
+    // The query remains editable after Enter. Wait for that edit to land
+    // before enlarging the PTY so a resize cannot race the first press.
+    term.send(b"\r\x1b[200~QQQQ\x1b[201~");
+    // Ratatui emits only changed cells. Match unique letters, since the
+    // no-results hint may overlap arbitrary letters in the temporary path.
+    term.wait("QQQQ");
+    term.send(b"\x7f\x7f\x7f\x7f");
+    term.wait("Enlarge terminal");
+    term.resize(30, 120);
+    term.wait("Recent projects");
+    term.wait("VISIBLE_DESTINATION");
+    term.send(b"\r");
+    term.wait("ZQZQZQZQZQ");
+    term.shutdown();
+    let public = Pty::primary(&term.bytes);
+    for private in [
+        "PRIVATE_WORKSPACE",
+        "LOCAL_SIBLING",
+        "local_sibling",
+        "VISIBLE_DESTINATION",
+        "ZQZQZQZQZQ",
+    ] {
+        assert!(!public.contains(private));
+    }
+    assert_eq!(db.list_sessions().unwrap().len(), 2);
+}
+
+#[test]
 fn mini_pty_open_chat_switch_keeps_other_project_titles_and_replies_private() {
     // The PTY only receives changed cells. TestBackend verifies the full
     // rendered title and reply, including letters reused in the same column.

@@ -149,6 +149,9 @@ async fn new_worktree_switches_to_a_clean_chat_and_keeps_original_edits_without_
     submit_draft(&mut host, "/worktrees").await;
     host_type(&mut host, "main checkout").await;
     host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(menu(&host).visible_folder.is_none());
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
     assert_eq!(
         host.runtime.workspace_root,
         original,

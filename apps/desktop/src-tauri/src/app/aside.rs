@@ -563,6 +563,7 @@ impl AppRuntime {
         let provider = config.provider.as_ref();
         let model = &config.model;
         let answer = {
+            let _work = self.activity.independent();
             let mut meter = AuxiliaryMeter::new(
                 owner.session,
                 AuxiliaryKind::Aside,

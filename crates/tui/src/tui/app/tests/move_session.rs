@@ -21,6 +21,7 @@ async fn review(host: &mut Host) {
         list.contains("Move chat to") && list.contains("second project"),
         "{list}"
     );
+    paint_workspace_selection(host);
     host_key_plain(host, KeyCode::Enter).await;
     let confirm = fork_picker::draw(host, 120, 30);
     assert!(
@@ -171,16 +172,19 @@ async fn terminal_move_protects_parked_inputs_and_returns_to_a_project_without_c
     host.state.composer.set_text("source stash");
     host.state.stash_draft();
     submit_draft(&mut host, "/open ../second project").await;
+    paint_workspace_selection(&mut host);
     host_key_plain(&mut host, KeyCode::Enter).await;
     assert_eq!(host.session_id, existing.id);
     host.state.composer.set_text("destination input");
     workspace_shortcut(&mut host, 'p').await;
     host_type(&mut host, "Plan a release").await;
+    paint_workspace_selection(&mut host);
     host_key_plain(&mut host, KeyCode::Enter).await;
     assert_eq!(host.session_id, id);
     host.state.composer.set_text("private source draft");
     workspace_shortcut(&mut host, 'p').await;
     host_type(&mut host, "second project").await;
+    paint_workspace_selection(&mut host);
     host_key(&mut host, KeyCode::Char('m'), KeyModifiers::CONTROL).await;
     assert!(host.state.overlay.is_none());
     assert_eq!(host.state.composer.text(), "private source draft");
@@ -188,6 +192,7 @@ async fn terminal_move_protects_parked_inputs_and_returns_to_a_project_without_c
     host.state.composer.clear();
     workspace_shortcut(&mut host, 'p').await;
     host_type(&mut host, "second project").await;
+    paint_workspace_selection(&mut host);
     host_key(&mut host, KeyCode::Char('m'), KeyModifiers::CONTROL).await;
     assert!(fork_picker::draw(&mut host, 120, 30).contains("Move this chat?"));
     host_key_plain(&mut host, KeyCode::Char('y')).await;
@@ -199,6 +204,7 @@ async fn terminal_move_protects_parked_inputs_and_returns_to_a_project_without_c
     assert_eq!(host.state.composer.text(), "destination input");
     workspace_shortcut(&mut host, 'p').await;
     host_type(&mut host, source.file_name().unwrap().to_str().unwrap()).await;
+    paint_workspace_selection(&mut host);
     host_key_plain(&mut host, KeyCode::Enter).await;
     assert_eq!(host.runtime.workspace_root, source);
     assert_ne!(host.session_id, id);
@@ -258,6 +264,7 @@ async fn terminal_move_to_an_existing_checkout_never_runs_setup_or_creates_a_spa
         screen.contains("Move chat to") && screen.contains("review-work"),
         "{screen}"
     );
+    paint_workspace_selection(&mut host);
     host_key_plain(&mut host, KeyCode::Enter).await;
     assert!(fork_picker::draw(&mut host, 120, 30).contains("Y Move chat"));
     host_key_plain(&mut host, KeyCode::Char('y')).await;
@@ -286,9 +293,15 @@ async fn terminal_move_cannot_confirm_a_review_before_paint_or_after_clipping() 
     let db = host.runtime.repository.clone();
     submit_draft(&mut host, "/move").await;
     host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(matches!(&host.state.overlay, Overlay::Workspaces(menu) if menu.review.is_none()));
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
     let original = db.get_session(id).unwrap().unwrap();
     host_key_plain(&mut host, KeyCode::Char('y')).await;
     assert!(fork_picker::draw(&mut host, 120, 30).contains("Y Move chat"));
+    host.handle_terminal_event(Event::Resize(32, 15)).await;
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert_eq!(db.get_session(id).unwrap().unwrap(), original);
     for (w, h) in [(32, 15), (100, 8)] {
         let clipped = fork_picker::draw(&mut host, w, h);
         assert!(clipped.contains("Enlarge to review") && !clipped.contains("Y Move chat"));

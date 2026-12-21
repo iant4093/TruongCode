@@ -3707,6 +3707,9 @@ impl AppState {
         self.variant_request = None;
         self.interrupt_queue();
         self.model_menu.invalidate();
+        if let Overlay::Workspaces(menu) = &mut self.overlay {
+            menu.invalidate();
+        }
         if matches!(&self.overlay, Overlay::Workspaces(menu) if menu.list.is_chats() || menu.checkout.is_some())
         {
             self.close_overlay();
@@ -3988,7 +3991,7 @@ impl AppState {
                 if menu.checkout.is_some() {
                     return;
                 }
-                menu.visible_chat = None;
+                menu.invalidate();
                 menu.selected = wrap_index(menu.selected, menu.matches.len(), delta);
             }
             Overlay::Queue(menu) => {

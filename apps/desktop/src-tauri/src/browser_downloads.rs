@@ -155,6 +155,15 @@ pub struct BrowserDownload {
     /// Stable id `dl_<uuid>` (accepted by `open_browser_download` /
     /// `reveal_browser_download`).
     pub id: String,
+    /// Stable sort key across out-of-order request and finish delivery.
+    #[serde(default)]
+    pub requested_sequence: u64,
+    /// Store revision when this entry last changed, independent of wall time.
+    #[serde(default)]
+    pub sequence: u64,
+    /// UI hint only. The launcher must always recheck type and file identity.
+    #[serde(default)]
+    pub open_allowed: bool,
     /// Browser tab id at request time (`None` when unknown).
     pub tab_id: Option<String>,
     /// Display label of the tab that requested the download (e.g. `Tab 2`).
@@ -180,6 +189,9 @@ pub struct BrowserDownload {
 /// plus the history cap (so the UI can trim live-event updates identically).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserDownloads {
+    /// Full snapshots subsume every event through this store revision.
+    #[serde(default)]
+    pub sequence: u64,
     pub entries: Vec<BrowserDownload>,
     pub max_entries: usize,
 }
@@ -188,6 +200,7 @@ impl BrowserDownloads {
     /// Empty snapshot (useful for tests / wire assertions).
     pub fn empty() -> Self {
         Self {
+            sequence: 0,
             entries: Vec::new(),
             max_entries: MAX_DOWNLOAD_HISTORY,
         }
@@ -587,6 +600,7 @@ fn verified_download_file(dir: &Path, filename: &str) -> Result<PathBuf, String>
 /// folder on every request/finish (respecting an isolated `HOME` in QA).
 #[derive(Debug, Default)]
 pub struct DownloadStore {
+    sequence: u64,
     explicit_dir: Option<PathBuf>,
     entries: Vec<BrowserDownload>,
     ownership: Ownership,
@@ -633,6 +647,7 @@ impl DownloadStore {
     /// `browser_downloads` snapshot.
     pub fn snapshot(&self) -> BrowserDownloads {
         BrowserDownloads {
+            sequence: self.sequence,
             entries: self.entries(),
             max_entries: MAX_DOWNLOAD_HISTORY,
         }
@@ -727,7 +742,11 @@ impl DownloadStore {
             }
         }
 
+        self.sequence += 1;
         let entry = BrowserDownload {
+            requested_sequence: self.sequence,
+            sequence: self.sequence,
+            open_allowed: false,
             id: format!("dl_{}", Uuid::new_v4()),
             tab_id: tab_id.map(str::to_owned),
             tab_label: tab_label.map(str::to_owned),
@@ -817,13 +836,17 @@ impl DownloadStore {
             _ => Err(DOWNLOAD_UNSAFE_ERROR),
         };
 
+        self.sequence += 1;
         let entry = &mut self.entries[index];
+        entry.sequence = self.sequence;
         entry.finished_at = Some(now_millis());
         match result {
             Ok((identity, bytes)) => {
                 self.ownership.files.insert(id.into(), identity);
                 entry.status = DownloadStatus::Completed;
                 entry.size_bytes = Some(bytes);
+                entry.open_allowed =
+                    !cfg!(windows) || windows_previewable_download(Path::new(&entry.filename));
             }
             Err(message) => {
                 // Only ordered direct writers can attest which partial file
@@ -844,6 +867,9 @@ impl DownloadStore {
     /// Clear finished history only (completed + failed entries). Files are
     /// never deleted, in-flight downloads keep running and stay listed.
     pub fn clear_finished(&mut self) -> BrowserDownloads {
+        // A successful removal advances the barrier for delayed notifications.
+        // Clearing an already-empty list is idempotent.
+        let before = self.entries.len();
         self.entries.retain(|entry| {
             let keep = entry.status == DownloadStatus::Downloading;
             if !keep {
@@ -851,6 +877,9 @@ impl DownloadStore {
             }
             keep
         });
+        if self.entries.len() != before {
+            self.sequence += 1;
+        }
         self.snapshot()
     }
 
@@ -948,7 +977,6 @@ fn spawn_launcher(program: &str, args: &[OsString], context: &str) -> Result<(),
 
 /// Explorer can execute the target itself or follow a shortcut. Limit
 /// user-initiated opens to ordinary document and media formats.
-#[cfg(any(windows, test))]
 fn windows_previewable_download(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -987,7 +1015,7 @@ fn open_windows_download(path: &Path) -> Result<(), String> {
         .parent()
         .ok_or_else(|| "Invalid download folder.".to_owned())?;
     if !windows_previewable_download(&path) {
-        return Err("Use Reveal to inspect this file type in Windows Explorer.".to_owned());
+        return Err("Use Reveal to inspect this file type in File Explorer.".to_owned());
     }
     crate::open_in::open_windows_item(dir, &path)
 }
@@ -2066,6 +2094,62 @@ mod tests {
         assert_eq!(snapshot.max_entries, MAX_DOWNLOAD_HISTORY);
         assert_eq!(BROWSER_DOWNLOAD_EVENT, "browser-download");
         assert_eq!(BrowserDownloads::empty().max_entries, MAX_DOWNLOAD_HISTORY);
+    }
+
+    #[test]
+    fn revisions_order_requests_and_results_across_a_history_clear() {
+        let root = temp_root();
+        let (mut store, _) = store_for(root.path());
+        let doc = url("https://example.org/read.pdf");
+        let script = url("https://example.org/run.cmd");
+        assert_eq!(store.snapshot(), BrowserDownloads::empty());
+        let (first, first_path) = store.request(None, None, &doc, None).expect("doc");
+        let (second, _) = store.request(None, None, &script, None).expect("script");
+        assert_eq!((first.sequence, first.requested_sequence), (1, 1));
+        assert_eq!((second.sequence, second.requested_sequence), (2, 2));
+        assert!(!first.open_allowed && !second.open_allowed);
+        let failed = store.finish(&script, None, false).expect("failure");
+        assert_eq!((failed.sequence, failed.requested_sequence), (3, 2));
+        assert!(!failed.open_allowed);
+        let barrier = store.clear_finished();
+        assert_eq!(barrier.sequence, 4);
+        assert_eq!(barrier.entries, [first]);
+        write_file(&first_path, b"test");
+        let complete = store.finish(&doc, Some(&first_path), true).expect("doc");
+        assert_eq!((complete.sequence, complete.requested_sequence), (5, 1));
+        assert!(complete.open_allowed);
+        let before = store.snapshot();
+        assert_eq!(before.sequence, complete.sequence);
+        assert_eq!(before.entries, [complete]);
+        assert_eq!(store.snapshot(), before);
+        let cleared = store.clear_finished();
+        assert_eq!(cleared.sequence, 6);
+        assert_eq!(store.clear_finished(), cleared);
+    }
+
+    #[test]
+    fn download_open_hint_reflects_host_type_policy_and_never_grants_access() {
+        let root = temp_root();
+        let (mut store, _) = store_for(root.path());
+        let script = complete(&mut store, &url("https://example.org/run.cmd"), b"test");
+        assert_eq!(script.open_allowed, !cfg!(windows));
+        assert!(store.openable_path(&script.id).is_ok()); // Can still Reveal.
+        let mut json = serde_json::to_value(store.snapshot()).expect("snapshot");
+        assert_eq!(json["sequence"], 2);
+        let row = &mut json["entries"][0];
+        assert_eq!(row["sequence"], 2);
+        assert_eq!(row["requested_sequence"], 1);
+        assert_eq!(row["open_allowed"], !cfg!(windows));
+        row.as_object_mut().expect("row").remove("open_allowed");
+        let old: BrowserDownload = serde_json::from_value(row.clone()).expect("legacy");
+        assert!(!old.open_allowed);
+
+        let doc = complete(&mut store, &url("https://example.org/read.pdf"), b"test");
+        assert!(doc.open_allowed);
+        fs::remove_file(&doc.path).expect("remove test file");
+        assert!(store.openable_path(&doc.id).is_err());
+        store.clear_finished();
+        assert!(store.openable_path(&script.id).is_err());
     }
 
     #[test]

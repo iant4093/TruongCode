@@ -436,3 +436,150 @@ async fn open_chat_parked_owner_move_or_config_failure_keeps_both_drafts_and_pau
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn folder_picker_must_paint_the_current_owner_and_filter_before_open_or_move() {
+    use crossterm::event::KeyEventKind;
+    use opencode_core::{PermissionAction, PermissionRequest};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let source = host.session_id;
+    let target = second_workspace(&fixture);
+    let destination = saved(&host, &target, "Target", "test-cheap");
+    host.state.composer.set_text("private source draft");
+    workspace_shortcut(&mut host, 'p').await;
+    host_type(&mut host, "second").await;
+    assert_eq!(menu(&host).matches.len(), 1);
+    assert!(rendered_screen(&host.state).contains("second project"));
+    for key in [KeyCode::Enter, KeyCode::Char('m')] {
+        let mods = if key == KeyCode::Enter {
+            KeyModifiers::NONE
+        } else {
+            KeyModifiers::CONTROL
+        };
+        host_key(&mut host, key, mods).await;
+        assert!(menu(&host).visible_folder.is_none());
+        assert_eq!(host.session_id, source);
+    }
+    paint_workspace_selection(&mut host);
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        let event = KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, kind);
+        assert!(host.state.handle_key(event, Instant::now()).is_empty());
+        assert!(menu(&host).visible_folder.is_some());
+    }
+    host_key(&mut host, KeyCode::Enter, KeyModifiers::SHIFT).await;
+    assert_eq!(host.session_id, source);
+    host.state.handle_paste(" project");
+    assert!(menu(&host).visible_folder.is_none());
+    assert!(host.state.choose_workspace(false).is_empty());
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::Down).await;
+    assert!(host.state.choose_workspace(true).is_empty());
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert!(menu(&host).visible_folder.is_none());
+    assert!(host.state.choose_workspace(false).is_empty());
+    for interruption in [Event::Resize(40, 10), Event::FocusLost] {
+        paint_workspace_selection(&mut host);
+        host.handle_terminal_event(interruption).await;
+        assert!(menu(&host).visible_folder.is_none());
+        assert!(host.state.choose_workspace(false).is_empty());
+    }
+    paint_workspace_selection(&mut host);
+    host.state.session_id = Some(Uuid::new_v4());
+    assert!(host.state.choose_workspace(false).is_empty());
+    frame(&mut host, 120, 30);
+    assert!(menu(&host).visible_folder.is_none());
+    host.state.session_id = Some(source);
+    paint_workspace_selection(&mut host);
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: source,
+        action: PermissionAction::Read,
+        target: "file".into(),
+        description: None,
+    });
+    assert!(menu(&host).visible_folder.is_none());
+    frame(&mut host, 120, 30);
+    assert!(menu(&host).visible_folder.is_none());
+    host.state.pending_permission = None;
+    assert!(host.state.choose_workspace(false).is_empty());
+    assert_eq!(host.state.composer.text(), "private source draft");
+    paint_workspace_selection(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, destination.id);
+    assert!(!target.join("startup-ran").exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn repeated_folder_names_show_distinct_parents_and_the_complete_selected_path() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    for branch in ["north", "south"] {
+        let path = f
+            ._root
+            .path()
+            .join(branch)
+            .join("same-parent")
+            .join("shared-界");
+        std::fs::create_dir_all(&path).unwrap();
+        let destination = crate::runtime::canonicalize_workspace(&path).unwrap();
+        saved(&host, &destination, "Identical title", "test-cheap");
+    }
+    workspace_shortcut(&mut host, 'p').await;
+    host.state.handle_paste("shared-界");
+    assert_eq!(menu(&host).matches.len(), 2);
+    for (width, height) in [(1, 1), (27, 30), (110, 7)] {
+        frame(&mut host, width, height);
+        assert!(menu(&host).visible_folder.is_none());
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(menu(&host).matches.len(), 2);
+    }
+    let wide = frame(&mut host, 120, 30);
+    for parent in ["north", "south"] {
+        assert!(
+            wide.contains(&format!("{parent} › … › shared-界")),
+            "{wide}"
+        );
+    }
+    let before = menu(&host).selection().unwrap().target.clone();
+    let wrapped = frame(&mut host, 32, 30);
+    assert!(wrapped.contains("shared"), "{wrapped}");
+    assert_eq!(menu(&host).visible_folder.as_ref().unwrap().target, before);
+    host_key_plain(&mut host, KeyCode::Down).await;
+    assert!(host.state.choose_workspace(false).is_empty());
+    paint_workspace_selection(&mut host);
+    let Overlay::Workspaces(items) = &mut host.state.overlay else {
+        panic!("folder picker missing")
+    };
+    let row = &mut items.rows[items.matches[items.selected]];
+    assert_ne!(row.target.path, before.path);
+    row.target.identity.file = row.target.identity.file.wrapping_add(1);
+    assert!(host.state.choose_workspace(false).is_empty());
+    let Overlay::Workspaces(items) = &mut host.state.overlay else {
+        panic!("folder picker missing")
+    };
+    let row = &mut items.rows[items.matches[items.selected]];
+    row.target.path = std::path::PathBuf::from("short").join("blanks  ");
+    let quoted = frame(&mut host, 120, 30);
+    assert!(quoted.contains("blanks  ”"), "{quoted}");
+    for hidden in ['\u{202e}', '\u{200b}', '\u{2060}', '\u{feff}'] {
+        let Overlay::Workspaces(items) = &mut host.state.overlay else {
+            panic!("folder picker missing")
+        };
+        let row = &mut items.rows[items.matches[items.selected]];
+        row.target.path.pop();
+        row.target.path.push(format!("misleading{hidden}part"));
+        row.label = format!("hidden{hidden}part");
+        let unsafe_view = frame(&mut host, 120, 30);
+        assert!(unsafe_view.contains("Cannot safely show") && !unsafe_view.contains(hidden));
+        assert!(menu(&host).visible_folder.is_none());
+        assert!(host.state.choose_workspace(false).is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

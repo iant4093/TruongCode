@@ -6,6 +6,8 @@ use std::{io, path::Path};
 use opencode_core::model::ModelSpec;
 use serde::{Deserialize, Serialize};
 
+pub(super) mod recent;
+
 const FILE: &str = "tui-model-favorites.json";
 const LOCK: &str = ".tui-model-favorites.lock";
 const MAX_BYTES: u64 = 64 * 1024;

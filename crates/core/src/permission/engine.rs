@@ -187,8 +187,11 @@ struct QueueState {
     active: Option<ActivePrompt>,
 }
 
+type PromptResource = dyn Fn(Uuid) -> Box<dyn Send + Sync> + Send + Sync;
+
 /// Shared engine state that outlives borrowed `&self` in pending-request guards.
 struct EngineState {
+    prompt_resource: std::sync::OnceLock<Box<PromptResource>>,
     rules: RwLock<Vec<CompiledRule>>,
     queue: Mutex<QueueState>,
     events: EventBus,
@@ -362,6 +365,7 @@ impl PermissionEngine {
             cancel: None,
             approval_hook: None,
             state: Arc::new(EngineState {
+                prompt_resource: std::sync::OnceLock::new(),
                 rules: RwLock::new(compiled),
                 queue: Mutex::new(QueueState::default()),
                 events,
@@ -581,6 +585,19 @@ impl PermissionEngine {
         Some(rule)
     }
 
+    /// Install one host resource factory for interactive waits. A resource is
+    /// held by the actual wait future and released on reply, cancellation or
+    /// dropped future. The host receives only the asking session ID.
+    pub fn install_prompt_resource<T: Send + Sync + 'static>(
+        &self,
+        acquire: impl Fn(Uuid) -> T + Send + Sync + 'static,
+    ) -> bool {
+        self.state
+            .prompt_resource
+            .set(Box::new(move |id| Box::new(acquire(id))))
+            .is_ok()
+    }
+
     async fn enqueue_and_wait(
         &self,
         request: PermissionRequest,
@@ -588,6 +605,11 @@ impl PermissionEngine {
         if self.is_cancelled() {
             return Err(PermissionError::Cancelled);
         }
+        let _resource = self
+            .state
+            .prompt_resource
+            .get()
+            .map(|acquire| acquire(request.session_id));
         let request_id = request.id;
         let (sender, mut receiver) = oneshot::channel::<PermissionDecision>();
         {

@@ -4,7 +4,7 @@ import {
   listenBrowserState, setBrowserBounds, type BrowserControl, type BrowserDownload, type BrowserDownloadsSnapshot, type BrowserState,
 } from '../contract';
 import { describeBrowserError, domOverlayOpen } from '../lib/browser';
-import { applyDownloadEvent } from '../lib/browserDownloads';
+import { applyDownloadEvent, applyDownloadSnapshot } from '../lib/browserDownloads';
 import { BrowserFrameQueue } from '../lib/browserFrame';
 import { panel } from '../lib/deferredPanel';
 import { useLocalFeature } from '../lib/localFeature';
@@ -34,6 +34,18 @@ function useBrowserSession() {
   const [downloadsNoticeError, setDownloadsNoticeError] = useState(false);
   const downloadsOpenRef = useRef(false);
   const downloadsSeqRef = useRef(0);
+  const downloadListRef = useRef(EMPTY_BROWSER_DOWNLOADS);
+  // Update synchronously before another IPC result or click in the same batch.
+  const commitDownloads = useCallback((update: BrowserDownloadsSnapshot | BrowserDownload) => {
+    const current = downloadListRef.current;
+    const next = 'entries' in update
+      ? applyDownloadSnapshot(current, update)
+      : applyDownloadEvent(current, update);
+    if (next === current) return false;
+    downloadListRef.current = next;
+    setDownloadList(next);
+    return true;
+  }, []);
 
   const commit = useCallback((next: BrowserState) => {
     const current = browserRef.current;
@@ -95,9 +107,13 @@ function useBrowserSession() {
     let unlisten: (() => void) | null = null;
     void listenBrowserDownload((entry: BrowserDownload) => {
       if (disposed) return;
-      downloadsSeqRef.current += 1;
-      setDownloadList((previous) => applyDownloadEvent(previous, entry));
+      if (!commitDownloads(entry)) return;
+      // Legacy hosts lack a revision, so a live event invalidates an old read.
+      if (entry.sequence === undefined) downloadsSeqRef.current += 1;
       if (downloadsOpenRef.current) return; // the open sheet updates live
+      const revision = entry.sequence;
+      if (revision !== undefined && downloadListRef.current.entries.some((row) =>
+        row.status !== 'downloading' && (row.sequence ?? 0) > revision)) return;
       if (entry.status === 'completed') {
         setDownloadsNotice(`Downloaded ${entry.filename}`);
         setDownloadsNoticeError(false);
@@ -115,7 +131,7 @@ function useBrowserSession() {
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [commitDownloads]);
 
   useEffect(() => {
     if (downloadsNotice === '') return;
@@ -126,7 +142,7 @@ function useBrowserSession() {
   return {
     frames, browser, browserRef, commit, tabsLoaded, draft, setDraft, error, setError, selectionTicket, editingRef,
     addressOwner, addressReview, setAddressReview,
-    downloadList, setDownloadList, downloadsOpenRef, downloadsSeqRef, downloadsNotice, setDownloadsNotice,
+    downloadList, downloadListRef, commitDownloads, downloadsOpenRef, downloadsSeqRef, downloadsNotice, setDownloadsNotice,
     downloadsNoticeError, setDownloadsNoticeError,
   };
 }

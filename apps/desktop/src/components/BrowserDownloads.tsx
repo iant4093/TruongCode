@@ -24,12 +24,15 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useId } from 'react';
+import { isWindowsPlatform } from '../lib/tray';
+import { isMacPlatform } from '../lib/contextMenu';
 import type { BrowserDownload } from '../contract';
 import {
   BROWSER_DOWNLOADS_CLEAR_LABEL,
-  BROWSER_DOWNLOADS_EMPTY_COPY,
   BROWSER_DOWNLOADS_EMPTY_TITLE,
-  BROWSER_DOWNLOADS_FOOTNOTE,
+  downloadActionReasons,
+  downloadCopy,
   downloadCounts,
   downloadSourceLabel,
   downloadStatusLabel,
@@ -70,28 +73,30 @@ export interface BrowserDownloadsProps {
 
 function DownloadRow({
   entry,
+  clearing,
+  windows,
+  manager,
   now,
   actionBusy,
   onOpen,
   onReveal,
 }: {
   entry: BrowserDownload;
+  clearing: boolean;
+  windows: boolean;
+  manager: string;
   now: number;
   actionBusy: BrowserDownloadActionBusy | null;
   onOpen: (id: string) => void;
   onReveal: (id: string) => void;
 }) {
-  const finished = entry.status === 'completed';
+  const reasonId = useId();
+  const reasons = downloadActionReasons(entry, windows);
+  const showReason = entry.status === 'completed' && reasons.open !== '';
   const busy = actionBusy !== null && actionBusy.id === entry.id;
-  const anyBusy = actionBusy !== null;
+  const anyBusy = clearing || actionBusy !== null;
   const openBusy = busy && actionBusy?.action === 'open';
   const revealBusy = busy && actionBusy?.action === 'reveal';
-  const blockedTitle =
-    entry.status === 'downloading'
-      ? 'Wait for the download to finish first.'
-      : entry.status === 'failed'
-        ? 'This download failed, so there is no file to open.'
-        : '';
   const host = downloadSourceLabel(entry.url);
   const requestedTitle = downloadTimestampTitle(entry.requested_at);
 
@@ -166,15 +171,28 @@ function DownloadRow({
         <div className="browser-dl-url" title={entry.url} data-browser-dl-url>
           {downloadUrlLabel(entry.url)}
         </div>
+        {showReason && (
+          <span id={reasonId} className="browser-dl-policy" data-browser-dl-policy>
+            {reasons.open}
+          </span>
+        )}
       </div>
-      <div className="browser-dl-row-actions" role="group" aria-label={`Actions for ${entry.filename}`}>
+      <div
+        className="browser-dl-row-actions"
+        role="group"
+        aria-label={`Actions for ${entry.filename}`}
+        onKeyDown={(event) => {
+          if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+        }}
+      >
         <button
           type="button"
           className="browser-dl-action"
           aria-label={`Open ${entry.filename}`}
-          title={finished ? 'Open with the default app (untrusted file)' : blockedTitle}
-          disabled={!finished || anyBusy}
-          onClick={() => onOpen(entry.id)}
+          title={reasons.open || 'Open with the default app (untrusted file)'}
+          aria-describedby={showReason ? reasonId : undefined}
+          disabled={Boolean(reasons.open) || anyBusy}
+          onClick={(event) => { if (event.detail <= 1) onOpen(entry.id); }}
           data-browser-dl-open={entry.id}
         >
           {openBusy ? (
@@ -187,10 +205,10 @@ function DownloadRow({
         <button
           type="button"
           className="browser-dl-action"
-          aria-label={`Reveal ${entry.filename} in the file manager`}
-          title={finished ? 'Show the file in Finder / file manager' : blockedTitle}
-          disabled={!finished || anyBusy}
-          onClick={() => onReveal(entry.id)}
+          aria-label={`Reveal ${entry.filename} in ${manager}`}
+          title={reasons.reveal || `Show the file in ${manager}`}
+          disabled={Boolean(reasons.reveal) || anyBusy}
+          onClick={(event) => { if (event.detail <= 1) onReveal(entry.id); }}
           data-browser-dl-reveal={entry.id}
         >
           {revealBusy ? (
@@ -219,17 +237,19 @@ export function BrowserDownloads({
   onReveal,
   onClose,
 }: BrowserDownloadsProps) {
+  const windows = isWindowsPlatform();
+  const copy = downloadCopy(windows, isMacPlatform());
   const counts = downloadCounts(entries);
   const finishedCount = entries.filter(isFinishedDownload).length;
   const now = Date.now();
-  const clearDisabled = counts.downloading === entries.length || finishedCount === 0 || clearing;
+  const clearDisabled = counts.downloading === entries.length || finishedCount === 0 || clearing || actionBusy !== null;
   const clearTitle = clearing
     ? 'Clearing download history…'
     : finishedCount === 0
       ? counts.downloading > 0
         ? 'Only in-flight downloads are listed — history clears once they finish.'
         : 'Nothing to clear yet.'
-      : 'Clear finished downloads from this list. Files stay in Downloads/TruongCode.';
+      : `Clear finished downloads from this list. ${copy.stays}`;
 
   return (
     <section
@@ -247,6 +267,9 @@ export function BrowserDownloads({
           </span>
           <span className="browser-dl-summary" data-browser-dl-summary>
             {downloadSummaryLabel(entries)}
+          </span>
+          <span className="browser-dl-total" title={downloadSummaryLabel(entries)}>
+            {entries.length}
           </span>
         </div>
         <div className="browser-dl-actions">
@@ -333,7 +356,7 @@ export function BrowserDownloads({
                 <Download size={20} />
               </div>
               <div className="browser-dl-empty-title">{BROWSER_DOWNLOADS_EMPTY_TITLE}</div>
-              <p className="browser-dl-empty-copy">{BROWSER_DOWNLOADS_EMPTY_COPY}</p>
+              <p className="browser-dl-empty-copy">{copy.empty}</p>
             </div>
           )
         ) : (
@@ -342,6 +365,9 @@ export function BrowserDownloads({
               <DownloadRow
                 key={entry.id}
                 entry={entry}
+                clearing={clearing}
+                windows={windows}
+                manager={copy.manager}
                 now={now}
                 actionBusy={actionBusy}
                 onOpen={onOpen}
@@ -353,7 +379,7 @@ export function BrowserDownloads({
       </div>
 
       <p className="browser-dl-foot" data-browser-dl-foot>
-        {BROWSER_DOWNLOADS_FOOTNOTE}
+        {copy.footnote}
       </p>
     </section>
   );

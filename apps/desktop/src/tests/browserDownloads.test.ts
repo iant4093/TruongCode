@@ -12,6 +12,8 @@ import {
   BROWSER_DOWNLOADS_EMPTY_TITLE,
   BROWSER_DOWNLOADS_FOOTNOTE,
   applyDownloadEvent,
+  applyDownloadSnapshot,
+  downloadActionReasons,
   downloadCounts,
   downloadSourceLabel,
   downloadStatusLabel,
@@ -231,5 +233,77 @@ describe('T95 browser download helpers — live event merge + history cap', () =
     const next = applyDownloadEvent(mixed, entry({ id: 'w', status: 'completed' }));
     expect(next.entries.map((item) => item.id)).toEqual(['w', 'x', 'y']);
     expect(next.max_entries).toBe(3);
+  });
+});
+
+
+describe('Browser download revisions and native action hints', () => {
+  const first = entry({ id: 'dl_1', requested_sequence: 1, sequence: 3, open_allowed: true });
+  const second = entry({ id: 'dl_2', requested_sequence: 2, sequence: 4, open_allowed: true });
+  const pending = entry({
+    id: 'dl_1', requested_sequence: 1, sequence: 1, open_allowed: false,
+    status: 'downloading', size_bytes: null, finished_at: null,
+  });
+  const empty = { ...snapshot([]), sequence: 0 };
+
+  it('orders by request even for identical timestamps and reverse completion delivery', () => {
+    const newer = applyDownloadEvent(empty, second);
+    const both = applyDownloadEvent(newer, first);
+    expect(both.entries).toEqual([second, first]);
+    expect(applyDownloadEvent(both, pending)).toBe(both);
+    expect(applyDownloadEvent(both, first)).toBe(both);
+    expect(applyDownloadEvent(both, { ...first, status: 'failed', sequence: 5 })).toBe(both);
+    expect(applyDownloadEvent(both, entry({ id: 'dl_legacy' }))).toBe(both);
+    expect(applyDownloadEvent(both, { ...first, id: 'dl_invalid', sequence: NaN })).toBe(both);
+  });
+
+  it('merges events newer than a full read and rejects stale snapshots, including after clear', () => {
+    const current = applyDownloadEvent(applyDownloadEvent(empty, second), first);
+    const read = { ...snapshot([pending]), sequence: 1 };
+    const merged = applyDownloadSnapshot(current, read);
+    expect(merged.entries).toEqual([second, first]);
+    expect(merged.sequence).toBe(1);
+    const clear = { ...empty, sequence: 5 };
+    expect(applyDownloadSnapshot(merged, clear)).toBe(clear);
+    expect(applyDownloadSnapshot(clear, read)).toBe(clear);
+    expect(applyDownloadSnapshot(clear, snapshot([first]))).toBe(clear);
+    expect(applyDownloadSnapshot(clear, { ...snapshot([first]), sequence: NaN })).toBe(clear);
+    expect(applyDownloadSnapshot(clear, { ...snapshot([entry()]), sequence: 6 })).toBe(clear);
+    expect(applyDownloadEvent(clear, second)).toBe(clear);
+    expect(applyDownloadEvent(clear, pending)).toBe(clear);
+  });
+
+  it('keeps later requests and in-flight completions across a delayed clear response', () => {
+    const barrier = { ...snapshot([pending]), sequence: 5 };
+    const done = { ...first, sequence: 6 };
+    const newest = { ...pending, id: 'dl_3', requested_sequence: 7, sequence: 7 };
+    const current = applyDownloadEvent(applyDownloadEvent(applyDownloadEvent(empty, second), newest), done);
+    const result = applyDownloadSnapshot(current, barrier);
+    expect(result.entries).toEqual([newest, done]);
+    expect(result.sequence).toBe(5);
+    expect(applyDownloadEvent(result, second)).toBe(result);
+  });
+
+  it('requires a positive host hint even on macOS and rejects unsupported Windows names', () => {
+    for (const win of [true, false]) {
+      expect(downloadActionReasons(first, win)).toEqual({ open: '', reveal: '' });
+      for (const hint of [undefined, null, 1, 'true', false]) {
+        const reasons = downloadActionReasons({ ...first, open_allowed: hint as boolean }, win);
+        expect(reasons.open).toContain('Reveal');
+        expect(reasons.reveal).toBe('');
+      }
+      expect(downloadActionReasons(entry(), win).open).toContain('unavailable');
+      for (const bad of [{ sequence: -1 }, { size_bytes: -1 }, { finished_at: null }, { id: '' },
+        { filename: 'fake\u202e.pdf' }, { filename: '../secret.pdf' }, { requested_sequence: NaN }]) {
+        expect(downloadActionReasons({ ...first, ...bad }, win).reveal).toContain('Refresh');
+      }
+    }
+    for (const filename of ['report.exe', 'report.txt.url', 'run.LNK', 'run.cmd', 'report.pdf.zip', 'report']) {
+      expect(downloadActionReasons({ ...first, filename }, true)).toEqual({
+        open: 'This file type can only be revealed in File Explorer.', reveal: '',
+      });
+    }
+    expect(downloadActionReasons({ ...first, filename: 'test.JPEG' }, true).open).toBe('');
+    expect(downloadActionReasons({ ...first, filename: 'report.zip' }, false).open).toBe('');
   });
 });

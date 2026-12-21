@@ -28882,6 +28882,12 @@ html[data-resolved-scheme='light'] .review-comment-action-resolve:hover {
   white-space: nowrap;
 }
 
+.browser-dl-total {
+  display: none;
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
 .browser-dl-summary {
   min-width: 0;
   overflow: hidden;
@@ -29138,6 +29144,12 @@ html[data-resolved-scheme='light'] .review-comment-action-resolve:hover {
   overflow-wrap: anywhere;
 }
 
+.browser-dl-policy {
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
 .browser-dl-url {
   overflow: hidden;
   color: var(--text-muted);
@@ -29250,9 +29262,30 @@ html[data-resolved-scheme='light'] .browser-dl-notice.is-error {
     row-gap: 4px;
   }
 
+  .browser-dl-main {
+    flex-basis: 0;
+  }
+
   .browser-dl-row-actions {
     flex: 1 1 100%;
     justify-content: flex-end;
+  }
+}
+
+@container browser-panel (max-width: 350px) {
+  .browser-dl-summary {
+    display: none;
+  }
+
+  .browser-dl-total {
+    display: inline;
+  }
+}
+
+@container browser-panel (max-width: 270px) {
+  .browser-dl-title-icon,
+  .browser-dl-button > span {
+    display: none;
   }
 }
 

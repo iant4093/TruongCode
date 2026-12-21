@@ -61,6 +61,7 @@ vi.mock('mermaid', () => {
   mermaidMock.imports += 1;
   return {
     default: {
+      mermaidAPI: {},
       initialize(config: unknown) {
         mermaidMock.initializeCalls.push(config);
       },
@@ -209,7 +210,7 @@ describe('T104 Mermaid file preview detection', () => {
 
 describe('T104 Mermaid theme and strict config', () => {
   it('always configures strict mode, no HTML labels, no auto-run, no error rendering and pinned limits', () => {
-    const config = mermaidConfigFor('dark', 'default') as Record<string, unknown>;
+    const config = mermaidConfigFor('dark', 'default');
     expect(config).toMatchObject({
       startOnLoad: false,
       securityLevel: 'strict',
@@ -232,6 +233,8 @@ describe('T104 Mermaid theme and strict config', () => {
       'maxEdges',
       'suppressErrorRendering',
       'htmlLabels',
+      'dompurifyConfig',
+      'arrowMarkerAbsolute',
       'theme',
       'themeVariables',
       'themeCSS',
@@ -348,6 +351,13 @@ describe('T104 Mermaid render ids and friendly errors', () => {
     expect(friendlyMermaidError(new MermaidLoadError())).toContain('could not be loaded');
     expect(friendlyMermaidError(new MermaidLoadError())).toContain('raw source');
   });
+
+  it('maps structured source and edge limits to the pinned bounds', () => {
+    const error = (limit: string) => Object.assign(new Error('Limit hit'), { code: 'LIMIT', limit });
+    expect(friendlyMermaidError(error('maxSourceLength'))).toContain('50,000');
+    expect(friendlyMermaidError(error('maxEdges'))).toContain('500');
+    expect(friendlyMermaidError(error('maxNodes'))).toBe('Limit hit');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -402,6 +412,42 @@ describe('T104 Mermaid SVG sanitization', () => {
     expect(clean).toContain('safe link');
     // A `javascript:` anchor is stripped to an inert tag (href removed).
     expect(clean).toMatch(/<a><text>bad link<\/text><\/a>|<a[^>]*><text>bad link<\/text><\/a>/);
+  });
+
+  it('keeps labels inert and removes remote, local-file and relative resources', () => {
+    const clean = sanitizeMermaidSvg([
+      '<svg xmlns:xlink="http://www.w3.org/1999/xlink">',
+      '<a href="#diagram" tabindex="0"><text>Local</text></a>',
+      '<a xlink:href="https://example.invalid/" target="_blank"><text>External</text></a>',
+      '<a href="mailto:user@example.invalid"><text>Email</text></a>',
+      '<a href="data:image/png;base64,Zm9v"><text>Data</text></a>',
+      '<image href="https://example.invalid/p.png"/>',
+      '<image xlink:href="file:///temp/p.png"/>',
+      '<image href="relative.png"/>',
+      '<set attributeName="href" to="https://example.invalid/"/>',
+      '<animateTransform attributeName="transform"/>',
+      '</svg>',
+    ].join(''));
+    for (const label of ['Local', 'External', 'Email', 'Data']) expect(clean).toContain(label);
+    expect(clean).not.toMatch(/href|tabindex|target|example\.invalid|\.png|<set|<animate/i);
+    expect(sanitizeMermaidSvg('<svg></svg><svg></svg>')).toBe('');
+  });
+
+  it('only allows local SVG paint URLs before style nonce and CSSOM handling', () => {
+    const clean = sanitizeMermaidSvg([
+      '<svg><defs><marker id="arrow"/></defs>',
+      '<style>path{marker-end:url("#arrow")}</style>',
+      '<style>@import "untrusted.css"</style>',
+      '<style>.node{background:image-set("remote.png" 1x)}</style>',
+      '<style>text{fill:u\\72l(//example.invalid/brush)}</style>',
+      '<path marker-start="url(#arrow)" marker-end="URL(//example.invalid/arrow)"/>',
+      '<rect style="fill:url(#gradient); stroke:url(remote.svg)" filter="url(relative.svg#f)"/>',
+      '<text data-mermaid-style="background:url(leak.png)">Rendered</text></svg>',
+    ].join(''));
+    expect(clean).toContain('Rendered');
+    expect(clean).toContain('path{marker-end:url("#arrow")}');
+    expect(clean).toContain('marker-start="url(#arrow)"');
+    expect(clean).not.toMatch(/\.css|\.png|\.svg|example\.invalid|@import|data-mermaid-style/);
   });
 
   it('forbids raw-HTML/script elements in the sanitizer config and returns empty for unusable input', () => {
@@ -664,6 +710,21 @@ describe('T104 renderMermaidDiagram pipeline', () => {
     expect(new Set(ids).size).toBe(2);
   });
 
+  it('prevents Mermaid 12 from decoding image resources while measuring flowchart nodes', async () => {
+    vi.resetModules();
+    const fresh = await import('../lib/mermaid');
+    for (const metadata of ['img: "/file.png"', '"img": "relative.png"', '"im\\u0067": "/image"']) {
+      await expect(fresh.renderMermaidDiagram({ code: 'flowchart LR\n A@{ ' + metadata + ' }' }))
+        .rejects.toThrow('may load an image');
+    }
+    expect(mermaidMock.initializeCalls).toHaveLength(0);
+    expect(mermaidMock.renderCalls).toHaveLength(0);
+    await fresh.renderMermaidDiagram({
+      code: 'flowchart LR\n A@{ shape: rect, label: "It\'s OK" } --> B["C:\\img"]',
+    });
+    expect(mermaidMock.renderCalls).toHaveLength(1);
+  });
+
   it('treats an empty/unsafe sanitized result as a render error', async () => {
     vi.resetModules();
     const fresh = await import('../lib/mermaid');
@@ -688,6 +749,66 @@ describe('T104 renderMermaidDiagram pipeline', () => {
     ).rejects.toBeInstanceOf(fresh.MermaidLoadError);
     expect(warn).toHaveBeenCalled();
     vi.doUnmock('mermaid');
+  });
+});
+
+describe('Mermaid renderer compatibility', () => {
+  afterEach(() => {
+    vi.doUnmock('mermaid');
+  });
+
+  it('uses SVG text, stricter security and the same limits with the Mermaid 13 API', async () => {
+    vi.resetModules();
+    const fresh = await import('../lib/mermaid');
+    const bindFunctions = vi.fn();
+    const api = {
+      initialize: vi.fn(),
+      renderSync: vi.fn(),
+      render: vi.fn(async () => ({ svg: DIRTY_SVG, bindFunctions, diagramType: 'flowchart' })),
+    };
+    vi.doMock('mermaid', () => ({ default: api }));
+    const code = 'flowchart LR\n A-->B';
+    const result = await fresh.renderMermaidDiagram({ code, scheme: 'light' });
+    expect(result.diagramType).toBe('flowchart');
+    expect(result.svg).toContain('marker-end="url(#arrow)"');
+    expect(result.svg).not.toMatch(/<script|href="https:|foreignObject/i);
+    expect(api.initialize).toHaveBeenCalledTimes(1);
+    const config = api.initialize.mock.calls[0]![0];
+    expect(config).toMatchObject({
+      securityLevel: 'stricter',
+      imageLabels: false,
+      linkSchemes: [],
+      startOnLoad: false,
+      suppressErrorRendering: true,
+      theme: 'default',
+      maxTextSize: 50_000,
+      maxEdges: 500,
+      secure: expect.arrayContaining([
+        ...MERMAID_SECURE_KEYS,
+        'limits',
+        'imageLabels',
+        'linkSchemes',
+      ]),
+    });
+    expect(config).not.toHaveProperty('htmlLabels');
+    expect(api.render).toHaveBeenCalledWith('truongcode-mermaid-1', code);
+    expect(api.renderSync).not.toHaveBeenCalled();
+    expect(bindFunctions).not.toHaveBeenCalled();
+  });
+
+  it('rejects unknown and ambiguous renderer APIs before initializing or rendering', async () => {
+    const mixed = { renderSync: vi.fn(), mermaidAPI: {} };
+    for (const shape of [{}, { renderSync: true }, { mermaidAPI: 'unknown' }, mixed]) {
+      vi.resetModules();
+      const fresh = await import('../lib/mermaid');
+      const api = { ...shape, initialize: vi.fn(), render: vi.fn() };
+      vi.doMock('mermaid', () => ({ default: api }));
+      await expect(
+        fresh.renderMermaidDiagram({ code: 'flowchart LR\n A-->B' }),
+      ).rejects.toBeInstanceOf(fresh.MermaidLoadError);
+      expect(api.initialize).not.toHaveBeenCalled();
+      expect(api.render).not.toHaveBeenCalled();
+    }
   });
 });
 

@@ -1025,6 +1025,7 @@ fn session_detail_for(
 
 /// In-process desktop runtime managed as `Arc<AppRuntime>` in Tauri state.
 pub struct AppRuntime {
+    activity: crate::activity::Activity,
     review_window: std::sync::atomic::AtomicU64,
     handle: std::sync::Weak<Self>,
     options: DesktopOptions,
@@ -1878,7 +1879,15 @@ impl AppRuntime {
     /// T90: returns an `Arc<Self>` so the background-shell completion listener
     /// can hold a `Weak` handle to the runtime and auto-resume idle sessions
     /// through the normal turn machinery.
-    pub async fn start(mut options: DesktopOptions, sink: Arc<dyn EventSink>) -> Arc<Self> {
+    pub async fn start(options: DesktopOptions, sink: Arc<dyn EventSink>) -> Arc<Self> {
+        Self::start_with_activity(options, sink, crate::activity::Activity::default()).await
+    }
+
+    pub(crate) async fn start_with_activity(
+        mut options: DesktopOptions,
+        sink: Arc<dyn EventSink>,
+        activity: crate::activity::Activity,
+    ) -> Arc<Self> {
         // T43: every desktop runtime gets a question broker + `question` tool.
         // Production passes a broker wired to the Tauri `main` webview; tests
         // and embedders that do not pass one still get the tool, with a
@@ -1962,6 +1971,7 @@ impl AppRuntime {
             .collect();
         let workspace_watch_sink = options.workspace_watch_sink.clone();
         let app = Arc::new_cyclic(|handle| Self {
+            activity,
             review_window: std::sync::atomic::AtomicU64::new(0),
             handle: handle.clone(),
             options,
@@ -2929,10 +2939,14 @@ impl AppRuntime {
             let record_prompt = prompt_text.to_owned();
             let record_agent = child_role.clone();
             let record_model = child_model_id.clone();
+            let activity = self.activity.clone();
             let handle = tokio::spawn(async move {
-                let outcome = task_runner
-                    .run_turn_with_attachments(&record_prompt, attachments)
-                    .await;
+                let outcome = {
+                    let _work = activity.turn(&task_runner, &turn_runtime.permission_engine);
+                    task_runner
+                        .run_turn_with_attachments(&record_prompt, attachments)
+                        .await
+                };
                 let (output, is_error) = match outcome {
                     Ok(outcome) => match outcome.reason {
                         TurnStopReason::Completed => match outcome.final_text {
@@ -3215,7 +3229,9 @@ impl AppRuntime {
         let turn_runner = Arc::clone(&runner);
         let turn_session_id = session.id;
         let turn_prompt = prompt.map(str::to_owned);
+        let activity = self.activity.clone();
         let handle = tokio::spawn(async move {
+            let work = activity.turn(&turn_runner, &turn_runtime.permission_engine);
             // The runner emits `Error`/`TurnFinished` itself on every path.
             let result = if let Some(approved) = &approved_goal {
                 turn_runner.run_goal_turn(approved.as_ref()).await
@@ -3275,6 +3291,7 @@ impl AppRuntime {
                     tracing::warn!(%error, "desktop agent turn failed");
                 }
             }
+            drop(work);
             finish_running_turn(&inner, turn_session_id, &turn_runner, completed).await;
             drop(finish);
         });
@@ -8961,6 +8978,7 @@ impl AppRuntime {
     /// reaped. Idempotent; after shutdown every command returns a clean
     /// "shut down" error.
     pub async fn shutdown(&self) {
+        self.activity.close();
         // T105: stop the workspace filesystem watcher first. The flag is set
         // before the slot is taken, so any display adoption racing shutdown
         // sees it under the same lock and never restarts a watcher. Dropping

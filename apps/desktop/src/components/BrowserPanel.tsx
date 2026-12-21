@@ -58,7 +58,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  EMPTY_BROWSER_DOWNLOADS,
   MAX_BROWSER_TABS,
   browserBack,
   buildBrowserHar,
@@ -82,13 +81,13 @@ import {
   readBrowserConsole,
   readBrowserNetwork,
   revealBrowserDownload,
-  type BrowserDownloadsSnapshot,
   type BrowserConsoleDiagnostics,
   type BrowserNetworkDiagnostics,
   type BrowserState,
 } from '../contract';
 import {
-  BROWSER_DOWNLOADS_CLEARED_NOTICE,
+  downloadActionReasons,
+  downloadCopy,
   downloadCounts,
   downloadToggleLabel,
 } from '../lib/browserDownloads';
@@ -108,6 +107,7 @@ import {
 } from '../lib/browser';
 import { watchBrowserFrame } from '../lib/browserFrame';
 import type { QuoteDraft } from '../lib/messageQuotes';
+import { isWindowsPlatform } from '../lib/tray';
 import { isTauri } from '../lib/tauri';
 import { copyToClipboard } from '../lib/clipboard';
 import { diagnosticsErrorCount } from '../lib/browserDiagnostics';
@@ -151,7 +151,7 @@ export const BrowserPanel = memo(function BrowserPanel({
   const {
     frames, browser, browserRef, commit, tabsLoaded, draft, setDraft, error, setError, selectionTicket, editingRef,
     addressOwner, addressReview, setAddressReview,
-    downloadList, setDownloadList, downloadsOpenRef, downloadsSeqRef, downloadsNotice, setDownloadsNotice,
+    downloadList, downloadListRef, commitDownloads, downloadsOpenRef, downloadsSeqRef, downloadsNotice, setDownloadsNotice,
     downloadsNoticeError, setDownloadsNoticeError,
   } = session;
   const keys = useMemo(() => keymap ?? effectiveKeymap({}, isMacPlatform()), [keymap]);
@@ -189,8 +189,10 @@ export const BrowserPanel = memo(function BrowserPanel({
   const diagnosticsOpenRef = useRef(false);
   diagnosticsOpenRef.current = diagnosticsOpen;
   downloadsOpenRef.current = downloadsOpen;
-  const downloadListRef = useRef<BrowserDownloadsSnapshot>(EMPTY_BROWSER_DOWNLOADS);
-  downloadListRef.current = downloadList;
+  const downloadView = useRef(0);
+  useLayoutEffect(() => {
+    if (!canPoll || !downloadsOpen) downloadView.current += 1;
+  }, [canPoll, downloadsOpen]);
   const downloadsToggleRef = useRef<HTMLButtonElement | null>(null);
   // Monotonic tokens (like diagnostics): a stale list read is dropped after a
   // live event/clear/newer read; the busy token prevents overlapping reads.
@@ -451,9 +453,8 @@ export const BrowserPanel = memo(function BrowserPanel({
     diagToggleRef.current?.focus();
   }, []);
 
-  // T95: managed browser downloads. A list read is invalidated by a live
-  // `browser-download` event / newer read (the event always wins); events
-  // upsert newest-first and trim to the host's history cap.
+  // Protect the view lifetime here. The session reconciles host revisions
+  // so IPC can complete either before or after a newer download event.
   const refreshDownloads = useCallback(async (silent = false, resume = false): Promise<void> => {
     if (!canPollRef.current || !windowVisible()) return;
     if (downloadsBusySeqRef.current !== 0 || downloadsClearingRef.current) {
@@ -469,7 +470,7 @@ export const BrowserPanel = memo(function BrowserPanel({
     try {
       const snapshot = await readBrowserDownloads();
       if (!current()) return;
-      setDownloadList(snapshot);
+      commitDownloads(snapshot);
       setDownloadsError('');
     } catch (reason: unknown) {
       if (current()) setDownloadsError(describeBrowserError(reason));
@@ -480,7 +481,7 @@ export const BrowserPanel = memo(function BrowserPanel({
         if (downloadsResume.current) void refreshDownloads(!downloadsOpenRef.current, true);
       }
     }
-  }, []);
+  }, [commitDownloads]);
 
   // Reconcile the badge once on return. An open sheet owns that read and
   // keeps polling quietly for missed events, even when no page is loaded.
@@ -526,7 +527,9 @@ export const BrowserPanel = memo(function BrowserPanel({
   }, [closeDownloads, openDownloads]);
 
   async function handleClearDownloads() {
-    if (!canPollRef.current || !windowVisible() || downloadsClearingRef.current) return;
+    if (!canPollRef.current || !windowVisible() || !downloadsOpenRef.current ||
+        domOverlayOpen(document) || downloadsClearingRef.current || downloadActionBusyRef.current) return;
+    const view = downloadView.current;
     downloadsClearingRef.current = true;
     setDownloadsClearing(true);
     setDownloadsError('');
@@ -535,16 +538,18 @@ export const BrowserPanel = memo(function BrowserPanel({
     downloadsSeqRef.current = seq;
     try {
       const snapshot = await clearBrowserDownloads();
-      if (downloadsSeqRef.current === seq) {
-        setDownloadList(snapshot);
-        setDownloadsNotice(BROWSER_DOWNLOADS_CLEARED_NOTICE);
-        setDownloadsNoticeError(false);
+      // Even if the sheet closed, keep the authoritative clear barrier.
+      if (snapshot.sequence !== undefined || downloadsSeqRef.current === seq) {
+        commitDownloads(snapshot);
+        if (view === downloadView.current && downloadsOpenRef.current) {
+          setDownloadsNotice(downloadCopy(isWindowsPlatform(), isMacPlatform()).cleared);
+          setDownloadsNoticeError(false);
+        }
       } else {
-        // A live event landed during the clear: re-read the authoritative list.
         downloadsResume.current = true;
       }
     } catch (reason: unknown) {
-      if (downloadsSeqRef.current === seq) {
+      if (view === downloadView.current && downloadsOpenRef.current) {
         setDownloadsError(`Could not clear download history: ${describeBrowserError(reason)}`);
       }
     } finally {
@@ -555,7 +560,20 @@ export const BrowserPanel = memo(function BrowserPanel({
   }
 
   async function handleDownloadAction(id: string, action: 'open' | 'reveal') {
-    if (!isTauri() || downloadActionBusyRef.current) return;
+    const view = downloadView.current;
+    const active = () => canPollRef.current && windowVisible() && downloadsOpenRef.current &&
+      view === downloadView.current && !domOverlayOpen(document) && !downloadsClearingRef.current;
+    if (!active() || downloadActionBusyRef.current) return;
+    const entry = downloadListRef.current.entries.find((row) => row.id === id);
+    const shown = downloadList.entries.find((row) => row.id === id);
+    const reason = !entry || !shown || shown.sequence !== entry.sequence || shown.filename !== entry.filename
+      ? 'The download changed. Refresh the list before trying again.'
+      : downloadActionReasons(entry, isWindowsPlatform())[action];
+    if (reason) {
+      setDownloadsNotice(reason);
+      setDownloadsNoticeError(true);
+      return;
+    }
     downloadActionBusyRef.current = true;
     setDownloadActionBusy({ id, action });
     setDownloadsNotice('');
@@ -563,12 +581,13 @@ export const BrowserPanel = memo(function BrowserPanel({
       if (action === 'open') await openBrowserDownload(id);
       else {
         const notice = selectionNotice(await revealBrowserDownload(id));
-        if (notice) {
+        if (notice && active()) {
           setDownloadsNotice(notice);
           setDownloadsNoticeError(false);
         }
       }
     } catch (reason: unknown) {
+      if (!active()) return;
       setDownloadsNotice(`Could not ${action} the download: ${describeBrowserError(reason)}`);
       setDownloadsNoticeError(true);
     } finally {

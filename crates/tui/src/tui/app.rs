@@ -547,6 +547,9 @@ impl Host {
                 state.remember_model(&row.model_id);
             }
         }
+        // Each chat only stores its last model. Fill in earlier explicit picks
+        // from this workspace, then put the active selection at the front.
+        super::favorites::recent::restore(&mut state, &runtime);
         state.set_model(&runtime.model.id);
         state.bind_usage(&runner);
         if let Some(message) = runtime.model.retirement_notice() {
@@ -1035,6 +1038,11 @@ impl Host {
             self.state.tab_pointer.clear();
             self.state.scrollbar_input = None;
         }
+        if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
+            if let Overlay::Workspaces(menu) = &mut self.state.overlay {
+                menu.invalidate();
+            }
+        }
         if matches!(event, Event::Paste(_) | Event::FocusLost) {
             self.state.leader_at = None;
             self.state.interrupted_leader = None;
@@ -1213,12 +1221,6 @@ impl Host {
                 }
                 if let Overlay::McpPrompt(menu) = &mut self.state.overlay {
                     menu.visible = false;
-                }
-                if let Overlay::Workspaces(menu) = &mut self.state.overlay {
-                    if let Some(form) = menu.checkout.as_mut() {
-                        form.disarm();
-                    }
-                    menu.visible_chat = None;
                 }
                 // No prior frame is a valid confirmation of a resized job panel.
                 if let Overlay::Workers(menu) = &mut self.state.overlay {
@@ -3907,6 +3909,7 @@ mod tests {
     mod pins;
     mod queue;
     mod recall;
+    mod recent_models;
     mod saved_drafts;
     mod scrollbar;
     mod session_control;
@@ -4286,6 +4289,15 @@ mod tests {
         host_key_plain(host, KeyCode::Char(letter)).await;
     }
 
+    fn paint_workspace_selection(host: &mut Host) {
+        let screen = fork_picker::draw(host, 120, 30);
+        let Overlay::Workspaces(menu) = &host.state.overlay else {
+            panic!("expected a folder picker, got {screen}")
+        };
+        assert!(menu.visible_folder.is_some(), "{screen}");
+        assert_eq!(menu.visible_folder.as_deref(), menu.selection());
+    }
+
     fn second_workspace(fixture: &TuiFixture) -> PathBuf {
         let path = fixture._root.path().join("second project");
         std::fs::create_dir_all(&path).unwrap();
@@ -4342,6 +4354,7 @@ mod tests {
             PermissionMode::AutoApprove
         );
         submit_draft(&mut host, "/open ../second project").await;
+        paint_workspace_selection(&mut host);
         host_key_plain(&mut host, KeyCode::Enter).await;
         assert_eq!(host.runtime.workspace_root, target);
         assert!(!host.state.auto_approve);
@@ -4412,6 +4425,7 @@ mod tests {
         assert_eq!(menu.matches.len(), 1);
         assert_eq!(menu.query, "seCond project");
         assert_eq!(menu.selection().unwrap().target.session, Some(recent.id));
+        paint_workspace_selection(&mut host);
         host_key_plain(&mut host, KeyCode::Enter).await;
         assert_eq!(host.session_id, recent.id);
         assert_eq!(host.state.mode, AgentMode::Plan);
@@ -4440,6 +4454,7 @@ mod tests {
         host.state.composer.set_text("second private text");
         workspace_shortcut(&mut host, 'p').await;
         host_type(&mut host, "first chat").await;
+        paint_workspace_selection(&mut host);
         host_key_plain(&mut host, KeyCode::Enter).await;
         assert_eq!(host.session_id, source);
         assert_eq!(host.runtime.workspace_root, root);
@@ -4476,6 +4491,7 @@ mod tests {
         let repo = host.runtime.repository.clone();
         let command = "/open ../second project";
         submit_draft(&mut host, command).await;
+        paint_workspace_selection(&mut host);
         let screen = rendered_screen(&host.state);
         assert!(
             screen.contains("Open folder") && screen.contains("New chat"),
@@ -4493,6 +4509,7 @@ mod tests {
         std::fs::remove_dir(&target).unwrap();
         std::fs::rename(&previous, &target).unwrap();
         submit_draft(&mut host, command).await;
+        paint_workspace_selection(&mut host);
         let created = repo
             .create_session(&NewSession::new(
                 opencode_core::normalize_path(&target),
@@ -4504,9 +4521,11 @@ mod tests {
         assert!(Arc::ptr_eq(&original, &host.runtime.lsp));
         repo.delete_session(created.id).unwrap();
         submit_draft(&mut host, command).await;
+        paint_workspace_selection(&mut host);
         host_key_plain(&mut host, KeyCode::Esc).await;
         assert_eq!(repo.list_sessions().unwrap().len(), 1);
         submit_draft(&mut host, command).await;
+        paint_workspace_selection(&mut host);
         host_key_plain(&mut host, KeyCode::Enter).await;
         assert_eq!(host.runtime.workspace_root, target);
         assert_eq!(host.runner.config().model.id, "test-cheap");
@@ -4603,6 +4622,7 @@ mod tests {
         host_key_plain(&mut host, KeyCode::Tab).await;
         assert!(rendered_screen(&host.state).contains("Recent projects"));
         host_key_plain(&mut host, KeyCode::Tab).await;
+        paint_workspace_selection(&mut host);
         host_key_plain(&mut host, KeyCode::Enter).await;
         assert_eq!(host.session_id, session);
         assert!(!fixture.workspace.join("startup-ran").exists());

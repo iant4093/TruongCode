@@ -110,6 +110,8 @@ pub struct WorkspaceMenu {
     pub(super) review: Option<Box<MoveReview>>,
     pub(super) checkout: Option<Box<super::checkout::Form>>,
     pub(super) visible_chat: Option<Uuid>,
+    // Captures the exact destination and its displayed session metadata.
+    pub(super) visible_folder: Option<Box<WorkspaceRow>>,
 }
 
 impl std::fmt::Debug for WorkspaceMenu {
@@ -140,6 +142,7 @@ impl WorkspaceMenu {
             review: None,
             checkout: None,
             visible_chat: None,
+            visible_folder: None,
         };
         menu.edit(Some(query));
         if let Some(path) = selected {
@@ -175,11 +178,22 @@ impl WorkspaceMenu {
             .and_then(|&index| self.rows.get(index))
     }
 
+    pub(super) fn invalidate(&mut self) {
+        self.visible_chat = None;
+        self.visible_folder = None;
+        if let Some(review) = self.review.as_mut() {
+            review.visible = false;
+        }
+        if let Some(checkout) = self.checkout.as_mut() {
+            checkout.disarm();
+        }
+    }
+
     pub(super) fn edit(&mut self, text: Option<&str>) {
         if self.review.is_some() || self.checkout.is_some() {
             return;
         }
-        self.visible_chat = None;
+        self.invalidate();
         if let Some(text) = text {
             let room = 256usize.saturating_sub(self.query.chars().count());
             self.query.extend(
@@ -272,15 +286,23 @@ impl AppState {
         let Some(row) = menu.selection() else {
             return Vec::new();
         };
-        if menu.review.is_some() || menu.checkout.is_some() {
+        if menu.review.is_some()
+            || menu.checkout.is_some()
+            || !self.tab_idle()
+            || self.worker_parent.is_some()
+            || self.session_id != Some(menu.session)
+        {
             return Vec::new();
         }
-        if menu.list.is_chats()
-            && (move_requested
+        if menu.list.is_chats() {
+            if move_requested
                 || menu.visible_chat.is_none()
                 || menu.visible_chat != row.target.session
-                || row.target.chat.is_none())
-        {
+                || row.target.chat.is_none()
+            {
+                return Vec::new();
+            }
+        } else if menu.visible_folder.as_deref() != Some(row) {
             return Vec::new();
         }
         let action = if move_requested || menu.list == WorkspaceList::Move {
@@ -302,10 +324,15 @@ impl AppState {
     }
 
     pub(super) fn confirm_workspace_move(&mut self) -> Vec<Effect> {
+        if !self.tab_idle() || self.worker_parent.is_some() {
+            return Vec::new();
+        }
         let Overlay::Workspaces(menu) = &mut self.overlay else {
             return Vec::new();
         };
-        if !menu.review.as_ref().is_some_and(|review| review.visible) {
+        if self.session_id != Some(menu.session)
+            || !menu.review.as_ref().is_some_and(|review| review.visible)
+        {
             return vec![];
         }
         let Some(review) = menu.review.take() else {

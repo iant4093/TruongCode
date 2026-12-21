@@ -136,6 +136,18 @@ impl Host {
         }
     }
 
+    fn record_recent(&mut self, previous: &ModelSpec) {
+        if self.state.worker_parent.is_none()
+            && self.workspace_identity_matches()
+            && crate::tui::favorites::recent::record(&self.runtime, previous).is_err()
+        {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Model selected. Could not save recent models for this workspace.",
+            );
+        }
+    }
+
     pub(super) async fn switch_model(&mut self, model_id: String, promote: bool) {
         if !self.model_owner(self.session_id) || self.state.overlay.is_modal() {
             self.state.push_notice(NoticeKind::Warning, STALE);
@@ -165,6 +177,10 @@ impl Host {
             );
             return;
         }
+        // Capture the previous trusted route before a successful picker
+        // change replaces the only copy in the chat row. Cycling with F2
+        // keeps the existing order, including on the next launch.
+        let previous = promote.then(|| self.runtime.model.clone());
         if model_id == self.runtime.model.id {
             if model_id != self.state.model_menu.stored_model {
                 if self
@@ -180,6 +196,9 @@ impl Host {
                 self.state.model_menu.stored_model = model_id.clone();
             }
             self.state.set_model(&model_id);
+            if let Some(previous) = previous.as_ref() {
+                self.record_recent(previous);
+            }
             self.state
                 .push_notice(NoticeKind::Info, format!("Already using {model_id}"));
             return;
@@ -191,8 +210,9 @@ impl Host {
             Ok(()) => {
                 self.rebuild_runner();
                 self.state.model_menu.stored_model = model_id.clone();
-                if promote {
+                if let Some(previous) = previous.as_ref() {
                     self.state.set_model(&model_id);
+                    self.record_recent(previous);
                 } else {
                     self.state.model_id = model_id.clone();
                 }

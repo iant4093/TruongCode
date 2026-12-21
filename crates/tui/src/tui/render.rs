@@ -74,6 +74,7 @@ mod todos;
 mod usage;
 mod workers;
 mod workspace_chats;
+mod workspace_paths;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_TOOL_OUTPUT_LINES: usize = 40;
@@ -232,16 +233,23 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
                     .as_ref()
                     .is_some_and(|review| checkout::fits(area, review));
         }
-        menu.visible_chat = if allow_chat && menu.list.is_chats() {
+        let owns = allow_chat && state.session_id == Some(menu.session);
+        let browsing = owns && menu.checkout.is_none() && menu.review.is_none();
+        menu.visible_chat = if browsing && menu.list.is_chats() {
             workspace_chats::visible(area, menu)
         } else {
             None
         };
+        let folder = if browsing && !menu.list.is_chats() && workspace_paths::fits(area, menu) {
+            menu.selection()
+        } else {
+            None
+        };
+        if menu.visible_folder.as_deref() != folder {
+            menu.visible_folder = folder.cloned().map(Box::new);
+        }
         if let Some(review) = menu.review.as_mut() {
-            review.visible = state.pending_question.is_none()
-                && state.pending_permission.is_none()
-                && state.pending_secret.is_none()
-                && move_session::fits(frame.area(), review);
+            review.visible = owns && move_session::fits(frame.area(), review);
         }
     }
     let prompt_idle = state.tab_idle() && state.worker_parent.is_none();
@@ -2240,7 +2248,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "N / Esc", "cancel", theme);
         }
         Overlay::Workspaces(menu) if menu.list == super::workspace::WorkspaceList::Move => {
-            add_key_hint(&mut spans, "Enter", "review move", theme);
+            if menu.visible_folder.is_some() {
+                add_key_hint(&mut spans, "Enter", "review move", theme);
+            }
             add_key_hint(&mut spans, "↑↓", "choose", theme);
             add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
@@ -2255,7 +2265,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
         Overlay::Workspaces(menu) => {
-            add_key_hint(&mut spans, "Enter", "open", theme);
+            if menu.visible_folder.is_some() {
+                add_key_hint(&mut spans, "Enter", "open", theme);
+            }
             if menu.list == super::workspace::WorkspaceList::Worktrees
                 && state.can_create_checkout()
             {
@@ -2271,7 +2283,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 "worktrees"
             };
             add_key_hint(&mut spans, "Tab", list, theme);
-            if !matches!(menu.list, super::workspace::WorkspaceList::Folder(_)) {
+            if menu.visible_folder.as_ref().is_some_and(|row| !row.current)
+                && !matches!(menu.list, super::workspace::WorkspaceList::Folder(_))
+            {
                 add_key_hint(&mut spans, "Ctrl+M", "move chat", theme);
             }
             add_key_hint(&mut spans, "F5", "refresh", theme);
@@ -4263,65 +4277,7 @@ fn render_workspaces(
         workspace_chats::draw(frame, area, menu, theme);
         return;
     }
-    let size = menu.matches.len().clamp(1, 7) as u16;
-    let rect = centered_rect(
-        area,
-        area.width.saturating_sub(2).min(100),
-        (size * 2 + 4).min(area.height.saturating_sub(2)),
-    );
-    let title = format!("{} · {}", menu.title(), menu.matches.len());
-    let block = modal_block(title, theme.accent, theme);
-    let inner = block.inner(rect);
-    frame.render_widget(Clear, rect);
-    frame.render_widget(block, rect);
-    let width = usize::from(inner.width);
-    let height = usize::from(inner.height);
-    let query = if menu.query.is_empty() {
-        "Type to filter".to_owned()
-    } else {
-        format!("{}▌", markdown::sanitize(&menu.query))
-    };
-    let mut lines = vec![Line::styled(
-        format!("› {query}"),
-        Style::new().fg(theme.accent),
-    )];
-    let count = height.saturating_sub(2).saturating_div(2).max(1);
-    let start = visible_window(menu.selected, menu.matches.len(), count);
-    if menu.matches.is_empty() {
-        lines.push(Line::styled("No matching folders", theme.muted_style()));
-    }
-    for (pos, &index) in menu.matches.iter().enumerate().skip(start).take(count) {
-        let Some(row) = menu.rows.get(index) else {
-            continue;
-        };
-        let (marker, style) = if pos == menu.selected {
-            ("›", Style::new().fg(theme.text).bg(theme.selection_bg))
-        } else {
-            (" ", Style::new().fg(theme.text))
-        };
-        let current = if row.current { " [current]" } else { "" };
-        let title = format!("{marker} {}{current}  ·  {}", row.label, row.resume);
-        lines.push(Line::styled(truncate_display(&title, width), style));
-        let path = format!("   {}", row.target.path.display());
-        lines.push(Line::styled(
-            truncate_display(&path, width),
-            theme.muted_style(),
-        ));
-    }
-    let hint = if menu.list == super::workspace::WorkspaceList::Move {
-        "Enter to review the move. Files stay in place."
-    } else if matches!(menu.list, super::workspace::WorkspaceList::Projects) {
-        "Ctrl+F searches chats across projects · /open <folder> opens another project"
-    } else if menu.list == super::workspace::WorkspaceList::Worktrees {
-        "Ctrl+N creates a worktree from the current project in an idle Build chat"
-    } else {
-        "Drafts and attachments stay with each project"
-    };
-    lines.push(Line::styled(
-        truncate_display(hint, width),
-        theme.muted_style(),
-    ));
-    frame.render_widget(Paragraph::new(lines), inner);
+    workspace_paths::draw(frame, area, menu, theme);
 }
 
 fn render_find(frame: &mut Frame, area: Rect, find: &super::find::Preview<'_>, theme: &Theme) {

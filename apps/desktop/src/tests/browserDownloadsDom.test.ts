@@ -93,6 +93,7 @@ const NOW = Date.now();
 function makeEntry(overrides: Partial<BrowserDownload> = {}): BrowserDownload {
   return {
     id: 'dl_default',
+    open_allowed: (overrides.status ?? 'completed') === 'completed',
     tab_id: 'tab_one',
     tab_label: 'Tab 1',
     url: 'http://127.0.0.1:4188/files/report.pdf?token=REDACTED',
@@ -631,6 +632,103 @@ async function emitDownload(entry: BrowserDownload): Promise<void> {
   });
   await settle(4);
 }
+
+describe('Browser download platform affordances and event races', () => {
+  it.each(['Win32', 'MacIntel'])('mirrors native file actions on %s and ignores repeat activations', (platform) => {
+    const spy = vi.spyOn(navigator, 'platform', 'get').mockReturnValue(platform);
+    const windows = platform === 'Win32';
+    try {
+      const archive = makeEntry({ filename: 'archive.zip', open_allowed: !windows, requested_sequence: 1, sequence: 2 });
+      const legacy = makeEntry({ id: 'dl_legacy', open_allowed: undefined });
+      const invalid = makeEntry({ id: 'dl_bad', open_allowed: 'true' as unknown as boolean });
+      const callbacks = renderSheet([archive, legacy, invalid]);
+      const open = q('[data-browser-dl-open="dl_default"]') as HTMLButtonElement;
+      const reveal = q('[data-browser-dl-reveal="dl_default"]') as HTMLButtonElement;
+      expect(reveal.disabled).toBe(false);
+      expect(reveal.getAttribute('aria-label')).toContain(windows ? 'File Explorer' : 'Finder');
+      expect(open.disabled).toBe(windows);
+      const foot = q('[data-browser-dl-foot]')?.textContent ?? '';
+      expect(foot).toContain('untrusted');
+      expect(foot).not.toContain('owner-only');
+      if (windows) {
+        expect(foot).not.toMatch(/Finder|~\//);
+        expect(q('[data-browser-dl-clear]')?.title).not.toContain('Downloads/');
+        const reason = q('[data-browser-dl-row="dl_default"] [data-browser-dl-policy]')!;
+        expect(reason.textContent).toContain('File Explorer');
+        expect(open.getAttribute('aria-describedby')).toBe(reason.id);
+      }
+      for (const id of ['dl_legacy', 'dl_bad']) {
+        const button = q(`[data-browser-dl-open="${id}"]`) as HTMLButtonElement;
+        expect(button.disabled).toBe(true);
+        expect(button.title).toContain('Reveal');
+        click(button);
+        expect((q(`[data-browser-dl-reveal="${id}"]`) as HTMLButtonElement).disabled).toBe(false);
+      }
+      click(open);
+      click(reveal);
+      act(() => {
+        for (const button of [open, reveal]) {
+          button.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }));
+        }
+      });
+      const repeat = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true });
+      act(() => { reveal.dispatchEvent(repeat); });
+      expect(repeat.defaultPrevented).toBe(true);
+      expect(callbacks.onOpen).toHaveBeenCalledTimes(windows ? 0 : 1);
+      expect(callbacks.onReveal).toHaveBeenCalledExactlyOnceWith('dl_default');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('keeps the clear barrier while another request arrives and ignores stale badges and notices', async () => {
+    const old = makeEntry({ requested_sequence: 1, sequence: 2 });
+    const host = { ...snapshot([old]), sequence: 2 };
+    await renderPanel(STATE_ONE, { configure: () => vi.mocked(readBrowserDownloads).mockResolvedValue(host) });
+    click(toggle());
+    await settle();
+    let release!: (value: BrowserDownloadsSnapshot) => void;
+    vi.mocked(clearBrowserDownloads).mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    click(q('[data-browser-dl-clear]')!);
+    click(q('[data-browser-dl-open]')!);
+    click(q('[data-browser-dl-reveal]')!);
+    expect(openBrowserDownload).not.toHaveBeenCalled();
+    expect(revealBrowserDownload).not.toHaveBeenCalled();
+    await emitDownload(makeDownloading({ sequence: 4, requested_sequence: 4 }));
+    await act(async () => release({ ...snapshot([]), sequence: 3 }));
+    expect(qa('[data-browser-dl-row]').map((row) => row.dataset.browserDlRow)).toEqual(['dl_downloading']);
+    click(toggle());
+    await emitDownload(old);
+    await emitDownload(makeDownloading({ id: old.id, requested_sequence: 1, sequence: 1 }));
+    expect(toggle().getAttribute('aria-label')).toBe('Downloads, 1 in progress');
+    expect(q('[data-browser-downloads-notice]')).toBeNull();
+    click(toggle());
+    await settle();
+    expect(qa('[data-browser-dl-row]').map((row) => row.dataset.browserDlRow)).toEqual(['dl_downloading']);
+  });
+
+  it('does not regress a completion on delayed request or surface a late launch error on reopen', async () => {
+    await renderPanel(STATE_ONE, { configure: () =>
+      vi.mocked(readBrowserDownloads).mockResolvedValue({ ...snapshot([]), sequence: 0 }) });
+    const completed = makeEntry({ sequence: 2, requested_sequence: 1 });
+    await emitDownload(completed);
+    await emitDownload(makeDownloading({ id: completed.id, requested_sequence: 1, sequence: 1 }));
+    expect(toggle().getAttribute('aria-label')).toBe('Downloads, 1 completed');
+    click(toggle());
+    await settle();
+    let reject!: (reason: Error) => void;
+    vi.mocked(openBrowserDownload).mockReturnValueOnce(new Promise((_resolve, fail) => { reject = fail; }));
+    const open = q('[data-browser-dl-open]')!;
+    act(() => { open.click(); open.click(); });
+    expect(openBrowserDownload).toHaveBeenCalledExactlyOnceWith(completed.id);
+    expect(q('[data-browser-dl-clear]')?.hasAttribute('disabled')).toBe(true);
+    click(toggle());
+    click(toggle());
+    await act(async () => reject(new Error('Previous attempt')));
+    expect(q('[data-browser-dl-notice]')).toBeNull();
+    expect(q('[data-browser-dl-open]')?.hasAttribute('disabled')).toBe(false);
+  });
+});
 
 describe('T95 BrowserPanel — downloads toggle, badges and live list', () => {
   it('loads manager-level history on mount and shows live active/failed badges before opening', async () => {

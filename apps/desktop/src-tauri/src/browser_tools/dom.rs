@@ -10,8 +10,9 @@ static NEXT_REF: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn snapshot_script() -> String {
     let start = NEXT_REF.fetch_add(REF_LIMIT, Ordering::Relaxed);
+    let retire = super::highlight::RETIRE;
     format!(
-        "(() => {{\nconst firstRef = {start}, limit = {REF_LIMIT};\n{INSPECT}\n{SNAPSHOT}\n}})()"
+        "(() => {{\nconst firstRef = {start}, limit = {REF_LIMIT};\n{INSPECT}\n{retire}\n{SNAPSHOT}\n}})()"
     )
 }
 
@@ -140,6 +141,7 @@ const INSPECT: &str = r#"
 
 const SNAPSHOT: &str = r#"
   const previous = window.__truongcodeBrowser;
+  retire(previous);
   const prior = previous && previous.document === document && previous.byElement instanceof WeakMap
     ? previous.byElement : null;
   const state = { document, refs: new Map(), byElement: new WeakMap() };

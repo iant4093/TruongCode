@@ -1885,15 +1885,20 @@ impl AppState {
                     KeyCode::Esc => self.close_overlay(),
                     KeyCode::Up if !ctrl => self.move_overlay_selection(-1),
                     KeyCode::Down if !ctrl => self.move_overlay_selection(1),
-                    KeyCode::Enter if !ctrl && press => return self.accept_overlay_selection(),
+                    KeyCode::Enter if key.modifiers.is_empty() && press => {
+                        return self.accept_overlay_selection()
+                    }
                     KeyCode::Tab if !ctrl && press => return self.refresh_workspaces(true),
                     KeyCode::Char('n' | 'N') if press && key.modifiers == KeyModifiers::CONTROL => {
+                        if let Overlay::Workspaces(menu) = &mut self.overlay {
+                            menu.invalidate();
+                        }
                         self.open_checkout();
                     }
                     KeyCode::Char('f' | 'F') if ctrl && press => {
                         return self.toggle_workspace_chats()
                     }
-                    KeyCode::Char('m' | 'M') if ctrl && press => {
+                    KeyCode::Char('m' | 'M') if key.modifiers == KeyModifiers::CONTROL && press => {
                         return self.choose_workspace(true)
                     }
                     KeyCode::F(5) if press => return self.refresh_workspaces(false),
