@@ -1514,8 +1514,12 @@ export function getHomeOverview(): Promise<HomeOverview> {
 export function searchSessionTranscripts(
   query: string,
   limit = 50,
+  workspace?: string,
 ): Promise<SessionSearchHit[]> {
-  return invoke<SessionSearchHit[]>('search_sessions', { query, limit });
+  // The host accepts exact Home project keys and scopes before ranking.
+  return invoke<SessionSearchHit[]>('search_sessions', {
+    query, limit, ...(workspace === undefined ? {} : { workspace }),
+  });
 }
 
 /**

@@ -162,7 +162,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F5 or /skills", "Search and insert a skill at the cursor"),
     ("Mouse wheel", "Scroll the transcript"),
     ("F2 / Shift+F2", "Next / previous recent model"),
-    ("Ctrl+X M or /model", "Find a model · Ctrl+F to favorite it"),
+    ("Ctrl+X M or /model", "Find a model · Ctrl+F favorite · Ctrl+A connect"),
     ("Ctrl+X I or /media", "View attachments · ← / → to browse"),
     ("Ctrl+X Y or /paste-image", "Stage one local clipboard image · /detach to remove"),
     ("Ctrl+X X or /export", "Save visible prompts and replies · Ctrl+Y confirms"),

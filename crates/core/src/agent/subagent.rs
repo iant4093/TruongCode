@@ -692,6 +692,14 @@ impl SubagentTool {
             subagent_tool_enabled: false,
         };
         let mut child = AgentRunner::new(child_config);
+        child.reserve_final_step = match &self.leaf {
+            Some(leaf) => leaf.reserve_final_step,
+            None => self.delegation.lock().as_ref().is_some_and(|turn| {
+                turn.parent == ctx.session_id
+                    && turn.workspace == ctx.workspace_root
+                    && turn.reserve_final_step
+            }),
+        };
         child.locks = runtime.locks.clone();
         child.directory = runtime.directory.clone();
         if let Some(leaf) = &self.leaf {

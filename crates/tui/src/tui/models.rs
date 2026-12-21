@@ -19,6 +19,18 @@ pub(super) struct ModelMenu {
     pub(super) stored_model: String,
     pub(super) pending: Option<(Uuid, String)>,
     revision: Uuid,
+    pub(super) visible: bool,
+    connection: Option<Connection>,
+}
+
+/// Remember identity, never an ordinal in the sorted and filtered list.
+/// The query stays in ModelMenu. Credential contents stay in the form.
+#[derive(Debug)]
+struct Connection {
+    session: Uuid,
+    workspace: std::path::PathBuf,
+    id: String,
+    provider: String,
 }
 
 impl ModelMenu {
@@ -26,6 +38,8 @@ impl ModelMenu {
         self.revision = Uuid::new_v4();
         self.notice = None;
         self.pending = None;
+        self.visible = false;
+        self.connection = None;
     }
 }
 
@@ -202,9 +216,81 @@ impl AppState {
         Vec::new()
     }
 
+    fn request_model_connection(&mut self) -> Vec<Effect> {
+        self.suppress_repeat = true;
+        let Some(session) = self.session_id else {
+            return vec![];
+        };
+        if !self.model_menu.visible
+            || !self.tab_idle()
+            || self.worker_parent.is_some()
+            || self.followups.running(session)
+            || self.model_menu.pending.is_some()
+        {
+            return vec![];
+        }
+        let Some(model) = self.selected_model() else {
+            return vec![];
+        };
+        let entry = Connection {
+            session,
+            workspace: self.workspace_root.clone(),
+            id: model.id.clone(),
+            provider: model.provider.clone(),
+        };
+        self.model_menu.invalidate();
+        self.model_menu.connection = Some(entry);
+        vec![Effect::ConnectModel(self.model_menu.revision)]
+    }
+
+    pub(super) fn model_connection(&self, ticket: Uuid) -> Option<(Uuid, &ModelSpec)> {
+        let entry = self.model_menu.connection.as_ref()?;
+        if self.model_menu.revision != ticket
+            || self.session_id != Some(entry.session)
+            || self.workspace_root != entry.workspace
+            || self.worker_parent.is_some()
+            || !self.tab_idle()
+            || self.followups.running(entry.session)
+        {
+            return None;
+        }
+        let model = self.catalog_models.iter().find(|model| {
+            model.retired_replacement.is_none()
+                && model.id == entry.id
+                && model.provider == entry.provider
+        })?;
+        Some((entry.session, model))
+    }
+
+    /// Called only after dropping the credential form and its zeroizing buffer.
+    pub(super) fn resume_models(&mut self, ticket: Uuid, notice: Option<&'static str>) {
+        if !self.overlay.is_none() {
+            return;
+        }
+        let Some((_, model)) = self.model_connection(ticket) else {
+            return;
+        };
+        let Some(selected) = self
+            .model_picker_rows()
+            .into_iter()
+            .position(|row| row == model)
+        else {
+            return;
+        };
+        self.model_menu.invalidate();
+        self.model_menu.notice = notice;
+        self.overlay = Overlay::Model { selected };
+    }
+
     pub(super) fn handle_model_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let press = key.kind == KeyEventKind::Press;
         let plain = key.modifiers.is_empty();
+        if press
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('a' | 'A'))
+        {
+            return self.request_model_connection();
+        }
         let star =
             key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('f' | 'F'));
         if press && (star || (plain && key.code == KeyCode::F(5))) {

@@ -4834,10 +4834,17 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 /* Search sessions view */
 .search-head {
   display: flex;
+  justify-content: space-between;
   align-items: baseline;
   flex-wrap: wrap;
   gap: 10px;
   margin-bottom: 16px;
+}
+
+.search-head .search-project-select {
+  min-width: 0;
+  max-width: min(360px, 100%);
+  text-overflow: ellipsis;
 }
 
 .search-sub {
@@ -4930,9 +4937,10 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 /* T20: result summary + "Show archived" filter toggle row. */
 .search-tools {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 6px 12px;
   padding: 0 4px 8px;
 }
 
@@ -4941,8 +4949,9 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 }
 
 .search-filter-toggles {
-  flex: none;
+  min-width: 0;
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
@@ -5034,6 +5043,15 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   .home-title,
   .search-title {
     font-size: 19px;
+  }
+
+  .search-tools {
+    padding-inline: 0;
+  }
+
+  .search-archived-toggle {
+    padding-inline: 6px;
+    gap: 4px;
   }
 }
 

@@ -62,6 +62,60 @@ impl Host {
         }
     }
 
+    fn connection_provider(&self, ticket: Uuid) -> Result<&str, &'static str> {
+        let (session, selected) = self.state.model_connection(ticket).ok_or(CHANGED)?;
+        if !self.model_owner(session) {
+            return Err("The active chat changed. Reopen the model picker.");
+        }
+        // A missing key is exactly why someone might be here. Require a
+        // unique current catalog row, without resolving a key or probing it.
+        let mut matches = self
+            .runtime
+            .loaded
+            .catalog
+            .models
+            .iter()
+            .filter(|model| model.id == selected.id);
+        if matches.next() != Some(selected)
+            || matches.next().is_some()
+            || selected.id.is_empty()
+            || selected.id.len() > 128
+            || !selected.id.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err("Choose an available model with a unique catalog entry.");
+        }
+        Ok(&selected.provider)
+    }
+
+    fn model_provider_target(&self, session: Uuid, ticket: Uuid) -> Result<Target, &'static str> {
+        self.check_workspace_owner(session)?;
+        let provider = self.connection_provider(ticket)?;
+        let rows = self.provider_rows()?;
+        let selected = rows
+            .iter()
+            .position(|row| row.id == provider)
+            .ok_or("This model has no trusted API key destination.")?;
+        Ok(Target::Providers { rows, selected })
+    }
+
+    pub(super) fn connect_model(&mut self, ticket: Uuid) {
+        let Some((session, selected)) = self.state.model_connection(ticket) else {
+            return;
+        };
+        if self.state.selected_model() != Some(selected) {
+            return;
+        }
+        self.state.close_overlay();
+        match self.model_provider_target(session, ticket) {
+            Ok(target) => {
+                let mut form = Form::new(session, self.runtime.workspace_root.clone(), target);
+                form.return_to_models = Some(ticket);
+                self.state.overlay = Overlay::Credentials(Box::new(form));
+            }
+            Err(reason) => self.state.resume_models(ticket, Some(reason)),
+        }
+    }
+
     fn write_credential(&self, form: &Form) -> Result<&'static str, &'static str> {
         // check_workspace_owner verifies the runner, current database record,
         // primary chat, directory identity and pending decisions under the
@@ -72,6 +126,9 @@ impl Host {
             || self.state.followups.running(form.session)
         {
             return Err(CHANGED);
+        }
+        if let Some(ticket) = form.return_to_models {
+            self.connection_provider(ticket)?;
         }
         match &form.target {
             Target::Providers { rows, selected } => {
@@ -185,6 +242,7 @@ impl Host {
                 selected: 0,
             },
         );
+        next.return_to_models = saved.return_to_models;
         next.page = Some(Page::Models(Discovery {
             models,
             selected: 0,

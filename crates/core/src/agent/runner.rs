@@ -797,6 +797,7 @@ pub struct AgentRunner {
     active_children: super::threads::ActiveChildren,
     delegation: super::delegation::Delegation,
     nested_explore_steps: u32,
+    pub(super) reserve_final_step: bool,
     pub(super) explore_budget: Option<Arc<super::delegation::ExploreBudget>>,
 }
 
@@ -890,6 +891,15 @@ impl AgentRunner {
     /// the local prompt fallback. Only an explicit title model uses the network.
     pub fn with_one_shot_titles(mut self) -> Self {
         self.one_shot_titles = true;
+        self
+    }
+
+    /// Reserve the last available model response for a textual report.
+    /// This includes worker turns and never increases the provider-call budget.
+    /// An ignored instruction results in paired tool errors, not execution.
+    /// Library callers keep the original literal tool budget unless opted in.
+    pub fn with_reserved_final_step(mut self) -> Self {
+        self.reserve_final_step = true;
         self
     }
 
@@ -1124,6 +1134,7 @@ impl AgentRunner {
             active_children,
             delegation,
             nested_explore_steps: 0,
+            reserve_final_step: false,
             explore_budget: None,
         }
     }
@@ -1482,6 +1493,7 @@ impl AgentRunner {
             session_id,
             config.workspace_root.clone(),
             self.steer.clone(),
+            self.reserve_final_step,
             if self.mode() == AgentMode::Build {
                 self.nested_explore_steps
             } else {
@@ -1653,11 +1665,16 @@ impl AgentRunner {
             let step_number = steps;
             let assistant_id = Uuid::new_v4();
             let mut request = build_completion_request(config, &tool_definitions, &history);
+            let report_only = self.reserve_final_step && step_number == max_steps;
             if step_number == max_steps && !tool_definitions.is_empty() {
-                // The last call is still allowed to finish work, but there
-                // cannot be another model response to explain a tool result.
-                // Keep this turn-local hint out of stored history.
-                request.system_prompt.insert_str(0, "This is the last model response available for this turn. Summarize completed work, verification, and anything still unresolved. If you call another tool, you will not receive its result until a later turn.\n\n");
+                // Keep prior tool schemas available for replaying tool results.
+                // The prompt is turn-local, and project instructions stay last.
+                let instruction = if report_only {
+                    "This is the last model response available for this turn. Tools are disabled. Reply in text with completed work, verification, unresolved issues, and next steps. Do not claim unverified results.\n\n"
+                } else {
+                    "This is the last model response available for this turn. Summarize completed work, verification, and anything still unresolved. If you call another tool, you will not receive its result until a later turn.\n\n"
+                };
+                request.system_prompt.insert_str(0, instruction);
             }
             let directory = super::cwd::StepDirectory::resolve(
                 &self.directory,
@@ -1934,11 +1951,17 @@ impl AgentRunner {
                     // A complete JSON argument is still unsafe when the
                     // provider cut the response short. Pair all calls before
                     // considering continuation, cancellation or refusal.
-                    if let Some(result) = finish.skipped_tools(session_id, &calls) {
+                    if let Some(result) = finish.skipped_tools(session_id, &calls, report_only) {
                         if let Err(error) = config.store.save_message(&result) {
                             return Err(self.abort_turn(steps, error));
                         }
                         history.push(result);
+                        // The next boundary handles cancellation or MaxSteps.
+                        // Do not enter dispatch, prepare another summary or
+                        // publish a tool start for a call that cannot run.
+                        if report_only && finish == Finish::Complete {
+                            continue;
+                        }
                     }
                     let fragment = if finish == Finish::Length && calls.is_empty() {
                         last_assistant.as_ref().and_then(message_text)

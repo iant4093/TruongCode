@@ -1694,6 +1694,7 @@ impl Runtime {
         )
         .with_primary_effort(reasoning_effort)
         .with_subagent_depth(depth)
+        .with_reserved_final_step()
         .with_working_directory(Arc::new(move |id, root, launch| {
             cd::current(&cwd_repository, id, root, launch)
         }))
@@ -2097,11 +2098,11 @@ impl Runtime {
             .with_compaction_threshold(self.loaded.config.compaction_threshold)
             .with_auto_compaction(self.loaded.config.auto_compaction);
         let repository = self.repository.clone();
-        Ok(
-            AgentRunner::new(config).with_working_directory(Arc::new(move |id, root, launch| {
+        Ok(AgentRunner::new(config)
+            .with_reserved_final_step()
+            .with_working_directory(Arc::new(move |id, root, launch| {
                 cd::current(&repository, id, root, launch)
-            })),
-        )
+            })))
     }
 
     /// T91: effective model id and mode of a `subtask: true` command child for

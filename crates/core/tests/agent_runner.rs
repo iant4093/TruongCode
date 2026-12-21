@@ -5007,3 +5007,84 @@ async fn scheduled_provider_retries_are_scoped_progress_and_never_chat_history()
     assert_eq!(h.requests().len(), 1);
     assert!(errors(h.events()).is_empty());
 }
+
+#[tokio::test]
+async fn reserved_final_step_pairs_the_whole_tool_batch_without_side_effects_or_more_requests() {
+    let (read, calls) = mock_read_tool("read_a", "alpha");
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("ran", "read_a"),
+                call_args("ran", r#"{"path":"a"}"#),
+                done(),
+            ]),
+            Script::ok(vec![
+                text("I inspected a."),
+                call_start("blocked", "read_a"),
+                call_args("blocked", r#"{"path":"b"}"#),
+                call_start("extra", "other"),
+                call_args("extra", "{}"),
+                usage(123, 10),
+                done(),
+            ]),
+            Script::ok(vec![text("must not run"), done()]),
+        ])
+        .with_tools(vec![read])
+        .with_max_steps(2),
+    );
+    h.runner = h.runner.with_reserved_final_step();
+    let out = h.run("keep reading").await.unwrap();
+    assert_eq!(out.reason, TurnStopReason::MaxSteps);
+    assert_eq!(out.steps, 2);
+    assert_eq!(out.final_text.as_deref(), Some("I inspected a."));
+    assert_eq!(h.requests().len(), 2);
+    assert_eq!(h.provider.remaining_scripts(), 1);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert!(!h.requests()[0].system_prompt.contains("Tools are disabled"));
+    assert!(h.requests()[1].system_prompt.contains("Tools are disabled"));
+    let messages = h.messages();
+    assert_tool_calls_paired(&messages);
+    assert_eq!(messages.last().unwrap().role, Role::Tool);
+    let parts = &messages.last().unwrap().parts;
+    assert_eq!(parts.len(), 2);
+    for (part, id) in parts.iter().zip(["blocked", "extra"]) {
+        assert!(
+            matches!(part, MessagePart::ToolResult {call_id,output,is_error:true,..}
+            if call_id == id && output.contains("reserved for the final response"))
+        );
+    }
+    assert!(h
+        .events()
+        .iter()
+        .any(|e| matches!(e, AgentEvent::StepFinished {step:2,usage,..}
+        if usage.input_tokens == 123 && usage.output_tokens == 10)));
+    assert!(!h.events().iter().any(|e| matches!(e,
+        AgentEvent::ToolCallStarted {call_id,..} | AgentEvent::ToolCallCompleted {call_id,..} if call_id != "ran")));
+    assert_single_turn_finished(h.events(), 2, TurnStopReason::MaxSteps);
+}
+
+#[tokio::test]
+async fn reserved_final_step_accepts_a_real_answer_keeps_history_clean_and_respects_zero() {
+    for budget in [0, 1] {
+        let (read, calls) = mock_read_tool("read_a", "alpha");
+        let mut h = harness(
+            Options::new(vec![Script::ok(vec![text("Ready."), done()])])
+                .with_tools(vec![read])
+                .with_max_steps(budget),
+        );
+        h.runner = h.runner.with_reserved_final_step();
+        let out = h.run("report").await.unwrap();
+        assert_eq!(h.requests().len(), budget);
+        assert!(calls.lock().unwrap().is_empty());
+        if budget == 0 {
+            assert_eq!(out.reason, TurnStopReason::MaxSteps);
+        } else {
+            assert_eq!(out.reason, TurnStopReason::Completed);
+            assert_eq!(out.final_text.as_deref(), Some("Ready."));
+            assert!(h.requests()[0].system_prompt.contains("Tools are disabled"));
+        }
+        assert!(!serde_json::to_string(&h.messages())
+            .unwrap()
+            .contains("Tools are disabled"));
+    }
+}

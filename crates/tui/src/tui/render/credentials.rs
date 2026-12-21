@@ -165,7 +165,14 @@ fn content(
                         quiet,
                     );
                 }
-                add("↑ ↓ Browse    M Open in model picker    Esc Done", accent);
+                add(
+                    if form.return_to_models.is_some() {
+                        "↑ ↓ Browse    M Open in model picker    Esc Previous models"
+                    } else {
+                        "↑ ↓ Browse    M Open in model picker    Esc Done"
+                    },
+                    accent,
+                );
             }
         }
         return lines;
@@ -242,7 +249,11 @@ fn content(
                 );
             } else {
                 add(
-                    "↑ ↓ Select    Enter Add or replace key    P Profiles    Esc Cancel",
+                    if form.return_to_models.is_some() {
+                        "↑ ↓ Select    Enter Add or replace key    P Profiles    Esc Models"
+                    } else {
+                        "↑ ↓ Select    Enter Add or replace key    P Profiles    Esc Cancel"
+                    },
                     quiet,
                 );
             }
@@ -340,6 +351,8 @@ fn content(
     add(
         if startup.is_some() {
             "Enter Save and start    Esc Cancel"
+        } else if form.return_to_models.is_some() && form.entering_value {
+            "Enter Save locally    Esc Discard and return to models"
         } else if form.entering_value {
             "Enter Save locally    Esc Cancel"
         } else {

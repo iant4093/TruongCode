@@ -3521,13 +3521,31 @@ impl AppRuntime {
         query: &str,
         limit: Option<u32>,
     ) -> Result<Vec<crate::session_search::SessionSearchHit>, String> {
+        self.search_sessions_scoped(query, limit, None).await
+    }
+
+    /// Project filters are exact registered keys. Apply the filter before
+    /// transcript scans, ranking and limits. Only stored paths ever reach
+    /// Home's visibility check, never the caller's path as a file argument.
+    pub(crate) async fn search_sessions_scoped(
+        &self,
+        query: &str,
+        limit: Option<u32>,
+        workspace: Option<&str>,
+    ) -> Result<Vec<crate::session_search::SessionSearchHit>, String> {
         let runtime = self.require_runtime().await?;
-        let sessions = runtime
+        let mut sessions = runtime
             .repository
             .list_sessions()
             .map_err(|error| format!("failed to list sessions: {error}"))?;
+        if let Some(path) = workspace {
+            sessions.retain(|session| session.workspace_path == path);
+        }
         let projects = projects_from_sessions(&sessions, &runtime.workspace_key);
         let visible: BTreeSet<String> = projects.into_iter().map(|project| project.path).collect();
+        if workspace.is_some_and(|path| !visible.contains(path)) {
+            return Err("This project is no longer available.".to_owned());
+        }
         let candidates: Vec<SessionRecord> = sessions
             .into_iter()
             .filter(|session| visible.contains(&session.workspace_path))

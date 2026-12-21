@@ -898,6 +898,7 @@ interface AppState {
   searchFocusSignal: number;
   /** Initial query handed to the Search sessions view (from Home's field). */
   searchInitialQuery: string;
+  searchInitialWorkspace: string;
   /** Cross-workspace Home overview (projects + recent top-level sessions). */
   overview: HomeOverview | null;
   overviewLoading: boolean;
@@ -1178,6 +1179,7 @@ const TAB_MENU_ICONS: Record<string, ContextMenuIcon> = {
 };
 const PROJECT_MENU_ICONS: Record<string, ContextMenuIcon> = {
   'project-open': FolderOpen,
+  'project-search': Search,
   'project-switch': ChevronsUpDown,
   'project-copy-path': Copy,
   'project-reveal': FolderOpen,
@@ -1552,6 +1554,7 @@ function initialAppState(): AppState {
     focusSignal: 0,
     searchFocusSignal: 0,
     searchInitialQuery: '',
+    searchInitialWorkspace: '',
     overview: null,
     overviewLoading: false,
     overviewError: null,
@@ -9100,7 +9103,7 @@ export function App() {
     void refreshHomeOverview(true);
   }
 
-  function handleOpenSearch(query: string = '') {
+  function handleOpenSearch(query = '', workspace = '') {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
       return;
@@ -9111,6 +9114,7 @@ export function App() {
       projectMenuAnchor: null,
       sessionMenu: null,
       searchInitialQuery: query,
+      searchInitialWorkspace: workspace,
       searchFocusSignal: s.searchFocusSignal + 1,
     }));
     void refreshHomeOverview(true);
@@ -10401,6 +10405,7 @@ export function App() {
     project: { name: string; path: string },
     anchor: HTMLElement,
     point?: ContextMenuPoint,
+    query?: string,
   ) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
@@ -10411,16 +10416,28 @@ export function App() {
       !cur.resyncing &&
       !cur.workspaceBusy &&
       !isUpdateInFlight(cur.update.phase);
+    const canSearchProject = (s: AppState) => query !== undefined && s.view === 'home' &&
+      s.composerOwner === cur.composerOwner && s.board.workspacePath === cur.board.workspacePath &&
+      anchor.isConnected && !s.tabSectionDialog && !sectionActionBlocked(s) &&
+      s.overview?.workspace_path === s.board.workspacePath &&
+      s.overview.projects.some((entry) => entry.path === project.path);
+    const offerSearch = canSearchProject(cur);
     const specs = projectMenuSections({
       path: project.path,
       isCurrent,
       canOpen,
+      offerSearch,
       revealLabel: REVEAL_LABEL,
     });
     const sections = toContextSections(specs, PROJECT_MENU_ICONS, {
       'project-open': {
         onSelect: () => {
           handleSelectProject(project.path);
+        },
+      },
+      'project-search': {
+        onSelect: () => {
+          if (canSearchProject(ref.current)) handleOpenSearch(query, project.path);
         },
       },
       'project-copy-path': {
@@ -10449,7 +10466,7 @@ export function App() {
       menuId: 'project-context-menu',
       testId: 'context-menu-project',
       width: 220,
-      estimatedHeight: 112,
+      estimatedHeight: offerSearch ? 144 : 112,
       anchor,
       fallbackFocus: composerFallback(),
       header: { title: project.name, meta: project.path },
@@ -16983,6 +17000,8 @@ export function App() {
   const searchView = (
     <SearchView
       sessions={visibleOverview?.sessions ?? NO_SESSIONS}
+      projects={visibleOverview?.workspace_path === board.workspacePath ? visibleOverview.projects : undefined}
+      initialWorkspace={state.searchInitialWorkspace}
       loading={state.overviewLoading}
       error={state.overviewError}
       initialQuery={state.searchInitialQuery}

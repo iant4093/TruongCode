@@ -590,6 +590,8 @@ export function linkMenuSections(options: LinkMenuOptions): MenuSectionSpec[] {
 
 export interface ProjectMenuOptions {
   path: string;
+  /** Search is available on a registered Home project row. */
+  offerSearch?: boolean;
   isCurrent: boolean;
   canOpen: boolean;
   /** Platform wording for the T32 reveal action (`Reveal in Finder`, …). */
@@ -612,6 +614,12 @@ export function projectMenuSections(options: ProjectMenuOptions): MenuSectionSpe
         description: options.isCurrent ? 'Open the current project' : 'Switch to this project',
         enabled: options.canOpen && path.length > 0,
       },
+      ...(options.offerSearch ? [{
+        id: 'project-search',
+        label: 'Search sessions here',
+        description: 'Search this project without switching workspaces',
+        enabled: options.canOpen && path.length > 0,
+      }] : []),
       {
         id: 'project-copy-path',
         label: 'Copy path',

@@ -14,6 +14,7 @@ import {
   matchCountLabel,
   normalizeSearchQuery,
   searchCharCount,
+  searchProjectOptions,
   searchQueryState,
   sessionCountLabel,
   sourceLabel,
@@ -45,6 +46,17 @@ function hit(overrides: Partial<SessionSearchHit> = {}): SessionSearchHit {
 function snippet(overrides: Partial<SessionSearchSnippet> = {}): SessionSearchSnippet {
   return { source: 'message', text: 'the composer toolbar', highlights: [], ...overrides };
 }
+
+describe('project options', () => {
+  it('preserves exact project keys and distinguishes matching names and reserved labels', () => {
+    const paths = ['C:/team/app', 'D:/team/app', '/work/demo', '/work/Demo', '/All projects'];
+    const options = searchProjectOptions([...paths, paths[0]!, ''].map((path) => ({
+      path, name: path.split('/').at(-1)!, updated_at: NOW, session_count: 1,
+    })));
+    expect([...options.keys()]).toEqual(paths);
+    expect([...options.values()]).toEqual(['C:/team/app', 'D:/team/app', 'demo', 'Demo', '/All projects']);
+  });
+});
 
 describe('searchQueryState / min-length rules', () => {
   it('keeps an empty or whitespace-only query on the recents list', () => {

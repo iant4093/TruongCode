@@ -613,6 +613,18 @@ describe('link menu + open allowlist', () => {
 });
 
 describe('project + generic menus', () => {
+  it('adds an optional Home search while preserving project actions and opening restrictions', () => {
+    const options = { path: 'D:/Other/App', isCurrent: false, canOpen: true, offerSearch: true };
+    const sections = projectMenuSections(options);
+    expect(ids(sections)).toEqual(['project-open', 'project-search', 'project-copy-path', 'project-reveal']);
+    expect(item(sections, 'project-search')?.enabled).toBe(true);
+    expect(item(sections, 'project-reveal')?.enabled).toBe(false);
+    expect(item(sections, 'project-copy-path')?.enabled).toBe(true);
+    for (const change of [{ canOpen: false }, { path: '' }]) {
+      expect(item(projectMenuSections({ ...options, ...change }), 'project-search')?.enabled).toBe(false);
+    }
+  });
+
   it('offers Open project, Copy path and T32 Reveal for project rows', () => {
     const sections = projectMenuSections({ path: '/work/app', isCurrent: false, canOpen: true });
     expect(ids(sections)).toEqual(['project-open', 'project-copy-path', 'project-reveal']);

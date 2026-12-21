@@ -170,6 +170,8 @@ pub enum Effect {
         session: Uuid,
         command: super::credentials::Command,
     },
+    /// Resolve a one-use model-picker request against the trusted catalog.
+    ConnectModel(Uuid),
     /// The typed value stays in its form until the host verifies this ticket.
     SaveCredentials(Uuid),
     /// Inspect only the global server definitions already loaded by this runtime.

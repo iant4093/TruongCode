@@ -748,3 +748,32 @@ fn mini_pty_activity_switching_keeps_both_panels_and_permissions_private() {
         assert!(!public.contains(private));
     }
 }
+
+#[test]
+fn mini_pty_model_connect_keeps_search_and_masked_entry_off_scrollback() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"\x18m");
+    term.wait(ENTER);
+    term.wait("switch model");
+    term.wait("Ctrl+A");
+    term.send(b"\x1b[200~FIXT\x1b[201~");
+    term.wait("FIXT");
+    term.send(b"\x01");
+    term.wait("destination");
+    term.send(b"\r");
+    term.wait("masked");
+    term.send(b"\x1b[200~never-echo-model-credential\x1b[201~");
+    term.wait("••••");
+    term.send(b"\x1b");
+    term.wait("FIXT");
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert!(!String::from_utf8_lossy(&term.bytes).contains("never-echo-model-credential"));
+    for private in ["FIXT", "switch model", "destination", "masked", "••••"] {
+        assert!(!public.contains(private));
+    }
+    assert!(!root.path().join("data/opencode-rs/auth.toml").exists());
+}

@@ -7387,3 +7387,52 @@ mod nested_explore {
         .expect("worker retained a reference to its parent");
     }
 }
+
+#[tokio::test]
+async fn reserved_final_step_uses_the_child_budget_independently_of_the_parent() {
+    let probe = ProbeTool::new("probe");
+    let worker = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        call_start("past-limit", "probe"),
+        call_args("past-limit", r#"{"query":"answer"}"#),
+        done(),
+    ])]));
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("delegate", "subagent"),
+                call_args("delegate", r#"{"prompt":"inspect"}"#),
+                done(),
+            ]),
+            Script::ok(vec![text("I could not verify it."), done()]),
+        ])
+        .with_tools(vec![probe.tool()])
+        .with_max_steps(3)
+        .with_subagent(
+            SubagentConfig::new(worker.clone(), cheap_model()).with_max_steps_per_turn(1),
+        ),
+    );
+    h.runner = h.runner.with_reserved_final_step();
+    let out = h.run("investigate").await.unwrap();
+    assert_eq!(out.reason, TurnStopReason::Completed);
+    assert!(probe.calls().is_empty());
+    assert_eq!(worker.requests().len(), 1);
+    assert!(worker.requests()[0]
+        .system_prompt
+        .contains("Tools are disabled"));
+    assert_eq!(h.requests().len(), 2);
+    assert!(h
+        .requests()
+        .iter()
+        .all(|r| !r.system_prompt.contains("Tools are disabled")));
+    let created = h.store.created_sessions();
+    assert_eq!(created.len(), 1);
+    let results = collect_tool_results(&h.messages(created[0].id));
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].call_id, "past-limit");
+    assert!(
+        results[0].is_error
+            && results[0]
+                .output
+                .contains("reserved for the final response")
+    );
+}

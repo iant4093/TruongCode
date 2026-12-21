@@ -17111,6 +17111,105 @@ async fn search_sessions_covers_titles_and_transcripts_across_visible_workspaces
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_search_scopes_before_limits_without_opening_the_target_project() {
+    use opencode_storage::repository::{NewSession, SqliteRepository};
+
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let here = runtime.bootstrap().await.expect("bootstrap").workspace_path;
+    let repository = SqliteRepository::open(
+        fixture
+            .paths
+            .data_dir
+            .join(opencode_tui::runtime::DB_FILENAME),
+    )
+    .expect("repo");
+    let target = fixture.add_workspace("another project");
+    let key = opencode_core::normalize_path(
+        &opencode_tui::runtime::canonicalize_workspace(&target).expect("canonicalize target"),
+    );
+    std::fs::write(target.join("opencode.toml"), "invalid = [").expect("invalid project config");
+    let older = repository
+        .create_session(&NewSession::new(key.as_str(), TEST_MODEL).with_title("Older notes"))
+        .expect("older session");
+    repository
+        .append_message(&Message::new(
+            older.id,
+            Role::User,
+            vec![MessagePart::text("needle in the other project")],
+            1_700_000_000_000,
+        ))
+        .expect("older matching message");
+    repository
+        .create_session(
+            &NewSession::new(key.as_str(), TEST_MODEL)
+                .with_parent_id(older.id)
+                .with_title("Needle in child"),
+        )
+        .expect("excluded child");
+    for _ in 0..51 {
+        repository
+            .create_session(&NewSession::new(here.as_str(), TEST_MODEL).with_title("Needle"))
+            .expect("newer title");
+    }
+    let global = runtime
+        .search_sessions("needle", None)
+        .await
+        .expect("global");
+    assert_eq!(global.len(), 50);
+    assert!(global.iter().all(|hit| hit.session.workspace_path == here));
+    let scoped = runtime
+        .search_sessions_scoped("needle", None, Some(&key))
+        .await
+        .expect("scoped");
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].session.id, older.id);
+    assert_eq!(scoped[0].session.workspace_path, key);
+    assert_eq!(scoped[0].message_matches, 1);
+    assert_eq!(
+        runtime
+            .bootstrap()
+            .await
+            .expect("still local")
+            .workspace_path,
+        here
+    );
+
+    let unavailable = "This project is no longer available.";
+    let unregistered = fixture.add_workspace("not registered");
+    let unknown = opencode_core::normalize_path(
+        &opencode_tui::runtime::canonicalize_workspace(&unregistered).expect("canonicalize other"),
+    );
+    for invalid in [
+        "",
+        ".",
+        " ",
+        &unknown,
+        &format!("{key}/."),
+        &format!("{key}/"),
+    ] {
+        assert_eq!(
+            runtime
+                .search_sessions_scoped("needle", None, Some(invalid))
+                .await
+                .expect_err("exact keys only"),
+            unavailable
+        );
+    }
+    std::fs::remove_dir_all(&target).expect("remove temporary project");
+    assert_eq!(
+        runtime
+            .search_sessions_scoped("needle", None, Some(&key))
+            .await
+            .expect_err("stale key"),
+        unavailable
+    );
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_search_ipc_command_is_registered_and_returns_wire_shape() {
     use opencode_storage::repository::{NewSession, SqliteRepository};
 
@@ -17215,6 +17314,24 @@ async fn session_search_ipc_command_is_registered_and_returns_wire_shape() {
     )
     .expect("limited IPC");
     assert_eq!(matching_sessions.as_array().map(Vec::len), Some(1));
+    for workspace in [Value::Null, json!(key)] {
+        let filtered = invoke_ipc(
+            &webview,
+            "search_sessions",
+            json!({"query": "needle", "limit": 1, "workspace": workspace}),
+        )
+        .expect("optional workspace");
+        assert_eq!(filtered, matching_sessions);
+    }
+    assert_eq!(
+        invoke_ipc(
+            &webview,
+            "search_sessions",
+            json!({"query": "needle", "workspace": "unregistered"}),
+        )
+        .expect_err("invalid workspace"),
+        json!("This project is no longer available.")
+    );
 
     runtime.shutdown().await;
     provider.shutdown().await;

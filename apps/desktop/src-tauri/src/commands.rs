@@ -1337,8 +1337,12 @@ pub async fn search_sessions(
     state: State<'_, Arc<AppRuntime>>,
     query: String,
     limit: Option<u32>,
+    workspace: Option<String>,
 ) -> Result<Vec<SessionSearchHit>, String> {
-    state.inner().search_sessions(&query, limit).await
+    state
+        .inner()
+        .search_sessions_scoped(&query, limit, workspace.as_deref())
+        .await
 }
 
 /// T17 Quick Open: search workspace files (bounded, `.gitignore`-aware).

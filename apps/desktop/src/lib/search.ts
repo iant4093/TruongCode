@@ -2,8 +2,25 @@
 // safe snippet highlight splitting (host-provided UTF-16 offsets), labels, and
 // archived/pinned ordering over ranked hits. No DOM or Tauri access.
 
-import type { SearchHighlight, SearchSource, SessionSearchHit } from '../contract';
+import type { ProjectDto, SearchHighlight, SearchSource, SessionSearchHit } from '../contract';
 import { excludeArchived, excludeHidden, orderPinnedFirst } from './sessionState';
+
+/** Empty value means All projects. Never infer a project from its label,
+ * collapse case, or resolve a path supplied by the search field. */
+export function searchProjectOptions(projects: readonly ProjectDto[]) {
+  const labels = new Map<string, string>();
+  const counts = new Map<string, number>([['All projects', 1], ['Project unavailable', 1]]);
+  for (const { path, name } of projects) {
+    if (!path || labels.has(path)) continue;
+    const label = name.trim() || path;
+    labels.set(path, label);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  for (const [path, label] of labels) {
+    if ((counts.get(label) ?? 0) > 1) labels.set(path, path);
+  }
+  return labels;
+}
 
 /** Shortest trimmed query (Unicode characters) that runs a host search. */
 export const SEARCH_MIN_QUERY_CHARS = 2;

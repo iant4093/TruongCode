@@ -10,9 +10,11 @@ use std::sync::RwLock;
 pub(super) struct Leaf {
     pub(super) budget: Arc<ExploreBudget>,
     pub(super) max_steps: u32,
+    pub(super) reserve_final_step: bool,
 }
 
 struct NestedExplore {
+    reserve_final_step: bool,
     budget: Arc<ExploreBudget>,
     runtime: Arc<SubagentRuntime>,
     active: super::super::threads::ActiveChildren,
@@ -82,6 +84,7 @@ pub(super) fn install(tool: &SubagentTool, child: &mut AgentRunner, budget: Arc<
         child.config.system_prompt = format!("{prompt}{suffix}");
     }
     child.config.tools.push(Arc::new(NestedExplore {
+        reserve_final_step: child.reserve_final_step,
         budget,
         runtime: tool.runtime.clone(),
         active: tool.active_children.clone(),
@@ -146,6 +149,7 @@ impl NestedExplore {
             resolver: None,
             threads: Arc::default(),
             leaf: Some(Leaf {
+                reserve_final_step: self.reserve_final_step,
                 budget: self.budget.clone(),
                 max_steps,
             }),

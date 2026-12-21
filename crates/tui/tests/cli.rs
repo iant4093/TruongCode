@@ -4469,3 +4469,58 @@ async fn forced_terminal_colors_never_reach_run_json_events() {
     assert_eq!(server.request_count(), 1);
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reserved_final_step_rejects_a_real_edit_even_under_yes_and_retains_its_result() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    env.write_workspace_file("AGENTS.md", &format!("{AGENTS_INSTRUCTIONS}\n"));
+    let prior = std::fs::read_to_string(&env.config_path).unwrap();
+    std::fs::write(&env.config_path, format!("max_steps_per_turn = 2\n{prior}")).unwrap();
+    let server = MockCassetteServer::start(one_turn_cassette(&env)).await;
+    env.write_models(server.base_url());
+    let output = env
+        .run_cli(
+            &["run", FIRST_PROMPT, "--yes", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "reserved final step");
+    let events = parse_events(&stdout_of(&output));
+    let session_id = match &events[0] {
+        AgentEvent::SessionCreated { session_id, .. } => *session_id,
+        other => panic!("missing session: {other:?}"),
+    };
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnFinished {
+            steps: 2,
+            reason: TurnStopReason::MaxSteps,
+            ..
+        })
+    ));
+    assert!(events.iter().any(|event| matches!(event, AgentEvent::ToolCallCompleted {name,is_error:false,..} if name == "read")));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::ToolCallStarted {name,..} if name == "edit")));
+    assert_eq!(env.read_workspace_file("greeting.txt"), ORIGINAL_GREETING);
+    let db = SqliteRepository::open(env.db_path()).unwrap();
+    assert!(db.list_snapshots(session_id).unwrap().is_empty());
+    let messages = db.load_messages(session_id).unwrap();
+    assert!(messages
+        .last()
+        .unwrap()
+        .parts
+        .iter()
+        .any(|part| matches!(part,
+        MessagePart::ToolResult { name, output, is_error:true, .. }
+        if name == "edit" && output.contains("reserved for the final response"))));
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    let body = requests[1].json();
+    let prompt = body["system"][0]["text"].as_str().unwrap();
+    assert!(prompt.contains("Tools are disabled") && prompt.ends_with(AGENTS_INSTRUCTIONS));
+    server.shutdown().await;
+}

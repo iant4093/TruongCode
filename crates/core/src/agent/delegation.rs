@@ -112,6 +112,7 @@ impl ExploreBudget {
 }
 
 pub(super) struct Turn {
+    pub(super) reserve_final_step: bool,
     pub(super) nested: Option<Arc<ExploreBudget>>,
     pub(super) parent: Uuid,
     pub(super) workspace: PathBuf,
@@ -155,7 +156,7 @@ impl Delegation {
         workspace: PathBuf,
         steer: Arc<SteerChannel>,
     ) -> Guard {
-        self.begin_with_depth(parent, workspace, steer, 0)
+        self.begin_with_depth(parent, workspace, steer, false, 0)
     }
 
     /// Called under AgentRunner's turn_lock. The guard drops before that
@@ -165,9 +166,11 @@ impl Delegation {
         parent: Uuid,
         workspace: PathBuf,
         steer: Arc<SteerChannel>,
+        reserve_final_step: bool,
         explore_steps: u32,
     ) -> Guard {
         *self.lock() = Some(Turn {
+            reserve_final_step,
             nested: (explore_steps > 0).then(|| Arc::new(ExploreBudget::new(explore_steps))),
             parent,
             workspace,

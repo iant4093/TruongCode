@@ -1090,6 +1090,7 @@ impl Host {
             // uncommon future off every keypress and tab's stack on Windows.
             Effect::EditorLines(id) => self.review_editor_selection(id),
             Effect::OpenCredentials { session, command } => self.open_credentials(session, command),
+            Effect::ConnectModel(ticket) => self.connect_model(ticket),
             Effect::SaveCredentials(ticket) => self.save_credentials(ticket),
             Effect::OpenMcp { session, query } => self.show_mcp(session, query),
             Effect::ToggleMcp(ticket) => self.toggle_mcp(ticket),
@@ -7840,7 +7841,7 @@ mod tests {
         let provider = MockAnthropic::start().await;
         let fixture = TuiFixture::new(&provider.base_url);
         fixture.write_global_config(
-            "max_steps_per_turn = 4\n[permissions]\nread = \"allow\"\nedit = \"allow\"\n",
+            "max_steps_per_turn = 5\n[permissions]\nread = \"allow\"\nedit = \"allow\"\n",
         );
         fixture.write_workspace_file("project/nested/notes.txt", "original\n");
         fixture.write_command(
@@ -7875,6 +7876,13 @@ mod tests {
             "edit",
             &json!({"path":"notes.txt","old_string":"original","new_string":"changed"}),
         ));
+        // The earlier edit must remain undoable even if the worker tries
+        // another mutation on its reserved final response step.
+        provider.queue(tool_use_sse(
+            "worker-over-budget",
+            "edit",
+            &json!({"path":"notes.txt","old_string":"changed","new_string":"over-budget"}),
+        ));
         submit_draft(&mut host, "/worker modify").await;
         let child = next_subtask(&mut host).await;
         let repo = &host.runtime.repository;
@@ -7903,6 +7911,16 @@ mod tests {
             fixture.read_workspace_file("project/nested/notes.txt"),
             "changed\n"
         );
+        assert_eq!(provider.turn_requests().len(), 3 + 5);
+        assert!(repo
+            .load_messages(child)
+            .unwrap()
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|part| matches!(
+                part, MessagePart::ToolResult { call_id, output, is_error: true, .. }
+                    if call_id == "worker-over-budget" && output.contains("reserved for the final response")
+            )));
         let history = repo.load_messages(parent).unwrap();
         let snapshots = repo.list_snapshots(parent).unwrap();
         assert_eq!(snapshots.len(), 1);

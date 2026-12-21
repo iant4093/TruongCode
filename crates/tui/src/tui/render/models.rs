@@ -5,6 +5,10 @@ use super::{
     Frame, Line, Modifier, Paragraph, Rect, Span, Style, Text, Theme,
 };
 
+pub(super) fn fits(area: Rect) -> bool {
+    area.width >= 12 && area.height >= 6
+}
+
 pub(super) fn render_picker(
     frame: &mut Frame,
     area: Rect,
@@ -12,7 +16,7 @@ pub(super) fn render_picker(
     selected: usize,
     theme: &Theme,
 ) {
-    if area.width < 12 || area.height < 6 {
+    if !fits(area) {
         return;
     }
     let models = state.model_picker_rows();
@@ -107,14 +111,16 @@ pub(super) fn render_picker(
     });
     let (action, color) = if let Some(warning) = hint {
         (warning, theme.warning)
+    } else if focused.is_none() {
+        ("Edit the filter to find a model", theme.secondary)
     } else if focused.is_some_and(|model| state.favorites.position(model).is_some()) {
         (
-            "Ctrl+F removes favorite · Ctrl+X . / , cycles favorites",
+            "Ctrl+A Connect · Ctrl+F Remove favorite · Ctrl+X . / , Cycle favorites",
             theme.secondary,
         )
     } else {
         (
-            "Ctrl+F adds favorite · Ctrl+X . / , cycles favorites",
+            "Ctrl+A Connect · Ctrl+F Add favorite · Ctrl+X . / , Cycle favorites",
             theme.secondary,
         )
     };

@@ -89,7 +89,7 @@ export function HomeView({
   /** T27: open the session actions menu at the right-click pointer. */
   onOpenSessionMenu?: (session: HomeSession, anchor: HTMLElement, point: ContextMenuPoint) => void;
   /** T27: open the project row context menu at the right-click pointer. */
-  onProjectMenu?: (project: HomeProject, anchor: HTMLElement, point: ContextMenuPoint) => void;
+  onProjectMenu?: (project: HomeProject, anchor: HTMLElement, point: ContextMenuPoint, query: string) => void;
 }) {
   const [query, setQuery] = useState('');
   const [now] = useState(() => Date.now());
@@ -188,6 +188,7 @@ export function HomeView({
                                     { name: project.name, path: project.path },
                                     event.currentTarget,
                                     { x: event.clientX, y: event.clientY },
+                                    query,
                                   );
                                 }
                               : undefined
@@ -204,6 +205,7 @@ export function HomeView({
                                 { name: project.name, path: project.path },
                                 event.currentTarget,
                                 pointFromElement(event.currentTarget),
+                                query,
                               );
                             }
                           }}

@@ -2,6 +2,8 @@ use super::*;
 use crate::tui::credentials::{Command, Form, Page, Target};
 use crossterm::event::KeyEventKind;
 
+mod model_connection;
+
 const VALUE: &str = "in-memory-only_95!∆";
 const KEY: &str = "synthetic-api-key_97x";
 

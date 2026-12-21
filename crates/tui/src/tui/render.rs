@@ -105,6 +105,8 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
             && state.pending_secret.is_none()
             && settings::fits(frame.area(), menu, state.view);
     }
+    state.model_menu.visible =
+        matches!(state.overlay, Overlay::Model { .. }) && state.tab_idle() && models::fits(area);
     if matches!(state.overlay, Overlay::Credentials(_)) {
         let owner = state.credential_owner();
         if let Overlay::Credentials(form) = &mut state.overlay {
@@ -1561,6 +1563,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         Overlay::Model { .. } => {
             add_key_hint(&mut spans, "↑ ↓", "choose", theme);
             add_key_hint(&mut spans, "Ctrl+F", "favorite", theme);
+            add_key_hint(&mut spans, "Ctrl+A", "connect", theme);
             add_key_hint(&mut spans, "Enter", "switch", theme);
             add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);

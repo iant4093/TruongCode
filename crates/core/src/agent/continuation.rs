@@ -50,8 +50,16 @@ impl Finish {
         }
     }
 
-    pub(super) fn skipped_tools(self, session: Uuid, calls: &[ParsedCall]) -> Option<Message> {
+    pub(super) fn skipped_tools(
+        self,
+        session: Uuid,
+        calls: &[ParsedCall],
+        report_only: bool,
+    ) -> Option<Message> {
         let why = match self {
+            Self::Complete if report_only => {
+                "Tool not executed. The last step was reserved for the final response."
+            }
             Self::Complete => return None,
             Self::Length => "Tool not executed. The provider reached its output token limit.",
             Self::Refused => "Tool not executed. The provider filtered or refused the response.",

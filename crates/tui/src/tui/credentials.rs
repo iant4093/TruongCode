@@ -102,6 +102,7 @@ pub struct Form {
     pub(super) visible: bool,
     pub(super) error: Option<&'static str>,
     pub(super) ticket: Option<Uuid>,
+    pub(super) return_to_models: Option<Uuid>,
     value: Zeroizing<String>,
 }
 
@@ -125,6 +126,7 @@ impl Form {
             visible: false,
             error: None,
             ticket: None,
+            return_to_models: None,
             value: Zeroizing::new(String::with_capacity(MAX_ENV_SECRET_VALUE_BYTES)),
         }
     }
@@ -323,7 +325,8 @@ impl AppState {
     pub(super) fn credential_owner(&self) -> bool {
         matches!(&self.overlay, Overlay::Credentials(form)
             if self.tab_idle() && self.worker_parent.is_none() && !self.followups.running(form.session)
-            && self.session_id == Some(form.session) && self.workspace_root == form.workspace)
+            && self.session_id == Some(form.session) && self.workspace_root == form.workspace
+            && form.return_to_models.is_none_or(|ticket| self.model_connection(ticket).is_some()))
     }
 
     pub(super) fn credential_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -340,8 +343,15 @@ impl AppState {
             return action;
         }
         if key.code == KeyCode::Esc {
+            let Overlay::Credentials(form) = &self.overlay else {
+                return vec![];
+            };
+            let resume = form.return_to_models;
             self.close_overlay();
             self.suppress_repeat = true;
+            if let Some(ticket) = resume {
+                self.resume_models(ticket, None);
+            }
         } else if let Overlay::Credentials(form) = &mut self.overlay {
             return form.key(key);
         }
