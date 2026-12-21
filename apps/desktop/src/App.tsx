@@ -66,6 +66,7 @@ import {
   forkSessionFromMessage,
   getAppVersion,
   getComposerMenu,
+  listMcpPrompts,
   closedChatOwners,
   openChatWindow,
   reopenChatWindow,
@@ -466,6 +467,7 @@ import {
   type Place,
 } from './lib/navigationHistory';
 import { paletteCommands, type PaletteCommandId, type PaletteMode } from './lib/palette';
+import type { PaletteInventory } from './lib/paletteProject';
 import { closedSearchRows, sameClosedHit, type ClosedHit, type ClosedSearch } from './lib/closedTabs';
 import {
   CLOSED_TAB_AGE, availableClosedTabs, checkingClosedTabs, closedOwner, closedWorkspaceId, closedWorkspacePaths, loadClosedTabs,
@@ -655,6 +657,7 @@ import {
   type AttachmentRead, type RejectedDraft,
 } from './lib/sendRecovery';
 import { reviewMedia, stagedMedia } from './lib/inputMedia';
+import { mcpCatalogRefresh } from './lib/mcpCatalog';
 import type { DirectSubmit, QueueIntent } from './lib/composerKeys';
 import {
   defaultSessionExportPath,
@@ -3483,6 +3486,44 @@ export function App() {
   // the runtime is unavailable) the composer keeps its local built-in commands.
   const composerMenuAtRef = useRef(0);
   const composerMenuSequence = useRef(0);
+  // Both the full menu and the cached prompts query deliver this one field.
+  // Keep the most recent successful read even if the older request finishes last.
+  const promptReads = useRef({ requested: 0, delivered: 0 });
+  const catalogRefresh = useRef<ReturnType<typeof mcpCatalogRefresh> | null>(null);
+  useLayoutEffect(() => {
+    const owner = state.composerOwner;
+    let disposed = false;
+    const current = () => !disposed && owner === ref.current.composerOwner &&
+      ref.current.phase === 'ready' && !ref.current.setupReconfigure;
+    const refresh = mcpCatalogRefresh(async () => {
+      if (!current()) return;
+      const { board, composerMenu } = ref.current;
+      if (!composerMenu) return refreshComposerMenu(true);
+      const ticket = ++promptReads.current.requested;
+      try {
+        const prompts = await listMcpPrompts(board.workspacePath);
+        if (!current() || board.workspacePath !== ref.current.board.workspacePath ||
+            !ref.current.composerMenu || ticket < promptReads.current.delivered) return;
+        promptReads.current.delivered = ticket;
+        update((s) => s.composerMenu ? {
+          ...s, composerMenu: { ...s.composerMenu, mcp_prompts: prompts },
+        } : s);
+      } catch {
+        // Keep the last menu. The next change or an explicit open retries.
+      }
+    }, async () => {
+      if (current() && (ref.current.view === 'settings' || ref.current.mcpPickerOpen)) {
+        await refreshSettingsOverview();
+      }
+    });
+    catalogRefresh.current = refresh;
+    return () => {
+      disposed = true;
+      catalogRefresh.current = null;
+      refresh.dispose();
+    };
+  }, [state.composerOwner]);
+  useLayoutEffect(() => () => { composerMenuSequence.current += 1; }, []);
   // T57: one MCP `prompts/get` at a time; a double Enter while the prompt is
   // being fetched must never fall through and send the raw `/server:prompt`
   // text or duplicate the turn.
@@ -3493,13 +3534,19 @@ export function App() {
     if (!force && now - composerMenuAtRef.current < 1500) return;
     composerMenuAtRef.current = now;
     const sequence = ++composerMenuSequence.current;
+    const ticket = ++promptReads.current.requested;
     const owner = ref.current.composerOwner;
     const workspace = ref.current.board.workspacePath;
     try {
       const menu = await getComposerMenu();
       if (sequence !== composerMenuSequence.current || owner !== ref.current.composerOwner) return;
-      update((s) => (s.phase === 'ready' && s.board.workspacePath === workspace
-        ? { ...s, composerMenu: menu } : s));
+      if (ref.current.phase !== 'ready' || ref.current.board.workspacePath !== workspace) return;
+      const keepPrompts = ticket < promptReads.current.delivered;
+      if (!keepPrompts) promptReads.current.delivered = ticket;
+      update((s) => ({
+        ...s, composerMenu: keepPrompts && s.composerMenu
+          ? { ...menu, mcp_prompts: s.composerMenu.mcp_prompts } : menu,
+      }));
     } catch {
       // Keep the previous menu (or the frontend fallback commands).
     }
@@ -5051,6 +5098,9 @@ export function App() {
 
   function handleMcpAuthEvent(event: McpAuthChangedEvent): void {
     applyMcpAuthRow(event.server, event.auth, event.auth_message);
+    if (event.auth === 'authorized' || event.auth === 'error') {
+      catalogRefresh.current?.reconnected();
+    }
     if (event.auth === 'authorized') {
       pushToast('success', `Signed in to ${event.server}.`);
       // The host reconnected the runtime before emitting, so the refresh picks
@@ -5065,16 +5115,8 @@ export function App() {
   }
 
   // --- T87: live MCP catalog changes ----------------------------------------
-  // A connected server's notifications/tools|prompts|resources/list_changed or
-  // resources/updated was applied by the host. Refresh the composer menu so new
-  // /server:prompt commands appear, and the Settings overview (MCP counts) when
-  // Settings is open. Quiet: no toast, no runtime restart, and running turns
-  // are untouched (the next turn reads the refreshed catalogs).
-  function handleMcpCatalogEvent(_event: McpCatalogChangedEvent): void {
-    void refreshComposerMenu(true);
-    if (ref.current.view === 'settings') {
-      void refreshSettingsOverview();
-    }
+  function handleMcpCatalogEvent(event: McpCatalogChangedEvent): void {
+    catalogRefresh.current?.changed(event.change);
   }
 
   // --- T105: real workspace filesystem watcher ------------------------------
@@ -8924,6 +8966,7 @@ export function App() {
       restoredTab?: ClosedTab;
       backgroundTab?: BackgroundTab;
       homeResult?: HomeSession;
+      projectResult?: { row: HomeSession; source: HomeOverview };
     } = {},
   ) {
     const fromMention = options.fromMention === true;
@@ -8957,8 +9000,20 @@ export function App() {
     }
     const background = options.backgroundTab;
     const quick = options.homeResult;
-    const expected = quick ? backgroundOwner(cur, quick)
+    const project = options.projectResult;
+    const candidate = project?.row ?? quick;
+    const expected = candidate ? backgroundOwner(cur, candidate)
       : background ? backgroundOwner(cur, background) : restored && restoredOwner(cur, restored);
+    const stored = project && readSessionState();
+    if (project && (!expected || !stored || stored.archived.includes(sessionId) || stored.hidden.includes(sessionId) ||
+        project.row.id !== sessionId || cur.overview !== project.source ||
+        cur.overview.workspace_path !== cur.board.workspacePath || cur.overviewLoading || cur.overviewError ||
+        !cur.overview.projects.some((p) => p.path === project.row.workspace_path) ||
+        previousHidden.current.includes(sessionId) || cur.board.busy || navigationLocked(cur) ||
+        cur.composerOwner !== originOwner || !sameComposerOrigin(cur.board, origin))) {
+      pushToast('info', 'The project or chat changed. Try again.');
+      return;
+    }
     if (quick && (!expected || cur.view !== 'home' || !sameComposerOrigin(cur.board, origin) ||
         cur.composerOwner !== originOwner || cur.overviewLoading || cur.overviewError ||
         cur.overview?.workspace_path !== cur.board.workspacePath || !cur.overview.sessions.includes(quick) ||
@@ -8992,7 +9047,7 @@ export function App() {
       const snapshot = await openSessionAnywhere(sessionId, expected && {
         expectedWorkspace: expected.workspace, expectedCreatedAt: expected.createdAt,
       });
-      if ((background || quick) && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) {
+      if ((background || candidate) && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) {
         throw new Error('This chat has moved or changed.');
       }
       if (restored && expected) {
@@ -14847,6 +14902,15 @@ export function App() {
     ],
   );
   const closedHistory = state.paletteOpen && state.paletteMode === 'closed' ? closedSearchFor(state) : null;
+  const paletteInventory = useMemo<PaletteInventory | undefined>(() => {
+    if (!state.paletteOpen || (state.paletteMode !== 'quick' && state.paletteMode !== 'projects')) return;
+    return {
+      board: { workspacePath: board.workspacePath, sessions: board.sessions, activeSession: board.activeSession },
+      source: state.overview ?? undefined, loading: state.overviewLoading, error: !!state.overviewError,
+      hidden: sidebarHiddenIds, archived: state.sessionUi.archived, pending: pendingDeletedIds,
+    };
+  }, [state.paletteOpen, state.paletteMode, board.workspacePath, board.sessions, board.activeSession,
+    state.overview, state.overviewLoading, state.overviewError, sidebarHiddenIds, state.sessionUi.archived, pendingDeletedIds]);
   // Include local threads outside the bounded cross-project overview.
   // Archive search intentionally excludes hidden and pending-delete rows.
   const paletteSessions = useMemo(() => {
@@ -16896,7 +16960,7 @@ export function App() {
                     <div className="turns">
                       {turns.map((turn) => (
                         <TurnCard
-                          key={turn.id}
+                          key={state.composerOwner + ':' + (turn.renderKey ?? turn.id)}
                           turn={turn}
                           navigationTarget={state.messageNavAnnouncement?.sessionId === board.activeSessionId &&
                             state.messageNavAnnouncement?.turnId === turn.id}
@@ -17707,6 +17771,15 @@ export function App() {
           archived={paletteSessions.archived}
           projects={sidebarProjects}
           projectBlocked={board.busy ? 'Finish the current turn' : navigationLocked(state) ? 'Workspace in use' : undefined}
+          inventory={paletteInventory}
+          onRefreshProjects={() => void refreshHomeOverview(true)}
+          onPickProjectChat={(row, source) => {
+            const cur = ref.current;
+            if (!cur.paletteOpen || cur.paletteMode !== state.paletteMode || cur.composerOwner !== state.composerOwner ||
+                cur.overview !== source || navigationLocked(cur) || cur.board.busy) return;
+            closePalette(false);
+            void handleOpenSession(row.id, { projectResult: { row, source } });
+          }}
           onOpenProject={(path) => {
             // open_workspace cancels the displayed turn. A search must never do this.
             const cur = ref.current;

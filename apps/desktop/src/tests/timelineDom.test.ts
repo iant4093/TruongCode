@@ -379,3 +379,44 @@ it('finds formatted reply text and refreshes immediately when the next key follo
   expect(container.querySelectorAll('.find-previews mark')).toHaveLength(1);
   expect(get('.find-previews [role=option] span[dir]').textContent).toBe('Run other test. Run cargo test.');
 });
+
+it('keeps the selected node through a send, delta and canonical saved turn id', async () => {
+  await mount({}, { reply: 'Earlier response' });
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation((name: string, args: unknown) =>
+    name === 'send_prompt' ? Promise.resolve({ session_id: SESSION_ID }) : invoke(name, args));
+  const prompt = 'Please reply';
+  await type('.composer-input', prompt);
+  await key('Enter', {}, get('.composer-input'));
+  expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', { prompt });
+
+  const delta = (delta: string) => act(async () => {
+    bridge.agent?.({ payload: { type: 'text_delta', session_id: SESSION_ID, message_id: 'reply', delta } });
+    await new Promise<void>((done) => requestAnimationFrame(() => done()));
+  });
+  await delta('Selected words');
+  const node = get('.md-streaming').firstChild!;
+  const article = get('.md-streaming').closest('article')!;
+  expect(article.dataset.turnId).toMatch(/^optimistic-/);
+  const selection = document.getSelection()!;
+  selection.setBaseAndExtent(node, 0, node, 8);
+  await delta(' **finish**');
+  expect(selection.toString()).toBe('Selected');
+  displayed = {
+    ...displayed,
+    messages: [...displayed.messages, userMessage('second', prompt, 3),
+      assistantMessage('reply', [textPart('Selected words **finish**')], 4)],
+  };
+  await act(async () => bridge.agent?.({ payload: {
+    type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1,
+  } }));
+  expect(get('[data-turn-id="turn-second"]')).toBe(article);
+  expect(get('.md-streaming').firstChild).toBe(node);
+  expect(selection.toString()).toBe('Selected');
+  act(() => {
+    selection.removeAllRanges();
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+  expect(get('.md-streaming')).toBeNull();
+  expect(article.querySelector('.turn-feed strong')?.textContent).toBe('finish');
+});

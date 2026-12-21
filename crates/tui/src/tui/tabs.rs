@@ -231,6 +231,20 @@ impl Tabs {
         }
     }
 
+    /// An old tab or draft can outlive a deletion followed by an import
+    /// under the same UUID. Never restore or discard it on the new record.
+    pub(super) fn accepts_chat(&self, row: &SessionRecord) -> bool {
+        self.find(row.id).is_none_or(|tab| tab.owns(row))
+            && self
+                .closed
+                .iter()
+                .all(|(_, tab)| tab.id != row.id || tab.owns(row))
+            && self
+                .inputs
+                .get(&row.id)
+                .is_none_or(|input| input.owner.owns(row))
+    }
+
     pub(super) fn find(&self, id: Uuid) -> Option<&Tab> {
         self.open.iter().find(|tab| tab.id == id)
     }

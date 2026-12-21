@@ -59,6 +59,7 @@ import {
 import { emitToast } from '../lib/toastBus';
 import { showContextMenu, toContextSections, type ContextMenuIcon } from './ContextMenu';
 import { MarkdownView } from './MarkdownView';
+import { StreamingText } from './StreamingText';
 import type { FileNavigation } from '../lib/fileNavigation';
 import { NoticeBanner } from './Notice';
 import { ToolTimeline } from './ToolTimeline';
@@ -91,15 +92,6 @@ function ReasoningBlock({ text }: { text: string }) {
       <div className="reasoning-body">{text}</div>
     </details>
   );
-}
-
-/**
- * In-progress streaming prose: a cheap plain-text tail with newlines preserved.
- * Once the turn finishes (or another block/tool follows), the block switches to
- * `MarkdownView`, so final answers are always fully rendered Markdown.
- */
-function StreamingText({ text }: { text: string }) {
-  return <div className="md-streaming">{text}</div>;
 }
 
 /**
@@ -678,11 +670,10 @@ function TurnCardImpl({
                         />
                       </div>
                     </details>
-                  ) : item.block.id === streamingTailId ? (
-                    <StreamingText key={item.block.id} text={item.block.text} />
                   ) : (
-                    <MarkdownView
+                    <StreamingText
                       key={item.block.id}
+                      streaming={item.block.id === streamingTailId}
                       text={item.block.text}
                       sessionLinks={sessionLinks}
                       navigation={navigation}

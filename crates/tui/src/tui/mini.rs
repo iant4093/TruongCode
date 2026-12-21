@@ -203,7 +203,7 @@ impl Surface {
             self.history
                 .append(state, n, usize::from(size.width), &protect)
         });
-        let frame = self.preview.draw(state, size.width, &protect);
+        let frame = self.preview.draw(state, size.width, settled, &protect);
         if saved.is_empty() && !self.resized(size) && self.last.as_ref() == Some(&frame) {
             return Ok(());
         }

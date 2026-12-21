@@ -944,6 +944,9 @@ impl Host {
                 self.start_preview();
             }
             Event::Resize(_, _) => {
+                if let Overlay::Workspaces(menu) = &mut self.state.overlay {
+                    menu.visible_chat = None;
+                }
                 // No prior frame is a valid confirmation of a resized job panel.
                 if let Overlay::Workers(menu) = &mut self.state.overlay {
                     menu.disarm();
@@ -3300,6 +3303,7 @@ mod tests {
     mod mcp;
     mod media;
     mod move_session;
+    mod open_chat;
     mod palette;
     mod queue;
     mod recall;

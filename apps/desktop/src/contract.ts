@@ -3125,6 +3125,11 @@ export function getComposerMenu(): Promise<ComposerMenu> {
   return invoke<ComposerMenu>('get_composer_menu');
 }
 
+/** Workbench cache only. Prompt list changes do not require a workspace scan. */
+export function listMcpPrompts(expectedWorkspace: string): Promise<ComposerMcpPrompt[]> {
+  return invoke<ComposerMcpPrompt[]>('list_mcp_prompts', { expectedWorkspace });
+}
+
 /**
  * T57: invoke one connected MCP prompt (`prompts/get`) and return the rendered
  * prompt text ready to send as the next user prompt. `arguments` maps declared

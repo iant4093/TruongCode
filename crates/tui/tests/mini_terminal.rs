@@ -833,6 +833,10 @@ async fn mini_pty_scrollbar_drag_tracks_only_the_fullscreen_transcript() {
     let mut term = Pty::launch(root.path(), server.base_url(), &["--no-replay"]);
     term.wait("Scrollback on");
     term.send(b"\x1b[200~PRIVATE_POINTER_PROMPT\x1b[201~\r");
+    // The stream preview can already contain END_ROW. Require the committed
+    // reply before reviewing it on the alternate screen.
+    term.wait("  Assistant\r\n");
+    term.wait("MIDDLE_ROW");
     term.wait("END_ROW");
     term.wait("Scrollback on");
     term.send(F12);
@@ -851,4 +855,83 @@ async fn mini_pty_scrollbar_drag_tracks_only_the_fullscreen_transcript() {
     assert!(!public.contains("PRIVATE_POINTER_PROMPT"));
     assert_eq!(public.matches("MIDDLE_ROW").count(), 1);
     server.shutdown().await;
+}
+
+#[test]
+fn mini_pty_open_chat_switch_keeps_other_project_titles_and_replies_private() {
+    // The PTY only receives changed cells. TestBackend verifies the full
+    // rendered title and reply, including letters reused in the same column.
+    fn wait_delta(term: &mut Pty, before: &str, after: &str) {
+        assert!(before.is_ascii() && after.is_ascii());
+        let mut start = 0;
+        for (i, ch) in after.bytes().enumerate() {
+            if before.as_bytes().get(i) == Some(&ch) {
+                if i > start {
+                    term.wait(&after[start..i]);
+                }
+                start = i + 1;
+            }
+        }
+        if start < after.len() {
+            term.wait(&after[start..]);
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--replay-limit", "1"]);
+    term.wait("RECENT_REPLY");
+    term.wait("Scrollback on");
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let remote = root.path().join("OTHER_PRIVATE_FOLDER");
+    fs::create_dir_all(&remote).unwrap();
+    let remote = canonicalize_workspace(&remote).unwrap();
+    let chat = |name: &str| {
+        db.create_session(&NewSession::new(normalize_path(&remote), "fixture").with_title(name))
+            .unwrap()
+    };
+    let old = chat("OLDER_PRIVATE_CHAT");
+    db.append_message(&Message::text(
+        old.id,
+        Role::Assistant,
+        "OTHER_PRIVATE_REPLY",
+        old.created_at,
+    ))
+    .unwrap();
+    chat("LATEST_PRIVATE_CHAT");
+    term.send(b"\x18p");
+    term.wait("Recent projects");
+    term.send(b"\x06");
+    wait_delta(&mut term, "Recent projects", "Chats across projects");
+    term.send(b"\x1b[200~older_private\x1b[201~");
+    term.wait("older_private");
+    term.send(b"\r");
+    wait_delta(&mut term, "RECENT_REPLY", "OTHER_PRIVATE_REPLY");
+    term.send(b"\x18p");
+    term.wait("Recent projects");
+    term.send(b"\x06");
+    wait_delta(&mut term, "Recent projects", "Chats across projects");
+    term.send(b"\x1b[200~PRIVATE_TITLE\x1b[201~");
+    term.wait("PRIVATE_TITLE");
+    term.send(b"\r");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert_eq!(public.matches("RECENT_REPLY").count(), 1);
+    for private in [
+        "OLDER_PRIVATE_CHAT",
+        "LATEST_PRIVATE_CHAT",
+        "OTHER_PRIVATE_REPLY",
+        "IVATE_REPLY",
+        "OTHER_PRIVATE_FOLDER",
+        "older_private",
+        "PRIVATE_TITLE",
+        "Chats across projects",
+        "Chats ac",
+    ] {
+        assert!(!public.contains(private));
+    }
+    assert_eq!(db.list_sessions().unwrap().len(), 3);
 }

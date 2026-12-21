@@ -184,6 +184,9 @@ export function requestAttachments(files: readonly AttachmentInput[]): Pick<Turn
 /** One ledger card: a user request and everything the assistant did for it. */
 export interface TurnView {
   id: string;
+  /** In-memory React identity while a matching optimistic response adopts
+   * its saved turn id. History, navigation and IPC always use id. */
+  renderKey?: string;
   request: TurnRequest | null;
   blocks: LedgerBlock[];
   tools: ToolStepView[];

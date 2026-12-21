@@ -748,6 +748,20 @@ export interface SnapshotOptions {
   fresh?: boolean;
 }
 
+// A send starts under a temporary turn id. Recreating its card on the first
+// saved snapshot destroys a native text selection even if the reply is the
+// same. Match every text block by both assistant message and block identity.
+function sameRenderedReply(old: TurnView, next: TurnView): boolean {
+  if (old.renderKey ? old.id !== next.id : !/^(optimistic|handoff|live)-/.test(old.id)) return false;
+  const prior = old.blocks.filter((block) => block.kind === 'text');
+  const saved = next.blocks.filter((block) => block.kind === 'text');
+  return prior.length > 0 && prior.length === saved.length && prior.every((block, index) => {
+    const row = saved[index];
+    return !!block.messageId && !!block.text && row?.messageId === block.messageId &&
+      row.id === block.id && row.text === block.text;
+  });
+}
+
 function differentKnownRequests(a: TurnView, b: TurnView): boolean {
   const previous = a.request?.id;
   const next = b.request?.id;
@@ -789,10 +803,13 @@ export function stateFromSnapshot(
       : snapshot.busy;
 
   if (previous && !fresh) {
+    const sameSession = !!snapshot.session?.id && previous.activeSessionId === snapshot.session.id &&
+      previous.workspacePath === snapshot.workspace_path &&
+      snapshot.messages.every((message) => message.session_id === previous.activeSessionId);
     turns = turns.map((turn, index) => {
       const old = previous.turns[index];
       // A rewind or a concurrent edit can replace the prompt at this index.
-      if (!old || differentKnownRequests(old, turn)) return turn;
+      if (!sameSession || !old || differentKnownRequests(old, turn)) return turn;
       // T70: a background resync can run while the DISPLAYED session's own
       // turn is still streaming (another session finished hidden). When the
       // persisted transcript only has the user message so far (no assistant
@@ -806,6 +823,9 @@ export function stateFromSnapshot(
         turn.tools.length === 0
       ) {
         return old;
+      }
+      if (sameRenderedReply(old, turn)) {
+        turn = { ...turn, renderKey: old.renderKey ?? old.id };
       }
       if (old.status === 'streaming') return turn;
       return {

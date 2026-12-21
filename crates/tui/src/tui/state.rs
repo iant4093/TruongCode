@@ -1424,6 +1424,12 @@ pub(super) struct WorkspaceInput {
     stash: stash::Stash,
 }
 
+impl WorkspaceInput {
+    pub(super) fn tabs(&self) -> &super::tabs::Tabs {
+        &self.tabs
+    }
+}
+
 impl AppState {
     pub(super) fn swap_workspace_input(&mut self, saved: &mut WorkspaceInput) {
         self.followups.pause();
@@ -3347,6 +3353,10 @@ impl AppState {
         self.variant_request = None;
         self.interrupt_queue();
         self.model_menu.invalidate();
+        if matches!(&self.overlay, Overlay::Workspaces(menu) if menu.list.is_chats()) {
+            self.close_overlay();
+            self.suppress_repeat = true;
+        }
         if matches!(self.overlay, Overlay::Palette(_)) {
             self.close_palette();
         }
@@ -3593,6 +3603,7 @@ impl AppState {
             Overlay::Settings(menu) => menu.navigate(delta),
             Overlay::Mcp(menu) => menu.select(wrap_index(menu.selected, menu.matches.len(), delta)),
             Overlay::Workspaces(menu) => {
+                menu.visible_chat = None;
                 menu.selected = wrap_index(menu.selected, menu.matches.len(), delta);
             }
             Overlay::Queue(menu) => {

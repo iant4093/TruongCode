@@ -1,6 +1,8 @@
 //! Stage workspace runtimes with the same loader and broker wiring as startup.
 //! The old host remains live until the destination has been checked twice.
 //! No process-wide directory changes, worktree setup commands or key copying.
+#[path = "workspace_host/chats.rs"]
+mod chats;
 #[path = "workspace_host/move_session.rs"]
 mod move_session;
 
@@ -180,6 +182,9 @@ impl Host {
                 selected,
             } => {
                 let rows = self.workspace_rows(&list).await?;
+                if rows.is_empty() && list.is_chats() {
+                    return Err("No saved primary chats are available in local projects.");
+                }
                 if rows.is_empty() && list == WorkspaceList::Move {
                     return Err(
                         "No other project or worktree is available. Open another project first.",
@@ -194,10 +199,14 @@ impl Host {
                     Overlay::Workspaces(WorkspaceMenu::new(session, list, rows, &query, selected));
                 Ok(())
             }
+            WorkspaceAction::ReviewMove(target) if target.chat.is_some() => Err(STALE),
             WorkspaceAction::ReviewMove(target) => self.review_move(session, target).await,
             WorkspaceAction::Move(review) => self.commit_move(session, *review).await,
             WorkspaceAction::Switch(target) => {
                 if self.runtime.workspace_root == target.path {
+                    if target.chat.is_some() {
+                        return self.open_local_chat(target).await;
+                    }
                     self.state.push_notice(
                         NoticeKind::Info,
                         "Already in this workspace. Use /reload to refresh its configuration.",
@@ -212,6 +221,7 @@ impl Host {
                     identity: self.workspaces.current.ok_or(STALE)?,
                     session: Some(self.session_id),
                     repository: None,
+                    chat: None,
                 };
                 self.replace_workspace(target, true).await
             }
@@ -295,7 +305,11 @@ impl Host {
     }
 
     async fn workspace_rows(&self, list: &WorkspaceList) -> Result<Vec<WorkspaceRow>> {
-        let chats = self.recent_workspace_chats()?;
+        let chats = if list.is_chats() {
+            Vec::new()
+        } else {
+            self.recent_workspace_chats()?
+        };
         let by_workspace: HashMap<_, _> = chats
             .iter()
             .map(|row| (Path::new(&row.workspace_path), row))
@@ -338,6 +352,7 @@ impl Host {
                     identity,
                     session: session.map(|s| s.id),
                     repository,
+                    chat: None,
                 },
                 current: path == self.runtime.workspace_root,
                 label,
@@ -345,6 +360,7 @@ impl Host {
             })
         };
         match list {
+            WorkspaceList::Chats { .. } => self.chat_rows(),
             WorkspaceList::Projects => {
                 let mut rows: Vec<_> = chats
                     .iter()
@@ -439,13 +455,15 @@ impl Host {
                 return Err(STALE);
             }
         }
-        self.check_workspace_owner(self.session_id)?;
+        let source = self.check_workspace_owner(self.session_id)?;
         if directory_id(&target.path)? != target.identity {
             return Err(STALE);
         }
         if let Some(saved) = self.workspaces.parked.get(&target.path) {
             if saved.directory != target.identity
-                || saved.session.is_some() && saved.session != target.session
+                || target.chat.is_none()
+                    && saved.session.is_some()
+                    && saved.session != target.session
             {
                 return Err(STALE);
             }
@@ -462,6 +480,9 @@ impl Host {
         }) {
             return Err(JOBS);
         }
+        if let Some(selection) = &target.chat {
+            return self.validate_chat(&source, target, selection).map(Some);
+        }
         let session = self
             .recent_workspace_chats()?
             .into_iter()
@@ -473,7 +494,10 @@ impl Host {
     }
 
     async fn replace_workspace(&mut self, target: WorkspaceTarget, reload: bool) -> Result<()> {
+        // Hold both physical directories through configuration and replay.
+        let pins = chats::pin_pair(self, &target)?;
         let chat = self.validate_target(&target).await?;
+        let same = self.runtime.workspace_root == target.path;
         let directory = self.workspaces.current.ok_or(STALE)?;
         let saved = self.workspaces.parked.get(&target.path);
         let agent = if reload {
@@ -489,10 +513,10 @@ impl Host {
         let mut options = self.options.clone();
         // Reloading the same canonical project retains the explicit launch
         // choice. A project or worktree switch never inherits that authority.
-        options.auto_approve &= reload && target.path == self.runtime.workspace_root;
+        options.auto_approve &= same;
         options.workspace_root = target.path.clone();
         options.mode = chat.as_ref().map_or(self.state.mode, |s| s.mode);
-        options.paths = Some(if reload {
+        options.paths = Some(if same {
             self.runtime.loaded.paths.clone()
         } else {
             project_paths(&self.runtime.loaded.paths, &target.path)
@@ -501,14 +525,14 @@ impl Host {
             Some(self.runtime.model.id.clone())
         } else {
             saved
-                .filter(|s| s.session.is_some())
+                .filter(|s| s.session.is_some() && target.chat.is_none())
                 .map(|s| s.model.clone())
                 .or_else(|| chat.as_ref().map(|s| s.model_id.clone()))
         };
         let mut build = options
             .runtime_options()
             .with_repository(self.runtime.repository.clone());
-        if reload {
+        if same {
             build = build.with_snapshot_manager(self.runtime.snapshot_manager.clone());
         }
         let mut runtime = Runtime::build(build).await.map_err(|_| CONFIG)?;
@@ -528,12 +552,24 @@ impl Host {
             if agent.as_deref().is_some_and(|name| runtime.custom_primary_agent(name).is_none()) {
                 return Err("The selected primary agent is unavailable. Check its configuration first.");
             }
-            if reload {
+            if same {
                 runtime.snapshot_history = self.runtime.snapshot_history.clone();
             } else if let Some(saved) = saved {
                 runtime.snapshot_history = saved.history.clone();
             }
             let mut next = Host::open(runtime, options, chat.clone(), agent).map_err(|_| STORAGE)?;
+            // Replay may read from a shared database. Verify the rendered
+            // pair one last time before transferring any parked input.
+            if let Some((origin, destination)) = &pins {
+                if self.validate_target(&target).await? != chat
+                    || next.session_id != target.session.ok_or(STALE)?
+                    || self.runtime.repository.get_session_agent(next.session_id).map_err(|_| STORAGE)? != next.active_agent
+                    || !origin.is_current()
+                    || !destination.is_current()
+                {
+                    return Err(STALE);
+                }
+            }
             if reload && !next.reload_variant(self) {
                 return Err("The selected reasoning effort is unavailable. Check the model configuration first.");
             }
@@ -579,10 +615,22 @@ impl Host {
                 NoticeKind::Success,
                 "Workspace reloaded · configuration, prompts, skills and tools refreshed",
             );
+        } else if let Some(row) = chat.as_ref().filter(|_| same) {
+            // A different local model required a staged runtime. Keep tabs,
+            // drafts, queue and snapshot history local to this project.
+            self.state.leave_tab();
+            let mut input = WorkspaceInput::default();
+            self.state.swap_workspace_input(&mut input);
+            next.state.swap_workspace_input(&mut input);
+            next.state.enter_tab(row);
+            next.state.view = self.state.view;
         } else {
             if let Some(mut parked) = next.workspaces.parked.remove(&target.path) {
                 next.state.swap_workspace_input(&mut parked.input);
-                if parked.session.is_none() {
+                if parked.session.is_some() && parked.session != target.session {
+                    next.state.park_tab_input(parked.session, 0);
+                }
+                if parked.session.is_none() || parked.session != target.session {
                     if let Some(row) = &chat {
                         next.state.enter_tab(row);
                     } else if let Ok(Some(row)) =

@@ -13,6 +13,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createTranscriptScanner } from '../lib/findDom';
 import { MarkdownView } from '../components/MarkdownView';
 import { TurnCard } from '../components/TurnCard';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
@@ -801,5 +802,99 @@ describe('T112 assistant prose diagrams in TurnCard', () => {
     expect(container.querySelectorAll('.turn')).toHaveLength(3);
     expect(container.querySelectorAll('.turn')[0]!.textContent).toContain('Answer 1:');
     expect(container.querySelectorAll('.turn')[2]!.textContent).toContain('Answer 3:');
+  });
+});
+
+describe('native text selection during streaming', () => {
+  function select(node: Node, start: number, end: number) {
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(node, start, node, end);
+    act(() => { document.dispatchEvent(new Event('selectionchange')); });
+    return selection;
+  }
+
+  it.each(['completed', 'max_steps', 'cancelled', 'error'] as const)(
+    'keeps a backward selection across appends, Find and %s until released',
+    async (status) => {
+      const start = 'Check **visible**\n🍐';
+      const source = start + ' visible';
+      const render = (text: string, state: TurnView['status']) =>
+        renderTurn(makeTurn({ status: state, blocks: [textBlock('a', 0, text)] }));
+      const find = createTranscriptScanner('visible');
+      render(start, 'streaming');
+      const node = q('.md-streaming').firstChild!;
+      const selection = select(node, start.length, 6);
+      expect(find(container, container, 0, true).total).toBe(1);
+      render(source, 'streaming');
+      render(source, 'streaming');
+      expect(q('.md-streaming').firstChild).toBe(node);
+      expect(node.textContent).toBe(source);
+      expect(selection.toString()).toBe(start.slice(6));
+      expect(selection.anchorOffset).toBe(start.length);
+      expect(find(container, container, 1, true).total).toBe(2);
+
+      render(source, status);
+      expect(q('.md-streaming').firstChild).toBe(node);
+      expect(selection.toString()).toBe(start.slice(6));
+      expect(maybe('.turn-feed strong')).toBeNull();
+      await click(q('.turn-copy-button'));
+      expect(copyToClipboard).toHaveBeenCalledWith(source);
+
+      select(q('.turn-bubble-text').firstChild!, 0, 3);
+      expect(maybe('.md-streaming')).toBeNull();
+      expect(q('.turn-feed strong').textContent).toBe('visible');
+      expect(selection.toString()).toBe('Dra');
+      expect(find(container, container, 1, true).total).toBe(2);
+    },
+  );
+
+  it('delays just the selected diagram when a tool and another response arrive', async () => {
+    const diagram = textBlock('a', 0, ['~~~mermaid', FLOW, '~~~'].join('\n'));
+    renderTurn(makeTurn({ status: 'streaming', blocks: [diagram] }));
+    const selection = select(q('.md-streaming').firstChild!, 3, 10);
+    const blocks = [diagram, textBlock('b', 2, '**Final**')];
+    const tools = [toolStep(1, 'call-1')];
+    renderTurn(makeTurn({ status: 'streaming', blocks, tools }));
+    expect(container.querySelectorAll('.md-streaming')).toHaveLength(2);
+    renderTurn(makeTurn({ blocks, tools }));
+    await flush();
+    expect(q('.turn-feed strong').textContent).toBe('Final');
+    expect(container.querySelectorAll('.md-streaming')).toHaveLength(1);
+    expect(renderMermaidDiagram).not.toHaveBeenCalled();
+    expect(selection.toString()).toBe('mermaid');
+    act(() => {
+      selection.removeAllRanges();
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    await flush();
+    expect(renderMermaidDiagram).toHaveBeenCalledTimes(1);
+    expect(q('[data-md-mermaid] figure').getAttribute('data-mermaid-state')).toBe('ready');
+  });
+
+  it('replaces corrected text, ignores unrelated selections and removes pending listeners on unmount', () => {
+    const render = (text: string, status: TurnView['status']) =>
+      renderTurn(makeTurn({ status, blocks: [textBlock('a', 0, text)] }));
+    render('**first**', 'streaming');
+    const original = q('.md-streaming').firstChild!;
+    const selection = select(original, 2, 6);
+    render('**corrected**', 'streaming');
+    expect(original.isConnected).toBe(false);
+    expect(selection.toString()).toBe('');
+
+    select(q('.turn-bubble-text').firstChild!, 0, 3);
+    render('**corrected**', 'completed');
+    expect(maybe('.md-streaming')).toBeNull();
+    expect(selection.toString()).toBe('Dra');
+
+    render('**next**', 'streaming');
+    select(q('.md-streaming').firstChild!, 2, 6);
+    const add = vi.spyOn(document, 'addEventListener');
+    const remove = vi.spyOn(document, 'removeEventListener');
+    render('**next**', 'completed');
+    const listener = add.mock.calls.find(([event]) => event === 'selectionchange')?.[1];
+    expect(listener).toBeTypeOf('function');
+    renderTurn(makeTurn());
+    expect(remove).toHaveBeenCalledWith('selectionchange', listener);
+    expect(maybe('.md-streaming')).toBeNull();
   });
 });

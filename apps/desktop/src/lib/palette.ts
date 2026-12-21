@@ -744,7 +744,7 @@ export type PaletteEntry =
   | { kind: 'setting'; setting: SettingHit; disabledReason?: string }
   | { kind: 'project'; project: SidebarProject; disabledReason?: string }
   | { kind: 'command'; command: PaletteCommand }
-  | { kind: 'session'; session: HomeSession }
+  | { kind: 'session'; session: HomeSession; scoped?: boolean }
   | { kind: 'file'; file: WorkspaceFileMatch };
 
 /** Stable React key / aria option id for an entry. */
@@ -755,7 +755,9 @@ export function paletteEntryKey(entry: PaletteEntry): string {
   if (entry.kind === 'setting') return 'setting:' + entry.setting.tab + ':' + entry.setting.label;
   if (entry.kind === 'project') return `project:${entry.project.path}`;
   if (entry.kind === 'command') return `command:${entry.command.id}`;
-  if (entry.kind === 'session') return `session:${entry.session.id}`;
+  if (entry.kind === 'session') return entry.scoped
+    ? `project-session:${entry.session.id}:${entry.session.created_at}`
+    : `session:${entry.session.id}`;
   return `file:${entry.file.path}`;
 }
 

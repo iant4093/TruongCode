@@ -1653,6 +1653,9 @@ impl AppState {
                     KeyCode::Down if !ctrl => self.move_overlay_selection(1),
                     KeyCode::Enter if !ctrl && press => return self.accept_overlay_selection(),
                     KeyCode::Tab if !ctrl && press => return self.refresh_workspaces(true),
+                    KeyCode::Char('f' | 'F') if ctrl && press => {
+                        return self.toggle_workspace_chats()
+                    }
                     KeyCode::Char('m' | 'M') if ctrl && press => {
                         return self.choose_workspace(true)
                     }

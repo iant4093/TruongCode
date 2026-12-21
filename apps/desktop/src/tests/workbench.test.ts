@@ -1317,3 +1317,67 @@ describe('provider retry progress', () => {
     expect(stateFromSnapshot(snapshot(), shown).retryStatus).toBeNull();
   });
 });
+
+describe('streaming response identity on hydration', () => {
+  const answer = 'same **reply**';
+  const active = () => apply(beginOptimisticTurn(baseState(), 'check', NOW), textDelta(answer, MESSAGE_ID_2));
+  const saved = () => snapshot({
+    session: session(),
+    messages: [userMessage(MESSAGE_ID, 'check'), assistantMessage(MESSAGE_ID_2, [textPart(answer)])],
+  });
+
+  it.each(['completed', 'max_steps', 'cancelled', 'error'] as const)(
+    'keeps the live card while adopting the canonical ids after %s',
+    (status) => {
+      const prior = apply(active(), finished(status));
+      const hydrated = stateFromSnapshot(saved(), prior);
+      const canonical = 'turn-' + MESSAGE_ID;
+      expect(hydrated.turns[0]).toMatchObject({
+        id: canonical, renderKey: prior.turns[0].id, request: { id: MESSAGE_ID }, status,
+      });
+      expect(stateFromSnapshot(saved(), hydrated).turns[0]).toMatchObject({
+        id: canonical, renderKey: prior.turns[0].id,
+      });
+      expect(stateFromSnapshot(saved(), prior, { fresh: true }).turns[0].renderKey).toBeUndefined();
+      expect(stateFromSnapshot(saved(), hydrated, { fresh: true }).turns[0].renderKey).toBeUndefined();
+    },
+  );
+
+  it('does not repurpose a selected card for a different chat, workspace or assistant message', () => {
+    const prior = active();
+    const other = saved();
+    other.session = session({ id: SESSION_ID_2 });
+    other.messages = other.messages.map((row) => ({ ...row, session_id: SESSION_ID_2 }));
+    const mixed = saved();
+    mixed.messages[1] = assistantMessage(MESSAGE_ID_2, [textPart(answer)], NOW, SESSION_ID_2);
+    const foreign = saved();
+    foreign.messages[1] = assistantMessage('different-answer', [textPart(answer)]);
+    const edited = saved();
+    edited.messages[1] = assistantMessage(MESSAGE_ID_2, [textPart(answer + '!')]);
+    const extra = saved();
+    extra.messages.push(assistantMessage('another-part', [textPart(answer)]));
+    for (const next of [other, { ...saved(), workspace_path: '/elsewhere' }, mixed, foreign, edited, extra]) {
+      expect(stateFromSnapshot(next, prior).turns[0].renderKey).toBeUndefined();
+      expect(stateFromSnapshot(next, stateFromSnapshot(saved(), prior)).turns[0].renderKey).toBeUndefined();
+    }
+    // The in-flight placeholder shortcut must also be scoped to this owner.
+    const placeholder = { ...other, busy: true, running_session_id: SESSION_ID_2, messages: [other.messages[0]] };
+    expect(stateFromSnapshot(placeholder, prior).turns[0].blocks).toEqual([]);
+    const replacement = saved();
+    replacement.messages[0] = userMessage('new-prompt', 'check');
+    expect(stateFromSnapshot(replacement, stateFromSnapshot(saved(), prior)).turns[0].renderKey).toBeUndefined();
+  });
+
+  it('distinguishes repeated identical answers in one chat', () => {
+    const existing = stateFromSnapshot(saved());
+    const next = beginOptimisticTurn(existing, 'check', NOW);
+    const prior = apply(next, textDelta(answer, 'second-answer'));
+    const both = saved();
+    both.messages.push(userMessage('second-prompt', 'check'), assistantMessage('second-answer', [textPart(answer)]));
+    const { turns } = stateFromSnapshot(both, prior);
+    expect(turns).toHaveLength(2);
+    expect(turns[0].renderKey).toBeUndefined();
+    expect(turns[1].renderKey).toBe(prior.turns[1].id);
+    expect(turns[1].id).toBe('turn-second-prompt');
+  });
+});

@@ -8085,6 +8085,21 @@ async fn composer_menu_and_invoke_mcp_prompt_ipc_round_trip() {
         .expect("connect mock MCP");
 
     let menu = invoke_ipc(&webview, "get_composer_menu", json!({})).expect("menu IPC with MCP");
+    let workspace = runtime.bootstrap().await.unwrap().workspace_path;
+    let cached = invoke_ipc(
+        &webview,
+        "list_mcp_prompts",
+        json!({"expectedWorkspace": workspace}),
+    )
+    .unwrap();
+    assert_eq!(cached, menu["mcp_prompts"]);
+    assert!(invoke_ipc(&webview, "list_mcp_prompts", json!({})).is_err());
+    assert!(invoke_ipc(
+        &webview,
+        "list_mcp_prompts",
+        json!({"expectedWorkspace":"other"})
+    )
+    .is_err());
     let prompts = menu["mcp_prompts"].as_array().expect("mcp_prompts array");
     assert_eq!(prompts.len(), 2);
     let review = prompts

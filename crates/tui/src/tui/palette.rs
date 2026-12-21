@@ -27,6 +27,7 @@ enum Action {
     Editor(super::editor_context::Action, Uuid),
     Debug(&'static str),
     Locate(Uuid),
+    OpenChats,
     Stash,
     Latest,
     Previous,
@@ -285,6 +286,7 @@ impl Row {
             }
             Action::Setting(_) => "Open the setting without changing it.",
             Action::Locate(_) => "Find this exact session ID in the current workspace.",
+            Action::OpenChats => "Search recent primary chats by title, ID or folder.",
             Action::Native(Builtin::PasteImage) => {
                 "Press Enter again to read the local clipboard. Ctrl+X Y keeps your draft."
             }
@@ -409,6 +411,12 @@ impl AppState {
                 _ => {}
             }
         }
+        add(Row::new(
+            Action::OpenChats,
+            "Open chats across projects",
+            "Workspace",
+            "",
+        ));
         // A project /debug command keeps its slash name. The native
         // information view remains reachable from the system palette.
         if !self
@@ -674,6 +682,13 @@ impl AppState {
             Action::Debug(target) => return self.open_debug(target, false),
             Action::Setting(selected) => self.overlay = Overlay::Transcript { selected },
             Action::Locate(id) => return vec![Effect::FindSession { session, id }],
+            Action::OpenChats => {
+                return self.workspace_command(
+                    Some(WorkspaceList::Chats { focus: None }),
+                    String::new(),
+                    false,
+                )
+            }
             Action::Editor(action, id) => return self.editor_action(action, Some(id)),
             Action::Stash => self.open_stash(),
             Action::Latest => {

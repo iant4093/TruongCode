@@ -964,6 +964,16 @@ pub async fn get_composer_menu(state: State<'_, Arc<AppRuntime>>) -> Result<Comp
     state.inner().composer_menu().await
 }
 
+/// Current MCP prompt definitions from the displayed project's live cache.
+/// This never scans workspace files, starts a server or invokes a prompt.
+#[tauri::command]
+pub async fn list_mcp_prompts(
+    state: State<'_, Arc<AppRuntime>>,
+    expected_workspace: String,
+) -> Result<Vec<crate::dto::ComposerMcpPrompt>, String> {
+    state.inner().list_mcp_prompts(&expected_workspace).await
+}
+
 /// T79: create or edit one custom slash command Markdown file in the project
 /// `.opencode/commands/` or global `commands/` directory. Returns the
 /// refreshed Settings overview (including the new list and notices); the

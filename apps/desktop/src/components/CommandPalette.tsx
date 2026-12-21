@@ -8,7 +8,7 @@
 // (command, opens the file viewer, or opens a session), Home/End jump,
 // Escape/click-away dismiss. The App shell owns the previous-focus anchor and
 // restores it on dismiss.
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   Activity,
@@ -70,7 +70,8 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { searchWorkspaceFiles, type HomeSession, type WorkspaceFileMatch } from '../contract';
+import { searchWorkspaceFiles, type HomeOverview, type HomeSession, type WorkspaceFileMatch } from '../contract';
+import { useProjectChats, type PaletteInventory, type ProjectDrill } from '../lib/paletteProject';
 import {
   PALETTE_FILE_DEBOUNCE_MS,
   PALETTE_FILE_LIMIT,
@@ -228,6 +229,9 @@ export function CommandPalette({
   projectBlocked,
   archived,
   onOpenProject,
+  inventory,
+  onPickProjectChat,
+  onRefreshProjects,
   commands,
   sessions,
   pinnedIds = [],
@@ -241,6 +245,9 @@ export function CommandPalette({
   onOpenSetting?: (setting: SettingHit) => void;
   onOpenHistory?: (hit: ClosedHit, query: string) => void;
   onOpenProject?: (path: string) => void;
+  inventory?: PaletteInventory;
+  onPickProjectChat?: (row: HomeSession, source: HomeOverview) => void;
+  onRefreshProjects?: () => void;
   /**
    * T105: bumped by App (debounced) when the workspace filesystem changes
    * while the palette is open; a non-empty query re-runs the Files search.
@@ -259,8 +266,16 @@ export function CommandPalette({
   /** T69: workspace file search (injectable for tests); defaults to the Tauri command. */
   searchFiles?: (query: string, limit: number) => Promise<WorkspaceFileMatch[]>;
 } & PaletteScope) {
-  const [query, setQuery] = useState('');
+  const [query, changeText] = useState('');
   const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [drill, setDrill] = useState<ProjectDrill | null>(null);
+  const [retry, setRetry] = useState(0);
+  const restore = useRef<ProjectDrill | null>(null);
+  const composing = useRef(false);
+  function setQuery(text: string) {
+    changeText(text);
+    setActiveKey(null);
+  }
   const [now] = useState(() => Date.now());
   // T69 Files section: debounced host search, bounded and stale-guarded.
   const [fileResults, setFileResults] = useState<WorkspaceFileMatch[]>([]);
@@ -281,15 +296,22 @@ export function CommandPalette({
     };
   }, []);
 
-  const commandsOnly = (mode === 'all' || mode === 'quick') && query.trimStart().startsWith('>');
+  const browseShortcut = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent) ? '⌥ ↵' : 'Alt ↵';
+  const commandsOnly = !drill && (mode === 'all' || mode === 'quick') && query.trimStart().startsWith('>');
   const currentMode = commandsOnly ? 'commands' : mode;
-  const display = MODES[currentMode];
-  const includeSettings = !!onOpenSetting && (currentMode === 'all' || currentMode === 'quick');
+  const canBrowse = !!inventory && !!onPickProjectChat && (currentMode === 'quick' || currentMode === 'projects');
+  const blocked = !!drill && (!canBrowse || !!projectBlocked ||
+    !projects?.some((project) => project.path === drill.path));
+  const chats = useProjectChats(inventory, drill, blocked, retry, query, pinnedIds);
+  const display = drill ? {
+    title: 'Project chats', hint: 'Search chat titles', empty: 'Try another title or go back to projects.',
+  } : MODES[currentMode];
+  const includeSettings = !drill && !!onOpenSetting && (currentMode === 'all' || currentMode === 'quick');
   const hint = !includeSettings ? display.hint : currentMode === 'quick'
     ? 'Search projects, sessions, files and settings' : 'Search commands, files, sessions and settings';
   const trimmedQuery = commandsOnly ? query.trimStart().slice(1).trim() : query.trim();
   const { query: fileQuery, line } = fileQueryTarget(
-    currentMode === 'all' || currentMode === 'quick' ? trimmedQuery : '',
+    !drill && (currentMode === 'all' || currentMode === 'quick') ? trimmedQuery : '',
   );
 
   // T69: ask the host only when there is a query; debounce typing and ignore
@@ -325,7 +347,7 @@ export function CommandPalette({
   }, [fileQuery, watchTick]);
 
   const results = useMemo(
-    () =>
+    () => chats.results ??
       paletteResults(
         commands,
         sessions,
@@ -335,7 +357,7 @@ export function CommandPalette({
         { mode: currentMode, projects, projectBlocked, archived, recentFiles, closedSearch, workers, workerBlocked,
           includeSettings, settingsBlocked },
       ),
-    [commands, sessions, pinnedIds, trimmedQuery, fileQuery, fileResults, currentMode, projects, projectBlocked,
+    [chats.results, commands, sessions, pinnedIds, trimmedQuery, fileQuery, fileResults, currentMode, projects, projectBlocked,
       archived, recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked],
   );
   const entries = results.entries;
@@ -350,20 +372,67 @@ export function CommandPalette({
       if (found >= 0 && isPaletteEntrySelectable(entries[found]!)) return found;
       // Never send Enter to a different tab after a background refresh.
       // Arrow keys still select a fresh row from the updated list.
-      if (currentMode === 'closed') return -1;
+      if (currentMode === 'closed' || drill || (canBrowse && activeKey.startsWith('project:'))) return -1;
     }
     // A recent chat must not receive Enter while the most recently
     // closed view is awaiting verification. Explicit selections work.
     if (checkingClosed && entries[0]?.kind === 'recent') return -1;
     return firstSelectableIndex(entries);
-  }, [entries, activeKey, currentMode, checkingClosed]);
+  }, [entries, activeKey, currentMode, checkingClosed, drill, canBrowse]);
   const activeEntry = activeIndex >= 0 ? entries[activeIndex] : undefined;
   const activeOptionId = activeEntry ? optionDomId(paletteEntryKey(activeEntry)) : undefined;
 
-  // A new query starts from the top match again.
-  useEffect(() => {
-    setActiveKey(null);
-  }, [query]);
+  const projectChoice = !drill && canBrowse && activeEntry?.kind === 'project' && !activeEntry.disabledReason
+    ? activeEntry : null;
+  // Keep the selected chat's identity even if a refresh removes it. Never
+  // transfer Enter to the next row until a fresh selection or query.
+  useLayoutEffect(() => {
+    if (drill && !activeKey && activeEntry) setActiveKey(paletteEntryKey(activeEntry));
+    const origin = restore.current;
+    if (drill || !origin) return;
+    restore.current = null;
+    inputRef.current?.focus();
+    inputRef.current?.setSelectionRange(origin.start, origin.end, origin.direction);
+  }, [activeEntry, activeKey, drill]);
+
+  function browse(entry: Extract<PaletteEntry, { kind: 'project' }>) {
+    const input = inputRef.current;
+    if (!input || !canBrowse || drill || entry.disabledReason || composing.current) return;
+    setDrill({
+      path: entry.project.path, query, key: paletteEntryKey(entry),
+      start: input.selectionStart ?? 0, end: input.selectionEnd ?? 0, direction: input.selectionDirection ?? 'none',
+    });
+    setQuery('');
+    input.focus();
+  }
+
+  function goBack() {
+    if (!drill) return;
+    restore.current = drill;
+    changeText(drill.query);
+    setActiveKey(drill.key);
+    setDrill(null);
+  }
+
+  // Browse and Back are real controls. Tab moves focus around the dialog,
+  // including the clear / retry actions, with Escape available from each.
+  function panelKey(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.defaultPrevented || (!canBrowse && !drill) || composing.current || event.nativeEvent.isComposing ||
+        event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) {
+        if (drill) goBack();
+        else onDismiss();
+      }
+    } else if (event.key === 'Tab') {
+      event.preventDefault();
+      const controls = [...event.currentTarget.querySelectorAll<HTMLElement>('button:enabled, input:enabled')];
+      const i = controls.indexOf(document.activeElement as HTMLElement);
+      controls[(i + controls.length + (event.shiftKey ? -1 : 1)) % controls.length]?.focus();
+    }
+  }
 
   useEffect(() => {
     if (!activeOptionId) return;
@@ -382,7 +451,13 @@ export function CommandPalette({
   }
 
   function execute(entry: PaletteEntry | undefined) {
-    if (!entry || !isPaletteEntrySelectable(entry)) return;
+    if (composing.current || !entry || !isPaletteEntrySelectable(entry)) return;
+    if (drill) {
+      if (entry.kind === 'session' && entry.scoped && inventory?.source && !blocked && entries.includes(entry)) {
+        onPickProjectChat?.(entry.session, inventory.source);
+      }
+      return;
+    }
     if (entry.kind === 'command') {
       onCommand(entry.command.id);
     } else if (entry.kind === 'worker') {
@@ -402,7 +477,11 @@ export function CommandPalette({
   }
 
   function handleInputKeydown(event: ReactKeyboardEvent<HTMLInputElement>) {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.defaultPrevented) return;
+    if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) {
+      event.stopPropagation();
+      return;
+    }
     switch (event.key) {
       case 'ArrowDown': {
         event.preventDefault();
@@ -436,17 +515,25 @@ export function CommandPalette({
       }
       case 'Enter': {
         event.preventDefault();
-        if (!event.repeat) execute(activeEntry);
+        if (event.repeat) return;
+        if (event.altKey && (canBrowse || drill)) {
+          if (projectChoice && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+              !event.nativeEvent.getModifierState('AltGraph')) browse(projectChoice);
+        } else execute(activeEntry);
         return;
       }
       case 'Escape': {
         event.preventDefault();
         event.stopPropagation();
-        onDismiss();
+        if (!event.repeat) {
+          if (drill) goBack();
+          else onDismiss();
+        }
         return;
       }
       case 'Tab': {
-        // Focus trap: the search input is the only tabbable element in the dialog.
+        if (canBrowse || drill) return;
+        // Other palette modes keep their existing input-only focus.
         event.preventDefault();
         inputRef.current?.focus();
         return;
@@ -468,7 +555,8 @@ export function CommandPalette({
     command: currentMode === 'quick' || currentMode === 'projects' ? 'Actions' : 'Commands',
     project: currentMode === 'projects' || trimmedQuery ? 'Projects' : 'Recent projects',
     file: fileQuery ? 'Files' : 'Recent files',
-    session: currentMode === 'archived' ? 'Archived sessions' : 'Recent sessions',
+    session: drill ? (chats.truncated ? 'Most recent 200 chats' : 'Recent chats')
+      : currentMode === 'archived' ? 'Archived sessions' : 'Recent sessions',
   };
 
   function renderRow(entry: PaletteEntry) {
@@ -510,7 +598,8 @@ export function CommandPalette({
     if (entry.kind === 'project') {
       const { project } = entry;
       return (
-        <div key={key} {...common} title={entry.disabledReason ?? project.path} data-path={project.path}>
+        <div key={key} {...common} title={entry.disabledReason ?? project.path} data-path={project.path}
+          aria-description={canBrowse && !disabled ? 'Enter for a new thread. Alt Enter to browse chats.' : undefined}>
           <span className="palette-row-icon" aria-hidden="true"><Folder size={15} strokeWidth={1.7} /></span>
           <span className="palette-row-label">{project.name}</span>
           <span className="palette-row-description">{project.path}</span>
@@ -519,6 +608,13 @@ export function CommandPalette({
           ) : project.isCurrent ? (
             <span className="palette-row-meta">Current</span>
           ) : null}
+          {canBrowse && !disabled && (
+            <span className="palette-project-drill" aria-hidden="true" title={`Browse chats in ${project.path}`}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={(event) => { event.stopPropagation(); browse(entry); }}>
+              <ChevronRight size={15} />
+            </span>
+          )}
         </div>
       );
     }
@@ -595,20 +691,28 @@ export function CommandPalette({
     >
       <div
         className="palette-panel"
+        data-project-browse={canBrowse || undefined}
         role="dialog"
         aria-modal="true"
         aria-label={display.title}
+        onKeyDown={panelKey}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <div className="palette-search">
-          <Search size={16} className="palette-search-icon" aria-hidden="true" />
-          {currentMode !== 'all' && <span className="palette-scope">{display.title}</span>}
+          {drill ? (
+            <button type="button" className="palette-project-action" title="Back to projects (Esc)"
+              aria-label="Back to projects" onMouseDown={(event) => event.preventDefault()} onClick={goBack}>
+              <ArrowLeft size={15} aria-hidden="true" /> Back
+            </button>
+          ) : <Search size={16} className="palette-search-icon" aria-hidden="true" />}
+          {currentMode !== 'all' && !drill && <span className="palette-scope">{display.title}</span>}
           <input
             ref={inputRef}
             type="text"
             className="palette-search-input"
             role="combobox"
-            aria-label={hint}
+            aria-label={drill ? hint + ' in ' + drill.path : hint}
+            aria-keyshortcuts={projectChoice ? 'Alt+Enter' : undefined}
             aria-expanded="true"
             aria-autocomplete="list"
             aria-controls={LISTBOX_ID}
@@ -617,11 +721,22 @@ export function CommandPalette({
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={handleInputKeydown}
+            onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={() => { composing.current = false; }}
+            onBlur={() => { composing.current = false; }}
             autoComplete="off"
             autoCorrect="off"
             autoCapitalize="off"
             spellCheck={false}
           />
+          {projectChoice && (
+            <button type="button" className="palette-project-action"
+              aria-label={`Browse chats in ${projectChoice.project.path}`} aria-keyshortcuts="Alt+Enter"
+              title={`Browse chats in ${projectChoice.project.path} (Alt+Enter)`}
+              onMouseDown={(event) => event.preventDefault()} onClick={() => browse(projectChoice)}>
+              Browse chats <kbd aria-hidden="true">{browseShortcut}</kbd>
+            </button>
+          )}
           {filtered ? (
             <button
               type="button"
@@ -643,6 +758,7 @@ export function CommandPalette({
           )}
         </div>
 
+        {drill && <div className="palette-project-path" title={drill.path}>{drill.path}</div>}
         <div
           className="palette-list"
           id={LISTBOX_ID}
@@ -650,9 +766,24 @@ export function CommandPalette({
           aria-label={hint}
         >
           {checkingClosed && <div className="palette-files-status" role="status">Checking closed tabs…</div>}
-          {nothing ? (
+          {drill && (chats.loading || chats.unavailable || chats.error) ? (
             <div className="palette-empty" role="status">
-              <p className="palette-empty-title">{currentMode === 'closed' && !filtered
+              <p className="palette-empty-title">
+                {chats.loading ? 'Loading recent chats…' : projectBlocked || (chats.error || inventory?.error
+                  ? 'Could not load recent chats.' : 'This project is no longer available.')}
+              </p>
+              {!chats.loading && !projectBlocked && (chats.error || onRefreshProjects) && (
+                <button type="button" className="button palette-empty-clear" onClick={() => {
+                  inputRef.current?.focus();
+                  if (chats.error) setRetry((value) => value + 1);
+                  else onRefreshProjects?.();
+                }}>Retry</button>
+              )}
+            </div>
+          ) : nothing ? (
+            <div className="palette-empty" role="status">
+              <p className="palette-empty-title">{drill && !filtered ? 'No visible recent chats'
+                : currentMode === 'closed' && !filtered
                 ? 'No closed tabs or recent chats' : 'No matches'}</p>
               <p className="palette-empty-hint">
                 {currentMode === 'closed' && !filtered ? 'Chats you close will appear here.' : fileQuery && filesError !== null
@@ -703,9 +834,9 @@ export function CommandPalette({
           </span>
           <span className="palette-footer-keys">
             <kbd>esc</kbd>
-            close
+            {drill ? 'back' : 'close'}
           </span>
-          {(currentMode === 'all' || currentMode === 'quick') && (
+          {!drill && (currentMode === 'all' || currentMode === 'quick') && (
             <span className="palette-footer-keys"><kbd>&gt;</kbd> commands</span>
           )}
           <span className="palette-footer-brand">

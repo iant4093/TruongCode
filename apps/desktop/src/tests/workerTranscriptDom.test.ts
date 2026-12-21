@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import type { AgentEvent, ComposerCommand, ComposerMcpPrompt, SessionDto, SettingsOverview, WorkspaceSnapshot } from '../contract';
+import type { AgentEvent, ComposerCommand, ComposerMcpPrompt, McpCatalogChangedEvent, SessionDto, SettingsOverview, WorkspaceSnapshot } from '../contract';
 import { draftStorageKey, saveDrafts } from '../lib/drafts';
 import { loadAccessModes, saveAccessModes, type AccessMode } from '../lib/accessMode';
 import { draftAt, loadWorkspaceDrafts, projectPending, saveWorkspaceDrafts, withoutPending } from '../lib/workspaceDrafts';
@@ -19,6 +19,7 @@ const bridge = vi.hoisted(() => ({
   cd: vi.fn(),
   commands: [] as ComposerCommand[],
   prompts: [] as ComposerMcpPrompt[],
+  catalog: null as null | ((event: { payload: McpCatalogChangedEvent }) => void),
   agentEvent: null as null | ((event: { payload: AgentEvent }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }));
@@ -28,6 +29,7 @@ vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: async (name: string, receive: typeof bridge.agentEvent) => {
     if (name === 'agent-event') bridge.agentEvent = receive;
+    if (name === 'mcp-catalog-changed') bridge.catalog = receive as unknown as typeof bridge.catalog;
     return () => {};
   },
 }));
@@ -81,6 +83,7 @@ beforeEach(() => {
   bridge.commands = [];
   bridge.prompts = [];
   bridge.agentEvent = null;
+  bridge.catalog = null;
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -124,6 +127,7 @@ async function mount(
         }
         return displayed;
       case 'get_home_overview': return { workspace_path: '/work/demo', sessions: [], projects: [] };
+      case 'list_mcp_prompts': return bridge.prompts;
       case 'get_composer_menu': return {
         files: ['source files/example.rs', 'src/lib.rs'], commands: bridge.commands, skills: [], mcp_prompts: bridge.prompts,
       };
@@ -2118,6 +2122,112 @@ describe('Desktop back and forward navigation', () => {
     await shortcut(']');
     expect(container.querySelector('#settings-panel-providers')).not.toBeNull();
     expect(calls()).toEqual([]);
+  });
+
+  it('refreshes the visible MCP picker once per burst and ignores resource content notifications', async () => {
+    await mount(false, false, 'build');
+    const server = { name: 'Live', enabled: true, connected: true, tool_count: 2, auth: 'none' };
+    bridge.invoke.mockResolvedValueOnce({ mcp_servers: [server] });
+    await shortcut(';');
+    const modal = container.querySelector('.mcp-picker')!;
+    expect(modal.textContent).toContain('2 tools');
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockClear().mockImplementation(async (name: string, ...args: unknown[]) =>
+      name === 'get_settings_overview' ? { mcp_servers: [{ ...server, tool_count: 4 }] } : host(name, ...args));
+    const emit = (change: McpCatalogChangedEvent['change']) =>
+      bridge.catalog!({ payload: { change, server: 'Live', generation: 1 } });
+    vi.useFakeTimers();
+    try {
+      emit('resource_updated');
+      emit('subscriptions');
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(bridge.invoke).not.toHaveBeenCalled();
+      emit('tools');
+      emit('resources');
+      emit('tools');
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(bridge.invoke.mock.calls.map(([name]) => name)).toEqual(['get_settings_overview']);
+      expect(modal.textContent).toContain('4 tools');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['menu', 'prompts'])('keeps the newer prompt result when a stale %s read finishes last', async (stale) => {
+    const prompt = {
+      name: 'review', server: 'demo', command: 'demo:review', title: null, hint: null,
+      description: 'Review', arguments: [{ name: 'topic', required: true, description: null }],
+    };
+    bridge.prompts = [prompt];
+    await mount(false, false, 'build');
+    const host = bridge.invoke.getMockImplementation()!;
+    let release!: (value: unknown) => void;
+    const older = new Promise<unknown>((resolve) => { release = resolve; });
+    const menu = { files: ['new-name.md'], commands: [], skills: [], mcp_prompts: [] };
+    bridge.invoke.mockClear().mockImplementation(async (name: string, ...args: unknown[]) => {
+      if (name === 'get_composer_menu') return stale === 'menu' ? older : menu;
+      if (name === 'list_mcp_prompts') return stale === 'prompts' ? older : [];
+      return host(name, ...args);
+    });
+    vi.useFakeTimers();
+    try {
+      const change = async () => {
+        bridge.catalog!({ payload: { change: 'prompts', server: 'demo', generation: 42 } });
+        await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      };
+      vi.setSystemTime(Date.now() + 2000);
+      if (stale === 'prompts') await change();
+      await typeDraft('/dem');
+      expect(bridge.invoke).toHaveBeenCalledWith('get_composer_menu');
+      if (stale === 'menu') await change();
+      expect(bridge.invoke).toHaveBeenCalledWith('list_mcp_prompts', { expectedWorkspace: '/work/demo' });
+      await typeDraft('/demo:review topic');
+      const title = () => container.querySelector('.composer-mcp-hint-title');
+      expect(title()).toBeNull();
+      await act(async () => { release(stale === 'menu' ? { ...menu, mcp_prompts: [prompt] } : [prompt]); });
+      expect(title()).toBeNull();
+      expectNoSubmissions();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('updates MCP prompt hints in place without rescanning files, sending, or losing input', async () => {
+    const prompt = {
+      name: 'review', server: 'demo', command: 'demo:review', title: null, hint: null,
+      description: 'Review', arguments: [{ name: 'topic', required: true, description: null }],
+    };
+    await mount(false, false, 'build');
+    const input = await typeDraft('/demo:review topic');
+    const title = () => container.querySelector('.composer-mcp-hint-title')?.textContent;
+    expect(title()).toBeUndefined();
+    input.setSelectionRange(3, 6);
+    bridge.invoke.mockClear();
+    vi.useFakeTimers();
+    try {
+      const burst = async () => {
+        for (let generation = 0; generation < 8; generation += 1) {
+          bridge.catalog!({ payload: { change: 'prompts', server: 'demo', generation } });
+        }
+        await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      };
+      bridge.prompts = [prompt];
+      await burst();
+      expect(bridge.invoke.mock.calls).toEqual([['list_mcp_prompts', { expectedWorkspace: '/work/demo' }]]);
+      expect(title()).toBe('demo/review');
+      bridge.invoke.mockRejectedValueOnce('offline');
+      await burst();
+      expect(title()).toBe('demo/review');
+      bridge.prompts = [];
+      await burst();
+      expect(title()).toBeUndefined();
+      expect(bridge.invoke.mock.calls.map(([name]) => name)).toEqual(Array(3).fill('list_mcp_prompts'));
+      expect(input.value).toBe('/demo:review topic');
+      expect([input.selectionStart, input.selectionEnd]).toEqual([3, 6]);
+      expectNoSubmissions();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('offers only explicit toggles with no command details and updates the live MCP menu', async () => {

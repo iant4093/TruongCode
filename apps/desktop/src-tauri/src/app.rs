@@ -7655,7 +7655,30 @@ impl AppRuntime {
                 path: opencode_core::normalize_path(&skill.path),
             })
             .collect();
-        let mcp_prompts = runtime
+        let mcp_prompts = Self::prompt_catalog(&runtime);
+        Ok(ComposerMenu {
+            commands,
+            files,
+            skills,
+            mcp_prompts,
+        })
+    }
+
+    // Live MCP updates are independent of the workspace file tree and the
+    // command and skill directories. Read just the manager's current cache.
+    pub(crate) async fn list_mcp_prompts(
+        &self,
+        expected_workspace: &str,
+    ) -> Result<Vec<ComposerMcpPrompt>, String> {
+        let runtime = self.require_runtime().await?;
+        if runtime.workspace_key != expected_workspace {
+            return Err("The project changed. Reopen the prompt menu.".to_owned());
+        }
+        Ok(Self::prompt_catalog(&runtime))
+    }
+
+    fn prompt_catalog(runtime: &Runtime) -> Vec<ComposerMcpPrompt> {
+        runtime
             .mcp
             .prompts()
             .into_iter()
@@ -7680,13 +7703,7 @@ impl AppRuntime {
                     hint: if hint.is_empty() { None } else { Some(hint) },
                 }
             })
-            .collect();
-        Ok(ComposerMenu {
-            commands,
-            files,
-            skills,
-            mcp_prompts,
-        })
+            .collect()
     }
 
     /// T79: create or edit one custom slash-command Markdown file.
@@ -9059,10 +9076,27 @@ impl AppRuntime {
             return;
         };
         let mut changes = runtime.mcp.subscribe_changes();
+        let owner = Arc::downgrade(runtime);
+        let host = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
             loop {
                 match changes.recv().await {
                     Ok(change) => {
+                        // A turn or a delayed response may still own the old
+                        // runtime after its workspace has left the display.
+                        let Some(host) = host.upgrade() else {
+                            break;
+                        };
+                        {
+                            let state = host.lock().await;
+                            if state.retired
+                                || !state.runtime.as_ref().is_some_and(|runtime| {
+                                    std::ptr::eq(Arc::as_ptr(runtime), owner.as_ptr())
+                                })
+                            {
+                                break;
+                            }
+                        }
                         let event = McpCatalogChangedEvent {
                             server: change.server,
                             change: catalog_event_kind(change.kind),

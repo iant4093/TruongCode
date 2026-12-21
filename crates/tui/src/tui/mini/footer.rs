@@ -81,6 +81,7 @@ impl Preview {
         &mut self,
         state: &AppState,
         width: u16,
+        settled: bool,
         protect: &impl Fn() -> Option<Protection>,
     ) -> String {
         let status = if state.cancelling {
@@ -96,6 +97,11 @@ impl Preview {
             } else {
                 "Working"
             }
+        } else if !settled {
+            // TurnFinished can arrive before the host confirms the outcome.
+            // The preview may already show the last line of a reply, but
+            // nothing can be retained until the whole turn is settled.
+            "Finishing"
         } else {
             match state.last_stop {
                 Some(TurnStopReason::Cancelled) => "Cancelled",
@@ -126,6 +132,8 @@ impl Preview {
                 ">"
             };
             format!(" {mark} Waiting for the current step")
+        } else if !settled {
+            " Waiting for the final result".to_owned()
         } else if matches!(
             state
                 .transcript

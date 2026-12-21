@@ -5253,6 +5253,70 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   color: var(--text-secondary);
 }
 
+.palette-project-action,
+.palette-project-drill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.palette-project-action kbd {
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 10.5px;
+}
+
+.palette-project-drill {
+  width: 26px;
+  height: 26px;
+  margin: -3px -3px -3px 0;
+  padding: 0;
+}
+
+.palette-project-action:hover,
+.palette-project-drill:hover {
+  background: color-mix(in srgb, var(--text-primary) 10%, transparent);
+  color: var(--text-primary);
+}
+
+.palette-project-action:focus-visible {
+  outline: 1px solid var(--text-secondary);
+}
+
+.palette-project-path {
+  flex: none;
+  padding: 8px 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+@media (max-width: 560px) {
+  .palette-panel[data-project-browse] .palette-scope,
+  .palette-panel[data-project-browse] .palette-footer-brand {
+    display: none;
+  }
+
+  .palette-panel[data-project-browse] .palette-search {
+    gap: 5px;
+    padding-inline: 10px;
+  }
+}
+
 .palette-row-description {
   flex: 1 1 0;
   min-width: 0;

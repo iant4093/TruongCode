@@ -63,6 +63,7 @@ mod palette;
 mod settings;
 mod stats;
 mod workers;
+mod workspace_chats;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_TOOL_OUTPUT_LINES: usize = 40;
@@ -141,7 +142,13 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
             return;
         }
     }
+    let allow_chat = state.tab_idle() && state.worker_parent.is_none();
     if let Overlay::Workspaces(menu) = &mut state.overlay {
+        menu.visible_chat = if allow_chat && menu.list.is_chats() {
+            workspace_chats::visible(area, menu)
+        } else {
+            None
+        };
         if let Some(review) = menu.review.as_mut() {
             review.visible = state.pending_question.is_none()
                 && state.pending_permission.is_none()
@@ -1801,8 +1808,20 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
+        Overlay::Workspaces(menu) if menu.list.is_chats() => {
+            if menu.visible_chat.is_some() {
+                add_key_hint(&mut spans, "Enter", "open chat", theme);
+            }
+            add_key_hint(&mut spans, "↑↓", "choose", theme);
+            add_key_hint(&mut spans, "Tab", "projects", theme);
+            add_key_hint(&mut spans, "F5", "refresh", theme);
+            add_key_hint(&mut spans, "Esc", "close", theme);
+        }
         Overlay::Workspaces(menu) => {
             add_key_hint(&mut spans, "Enter", "open", theme);
+            if menu.list == super::workspace::WorkspaceList::Projects {
+                add_key_hint(&mut spans, "Ctrl+F", "chats", theme);
+            }
             add_key_hint(&mut spans, "↑↓", "choose", theme);
             let list = if matches!(menu.list, super::workspace::WorkspaceList::Worktrees) {
                 "projects"
@@ -3533,6 +3552,10 @@ fn render_workspaces(
         move_session::draw(frame, area, review, theme);
         return;
     }
+    if menu.list.is_chats() {
+        workspace_chats::draw(frame, area, menu, theme);
+        return;
+    }
     let size = menu.matches.len().clamp(1, 7) as u16;
     let rect = centered_rect(
         area,
@@ -3581,7 +3604,7 @@ fn render_workspaces(
     let hint = if menu.list == super::workspace::WorkspaceList::Move {
         "Enter to review the move. Files stay in place."
     } else if matches!(menu.list, super::workspace::WorkspaceList::Projects) {
-        "Use /open <folder> to open another project"
+        "Ctrl+F searches chats across projects · /open <folder> opens another project"
     } else {
         "Drafts and attachments stay with each project"
     };

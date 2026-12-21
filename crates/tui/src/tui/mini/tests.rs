@@ -261,3 +261,27 @@ fn streaming_footer_tracks_the_latest_safe_columns_on_a_narrow_screen() {
         assert!(frame.contains("界"));
     }
 }
+
+#[test]
+fn mini_waits_for_host_settlement_before_announcing_scrollback_or_committing_a_reply() {
+    let mut state = demo();
+    let mut view = Surface::new(&state, true).unwrap();
+    assert!(paint(&mut view, &state, 100).contains("Scrollback on"));
+    state
+        .transcript
+        .push(answer(Uuid::new_v4(), "completed answer"));
+    state.busy = false;
+    state.last_stop = Some(TurnStopReason::Completed);
+    let mut out = Vec::new();
+    view.paint(&mut out, &state, false, Size::new(100, 30), protected)
+        .unwrap();
+    let pending = String::from_utf8(out).unwrap();
+    assert!(pending.contains("Finishing"));
+    assert!(!pending.contains("Ready"));
+    assert!(!pending.contains("Scrollback on"));
+    assert!(!pending.contains("completed answer"));
+    let saved = paint(&mut view, &state, 100);
+    assert!(saved.contains("Ready") && saved.contains("Scrollback on"));
+    assert_eq!(saved.matches("completed answer").count(), 1);
+    assert!(!paint(&mut view, &state, 100).contains("completed answer"));
+}

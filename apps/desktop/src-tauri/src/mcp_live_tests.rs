@@ -188,6 +188,10 @@ fn run_live_mock_stdio() {
         };
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let changed = live_state_changed();
+        if method == "prompts/get" && params["name"] == "summary" {
+            // Simulate an unexpected EOF after a successful catalog refresh.
+            break;
+        }
         let result = match method {
             "initialize" => json!({
                 "protocolVersion": "2025-06-18",
@@ -513,6 +517,44 @@ async fn mcp_catalog_notifications_refresh_display_menu_overview_and_next_turn_t
         "next turn lacks the MCP subscription tools: {turn_tools:?}"
     );
 
+    let before_loss = spawn_count(&log_path);
+    let prompts = runtime
+        .list_mcp_prompts(&bootstrap.workspace_path)
+        .await
+        .unwrap();
+    assert_eq!(prompts.len(), 2);
+    let prior_generation = mcp_sink
+        .catalog()
+        .iter()
+        .map(|event| event.generation)
+        .max()
+        .unwrap();
+    assert!(runtime
+        .invoke_mcp_prompt("live", "summary", Default::default())
+        .await
+        .is_err());
+    mcp_sink
+        .wait_for_catalog(
+            "disconnected prompt catalog",
+            |event| {
+                event.generation > prior_generation && event.change == McpCatalogEventKind::Prompts
+            },
+            WAIT,
+        )
+        .await;
+    assert!(runtime
+        .list_mcp_prompts(&bootstrap.workspace_path)
+        .await
+        .unwrap()
+        .is_empty());
+    let overview = runtime.settings_overview().await.unwrap();
+    let row = mcp_row(&overview, "live");
+    assert!(!row.connected);
+    assert_eq!(
+        (row.tool_count, row.prompt_count, row.resource_count),
+        (0, 0, 0)
+    );
+    assert_eq!(spawn_count(&log_path), before_loss);
     runtime.shutdown().await;
     provider.shutdown().await;
 }

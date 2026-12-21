@@ -12,12 +12,25 @@ use super::state::{AppState, Effect, NoticeKind, Overlay};
 pub enum WorkspaceList {
     /// The most recently used root chat in each local project.
     Projects,
+    /// Saved, non-archived primary chats across local projects.
+    Chats {
+        /// Highlight this exact chat if a refresh changes row order.
+        focus: Option<Uuid>,
+    },
     /// Existing Git checkouts of the displayed repository.
     Worktrees,
     /// Existing projects and sibling checkouts available for a reviewed move.
     Move,
     /// Preview the exact path passed to /open, relative to this workspace.
     Folder(PathBuf),
+}
+
+pub(super) const RECENT_CHAT_LIMIT: usize = 512;
+
+impl WorkspaceList {
+    pub(super) fn is_chats(&self) -> bool {
+        matches!(self, Self::Chats { .. })
+    }
 }
 
 /// A host action is scoped to the session in which it was requested.
@@ -55,6 +68,16 @@ pub struct WorkspaceTarget {
     pub(super) identity: DirectoryId,
     pub(super) session: Option<Uuid>,
     pub(super) repository: Option<String>,
+    pub(super) chat: Option<std::sync::Arc<ChatSelection>>,
+}
+
+/// Bind the exact pair of records rendered in the cross-project chat picker.
+/// Older chats in a project must never resolve to its most recent chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ChatSelection {
+    pub(super) source: std::sync::Arc<opencode_storage::repository::SessionRecord>,
+    pub(super) directory: DirectoryId,
+    pub(super) destination: opencode_storage::repository::SessionRecord,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +95,7 @@ pub(super) struct WorkspaceRow {
 }
 
 /// Filter state belongs to this modal. It never edits the prompt beneath it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WorkspaceMenu {
     pub(super) session: Uuid,
     pub(super) list: WorkspaceList,
@@ -81,6 +104,17 @@ pub struct WorkspaceMenu {
     pub(super) selected: usize,
     pub(super) query: String,
     pub(super) review: Option<Box<MoveReview>>,
+    pub(super) visible_chat: Option<Uuid>,
+}
+
+impl std::fmt::Debug for WorkspaceMenu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceMenu")
+            .field("scope", &self.title())
+            .field("matches", &self.matches.len())
+            .field("selected", &self.selected)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WorkspaceMenu {
@@ -99,13 +133,21 @@ impl WorkspaceMenu {
             selected: 0,
             query: String::new(),
             review: None,
+            visible_chat: None,
         };
         menu.edit(Some(query));
         if let Some(path) = selected {
             menu.selected = menu
                 .matches
                 .iter()
-                .position(|&i| menu.rows[i].target.path == path)
+                .position(|&i| {
+                    let target = &menu.rows[i].target;
+                    target.path == path
+                        && match menu.list {
+                            WorkspaceList::Chats { focus } => target.session == focus,
+                            _ => true,
+                        }
+                })
                 .unwrap_or_default();
         }
         menu
@@ -114,6 +156,7 @@ impl WorkspaceMenu {
     pub(super) fn title(&self) -> &'static str {
         match self.list {
             WorkspaceList::Projects => "Recent projects",
+            WorkspaceList::Chats { .. } => "Chats across projects",
             WorkspaceList::Move => "Move chat to",
             WorkspaceList::Worktrees => "Git worktrees",
             WorkspaceList::Folder(_) => "Open folder",
@@ -130,10 +173,14 @@ impl WorkspaceMenu {
         if self.review.is_some() {
             return;
         }
+        self.visible_chat = None;
         if let Some(text) = text {
             let room = 256usize.saturating_sub(self.query.chars().count());
-            self.query
-                .extend(text.chars().filter(|c| !c.is_control()).take(room));
+            self.query.extend(
+                text.chars()
+                    .filter(|&c| !super::palette::unsafe_character(c))
+                    .take(room),
+            );
         } else {
             self.query.pop();
         }
@@ -144,8 +191,13 @@ impl WorkspaceMenu {
             .iter()
             .enumerate()
             .filter_map(|(i, row)| {
-                let text = format!("{} {} {}", row.label, row.resume, row.target.path.display())
-                    .to_lowercase();
+                let mut text =
+                    format!("{} {} {}", row.label, row.resume, row.target.path.display())
+                        .to_lowercase();
+                if let Some(chat) = &row.target.chat {
+                    text.push(' ');
+                    text.push_str(&chat.destination.id.to_string());
+                }
                 query
                     .split_whitespace()
                     .all(|word| text.contains(word))
@@ -205,6 +257,14 @@ impl AppState {
         if menu.review.is_some() {
             return Vec::new();
         }
+        if menu.list.is_chats()
+            && (move_requested
+                || menu.visible_chat.is_none()
+                || menu.visible_chat != row.target.session
+                || row.target.chat.is_none())
+        {
+            return Vec::new();
+        }
         let action = if move_requested || menu.list == WorkspaceList::Move {
             if row.current || matches!(menu.list, WorkspaceList::Folder(_)) {
                 self.push_notice(
@@ -242,18 +302,49 @@ impl AppState {
         }]
     }
 
+    pub(super) fn toggle_workspace_chats(&mut self) -> Vec<Effect> {
+        let Overlay::Workspaces(menu) = &self.overlay else {
+            return Vec::new();
+        };
+        let list = match menu.list {
+            WorkspaceList::Projects => WorkspaceList::Chats { focus: None },
+            WorkspaceList::Chats { .. } => WorkspaceList::Projects,
+            _ => return Vec::new(),
+        };
+        self.browse_workspace_list(list, false)
+    }
+
     pub(super) fn refresh_workspaces(&mut self, toggle: bool) -> Vec<Effect> {
         let Overlay::Workspaces(menu) = &self.overlay else {
             return Vec::new();
         };
         let list = match (&menu.list, toggle) {
             (WorkspaceList::Move, _) => WorkspaceList::Move,
-            (WorkspaceList::Worktrees, true) => WorkspaceList::Projects,
+            (WorkspaceList::Worktrees | WorkspaceList::Chats { .. }, true) => {
+                WorkspaceList::Projects
+            }
             (_, true) => WorkspaceList::Worktrees,
             (current, false) => current.clone(),
         };
+        self.browse_workspace_list(list, toggle)
+    }
+
+    fn browse_workspace_list(&mut self, list: WorkspaceList, clear: bool) -> Vec<Effect> {
+        let Overlay::Workspaces(menu) = &self.overlay else {
+            return Vec::new();
+        };
+        if menu.review.is_some() || self.session_id != Some(menu.session) {
+            return vec![];
+        }
         let selected = menu.selection().map(|row| row.target.path.clone());
-        let query = if toggle && menu.list != WorkspaceList::Move {
+        let list = if list.is_chats() {
+            WorkspaceList::Chats {
+                focus: menu.selection().and_then(|row| row.target.session),
+            }
+        } else {
+            list
+        };
+        let query = if clear && menu.list != WorkspaceList::Move {
             String::new()
         } else {
             menu.query.clone()
