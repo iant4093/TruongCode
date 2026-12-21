@@ -20,12 +20,13 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, Notify};
 
+use super::document::Document;
 use super::protocol::{
     encode_frame, initialize_params, normalize_publish, notification_message, request_message,
     response_message, sync_kind_from_result, FrameDecoder,
 };
 use super::transport::{LspConnection, LspServerProcess, LspTransport};
-use super::uri::{canonical_key, path_to_file_uri};
+use super::uri::canonical_file_uri;
 use super::{lock_unpoisoned, Language, LspConfig, LspServerConfig};
 
 /// Bound on waiting for the `shutdown` request response during graceful close.
@@ -375,20 +376,21 @@ impl ServerSession {
 
     /// Ensure the on-disk content of `path` is synced to the server and collect
     /// its diagnostics.
-    pub(crate) async fn diagnostics(&self, path: &Path, language_id: &str) -> Vec<LspDiagnostic> {
+    pub(crate) async fn diagnostics(
+        &self,
+        document: &Document,
+        language_id: &str,
+    ) -> Vec<LspDiagnostic> {
         // One document operation at a time per language server. This keeps
         // didOpen/didChange versions ordered and makes concurrent `diagnostics`
         // calls safe; every wait below is bounded so the lock cannot be held
         // indefinitely.
         let _document_guard = self.doc_lock.lock().await;
-        let content = match tokio::fs::read_to_string(path).await {
-            Ok(content) => content,
-            Err(error) => {
-                tracing::debug!(path = %path.display(), error = %error, "could not read file for LSP document sync");
-                return Vec::new();
-            }
+        let Some(content) = document.read().await else {
+            return Vec::new();
         };
-        let key = canonical_key(path);
+        let path = &document.path;
+        let key = document.key.clone();
         let sync = {
             let mut documents = lock_unpoisoned(&self.documents);
             match documents.get_mut(&key) {
@@ -428,7 +430,7 @@ impl ServerSession {
                 if !sync_enabled {
                     return self.inner.cached_diagnostics(&key, path);
                 }
-                let Some(uri) = path_to_file_uri(&key) else {
+                let Some(uri) = canonical_file_uri(&key) else {
                     tracing::debug!(path = %path.display(), "cannot build a file URI for LSP document sync");
                     return Vec::new();
                 };
@@ -450,7 +452,7 @@ impl ServerSession {
                 if !sync_enabled {
                     return self.inner.cached_diagnostics(&key, path);
                 }
-                let Some(uri) = path_to_file_uri(&key) else {
+                let Some(uri) = canonical_file_uri(&key) else {
                     tracing::debug!(path = %path.display(), "cannot build a file URI for LSP document sync");
                     return Vec::new();
                 };

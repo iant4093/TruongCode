@@ -14773,6 +14773,32 @@ html[data-resolved-scheme='light'] .session-result-source {
   box-shadow: inset 0 0 0 2px #6b6b6b;
 }
 
+/* Use the existing close glyph's space. Hover and keyboard focus always
+   reveal the real button, without moving the title or its status marks. */
+:is(.session-tab-close, .top-tab-close):has(> .tab-digit):not(:hover, :focus-visible) {
+  opacity: 1;
+}
+
+:is(.session-tab-close, .top-tab-close):has(> .tab-digit):not(:hover, :focus-visible) > svg {
+  display: none;
+}
+
+:is(.session-tab-close, .top-tab-close):is(:hover, :focus-visible) > .tab-digit {
+  display: none;
+}
+
+.tab-digit {
+  display: grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 4px;
+  color: var(--surface-main);
+  background-color: var(--text-primary);
+  font: 600 11px/1 var(--font-mono);
+  pointer-events: none;
+}
+
 .session-tab-preview {
   position: fixed;
   z-index: 80;

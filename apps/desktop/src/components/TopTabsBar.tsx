@@ -32,6 +32,7 @@ import {
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { MAX_OPEN_TABS } from '../lib/tabs';
 import type { PrepareTabMove } from '../lib/tabDrag';
+import { useTabHints } from './TabHints';
 import { useTabRename, type PrepareTabRename } from '../lib/sessionTabs';
 import { TAB_MOVE_HINT, useTabDrag } from './TabDrag';
 import { GroupSelected, sectionTabs, type TabSectionControls } from './TabSections';
@@ -44,6 +45,7 @@ export function TopTabsBar({
   ariaShortcuts,
   tabs,
   tabSections,
+  numberedTabs,
   view,
   nativeTitlebar,
   canReopen,
@@ -71,6 +73,7 @@ export function TopTabsBar({
   ariaShortcuts?: ShortcutAria;
   tabs: readonly SessionPreviewTab[];
   tabSections?: TabSectionControls;
+  numberedTabs?: readonly { id: string }[];
   view: AppView;
   nativeTitlebar: boolean;
   canReopen: boolean;
@@ -99,6 +102,7 @@ export function TopTabsBar({
   const activeTab = tabs.find((tab) => tab.active) ?? null;
   const drag = useTabDrag(onPrepareTabMove, disabled || menuOpen || !!tabSections?.blocked);
   const preview = useSessionTabPreview(tabs, disabled || menuOpen || drag.active);
+  const numbers = useTabHints(numberedTabs, tabSections?.isMac, disabled || menuOpen || drag.active);
   const rename = useTabRename(onPrepareTabRename, disabled || menuOpen || drag.active || !!tabSections?.selection);
 
   useEffect(() => {
@@ -178,6 +182,7 @@ export function TopTabsBar({
                 key={tab.id}
                 role="tab"
                 aria-selected={tab.active}
+                aria-keyshortcuts={numbers.shortcut(tab.id)}
                 tabIndex={tab.active ? 0 : -1}
                 {...preview.tabProps(tab)}
                 {...drag.tabProps(tab.id)}
@@ -256,6 +261,7 @@ export function TopTabsBar({
                   }}
                 >
                   <X size={12} aria-hidden="true" />
+                  {numbers.badge(tab.id)}
                 </button>
               </div>
             ))}

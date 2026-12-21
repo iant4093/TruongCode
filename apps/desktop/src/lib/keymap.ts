@@ -1135,7 +1135,7 @@ export function chordFromEvent(event: KeyEventLike, isMac: boolean): string | nu
 // Validation, reserved keys and conflict detection
 // ---------------------------------------------------------------------------
 
-const TAB_DIGITS: readonly string[] = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
+export const TAB_DIGITS: readonly string[] = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
 function buildReservedEntries(isMac: boolean): Map<string, string> {
   const pairs: Array<[string, string]> = [

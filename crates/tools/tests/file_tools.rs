@@ -4869,3 +4869,32 @@ async fn unified_proposal_shows_all_hunks_for_the_same_file_before_validation() 
     assert!(!h.exists("large.txt"));
     assert!(h.snapshots.calls().is_empty());
 }
+
+#[tokio::test]
+async fn successful_edit_does_not_implicitly_reopen_a_read_denied_file_for_diagnostics() {
+    struct NoPrivateRead;
+    #[async_trait]
+    impl PermissionRequester for NoPrivateRead {
+        fn is_explicitly_denied(&self, action: PermissionAction, target: &str) -> bool {
+            action == PermissionAction::Read && target.ends_with("/private-src")
+        }
+        async fn request(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            assert_eq!(request.action, PermissionAction::Edit);
+            Ok(PermissionDecision::Allow)
+        }
+    }
+    let mut h = Harness::new(AgentMode::Build);
+    h.ctx.permission_requester = Arc::new(NoPrivateRead);
+    let lsp = h.enable_lsp();
+    for path in ["private-src/file.rs", "public/file.rs"] {
+        WriteTool::new()
+            .execute(json!({"path":path,"content":"fn written() {}"}), &h.ctx)
+            .await
+            .unwrap();
+        assert_eq!(h.read_fixture(path), "fn written() {}");
+    }
+    assert_eq!(lsp.calls(), vec![h.root().join("public/file.rs")]);
+}

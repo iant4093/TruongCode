@@ -3918,6 +3918,7 @@ dependencies = [
  "directories",
  "futures",
  "keyring",
+ "libc",
  "lsp-types",
  "opencode-core",
  "reqwest",
@@ -3933,6 +3934,7 @@ dependencies = [
  "toml",
  "tracing",
  "uuid",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 

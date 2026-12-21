@@ -40,20 +40,27 @@ pub(crate) fn path_to_file_uri(path: &Path) -> Option<Uri> {
     if !local_windows_path(path) {
         return None;
     }
-    let absolute = canonical_key(path);
-    #[cfg(windows)]
-    if !local_windows_path(&absolute) {
+    canonical_file_uri(&canonical_key(path))
+}
+
+/// Encode the already checked physical path. Resolving it again here could
+/// redirect a notification after a rename. On Unix a backslash is file data.
+pub(crate) fn canonical_file_uri(absolute: &Path) -> Option<Uri> {
+    if !absolute.is_absolute() {
         return None;
     }
-    let raw = absolute.to_string_lossy();
-    let normalized = raw.replace('\\', "/");
-    // Windows canonical paths look like `\\?\C:\...`; drop the verbatim prefix.
-    let stripped = normalized.strip_prefix("//?/").unwrap_or(&normalized);
-    let path_part = if stripped.starts_with('/') {
-        stripped.to_owned()
-    } else {
+    #[cfg(windows)]
+    if !local_windows_path(absolute) {
+        return None;
+    }
+    #[cfg(windows)]
+    let path_part = {
+        let normalized = absolute.to_str()?.replace('\\', "/");
+        let stripped = normalized.strip_prefix("//?/").unwrap_or(&normalized);
         format!("/{stripped}")
     };
+    #[cfg(not(windows))]
+    let path_part = absolute.to_str()?.to_owned();
     let encoded = percent_encode(&path_part);
     format!("file://{encoded}").parse::<Uri>().ok()
 }

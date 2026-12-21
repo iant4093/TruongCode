@@ -1942,3 +1942,135 @@ async fn trusted_lsp_routes_custom_extensions_to_one_lazy_server_with_initializa
     manager.shutdown().await;
     wait_for_method(&server, "exit").await;
 }
+
+#[tokio::test]
+async fn unsafe_and_large_documents_never_start_a_server_and_valid_content_still_works() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let external = outside.path().join("external.rs");
+    std::fs::write(&external, "outside data").unwrap();
+    let folder = root.path().join("folder.rs");
+    std::fs::create_dir(&folder).unwrap();
+    let file = root.path().join("test.rs");
+    let server = fake_server(|mut io| async move {
+        accept_initialize(&mut io, 0).await;
+        let message = io.expect_recv("open good file").await;
+        assert_eq!(message["method"], "textDocument/didOpen");
+        let doc = &message["params"]["textDocument"];
+        assert_eq!(doc["text"], "fn good() {}");
+        publish_diagnostics(
+            &mut io,
+            doc["uri"].as_str().unwrap(),
+            json!([diagnostic_error("accepted")]),
+            0,
+        )
+        .await;
+        serve_until_shutdown(&mut io).await;
+    });
+    let manager =
+        server.manager(base_config(root.path()).with_wait_timeout(Duration::from_secs(2)));
+    for path in [&external, &folder] {
+        assert!(manager.diagnostics(path).await.is_empty());
+    }
+    #[cfg(unix)]
+    {
+        let link = root.path().join("link.rs");
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+        assert!(manager.diagnostics(&link).await.is_empty());
+    }
+    for data in [b"\0looks utf8".as_slice(), b"\xff\xff"] {
+        std::fs::write(&file, data).unwrap();
+        assert!(manager.diagnostics(&file).await.is_empty());
+    }
+    std::fs::File::create(&file)
+        .unwrap()
+        .set_len(2 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(manager.diagnostics(&file).await.is_empty());
+    assert_eq!(server.transport.call_count(), 0);
+    std::fs::write(&file, "fn good() {}").unwrap();
+    let result = manager.diagnostics(&file).await;
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].message, "accepted");
+    std::fs::write(&file, "secret\0message").unwrap();
+    assert!(manager.diagnostics(&file).await.is_empty());
+    manager.shutdown().await;
+    wait_for_method(&server, "exit").await;
+    assert_eq!(server.transport.call_count(), 1);
+    assert!(!server
+        .methods()
+        .iter()
+        .any(|m| m == "textDocument/didChange"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn changed_parent_link_during_initialize_cannot_redirect_the_first_lsp_sync() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let sub = root.path().join("src");
+    std::fs::create_dir(&sub).unwrap();
+    let path = sub.join("mod.rs");
+    std::fs::write(&path, "fn local(){}").unwrap();
+    std::fs::write(other.path().join("mod.rs"), "secret outside").unwrap();
+    let backup = root.path().join("old");
+    let target = other.path().to_owned();
+    let server = fake_server(move |mut io| async move {
+        // The manager already inspected the first content. Change a parent
+        // before allowing the server to finish initialization.
+        std::fs::rename(&sub, backup).unwrap();
+        symlink(&target, &sub).unwrap();
+        accept_initialize(&mut io, 0).await;
+        serve_until_shutdown(&mut io).await;
+    });
+    let manager = server.manager(base_config(root.path()));
+    assert!(manager.diagnostics(&path).await.is_empty());
+    manager.shutdown().await;
+    wait_for_method(&server, "exit").await;
+    assert_eq!(
+        server.methods(),
+        ["initialize", "initialized", "shutdown", "exit"]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_root_retarget_and_literal_backslashes_keep_a_stable_scope() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let other = temp.path().join("other");
+    let alias = temp.path().join("alias");
+    for base in [&root, &other] {
+        std::fs::create_dir(base).unwrap();
+        std::fs::write(base.join(r"a\b.rs"), "fn local(){}").unwrap();
+    }
+    symlink(&root, &alias).unwrap();
+    let server = fake_server(|mut io| async move {
+        accept_initialize(&mut io, 0).await;
+        let message = io.expect_recv("open literal backslash").await;
+        let uri = message["params"]["textDocument"]["uri"].as_str().unwrap();
+        assert!(uri.ends_with("/a%5Cb.rs"));
+        publish_diagnostics(&mut io, uri, json!([diagnostic_error("local")]), 0).await;
+        serve_until_shutdown(&mut io).await;
+    });
+    let manager = server.manager(base_config(&alias).with_wait_timeout(Duration::from_secs(2)));
+    let path = alias.join(r"a\b.rs");
+    let result = manager.diagnostics(&path).await;
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].path, path);
+    std::fs::remove_file(&alias).unwrap();
+    symlink(other, &alias).unwrap();
+    assert!(manager.diagnostics(&path).await.is_empty());
+    manager.shutdown().await;
+    wait_for_method(&server, "exit").await;
+    assert_eq!(
+        server
+            .methods()
+            .iter()
+            .filter(|method| method.starts_with("textDocument/"))
+            .count(),
+        1
+    );
+}

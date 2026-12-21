@@ -32,7 +32,7 @@ use opencode_core::path_util::normalize_path;
 use opencode_core::permission::PermissionAction;
 use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 
-use crate::path_guard::guard_workspace_path;
+use crate::path_guard::{guard_workspace_path, DenyFilter};
 
 pub mod instructions;
 mod page;
@@ -978,6 +978,20 @@ pub(crate) async fn publish_diagnostics(ctx: &ToolContext, path: &Path) {
     let Some(client) = &ctx.lsp_client else {
         return;
     };
+    // A write-only approval does not override a read denial. Re-check the
+    // logical path and physical aliases after a read or edit changed hands.
+    let Ok(filter) = DenyFilter::new(ctx, PermissionAction::Read) else {
+        return;
+    };
+    let Some(target) = path
+        .to_str()
+        .and_then(|path| guard_workspace_path(ctx, path).ok())
+    else {
+        return;
+    };
+    if filter.blocked(&target) || ctx.cancel.is_cancelled() {
+        return;
+    }
     let diagnostics = client.diagnostics(path).await;
     ctx.events.publish(AgentEvent::DiagnosticsUpdated {
         session_id: ctx.session_id,

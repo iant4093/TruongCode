@@ -20,6 +20,7 @@ use super::uri::{canonical_key, file_uri_to_path, path_to_file_uri};
 /// error instead of allocating unbounded memory.
 const MAX_CONTENT_LENGTH: usize = 64 * 1024 * 1024;
 
+const MAX_HEADER_LENGTH: usize = 16 * 1024;
 const HEADER_TERMINATOR: &[u8] = b"\r\n\r\n";
 
 /// A fatal problem with the `Content-Length` framing of a server stream.
@@ -54,11 +55,16 @@ impl FrameDecoder {
     /// Return the next complete message body, `Ok(None)` when more bytes are
     /// needed, or an error when the framing is unrecoverable.
     pub(crate) fn next_frame(&mut self) -> Result<Option<Vec<u8>>, FramingError> {
-        let Some(header_end) = self
+        let Some(header_end) = self.buffer[..self
             .buffer
+            .len()
+            .min(MAX_HEADER_LENGTH + HEADER_TERMINATOR.len())]
             .windows(HEADER_TERMINATOR.len())
             .position(|window| window == HEADER_TERMINATOR)
         else {
+            if self.buffer.len() >= MAX_HEADER_LENGTH + HEADER_TERMINATOR.len() {
+                return Err(FramingError::InvalidHeader);
+            }
             return Ok(None);
         };
         let header = std::str::from_utf8(&self.buffer[..header_end])
@@ -77,7 +83,9 @@ impl FrameDecoder {
                     .trim()
                     .parse::<usize>()
                     .map_err(|_| FramingError::InvalidContentLength)?;
-                content_length = Some(length);
+                if content_length.replace(length).is_some() {
+                    return Err(FramingError::InvalidHeader);
+                }
             }
             // Other headers (`Content-Type`, ...) are tolerated and ignored.
         }
@@ -274,6 +282,30 @@ mod tests {
             .next_frame()
             .expect("frame decodes")
             .map(|body| serde_json::from_slice(&body).expect("valid JSON body"))
+    }
+
+    #[test]
+    fn rejects_unterminated_oversized_and_ambiguous_headers_but_allows_large_bodies() {
+        for data in [
+            vec![b'x'; MAX_HEADER_LENGTH + 4],
+            format!(
+                "X-Test: {}\r\nContent-Length: 1\r\n\r\n0",
+                "x".repeat(MAX_HEADER_LENGTH)
+            )
+            .into_bytes(),
+            b"Content-Length: 2\r\ncontent-length: 1\r\n\r\n{}".to_vec(),
+        ] {
+            let mut decoder = FrameDecoder::new();
+            decoder.push(&data);
+            assert!(matches!(
+                decoder.next_frame(),
+                Err(FramingError::InvalidHeader)
+            ));
+        }
+        let large = json!({"text":"a".repeat(MAX_HEADER_LENGTH * 3)});
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&encode_frame(&large).unwrap());
+        assert_eq!(take_frame(&mut decoder), Some(large));
     }
 
     #[test]

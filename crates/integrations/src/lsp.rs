@@ -18,7 +18,9 @@
 //!   lifetime of the manager and `diagnostics` returns an empty vector. The
 //!   failure is logged through `tracing` at `debug` level; nothing is printed to
 //!   stdout and nothing panics.
-//! * **Document sync** — the current file content is read from disk on every
+//! * **Document sync** — only regular UTF-8 documents up to 2 MiB inside the
+//!   pinned workspace are shared (the starting directory for a rootless
+//!   session). The current file content is read from disk on every
 //!   call. The first call sends `textDocument/didOpen` with the language id and
 //!   text; later calls whose content changed send `textDocument/didChange` with
 //!   a full-text replacement (no `range`). LSP defines a range-less change as a
@@ -82,6 +84,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use opencode_core::lsp::{LspClient, LspDiagnostic};
 
+mod document;
 mod protocol;
 mod session;
 mod transport;
@@ -371,6 +374,7 @@ pub struct LspManager {
     config: LspConfig,
     transport: Arc<dyn LspTransport>,
     slots: BTreeMap<Language, tokio::sync::Mutex<Slot>>,
+    document_root: Option<PathBuf>,
     closed: AtomicBool,
     /// Serializes concurrent `shutdown()` calls: a second caller waits until
     /// the first has finished stopping the servers it collected.
@@ -411,10 +415,17 @@ impl LspManager {
             .keys()
             .map(|language| (*language, tokio::sync::Mutex::new(Slot::Idle)))
             .collect();
+        // Capture the physical root once. A replacement of a workspace
+        // alias must not enlarge an existing server's document scope.
+        let document_root =
+            std::fs::canonicalize(config.root.as_deref().unwrap_or_else(|| Path::new(".")))
+                .ok()
+                .filter(|root| root.is_dir());
         Self {
             config,
             transport,
             slots,
+            document_root,
             closed: AtomicBool::new(false),
             shutdown_lock: tokio::sync::Mutex::new(()),
         }
@@ -456,7 +467,11 @@ impl LspManager {
     }
 
     /// Return the running session for `language`, starting it on first use.
-    async fn session(&self, language: Language) -> Option<Arc<ServerSession>> {
+    async fn session(
+        &self,
+        language: Language,
+        document: &document::Document,
+    ) -> Option<Arc<ServerSession>> {
         let slot_mutex = self.slots.get(&language)?;
         let mut guard = slot_mutex.lock().await;
         if self.closed.load(Ordering::Acquire) {
@@ -491,6 +506,12 @@ impl LspManager {
             *guard = Slot::Unavailable;
             return None;
         };
+        // Only a cold server needs a preflight read. An invalid first
+        // document must not start the server or permanently disable it.
+        document.read().await?;
+        if self.is_closed() {
+            return None;
+        }
         match ServerSession::start(language, server, &self.config, &self.transport).await {
             Ok(session) => {
                 *guard = Slot::Running(session.clone());
@@ -560,17 +581,16 @@ impl LspClient for LspManager {
             tracing::trace!(path = %path.display(), "no language server configured for this file extension");
             return Vec::new();
         };
-        // Do not spawn a language server for a path that cannot be read as UTF-8
-        // text (missing file, directory, binary). The session reads the file
-        // again under its document lock to obtain the content it actually syncs.
-        if let Err(error) = tokio::fs::read_to_string(path).await {
-            tracing::debug!(path = %path.display(), error = %error, "skipping LSP diagnostics: file is not readable text");
-            return Vec::new();
-        }
-        let Some(session) = self.session(language).await else {
+        let Some(root) = self.document_root.as_deref() else {
             return Vec::new();
         };
-        let diagnostics = session.diagnostics(path, language_id).await;
+        let Some(document) = document::Document::resolve(root, path).await else {
+            return Vec::new();
+        };
+        let Some(session) = self.session(language, &document).await else {
+            return Vec::new();
+        };
+        let diagnostics = session.diagnostics(&document, language_id).await;
         if !session.is_alive() {
             self.retire(language, &session).await;
         }

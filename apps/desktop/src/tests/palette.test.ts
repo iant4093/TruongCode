@@ -807,3 +807,14 @@ it('keeps workspace permission defaults separate from the global toggle and disa
   const blocked = paletteCommands(commandInput({ workspaceAccess: { label: 'Ask', blocked: 'Busy workspace' } }));
   expect(blocked.find((command) => command.id === 'workspace-auto-accept')?.disabledReason).toBe('Busy workspace');
 });
+
+it('distinguishes section history from file snapshot undo and blocks stale actions', () => {
+  const find = (locked: boolean) => paletteCommands(commandInput({
+    settingsLocked: locked, sectionHistory: { undo: true, redo: false },
+  })).filter((item) => item.id.endsWith('-tab-section'));
+  const actions = find(false);
+  expect(actions.map((a) => [a.label, !!a.disabled])).toEqual([
+    ['Undo tab section change', false], ['Redo tab section change', true],
+  ]);
+  expect(find(true).every((action) => action.disabledReason === 'Another action is in progress')).toBe(true);
+});

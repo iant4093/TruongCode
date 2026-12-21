@@ -105,11 +105,11 @@ export function loadTabSections(): TabSection[] {
   }
 }
 
-function sameSections(a: readonly TabSection[], b: readonly TabSection[]) {
+export function sameSections(a: readonly TabSection[], b: readonly TabSection[], includeFolds = true) {
   return a.length === b.length && a.every((section, i) => {
     const other = b[i]!;
     return section.workspace === other.workspace && section.id === other.id && section.name === other.name &&
-      section.folded === other.folded && section.recentFolded === other.recentFolded &&
+      (!includeFolds || section.folded === other.folded && section.recentFolded === other.recentFolded) &&
       section.members.length === other.members.length && section.members.every((id, j) => id === other.members[j]);
   });
 }
@@ -118,11 +118,22 @@ function sameSections(a: readonly TabSection[], b: readonly TabSection[]) {
 // silently truncate the user's previous sections to fit a new one.
 export function saveTabSections(before: readonly TabSection[], next: readonly TabSection[]): 'ok' | 'stale' | 'full' {
   try {
-    const current = parseTabSections(localStorage.getItem(TAB_SECTIONS_KEY));
+    const source = localStorage.getItem(TAB_SECTIONS_KEY);
+    if (source !== null && source.length > MAX_STORAGE_LENGTH) return 'full';
+    const current = parseTabSections(source);
+    // A partial read can be displayed safely, but replacing it could erase
+    // sections or memberships the parser skipped. Only write complete data.
+    if (source !== null) {
+      const rows: unknown = JSON.parse(source);
+      if (!Array.isArray(rows) || rows.length !== current.length ||
+          rows.some((row, i) => !Array.isArray(row?.members) || row.members.length !== current[i]?.members.length ||
+            [row.folded, row.recentFolded].some((v) => v !== undefined && typeof v !== 'boolean'))) return 'full';
+    }
     if (!sameSections(current, before)) return 'stale';
     const raw = JSON.stringify(next);
     const canonical = parseTabSections(raw);
     if (raw.length > MAX_STORAGE_LENGTH || !sameSections(canonical, next)) return 'full';
+    if (localStorage.getItem(TAB_SECTIONS_KEY) !== source) return 'stale';
     if (next.length) localStorage.setItem(TAB_SECTIONS_KEY, JSON.stringify(canonical));
     else localStorage.removeItem(TAB_SECTIONS_KEY);
     return 'ok';

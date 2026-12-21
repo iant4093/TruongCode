@@ -113,6 +113,8 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'reopen-tab': RotateCcw,
   'search-closed-tabs': Search,
   'snoozed-tabs': Clock3,
+  'undo-tab-section': Undo2,
+  'redo-tab-section': Redo2,
   'zoom-in': ZoomIn,
   'zoom-out': ZoomOut,
   'zoom-reset': RotateCcw,

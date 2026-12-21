@@ -464,3 +464,138 @@ describe('tab movement in the workbench', () => {
     stableChat();
   });
 });
+
+describe('undo and redo tab section changes', () => {
+  const scrollIntoView = Element.prototype.scrollIntoView;
+  beforeEach(() => { Element.prototype.scrollIntoView = vi.fn(); });
+  afterEach(() => { Element.prototype.scrollIntoView = scrollIntoView; });
+  async function chord(anchor: HTMLElement, options: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent('keydown', {
+      key: 'z', code: 'KeyZ', ctrlKey: true, bubbles: true, cancelable: true, ...options,
+    });
+    await act(async () => {
+      anchor.focus();
+      anchor.dispatchEvent(event);
+    });
+    return event.defaultPrevented;
+  }
+
+  async function reorder() {
+    await context(tab('Beta'));
+    await click(item('later'));
+    expect(loadTabSections()[0]?.members).toEqual([sessions[0]!.id, sessions[2]!.id, sessions[1]!.id]);
+  }
+
+  async function command(label: string) {
+    await key(window, 'k', { code: 'KeyK', ctrlKey: true, shiftKey: true });
+    const query = node<HTMLInputElement>('.palette-search-input');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(query, label);
+      query.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    return node('.palette-command-row[aria-label="' + label + '"]');
+  }
+
+  it.each([false, true])('routes undo from focused tabs and redo from the section menu (top=%s)', async (top) => {
+    await mount({ grouped: true, top, duplicate: true, running: 2 });
+    const before = names();
+    await reorder();
+    const moved = names();
+    expect(await chord(tab('Beta2'))).toBe(true);
+    expect(names()).toEqual(before);
+    expect(loadTabSections()).toEqual([group]);
+    expect(document.activeElement).toBe(tab('Beta2'));
+    await context(node('.tab-section-heading.is-tabs'));
+    await click(item('redo-tab-section'));
+    expect(names()).toEqual(moved);
+    expect(tab('Alpha').getAttribute('aria-selected')).toBe('true');
+    expect(draft()).toBe('Keep my draft');
+    expect(forbidden()).toEqual([]);
+  });
+
+  it('never steals editor, composition or menu undo and refuses an active multi-selection', async () => {
+    await mount({ grouped: true });
+    await reorder();
+    const before = names();
+    expect(await chord(node('textarea'))).toBe(false);
+    expect(await chord(tab('Beta'), { isComposing: true })).toBe(false);
+    expect(await chord(tab('Beta'), { altKey: true })).toBe(false);
+    await context(tab('Beta'));
+    expect(await chord(item('organize'))).toBe(false);
+    expect(names()).toEqual(before);
+    // An unmatched modifier chord dismisses the native-style menu.
+    await context(tab('Beta'));
+    await click(item('organize'));
+    expect(await chord(field())).toBe(false);
+    await key(field(), 'Escape');
+    await click(tab('Beta'), { ctrlKey: true });
+    await click(tab('Gamma'), { ctrlKey: true });
+    expect(picked()).toBe(2);
+    expect(await chord(tab('Gamma'))).toBe(false);
+    expect(names()).toEqual(before);
+    await key(tab('Gamma'), 'Escape');
+    expect(await chord(recent(1))).toBe(true);
+    expect(loadTabSections()).toEqual([group]);
+    expect(await chord(node('.is-tabs .tab-section-toggle'), { shiftKey: true })).toBe(true);
+    expect(names()).toEqual(before);
+    expect(forbidden()).toEqual([]);
+  });
+
+  it('round-trips creation through the command palette with a duplicate view closed after grouping', async () => {
+    await mount({ duplicate: true });
+    await click(tab('Alpha'), { ctrlKey: true });
+    await click(tab('Gamma'), { ctrlKey: true });
+    await click(node('.section-organize'));
+    await setName('Two chats');
+    await key(field(), 'Enter');
+    const grouped = loadTabSections();
+    expect(names()).toEqual(['Alpha', 'Gamma', 'Beta', 'Delta', 'Beta2']);
+    await click(tab('Beta2'), { button: 1 }, 'auxclick');
+    expect(names()).toEqual(['Alpha', 'Gamma', 'Beta', 'Delta']);
+    const undo = await command('Undo tab section change');
+    expect(undo.getAttribute('aria-disabled')).toBeNull();
+    await click(undo);
+    expect(loadTabSections()).toEqual([]);
+    expect(names()).toEqual(['Alpha', 'Beta', 'Gamma', 'Delta']);
+    await click(await command('Redo tab section change'));
+    expect(loadTabSections()).toEqual(grouped);
+    expect(names()).toEqual(['Alpha', 'Gamma', 'Beta', 'Delta']);
+    expect(draft()).toBe('Keep my draft');
+    expect(forbidden()).toEqual([]);
+  });
+
+  it('consumes a removal once, dismisses the matching toast and invalidates stale external edits', async () => {
+    await mount({ grouped: true });
+    await context(node('.tab-section-heading.is-tabs'));
+    await click(item('remove'));
+    expect(loadTabSections()).toEqual([]);
+    const undoToast = () => [...document.querySelectorAll('button')].some((button) => button.textContent === 'Undo');
+    expect(undoToast()).toBe(true);
+    expect(await chord(tab('Alpha'))).toBe(true);
+    expect(undoToast()).toBe(false);
+    expect(loadTabSections()).toEqual([group]);
+    await context(tab('Beta'));
+    const stale = item('redo-tab-section');
+    const latest = { ...group, name: 'Edited in another window' };
+    localStorage.setItem(TAB_SECTIONS_KEY, JSON.stringify([latest]));
+    await click(stale);
+    expect(loadTabSections()).toEqual([latest]);
+    expect(node('.is-tabs .tab-section-toggle').textContent).toContain(latest.name);
+    expect(await chord(tab('Alpha'), { shiftKey: true })).toBe(false);
+    expect(forbidden()).toEqual([]);
+  });
+
+  it('does not consume the entry on a failed write and retries with current focus', async () => {
+    await mount({ grouped: true });
+    await reorder();
+    const moved = names();
+    const save = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Unavailable'); });
+    try { expect(await chord(tab('Gamma'))).toBe(true); }
+    finally { save.mockRestore(); }
+    expect(names()).toEqual(moved);
+    expect(document.body.textContent).toContain('Could not save tab sections');
+    expect(await chord(tab('Gamma'))).toBe(true);
+    expect(loadTabSections()).toEqual([group]);
+    expect(forbidden()).toEqual([]);
+  });
+});

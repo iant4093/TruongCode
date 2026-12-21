@@ -397,7 +397,10 @@ import {
   hasCommandOverrides,
   matchCustomCommandDraft,
 } from './lib/commands';
-import { sameProjectPath, shellBreadcrumb } from './lib/projects';
+import { normalizeProjectPath, sameProjectPath, shellBreadcrumb } from './lib/projects';
+import {
+  TabSectionHistory, saveSectionLayout, sectionVersions, type SectionDirection, type SectionScope,
+} from './lib/tabSectionHistory';
 import { normalizeWebsearchProvider, websearchProviderLabel } from './lib/websearch';
 import {
   CLOSED_WORKSPACE_DOCK,
@@ -1632,6 +1635,8 @@ function initialAppState(): AppState {
 export function App() {
   const [state, setState] = useState<AppState>(initialAppState);
   const ref = useRef<AppState>(state);
+  const [sectionHistory] = useState(() => new TabSectionHistory());
+  const sectionToast = useRef<{ token: number; id: number } | null>(null);
   const [diagnosticHistory] = useState(() => new DiagnosticHistory());
   useEffect(() => () => diagnosticHistory.clear(), [diagnosticHistory]);
   const panelClosedAt = useRef<number | null>(null);
@@ -8874,37 +8879,126 @@ export function App() {
     update((s) => s.tabSelection ? { ...s, tabSelection: null } : s);
   }
 
-  function storeSections(next: TabSection[]): boolean {
+  function sectionScope(s: AppState, workspace: string): SectionScope {
+    const local = normalizeProjectPath(s.board.workspacePath) === workspace;
+    return {
+      workspace, sections: s.tabSections, tabs: s.preferences.openTabs, owners: sectionOwnersFor(s),
+      versions: sectionVersions(workspace, local ? s.board.sessions : [], local ? s.board.activeSession : null,
+        s.overview?.sessions ?? [], [...s.sessionUi.hidden, ...s.sessionUi.archived]),
+    };
+  }
+
+  // Only direct user edits go into history. Pinning, moving or deleting a
+  // chat can also change membership and must invalidate the affected stack.
+  function storeSections(next: TabSection[], workspace?: string) {
     const cur = ref.current;
-    if (next === cur.tabSections) return false;
-    const saved = saveTabSections(cur.tabSections, next);
+    if (next === cur.tabSections) return;
+    const scope = workspace ? sectionScope(cur, workspace) : null;
+    const tabs = scope ? orderedSectionTabs(scope.tabs, next, scope.owners) : cur.preferences.openTabs;
+    const saved = scope ? saveSectionLayout(scope, next, tabs, cur.preferences.activeTabId)
+      : saveTabSections(cur.tabSections, next);
+    if (saved !== 'ok') {
+      sectionWriteFailure(saved);
+      return;
+    }
+    const token = scope ? sectionHistory.record(scope, next, tabs) : undefined;
+    if (!scope) sectionHistory.invalidate(cur.tabSections, next);
+    applySections(next, tabs);
+    return token;
+  }
+
+  function applySections(sections: TabSection[], tabs: OpenTab[]) {
+    update((s) => ({
+      ...s, tabSections: sections, tabSelection: null, tabSectionDialog: null,
+      preferences: s.preferences.openTabs === tabs ? s.preferences : { ...s.preferences, openTabs: tabs },
+    }));
+  }
+
+  function receiveSections(sections: TabSection[]) {
+    sectionHistory.invalidate(ref.current.tabSections, sections);
+    update((s) => ({ ...s, tabSections: sections, tabSelection: null, tabSectionDialog: null }));
+  }
+
+  function sectionWriteFailure(saved: 'full' | 'stale' | 'tabs-changed') {
     if (saved === 'full') {
       pushToast('warning', 'Could not save tab sections. Your previous sections are unchanged.');
-      return false;
+    } else {
+      if (saved === 'stale') receiveSections(loadTabSections());
+      pushToast('info', saved === 'stale' ? 'Sections changed in another window. Try again.'
+        : 'The tab order changed in another window. Reopen this project to refresh it.');
     }
-    const sections = saved === 'ok' ? next : loadTabSections();
-    update((s) => ({ ...s, tabSections: sections, tabSelection: null, tabSectionDialog: null }));
-    if (saved === 'stale') pushToast('info', 'Sections changed in another window. Try again.');
-    return saved === 'ok';
+  }
+
+  function sectionOffer(s: AppState, workspace: string, direction: SectionDirection) {
+    const token = sectionHistory.latest(workspace, direction);
+    if (!token || s.tabSectionDialog || s.tabSelection || sectionActionBlocked(s) ||
+        s.sessionMenu || s.projectMenuAnchor || s.worktreeMenuAnchor ||
+        !sectionHistory.plan(sectionScope(s, workspace), direction)) return;
+    return { workspace, direction, token, owner: s.composerOwner };
+  }
+
+  function replaySections(offer: ReturnType<typeof sectionOffer>, anchor?: HTMLElement | null) {
+    if (!offer) return;
+    const { workspace, direction, token, owner } = offer;
+    const cur = ref.current;
+    if (sectionToast.current?.token === token) {
+      dismissToast(sectionToast.current.id);
+      sectionToast.current = null;
+    }
+    const scope = sectionScope(cur, workspace);
+    const action = owner === cur.composerOwner && !cur.tabSectionDialog && !cur.tabSelection &&
+      !sectionActionBlocked(cur) && sectionHistory.plan(scope, direction);
+    if (!action || action.step.token !== token) {
+      pushToast('info', 'The workspace or sections changed. Try again.');
+      return;
+    }
+    const saved = saveSectionLayout(scope, action.sections, action.tabs, cur.preferences.activeTabId);
+    if (saved !== 'ok') return sectionWriteFailure(saved);
+    sectionHistory.accept(scope, action);
+    applySections(action.sections, action.tabs);
+    pushToast('info', direction === 'undo' ? 'Tab section change undone.' : 'Tab section change redone.');
+    // Regrouping can remount the focused tab. Resolve its exact view ID.
+    const tab = anchor?.closest<HTMLElement>('[data-tab-id]')?.dataset.tabId;
+    if (!anchor) return;
+    requestAnimationFrame(() => {
+      const latest = ref.current;
+      if (latest.composerOwner !== owner || latest.tabSections !== action.sections ||
+          sectionActionBlocked(latest) || document.activeElement !== document.body) return;
+      const views = [...document.querySelectorAll<HTMLElement>('[role=tab][data-tab-id]')];
+      const target = anchor.isConnected ? anchor : views.find((el) => el.dataset.tabId === tab) ??
+        views.find((el) => el.dataset.tabId === latest.preferences.activeTabId);
+      target?.focus({ preventScroll: true });
+    });
+  }
+
+  function sectionHistoryItems(s: AppState, workspace: string, anchor: HTMLElement): ContextMenuItem[] {
+    const items: ContextMenuItem[] = [];
+    for (const direction of ['undo', 'redo'] as const) {
+      const offer = sectionOffer(s, workspace, direction);
+      if (!offer) continue;
+      const undo = direction === 'undo';
+      items.push({
+        id: direction + '-tab-section', label: (undo ? 'Undo' : 'Redo') + ' tab section change',
+        icon: undo ? Undo2 : Redo2, restoreFocusOnSelect: true,
+        shortcut: IS_MAC_PLATFORM ? (undo ? '⌘Z' : '⇧⌘Z') : (undo ? 'Ctrl+Z' : 'Ctrl+Shift+Z'),
+        onSelect: () => { if (anchor.isConnected) replaySections(offer, anchor); },
+      });
+    }
+    return items;
   }
 
   function changeSection(section: TabSection, edit: SectionEdit) {
     const cur = ref.current;
     if (cur.tabSectionDialog || sectionActionBlocked(cur) || !cur.tabSections.includes(section)) return;
-    const next = editTabSections(cur.tabSections, edit);
-    if (!storeSections(next) || edit.kind !== 'remove') return;
-    const toast = pushToast('info', 'Section removed. Chats kept.', {
-      action: { label: 'Undo', onClick: () => {
-        dismissToast(toast);
-        const now = ref.current;
-        if (now.tabSections !== next || now.tabSectionDialog || sectionActionBlocked(now) ||
-            now.board.workspacePath !== cur.board.workspacePath) {
-          pushToast('info', 'The workspace or sections changed. Undo is unavailable.');
-          return;
-        }
-        storeSections(cur.tabSections);
-      } },
+    const token = storeSections(editTabSections(cur.tabSections, edit), section.workspace);
+    if (edit.kind !== 'remove') return;
+    const offer = token && sectionOffer(ref.current, section.workspace, 'undo');
+    if (!offer) return;
+    if (sectionToast.current) dismissToast(sectionToast.current.id);
+    const id = pushToast('info', 'Section removed. Chats kept.', {
+      action: { label: 'Undo', onClick: () => replaySections(offer) },
     });
+    sectionToast.current = { token: offer.token, id };
   }
 
   // An action on highlighted chats addresses the selection. Never mix it
@@ -8957,7 +9051,7 @@ export function App() {
     update((s) => ({ ...s, tabSectionDialog: null }));
     if (edit && !sectionActionBlocked(cur) && cur.tabSections === dialog.sections &&
         (dialog.rename ? dialog.sections.includes(dialog.rename) : currentSectionSelection(cur, dialog))) {
-      storeSections(editTabSections(dialog.sections, edit));
+      storeSections(editTabSections(dialog.sections, edit), dialog.workspace);
     }
     requestAnimationFrame(() => {
       const s = ref.current;
@@ -8982,9 +9076,10 @@ export function App() {
       const target = { rename: section, workspace: section.workspace, ids: [], anchor, sections: s.tabSections };
       update((prev) => ({ ...prev, tabSelection: null, tabSectionDialog: target }));
     };
+    const history = sectionHistoryItems(cur, section.workspace, anchor);
     showContextMenu({
       ...at, anchor, label: 'Section actions for ' + section.name, header: { title: section.name },
-      menuId: 'tab-section-menu', width: 232, estimatedHeight: 250,
+      menuId: 'tab-section-menu', width: history.length ? 308 : 232, estimatedHeight: 250 + 36 * history.length,
       sections: [
         { id: 'section', items: [
           { id: 'rename', label: 'Rename section…', icon: Pencil, onSelect: rename },
@@ -8997,6 +9092,7 @@ export function App() {
           { id: 'later', label: 'Move section later', icon: ArrowRight, enabled: index < local.length - 1,
             onSelect: () => changeSection(section, { kind: 'move', section: id, delta: 1 }) },
         ] },
+        ...(history.length ? [{ id: 'history', items: history }] : []),
         { id: 'remove', items: [
           { id: 'remove', label: 'Remove section', description: 'Keep all chats and tabs',
             onSelect: () => changeSection(section, { kind: 'remove', section: id }) },
@@ -9005,11 +9101,13 @@ export function App() {
     });
   }
 
-  function visibleSessionTabs(s: AppState) {
+  function visibleSessionTabs(
+    s: AppState, indexed?: ReturnType<typeof sectionOwnersFor>, busy?: ReadonlySet<string>,
+  ) {
     const { openTabs, activeTabId } = s.preferences;
     if (!s.tabSections.length || s.preferences.interfaceLayout === 'inbox') return openTabs;
-    const owners = sectionOwnersFor(s);
-    const running = runningSessionIdsForTabs(s.board);
+    const owners = indexed ?? sectionOwnersFor(s);
+    const running = busy ?? runningSessionIdsForTabs(s.board);
     return orderedSectionTabs(openTabs, s.tabSections, owners).filter((tab) => {
       const target = owners.get(tab.sessionId);
       return !target || !sectionFor(s.tabSections, target)?.folded || tab.id === activeTabId ||
@@ -9188,7 +9286,7 @@ export function App() {
         },
       });
     }
-    return items;
+    return [...items, ...sectionHistoryItems(cur, target.workspace, anchor)];
   }
 
   /**
@@ -10742,6 +10840,15 @@ export function App() {
       case 'worker-previous': return openWorker(family.previous);
       case 'worker-next': return openWorker(family.next);
       case 'archived-sessions': return switchPalette('archived');
+      case 'undo-tab-section':
+      case 'redo-tab-section': {
+        const offer = id === 'undo-tab-section' ? sectionUndo : sectionRedo;
+        if (!offer || !cur.paletteOpen || settingsActionLocked(cur)) return;
+        const anchor = paletteReturnFocusRef.current;
+        closePalette(true);
+        replaySections(offer, anchor);
+        return;
+      }
       case 'snoozed-tabs': {
         if (!cur.paletteOpen || settingsActionLocked(cur)) return;
         const anchor = paletteReturnFocusRef.current;
@@ -12722,6 +12829,26 @@ export function App() {
       panelClosedAt.current = null;
     }
 
+    // Only a focused tab, Recent row or section heading owns section undo.
+    // Leave text editing, the terminal and custom bindings untouched.
+    if (!action && key === 'z' && !event.altKey &&
+        (IS_MAC_PLATFORM ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)) {
+      const anchor = event.target;
+      if (!(anchor instanceof HTMLElement) || document.activeElement !== anchor ||
+          anchor.closest('input,textarea,select,[contenteditable],[role="textbox"]') ||
+          document.querySelector('[role="menu"], [aria-modal="true"], .dropdown-menu, .composer-popup')) return;
+      const row = anchor.closest<HTMLElement>('[role=tab][data-tab-id], .session-row[data-session-id], .tab-section-heading');
+      if (!row) return;
+      const workspace = row.dataset.sectionId
+        ? cur.tabSections.find((s) => s.id === row.dataset.sectionId)?.workspace
+        : sectionOwnersFor(cur).get(row.dataset.sessionId ?? '')?.workspace;
+      const offer = workspace && sectionOffer(cur, workspace, event.shiftKey ? 'redo' : 'undo');
+      if (!offer) return;
+      event.preventDefault();
+      if (!event.repeat) replaySections(offer, anchor);
+      return;
+    }
+
     if (cur.snoozeDialog || cur.tabSectionDialog || cur.workspaceAccessDialog || cur.usageSession || cur.diagnostics || cur.artifactLibrary ||
         cur.fast?.status === 'confirming') {
       if (mod && !['a', 'c'].includes(key)) event.preventDefault();
@@ -14371,8 +14498,7 @@ export function App() {
   useEffect(() => {
     const listen = (e: StorageEvent) => {
       if (e.key !== TAB_SECTIONS_KEY && e.key !== null) return;
-      const sections = loadTabSections();
-      update((s) => ({ ...s, tabSections: sections, tabSelection: null, tabSectionDialog: null }));
+      receiveSections(loadTabSections());
     };
     window.addEventListener('storage', listen);
     return () => window.removeEventListener('storage', listen);
@@ -14606,6 +14732,10 @@ export function App() {
     const binding = currentKeymap.bindings[id][0];
     return binding ? formatChord(binding, IS_MAC_PLATFORM) : '';
   };
+  const sectionProject = normalizeProjectPath(board.workspacePath);
+  const paletteScope = state.paletteOpen ? { ...state, paletteOpen: false } : null;
+  const sectionUndo = paletteScope && sectionOffer(paletteScope, sectionProject, 'undo');
+  const sectionRedo = paletteScope && sectionOffer(paletteScope, sectionProject, 'redo');
   const paletteCommandList = state.paletteOpen ? paletteCommands({
     draftWorktree: state.view === 'workbench' && !board.activeSessionId ? {
       workspace: draftShortcut('selectDraftWorkspace'),
@@ -14659,6 +14789,7 @@ export function App() {
     hasOtherTabs: visibleSessionTabs(state).length > 1,
     canReopenTab: canReopenClosed,
     snoozedCount: state.preferences.snoozedTabs.length,
+    sectionHistory: { undo: !!sectionUndo, redo: !!sectionRedo },
     closedSearchShortcut: IS_MAC_PLATFORM ? undefined : 'Ctrl+H',
     canToggleSidebar: state.preferences.interfaceLayout === 'side',
     canCycleAgent: workerParent === null && board.mode !== 'explore' && board.agents.length > 0,
@@ -15361,6 +15492,14 @@ export function App() {
     state.preferences.interfaceLayout === 'inbox' &&
     state.phase === 'ready' &&
     !state.setupReconfigure;
+  // Share the fixed Mod+digit dispatch order, including exact duplicate
+  // views and the active / running exceptions inside folded sections.
+  const numberedTabs = state.phase === 'ready' && !state.setupReconfigure && !inboxLayoutActive &&
+    (topLayoutActive || state.view === 'workbench') && !modalOpen && !state.fileViewerOpen &&
+    !state.findOpen && !state.tabSelection && !state.setupFromComposer && !state.workspaceBusy &&
+    !state.resyncing && !state.sessionMenu && !state.projectMenuAnchor && !state.worktreeMenuAnchor &&
+    !state.secretRequests.pending.length && !state.questions.pending.length
+    ? visibleSessionTabs(state, tabOwners, runningTabIds) : undefined;
   const sideLayout = !topLayoutActive;
   const showSidebar = sideLayout && (inboxLayoutActive || state.preferences.sidebarVisible);
   const showRail = sideLayout && !showSidebar;
@@ -16062,6 +16201,7 @@ export function App() {
             onSnoozedTabs={state.preferences.snoozedTabs.length ? showSnoozedTabs : undefined}
             onPrepareTabMove={prepareTabMove}
             onPrepareTabRename={prepareTabRename}
+            numberedTabs={numberedTabs}
             tabSections={tabSectionControls}
             onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}
@@ -16389,6 +16529,7 @@ export function App() {
             onSnoozedTabs={state.preferences.snoozedTabs.length ? showSnoozedTabs : undefined}
             onPrepareTabMove={prepareTabMove}
             onPrepareTabRename={prepareTabRename}
+            numberedTabs={numberedTabs}
             tabSections={tabSectionControls}
             onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}

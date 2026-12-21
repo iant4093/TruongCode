@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import { MAX_OPEN_TABS } from '../lib/tabs';
 import type { PrepareTabMove } from '../lib/tabDrag';
+import { useTabHints } from './TabHints';
 import { useTabRename, type PrepareTabRename } from '../lib/sessionTabs';
 import { TAB_MOVE_HINT, useTabDrag } from './TabDrag';
 import { GroupSelected, sectionTabs, type TabSectionControls } from './TabSections';
@@ -49,6 +50,7 @@ export function SessionTabsStrip({
   ariaShortcuts,
   tabs,
   tabSections,
+  numberedTabs,
   canReopen,
   disabled,
   onNewTab,
@@ -69,6 +71,7 @@ export function SessionTabsStrip({
   ariaShortcuts?: ShortcutAria;
   tabs: readonly SessionPreviewTab[];
   tabSections?: TabSectionControls;
+  numberedTabs?: readonly { id: string }[];
   canReopen: boolean;
   disabled: boolean;
   onNewTab: () => void;
@@ -93,6 +96,7 @@ export function SessionTabsStrip({
   const activeTab = tabs.find((tab) => tab.active) ?? null;
   const drag = useTabDrag(onPrepareTabMove, disabled || menuOpen || !!tabSections?.blocked);
   const preview = useSessionTabPreview(tabs, disabled || menuOpen || drag.active);
+  const numbers = useTabHints(numberedTabs, tabSections?.isMac, disabled || menuOpen || drag.active);
   const rename = useTabRename(onPrepareTabRename, disabled || menuOpen || drag.active || !!tabSections?.selection);
 
   // Keep the active tab visible when the strip overflows (e.g. 940×640).
@@ -161,6 +165,7 @@ export function SessionTabsStrip({
             key={tab.id}
             role="tab"
             aria-selected={tab.active}
+            aria-keyshortcuts={numbers.shortcut(tab.id)}
             tabIndex={tab.active ? 0 : -1}
             {...preview.tabProps(tab)}
             {...drag.tabProps(tab.id)}
@@ -244,6 +249,7 @@ export function SessionTabsStrip({
               }}
             >
               <X size={11} aria-hidden="true" />
+              {numbers.badge(tab.id)}
             </button>
           </div>
         ))}

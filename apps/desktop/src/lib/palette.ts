@@ -101,6 +101,8 @@ export type PaletteCommandId =
   | 'reopen-tab'
   | 'search-closed-tabs'
   | 'snoozed-tabs'
+  | 'undo-tab-section'
+  | 'redo-tab-section'
   | 'zoom-in'
   | 'zoom-out'
   | 'zoom-reset'
@@ -163,6 +165,7 @@ export interface PaletteCommandInput {
   hasOtherTabs?: boolean;
   canReopenTab?: boolean;
   snoozedCount?: number;
+  sectionHistory?: { undo: boolean; redo: boolean };
   closedSearchShortcut?: string;
   canCycleAgent?: boolean;
   canToggleSidebar?: boolean;
@@ -619,6 +622,14 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     locked ?? input.closeSessionBlocked ?? (input.hasActiveTab ? undefined : 'No active tab'));
   add('reopen-tab', 'Reopen closed tab', 'Restore the last closed tab', ['tab.reopenClosed'], hints.reopenClosedTab,
     locked ?? (input.canReopenTab ? undefined : 'No closed tab'));
+  if (input.sectionHistory) {
+    add('undo-tab-section', 'Undo tab section change', 'Restore the previous grouping in this project',
+      ['tab.section.undo', 'group', 'organize', 'order'], undefined,
+      locked ?? (input.sectionHistory.undo ? undefined : 'No section change to undo'));
+    add('redo-tab-section', 'Redo tab section change', 'Reapply the last grouping change in this project',
+      ['tab.section.redo', 'group', 'organize', 'order'], undefined,
+      locked ?? (input.sectionHistory.redo ? undefined : 'No section change to redo'));
+  }
   if (input.snoozedCount) {
     add('snoozed-tabs', 'Snoozed tabs…', 'Return a tab now or cancel a scheduled return',
       ['tab.snoozed', 'snooze', 'wake', 'return', 'later'], undefined, locked);
