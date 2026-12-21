@@ -63,6 +63,9 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
                 &[],
             ));
             lines.extend(render_text_block("No tools or attachments. TruongCode saves usage only. The question and answer stay out of chat history.",columns,text,&[]));
+            if menu.turn.is_some() {
+                lines.extend(render_text_block("Separate request. Context stops at the main prompt and excludes its streaming reply.", columns,text,&[]));
+            }
             lines.push(Line::default());
             lines.extend(render_text_block(
                 &format!("Text to send · {} chat excerpts", review.entries),
@@ -75,7 +78,11 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
         }
         Phase::Waiting(_, _) => {
             lines.extend(render_text_block(
-                "Waiting for a text answer. Cancelling does not reverse charges already incurred.",
+                if menu.turn.is_some() {
+                    "Waiting for a text answer. Esc cancels only this request. Charges already incurred still apply."
+                } else {
+                    "Waiting for a text answer. Cancelling does not reverse charges already incurred."
+                },
                 columns,
                 text,
                 &[],

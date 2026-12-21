@@ -75,6 +75,9 @@ use uuid::Uuid;
 
 use crate::app::AppRuntime;
 
+mod links;
+pub use links::TerminalFileLink;
+
 /// Tauri event carrying raw PTY output bytes (base64-encoded).
 pub const TERMINAL_OUTPUT_EVENT: &str = "tc://terminal-output";
 /// Tauri event carrying the exit status of a terminal's shell process.
@@ -312,6 +315,7 @@ struct ManagerState {
 
 struct Session {
     info: TerminalInfo,
+    link_scope: Option<links::LinkScope>,
     // Drop the one-shot sender before releasing the PTY. ConPTY shutdown can
     // itself wait for its reader to drain. The OS pipe provides backpressure
     // while the workbench installs the exact terminal id in its event router.
@@ -571,6 +575,7 @@ impl TerminalManager {
             None => (None, None),
         };
         state.sessions.push(Session {
+            link_scope: None,
             pending,
             #[cfg(windows)]
             _job: job,
@@ -1661,8 +1666,8 @@ pub async fn terminal_open<R: tauri::Runtime>(
         .ok_or("Terminal is unavailable.")?;
     let chat = terminal_chat(cwd)?;
     runtime
-        .with_terminal_directory(&expected_workspace, chat, |target, owner| {
-            if defer_output == Some(true) {
+        .with_terminal_directory(&expected_workspace, chat, |target, owner, project| {
+            let info = if defer_output == Some(true) {
                 terminals.open_deferred(
                     target,
                     cols,
@@ -1673,7 +1678,9 @@ pub async fn terminal_open<R: tauri::Runtime>(
                 )
             } else {
                 terminals.open_with_shell(target, cols, rows, shell.as_deref())
-            }
+            }?;
+            terminals.bind_links(&info.id, project, target);
+            Ok(info)
         })
         .await
 }
@@ -1689,7 +1696,7 @@ pub async fn terminal_attach(
 ) -> Result<(), String> {
     let chat = terminal_chat(cwd)?;
     runtime
-        .with_terminal_directory(&expected_workspace, chat, |_, owner| {
+        .with_terminal_directory(&expected_workspace, chat, |_, owner, _| {
             terminals.attach(&id, owner)
         })
         .await

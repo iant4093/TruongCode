@@ -2724,3 +2724,86 @@ fn model_editing_strategy_is_route_specific_and_customizable() {
         Some(EditTools::EditWrite)
     );
 }
+
+#[test]
+fn google_interactions_documents_follow_the_resolved_direct_model_and_explicit_limits() {
+    use opencode_core::PdfInput;
+    let fx = Fixture::new();
+    let catalog = catalog_for(&fx.paths).unwrap();
+    let direct: Vec<_> = catalog
+        .models
+        .iter()
+        .filter(|model| model.provider == "google")
+        .collect();
+    assert!(direct.len() >= 10);
+    for model in direct {
+        let media = model.input_media.as_ref().unwrap();
+        assert_eq!(media.pdf, Some(PdfInput::Native), "{}", model.id);
+        assert!(media.images.is_some() && media.permits_image("image/jpeg"));
+    }
+    for (endpoint, expected) in [
+        (
+            "https://generativelanguage.googleapis.com/v1beta/interactions/",
+            Some(PdfInput::Native),
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            Some(PdfInput::Native),
+        ),
+        ("https://example.invalid/v1beta/openai", None),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai?proxy",
+            None,
+        ),
+    ] {
+        write_file(
+            &fx.paths.user_model_catalog(),
+            &format!(
+                r#"
+[[providers]]
+id="google"
+kind="openai_compat"
+base_url="{endpoint}"
+api_key_env="TEMP_GOOGLE_KEY"
+"#
+            ),
+        );
+        let catalog = catalog_for(&fx.paths).unwrap();
+        let pdf = catalog
+            .model("gemini-4-neon")
+            .unwrap()
+            .input_media
+            .as_ref()
+            .and_then(|media| media.pdf);
+        assert_eq!(pdf, expected, "{endpoint}");
+    }
+    write_file(
+        &fx.paths.user_model_catalog(),
+        r#"
+[[models]]
+id="gemini-4-neon"
+provider="google"
+context_window=8192
+max_output=1024
+input_media={pdf="unsupported"}
+
+[[models]]
+id="gemini-unknown"
+provider="google"
+context_window=8192
+max_output=1024
+"#,
+    );
+    let catalog = catalog_for(&fx.paths).unwrap();
+    assert_eq!(
+        catalog
+            .model("gemini-4-neon")
+            .unwrap()
+            .input_media
+            .as_ref()
+            .unwrap()
+            .pdf,
+        Some(PdfInput::Unsupported)
+    );
+    assert_eq!(catalog.model("gemini-unknown").unwrap().input_media, None);
+}

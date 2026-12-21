@@ -220,6 +220,7 @@ import {
   stopRemote,
   type RemoteStatus,
   type WorkspaceFileContent,
+  type TerminalFileLink,
   type WorkspaceFileMatch,
 } from './contract';
 import { BrandWordmark } from './components/BrandWordmark';
@@ -748,6 +749,7 @@ import type { FileNavigation } from './lib/fileNavigation';
 import type { ToolChangeRequest } from './lib/toolChange';
 import { normalizeBrowserUrl } from './lib/browser';
 import { isTerminalFocusTarget, terminalChat } from './lib/terminal';
+import type { TerminalLocation } from './lib/terminalLinks';
 import type { TerminalLeaderConfig } from './lib/terminalLeader';
 import {
   FALLBACK_OPEN_IN_EDITORS,
@@ -1200,6 +1202,7 @@ interface AppState {
   fileViewerOpen: boolean;
   fileViewerPath: string;
   fileViewerLine?: number;
+  fileViewerColumn?: number;
   fileViewerEndLine?: number;
   /** One local Markdown jump, never part of persisted file tabs or scroll positions. */
   fileViewerHeading?: {
@@ -2052,7 +2055,7 @@ export function App() {
           next.phase !== 'ready' || next.setupReconfigure)) {
       next = {
         ...next, fileViewerOpen: false, quickOpenOpen: false, fileViewerPath: '',
-        fileViewerLine: undefined, fileViewerEndLine: undefined, fileViewerFile: null, fileViewerLoading: false,
+        fileViewerLine: undefined, fileViewerColumn: undefined, fileViewerEndLine: undefined, fileViewerFile: null, fileViewerLoading: false,
         fileViewerError: null,
       };
     }
@@ -11987,7 +11990,9 @@ export function App() {
 
   async function loadFileViewer(
     path: string, line?: number, changedTabs?: FileTabs,
-    { heading, endLine }: { heading?: string; endLine?: number } = {},
+    { heading, endLine, column, preview }: {
+      heading?: string; endLine?: number; column?: number; preview?: WorkspaceFileContent;
+    } = {},
   ) {
     const cur = ref.current;
     if (cur.workspaceBusy || cur.pendingSessionId !== null || cur.phase !== 'ready' ||
@@ -12010,12 +12015,14 @@ export function App() {
       fileViewerOpen: true,
       fileViewerPath: path,
       fileViewerLine: line,
+      fileViewerColumn: column,
       fileViewerEndLine: endLine,
       fileViewerHeading: jump,
-      fileViewerLoading: true,
+      fileViewerLoading: !preview,
       fileViewerError: null,
-      fileViewerFile: null,
+      fileViewerFile: preview ?? null,
     }));
+    if (preview) return;
     try {
       const file = await readWorkspaceFile(path);
       if (!current()) return;
@@ -12082,9 +12089,37 @@ export function App() {
     void loadFileViewer(path, line);
   }
 
+  // Do not add unverified terminal text to tabs or persist it as file
+  // history. The native read returns the guarded workspace-relative path.
+  const openTerminalFile = useCallback(async (
+    location: TerminalLocation, owner: TerminalFileLink, live: () => boolean,
+  ) => {
+    const origin = ref.current;
+    const available = () => {
+      const cur = ref.current;
+      return live() && cur.terminalOpen && workbenchInputAvailable(cur) && !getContextMenuRequest() &&
+        cur.board.workspacePath === owner.workspace && cur.composerOwner === origin.composerOwner &&
+        sameComposerOrigin(origin.board, cur.board);
+    };
+    if (!available()) return;
+    const token = ++fileViewerRequestRef.current;
+    const anchor = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const current = () => token === fileViewerRequestRef.current && available() && document.activeElement === anchor;
+    try {
+      const preview = await readWorkspaceFile(location.path, owner);
+      if (!current()) return;
+      if (!validTabPath(preview.path)) throw new Error('Invalid terminal path');
+      fileViewerReturnFocusRef.current = anchor;
+      void loadFileViewer(preview.path, location.line, undefined, { preview, column: location.column });
+    } catch {
+      if (current()) pushToast('warning', 'Could not open that file in this project.');
+    }
+  }, []);
+
   function retryFileViewer() {
-    const { fileViewerPath, fileViewerLine, fileViewerEndLine } = ref.current;
-    if (fileViewerPath) void loadFileViewer(fileViewerPath, fileViewerLine, undefined, { endLine: fileViewerEndLine });
+    const { fileViewerPath, fileViewerLine, fileViewerColumn, fileViewerEndLine } = ref.current;
+    if (fileViewerPath) void loadFileViewer(fileViewerPath, fileViewerLine, undefined,
+      { column: fileViewerColumn, endLine: fileViewerEndLine });
   }
 
   /**
@@ -12144,6 +12179,7 @@ export function App() {
       fileViewerOpen: false,
       fileViewerPath: '',
       fileViewerLine: undefined,
+      fileViewerColumn: undefined,
       fileViewerEndLine: undefined,
       fileViewerFile: null,
       fileViewerLoading: false,
@@ -18266,6 +18302,7 @@ export function App() {
         <ReviewPanel
           key={dockScope && 'review-' + dockScope}
           open={reviewDockActive}
+          keymap={currentKeymap}
           navigation={fileNavigation}
           sessionId={board.activeSessionId}
           workspacePath={board.workspacePath}
@@ -18540,14 +18577,16 @@ export function App() {
               terminalCursorBlink={state.preferences.terminalCursorBlink}
               terminalPalette={state.preferences.terminalPalette}
               onQuote={handleAddQuote}
+              onOpenFile={openTerminalFile}
               onClosePanel={onCloseTerminalPanelStable}
             />
           )}
           {state.fileViewerOpen && (
             <FileViewer
-              key={filePositionKey + ':' + (state.fileViewerLine ?? '') + ':' + (state.fileViewerEndLine ?? '')}
+              key={[filePositionKey, state.fileViewerLine, state.fileViewerColumn, state.fileViewerEndLine].join(':')}
               suspended={modalOpen || activeSecretRequest !== null}
               initialLine={state.fileViewerLine}
+              initialColumn={state.fileViewerColumn}
               initialEndLine={state.fileViewerEndLine}
               initialHeading={state.fileViewerHeading?.file ? state.fileViewerHeading.heading : undefined}
               currentFile={currentFileLink}

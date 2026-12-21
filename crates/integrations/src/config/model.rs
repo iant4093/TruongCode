@@ -163,8 +163,51 @@ pub fn catalog_for(paths: &ConfigPaths) -> Result<ModelCatalog, ConfigError> {
             levels.retain(|level| *level != opencode_core::ReasoningEffort::Persistent);
         }
     }
+    google_documents(&mut catalog);
     gateway_pdf_notice(&mut catalog);
     Ok(catalog)
+}
+
+// Direct Gemini document turns use the stateless Interactions protocol.
+// Infer support only after overlays resolve the actual serving endpoint.
+fn google_documents(catalog: &mut ModelCatalog) {
+    let Some(provider) = catalog.provider("google") else {
+        return;
+    };
+    if provider.kind != opencode_core::ProviderKind::OpenAiCompat
+        || !matches!(
+            provider.base_url.trim_end_matches('/'),
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+                | "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+                | "https://generativelanguage.googleapis.com/v1beta/interactions"
+        )
+    {
+        return;
+    }
+    for model in &mut catalog.models {
+        // Match the explicit Google capability guard in opencode-providers.
+        if model.provider == "google"
+            && matches!(
+                model.id.as_str(),
+                "gemini-4-neon"
+                    | "gemini-helium"
+                    | "gemini-4-hydrogen"
+                    | "gemini-4-carbon"
+                    | "gemini-4-argon"
+                    | "gemini-3.8-flash"
+                    | "gemini-3.6-flash"
+                    | "gemini-3.5-flash"
+                    | "gemini-3.5-flash-lite"
+                    | "gemini-3.1-flash-lite"
+            )
+        {
+            model
+                .input_media
+                .get_or_insert_with(Default::default)
+                .pdf
+                .get_or_insert(opencode_core::PdfInput::Native);
+        }
+    }
 }
 
 // An alias on the same public Chat endpoint still has the gateway's

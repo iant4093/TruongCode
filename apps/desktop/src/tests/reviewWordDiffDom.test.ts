@@ -529,6 +529,55 @@ describe('Responsive split Review', () => {
     expect(byTestId('review-quote-action').disabled).toBe(true);
   });
 
+  it('tracks a Find occurrence across reflow, with one context result and exact split copy and quote text', async () => {
+    await renderPanel();
+    resize(900);
+    toggle();
+    act(() => q<HTMLButtonElement>('button[aria-label="Find in changes"]').click());
+    const field = q<HTMLInputElement>('.review-find-bar input');
+    const search = (value: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const status = () => q('.review-find-bar [role="status"]').textContent;
+    const next = () => act(() => q<HTMLButtonElement>('.review-find-bar [aria-label="Next match"]').click());
+    search('counter()');
+    expect(status()).toBe('1 of 1, src/counter.ts · After line 1');
+    expect(qa('.review-old-context .review-find-match').length).toBeGreaterThan(0);
+    act(() => byTestId('review-collapse-file').click());
+    expect(qa('.review-find-match')).toHaveLength(0);
+    next();
+    expect(qa('.review-find-match').length).toBeGreaterThan(0);
+
+    search(';');
+    next();
+    expect(status()).toBe('2 of 4, src/counter.ts · After line 2');
+    resize(500);
+    expect(status()).toBe('3 of 4, src/counter.ts · After line 2');
+    resize(900);
+    expect(status()).toBe('2 of 4, src/counter.ts · After line 2');
+    expect(document.activeElement).toBe(field);
+
+    search('count = ');
+    for (const side of ['old', 'new'] as const) {
+      const items = column(side);
+      const range = document.createRange();
+      range.setStart(items[0]!, 0);
+      range.setEnd(items.at(-1)!, items.at(-1)!.childNodes.length);
+      const expected = items.map((node) => node.textContent).join('\n');
+      window.getSelection()!.removeAllRanges();
+      window.getSelection()!.addRange(range);
+      act(() => { document.dispatchEvent(new Event('selectionchange')); });
+      const event = new Event('copy', { bubbles: true, cancelable: true });
+      const setData = vi.fn();
+      Object.defineProperty(event, 'clipboardData', { value: { setData } });
+      act(() => { q('.review-diff-pane').dispatchEvent(event); });
+      expect(setData).toHaveBeenCalledWith('text/plain', expected);
+      act(() => byTestId('review-quote-action').click());
+      expect(onQuote).toHaveBeenLastCalledWith(expect.objectContaining({ text: expected, detail: COUNTER_PATH }));
+    }
+  });
+
   it('defaults safely when the saved mode is malformed and survives a failed preference write', async () => {
     localStorage.setItem(REVIEW_LAYOUT_KEY, 'unknown');
     await renderPanel();

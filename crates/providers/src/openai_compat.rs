@@ -14,6 +14,7 @@ mod chat_history;
 mod content;
 mod deepseek;
 mod google;
+mod interactions;
 mod mistral;
 mod openrouter;
 mod responses_patch;
@@ -53,6 +54,7 @@ enum Protocol {
     Chat,
     DeepSeek(deepseek::Scope),
     Google(google::Scope),
+    Interactions(interactions::Scope),
     Mistral(mistral::Scope),
     OpenRouter(openrouter::Scope),
     Responses { scope: Scope, report_tier: bool },
@@ -109,6 +111,7 @@ impl Protocol {
             Self::Chat => None,
             Self::DeepSeek(scope) => Some(ChatWire::DeepSeek(scope)),
             Self::Google(scope) => Some(ChatWire::Google(scope)),
+            Self::Interactions(scope) => return scope.encode(request),
             Self::Mistral(scope) => Some(ChatWire::Mistral(Some(scope))),
             Self::OpenRouter(scope) => Some(ChatWire::OpenRouter(scope)),
             Self::Responses { scope, .. } => return Ok(responses_request::encode(request, scope)),
@@ -140,6 +143,7 @@ impl Protocol {
                         .is_some_and(|text| !text.is_empty())
                 })
                 .then_some(PrivateHistory::DeepSeek),
+            Self::Interactions(_) => Some(PrivateHistory::Media),
             Self::Google(_) => body["messages"]
                 .as_array()?
                 .iter()
@@ -314,22 +318,37 @@ impl OpenAiCompatProvider {
             .map_or(Protocol::Chat, Protocol::Google)
     }
 
+    fn build_post(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        body: &Value,
+    ) -> Result<reqwest::RequestBuilder, ProviderError> {
+        let post = client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .json(body);
+        if url == interactions::ENDPOINT && self.provider_id == "google" {
+            let mut value =
+                reqwest::header::HeaderValue::from_str(&self.config.api_key).map_err(|_| {
+                    ProviderError::Auth {
+                        message: "Invalid Google API key.".into(),
+                    }
+                })?;
+            value.set_sensitive(true);
+            return Ok(post.header("x-goog-api-key", value));
+        }
+        Ok(post.bearer_auth(&self.config.api_key))
+    }
+
     async fn send_attempt(
         &self,
         client: &reqwest::Client,
         url: &str,
         body: &Value,
     ) -> Result<reqwest::Response, ProviderError> {
-        let request = client
-            .post(url)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {}", self.config.api_key),
-            )
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(body);
-        request
+        self.build_post(client, url, body)?
             .send()
             .await
             .map_err(|error| ProviderError::Transport {
@@ -537,6 +556,24 @@ impl OpenAiCompatProvider {
         } else {
             self.endpoint()
         };
+        let native = self.config.base_url.trim_end_matches('/') == interactions::ENDPOINT;
+        if native || (url == google::ENDPOINT && Media::in_request(request) == Media::Document) {
+            if let Some(scope) =
+                interactions::Scope::new(&self.provider_id, &self.config.api_key, request)
+            {
+                if fast {
+                    crate::fast::require_eligible(false)?;
+                }
+                let protocol = Protocol::Interactions(scope);
+                let body = protocol.encode(request, interactions::ENDPOINT)?;
+                return Ok((interactions::ENDPOINT.to_owned(), protocol, body));
+            }
+            if native {
+                return Err(ProviderError::Unsupported {
+                    message: "Google Interactions requires the direct Google provider, a supported Gemini model and an API key.".into(),
+                });
+            }
+        }
         let mut protocol = self.protocol(&url, &request.model_id);
         match &mut protocol {
             Protocol::DeepSeek(scope) => scope.bind(request),
@@ -1246,6 +1283,7 @@ struct ResponseState {
     has_event_data: bool,
     first_line: bool,
     responses: Option<responses_stream::Decoder>,
+    interactions: Option<interactions::Decoder>,
     google: Option<google::Capture>,
     capture: Option<ChatCapture>,
     native_chat: Option<PrivateHistory>,
@@ -1282,6 +1320,7 @@ impl ResponseState {
             has_event_data: false,
             first_line: true,
             responses: None,
+            interactions: None,
             google: None,
             capture: None,
             native_chat: None,
@@ -1323,6 +1362,9 @@ impl ResponseState {
         match protocol {
             Protocol::Responses { scope, report_tier } => {
                 self.responses = Some(responses_stream::Decoder::new(scope, report_tier))
+            }
+            Protocol::Interactions(scope) => {
+                self.interactions = Some(interactions::Decoder::new(scope));
             }
             Protocol::Google(scope) => {
                 self.native_chat = Some(PrivateHistory::Google);
@@ -1468,6 +1510,11 @@ impl ResponseState {
     }
 
     fn check_patch_event_size(&self, bytes: usize) -> Result<(), ProviderError> {
+        if self.interactions.is_some() && bytes > interactions::MAX_EVENT {
+            return Err(ProviderError::Decode {
+                message: "Google Interactions event exceeded the input limit.".into(),
+            });
+        }
         if bytes > responses_patch::MAX_EVENT
             && self
                 .responses
@@ -1495,6 +1542,13 @@ impl ResponseState {
 
     fn handle_event(&mut self, event_name: &str, payload: &str) {
         let trimmed = payload.trim();
+        if let Some(decoder) = self.interactions.as_mut() {
+            match decoder.event(event_name, trimmed, &mut self.queue) {
+                Ok(complete) => self.terminal = complete,
+                Err(error) => self.fail(error),
+            }
+            return;
+        }
         if event_name == "error" {
             if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
                 if let Some(decoder) = &self.responses {
@@ -2027,7 +2081,12 @@ impl ResponseState {
         if self.terminal {
             return;
         }
-        if self.responses.is_some() || self.finish_reason.is_some() || self.malformed_tool_delta {
+        if self.interactions.is_some() {
+            self.fail_stream("Google Interactions stream ended before completion.".into());
+        } else if self.responses.is_some()
+            || self.finish_reason.is_some()
+            || self.malformed_tool_delta
+        {
             self.finalize_completion();
         } else {
             let message = redact_secret(

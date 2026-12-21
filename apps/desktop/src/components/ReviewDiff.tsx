@@ -48,6 +48,7 @@ import { Fragment, useEffect, useMemo, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { Check, MessageSquare, MessageSquarePlus } from 'lucide-react';
 import { parseUnifiedDiff } from '../lib/diff';
+import type { ReviewFindMark, ReviewFindMarks } from '../lib/reviewFind';
 import { reviewSplitRows } from '../lib/reviewLayout';
 import { splitReviewSelectionText } from '../lib/messageQuotesDom';
 import { emitToast } from '../lib/toastBus';
@@ -61,6 +62,8 @@ import {
 } from '../lib/reviewComments';
 import {
   buildReviewHighlight,
+  mergeHighlightSegments,
+  type ReviewHighlightSegment,
   reviewHighlightFallbackReason,
   reviewHighlightKey,
   reviewLanguageForPath,
@@ -70,7 +73,6 @@ import {
   overlayReviewWordRanges,
   reviewWordRangesAt,
   splitReviewWordRanges,
-  type ReviewWordOverlaySegment,
   type ReviewWordRange,
   type ReviewWordSegment,
 } from '../lib/reviewWordDiff';
@@ -80,6 +82,43 @@ const SIGN = {
   add: '+',
   remove: '-',
 } as const;
+
+// Walk each line once, slicing only at rendered token / word boundaries.
+// A single occurrence can cross several spans. Never change the characters
+// used by selection, copying, comment anchors or quoting.
+function markText(marks?: readonly ReviewFindMark[]) {
+  let offset = 0;
+  let index = 0;
+  return (text: string): ReactNode => {
+    if (!marks?.length) return text;
+    const start = offset;
+    offset += text.length;
+    let cursor = 0;
+    const parts: ReactNode[] = [];
+    while (index < marks.length) {
+      const hit = marks[index]!;
+      if (hit.start >= offset) break;
+      const from = Math.max(0, hit.start - start);
+      const to = Math.min(text.length, hit.end - start);
+      if (cursor < from) parts.push(text.slice(cursor, from));
+      parts.push(<mark key={index} className="review-find-match"
+        data-review-current={hit.current || undefined}>{text.slice(from, to)}</mark>);
+      cursor = to;
+      if (hit.end > offset) break;
+      index++;
+    }
+    if (!parts.length) return text;
+    if (cursor < text.length) parts.push(text.slice(cursor));
+    return parts;
+  };
+}
+
+function tokenLine(
+  segments: readonly ReviewHighlightSegment[], side: 'old' | 'new', marks?: readonly ReviewFindMark[],
+) {
+  return marks ? <HighlightedWordLine side={side} marks={marks} segments={mergeHighlightSegments(segments)} />
+    : <HighlightedLine segments={segments} />;
+}
 
 /** Word-side class/data helpers shared by the Shiki-overlay and plain paths. */
 function wordChangeClass(side: 'old' | 'new'): string {
@@ -97,10 +136,13 @@ function wordChangeKind(side: 'old' | 'new'): 'added' | 'removed' {
 function HighlightedWordLine({
   segments,
   side,
+  marks,
 }: {
-  segments: readonly ReviewWordOverlaySegment[];
+  marks?: readonly ReviewFindMark[];
+  segments: readonly (ReviewHighlightSegment & { changed?: boolean })[];
   side: 'old' | 'new';
 }) {
+  const render = markText(marks);
   return (
     <>
       {segments.map((segment, index) => (
@@ -111,7 +153,7 @@ function HighlightedWordLine({
           data-review-word-change={segment.changed ? wordChangeKind(side) : undefined}
           title={segment.changed ? 'Changed word' : undefined}
         >
-          {segment.text}
+          {render(segment.text)}
         </span>
       ))}
     </>
@@ -122,10 +164,13 @@ function HighlightedWordLine({
 function WordTextLine({
   segments,
   side,
+  marks,
 }: {
+  marks?: readonly ReviewFindMark[];
   segments: readonly ReviewWordSegment[];
   side: 'old' | 'new';
 }) {
+  const render = markText(marks);
   return (
     <>
       {segments.map((segment, index) =>
@@ -136,10 +181,10 @@ function WordTextLine({
             data-review-word-change={wordChangeKind(side)}
             title="Changed word"
           >
-            {segment.text}
+            {render(segment.text)}
           </span>
         ) : (
-          <Fragment key={index}>{segment.text}</Fragment>
+          <Fragment key={index}>{render(segment.text)}</Fragment>
         ),
       )}
     </>
@@ -169,6 +214,7 @@ export interface ReviewDiffProps {
   /** Anchor key whose composer is open (for active styling), or null. */
   activeAnchorKey?: string | null;
   changeKey?: string | null;
+  findMarks?: ReviewFindMarks;
   /** Open the inline composer for a line (ReviewPanel also reveals comments). */
   onCommentClick: (anchor: ReviewAnchorLine) => void;
   /**
@@ -193,6 +239,7 @@ export function ReviewDiff({
   showComments,
   activeAnchorKey = null,
   changeKey = null,
+  findMarks,
   onCommentClick,
   showWordDiff = true,
   split = false,
@@ -327,9 +374,9 @@ export function ReviewDiff({
                         : split
                           ? `Context old line ${line.oldLine}, new line ${anchor.line}`
                           : `Context line ${anchor.line}`;
-                  const segments = highlight?.get(
-                    reviewHighlightKey(fileIndex, hunkIndex, lineIndex),
-                  );
+                  const lineKey = reviewHighlightKey(fileIndex, hunkIndex, lineIndex);
+                  const segments = highlight?.get(lineKey);
+                  const marks = findMarks?.get(lineKey);
                   const highlighted = line.text.length > 0 && (segments?.length ?? 0) > 0;
                   // T102: only paired removed/added lines carry word ranges;
                   // context lines, pure additions/deletions and unpaired rows
@@ -341,7 +388,7 @@ export function ReviewDiff({
                       ? []
                       : reviewWordRangesAt(
                           wordDiff,
-                          reviewHighlightKey(fileIndex, hunkIndex, lineIndex),
+                          lineKey,
                           wordSide,
                         );
                   const hasWordMarks = line.text.length > 0 && wordRanges.length > 0;
@@ -361,9 +408,9 @@ export function ReviewDiff({
                     const overlay = overlayReviewWordRanges(segments, wordRanges);
                     content =
                       overlay !== null && joinedText(overlay) === line.text ? (
-                        <HighlightedWordLine segments={overlay} side={wordSide} />
+                        <HighlightedWordLine segments={overlay} side={wordSide} marks={marks} />
                       ) : (
-                        <HighlightedLine segments={segments} />
+                        tokenLine(segments, side, marks)
                       );
                   } else if (hasWordMarks && wordSide !== null) {
                     // Plain path (unknown language / Shiki loading/failed):
@@ -371,14 +418,14 @@ export function ReviewDiff({
                     const plain = splitReviewWordRanges(line.text, wordRanges);
                     content =
                       plain !== null && joinedText(plain) === line.text ? (
-                        <WordTextLine segments={plain} side={wordSide} />
+                        <WordTextLine segments={plain} side={wordSide} marks={marks} />
                       ) : (
-                        line.text
+                        marks ? markText(marks)(line.text) : line.text
                       );
                   } else if (highlighted && segments !== undefined) {
-                    content = <HighlightedLine segments={segments} />;
+                    content = tokenLine(segments, side, marks);
                   } else {
-                    content = line.text;
+                    content = marks ? markText(marks)(line.text) : line.text;
                   }
                   return (
                     <Fragment key={lineIndex}>

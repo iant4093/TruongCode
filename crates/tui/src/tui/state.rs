@@ -1385,6 +1385,8 @@ pub struct AppState {
     pub(super) shell_turn: Option<u64>,
     /// Exact primary turn minted by the host. Never set by the reducer.
     pub(super) live_tab_job: Option<u64>,
+    /// Only prompts submitted here establish a stable prefix for /btw.
+    pub(super) aside_turn: Option<super::aside::Turn>,
     pub(super) mini_turn: Option<super::mini::summary::Measurement>,
     /// Changes when a restored transcript replaces the visible entries.
     pub(super) transcript_epoch: u64,
@@ -1584,6 +1586,7 @@ impl AppState {
             mini_shell_review: false,
             shell_turn: None,
             live_tab_job: None,
+            aside_turn: None,
             mini_turn: None,
             transcript_epoch: 0,
             variant_request: None,
@@ -1842,6 +1845,7 @@ impl AppState {
         self.mini_shell_review = false;
         self.followups.pause();
         self.live_tab_job = None;
+        self.aside_turn = None;
         self.session_id = Some(session.id);
         self.model_menu.invalidate();
         self.model_menu.query.clear();
@@ -3607,6 +3611,7 @@ impl AppState {
     /// session filter; `PermissionResolved` clears it through the normal
     /// reducer because that event carries no session id.
     pub fn present_permission(&mut self, request: PermissionRequest) {
+        let interrupted_aside = matches!(self.overlay, Overlay::Aside(_));
         if !matches!(&self.overlay, Overlay::Jobs(menu) if menu.owns(&request)) {
             self.interrupt_review();
         }
@@ -3618,6 +3623,11 @@ impl AppState {
             self.bind_permission();
         } else {
             self.permission_backlog.push_back(request);
+        }
+        if interrupted_aside {
+            // A letter typed into a disappearing side question must not
+            // approve the main turn's permission before it is painted.
+            self.invalidate_permission_frame();
         }
     }
 

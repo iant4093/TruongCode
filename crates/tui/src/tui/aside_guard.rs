@@ -1,0 +1,96 @@
+//! Native safeguards shared by terminal and desktop side questions.
+
+use super::{excerpt_host, EnvSecretStore, Runtime};
+use crate::{
+    runtime::aside::{PrivateText, MAX_BODY},
+    tui::{
+        aside::{printable, MAX_QUESTION},
+        editor,
+    },
+};
+
+const MAX_CONTEXT: usize = 6;
+pub(super) const PRIVATE: &str =
+    "This text could not be shared safely. Check for protected values or terminal controls.";
+
+fn quote(text: &str) -> Result<PrivateText, &'static str> {
+    serde_json::to_string(text)
+        .map(PrivateText::new)
+        .map_err(|_| PRIVATE)
+}
+
+/// Opaque snapshot of configured credentials and saved shell secrets.
+/// Recheck with a fresh snapshot before sending or displaying a reply.
+pub struct Guard(editor::ProtectedValues);
+
+impl Guard {
+    /// Fail closed if private values cannot be read for this workspace.
+    pub fn new(runtime: &Runtime, store: &EnvSecretStore) -> Result<Self, &'static str> {
+        excerpt_host::reference_protection(runtime, store)
+            .map(Self)
+            .map_err(|_| PRIVATE)
+    }
+
+    /// Explicit questions and answers may discuss credentials, but must
+    /// contain neither protected values nor terminal or bidi controls.
+    pub fn safe(&self, text: &str) -> bool {
+        printable(text) && !self.0.contains_diff_value(text)
+    }
+
+    /// Prepare the exact reviewed message. Only pass visible user and
+    /// assistant text, newest first, stopping at a compaction boundary.
+    /// Hosts filter out generated attachment labels and private activity.
+    pub fn body<'r, 'a>(
+        &self,
+        question: &str,
+        context_newest_first: impl IntoIterator<Item = (&'r str, &'a str)>,
+        budget: usize,
+    ) -> Result<(PrivateText, usize), &'static str> {
+        let budget = budget.min(MAX_BODY);
+        if question.trim().is_empty() || question.len() > MAX_QUESTION || !self.safe(question) {
+            return Err(PRIVATE);
+        }
+        let mut text = PrivateText::new(String::from("Side question: "));
+        text.push_str(&quote(question)?);
+        if text.len() > budget {
+            return Err("This question is too long for the active model.");
+        }
+        let mut remaining = budget.saturating_sub(text.len() + 64);
+        let mut context = Vec::new();
+        for (role, value) in context_newest_first.into_iter().take(128) {
+            if context.len() == MAX_CONTEXT {
+                break;
+            }
+            if !matches!(role, "user" | "assistant") {
+                continue;
+            }
+            if value.is_empty()
+                || value.len() > remaining
+                || !self.safe(value)
+                || value.lines().any(editor::sensitive_line)
+            {
+                continue;
+            }
+            let quoted = quote(value)?;
+            let size = quoted.len() + role.len() + 3;
+            if size > remaining {
+                break;
+            }
+            remaining -= size;
+            context.push((role, quoted));
+        }
+        if !context.is_empty() {
+            text.push_str("\n\nVisible chat excerpts, oldest first:");
+            for (role, excerpt) in context.iter().rev() {
+                text.push('\n');
+                text.push_str(role);
+                text.push_str(": ");
+                text.push_str(excerpt);
+            }
+        }
+        if !self.safe(&text) {
+            return Err(PRIVATE);
+        }
+        Ok((text, context.len()))
+    }
+}

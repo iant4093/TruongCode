@@ -114,7 +114,15 @@ fn destination(loaded: &LoadedConfig) -> Result<(PathBuf, WorkspaceDirectory), &
     {
         return Err(INVALID);
     }
-    let path = strip_verbatim_prefix(user_destination(&paths.global_config).map_err(|_| INVALID)?);
+    // A normal Windows TEMP/profile path can use 8.3 names and casing
+    // different from the filesystem. Expand each directory independently,
+    // rejecting reparse points *before* checking the resolved destination.
+    // The filename remains the fixed application filename.
+    #[cfg(windows)]
+    let configured = crate::worktrees::checked_user_directory(&paths.global_config_dir)
+        .map_err(|_| INVALID)?
+        .join("config.toml");
+    #[cfg(not(windows))]
     let configured = strip_verbatim_prefix(paths.global_config.clone());
     // macOS user temp roots can have the system /var and /tmp aliases.
     #[cfg(target_os = "macos")]
@@ -123,6 +131,7 @@ fn destination(loaded: &LoadedConfig) -> Result<(PathBuf, WorkspaceDirectory), &
     } else {
         configured
     };
+    let path = strip_verbatim_prefix(user_destination(&paths.global_config).map_err(|_| INVALID)?);
     if path != configured
         || path.starts_with(
             crate::runtime::canonicalize_workspace(&paths.workspace_root).map_err(|_| INVALID)?,

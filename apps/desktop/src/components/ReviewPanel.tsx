@@ -179,6 +179,8 @@ import {
 } from '../lib/reviewComments';
 import { resolveToolChange, type ToolChangeRequest } from '../lib/toolChange';
 import { ReviewDiff } from './ReviewDiff';
+import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
+import type { EffectiveKeymap } from '../lib/keymap';
 import { useReviewLayout } from '../lib/reviewLayoutView';
 import { fileTargetLabel, reviewFileTarget, type FileNavigation } from '../lib/fileNavigation';
 import { NoticeBanner } from './Notice';
@@ -195,6 +197,7 @@ export interface ReviewPanelProps {
    */
   workspacePath?: string;
   navigation?: FileNavigation;
+  keymap?: EffectiveKeymap;
   change?: ToolChangeRequest & { anchor: HTMLElement };
   /** Bumped by the shell after undo / a finished turn so an open review refreshes. */
   refreshKey: number;
@@ -248,6 +251,7 @@ export function ReviewPanel({
   sessionId,
   workspacePath,
   navigation,
+  keymap,
   change,
   refreshKey,
   onClose,
@@ -1164,6 +1168,52 @@ export function ReviewPanel({
     }
   };
 
+  // Searching may select a different file. Never let it displace an
+  // unsaved comment, a pending deletion, or an in-progress export.
+  const find = useReviewFind(
+    canOpenFile && !composer && !confirmDeleteId && !patchBusy && collapsibleFiles.length ? flat : null,
+    layout.split,
+    keymap,
+  );
+  const match = find.position;
+  useLayoutEffect(() => {
+    if (!match) return;
+    const path = match.row.file.path;
+    setSelectedPath(path);
+    setFileCollapsed(path, false);
+  }, [match]);
+  const marks = match && match.row.file === selected ? match.marks : undefined;
+  useLayoutEffect(() => {
+    const pane = diffRef.current;
+    if (!marks || selectedCollapsed || !pane) return;
+    const hit = pane.querySelector<HTMLElement>('[data-review-anchor] [data-review-current]');
+    if (!hit) return;
+    const short = getComputedStyle(pane).overflowY === 'visible';
+    const frame = short ? panelRef.current : pane;
+    if (!frame) return;
+    // Only scroll the Review viewport and the current unified hunk. The
+    // search field keeps focus, including in the short, single-scroller UI.
+    const area = frame.getBoundingClientRect();
+    const scale = area.height / frame.offsetHeight || 1;
+    const header = pane.querySelector<HTMLElement>('.review-diff-head')?.offsetHeight ?? 0;
+    const bar = short ? frame.querySelector<HTMLElement>('.review-find-bar')?.offsetHeight ?? 0 : 0;
+    const top = header + bar;
+    const bounds = hit.getClientRects()[0] ?? hit.getBoundingClientRect();
+    frame.scrollTop += (bounds.top - area.top) / scale - top -
+      Math.max(0, frame.clientHeight - top - bounds.height / scale) / 2;
+    const lines = hit.closest<HTMLElement>('.diff-lines');
+    if (lines && lines.scrollWidth > lines.clientWidth) {
+      const viewport = lines.getBoundingClientRect();
+      if (bounds.left < viewport.left || bounds.right > viewport.right) {
+        lines.scrollLeft += (bounds.left - viewport.left - Math.max(8, (viewport.width - bounds.width) / 2)) / scale;
+      }
+    }
+  }, [marks, selectedCollapsed]);
+  const chooseFile = (path: string) => {
+    find.dismiss();
+    setSelectedPath(path);
+  };
+
   const toggleSelectedCollapsed = () => {
     if (selected === null || !selectedCollapsible) return;
     setFileCollapsed(selected.path, !selectedCollapsed);
@@ -1246,6 +1296,7 @@ export function ReviewPanel({
   };
 
   const onPanelKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (find.handleKey(event)) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
     if (
       target &&
@@ -1285,19 +1336,19 @@ export function ReviewPanel({
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       const next = nextReviewPath(files, selectedPath, 1);
-      if (next !== null) setSelectedPath(next);
+      if (next !== null) chooseFile(next);
       return;
     }
     if (event.key === 'ArrowUp') {
       event.preventDefault();
       const next = nextReviewPath(files, selectedPath, -1);
-      if (next !== null) setSelectedPath(next);
+      if (next !== null) chooseFile(next);
       return;
     }
     if (event.key === 'Home' || event.key === 'End') {
       event.preventDefault();
       const edge = edgeReviewPath(files, event.key === 'Home' ? 'first' : 'last');
-      if (edge !== null) setSelectedPath(edge);
+      if (edge !== null) chooseFile(edge);
       return;
     }
     if (event.key === 'Enter') {
@@ -1924,6 +1975,7 @@ export function ReviewPanel({
               </span>
             )}
             <div className="review-toolbar-actions" role="group" aria-label="Review actions">
+              <ReviewFindButton find={find} />
               <button
                 type="button"
                 className={`icon-button review-action review-comments-toggle${
@@ -2200,7 +2252,7 @@ export function ReviewPanel({
                           className={`review-row${active ? ' is-active' : ''}`}
                           tabIndex={-1}
                           title={file.old_path ? `${file.old_path} → ${file.path}` : file.path}
-                          onClick={() => setSelectedPath(file.path)}
+                          onClick={() => chooseFile(file.path)}
                         >
                           <span
                             className={`review-mark review-mark-${file.status}`}
@@ -2235,6 +2287,7 @@ export function ReviewPanel({
               })}
             </div>
 
+            <ReviewFindBar find={find} />
             <div
               ref={diffRef}
               className="review-diff-pane"
@@ -2456,6 +2509,7 @@ export function ReviewPanel({
                           showWordDiff={inlineChanges}
                           split={layout.split}
                           changeKey={changeKey}
+                          findMarks={marks}
                           activeAnchorKey={composerAnchorKey}
                           onCommentClick={openComposerForLine}
                           renderCommentSlot={renderCommentSlot}

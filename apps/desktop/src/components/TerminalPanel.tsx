@@ -73,6 +73,7 @@ import {
   TERMINAL_SPLIT_MIN_WIDTH, type TerminalSplit,
 } from '../lib/terminalSplit';
 import { Terminal } from '@xterm/xterm';
+import { terminalFileProvider, terminalLinkClick, type TerminalLocation } from '../lib/terminalLinks';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -96,6 +97,7 @@ import {
 
 import {
   attachTerminal,
+  type TerminalFileLink,
   closeAllTerminals,
   closeTerminal,
   listenTerminalExit,
@@ -227,6 +229,7 @@ export interface TerminalPanelProps {
    * selection; quoting clears the xterm selection and App focuses the composer.
    */
   onQuote?: (draft: QuoteDraft) => void;
+  onOpenFile?: (location: TerminalLocation, owner: TerminalFileLink, current: () => boolean) => void;
 }
 
 interface TerminalRuntime {
@@ -236,6 +239,7 @@ interface TerminalRuntime {
   search: SearchAddon;
   /** `SearchAddon.onDidChangeResults` subscription (disposed with the terminal). */
   searchResults: { dispose(): void };
+  fileLinks?: { dispose(): void };
   container: HTMLDivElement;
   /** Unsent input until the PTY is attached. Null rejects an oversized batch. */
   pendingInput: string | null;
@@ -303,6 +307,13 @@ function terminalOptions(
       // and match decorations (`registerDecoration`) — both throw unless this is
       // enabled. Nothing else in the panel uses proposed APIs.
       allowProposedApi: true,
+      // A program may put an unrelated URI behind arbitrary visible text
+      // with OSC 8. Consume every such target, including non-web schemes,
+      // so xterm never falls back to opening an untrusted URL.
+      linkHandler: {
+        allowNonHttpProtocols: true,
+        activate(event: MouseEvent) { event.preventDefault(); },
+      },
       macOptionIsMeta: true,
       minimumContrastRatio: 1,
       rightClickSelectsWord: false,
@@ -358,6 +369,7 @@ function TerminalPanelImpl({
   onClosePanel,
   onConnected,
   onQuote,
+  onOpenFile,
   terminalShell = 'default',
   terminalFontSize = TERMINAL_FONT_SIZE_DEFAULT,
   terminalFontFamily = DEFAULT_TERMINAL_FONT_FAMILY,
@@ -433,7 +445,10 @@ function TerminalPanelImpl({
   const tabsRef = useRef<TerminalTab[]>([]);
   const activeKeyRef = useRef<number | null>(null);
   const splitRef = useRef<TerminalSplit | null>(null);
-  const pasteRevision = useRef(0);
+  // Changing focus or shell invalidates an outstanding clipboard or file action.
+  const actionRevision = useRef(0);
+  const openFileRef = useRef(onOpenFile);
+  useLayoutEffect(() => { openFileRef.current = onOpenFile; }, [onOpenFile]);
   const paneInteraction = useRef(false);
   const openRef = useRef(open);
   const visibleRef = useRef(visible);
@@ -494,7 +509,7 @@ function TerminalPanelImpl({
   const setActiveKey = useCallback((key: number | null, inPane = false) => {
     const previous = activeKeyRef.current;
     if (previous === key) return;
-    pasteRevision.current++;
+    actionRevision.current++;
     paneInteraction.current = inPane;
     setSplit(selectTerminalSide(splitRef.current, previous, key));
     activeKeyRef.current = key;
@@ -676,8 +691,8 @@ function TerminalPanelImpl({
       if (!runtime || activeKeyRef.current !== key) return;
       const launch = runtime.launch;
       focusRuntime(key);
-      const revision = ++pasteRevision.current;
-      const current = () => revision === pasteRevision.current && runtimesRef.current.get(key) === runtime &&
+      const revision = ++actionRevision.current;
+      const current = () => revision === actionRevision.current && runtimesRef.current.get(key) === runtime &&
         runtime.launch === launch && openRef.current && visibleRef.current && activeKeyRef.current === key;
       try {
         const text = await readClipboardText();
@@ -708,7 +723,10 @@ function TerminalPanelImpl({
       term.loadAddon(
         new WebLinksAddon((event: MouseEvent, uri: string) => {
           event.preventDefault();
-          void openExternalUrl(uri).catch(() => undefined);
+          if (terminalLinkClick(event, isMacPlatform()) && /^https?:\/\//iu.test(uri) &&
+              running() && activeKeyRef.current === key && !term.hasSelection()) {
+            void openExternalUrl(uri).catch(() => undefined);
+          }
         }),
       );
       // T103: one real SearchAddon per xterm instance. `highlightLimit` matches
@@ -733,6 +751,23 @@ function TerminalPanelImpl({
         setSearchResult({ resultIndex: event.resultIndex, resultCount: event.resultCount });
       });
       runtimesRef.current.set(key, runtime);
+      function running() {
+        if (!openRef.current || !visibleRef.current || runtimesRef.current.get(key) !== runtime) return null;
+        const tab = tabsRef.current.find((candidate) => candidate.key === key);
+        return tab?.status === 'running' ? tab.id : null;
+      }
+      if (openFileRef.current) {
+        runtime.fileLinks = term.registerLinkProvider(terminalFileProvider(
+          term, isMacPlatform(), running, (location, id) => {
+            if (activeKeyRef.current !== key || menuValueRef.current) return;
+            const owner = ownerRef.current;
+            const revision = ++actionRevision.current;
+            const current = () => revision === actionRevision.current && owner === ownerRef.current &&
+              running() === id && activeKeyRef.current === key && !menuValueRef.current;
+            openFileRef.current?.(location, { id, workspace: owner.workspace }, current);
+          },
+        ));
+      }
 
       term.onData((data) => {
         if (runtimesRef.current.get(key) === runtime) handleTerminalData(key, data);
@@ -900,6 +935,7 @@ function TerminalPanelImpl({
   // terminal (explicitly, even though xterm also disposes loaded addons).
   const disposeRuntime = useCallback((runtime: TerminalRuntime) => {
     try {
+      runtime.fileLinks?.dispose();
       runtime.searchResults.dispose();
     } catch {
       // Already disposed.
@@ -1266,7 +1302,7 @@ function TerminalPanelImpl({
       if (!tab || tab.status === 'exited') return;
       const runtime = runtimesRef.current.get(tab.key);
       if (runtime) runtime.pendingInput = '';
-      if (tab.key === activeKeyRef.current) pasteRevision.current++;
+      if (tab.key === activeKeyRef.current) actionRevision.current++;
       updateTabs((current) => applyTerminalExit(current, event));
       if (menuValueRef.current?.key === tab.key) setMenu(null);
     };
@@ -1334,7 +1370,7 @@ function TerminalPanelImpl({
   // next time the bar is opened).
   useEffect(() => {
     if (panelShown) return;
-    pasteRevision.current++;
+    actionRevision.current++;
     setMenu(null);
     if (searchRef.current.open) closeSearch(false);
   }, [panelShown, closeSearch, setMenu]);
@@ -1998,7 +2034,7 @@ function TerminalPanelImpl({
                 onKeyUpCapture={prefix.keyUp}
                 onBlurCapture={() => {
                   prefix.cancel();
-                  pasteRevision.current++;
+                  actionRevision.current++;
                 }}
                 onCompositionStartCapture={prefix.cancel}
                 ref={(element) => {

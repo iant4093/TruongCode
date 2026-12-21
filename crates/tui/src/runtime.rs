@@ -112,6 +112,7 @@ use opencode_tools::glob::GlobTool;
 use opencode_tools::grep::GrepTool;
 use opencode_tools::list::ListTool;
 pub mod artifacts;
+pub mod aside;
 pub(crate) mod cd;
 pub use cd::ReviewedDirectory;
 mod child_models;

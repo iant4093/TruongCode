@@ -18592,6 +18592,34 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   box-shadow: inset 3px 0 var(--info-text);
 }
 
+.review-find-bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  flex: none;
+  width: 100%;
+  height: 36px;
+  border-width: 0 0 1px;
+  border-radius: 0;
+  box-shadow: none;
+  gap: 3px;
+}
+
+.review-find-bar:focus-within { border-color: var(--accent-blue); }
+.review-find-bar .find-input:focus-visible { outline: none; box-shadow: none; }
+.review-find-bar .find-button { width: 23px; height: 23px; }
+
+.review-find-match {
+  padding: 0;
+  color: inherit;
+  background: rgb(246 196 70 / 32%);
+}
+
+.review-find-match[data-review-current] {
+  background: rgb(255 158 66 / 55%);
+  box-shadow: 0 0 0 1px #ffb45a;
+}
+
 .review-diff-pane:focus-visible {
   box-shadow: inset 0 0 0 1px var(--border-strong);
 }
@@ -27677,6 +27705,10 @@ html[data-resolved-scheme='light'] .browser-diag-error {
 
   .review-panel .review-diff-head {
     padding-block: 3px;
+  }
+
+  .review-find-bar ~ .review-diff-pane .review-diff-head {
+    top: 36px;
   }
 }
 

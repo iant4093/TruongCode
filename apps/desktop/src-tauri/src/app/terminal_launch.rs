@@ -2,8 +2,11 @@
 //! shells keep running in their own directories as the user navigates.
 
 use super::AppRuntime;
-use crate::terminal::{checked_terminal_cwd, TerminalChat};
+use crate::terminal::{checked_terminal_cwd, TerminalChat, TerminalFileLink, TerminalManager};
+use crate::workspace_files::WorkspaceFileContent;
+use opencode_tui::runtime::Runtime;
 use std::path::Path;
+use std::sync::Arc;
 
 const CHANGED: &str = "The active chat or directory changed. Open a terminal again.";
 const UNAVAILABLE: &str =
@@ -17,7 +20,7 @@ impl AppRuntime {
         &self,
         expected_workspace: &str,
         chat: Option<TerminalChat>,
-        run: impl FnOnce(&Path, &str) -> Result<T, String>,
+        run: impl FnOnce(&Path, &str, &Arc<Runtime>) -> Result<T, String>,
     ) -> Result<T, String> {
         let state = self.inner.lock().await;
         if state.retired || state.display_switching || state.transitioning {
@@ -34,7 +37,7 @@ impl AppRuntime {
         }
         let (Some(expected), Some(display)) = (&chat, &state.session) else {
             return if chat.is_none() && state.session.is_none() {
-                run(&workspace, expected_workspace)
+                run(&runtime.workspace_root, expected_workspace, runtime)
             } else {
                 Err(CHANGED.into())
             };
@@ -68,6 +71,35 @@ impl AppRuntime {
             &cwd,
         ))
         .map_err(|_| UNAVAILABLE)?;
-        run(&cwd, &owner)
+        run(&cwd, &owner, runtime)
+    }
+
+    async fn terminal_project(&self) -> Result<Arc<Runtime>, String> {
+        let state = self.inner.lock().await;
+        if state.retired || state.display_switching || state.transitioning {
+            return Err(CHANGED.into());
+        }
+        state.runtime.clone().ok_or_else(|| CHANGED.into())
+    }
+
+    /// Use the ordinary bounded preview worker. It checks runtime ownership
+    /// again after waiting for capacity and after reading the guarded file.
+    pub(crate) async fn read_terminal_file(
+        &self,
+        terminals: Arc<TerminalManager>,
+        link: TerminalFileLink,
+        path: &str,
+    ) -> Result<WorkspaceFileContent, String> {
+        let project = self.terminal_project().await?;
+        let original = Arc::clone(&project);
+        let file = self
+            .read_preview(path, move |root, raw| {
+                terminals.read_link(&original, root, &link, raw)
+            })
+            .await?;
+        if !Arc::ptr_eq(&self.terminal_project().await?, &project) {
+            return Err(CHANGED.into());
+        }
+        Ok(file)
     }
 }

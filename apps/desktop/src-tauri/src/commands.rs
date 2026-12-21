@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::PermissionDecision;
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::app::AppRuntime;
 use crate::attachments::{
@@ -1517,11 +1517,21 @@ pub async fn search_workspace_files(
 /// T17 read-only file viewer: read a workspace-relative file (path-guarded,
 /// size-capped, binary-safe).
 #[tauri::command]
-pub async fn read_workspace_file(
+pub async fn read_workspace_file<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppRuntime>>,
     path: String,
+    terminal: Option<crate::terminal::TerminalFileLink>,
 ) -> Result<WorkspaceFileContent, String> {
-    state.inner().read_workspace_file(&path).await
+    let Some(link) = terminal else {
+        return state.inner().read_workspace_file(&path).await;
+    };
+    let terminals = app
+        .try_state::<Arc<crate::terminal::TerminalManager>>()
+        .ok_or("Terminal is unavailable.")?;
+    state
+        .read_terminal_file(Arc::clone(terminals.inner()), link, &path)
+        .await
 }
 
 /// T59/T83 FileViewer media preview: read an allowlisted workspace-relative

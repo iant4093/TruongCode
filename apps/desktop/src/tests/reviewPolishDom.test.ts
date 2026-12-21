@@ -16,6 +16,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReviewPanel, type ReviewPanelProps } from '../components/ReviewPanel';
 import type { ReviewFile, ReviewPatchExport, SessionReview } from '../contract';
+import { effectiveKeymap } from '../lib/keymap';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
 import { subscribeToasts, type ToastKind } from '../lib/toastBus';
 
@@ -858,5 +859,147 @@ describe('Review diff — Export patch (save dialog → host command → toast)'
       kind: 'success',
       text: 'Patch saved to review-logo.png.patch (1 binary file marked).',
     });
+  });
+});
+
+describe('Find in changes', () => {
+  const panel = () => container.querySelector<HTMLElement>('.review-panel')!;
+  const field = () => container.querySelector<HTMLInputElement>('.review-find-bar input')!;
+  const trigger = () => container.querySelector<HTMLButtonElement>('button[aria-label="Find in changes"]')!;
+  const status = () => container.querySelector('.review-find-bar [role="status"]')!.textContent;
+  const current = () => Array.from(container.querySelectorAll('[data-review-anchor] [data-review-current]'))
+    .map((node) => node.textContent).join('');
+  function key(target: Element, value: string, init: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true, ...init });
+    act(() => { target.dispatchEvent(event); });
+    return event.defaultPrevented;
+  }
+  function search(value: string) {
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field(), value);
+      field().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+
+  it('wraps across changed files and sides, expanding the match and restoring focus before Esc closes Review', async () => {
+    await renderPanel({ keymap: effectiveKeymap({}, false) });
+    act(() => byTestId('review-collapse-all').click());
+    panel().focus();
+    expect(key(panel(), 'f', { ctrlKey: true })).toBe(true);
+    expect(document.activeElement).toBe(field());
+    expect(trigger().getAttribute('aria-expanded')).toBe('true');
+    search('return');
+    expect(status()).toBe('1 of 2, src/app.ts · Before line 2');
+    expect(current()).toBe('return');
+    expect(key(field(), 'Enter', { isComposing: true })).toBe(false);
+    expect(status()).toContain('1 of 2');
+    expect(key(field(), 'Enter')).toBe(true);
+    expect(status()).toBe('2 of 2, src/app.ts · After line 3');
+    search('export');
+    expect(status()).toBe('1 of 4, src/app.ts · After line 1');
+    expect(key(field(), 'Enter', { shiftKey: true })).toBe(true);
+    expect(status()).toBe('4 of 4, src/util.ts · After line 2');
+    expect(row(UTIL_PATH).getAttribute('aria-selected')).toBe('true');
+    expect(byTestId('review-collapse-file').getAttribute('aria-expanded')).toBe('true');
+    expect(key(field(), 'g', { ctrlKey: true })).toBe(true);
+    expect(status()).toContain('1 of 4');
+    expect(key(field(), 'F3', { shiftKey: true })).toBe(true);
+    expect(status()).toContain('4 of 4');
+    expect(key(field(), 'f', { ctrlKey: true })).toBe(true);
+    expect(field().selectionStart).toBe(0);
+    expect(field().selectionEnd).toBe(6);
+    expect(key(field(), 'Escape')).toBe(true);
+    expect(field()).toBeNull();
+    expect(current()).toBe('');
+    expect(document.activeElement).toBe(panel());
+    expect(onClose).not.toHaveBeenCalled();
+    expect(key(panel(), 'Escape')).toBe(true);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains Shiki and changed-word markup, literal text, quotes and both patch payloads', async () => {
+    const file = reviewFile('src/value.ts', 'modified', [
+      '--- a/src/value.ts', '+++ b/src/value.ts', '@@ -1 +1 @@',
+      '-const count = 1;', '+const count = 2;', '',
+    ].join('\n'), 1, 1);
+    vi.mocked(reviewChanges).mockResolvedValue(makeReview([file, UTIL_FILE]));
+    await renderPanel();
+    act(() => trigger().click());
+    search('COUNT = 2');
+    expect(current()).toBe('count = 2');
+    expect(container.querySelector('.diff-token.diff-word-add [data-review-current]')?.textContent).toBe('2');
+    expect(diffTexts()).toEqual(['const count = 1;', 'const count = 2;']);
+    selectDiffLine(container.querySelector('[data-review-anchor="new:1"] .diff-text')!);
+    act(() => byTestId('review-quote-action').click());
+    expect(onQuote).toHaveBeenCalledWith(expect.objectContaining({ text: 'const count = 2;', detail: 'src/value.ts' }));
+    act(() => byTestId('review-copy-file-patch').click());
+    await flush();
+    const patch = 'diff --git a/src/value.ts b/src/value.ts\n' + file.diff;
+    expect(copyToClipboard).toHaveBeenLastCalledWith(patch);
+    act(() => byTestId('review-copy-patch').click());
+    await flush();
+    expect(copyToClipboard).toHaveBeenLastCalledWith(patch + UTIL_DIFF);
+    search('@@');
+    expect(status()).toBe('No matches');
+    expect(current()).toBe('');
+    expect(container.querySelector<HTMLButtonElement>('.review-find-bar [aria-label="Next match"]')?.disabled).toBe(true);
+  });
+
+  it('uses configured Find and preserves comment drafts and pending deletion without searching comments', async () => {
+    await renderPanel({ keymap: effectiveKeymap({ findInSession: ['Mod+Alt+F'] }, true) });
+    await addComment('new:1', 'private wording');
+    expect(key(panel(), 'f', { metaKey: true })).toBe(false);
+    expect(key(panel(), 'f', { metaKey: true, altKey: true })).toBe(true);
+    search('private wording');
+    expect(status()).toBe('No matches');
+    act(() => lineButton('new:2').click());
+    const input = container.querySelector<HTMLTextAreaElement>('[data-review-comment-input]')!;
+    typeInto(input, 'unsaved draft');
+    expect(field()).toBeNull();
+    expect(trigger().disabled).toBe(true);
+    expect(key(input, 'f', { metaKey: true, altKey: true })).toBe(false);
+    expect(input.value).toBe('unsaved draft');
+    expect(document.activeElement).toBe(input);
+    act(() => container.querySelector<HTMLButtonElement>('[data-review-comment-action="cancel-composer"]')!.click());
+    act(() => container.querySelector<HTMLButtonElement>('[data-review-comment-action="delete"]')!.click());
+    expect(trigger().disabled).toBe(true);
+    expect(key(panel(), 'f', { metaKey: true, altKey: true })).toBe(false);
+    expect(container.querySelector('[data-review-comment-action="cancel-delete"]')).not.toBeNull();
+  });
+
+  it('retires queries and highlights immediately on owner changes, stale responses, and manual file choice', async () => {
+    await renderPanel();
+    act(() => trigger().click());
+    search('return');
+    act(() => row(UTIL_PATH).click());
+    expect(field()).toBeNull();
+    act(() => trigger().click());
+    search('export');
+    let finish!: (value: SessionReview) => void;
+    vi.mocked(reviewChanges).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await rerender({ workspacePath: '/different', sessionId: 'second' });
+    expect(field()).toBeNull();
+    expect(current()).toBe('');
+    expect(trigger().disabled).toBe(true);
+    await rerender({ workspacePath: WORKSPACE, sessionId: SESSION_ID });
+    finish(makeReview([BINARY_FILE], { session_id: 'second' }));
+    await flush();
+    act(() => trigger().click());
+    expect(field().value).toBe('');
+    search('return');
+    expect(current()).toBe('return');
+    await rerender({ open: false });
+    expect(field()).toBeNull();
+    expect(current()).toBe('');
+    await rerender({ open: true });
+    act(() => trigger().click());
+    expect(field().value).toBe('');
+    search('hello');
+    act(() => container.querySelector<HTMLButtonElement>('[data-review-source="uncommitted"]')!.click());
+    await flush();
+    expect(field()).toBeNull();
+    expect(current()).toBe('');
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

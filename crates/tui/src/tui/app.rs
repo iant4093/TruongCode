@@ -65,8 +65,11 @@ use crate::tui::state::{
 use crate::tui::terminal::TuiTerminal;
 use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, UndoError};
 
+#[path = "aside_guard.rs"]
+mod aside_guard;
 #[path = "aside_host.rs"]
 mod aside_host;
+pub use aside_guard::Guard;
 mod attention;
 mod clipboard;
 #[path = "credentials_host.rs"]
@@ -1898,6 +1901,11 @@ impl Host {
             && matches!(self.state.mode, AgentMode::Build | AgentMode::Plan)
             && self.state.worker_parent.is_none())
         .then_some(job_id);
+        // A forwarded prompt only becomes visible at commit. It cannot
+        // establish a local context boundary at submission time.
+        if !matches!(source, TurnSource::Reviewed(_)) {
+            self.state.begin_aside_turn(self.session_id, job_id);
+        }
         self.state
             .followups
             .begin(self.session_id, job_id, matches!(source, TurnSource::Queue));
@@ -2609,6 +2617,7 @@ impl Host {
     /// Cancel whichever turn/subtask is active and drop the per-turn runner
     /// handles (used before creating or switching sessions).
     fn cancel_turn(&mut self) {
+        self.state.abort_aside_turn();
         self.state.interrupt_queue();
         self.state.followups.pause();
         // T98: command/subtask turns run on their own runner; cancel
@@ -2629,6 +2638,7 @@ impl Host {
     }
 
     fn cancel_active_work(&mut self) {
+        self.state.abort_aside_turn();
         self.state.prompt_images = None;
         self.bells = Default::default();
         self.state.shell_turn = None;
@@ -3433,6 +3443,8 @@ impl Host {
                         self.rebuild_runner();
                     }
                 }
+                self.state
+                    .finish_aside_turn(job_id, can_continue && !denied);
                 // Recheck the source after the turn, before dispatching any
                 // queued prompt. Other clients can delete this session.
                 let eligible = can_continue

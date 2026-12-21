@@ -7,6 +7,9 @@ use serde_json::Value;
 
 pub(super) fn direct(provider: &str, base: &str) -> bool {
     let base = base.strip_suffix('/').unwrap_or(base);
+    if provider == "google" && base == super::interactions::ENDPOINT {
+        return true;
+    }
     if provider == "openai" && base == "https://api.openai.com/v1/responses" {
         return true;
     }

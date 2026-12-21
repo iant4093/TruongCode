@@ -14,7 +14,8 @@ use std::collections::BTreeMap;
 mod tests;
 
 const PROVIDER: &str = "google_chat";
-const ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+pub(super) const ENDPOINT: &str =
+    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]

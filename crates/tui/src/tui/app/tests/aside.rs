@@ -530,3 +530,517 @@ async fn key_rotation_or_stale_session_while_waiting_cannot_disclose_a_late_answ
     }
     provider.shutdown();
 }
+
+#[derive(Default)]
+struct Duplex {
+    main: Arc<tokio::sync::Notify>,
+    side: Arc<tokio::sync::Notify>,
+    waiting: Arc<tokio::sync::Notify>,
+    bodies: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl opencode_core::Provider for Duplex {
+    fn name(&self) -> &str {
+        "anthropic"
+    }
+    async fn stream(
+        &self,
+        request: opencode_core::CompletionRequest,
+    ) -> Result<opencode_core::ProviderStream, opencode_core::ProviderError> {
+        use opencode_core::{StreamChunk, TokenUsage};
+        let side = request
+            .system_prompt
+            .starts_with("Answer the side question");
+        let release = if side {
+            assert!(request.tools.is_empty());
+            self.bodies
+                .lock()
+                .unwrap()
+                .push(serde_json::to_string(&request.messages).unwrap());
+            self.side.clone()
+        } else {
+            assert!(!request.tools.is_empty());
+            self.main.clone()
+        };
+        let mut chunks = vec![Ok(StreamChunk::TextDelta(if side {
+            "SIDE".into()
+        } else {
+            "STREAMING".into()
+        }))];
+        if side {
+            chunks.push(Ok(StreamChunk::Usage(TokenUsage {
+                input_tokens: 17,
+                ..Default::default()
+            })));
+            chunks.push(Ok(StreamChunk::ProviderCharge { usd: 0.17 }));
+        }
+        let waiting = self.waiting.clone();
+        Ok(Box::pin(
+            futures::stream::iter(chunks)
+                .chain(futures::stream::once(async move {
+                    if side {
+                        waiting.notify_one();
+                    }
+                    release.notified().await;
+                    Ok(StreamChunk::TextDelta(" final answer".into()))
+                }))
+                .chain(futures::stream::iter([Ok(StreamChunk::Done {
+                    stop_reason: "end_turn".into(),
+                })])),
+        ))
+    }
+}
+
+async fn foreground() -> (TuiFixture, Host, Arc<Duplex>) {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut runtime = Runtime::build(fixture.options().runtime_options())
+        .await
+        .unwrap();
+    let provider = Arc::new(Duplex::default());
+    runtime.provider = provider.clone();
+    let mut host = Host::new(runtime, fixture.options()).unwrap();
+    host.rename_session(host.session_id, "Named".into());
+    submit_draft(&mut host, "foreground prompt").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            host.drain_events();
+            if host.state.stream_assistant.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(host.state.busy && host.state.aside_turn.is_some());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+    (fixture, host, provider)
+}
+
+async fn side_started(host: &mut Host, provider: &Duplex) {
+    let screen = draw(host);
+    assert!(
+        screen.contains("Ctrl+Y") && screen.contains("main prompt"),
+        "{screen}"
+    );
+    approve(host).await;
+    assert!(
+        matches!(menu(host).phase, Phase::Waiting(..)),
+        "{}",
+        draw(host)
+    );
+    tokio::time::timeout(Duration::from_secs(4), provider.waiting.notified())
+        .await
+        .unwrap();
+}
+
+async fn main_finished(host: &mut Host, provider: &Duplex) {
+    provider.main.notify_one();
+    assert_eq!(next_turn(host).await.reason, TurnStopReason::Completed);
+    assert!(!host.state.busy && host.state.aside_turn.is_none());
+}
+
+#[tokio::test]
+async fn live_question_excludes_streaming_and_preserves_the_main_runner() {
+    let (_fixture, mut host, provider) = foreground().await;
+    submit_draft(&mut host, "/btw separate question").await;
+    let screen = draw(&mut host);
+    assert!(
+        screen.contains("foreground prompt") && !screen.contains("STREAMING"),
+        "{screen}"
+    );
+    // Streaming state can grow without invalidating the approved prefix.
+    let id = host.state.stream_assistant.unwrap();
+    let text = host
+        .state
+        .transcript
+        .iter_mut()
+        .find_map(|entry| match entry {
+            TranscriptEntry::Assistant { message_id, text } if *message_id == id => Some(text),
+            _ => None,
+        })
+        .unwrap();
+    text.push_str(" LATER");
+    side_started(&mut host, &provider).await;
+    {
+        let sent = provider.bodies.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("separate question") && sent[0].contains("foreground prompt"));
+        assert!(!sent[0].contains("STREAMING") && !sent[0].contains("LATER"));
+    }
+    provider.side.notify_one();
+    reply(&mut host).await;
+    assert!(draw(&mut host).contains("SIDE final answer"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(host.state.busy && host.active_job.is_some());
+    main_finished(&mut host, &provider).await;
+    let history = serde_json::to_string(
+        &host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(history.contains("STREAMING final answer"));
+    assert!(!history.contains("SIDE") && !history.contains("separate question"));
+    assert_eq!(usage(&host).input_tokens, 17);
+}
+
+#[tokio::test]
+async fn answered_after_main_turn_keeps_the_approved_snapshot_draft_and_queue() {
+    let (_fixture, mut host, provider) = foreground().await;
+    queue_text(&mut host, "waiting follow-up").await;
+    host.state.composer.set_text("valuable draft");
+    host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+    host.state.handle_paste("btw");
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(draw(&mut host).contains("Side question"));
+    host.state.handle_paste("one separate request");
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    side_started(&mut host, &provider).await;
+    main_finished(&mut host, &provider).await;
+    assert!(menu(&host).settled);
+    assert!(!host.state.followups.running(host.session_id));
+    assert_eq!(
+        host.state.queued().unwrap().front().unwrap(),
+        "waiting follow-up"
+    );
+    provider.side.notify_one();
+    reply(&mut host).await;
+    assert!(draw(&mut host).contains("SIDE final answer"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.composer.text(), "valuable draft");
+    let requests = provider.bodies.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    for text in ["STREAMING", "valuable draft", "waiting follow-up"] {
+        assert!(!requests[0].contains(text));
+    }
+}
+
+#[tokio::test]
+async fn foreground_completion_invalidates_unsubmitted_review_and_pending_send() {
+    let (_fixture, mut host, provider) = foreground().await;
+    submit_draft(&mut host, "/btw not yet").await;
+    assert!(draw(&mut host).contains("Ctrl+Y"));
+    let ticket = host.state.handle_key(
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+        Instant::now(),
+    );
+    assert!(matches!(ticket.as_slice(), [Effect::Aside(_)]));
+    main_finished(&mut host, &provider).await;
+    for effect in ticket {
+        host.execute_effect(effect).await;
+    }
+    assert!(matches!(menu(&host).phase, Phase::Edit));
+    assert!(draw(&mut host).contains("Turn finished"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(draw(&mut host).contains("STREAMING final answer"));
+    assert!(provider.bodies.lock().unwrap().is_empty());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.composer.text(), "/btw not yet");
+}
+
+#[tokio::test]
+async fn stale_active_job_and_edited_visible_text_invalidate_the_send() {
+    let (_fixture, mut host, provider) = foreground().await;
+    let job = host.active_job.unwrap();
+    for stale_job in [true, false] {
+        host.state.composer.clear();
+        submit_draft(&mut host, "/btw held").await;
+        assert!(draw(&mut host).contains("Ctrl+Y"));
+        if stale_job {
+            host.active_job = Some(job + 1);
+        } else {
+            let changed = host
+                .state
+                .transcript
+                .iter_mut()
+                .find_map(|row| match row {
+                    TranscriptEntry::User { text } => Some(text),
+                    _ => None,
+                })
+                .unwrap();
+            changed.push_str(" CHANGED");
+        }
+        approve(&mut host).await;
+        assert!(matches!(menu(&host).phase, Phase::Failed(_)));
+        host.active_job = Some(job);
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "/btw held");
+    }
+    main_finished(&mut host, &provider).await;
+    assert!(provider.bodies.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn foreground_question_replaces_review_and_permission_aborts_only_the_side_request() {
+    use opencode_core::permission::{PermissionAction, PermissionRequest};
+    let (_fixture, mut host, provider) = foreground().await;
+    let session_id = host.session_id;
+    submit_draft(&mut host, "/btw before the form").await;
+    assert!(draw(&mut host).contains("Ctrl+Y"));
+    host.state.present_question(PendingQuestion {
+        id: Uuid::new_v4(),
+        session_id,
+        call_id: "ask".into(),
+        created_at: 1,
+        questions: vec![crate::questions::QuestionPrompt {
+            question: "Which?".into(),
+            header: None,
+            options: Vec::new(),
+            multiple: false,
+            custom: true,
+        }],
+    });
+    assert!(host.state.overlay.is_none() && host.state.pending_question.is_some());
+    assert_eq!(host.state.composer.text(), "/btw before the form");
+    assert!(host.state.request_aside(true).is_empty());
+    assert!(host.state.overlay.is_none());
+    host.state.clear_questions();
+    host.state.composer.clear();
+    submit_draft(&mut host, "/btw still waiting").await;
+    side_started(&mut host, &provider).await;
+    let id = Uuid::new_v4();
+    host.state.present_permission(PermissionRequest {
+        id,
+        session_id,
+        action: PermissionAction::Read,
+        target: "file".into(),
+        description: None,
+    });
+    assert!(host.state.overlay.is_none());
+    assert!(press_key(&mut host.state, KeyCode::Char('y')).is_empty());
+    assert_eq!(
+        host.state.pending_permission.as_ref().unwrap().request.id,
+        id
+    );
+    assert!(!draw(&mut host).contains("SIDE"));
+    host.state.permission_response_lost(id);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while usage(&host).input_tokens == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(usage(&host).cost_usd, 0.17);
+    assert!(host.state.busy);
+    main_finished(&mut host, &provider).await;
+    assert_eq!(provider.bodies.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn escape_cancels_only_the_paid_side_task_and_parent_shutdown_cancels_both() {
+    for stop_parent in [false, true] {
+        let (_fixture, mut host, provider) = foreground().await;
+        submit_draft(&mut host, "/btw cancel this").await;
+        side_started(&mut host, &provider).await;
+        let job = host.active_job;
+        if stop_parent {
+            host.execute_effect(Effect::CancelTurn).await;
+            assert!(host.state.aside_turn.is_none());
+            assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+        } else {
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            assert_eq!(host.active_job, job);
+            assert!(host.state.busy && host.state.aside_turn.is_some());
+            main_finished(&mut host, &provider).await;
+        }
+        assert!(host.state.overlay.is_none());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while usage(&host).input_tokens == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(usage(&host).input_tokens, 17);
+        assert_eq!(usage(&host).cost_usd, 0.17);
+        assert!(!draw(&mut host).contains("SIDE"));
+    }
+}
+
+async fn shared_request(
+    host: &Host,
+    model: &opencode_core::ModelSpec,
+    body: &str,
+) -> Result<zeroize::Zeroizing<String>, &'static str> {
+    use opencode_core::agent::{AuxiliaryKind, AuxiliaryMeter};
+    let config = host.runner.config();
+    let provider = config.provider.as_ref();
+    let mut meter = AuxiliaryMeter::new(
+        host.session_id,
+        AuxiliaryKind::Aside,
+        model,
+        provider,
+        config.store.as_ref(),
+        &config.events,
+    );
+    crate::runtime::aside::collect(provider, host.session_id, model, body, &mut meter).await
+}
+
+#[tokio::test]
+async fn shared_transport_validates_utf8_budget_and_output_before_any_network_request() {
+    use crate::runtime::aside::limits;
+    let provider = MockAnthropic::start_scripted(vec![text_sse("sent exactly")]).await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let host = test_host(&fixture).await;
+    let mut model = host.runner.config().model.clone();
+    assert_eq!(limits(&model), (8192, 1024));
+    model.max_output = 17;
+    let (bytes, output) = limits(&model);
+    assert_eq!((bytes, output), (8192, 17));
+    let body = "β".repeat(bytes / 2);
+    for invalid in ["", " \t\n", &format!("{body}a")] {
+        assert!(shared_request(&host, &model, invalid).await.is_err());
+    }
+    let mut restricted = model.clone();
+    restricted.max_output = 0;
+    assert_eq!(limits(&restricted).1, 0);
+    assert!(shared_request(&host, &restricted, "no output")
+        .await
+        .is_err());
+    restricted = model.clone();
+    restricted.context_window = 128;
+    assert_eq!(limits(&restricted).0, 0);
+    assert!(shared_request(&host, &restricted, "no input")
+        .await
+        .is_err());
+    restricted.context_window = 1024;
+    restricted.max_output = 512;
+    let (smaller, cap) = limits(&restricted);
+    assert!(smaller > 0 && smaller < 1024 - 256);
+    assert_eq!(cap, 256);
+    assert!(shared_request(&host, &restricted, &"x".repeat(smaller + 1))
+        .await
+        .is_err());
+    assert_eq!(usage(&host).input_tokens, 0);
+    assert!(provider.turn_requests().is_empty());
+    let answer = shared_request(&host, &model, &body).await.unwrap();
+    assert_eq!(answer.as_str(), "sent exactly");
+    let requests = provider.turn_requests();
+    assert_eq!(requests.len(), 1);
+    let payload: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+    assert_eq!(payload["max_tokens"], 17);
+    assert_eq!(payload["messages"].as_array().unwrap().len(), 1);
+    assert!(payload["messages"].to_string().contains(&body));
+    assert!(payload
+        .get("tools")
+        .is_none_or(|v| v.as_array().unwrap().is_empty()));
+    assert_eq!(usage(&host).input_tokens, 12);
+    assert_eq!(sent(&host), 0);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn shared_transport_drains_charges_for_rejected_or_oversized_answers() {
+    let provider = MockAnthropic::start_scripted(vec![
+        text_sse(&"β".repeat(16385)),
+        text_sse("private incomplete answer").replace("end_turn", "max_tokens"),
+        text_sse("   "),
+    ])
+    .await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let host = test_host(&fixture).await;
+    for expected in 1..=3 {
+        let error = shared_request(&host, &host.runner.config().model, "single question")
+            .await
+            .unwrap_err();
+        assert!(!error.contains("private") && !error.contains('β'));
+        assert_eq!(usage(&host).input_tokens, 12 * expected);
+        assert_eq!(usage(&host).output_tokens, 5 * expected);
+    }
+    assert_eq!(sent(&host), 0);
+    assert_eq!(provider.turn_requests().len(), 3);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn shared_guard_filters_configured_keys_multiline_values_controls_and_automatic_excerpts() {
+    use crate::runtime::aside::Guard;
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let host = test_host(&fixture).await;
+    host.secret_store
+        .set(
+            &host.runtime.workspace_root,
+            "ASIDE_TEST",
+            "first protected line\nsecond protected line",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    let guard = Guard::new(&host.runtime, &host.secret_store).unwrap();
+    for hidden in [
+        "tui-test-key",
+        "first protected line",
+        "second protected line",
+        "line\u{202e} bidi",
+        "isolated\u{2067}",
+        "mapped\u{200d}",
+        "escape\u{1b}[0m",
+        "nul\0",
+    ] {
+        assert!(!guard.safe(hidden));
+        assert!(guard.body(hidden, [], 8192).is_err());
+    }
+    let question = "Why does the password check fail?";
+    assert!(guard.safe(question));
+    let visible = "new \"answer\"\nmore\ttext";
+    let (body, entries) = guard
+        .body(
+            question,
+            [
+                ("assistant", visible),
+                ("tool", "not visible"),
+                ("assistant", "tui-test-key"),
+                ("assistant", "header\nAuthorization: abc"),
+                ("user", "first protected line"),
+                ("system", "private instructions"),
+                ("user", "earlier text"),
+                ("user", "url https://fake@example.invalid"),
+                ("assistant", "new\u{202e}"),
+            ],
+            8192,
+        )
+        .unwrap();
+    assert_eq!(entries, 2);
+    assert_eq!(body.as_str(),"Side question: \"Why does the password check fail?\"\n\nVisible chat excerpts, oldest first:\nuser: \"earlier text\"\nassistant: \"new \\\"answer\\\"\\nmore\\ttext\"");
+    assert_eq!(sent(&host), 0);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn shared_guard_caps_scan_count_and_uses_exact_encoded_bytes() {
+    use crate::runtime::aside::{Guard, PrivateText};
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let host = test_host(&fixture).await;
+    let guard = Guard::new(&host.runtime, &host.secret_store).unwrap();
+    let history = std::iter::repeat_n(("assistant", "same"), 20);
+    let (body, count): (PrivateText, usize) = guard.body("q", history, usize::MAX).unwrap();
+    assert_eq!(count, 6);
+    assert_eq!(body.matches("assistant: ").count(), 6);
+    let excluded = std::iter::repeat_n(("tool", "x"), 128).chain([("user", "too old")]);
+    assert_eq!(guard.body("q", excluded, 8192).unwrap().1, 0);
+    let question = "β".repeat(1024);
+    let (only, _) = guard.body(&question, [], 8192).unwrap();
+    assert!(guard.body(&(question.clone() + "x"), [], 8192).is_err());
+    assert!(guard.body(&question, [], only.len() - 1).is_err());
+    let exact = guard.body(&question, [("user", "x")], only.len()).unwrap();
+    assert_eq!(exact, (only, 0));
+    let (full, n) = guard
+        .body(
+            "q",
+            std::iter::repeat_n(("user", "x".repeat(2000).as_str()), 6),
+            usize::MAX,
+        )
+        .unwrap();
+    assert!(full.len() <= 8192 && n < 6);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

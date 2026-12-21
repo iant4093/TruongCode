@@ -1718,7 +1718,49 @@ async fn terminal_launch_and_attach_require_the_displayed_chat_and_its_exact_sav
     let running = open(owner.clone()).unwrap();
     let current = running["id"].as_str().unwrap();
     assert_eq!(running["cwd"], root.join("two").to_string_lossy().as_ref());
+    let origin = json!({"id": current, "workspace": workspace});
+    let preview = |path: &str, terminal: &Value| {
+        invoke_ipc(
+            &webview,
+            "read_workspace_file",
+            json!({"terminal":terminal, "path":path}),
+        )
+    };
+    std::fs::write(root.join("example.rs"), "root").unwrap();
+    std::fs::write(root.join("two/example.rs"), "shell").unwrap();
+    std::fs::write(root.join("one/example.rs"), "other").unwrap();
+    // A pending reader has no authority to navigate. Ordinary previews
+    // still use the workspace and reject absolute paths.
+    assert!(preview("example.rs", &origin).is_err());
+    let absolute = root.join("one/example.rs").to_str().unwrap().to_owned();
+    assert_eq!(
+        preview("example.rs", &Value::Null).unwrap()["content"],
+        "root"
+    );
+    assert!(preview(&absolute, &Value::Null).is_err());
     attach(current, owner.clone()).unwrap();
+    let linked = preview("example.rs", &origin).unwrap();
+    assert_eq!(linked["path"], "two/example.rs");
+    assert_eq!(linked["content"], "shell");
+    assert_eq!(preview(&absolute, &origin).unwrap()["content"], "other");
+    for stale in [
+        json!({"workspace":workspace, "id": id}),
+        json!({"workspace":absolute, "id": current}),
+        json!({"workspace":workspace, "id": current, "cwd":absolute}),
+        json!({}),
+    ] {
+        assert!(preview("example.rs", &stale).is_err());
+    }
+    let outside = tempfile::tempdir().unwrap();
+    let foreign = outside.path().join("example.rs");
+    std::fs::write(&foreign, "outside").unwrap();
+    assert!(preview(foreign.to_str().unwrap(), &origin).is_err());
+    assert!(preview("../example.rs", &origin).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(foreign, root.join("two/escape.rs")).unwrap();
+        assert!(preview("escape.rs", &origin).is_err());
+    }
     for bad in ["../one", "missing", ""] {
         assert!(db.set_manual_directory(chat.id, &workspace, bad).unwrap());
         assert!(open(owner.clone()).is_err());
@@ -1747,7 +1789,13 @@ async fn terminal_launch_and_attach_require_the_displayed_chat_and_its_exact_sav
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].id, current);
     assert_eq!(live[0].cwd, running["cwd"]);
+    // Changing chats and the old chat's /cd cannot retarget a live shell.
+    assert_eq!(
+        preview("./example.rs", &origin).unwrap()["content"],
+        "shell"
+    );
     assert!(terminals.close(current));
+    assert!(preview("example.rs", &origin).is_err());
     assert!(terminals.wait_until_idle(WAIT));
     runtime.shutdown().await;
     provider.shutdown().await;

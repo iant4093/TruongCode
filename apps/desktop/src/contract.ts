@@ -3693,8 +3693,14 @@ export function searchWorkspaceFiles(
 }
 
 /** Read a workspace-relative file for the read-only viewer (path-guarded). */
-export function readWorkspaceFile(path: string): Promise<WorkspaceFileContent> {
-  return invoke<WorkspaceFileContent>('read_workspace_file', { path });
+export function readWorkspaceFile(path: string, terminal?: TerminalFileLink): Promise<WorkspaceFileContent> {
+  return invoke<WorkspaceFileContent>('read_workspace_file', terminal ? { path, terminal } : { path });
+}
+
+/** A terminal diagnostic is resolved against the host's actual launch folder. */
+export interface TerminalFileLink {
+  id: string;
+  workspace: string;
 }
 
 /**

@@ -398,3 +398,74 @@ async fn a_stale_handoff_ticket_cannot_be_replayed_when_the_chat_becomes_idle() 
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_real_directory_aliases_preserve_the_reviewed_destination() {
+    let provider = MockAnthropic::start().await;
+    for existing in [false, true] {
+        let mut f = TuiFixture::new(&provider.base_url);
+        if existing {
+            f.write_global_config("# preserved\nterminal_session_control=false\n");
+        }
+        let original = f.paths.global_config.clone();
+        let alternate = f._root.path().join("CONFIG-HOME");
+        if alternate.is_dir() {
+            // Normal Windows drives allow different casing for this same directory.
+            f.paths.global_config_dir = alternate.join("opencode-rs");
+            f.paths.global_config = f.paths.global_config_dir.join("config.toml");
+        } else {
+            // Case-sensitive directories: the verbatim path is still an alias.
+            let root = fs::canonicalize(f._root.path().join("config-home")).unwrap();
+            f.paths.global_config_dir = root.join("opencode-rs");
+            f.paths.global_config = f.paths.global_config_dir.join("config.toml");
+        }
+        let mut host = test_host(&f).await;
+        open(&mut host).await;
+        assert_eq!(original.exists(), existing);
+        confirm(&mut host).await;
+        approve(&mut host).await;
+        let after = fs::read_to_string(&original).unwrap();
+        assert_eq!(after.contains("# preserved"), existing);
+        assert!(
+            toml::from_str::<toml::Table>(&after).unwrap()["terminal_session_control"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(!exposed(&host));
+        workspace_shortcut(&mut host, 'r').await;
+        assert!(exposed(&host));
+    }
+    provider.shutdown();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn junction_in_windows_profile_is_never_a_trusted_handoff_destination() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("terminal_session_control=false\n");
+    let mut host = test_host(&f).await;
+    let link = f._root.path().join("redirect");
+    // Junction creation inside this temp directory does not need the
+    // developer-mode capability required for Windows symbolic links.
+    let made = std::process::Command::new("cmd.exe")
+        .current_dir(f._root.path())
+        .args(["/d", "/c", "mklink", "/J", "redirect", "config-home"])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let dir = link.join("opencode-rs");
+    assert!(dir.join("config.toml").is_file());
+    host.runtime.loaded.paths.global_config = dir.join("config.toml");
+    host.runtime.loaded.paths.global_config_dir = dir.clone();
+    submit_draft(&mut host, "/handoffs").await;
+    assert!(host.state.displayed_handoffs().is_none());
+    assert!(!dir.join(".tui-default-model.lock").exists());
+    assert_eq!(
+        fs::read_to_string(&f.paths.global_config).unwrap(),
+        "terminal_session_control=false\n"
+    );
+    fs::remove_dir(link).unwrap();
+    provider.shutdown();
+}

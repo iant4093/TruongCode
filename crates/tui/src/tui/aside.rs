@@ -14,7 +14,7 @@ use crate::worktrees::WorkspaceDirectory;
 
 pub(super) const MAX_QUESTION: usize = 2048;
 pub(super) const STALE: &str = "The chat, model or permissions changed. Close and reopen /btw.";
-const IDLE: &str = "Finish pending work and use /btw in an idle primary chat without --auto.";
+const IDLE: &str = "Use /btw in a primary chat without --auto. Finish any pending decisions first.";
 const QUESTION: &str = "Enter a question up to 2 KiB without terminal controls.";
 
 pub(super) fn command(text: &str) -> bool {
@@ -27,6 +27,24 @@ pub(super) fn printable(text: &str) -> bool {
     text.chars().all(|c|(!c.is_control()||matches!(c,'\n'|'\t'))&&!matches!(c,
         '\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'
     ))
+}
+
+/// The prompt is visible before the main runner starts. A side question
+/// can include that prompt and prior replies, never an unfinished response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Turn {
+    pub session: Uuid,
+    pub job: u64,
+    pub entries: usize,
+    epoch: u64,
+}
+
+impl Turn {
+    fn current(self, state: &AppState) -> bool {
+        state.session_id == Some(self.session)
+            && state.transcript_epoch == self.epoch
+            && state.transcript.len() >= self.entries
+    }
 }
 
 pub(super) struct Route(pub Arc<dyn Provider>);
@@ -55,7 +73,7 @@ pub(super) struct Running {
     pub task: AbortHandle,
     // Recheck against this snapshot as well as the current credentials.
     // A rotated key must not reappear in a delayed answer.
-    pub guard: super::editor::ProtectedValues,
+    pub guard: crate::runtime::aside::Guard,
 }
 
 impl PartialEq for Running {
@@ -95,6 +113,8 @@ pub(super) struct Paint {
 #[derive(Clone, PartialEq)]
 pub struct Menu {
     pub(super) session: Uuid,
+    pub(super) turn: Option<Turn>,
+    pub(super) settled: bool,
     workspace: PathBuf,
     model: String,
     mode: AgentMode,
@@ -222,15 +242,80 @@ impl Menu {
 }
 
 impl AppState {
+    pub(super) fn begin_aside_turn(&mut self, session: Uuid, job: u64) {
+        self.abort_aside_turn();
+        self.aside_turn = Some(Turn {
+            session,
+            job,
+            entries: self.transcript.len(),
+            epoch: self.transcript_epoch,
+        });
+    }
+
+    pub(super) fn abort_aside_turn(&mut self) {
+        self.aside_turn = None;
+        if matches!(self.overlay, Overlay::Aside(_)) {
+            self.close_overlay();
+        }
+    }
+
+    pub(super) fn finish_aside_turn(&mut self, job: u64, completed: bool) {
+        let Some(turn) = self.aside_turn.filter(|turn| turn.job == job) else {
+            return;
+        };
+        self.aside_turn = None;
+        let valid = completed && turn.current(self);
+        let Overlay::Aside(menu) = &mut self.overlay else {
+            return;
+        };
+        if !valid || menu.turn != Some(turn) {
+            self.close_overlay();
+            return;
+        }
+        // An approved question still owns its original snapshot after the
+        // foreground turn settles. A pending review needs a fresh decision.
+        if matches!(menu.phase, Phase::Review(_) | Phase::Edit) {
+            menu.turn = None;
+            menu.set_phase(Phase::Edit);
+            menu.error = Some("Turn finished. Enter reviews the updated chat.");
+        } else {
+            menu.settled = true;
+        }
+    }
+
     fn aside_available(&self) -> bool {
-        self.tab_idle()
+        self.prompt_available()
             && !self.auto_approve
             && self.active_agent.is_none()
             && self.worker_parent.is_none()
             && self.tabs.running.is_empty()
-            && self
-                .session_id
-                .is_some_and(|id| !self.followups.running(id))
+    }
+
+    fn aside_start(&self) -> bool {
+        self.aside_available()
+            && if self.busy {
+                !self.turn_finished_seen && self.aside_turn.is_some_and(|turn| turn.current(self))
+            } else {
+                self.aside_turn.is_none()
+                    && self
+                        .session_id
+                        .is_some_and(|id| !self.followups.running(id))
+            }
+    }
+
+    fn aside_owner(&self, menu: &Menu) -> bool {
+        match menu.turn {
+            None => !self.busy && self.aside_start(),
+            Some(turn) => {
+                self.aside_available()
+                    && turn.current(self)
+                    && if menu.settled {
+                        self.aside_turn.is_none() && !self.busy
+                    } else {
+                        self.aside_turn == Some(turn) && (self.busy || self.turn_finished_seen)
+                    }
+            }
+        }
     }
 
     pub(super) fn request_aside(&mut self, slash: bool) -> Vec<Effect> {
@@ -238,7 +323,7 @@ impl AppState {
         if self.overlay.is_modal() {
             return Vec::new();
         }
-        let Some(session) = self.session_id.filter(|_| self.aside_available()) else {
+        let Some(session) = self.session_id.filter(|_| self.aside_start()) else {
             self.push_notice(NoticeKind::Warning, IDLE);
             return Vec::new();
         };
@@ -268,6 +353,8 @@ impl AppState {
         }
         let mut menu = Menu {
             session,
+            turn: self.aside_turn,
+            settled: false,
             workspace: self.workspace_root.clone(),
             model: self.model_id.clone(),
             mode: self.mode,
@@ -293,7 +380,7 @@ impl AppState {
         let Overlay::Aside(menu) = &self.overlay else {
             return None;
         };
-        (self.aside_available()
+        (self.aside_owner(menu)
             && self.session_id == Some(menu.session)
             && self.workspace_root == menu.workspace
             && self.mode == menu.mode

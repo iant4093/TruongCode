@@ -211,6 +211,7 @@ impl Row {
                             | View
                             | Diagnostics
                             | Todos
+                            | Aside
                             | Queue
                             | Workers
                             | Diff

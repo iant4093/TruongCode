@@ -131,10 +131,10 @@ fn checked_input(path: &Path) -> Result<PathBuf, WorktreeError> {
 
 // Windows can give the application a short TEMP path (e.g. RUNNER~1)
 // or casing different from GetFinalPathNameByHandle. Expand only the
-// application data root. Reparse points and redirects must still fail
+// application data or settings root. Reparse points and redirects still fail
 // even if the resolved directory would be on the same volume.
 #[cfg(windows)]
-fn data_root(input: &Path) -> Result<PathBuf, WorktreeError> {
+pub(crate) fn data_root(input: &Path) -> Result<PathBuf, WorktreeError> {
     if !input.is_absolute()
         || input
             .components()

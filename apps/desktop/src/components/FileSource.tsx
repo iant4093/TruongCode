@@ -24,6 +24,23 @@ type SourceRange = { anchor: number; focus: number };
 // but must never expand the amount of data loaded or allocate by line number.
 const MAX_REFERENCE_LINES = 2_000;
 
+/** Diagnostic columns are one-based UTF-16 offsets. Expand an offset in a
+ * surrogate pair or combining sequence to the full visible grapheme. The
+ * find overlay can paint it without splitting syntax tokens or selecting text. */
+function columnPosition(text: string, line: number, column: number): FileFindPosition | undefined {
+  if (column < 1 || column > text.length || !Number.isSafeInteger(column)) return;
+  const offset = column - 1;
+  const segment = typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter().segment(text).containing(offset) : undefined;
+  if (!segment && /[^\x00-\x7f]/u.test(text)) return;
+  const start = segment?.index ?? offset;
+  const hit = { line, start, end: start + (segment?.segment.length ?? 1) };
+  return { current: 0, hits: {
+    count: 1, at: (i) => i === 0 ? hit : undefined,
+    firstOnOrAfter: (row) => row <= line ? 0 : 1,
+  } };
+}
+
 /** Resolve a source offset through Shiki's text nodes. A match may begin in a
  * keyword and end in another token. Never split nodes or touch the selection. */
 function hitRange(root: HTMLElement, hit: FileHit): Range | null {
@@ -188,11 +205,14 @@ function selectedRange(root: HTMLElement): SourceRange | null {
   return { anchor, focus };
 }
 
-export function FileSource({ file, context, initialLine, initialEndLine, suspended, find, wrapLines = false, commentsReady }: {
+export function FileSource({
+  file, context, initialLine, initialColumn, initialEndLine, suspended, find, wrapLines = false, commentsReady,
+}: {
   file: WorkspaceFileContent;
   context?: FileContextActions;
   commentsReady?: () => boolean;
   initialLine?: number;
+  initialColumn?: number;
   initialEndLine?: number;
   suspended?: boolean;
   find?: FileFindPosition | null;
@@ -220,7 +240,17 @@ export function FileSource({ file, context, initialLine, initialEndLine, suspend
   const referenceEnd = !selection && jump && jump <= complete && initialEndLine &&
     Number.isSafeInteger(initialEndLine) && initialEndLine > jump && initialEndLine <= 0xffff_ffff
     ? Math.min(initialEndLine, complete, jump + MAX_REFERENCE_LINES - 1) : undefined;
-  const reference = referenceEnd === undefined ? undefined :
+  const [column, setColumn] = useState(initialColumn);
+  const destination = useMemo(() => jump && column && !selection && !find && jump <= complete
+    ? columnPosition(lines[jump - 1] ?? '', jump, column) : undefined,
+  [jump, column, selection, find, complete, lines]);
+  useEffect(() => {
+    if (selection || find) setColumn(undefined);
+  }, [selection, find]);
+  const highlight = find ?? destination;
+  const reference = jump && column && !selection && !find && jump <= complete
+    ? 'Line ' + jump + ', column ' + column + (destination ? ' highlighted' : ' unavailable')
+    : referenceEnd === undefined ? undefined :
     (jump === referenceEnd ? 'Line ' + jump : 'Lines ' + jump + '–' + referenceEnd) + ' highlighted' +
     (referenceEnd === initialEndLine ? '' : ' (requested through ' + initialEndLine + ')');
   const previousFile = useRef(file);
@@ -371,7 +401,7 @@ export function FileSource({ file, context, initialLine, initialEndLine, suspend
             if ((event.target as Element).closest('.file-viewer-text')) setSelection(null);
           }}>
           {rows}
-          {find && <FileHighlights find={find} tokens={tokens} suspended={suspended} wrapLines={wrapLines} />}
+          {highlight && <FileHighlights find={highlight} tokens={tokens} suspended={suspended} wrapLines={wrapLines} />}
         </div>
       </div>
       {context && (

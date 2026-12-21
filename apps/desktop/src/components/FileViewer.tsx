@@ -204,6 +204,7 @@ export function FileViewer({
   tabs,
   suspended = false,
   initialLine,
+  initialColumn,
   initialEndLine,
   initialHeading,
   currentFile,
@@ -231,6 +232,7 @@ export function FileViewer({
   tabs?: FileTabControls;
   suspended?: boolean;
   initialLine?: number;
+  initialColumn?: number;
   initialEndLine?: number;
   /** One destination from the winning read of a linked Markdown document. */
   initialHeading?: string;
@@ -1645,7 +1647,8 @@ export function FileViewer({
                   loaded in this read-only preview.
                 </div>
               )}
-              <FileSource file={file} context={fileContext} suspended={suspended} initialLine={line} initialEndLine={initialEndLine}
+              <FileSource file={file} context={fileContext} suspended={suspended} initialLine={line}
+                initialColumn={initialColumn} initialEndLine={initialEndLine}
                 commentsReady={() => !refreshInFlightRef.current && activePathRef.current === file.path &&
                   !refreshing && !checkingPreview && freshness === 'current'}
                 find={find.position} wrapLines={wrapLines} />

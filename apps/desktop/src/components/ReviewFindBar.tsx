@@ -1,0 +1,168 @@
+import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { ChevronDown, ChevronUp, Search, X } from 'lucide-react';
+import type { ReviewFile } from '../contract';
+import { stepFindIndex } from '../lib/find';
+import {
+  ariaKeyshortcuts, detectMacPlatform, effectiveKeymap, fixedShortcutLabel, formatChord,
+  matchesFixedFindNext, matchesFixedFindPrevious, resolveKeymapAction, type EffectiveKeymap,
+} from '../lib/keymap';
+import {
+  indexReview, MAX_REVIEW_FIND_QUERY, reviewFindResults, type ReviewFindLocation,
+} from '../lib/reviewFind';
+
+interface Search {
+  files: readonly ReviewFile[];
+  query: string;
+  location: ReviewFindLocation | null;
+}
+
+/** The ordered file list belongs to one successful review load. Changing
+ * owner, hiding the panel or entering a comment editor retires it immediately. */
+export function useReviewFind(
+  files: readonly ReviewFile[] | null,
+  split: boolean,
+  keymap?: EffectiveKeymap,
+) {
+  const bindings = useMemo(() => keymap ?? effectiveKeymap({}, detectMacPlatform()), [keymap]);
+  const { isMac } = bindings;
+  const shortcut = bindings.bindings.findInSession;
+  const trigger = useRef<HTMLButtonElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const restore = useRef<HTMLElement | null>(null);
+  const [search, setSearch] = useState<Search | null>(null);
+  const open = !!files && files === search?.files;
+  const query = open ? search.query : '';
+  const index = useMemo(() => open ? indexReview(files, split) : null, [files, open, split]);
+  const results = useMemo(() => index && query ? reviewFindResults(index, query) : null, [index, query]);
+  const count = results?.count ?? 0;
+  const current = useMemo(() => results?.current(search?.location ?? null) ?? 0, [results, search]);
+  // A repeated step must reveal a lone match again after scrolling or folding.
+  const position = useMemo(() => {
+    if (!results || !count) return null;
+    const location = results.at(current)!;
+    return { ...location, marks: results.marks(current) };
+  }, [results, count, current, search]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      restore.current = null;
+      setSearch(null);
+      return;
+    }
+    input.current?.focus();
+  }, [open]);
+
+  function focus() {
+    if (!files) return;
+    if (open) {
+      input.current?.focus();
+      input.current?.select();
+      return;
+    }
+    const node = document.activeElement;
+    restore.current = node instanceof HTMLElement && trigger.current?.closest('.review-panel')?.contains(node)
+      ? node : trigger.current;
+    setSearch({ files, query: '', location: null });
+  }
+  function dismiss() {
+    setSearch(null);
+  }
+  function close() {
+    dismiss();
+    const node = restore.current;
+    const target = node?.isConnected && !node.matches(':disabled') ? node : trigger.current;
+    target?.focus({ preventScroll: true });
+  }
+  function step(delta: -1 | 1) {
+    if (!search || !count || !results) return;
+    setSearch({ ...search, location: results.at(stepFindIndex(current, count, delta)) });
+  }
+  function handleKey(event: KeyboardEvent<HTMLElement>) {
+    const target = event.target instanceof Element ? event.target : null;
+    if (event.defaultPrevented || !target || !event.currentTarget.contains(target)) return false;
+    const bar = target.closest('.review-find-bar');
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.getModifierState?.('AltGraph')) {
+      if (bar) event.stopPropagation();
+      return !!bar;
+    }
+    const find = resolveKeymapAction(event, bindings) === 'findInSession';
+    if (!files || (!bar && target.closest('textarea,input,select,[contenteditable],[data-review-comment-ui]'))) {
+      // Disabled during loading or comment entry. Never focus the transcript
+      // search behind a draft or consume an editor's ordinary text keys.
+      if (find) event.stopPropagation();
+      return false;
+    }
+    if (find) focus();
+    else if (!open) return false;
+    else if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) close();
+    else if (matchesFixedFindNext(event, isMac)) step(1);
+    else if (matchesFixedFindPrevious(event, isMac)) step(-1);
+    else if ((event.key === 'F3' || (event.key === 'Enter' && target === input.current)) &&
+        !event.altKey && !event.metaKey && !event.ctrlKey) step(event.shiftKey ? -1 : 1);
+    else return !!bar;
+    event.preventDefault();
+    event.stopPropagation();
+    return true;
+  }
+  return {
+    available: !!files, trigger, input, open, query, count, current, position, isMac,
+    handleKey, step, close, dismiss, toggle: open ? close : focus, partial: !!index?.partial,
+    change(value: string) {
+      if (files) setSearch({ files, query: value.slice(0, MAX_REVIEW_FIND_QUERY), location: null });
+    },
+    shortcut: shortcut[0] ? formatChord(shortcut[0], isMac) : '',
+    ariaShortcut: ariaKeyshortcuts(shortcut, isMac),
+  };
+}
+
+type ReviewFind = ReturnType<typeof useReviewFind>;
+
+export function ReviewFindButton({ find }: { find: ReviewFind }) {
+  return (
+    <button type="button" ref={find.trigger} className="icon-button review-action"
+      aria-label="Find in changes" aria-expanded={find.open} aria-keyshortcuts={find.ariaShortcut}
+      title={'Find in changes' + (find.shortcut ? ' (' + find.shortcut + ')' : '')}
+      onClick={find.toggle} disabled={!find.available}>
+      <Search size={14} aria-hidden="true" />
+    </button>
+  );
+}
+
+export function ReviewFindBar({ find }: { find: ReviewFind }) {
+  if (!find.open) return null;
+  const { input, query, current, count, isMac } = find;
+  const row = find.position?.row;
+  const label = row ? row.file.path + ' · ' + (row.side === 'old' ? 'Before' : 'After') + ' line ' + row.line : '';
+  return (
+    <div className="find-bar review-find-bar" role="search" aria-label="Find in changes" data-quote-ignore>
+      <input type="text" ref={input} className="find-input" aria-label="Find in changes"
+        placeholder="Find in changes" maxLength={MAX_REVIEW_FIND_QUERY}
+        spellCheck={false} autoComplete="off" autoCapitalize="none" autoCorrect="off"
+        value={query} onChange={(event) => find.change(event.target.value)} />
+      <span className={'find-status' + (query && !count ? ' is-empty' : '')}
+        role="status" aria-live="polite" aria-atomic="true" title={label || 'Searches loaded diff lines'}>
+        {!query ? '' : count ? (current + 1) + ' of ' + count : 'No matches'}
+        {row && <span className="sr-only">, {label}</span>}
+        {query && find.partial && <span title="Some changes could not be searched"> · partial</span>}
+      </span>
+      <span className="find-actions" onMouseDown={(event) => {
+        if (document.activeElement === input.current) event.preventDefault();
+      }}>
+        <button type="button" className="find-button" aria-label="Previous match"
+          title={'Previous match (' + fixedShortcutLabel('findPrevious', isMac) + ' / Shift+Enter)'}
+          onClick={() => find.step(-1)} disabled={!count}>
+          <ChevronUp size={14} aria-hidden="true" />
+        </button>
+        <button type="button" className="find-button" aria-label="Next match"
+          title={'Next match (' + fixedShortcutLabel('findNext', isMac) + ' / Enter)'}
+          onClick={() => find.step(1)} disabled={!count}>
+          <ChevronDown size={14} aria-hidden="true" />
+        </button>
+        <button type="button" className="find-button find-close" aria-label="Close review search"
+          title="Close review search (Esc)" onClick={find.close}>
+          <X size={14} aria-hidden="true" />
+        </button>
+      </span>
+    </div>
+  );
+}
