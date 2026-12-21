@@ -309,10 +309,13 @@ import { QuoteSelectionPopover } from './components/QuoteSelectionPopover';
 import { RenameSessionModal } from './components/RenameSessionModal';
 import { RewindConfirmModal } from './components/RewindConfirmModal';
 import { ReviewPanel, SettingsView, SetupView, TerminalPanel } from './components/DeferredPanels';
+import { PinFolderDialog, type PinControls, type PinDialog } from './components/PinFolders';
+import { editPinFolders, samePin, type PinEdit, type PinFolder, type PinOwner } from './lib/pinFolders';
 import { SearchView } from './components/SearchView';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
 import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
 import { TabSnoozeDialog, returnTime, type SnoozeChoice } from './components/TabMenu';
+import { retainTabFailures, tabFailure, waitingTabs, type TabFailure, type WaitingOwners } from './lib/tabActivity';
 import { KeyboardTabLoad, requestedTab, sameDestination, type TabDestination, type TabPick } from './lib/tabNavigation';
 import { renameFromTabMenu, type TabRenameAction } from './lib/sessionTabs';
 import {
@@ -659,9 +662,13 @@ import {
   isSessionSilenced,
   isSessionUnread,
   loadSessionState,
+  readSessionState,
   markSessionRead,
   markSessionUnread,
-  saveSessionState,
+  SESSION_STATE_STORAGE_KEY,
+  adoptPinLayout,
+  saveSessionUpdate,
+  withPinFolders,
   shouldMarkUnreadOnTurnFinish,
   toggleHidden,
   toggleMuted,
@@ -1043,6 +1050,8 @@ interface AppState {
     session?: SessionDto;
     workspacePath?: string;
     sectionWorkspace?: string;
+    pinned: boolean;
+    pinOwner?: PinOwner;
   } | null;
   /** Target of the destructive delete confirmation (T6.2). */
   deleteTarget: { id: string; title: string } | null;
@@ -1063,6 +1072,8 @@ interface AppState {
   forkingMessageId: string | null;
   /** T78: sessions with a targeted background Stop in flight ("Stopping…"). */
   stoppingSessionIds: string[];
+  /** Current window's verified failed unread turns, bounded by open tabs. */
+  tabFailures: readonly TabFailure[];
   /** T36: turn waiting for the rewind confirmation modal (null when closed). */
   rewindTarget: { sessionId: string; messageId: string } | null;
   rewinding: boolean;
@@ -1086,6 +1097,7 @@ interface AppState {
   tabSections: TabSection[];
   tabSelection: TabSelection | null;
   tabSectionDialog: TabSectionTarget | null;
+  pinFolderDialog: PinDialog | null;
   snoozeDialog: { target: SnoozeTarget | null; anchor: HTMLElement | null } | null;
   navigation: NavigationHistory;
   navigating: boolean;
@@ -1186,23 +1198,30 @@ function inboxWaitingSignalsFor(
     sessions: board.sessions,
     runningSessionId: runningSessionIdFor(board),
     runningSessionIds: runningSessionIdsOf(board),
-    sources: [
-      ...board.permissions.map((request) => ({
-        sessionId: request.session_id,
-        kind: 'approval' as const,
-      })),
-      ...state.questions.pending.map((question) => ({
-        sessionId: question.session_id,
-        kind: 'question' as const,
-      })),
-      // T111: a masked secret prompt blocks the turn just like a question; the
-      // Inbox "needs you" indicator treats it as input needed.
-      ...state.secretRequests.pending.map((request) => ({
-        sessionId: request.session_id,
-        kind: 'question' as const,
-      })),
-    ],
+    sources: waitingSourcesFor(state),
   });
+}
+
+function waitingSourcesFor(state: Pick<AppState, 'board' | 'questions' | 'secretRequests'>) {
+  return [
+    ...state.board.permissions.map((request) => ({
+      key: 'p:' + request.id,
+      sessionId: request.session_id,
+      kind: 'approval' as const,
+    })),
+    ...state.questions.pending.map((question) => ({
+      key: 'q:' + question.id,
+      sessionId: question.session_id,
+      kind: 'question' as const,
+    })),
+    // T111: a masked secret prompt blocks the turn just like a question; the
+    // Inbox "needs you" indicator treats it as input needed.
+    ...state.secretRequests.pending.map((request) => ({
+      key: 's:' + request.id,
+      sessionId: request.session_id,
+      kind: 'question' as const,
+    })),
+  ];
 }
 
 /**
@@ -1288,6 +1307,44 @@ function sectionOwnersFor(s: AppState) {
     [...s.sessionUi.pinned, ...(s.pendingDelete?.hiddenIds ?? [])]);
 }
 
+// A bounded Home listing can be stale after a move. Only the current
+// project's own primary records can authorize pin folder changes.
+function projectPinOwners(s: AppState) {
+  const workspace = normalizeProjectPath(s.board.workspacePath);
+  const owners = sectionVersions(workspace, s.board.sessions, s.board.activeSession, s.overview?.sessions ?? [],
+    [...s.sessionUi.archived, ...s.sessionUi.hidden, ...(s.pendingDelete?.hiddenIds ?? [])]);
+  const local = new Set(s.board.sessions.map((row) => row.id));
+  if (s.board.activeSession) local.add(s.board.activeSession.id);
+  const pinned = new Set(s.sessionUi.pinned);
+  for (const id of owners.keys()) {
+    if (!workspace || !local.has(id) || !pinned.has(id)) owners.delete(id);
+  }
+  return owners;
+}
+
+function currentPin(s: AppState, id: string): PinOwner | undefined {
+  if (!s.sessionUi.pinned.includes(id)) return;
+  const createdAt = projectPinOwners(s).get(id);
+  if (createdAt !== undefined) return { id, createdAt, workspace: normalizeProjectPath(s.board.workspacePath) };
+}
+
+function ownsPin(s: AppState, target?: PinOwner) {
+  const owner = target && currentPin(s, target.id);
+  return !!target && !!owner && target.workspace === owner.workspace && samePin(target, owner);
+}
+
+function ownsPinFolder(s: AppState, folder: PinFolder) {
+  if (folder.workspace !== normalizeProjectPath(s.board.workspacePath) ||
+      !s.sessionUi.pinFolders?.includes(folder)) return false;
+  const owners = projectPinOwners(s);
+  return folder.members.every((member) => owners.get(member.id) === member.createdAt);
+}
+
+function pinDialogCurrent(s: AppState, dialog: PinDialog) {
+  return s.preferences.interfaceLayout === 'side' && s.sessionUi.pinFolders === dialog.folders &&
+    (dialog.kind === 'name' ? ownsPinFolder(s, dialog.folder) : ownsPin(s, dialog.owner));
+}
+
 function sectionActionBlocked(state: AppState) {
   const s = state.tabSectionDialog ? { ...state, tabSectionDialog: null } : state;
   return displayTransitionLocked(s) || s.worktreeBusy !== null || s.permissionPending ||
@@ -1303,7 +1360,8 @@ function currentSectionSelection(s: AppState, target: Pick<TabSelection, 'worksp
 }
 
 function displayTransitionLocked(cur: AppState, restoring = false): boolean {
-  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog ||
+  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.pinFolderDialog ||
+    !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog ||
     (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
     cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
@@ -1584,6 +1642,7 @@ function initialAppState(): AppState {
     resyncing: false,
     forkingMessageId: null,
     stoppingSessionIds: [],
+    tabFailures: [],
     rewindTarget: null,
     rewinding: false,
     rewindError: null,
@@ -1601,6 +1660,7 @@ function initialAppState(): AppState {
     tabSections: loadTabSections(),
     tabSelection: null,
     tabSectionDialog: null,
+    pinFolderDialog: null,
     snoozeDialog: null,
     navigation: initialNavigation,
     navigating: false,
@@ -1636,11 +1696,13 @@ function initialAppState(): AppState {
 export function App() {
   const [state, setState] = useState<AppState>(initialAppState);
   const ref = useRef<AppState>(state);
+  const pinRevision = useRef(0);
   const [sectionHistory] = useState(() => new TabSectionHistory());
   const sectionToast = useRef<{ token: number; id: number } | null>(null);
   const [diagnosticHistory] = useState(() => new DiagnosticHistory());
   useEffect(() => () => diagnosticHistory.clear(), [diagnosticHistory]);
   const panelClosedAt = useRef<number | null>(null);
+  const settlingFailures = useRef(new Set<TabFailure>());
   const keyboardTab = useRef<{ load: KeyboardTabLoad; valid: (s: AppState) => boolean } | null>(null);
   useEffect(() => () => keyboardTab.current?.load.cancel(), []);
   const [draftBook, setDraftBook] = useState(() => loadWorkspaceDrafts());
@@ -1884,6 +1946,12 @@ export function App() {
         (next.snoozeDialog.target && !sameSnoozeTarget(next, next.snoozeDialog.target)))) {
       next = { ...next, snoozeDialog: null };
     }
+    if (prior.sessionUi.pinned !== next.sessionUi.pinned ||
+        prior.sessionUi.pinFolders !== next.sessionUi.pinFolders) pinRevision.current++;
+    if (next.pinFolderDialog && (changedOwner || prior.view !== next.view ||
+        sectionActionBlocked({ ...next, pinFolderDialog: null }) || !pinDialogCurrent(next, next.pinFolderDialog))) {
+      next = { ...next, pinFolderDialog: null };
+    }
     if (next.tabSelection || next.tabSectionDialog) {
       const dialog = next.tabSectionDialog;
       const selection = next.tabSelection;
@@ -1905,6 +1973,23 @@ export function App() {
       : next.pendingDelete?.hiddenIds.includes(next.rejected.activeSessionId) ||
         workerParentId(next.board, next.rejected.activeSessionId) !== null)) {
       next = { ...next, rejected: null };
+    }
+    if (next.tabFailures.length && (next.tabFailures !== previous.tabFailures ||
+        next.sessionUi !== previous.sessionUi || next.pendingDelete !== previous.pendingDelete ||
+        next.preferences.openTabs !== previous.preferences.openTabs || next.overview !== previous.overview ||
+        changedWorkspace || next.board.sessions !== previous.board.sessions ||
+        next.board.activeSession !== previous.board.activeSession || next.board.busy !== previous.board.busy ||
+        next.board.runningSessionIds !== previous.board.runningSessionIds ||
+        next.board.runningSessionId !== previous.board.runningSessionId)) {
+      // Subsequent project / overview refreshes can re-read the same
+      // stale busy snapshot. Only a newly started turn supersedes a result.
+      const started = runningSessionIdsForTabs(next.board);
+      for (const id of runningSessionIdsForTabs(previous.board)) started.delete(id);
+      const kept = changedWorkspace ? [] : retainTabFailures(
+        next, next.tabFailures, started,
+        previous.resyncing && !next.resyncing ? settlingFailures.current : undefined,
+      );
+      if (kept !== next.tabFailures) next = { ...next, tabFailures: kept };
     }
     next = reconcileChatDock(previous, next);
     // A transient blocker or edit can disappear before the native reply.
@@ -2538,7 +2623,12 @@ export function App() {
       first.needsSync = true;
       return;
     }
-    await resync(true);
+    // Only the first refresh can still observe the just-finished turn as
+    // busy. Keep this exact failure through it, never a later admission.
+    const failure = ref.current.tabFailures.find((item) => item.sessionId === sessionId);
+    if (failure) settlingFailures.current.add(failure);
+    try { await resync(true); }
+    finally { if (failure) settlingFailures.current.delete(failure); }
     const cur = ref.current;
     if (cur.phase !== 'ready' || !runningSessionIdsOf(cur.board).includes(sessionId)) return;
     if (backgroundResyncTimerRef.current !== null) {
@@ -5808,6 +5898,12 @@ export function App() {
       runningIdsAtEvent.includes(event.session_id) &&
       event.session_id !== cur.board.activeSessionId;
 
+    // Capture the verified owner before the finish releases its running
+    // cache. Late duplicates, foreign workers and idle ids cannot claim it.
+    const failure = event.type === 'turn_finished' && isErrorStopReason(event.reason) &&
+      runningIdsAtEvent.includes(event.session_id)
+      ? tabFailure(cur, event.session_id, permissionScope(cur.board, event.session_id)) : undefined;
+
     let nextBoard = applyAgentEvent(ref.current.board, event);
 
     // T55: a steer accepted while the turn ran but never injected (Stop /
@@ -5881,6 +5977,8 @@ export function App() {
               s.stoppingSessionIds,
               event.session_id,
             ),
+            tabFailures: s.tabFailures.length && runningIdsAtEvent.includes(event.session_id)
+              ? s.tabFailures.filter((entry) => entry.sessionId !== event.session_id) : s.tabFailures,
           }
         : null),
     }));
@@ -6050,7 +6148,7 @@ export function App() {
             documentHidden: typeof document !== 'undefined' && document.hidden,
           })
         ) {
-          markUnreadFor(event.session_id);
+          markUnreadFor(event.session_id, failure);
         }
       } else if (hiddenFinish) {
         // T56: the turn finished in the session that was running in the
@@ -6061,7 +6159,7 @@ export function App() {
           event.reason,
           sessionTitleForId(event.session_id),
         );
-        if (notice.unread) markUnreadFor(event.session_id);
+        if (notice.unread) markUnreadFor(event.session_id, failure);
         pushToast(notice.kind, notice.text);
       }
       // The bridge drops events on broadcast lag; bootstrap rebuilds the final
@@ -7185,6 +7283,8 @@ export function App() {
         sessionId,
         anchor,
         sectionWorkspace,
+        pinned: cur.sessionUi.pinned.includes(sessionId),
+        pinOwner: currentPin(cur, sessionId),
         ...(point ? { point } : {}),
         ...(override?.session ? { session: override.session } : {}),
         ...(override?.workspacePath ? { workspacePath: override.workspacePath } : {}),
@@ -7255,7 +7355,19 @@ export function App() {
         }
         return;
       }
+      case 'pin-folder': {
+        const cur = ref.current;
+        const owner = menu.pinOwner;
+        if (owner && ownsPin(cur, owner) && session?.created_at === owner.createdAt &&
+            (!menu.workspacePath || normalizeProjectPath(menu.workspacePath) === owner.workspace)) {
+          openPinDialog({ kind: 'place', workspace: owner.workspace, anchor: menu.anchor, owner,
+            folders: cur.sessionUi.pinFolders });
+        }
+        return;
+      }
       case 'pin':
+        if (menu.pinned !== ref.current.sessionUi.pinned.includes(sessionId) ||
+            (menu.pinOwner && !ownsPin(ref.current, menu.pinOwner))) return;
         handleTogglePinned(sessionId);
         return;
       case 'archive':
@@ -7431,6 +7543,15 @@ export function App() {
       if (source && source !== targetPath) {
         storeSections(ungroupSessions(ref.current.tabSections, source, [target.sessionId]));
       }
+      // Only a confirmed move retires the exact old membership. A partial
+      // overview, a project switch, or a failed move proves nothing.
+      const pin = currentPin(cur, target.sessionId);
+      const live = ref.current.sessionUi;
+      if (pin && live.pinFolders && live.pinFolders === cur.sessionUi.pinFolders &&
+          !sameProjectPath(pin.workspace, targetPath)) {
+        const folders = editPinFolders(live.pinFolders, { kind: 'assign', owner: pin, folder: null });
+        if (folders !== live.pinFolders) commitSessionUi(withPinFolders(live, folders), true);
+      }
       pushToast('success', moveSuccessToast(target.title, targetPath));
     } catch (reason) {
       update((s) => ({ ...s, moving: false, moveError: describeError(reason) }));
@@ -7438,15 +7559,108 @@ export function App() {
   }
 
   /** Retain the local overlay even if native archive storage is unavailable. */
-  function commitSessionUi(next: SessionUiState) {
-    saveSessionState(next);
-    update((s) => ({ ...s, sessionUi: next }));
+  function commitSessionUi(next: SessionUiState, requireSave = false) {
+    const saved = saveSessionUpdate(ref.current.sessionUi, next);
+    if (saved === 'stale') syncPinLayout();
+    if (requireSave && saved !== 'ok') {
+      pushToast('warning', saved === 'stale' ? 'Pins changed in another window. Try again.'
+        : 'Could not save pinned chats. Your previous pins are unchanged.');
+      return false;
+    }
+    update((s) => ({ ...s, sessionUi: saved === 'stale' ? adoptPinLayout(next, s.sessionUi) : next }));
+    return true;
+  }
+
+  function syncPinLayout() {
+    const latest = readSessionState();
+    if (!latest) return;
+    update((s) => {
+      const sessionUi = adoptPinLayout(s.sessionUi, latest);
+      return sessionUi === s.sessionUi ? s : {
+        ...s, sessionUi, sessionMenu: null, pinFolderDialog: null,
+      };
+    });
+  }
+
+  function changePins(edit: PinEdit) {
+    const cur = ref.current;
+    if (sectionActionBlocked(cur) || cur.tabSectionDialog || cur.tabSelection) return;
+    const workspace = normalizeProjectPath(cur.board.workspacePath);
+    const before = cur.sessionUi.pinFolders ?? [];
+    if ('owner' in edit) {
+      if (!ownsPin(cur, edit.owner) || (edit.kind === 'assign' && edit.folder && !ownsPinFolder(cur, edit.folder))) return;
+    } else if (edit.folder.workspace !== workspace || !before.includes(edit.folder) ||
+        (edit.kind !== 'collapse' && !ownsPinFolder(cur, edit.folder))) return;
+    const next = editPinFolders(before, edit);
+    if (next === before || !commitSessionUi(withPinFolders(cur.sessionUi, next), true) ||
+        edit.kind === 'collapse') return;
+    const revision = pinRevision.current;
+    const affected = 'owner' in edit ? [edit.owner] : edit.folder.members;
+    const message = edit.kind === 'dissolve' ? 'Folder removed. Chats kept pinned.'
+      : edit.kind === 'rename' ? 'Pin folder renamed.' : edit.kind === 'create' ? 'Pin folder created.' : 'Pin moved.';
+    const toast = pushToast('info', message, {
+      action: { label: 'Undo', onClick: () => {
+        dismissToast(toast);
+        const s = ref.current;
+        const owners = projectPinOwners(s);
+        if (pinRevision.current !== revision || normalizeProjectPath(s.board.workspacePath) !== workspace ||
+            sectionActionBlocked(s) || s.tabSectionDialog || s.tabSelection ||
+            affected.some((member) => owners.get(member.id) !== member.createdAt)) {
+          pushToast('info', 'The project or pinned chats changed. Undo is unavailable.');
+          return;
+        }
+        commitSessionUi(withPinFolders(s.sessionUi, before), true);
+      } },
+    });
+  }
+
+  function openPinDialog(target: PinDialog) {
+    const cur = ref.current;
+    if (sectionActionBlocked(cur) || cur.tabSectionDialog || !pinDialogCurrent(cur, target)) return;
+    update((s) => ({ ...s, tabSelection: null, pinFolderDialog: target }));
+  }
+
+  function finishPinDialog(target: PinDialog | null, edit?: PinEdit) {
+    const cur = ref.current;
+    if (!target || cur.pinFolderDialog !== target) return;
+    update((s) => ({ ...s, pinFolderDialog: null }));
+    if (edit && pinDialogCurrent(cur, target)) changePins(edit);
+    requestAnimationFrame(() => {
+      const s = ref.current;
+      if (s.composerOwner !== cur.composerOwner || sectionActionBlocked(s) ||
+          s.tabSectionDialog || document.activeElement !== document.body) return;
+      const row = target.kind === 'place' && [...document.querySelectorAll<HTMLElement>('.session-row')]
+        .find((el) => el.dataset.sessionId === target.owner.id);
+      (target.anchor.isConnected ? target.anchor : row || composerFallback())?.focus({ preventScroll: true });
+    });
+  }
+
+  function pinFolderMenu(folder: PinFolder, anchor: HTMLElement, at: ContextMenuPoint) {
+    const cur = ref.current;
+    if (sectionActionBlocked(cur) || cur.tabSectionDialog || cur.tabSelection ||
+        !cur.sessionUi.pinFolders?.includes(folder)) return;
+    const current = () => anchor.isConnected && ref.current.composerOwner === cur.composerOwner &&
+      ref.current.sessionUi.pinFolders === cur.sessionUi.pinFolders;
+    const enabled = ownsPinFolder(cur, folder);
+    showContextMenu({
+      ...at, anchor, label: 'Pin folder actions', header: { title: folder.name }, menuId: 'pin-folder-menu',
+      width: 238, estimatedHeight: 158,
+      sections: [{ id: 'folder', items: [
+        { id: 'pin-rename', label: 'Rename folder…', icon: Pencil, enabled, onSelect: () => {
+          if (current()) openPinDialog({ kind: 'name', workspace: folder.workspace, anchor, folder,
+            folders: cur.sessionUi.pinFolders });
+        } },
+        { id: 'pin-dissolve', label: 'Ungroup pins', enabled,
+          description: enabled ? 'Keep all chats pinned' : 'Some pins are unavailable',
+          onSelect: () => { if (current()) changePins({ kind: 'dissolve', folder }); } },
+      ] }],
+    });
   }
 
   function handleTogglePinned(sessionId: string) {
     const cur = ref.current;
     const nowPinned = !isSessionPinned(cur.sessionUi, sessionId);
-    commitSessionUi(togglePinned(cur.sessionUi, sessionId));
+    if (!commitSessionUi(togglePinned(cur.sessionUi, sessionId), true)) return;
     const owner = sectionOwnersFor(cur).get(sessionId);
     if (nowPinned && owner) storeSections(ungroupSessions(cur.tabSections, owner.workspace, [sessionId]));
     pushToast('success', nowPinned ? 'Session pinned.' : 'Session unpinned.');
@@ -7480,11 +7694,15 @@ export function App() {
     pushToast('success', 'Session unhidden.');
   }
 
-  /** T31: add a manual unread mark (same reference when already marked). */
-  function markUnreadFor(sessionId: string) {
+  function markUnreadFor(sessionId: string, failure?: TabFailure) {
     const cur = ref.current;
-    const next = markSessionUnread(cur.sessionUi, sessionId);
-    if (next !== cur.sessionUi) commitSessionUi(next);
+    const sessionUi = markSessionUnread(cur.sessionUi, sessionId);
+    if (sessionUi !== cur.sessionUi) commitSessionUi(sessionUi);
+    if (failure) {
+      update((s) => ({
+        ...s, tabFailures: [...s.tabFailures.filter((item) => item.sessionId !== sessionId), failure],
+      }));
+    }
   }
 
   /**
@@ -12953,7 +13171,8 @@ export function App() {
       return;
     }
 
-    if (cur.snoozeDialog || cur.tabSectionDialog || cur.workspaceAccessDialog || cur.usageSession || cur.diagnostics || cur.artifactLibrary ||
+    if (cur.pinFolderDialog || cur.snoozeDialog || cur.tabSectionDialog ||
+        cur.workspaceAccessDialog || cur.usageSession || cur.diagnostics || cur.artifactLibrary ||
         cur.fast?.status === 'confirming') {
       if (mod && !['a', 'c'].includes(key)) event.preventDefault();
       return;
@@ -14579,6 +14798,23 @@ export function App() {
     state.pendingDelete,
   ]);
   const sectionsBlocked = !!sectionActionBlocked(state) || !!state.tabSectionDialog;
+  useEffect(() => {
+    const receive = (event: StorageEvent) => {
+      if (event.key === null || event.key === SESSION_STATE_STORAGE_KEY) syncPinLayout();
+    };
+    window.addEventListener('storage', receive);
+    return () => window.removeEventListener('storage', receive);
+  }, [update]);
+  const pinControls = useMemo<PinControls | undefined>(() => {
+    if (!state.sessionUi.pinFolders?.length || state.preferences.interfaceLayout !== 'side') return;
+    return {
+      workspace: normalizeProjectPath(board.workspacePath), folders: state.sessionUi.pinFolders,
+      owners: projectPinOwners(state), blocked: sectionsBlocked || !!state.tabSelection,
+      toggle: (folder) => changePins({ kind: 'collapse', folder }),
+      menu: pinFolderMenu,
+    };
+  }, [state.sessionUi, state.preferences.interfaceLayout, board.workspacePath, board.activeSession, board.sessions,
+    state.overview?.sessions, state.pendingDelete, sectionsBlocked, state.tabSelection]);
   // Physical Ctrl+G remains Stop during a turn. Cmd+G is distinct on macOS.
   const groupKey = (IS_MAC_PLATFORM || !board.busy) && !state.findOpen;
   const tabSectionControls = useMemo<TabSectionControls>(() => ({
@@ -14621,6 +14857,17 @@ export function App() {
     return () => window.removeEventListener('storage', listen);
   }, [update]);
 
+  // As in Inbox, approval wins over an input request. Keep the underlying
+  // running flag for Stop, folded sections and tab lifetime protection.
+  const waitingOwners = useRef<WaitingOwners | undefined>(undefined);
+  const waitingByTab = useMemo(
+    () => inboxWaitingSignals.length
+      ? waitingTabs(state, waitingSourcesFor(state), runningSessionIdsForTabs(board),
+        (id) => permissionScope(board, id), waitingOwners.current) : undefined,
+    [inboxWaitingSignals, board.activeSession, board.workspacePath, state.overview,
+      state.pendingDelete, state.sessionUi, state.preferences.openTabs],
+  );
+  useLayoutEffect(() => { waitingOwners.current = waitingByTab?.owners; }, [waitingByTab]);
   const tabViews: SessionPreviewTab[] = state.preferences.openTabs.map((tab) => {
     const active = tab.id === state.preferences.activeTabId;
     const muted = state.sessionUi.muted.includes(tab.sessionId);
@@ -14629,6 +14876,8 @@ export function App() {
       sessionId: tab.sessionId,
       ...tabDetailsFor(tab.sessionId, board.activeSession),
       active,
+      waiting: waitingByTab?.waiting.get(tab.sessionId),
+      failed: !muted && state.tabFailures.some((entry) => entry.sessionId === tab.sessionId),
       busy: runningTabIds.has(tab.sessionId),
       stopping:
         runningTabIds.has(tab.sessionId) && stoppingSessionIds.includes(tab.sessionId),
@@ -14669,6 +14918,7 @@ export function App() {
   }, [state.diagnostics]);
   const modalOpen =
     state.snoozeDialog !== null ||
+    state.pinFolderDialog !== null ||
     state.tabSectionDialog !== null ||
     state.workspaceAccessDialog !== null ||
     state.secretEditor !== null ||
@@ -16676,6 +16926,7 @@ export function App() {
         {showSidebar && (
           <Sidebar
             tabSections={tabSectionControls}
+            pinControls={pinControls}
             onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}
             ariaShortcuts={shortcutAriaMap}
@@ -16965,6 +17216,9 @@ export function App() {
           anchor={state.sessionMenu.anchor}
           point={state.sessionMenu.point}
           session={sessionMenuSession}
+          pinFolder={state.preferences.interfaceLayout === 'side' && !sectionsBlocked &&
+            state.sessionMenu.pinOwner?.createdAt === sessionMenuSession.created_at &&
+            ownsPin(state, state.sessionMenu.pinOwner)}
           sectionLabel={state.sessionMenu.sectionWorkspace && !sectionsBlocked &&
             tabOwners.get(sessionMenuSession.id)?.workspace === state.sessionMenu.sectionWorkspace
             ? organizeLabel(state, state.sessionMenu.sectionWorkspace) : undefined}
@@ -17082,6 +17336,11 @@ export function App() {
           onDismiss={() => dismissSnooze(state.snoozeDialog)}
           onChoose={(choice) => chooseSnooze(state.snoozeDialog, choice)}
         />
+      )}
+      {state.pinFolderDialog && (
+        <PinFolderDialog target={state.pinFolderDialog} owners={pinControls?.owners}
+          onCancel={() => finishPinDialog(state.pinFolderDialog)}
+          onApply={(change) => finishPinDialog(state.pinFolderDialog, change)} />
       )}
       {state.tabSectionDialog && (
         <TabSectionDialog

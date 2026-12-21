@@ -42,8 +42,10 @@ use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 mod chat_window;
 mod move_session;
 mod worker_tree;
+mod workers;
 pub use chat_window::{ChatWindowHistory, ChatWindowMessage};
 pub use move_session::SessionMoveReview;
+pub use workers::{WorkerInventory, WorkerRecord};
 
 // Read-modify-write transactions reserve the writer slot before their
 // first SELECT. A deferred transaction upgrading a stale WAL snapshot

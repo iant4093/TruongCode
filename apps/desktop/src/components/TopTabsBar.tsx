@@ -32,6 +32,7 @@ import {
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { MAX_OPEN_TABS } from '../lib/tabs';
 import type { PrepareTabMove } from '../lib/tabDrag';
+import { SessionTabStatus } from './SessionTabStatus';
 import { useTabHints } from './TabHints';
 import { useTabRename, type PrepareTabRename } from '../lib/sessionTabs';
 import { TAB_MOVE_HINT, useTabDrag } from './TabDrag';
@@ -230,22 +231,7 @@ export function TopTabsBar({
                   }
                 }}
               >
-                {tab.busy && (
-                  <span
-                    className={`top-tab-busy${tab.stopping ? ' is-stopping' : ''}`}
-                    aria-label={tab.stopping ? 'Stopping…' : 'Turn running'}
-                    title={tab.stopping ? 'Stopping…' : 'Turn running'}
-                    data-testid={`tab-busy-${tab.sessionId}`}
-                  />
-                )}
-                {tab.unread && !tab.busy && (
-                  <span
-                    className="tab-unread-dot top-tab-unread"
-                    data-testid={`tab-unread-${tab.sessionId}`}
-                    aria-label="Unread"
-                    title="Unread"
-                  />
-                )}
+                <SessionTabStatus tab={tab} layout="top" />
                 {tab.pinned && <Pin size={10} className="top-tab-pin" aria-hidden="true" />}
                 {pick.mark}
                 <span className="top-tab-title">{tab.title}</span>

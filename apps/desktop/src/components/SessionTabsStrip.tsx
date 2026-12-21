@@ -19,7 +19,6 @@ import {
   ChevronDown,
   Clock3,
   Copy,
-  Loader2,
   MoreHorizontal,
   Pin,
   Plus,
@@ -30,6 +29,7 @@ import {
 } from 'lucide-react';
 import { MAX_OPEN_TABS } from '../lib/tabs';
 import type { PrepareTabMove } from '../lib/tabDrag';
+import { SessionTabStatus } from './SessionTabStatus';
 import { useTabHints } from './TabHints';
 import { useTabRename, type PrepareTabRename } from '../lib/sessionTabs';
 import { TAB_MOVE_HINT, useTabDrag } from './TabDrag';
@@ -213,25 +213,7 @@ export function SessionTabsStrip({
               }
             }}
           >
-            {tab.busy && (
-              <span
-                className={`session-tab-busy${tab.stopping ? ' is-stopping' : ''}`}
-                role="img"
-                aria-label={tab.stopping ? 'Stopping…' : 'Turn running'}
-                title={tab.stopping ? 'Stopping…' : 'Turn running'}
-                data-testid={`tab-busy-${tab.sessionId}`}
-              >
-                <Loader2 size={11} className="spin" aria-hidden="true" />
-              </span>
-            )}
-            {tab.unread && !tab.busy && (
-              <span
-                className="tab-unread-dot session-tab-unread"
-                data-testid={`tab-unread-${tab.sessionId}`}
-                aria-label="Unread"
-                title="Unread"
-              />
-            )}
+            <SessionTabStatus tab={tab} layout="side" />
             {tab.pinned && (
               <Pin size={10} className="session-tab-pin" aria-hidden="true" />
             )}

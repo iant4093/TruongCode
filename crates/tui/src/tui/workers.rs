@@ -1,0 +1,240 @@
+//! The worker picker stores only verified metadata. Cancellation handles
+//! and the authority to load a session never enter a rendered frame.
+use super::{AppState, Effect, NoticeKind, Overlay};
+use crate::tui::completions::{BuiltinCommand, SlashCommandKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use opencode_core::AgentMode;
+use uuid::Uuid;
+
+pub(in crate::tui) const STALE: &str = "Worker changed. Press F5 to refresh.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum Action {
+    List,
+    Open(Uuid),
+    Stop(Uuid),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct Row {
+    pub(in crate::tui) id: Uuid,
+    pub(in crate::tui) parent: Option<Uuid>,
+    pub(in crate::tui) mode: AgentMode,
+    pub(in crate::tui) active: bool,
+    pub(in crate::tui) cancel: bool,
+    pub(in crate::tui) requested: bool,
+    pub(in crate::tui) cost: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Menu {
+    pub(in crate::tui) session: Uuid,
+    pub(in crate::tui) ticket: Uuid,
+    pub(in crate::tui) rows: Vec<Row>,
+    pub(in crate::tui) active: bool,
+    pub(in crate::tui) truncated: bool,
+    pub(in crate::tui) selected: usize,
+    pub(in crate::tui) page: usize,
+    pub(in crate::tui) pending: Option<(Uuid, Action)>,
+    pub(in crate::tui) confirm: Option<Uuid>,
+    pub(in crate::tui) visible: bool,
+    pub(in crate::tui) notice: Option<&'static str>,
+}
+
+impl Menu {
+    pub(in crate::tui) fn filtered(&self) -> impl Iterator<Item = &Row> {
+        self.rows.iter().filter(|row| row.active == self.active)
+    }
+    pub(in crate::tui) fn row(&self) -> Option<&Row> {
+        self.filtered().nth(self.selected)
+    }
+    pub(in crate::tui) fn disarm(&mut self) {
+        self.confirm = None;
+        self.visible = false;
+    }
+    pub(in crate::tui) fn update(&mut self, rows: Vec<Row>, truncated: bool) {
+        let selected = self.row().map(|r| r.id);
+        if self.rows.is_empty() {
+            self.active = rows.is_empty() || rows.iter().any(|r| r.active);
+        }
+        self.rows = rows;
+        self.truncated = truncated;
+        let next = self
+            .filtered()
+            .position(|row| Some(row.id) == selected)
+            .unwrap_or(0);
+        self.selected = next;
+        self.disarm();
+        self.notice = None;
+        self.ticket = Uuid::new_v4();
+    }
+    pub(in crate::tui) fn invalidate(&mut self, message: &'static str) {
+        self.disarm();
+        self.pending = None;
+        self.rows.clear();
+        self.selected = 0;
+        self.truncated = false;
+        self.notice = Some(message);
+    }
+    fn action(&mut self, action: Action) -> Vec<Effect> {
+        self.disarm();
+        let id = Uuid::new_v4();
+        self.pending = Some((id, action));
+        vec![Effect::Workers(id)]
+    }
+    pub(in crate::tui) fn step(&mut self, down: bool, page: bool) {
+        self.disarm();
+        let delta = if page { self.page.max(1) } else { 1 };
+        self.selected = if down {
+            self.selected
+                .saturating_add(delta)
+                .min(self.filtered().count().saturating_sub(1))
+        } else {
+            self.selected.saturating_sub(delta)
+        };
+    }
+}
+
+impl AppState {
+    pub(in crate::tui) fn typed_workers(&mut self) -> Option<Vec<Effect>> {
+        let text = self.composer.text();
+        if !text
+            .split_whitespace()
+            .next()?
+            .eq_ignore_ascii_case("/workers")
+            || !self
+                .commands
+                .iter()
+                .any(|row| row.kind == SlashCommandKind::Builtin(BuiltinCommand::Workers))
+        {
+            return None;
+        }
+        if !text.trim().eq_ignore_ascii_case("/workers") {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Use /workers without arguments. Your draft was kept.",
+            );
+            return Some(Vec::new());
+        }
+        Some(self.request_workers(true))
+    }
+
+    pub(in crate::tui) fn request_workers(&mut self, slash: bool) -> Vec<Effect> {
+        self.suppress_repeat = true;
+        let Some(session) = self.session_id else {
+            return Vec::new();
+        };
+        if self.overlay.is_modal() || !self.prompt_available() {
+            return Vec::new();
+        }
+        if self.worker_parent.is_some() {
+            self.push_notice(
+                NoticeKind::Info,
+                "Use /parent to return to the primary chat.",
+            );
+            return Vec::new();
+        }
+        if slash {
+            if self.composer.has_recall_draft()
+                || self.composer.cursor() != self.composer.chars().len()
+                || self.composer.selection().is_some()
+                || self.composer.chars().iter().any(|c| c.is_control())
+            {
+                self.push_notice(
+                    NoticeKind::Warning,
+                    "Use Ctrl+P to review workers without changing this draft.",
+                );
+                return Vec::new();
+            }
+            self.composer.clear();
+        }
+        let mut menu = Box::new(Menu {
+            session,
+            ticket: Uuid::new_v4(),
+            rows: Vec::new(),
+            active: true,
+            truncated: false,
+            selected: 0,
+            page: 1,
+            pending: None,
+            confirm: None,
+            visible: false,
+            notice: None,
+        });
+        let request = menu.action(Action::List);
+        self.overlay = Overlay::Workers(menu);
+        request
+    }
+
+    pub(in crate::tui) fn handle_workers_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Overlay::Workers(menu) = &mut self.overlay else {
+            return Vec::new();
+        };
+        let press = key.kind == KeyEventKind::Press;
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let plain = key.modifiers.is_empty();
+        let cancel = ctrl && matches!(key.code, KeyCode::Char('c' | 'C'));
+        self.suppress_repeat = true;
+        if let Some(id) = menu.confirm {
+            if press
+                && ctrl
+                && matches!(key.code, KeyCode::Char('y' | 'Y'))
+                && menu.visible
+                && menu
+                    .row()
+                    .is_some_and(|row| row.id == id && row.active && row.cancel)
+            {
+                return menu.action(Action::Stop(id));
+            }
+            menu.disarm();
+            return Vec::new();
+        }
+        if press && (plain && key.code == KeyCode::Esc || cancel) {
+            self.close_overlay();
+            self.refresh_completion_overlay();
+            return Vec::new();
+        }
+        if menu.pending.is_some() {
+            return Vec::new();
+        }
+        if plain
+            && matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+            )
+        {
+            self.suppress_repeat = false;
+            menu.step(
+                matches!(key.code, KeyCode::Down | KeyCode::PageDown),
+                matches!(key.code, KeyCode::PageDown | KeyCode::PageUp),
+            );
+            return Vec::new();
+        }
+        if !press || !menu.visible {
+            return Vec::new();
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('a' | 'A')) {
+            menu.active = !menu.active;
+            menu.selected = 0;
+            menu.disarm();
+            return Vec::new();
+        }
+        if plain && key.code == KeyCode::F(5) {
+            return menu.action(Action::List);
+        }
+        let Some(row) = menu.row() else {
+            return Vec::new();
+        };
+        if plain && key.code == KeyCode::Enter {
+            if row.active || self.busy {
+                menu.notice = Some("Open a worker after the current turn finishes.");
+            } else {
+                return menu.action(Action::Open(row.id));
+            }
+        } else if ctrl && matches!(key.code, KeyCode::Char('d' | 'D')) && row.active && row.cancel {
+            menu.confirm = Some(row.id);
+            menu.visible = false;
+        }
+        Vec::new()
+    }
+}

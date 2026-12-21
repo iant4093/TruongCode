@@ -68,6 +68,9 @@ export interface TabView {
   busy: boolean;
   /** T78: a targeted Stop for this tab's running turn is still winding down. */
   stopping?: boolean;
+  /** Display-only state from the verified request owner or unread finish. */
+  waiting?: 'approval' | 'question';
+  failed?: boolean;
   /** T64: the session has an unread/needs-attention mark (hidden finish, T20/T31). */
   unread?: boolean;
   /** T73: the session is pinned (protected from LRU auto-eviction). */
@@ -177,12 +180,26 @@ export function runningSessionIdsForTabs(state: {
   return ids;
 }
 
+type TabActivity = Pick<TabView, 'busy' | 'stopping' | 'waiting' | 'failed' | 'unread'>;
+
+/** Shared by tab chrome, accessible names and delayed previews. */
+export function tabActivityLabel(tab: TabActivity) {
+  if (tab.busy) {
+    if (tab.stopping) return 'Stopping…';
+    if (tab.waiting === 'approval') return 'Needs approval';
+    if (tab.waiting === 'question') return 'Needs input';
+    return 'Turn running';
+  }
+  if (tab.unread) return tab.failed ? 'Turn failed' : 'Unread';
+}
+
 /** Human title attribute for a tab: title plus its state marks. */
 export function tabTitleAttribute(
-  tab: Pick<TabView, 'title' | 'busy' | 'unread' | 'pinned'> & { stopping?: boolean },
+  tab: TabActivity & Pick<TabView, 'title' | 'pinned'>,
 ): string {
   const marks: string[] = [];
-  if (tab.busy) marks.push(tab.stopping === true ? 'Stopping…' : 'Turn running');
+  const label = tabActivityLabel(tab);
+  if (label && label !== 'Unread') marks.push(label);
   if (tab.pinned) marks.push('Pinned');
   if (tab.unread) marks.push('Unread');
   return marks.length > 0 ? `${tab.title} · ${marks.join(' · ')}` : tab.title;

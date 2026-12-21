@@ -906,6 +906,34 @@ impl AgentRunner {
         self.active_children.contains(child)
     }
 
+    /// Capture a one-use cancellation request for a currently running direct
+    /// background worker. A child can be resumed under the same session UUID
+    /// while a host displays its confirmation. This request only ever signals
+    /// the original job. It returns `false` after replacement, completion,
+    /// cancellation or loss of Build mode. Calling it does not collect output.
+    pub fn background_worker_cancel(
+        &self,
+        child: Uuid,
+    ) -> Option<impl Fn() -> bool + Send + Sync + 'static> {
+        if self.is_cancelled() || self.mode().is_read_only() || !self.is_active_child(child) {
+            return None;
+        }
+        let request = self.delegation.worker_cancel(
+            self.session_id(),
+            self.config.workspace_root.clone(),
+            child,
+        )?;
+        let mode = self.mode.clone();
+        let parent = self.cancel_token();
+        let active = self.active_children.clone();
+        Some(move || {
+            let Ok(current) = mode.read() else {
+                return false;
+            };
+            !current.is_read_only() && !parent.is_cancelled() && active.contains(child) && request()
+        })
+    }
+
     fn build(
         mut config: AgentRunnerConfig,
         resolver: Option<Arc<dyn super::ChildThreadResolver>>,

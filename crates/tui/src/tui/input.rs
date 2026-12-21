@@ -105,6 +105,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+T", "Cycle reasoning effort, including Default"),
     ("Ctrl+B", "Move running bash commands to the background"),
     ("/jobs", "Review shells in this chat · Ctrl+D to review stop"),
+    ("/workers", "Worker activity · Ctrl+A switches active / inactive"),
     (
         "Enter",
         "Send prompt or toggle selected tool in an empty prompt",
@@ -763,6 +764,9 @@ impl AppState {
         }
 
         if !alt && !shift && key.code == KeyCode::Enter {
+            if let Some(effects) = self.typed_workers() {
+                return effects;
+            }
             if let Some(effects) = self.typed_jobs() {
                 return effects;
             }
@@ -1008,6 +1012,14 @@ impl AppState {
         }
         if matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
             self.leader_at = None;
+        }
+        if let Overlay::Workers(menu) = &mut self.overlay {
+            match kind {
+                MouseEventKind::ScrollUp => menu.step(false, false),
+                MouseEventKind::ScrollDown => menu.step(true, false),
+                _ => menu.disarm(),
+            }
+            return;
         }
         if let Overlay::Jobs(menu) = &mut self.overlay {
             match kind {
@@ -1401,6 +1413,9 @@ impl AppState {
         if matches!(self.overlay, Overlay::Diagnostics(_)) {
             self.handle_diagnostic_key(key);
             return Vec::new();
+        }
+        if matches!(self.overlay, Overlay::Workers(_)) {
+            return self.handle_workers_key(key);
         }
         if matches!(self.overlay, Overlay::Jobs(_)) {
             return self.handle_jobs_key(key);

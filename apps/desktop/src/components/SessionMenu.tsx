@@ -59,6 +59,7 @@ const ACTION_ICONS: Record<SessionActionId, typeof Pencil> = {
   move: FolderInput,
   pin: Pin,
   section: FolderPlus,
+  'pin-folder': FolderPlus,
   archive: Archive,
   unread: Mail,
   mute: BellOff,
@@ -92,6 +93,7 @@ function actionIcon(id: SessionActionId, state: ToggleStates) {
 
 export function SessionMenu({
   sectionLabel,
+  pinFolder,
   anchor,
   point,
   session,
@@ -115,6 +117,7 @@ export function SessionMenu({
   point?: ContextMenuPoint;
   session: SessionDto;
   sectionLabel?: string;
+  pinFolder?: boolean;
   chatWindow?: { blocked?: string };
   isActive: boolean;
   /** True when the session is currently pinned (label flips to Unpin from top). */
@@ -146,6 +149,7 @@ export function SessionMenu({
   const title = sessionTitle(session);
   const sections = sessionMenuSections({
     sectionLabel,
+    pinFolder,
     chatWindow: isActive ? chatWindow : undefined,
     pinned,
     archived,

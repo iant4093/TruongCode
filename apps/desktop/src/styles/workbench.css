@@ -21290,6 +21290,17 @@ html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='def
   background: var(--info-text);
   box-shadow: 0 0 0 2px rgba(156, 196, 240, 0.14);
 }
+.session-tab-status {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: var(--warn-text);
+}
+
+.session-tab-status[data-tab-status="failed"] {
+  color: var(--danger-text);
+}
+
 .top-tab-unread {
   margin-left: 1px;
 }
@@ -27209,6 +27220,17 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   user-select: none;
 }
 
+.pin-folder-members {
+  min-width: 0;
+  margin-inline-start: 7px;
+  padding-inline-start: 3px;
+  border-inline-start: 1px solid var(--border-subtle);
+}
+
+.pin-folder-heading .tab-section-toggle {
+  gap: 4px;
+}
+
 .tab-section-heading.is-tabs {
   flex: 0 0 auto;
   max-width: 174px;
@@ -27397,8 +27419,11 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
 }
 
 .tab-section-dialog .settings-select { width: 100%; }
-#tab-section-project { overflow-wrap: anywhere; }
-#tab-section-error { color: var(--danger-text); }
+#tab-section-project,
+#pin-folder-project { overflow-wrap: anywhere; }
+#tab-section-error,
+#pin-folder-error { color: var(--danger-text); }
+.pin-folder-dialog label { grid-template-columns: minmax(0, 1fr); }
 .tab-section-dialog .dialog-actions {
   display: flex;
   justify-content: flex-end;

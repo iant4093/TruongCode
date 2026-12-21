@@ -242,11 +242,13 @@ pub enum BuiltinCommand {
     Secret,
     /// Review the active chat's background shell jobs.
     Jobs,
+    /// Browse workers in this chat without exposing their transcripts.
+    Workers,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 44] = [
+    pub const ALL: [BuiltinCommand; 45] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -291,6 +293,7 @@ impl BuiltinCommand {
         BuiltinCommand::Secret,
         BuiltinCommand::PasteImage,
         BuiltinCommand::Jobs,
+        BuiltinCommand::Workers,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -319,6 +322,7 @@ impl BuiltinCommand {
                 | Self::Tabs
                 | Self::Queue
                 | Self::Jobs
+                | Self::Workers
                 | Self::Media
                 | Self::Diagnostics
                 | Self::Export
@@ -370,6 +374,7 @@ impl BuiltinCommand {
             BuiltinCommand::Queue => "queue",
             BuiltinCommand::Media => "media",
             BuiltinCommand::Jobs => "jobs",
+            BuiltinCommand::Workers => "workers",
             BuiltinCommand::Diagnostics => "diagnostics",
             BuiltinCommand::Export => "export",
             BuiltinCommand::Stats => "stats",
@@ -419,6 +424,7 @@ impl BuiltinCommand {
             BuiltinCommand::Queue => "Pause and edit waiting prompts · Ctrl+X Q",
             BuiltinCommand::Media => "Browse images and PDFs · Ctrl+X I",
             BuiltinCommand::Jobs => "Inspect or stop this chat's background shells",
+            BuiltinCommand::Workers => "Browse this chat's active and inactive workers",
             BuiltinCommand::Diagnostics => "Search language-server issues · Ctrl+X L or /problems",
             BuiltinCommand::Lineage => "Browse the fork source and direct copies in this workspace",
             BuiltinCommand::Debug => "View debug info · /debug panel or /debug console",
@@ -1431,7 +1437,8 @@ mod tests {
                 "connect",
                 "secret",
                 "paste-image",
-                "jobs"
+                "jobs",
+                "workers"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1455,7 +1462,11 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 44);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 45);
+        assert_eq!(
+            filter_slash_commands(&palette, "workers").first(),
+            Some(&44)
+        );
         assert_eq!(filter_slash_commands(&palette, "jobs").first(), Some(&43));
         assert_eq!(filter_slash_commands(&palette, "mcps").first(), Some(&39));
         assert_eq!(filter_slash_commands(&palette, "debug").first(), Some(&37));

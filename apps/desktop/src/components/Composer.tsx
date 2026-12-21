@@ -84,7 +84,8 @@ import {
 import type { AttachmentRead } from '../lib/sendRecovery';
 import type { MediaReview } from '../lib/inputMedia';
 import { composerKey, composerKeyHints, defaultComposerKeys, type DirectSubmit, type QueueIntent } from '../lib/composerKeys';
-import type { EffectiveKeymap } from '../lib/keymap';
+import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
+import { AttachmentHistory, type MediaSelection } from '../lib/attachmentHistory';
 import {
   ATTACHMENT_ERRORS,
   IMAGE_ACCEPT,
@@ -110,8 +111,8 @@ import {
 } from '../lib/attachments';
 import {
   attachmentChoices, changedRange, insertAttachmentMention, matchingAttachments,
-  moveAttachmentMarks, removeAttachmentMentions, restoreMarks, saveMarks,
-  type AttachmentChoice, type MediaChange, type MediaEdit, type SavedMarks,
+  moveAttachmentMarks, removeAttachmentMentions,
+  type AttachmentChoice, type MediaChange, type MediaEdit,
 } from '../lib/attachmentMentions';
 import { deleteFieldRange, insertFieldText } from '../lib/fieldEdit';
 import {
@@ -479,20 +480,23 @@ function ComposerImpl({
   const hasMarks = attachments.some((file) => file.mentions?.length);
   const [composing, setComposing] = useState(false);
   const beforeInput = useRef<{ value: string; start: number; end: number } | null>(null);
-  const mediaEdit = useRef<{ operation: MediaEdit; applied: boolean } | null>(null);
-  // Only the latest native edit needs help to preserve other links between
-  // disjoint removals. Let the browser own text history and shortcut handling.
-  const undoMarks = useRef<{
-    before: string; original: SavedMarks;
-    after: string; result: SavedMarks;
-    ids: string[];
+  const mediaEdit = useRef<{ operation: MediaEdit; before: MediaSelection; applied: boolean } | null>(null);
+  const [attachmentHistory] = useState(() => new AttachmentHistory());
+  const restoreSelection = useRef<{
+    files: readonly PendingAttachment[]; text: string; selection?: MediaSelection;
   } | null>(null);
   useLayoutEffect(() => {
-    const edit = undoMarks.current;
-    if (edit && ((edit.before !== value && edit.after !== value) ||
-        attachments.length !== edit.ids.length ||
-        attachments.some((file, i) => file.id !== edit.ids[i]))) undoMarks.current = null;
-  }, [attachments, value]);
+    if (historyCursor !== null) attachmentHistory.clear();
+    else attachmentHistory.check(value, attachments);
+    const pending = restoreSelection.current;
+    restoreSelection.current = null;
+    const field = textareaRef.current;
+    if (!pending?.selection || !field || document.activeElement !== field || field.value !== pending.text ||
+        pending.files !== attachments || historyCursor !== null) return;
+    const { start, end, direction } = pending.selection;
+    field.setSelectionRange(start, end, direction);
+    setCaret(start);
+  }, [attachments, value, historyCursor, attachmentHistory]);
   useLayoutEffect(() => {
     const field = textareaRef.current;
     if (!field || !hasMarks) return;
@@ -902,7 +906,7 @@ function ComposerImpl({
   useLayoutEffect(() => {
     if (historySignal === appliedHistorySignal.current) return;
     appliedHistorySignal.current = historySignal;
-    undoMarks.current = null;
+    attachmentHistory.clear();
     const textarea = textareaRef.current;
     if (!editablePrompt(textarea)) return;
     textarea.focus();
@@ -911,7 +915,7 @@ function ComposerImpl({
     setCaret(end);
     setDismissed(false);
     resize();
-  }, [historySignal, resize]);
+  }, [historySignal, resize, attachmentHistory]);
 
   function syncCaret() {
     const textarea = textareaRef.current;
@@ -921,13 +925,24 @@ function ComposerImpl({
   }
 
   function editPrompt(next: string, range?: { start: number; end: number }, position?: number) {
-    if (!hasMarks) {
-      onChange(next);
-      return;
+    const moved = hasMarks ? moveAttachmentMarks(attachments, value, next,
+      changedRange(value, next, range, position)) : null;
+    if (historyCursor === null) {
+      attachmentHistory.record({ text: value, files: attachments }, { text: next, files: moved ?? attachments }, 'typing');
     }
-    const changed = changedRange(value, next, range, position);
-    onChange(next, { draft: value, source: attachments,
-      next: moveAttachmentMarks(attachments, value, next, changed) });
+    if (moved) onChange(next, { draft: value, source: attachments, next: moved });
+    else onChange(next);
+  }
+
+  function replayMedia(redo: boolean, nativeText?: string) {
+    if (locked || composing || reader.current || attachmentBusy || historyCursor !== null ||
+        setup || editingComment || !editablePrompt(textareaRef.current)) return false;
+    const next = attachmentHistory.replay(value, attachments, redo, nativeText);
+    if (!next) return false;
+    restoreSelection.current = next;
+    setDismissed(true);
+    onChange(next.text, { draft: value, source: attachments, next: next.files });
+    return true;
   }
 
   function publishMediaEdit() {
@@ -935,10 +950,13 @@ function ComposerImpl({
     if (!current || current.applied) return;
     current.applied = true;
     const edit = current.operation;
-    undoMarks.current = value !== edit.value && edit.attachments.length ? {
-      before: value, original: saveMarks(attachments), after: edit.value, result: saveMarks(edit.attachments),
-      ids: edit.attachments.map((file) => file.id),
-    } : null;
+    if (value !== edit.value && historyCursor === null) {
+      attachmentHistory.record(
+        { text: value, files: attachments, selection: current.before },
+        { text: edit.value, files: edit.attachments, selection: { ...edit.selection, direction: current.before.direction } },
+        'native',
+      );
+    } else attachmentHistory.clear();
     onChange(edit.value, { draft: value, source: attachments, next: edit.attachments });
   }
 
@@ -947,7 +965,10 @@ function ComposerImpl({
   function applyMediaEdit(field: HTMLTextAreaElement, edit: MediaEdit) {
     const direction = field.selectionDirection;
     setDismissed(true);
-    mediaEdit.current = { operation: edit, applied: false };
+    mediaEdit.current = {
+      operation: edit, applied: false,
+      before: { start: field.selectionStart, end: field.selectionEnd, direction },
+    };
     beforeInput.current = null;
     try {
       if (edit.value !== value) {
@@ -1109,12 +1130,12 @@ function ComposerImpl({
     setPlusBusy(null);
     setAccessOpen(false);
     setComposing(false);
-    undoMarks.current = null;
+    attachmentHistory.clear();
     return () => {
       reader.current?.release();
       reader.current = null;
     };
-  }, [sessionId, workspacePath]);
+  }, [sessionId, workspacePath, attachmentHistory]);
   useImperativeHandle(attachFileRef, () => attachFile);
   useImperativeHandle(composeTarget, () => ({
     field: locked || attachmentBusy || plusBusy || dragActive ? null : textareaRef.current,
@@ -1253,7 +1274,18 @@ function ComposerImpl({
       return;
     }
     const next = removePendingAttachment(attachments, id);
-    if (next !== attachments) onAttachmentsChange(next);
+    if (next === attachments) return;
+    // No linked text means no browser undo entry. Keep this one step
+    // local to the field, without touching native text or recall history.
+    if (historyCursor !== null || setup || editingComment) {
+      onAttachmentsChange(next);
+      return;
+    }
+    const selection = { start: field.selectionStart, end: field.selectionEnd, direction: field.selectionDirection };
+    attachmentHistory.record({ text: value, files: attachments, selection },
+      { text: value, files: next, selection }, 'card');
+    onChange(value, { draft: value, source: attachments, next });
+    field.focus({ preventScroll: true });
   }
 
   function handleBrowserFilePick(event: ChangeEvent<HTMLInputElement>): void {
@@ -1493,6 +1525,22 @@ function ComposerImpl({
       return;
     }
     const binding = composerKey(event.nativeEvent, keymap);
+    // Native undo/redo owns every text change. Intercept only a file-only
+    // removal at the top of this exact editor's undo or redo stack.
+    const key = event.key.toLowerCase();
+    const undoKey = key === 'z' || (!keymap.isMac && key === 'y' && !event.shiftKey);
+    const platform = keymap.isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+    if (!binding && undoKey && platform && !event.altKey && !event.repeat &&
+        document.activeElement === event.currentTarget && event.currentTarget.value === value &&
+        !event.currentTarget.closest('[inert]') && !document.querySelector('[aria-modal="true"], [role="menu"]') &&
+        !resolveKeymapAction(event.nativeEvent, keymap, keymap.isMac)) {
+      const redo = key === 'y' || event.shiftKey;
+      if (attachmentHistory.hasCard(redo) && replayMedia(redo)) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+    }
     if (binding && (agentOpen || accessOpen || plusOpen || modelPickerOpen || projectMenuOpen ||
         worktreeMenuOpen || event.currentTarget.closest('[inert]') ||
         event.currentTarget.ownerDocument.querySelector('[aria-modal="true"]'))) {
@@ -2157,7 +2205,7 @@ function ComposerImpl({
             if (!locked && !mediaEdit.current && event.currentTarget.value === value &&
                 before?.value === value && before.start !== before.end) {
               beforeInput.current = null;
-              undoMarks.current = null;
+              attachmentHistory.clear();
               editPrompt(value, before);
             }
           }}
@@ -2170,22 +2218,16 @@ function ComposerImpl({
             }
             const before = beforeInput.current;
             beforeInput.current = null;
-            const history = undoMarks.current;
             const type = (event.nativeEvent as InputEvent).inputType;
             const undo = type === 'historyUndo';
             const redo = type === 'historyRedo';
             setDismissed(undo || redo);
             setCaret(textarea.selectionStart);
-            if (history && ((undo && value === history.after && textarea.value === history.before) ||
-                (redo && value === history.before && textarea.value === history.after))) {
-              onChange(textarea.value, {
-                draft: value, source: attachments,
-                next: restoreMarks(attachments, textarea.value, undo ? history.original : history.result),
-              });
-            } else {
-              undoMarks.current = null;
-              editPrompt(textarea.value, before?.value === value ? before : undefined, textarea.selectionStart);
+            if (undo || redo) {
+              if (replayMedia(redo, textarea.value)) return;
+              attachmentHistory.clear();
             }
+            editPrompt(textarea.value, before?.value === value ? before : undefined, textarea.selectionStart);
           }}
           onKeyDown={handleKeydown}
           onSelect={syncCaret}

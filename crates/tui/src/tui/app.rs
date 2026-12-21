@@ -92,6 +92,8 @@ mod search_host;
 mod tab_host;
 #[path = "user_shell.rs"]
 mod user_shell;
+#[path = "workers_host.rs"]
+mod workers_host;
 #[path = "workspace_host.rs"]
 pub(super) mod workspace_host;
 
@@ -203,6 +205,7 @@ pub(crate) struct Host {
     active_clipboard: Option<clipboard::Active>,
     active_excerpt: Option<excerpt_host::Active>,
     job_review: Option<Box<jobs_host::Active>>,
+    worker_review: Option<Box<workers_host::Active>>,
     deferred_shell: Option<Uuid>,
     file_index: search_host::Index,
     job_seq: u64,
@@ -523,6 +526,7 @@ impl Host {
             active_clipboard: None,
             active_excerpt: None,
             job_review: None,
+            worker_review: None,
             deferred_shell: None,
             file_index,
             job_seq: 0,
@@ -688,6 +692,7 @@ impl Host {
             self.options.mini_scrollback && super::terminal::inline::supported(),
         );
         loop {
+            self.sync_workers();
             self.sync_jobs();
             if self.state.view.file_context && self.runtime.workspace_root == start_root {
                 if client.is_none() {
@@ -883,6 +888,9 @@ impl Host {
             }
             Event::Resize(_, _) => {
                 // No prior frame is a valid confirmation of a resized job panel.
+                if let Overlay::Workers(menu) = &mut self.state.overlay {
+                    menu.disarm();
+                }
                 if let Overlay::Jobs(menu) = &mut self.state.overlay {
                     menu.disarm();
                     self.state.permission_view = None;
@@ -891,6 +899,7 @@ impl Host {
             _ => {}
         }
         self.sync_file_search();
+        self.sync_workers();
         self.sync_jobs();
     }
 
@@ -958,6 +967,14 @@ impl Host {
             self.state.overlay,
             Overlay::Diagnostics(_) | Overlay::Palette(_)
         ) && !matches!(effect, Effect::Quit | Effect::CancelTurn)
+        {
+            return;
+        }
+        if matches!(self.state.overlay, Overlay::Workers(_))
+            && !matches!(
+                effect,
+                Effect::Workers(_) | Effect::Quit | Effect::CancelTurn
+            )
         {
             return;
         }
@@ -1124,6 +1141,7 @@ impl Host {
             Effect::Copy(target) => super::clipboard::copy(&mut self.state, target).await,
             Effect::Media { session, action } => self.media_action(session, action),
             Effect::Jobs(id) => self.authorize_jobs(id),
+            Effect::Workers(id) => self.workers_action(id).await,
             Effect::Queue(request) => {
                 if self.prompt_owner(request.session).is_some() {
                     self.state.apply_queue_request(request, self.active_job);
@@ -1612,6 +1630,7 @@ impl Host {
                     | Overlay::Credentials(_)
                     | Overlay::Media(_)
                     | Overlay::Jobs(_)
+                    | Overlay::Workers(_)
                     | Overlay::Diagnostics(_)
                     | Overlay::Stats(_)
                     | Overlay::Debug(_)
@@ -2943,7 +2962,7 @@ impl Host {
                 if BackgroundShells::global().pending_notice_count(session_id) == 0 {
                     return;
                 }
-                if matches!(self.state.overlay, Overlay::Jobs(_)) {
+                if matches!(self.state.overlay, Overlay::Jobs(_) | Overlay::Workers(_)) {
                     self.deferred_shell = Some(session_id);
                     return;
                 }
@@ -3205,6 +3224,7 @@ mod tests {
     mod stats;
     mod tabs;
     mod usage;
+    mod workers;
 
     use super::*;
     use std::collections::VecDeque;

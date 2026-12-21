@@ -91,6 +91,7 @@ impl Row {
             Detach => ("Remove an attachment", "Prompt", ""),
             Media => ("Browse images and PDFs", "Prompt", "Ctrl+X I"),
             Jobs => ("Inspect background shell jobs", "Session", ""),
+            Workers => ("Browse worker activity", "Session", ""),
             Editor => ("Edit in external editor", "Prompt", "Ctrl+X E"),
             Fast => ("Review one Fast turn · est. 2×", "Prompt", "Ctrl+X F"),
             Copy => ("Copy reply or chat", "Session", ""),
@@ -202,6 +203,7 @@ impl Row {
                             | View
                             | Diagnostics
                             | Queue
+                            | Workers
                             | Status
                             | Stats
                             | Debug
@@ -287,6 +289,9 @@ impl Row {
                 "Review price and eligibility. A separate confirmation is required."
             }
             Action::Native(Builtin::Queue) => "Opening the queue pauses waiting prompts.",
+            Action::Native(Builtin::Workers) => {
+                "Check worker status and recorded cost. Opening an idle worker needs an empty draft."
+            }
             Action::Native(Builtin::Jobs) => {
                 "Review this chat's background shells without sending the draft."
             }
@@ -623,6 +628,7 @@ impl AppState {
                 Variants => return vec![Effect::OpenVariants],
                 Media => return self.request_media(false),
                 Jobs => return self.request_jobs(false),
+                Workers => return self.request_workers(false),
                 Export => return self.request_export(false),
                 Queue => return self.queue_request(QueueAction::Inspect { slash: false }),
                 Tabs => {

@@ -685,3 +685,31 @@ fn mini_pty_keeps_jobs_and_shell_permissions_off_the_primary_screen() {
         assert!(!public.contains(private));
     }
 }
+
+#[test]
+fn mini_pty_keeps_workers_off_primary_screen_and_returns_to_scrollback() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"/workers\r");
+    term.wait(ENTER);
+    term.wait("Workers");
+    term.wait("Active (0)");
+    term.wait("Recorded");
+    // Unchanged spaces are cursor moves on a diff-rendered terminal.
+    for word in ["No", "active", "workers"] {
+        term.wait(word);
+    }
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    for private in [
+        "/workers",
+        "Workers",
+        "Active (0)",
+        "Recorded",
+        "No active workers",
+    ] {
+        assert!(!public.contains(private));
+    }
+}

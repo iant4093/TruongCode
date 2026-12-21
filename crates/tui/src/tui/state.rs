@@ -200,6 +200,8 @@ pub enum Effect {
     Queue(super::queue::QueueRequest),
     /// Authorize one current background-shell review or stop request.
     Jobs(Uuid),
+    /// Act on a single pending worker picker request.
+    Workers(Uuid),
     /// Browse already visible attachments or confirm removal of a staged file.
     Media {
         session: Uuid,
@@ -617,6 +619,8 @@ mod edit;
 pub(super) mod jobs;
 mod marks;
 mod recall;
+#[path = "workers.rs"]
+pub(super) mod workers;
 
 /// Multi-line prompt composer with cursor and prompt history.
 #[derive(Debug, Clone, Default)]
@@ -1065,6 +1069,8 @@ pub enum Overlay {
     Queue(super::queue::QueueMenu),
     /// Local background shells for the displayed primary chat.
     Jobs(Box<jobs::Menu>),
+    /// Worker metadata only. The host keeps any live cancellation handles.
+    Workers(Box<workers::Menu>),
     /// Visible attachments only, with a local first-frame thumbnail.
     Media(super::media::MediaViewer),
     /// Search current-session diagnostics without changing the draft.
@@ -1201,6 +1207,7 @@ impl Overlay {
                 | Overlay::Queue(_)
                 | Overlay::Media(_)
                 | Overlay::Jobs(_)
+                | Overlay::Workers(_)
                 | Overlay::Diagnostics(_)
                 | Overlay::Stats(_)
                 | Overlay::Lineage(_)
@@ -3310,6 +3317,7 @@ impl AppState {
             self.overlay,
             Overlay::Diagnostics(_)
                 | Overlay::Jobs(_)
+                | Overlay::Workers(_)
                 | Overlay::Settings(_)
                 | Overlay::Export(_)
                 | Overlay::Fork(_)
@@ -3554,6 +3562,7 @@ impl AppState {
                 menu.reset_selection();
             }
             Overlay::Jobs(menu) => menu.step(delta > 0, false),
+            Overlay::Workers(menu) => menu.step(delta > 0, false),
             Overlay::Media(menu) => {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
@@ -3694,6 +3703,7 @@ impl AppState {
             | Overlay::Queue(_)
             | Overlay::Media(_)
             | Overlay::Jobs(_)
+            | Overlay::Workers(_)
             | Overlay::Diagnostics(_)
             | Overlay::Stats(_)
             | Overlay::Lineage(_)
@@ -3850,6 +3860,7 @@ impl AppState {
                         | BuiltinCommand::Tabs
                         | BuiltinCommand::Queue
                         | BuiltinCommand::Jobs
+                        | BuiltinCommand::Workers
                         | BuiltinCommand::Media
                         | BuiltinCommand::Diagnostics
                         | BuiltinCommand::Stats
@@ -3911,6 +3922,7 @@ impl AppState {
                     }
                     BuiltinCommand::Media => self.request_media(true),
                     BuiltinCommand::Jobs => self.request_jobs(true),
+                    BuiltinCommand::Workers => self.request_workers(true),
                     BuiltinCommand::Export => self.request_export(true),
                     BuiltinCommand::Diagnostics => {
                         self.open_diagnostics("", true);

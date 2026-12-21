@@ -444,3 +444,134 @@ it('allows the chip to complete a live query after pointer-down without insertin
   expect(mentionRows()).toHaveLength(0);
   expect(sent).toHaveLength(0);
 });
+
+async function browserEdit(text: string, inputType: 'historyUndo' | 'historyRedo' | 'deleteContentBackward') {
+  await act(async () => {
+    const field = input();
+    field.focus();
+    field.dispatchEvent(new InputEvent('beforeinput', { inputType, bubbles: true }));
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, text);
+    field.dispatchEvent(new InputEvent('input', { inputType, bubbles: true }));
+  });
+}
+
+async function mediaKey(key: string, mods: KeyboardEventInit = {}): Promise<boolean> {
+  const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ctrlKey: true, ...mods });
+  await act(async () => { input().dispatchEvent(event); });
+  return event.defaultPrevented;
+}
+
+it('round-trips a removed linked file, mixed order, duplicate links and backward selection through native history', async () => {
+  const original = bridge.invoke;
+  let matched = false;
+  bridge.invoke = async (name, args) => {
+    if (name === 'send_prompt') {
+      const upload = args as { prompt: string; attachments: { media_type: string; data: string }[] };
+      const linked = '@fixture.pdf [attachment 1 of 2, PDF]';
+      matched = upload.prompt === linked + ' Look ' + linked + ' now' &&
+        upload.attachments.length === 2 &&
+        upload.attachments[0].media_type === 'application/pdf' && upload.attachments[0].data === btoa(pdf) &&
+        upload.attachments[1].media_type === 'image/png' && upload.attachments[1].data === btoa(png);
+    }
+    return original(name, args);
+  };
+  await mount();
+  await pick('vision');
+  await attach('paste');
+  await attach('drop', 'png');
+  await type('Look now');
+  await selectRange(5);
+  await click('[aria-label="Mention @fixture.pdf"]');
+  await selectRange(0);
+  await click('[aria-label="Mention @fixture.pdf"]');
+  const before = '@fixture.pdf Look @fixture.pdf now';
+  expect(input().value).toBe(before);
+  await selectRange(13, 17);
+  await click('[aria-label="Remove fixture.pdf"]');
+  expect(input().value).toBe('Look now');
+  expect(count()).toBe(1);
+  expect(await mediaKey('z')).toBe(false);
+  await browserEdit(before, 'historyUndo');
+  expect(count()).toBe(2);
+  expect([input().selectionStart, input().selectionEnd, input().selectionDirection]).toEqual([13, 17, 'backward']);
+  await browserEdit('Look now', 'historyRedo');
+  expect([input().selectionStart, input().selectionEnd]).toEqual([0, 4]);
+  expect(count()).toBe(1);
+  await browserEdit(before, 'historyUndo');
+  expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBe(before);
+  expect(JSON.stringify(localStorage)).not.toContain(btoa(pdf));
+  await enter();
+  expect(matched).toBe(true);
+  expect(count()).toBe(0);
+  await browserEdit(before, 'historyUndo');
+  expect(count()).toBe(0);
+});
+
+it('undoes a card-only removal in the focused field and invalidates redo on a new edit', async () => {
+  await mount();
+  await attach('paste');
+  await type('Look now');
+  await selectRange(1, 4);
+  await click('[aria-label="Remove fixture.pdf"]');
+  expect(count()).toBe(0);
+  expect(document.activeElement).toBe(input());
+  expect(await mediaKey('z', { isComposing: true })).toBe(false);
+  expect(await mediaKey('z', { altKey: true })).toBe(false);
+  expect(await mediaKey('z', { repeat: true })).toBe(false);
+  expect(count()).toBe(0);
+  expect(await mediaKey('z')).toBe(true);
+  expect(count()).toBe(1);
+  expect(input().value).toBe('Look now');
+  expect([input().selectionStart, input().selectionEnd]).toEqual([1, 4]);
+  expect(await mediaKey('y')).toBe(true);
+  expect(count()).toBe(0);
+  expect(await mediaKey('z')).toBe(true);
+  expect(await mediaKey('Z', { shiftKey: true })).toBe(true);
+  expect(count()).toBe(0);
+  expect(await mediaKey('z')).toBe(true);
+  await type('A different request');
+  expect(await mediaKey('y')).toBe(false);
+  expect(count()).toBe(1);
+  expect(sent).toHaveLength(0);
+});
+
+it('preserves the staged file across ordinary token deletion, undo and custom text edits', async () => {
+  await mount();
+  await attach('paste');
+  await type('Look now');
+  await selectRange(5);
+  await click('[aria-label="Mention @fixture.pdf"]');
+  await selectRange(5, 18);
+  await browserEdit('Look now', 'deleteContentBackward');
+  expect(count()).toBe(1);
+  await browserEdit('Look @fixture.pdf now', 'historyUndo');
+  await click('[aria-label="Remove fixture.pdf"]');
+  expect(input().value).toBe('Look now');
+  expect(count()).toBe(0);
+  await attach('drop');
+  await browserEdit('Look @fixture.pdf now', 'historyUndo');
+  expect(count()).toBe(1);
+  await click('[aria-label="Remove fixture.pdf"]');
+  expect(input().value).toBe('Look @fixture.pdf now');
+});
+
+it('discards file-only undo when history recall or a send takes ownership of the editor', async () => {
+  savePromptHistory(['Look now']);
+  await mount();
+  await pick('vision');
+  await attach('paste');
+  await type('Look now');
+  await click('[aria-label="Remove fixture.pdf"]');
+  await selectRange(0);
+  await press('ArrowUp');
+  await press('ArrowDown');
+  expect(await mediaKey('z')).toBe(false);
+  expect(count()).toBe(0);
+  await attach('paste');
+  await click('[aria-label="Remove fixture.pdf"]');
+  await enter();
+  expect(sent.map(({ files }) => files)).toEqual([0]);
+  await type('Look now');
+  expect(await mediaKey('z')).toBe(false);
+  expect(count()).toBe(0);
+});

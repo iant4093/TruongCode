@@ -28,6 +28,7 @@
 // (text/staged content/non-default choices) that reopens the draft; an untouched
 // New session leaves no row. Staged images/quotes stay in memory (T34/T46).
 import {
+  Fragment,
   memo,
   useEffect,
   useLayoutEffect,
@@ -58,6 +59,8 @@ import {
 import type { HomeOverview, ProjectDto, SessionDto } from '../contract';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { GroupSelected, sectionRecent, type SectionRowProps, type TabSectionControls } from './TabSections';
+import { PinFolderHeader, type PinControls } from './PinFolders';
+import { pinBlocks } from '../lib/pinFolders';
 import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
 import { layoutSessions, sessionTitle } from '../lib/sessions';
 import {
@@ -164,6 +167,7 @@ function SidebarImpl({
   scope = 'current',
   projects = [],
   pinnedIds,
+  pinControls,
   archivedIds = [],
   unreadIds,
   mutedIds,
@@ -226,6 +230,7 @@ function SidebarImpl({
   projects?: readonly ProjectDto[];
   /** Pinned top-level session ids (T20): shown first with a small pin icon. */
   pinnedIds: readonly string[];
+  pinControls?: PinControls;
   /** Archived ids (T20): hidden from the All-projects overview rows. */
   archivedIds?: readonly string[];
   /** T31: manual/auto unread marks (suppressed on muted rows). */
@@ -652,9 +657,27 @@ function SidebarImpl({
   const stoppingIdSet = new Set(stoppingSessionIds);
 
   function recentRows(entries: readonly SidebarSessionRow[]) {
-    return sectionRecent(entries, tabSections,
-      (row) => row.session.id === activeSessionId || runningIdSet.has(row.session.id),
-      (row) => unreadIds.includes(row.session.id) && !mutedIds.includes(row.session.id), renderRow);
+    const keep = (row: SidebarSessionRow) => row.session.id === activeSessionId || runningIdSet.has(row.session.id);
+    const unread = (row: SidebarSessionRow) => unreadIds.includes(row.session.id) && !mutedIds.includes(row.session.id);
+    const render = (list: readonly SidebarSessionRow[]) => sectionRecent(list, tabSections, keep, unread, renderRow);
+    if (!pinControls) return render(entries);
+    const blocks = pinBlocks(entries, pinControls.workspace, pinControls.folders, pinControls.owners);
+    if (!blocks) return render(entries);
+    return blocks.map(({ folder, rows: members }) => {
+      if (!folder) return <Fragment key={'loose:' + members[0]!.session.id}>{render(members)}</Fragment>;
+      // Retain complete families for active, pending and running workers.
+      const shown = new Set(members.filter((row) => keep(row) || row.session.id === pendingSessionId)
+        .map((row) => row.rootId));
+      const visible = folder.collapsed ? members.filter((row) => shown.has(row.rootId)) : members;
+      return <Fragment key={'pins:' + folder.id}>
+        <PinFolderHeader controls={pinControls} folder={folder}
+          count={members.filter((row) => !row.isChild).length}
+          active={members.some((row) => row.session.id === activeSessionId)}
+          running={members.filter((row) => runningIdSet.has(row.session.id)).length}
+          unread={members.filter((row) => !row.isChild && unread(row)).length} />
+        {visible.length > 0 && <div className="pin-folder-members">{render(visible)}</div>}
+      </Fragment>;
+    });
   }
 
   function renderRow(row: SidebarSessionRow, pick: SectionRowProps) {

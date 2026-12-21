@@ -60,6 +60,7 @@ mod move_session;
 mod palette;
 mod settings;
 mod stats;
+mod workers;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_TOOL_OUTPUT_LINES: usize = 40;
@@ -211,6 +212,15 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
         let (rect, page) = diagnostics::layout(frame.area(), menu.expanded);
         menu.width = usize::from(rect.width.saturating_sub(2));
         menu.page = page;
+    }
+    if let Overlay::Workers(menu) = &mut state.overlay {
+        workers::prepare(
+            frame.area(),
+            menu,
+            state.pending_permission.is_none()
+                && state.pending_question.is_none()
+                && state.pending_secret.is_none(),
+        );
     }
     if let Overlay::Jobs(menu) = &mut state.overlay {
         jobs::prepare(
@@ -1656,6 +1666,19 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             }
             add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
         }
+        Overlay::Workers(menu) => {
+            if menu.confirm.is_some() {
+                add_key_hint(&mut spans, "Ctrl+Y", "request stop", theme);
+            } else {
+                add_key_hint(&mut spans, "↑↓", "select", theme);
+                add_key_hint(&mut spans, "Ctrl+A", "filter", theme);
+                add_key_hint(&mut spans, "F5", "refresh", theme);
+                if menu.row().is_some_and(|row| row.cancel) {
+                    add_key_hint(&mut spans, "Ctrl+D", "review stop", theme);
+                }
+            }
+            add_key_hint(&mut spans, "Esc", "back", theme);
+        }
         Overlay::Jobs(menu) => {
             if menu.confirm.is_some() {
                 add_key_hint(&mut spans, "Ctrl+Y", "stop shell", theme);
@@ -2293,6 +2316,7 @@ fn render_modal_overlays(
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
         Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),
         Overlay::Jobs(menu) => jobs::draw(frame, area, menu, theme),
+        Overlay::Workers(menu) => workers::draw(frame, area, menu, theme),
         Overlay::Stats(menu) => {
             stats::draw(frame, menu, theme);
         }

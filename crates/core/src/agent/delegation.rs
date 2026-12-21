@@ -251,6 +251,78 @@ impl Delegation {
             .map(|(k, v)| (k.clone(), v.clone()))
     }
 
+    /// Verify the direct binding, without trusting a label or session ID
+    /// alone. The job and runner must agree on the child's workspace and
+    /// identity. A closed channel can retain an obsolete Running value.
+    fn with_live_job<T>(
+        turn: &Turn,
+        parent: Uuid,
+        workspace: &std::path::Path,
+        child: Uuid,
+        use_job: impl FnOnce(&Job) -> T,
+    ) -> Option<T> {
+        if turn.parent != parent || turn.workspace != workspace || parent == child {
+            return None;
+        }
+        let mut matches = turn
+            .jobs
+            .values()
+            .filter(|job| job.session_id() == Some(child));
+        let job = matches.next()?;
+        if matches.next().is_some()
+            || job.cancel.is_cancelled()
+            || job.progress.has_changed().is_err()
+        {
+            return None;
+        }
+        let state = job.progress.borrow();
+        match &*state {
+            State::Running(runner)
+                if runner.session_id() == child
+                    && runner.config().workspace_root == workspace
+                    && !runner.is_cancelled() =>
+            {
+                Some(use_job(job))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn worker_cancel(
+        &self,
+        parent: Uuid,
+        workspace: PathBuf,
+        child: Uuid,
+    ) -> Option<impl Fn() -> bool + Send + Sync + 'static> {
+        let original = {
+            let guard = self.lock();
+            // The launch channel is fresh on every registration, just like
+            // progress, but never holds runner configuration or result text.
+            Self::with_live_job(guard.as_ref()?, parent, &workspace, child, |job| {
+                job.session.clone()
+            })?
+        };
+        let owner = self.clone();
+        Some(move || {
+            let guard = owner.lock();
+            let Some(turn) = guard.as_ref() else {
+                return false;
+            };
+            Self::with_live_job(turn, parent, &workspace, child, |job| {
+                if !job.session.same_channel(&original) {
+                    return false;
+                }
+                // The registration lock serializes duplicate requests. Keep
+                // the Running version borrowed until the request is issued.
+                // The original waiter or normal end-of-turn report still owns
+                // the result and will collect it exactly once.
+                job.cancel.cancel();
+                true
+            })
+            .unwrap_or(false)
+        })
+    }
+
     pub(super) fn inventory(&self, ctx: &ToolContext) -> BTreeMap<String, String> {
         self.inventory_with_ids(ctx, false)
     }
@@ -661,6 +733,73 @@ mod report_tests {
                 .content,
             "second answer"
         );
+    }
+
+    #[test]
+    fn reviewed_worker_handle_rechecks_parent_workspace_and_running_channel() {
+        use crate::agent::{AgentRunnerConfig, InMemoryMessageStore};
+        struct Inert;
+        #[async_trait::async_trait]
+        impl crate::Provider for Inert {
+            fn name(&self) -> &str {
+                "inert"
+            }
+            async fn stream(
+                &self,
+                _: crate::CompletionRequest,
+            ) -> Result<crate::provider::ProviderStream, crate::ProviderError> {
+                panic!("no provider calls")
+            }
+        }
+        let f = Fixture::new();
+        let child = Uuid::new_v4();
+        let parent = f.ctx.session_id;
+        let root = f.ctx.workspace_root.clone();
+        let mut ctx = f.ctx.clone();
+        let (_, tx, launch) = f
+            .owner
+            .register("worker", &mut ctx, "explore", false, |_| Ok(()))
+            .unwrap();
+        launch.send_replace(Some(WorkerSession {
+            id: child,
+            model: None,
+        }));
+        let request = || f.owner.worker_cancel(parent, root.clone(), child);
+        assert!(request().is_none(), "starting");
+        let model = serde_json::from_value(serde_json::json!({
+            "id": "test",
+            "provider": "inert",
+            "context_window": 1000,
+            "max_output": 100
+        }))
+        .unwrap();
+        let config = AgentRunnerConfig::new(
+            child,
+            Arc::new(Inert),
+            model,
+            "",
+            Arc::new(InMemoryMessageStore::new()),
+        )
+        .with_workspace(root.clone(), root.clone());
+        tx.send_replace(State::Running(Box::new(AgentRunner::new(config))));
+        let stop = request().unwrap();
+        assert!(f
+            .owner
+            .worker_cancel(parent, "/different".into(), child)
+            .is_none());
+        assert!(f
+            .owner
+            .worker_cancel(Uuid::new_v4(), root.clone(), child)
+            .is_none());
+        f.owner.lock().as_mut().unwrap().workspace = "/different".into();
+        assert!(!stop());
+        f.owner.lock().as_mut().unwrap().workspace = root;
+        f.owner.lock().as_mut().unwrap().parent = Uuid::new_v4();
+        assert!(!stop());
+        f.owner.lock().as_mut().unwrap().parent = parent;
+        assert!(!ctx.cancel.is_cancelled());
+        tx.send_replace(done("answer"));
+        assert!(!stop() && !ctx.cancel.is_cancelled());
     }
 
     fn done(text: &str) -> State {

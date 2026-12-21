@@ -5523,6 +5523,101 @@ mod background_explore {
     }
 
     #[tokio::test]
+    async fn reviewed_worker_cancel_is_scoped_to_one_run_and_keeps_the_parent_report() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("first", "gate", json!({})),
+            answer("first finding"),
+            call("second", "gate", json!({})),
+        ]));
+        let h = harness(
+            Options::new(vec![
+                call("park", "gate", json!({"park":true})),
+                answer("preliminary"),
+                answer("parent answer"),
+            ])
+            .with_tools(vec![gate.clone()])
+            .with_subagent(SubagentConfig::new(child, cheap_model())),
+        );
+        let tool = h
+            .runner
+            .config()
+            .tools
+            .iter()
+            .find(|t| t.name() == SUBAGENT_TOOL_NAME)
+            .unwrap();
+        let ctx = direct_context(
+            h.session_id,
+            h.workspace.clone(),
+            AgentMode::Build,
+            h.cancel.clone(),
+            Arc::new(AllowAllPermissionRequester),
+        );
+        let controls = async {
+            gate.parked.notified().await;
+            let launch = tool
+                .execute(
+                    json!({"background":true,"thread":"inspect","prompt":"first run"}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            let child = Uuid::parse_str(launch.metadata["session_id"].as_str().unwrap()).unwrap();
+            gate.started.notified().await;
+            assert!(h.runner.background_worker_cancel(h.session_id).is_none());
+            assert!(h.runner.background_worker_cancel(Uuid::new_v4()).is_none());
+            let stale = h.runner.background_worker_cancel(child).unwrap();
+            gate.release.notify_one();
+            let result = tool
+                .execute(json!({"sessionID":child,"action":"wait"}), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(result.content, "first finding");
+            assert!(!stale());
+            assert!(h.runner.background_worker_cancel(child).is_none());
+            let next = tool
+                .execute(
+                    json!({"sessionID":child,"background":true,"prompt":"second run"}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(next.metadata["session_id"], child.to_string());
+            gate.started.notified().await;
+            assert!(!stale(), "same UUID must not authorize another run");
+            let old = h.runner.background_worker_cancel(child).unwrap();
+            h.runner.set_mode(AgentMode::Plan);
+            assert!(!old());
+            assert!(h.runner.background_worker_cancel(child).is_none());
+            h.runner.set_mode(AgentMode::Build);
+            assert!(!gate.children.lock().unwrap()[1].is_cancelled());
+            let stop = h.runner.background_worker_cancel(child).unwrap();
+            assert!(stop());
+            assert!(!stop() && !old());
+            assert!(h.runner.background_worker_cancel(child).is_none());
+            assert!(gate.children.lock().unwrap()[1].is_cancelled());
+            assert!(!h.runner.is_cancelled());
+            gate.resume.notify_one();
+            stop
+        };
+        let (outcome, stop) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(h.runner.run_turn("coordinate"), controls)
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.unwrap().reason, TurnStopReason::Completed);
+        assert!(!stop());
+        let reports = h
+            .messages(h.session_id)
+            .iter()
+            .map(text_of)
+            .filter(|s| s.starts_with("Background agent results"))
+            .collect::<Vec<_>>();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains("inspect") && reports[0].contains("failed"));
+    }
+
+    #[tokio::test]
     async fn worker_id_refuses_ambiguous_selectors_and_plan_writes_without_a_new_child() {
         let writer = Arc::new(ScriptedProvider::new(vec![answer("done")]));
         let h = harness(

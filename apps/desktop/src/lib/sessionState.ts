@@ -1,4 +1,5 @@
 import { sessionDescendants } from './sessionTree';
+import { parsePinFolders, samePin, withoutUnpinned, type PinFolder } from './pinFolders';
 
 // Presentation-only local session state (T20 + T31): pinned, archived, unread,
 // muted and hidden session ids.
@@ -16,9 +17,10 @@ import { sessionDescendants } from './sessionTree';
 // (pinned/archived only) still parse, and a failing storage backend never
 // breaks the app.
 
-/** Stored shape: five id lists, deduplicated and capped by `parseSessionState`. */
+/** The original five ID lists plus optional organization for pinned chats. */
 export interface SessionUiState {
   pinned: string[];
+  pinFolders?: PinFolder[];
   archived: string[];
   /** Manual "Mark as unread" marks (T31); cleared when the thread is opened. */
   unread: string[];
@@ -65,8 +67,11 @@ function normalizeIds(value: unknown): string[] {
  */
 export function parseSessionState(raw: unknown): SessionUiState {
   if (!isRecord(raw)) return emptySessionUiState();
+  const pinned = normalizeIds(raw.pinned);
+  const folders = parsePinFolders(raw.pinFolders, pinned);
   return {
-    pinned: normalizeIds(raw.pinned),
+    pinned,
+    ...(folders.length ? { pinFolders: folders } : {}),
     archived: normalizeIds(raw.archived),
     unread: normalizeIds(raw.unread),
     muted: normalizeIds(raw.muted),
@@ -93,13 +98,21 @@ function defaultStorage(): SessionStateStorage | null {
 export function loadSessionState(
   storage: SessionStateStorage | null = defaultStorage(),
 ): SessionUiState {
-  if (storage === null) return emptySessionUiState();
+  return readSessionState(storage) ?? emptySessionUiState();
+}
+
+/** During live synchronization a failed read is not an explicit unpin. */
+export function readSessionState(
+  storage: SessionStateStorage | null = defaultStorage(),
+): SessionUiState | null {
+  if (!storage) return null;
   try {
     const raw = storage.getItem(SESSION_STATE_STORAGE_KEY);
-    if (raw === null || raw.trim().length === 0) return emptySessionUiState();
-    return parseSessionState(JSON.parse(raw) as unknown);
+    if (raw === null) return emptySessionUiState();
+    const parsed: unknown = JSON.parse(raw);
+    return isRecord(parsed) ? parseSessionState(parsed) : null;
   } catch {
-    return emptySessionUiState();
+    return null;
   }
 }
 
@@ -117,6 +130,64 @@ export function saveSessionState(
   }
 }
 
+export function withPinFolders(state: SessionUiState, folders: PinFolder[]): SessionUiState {
+  const next = { ...state };
+  if (folders.length) next.pinFolders = folders;
+  else delete next.pinFolders;
+  return next;
+}
+
+export function samePinLayout(a: SessionUiState, b: SessionUiState) {
+  if (a.pinned !== b.pinned && (a.pinned.length !== b.pinned.length ||
+      a.pinned.some((id, i) => id !== b.pinned[i]))) return false;
+  if (a.pinFolders === b.pinFolders) return true;
+  const left = a.pinFolders ?? [];
+  const right = b.pinFolders ?? [];
+  return left.length === right.length && left.every((folder, index) => {
+    const other = right[index]!;
+    return folder === other || (folder.id === other.id && folder.workspace === other.workspace &&
+      folder.name === other.name && folder.collapsed === other.collapsed &&
+      folder.members.length === other.members.length &&
+      folder.members.every((member, i) => samePin(member, other.members[i]!)));
+  });
+}
+
+export function adoptPinLayout(state: SessionUiState, source: SessionUiState) {
+  return samePinLayout(state, source) ? state
+    : withPinFolders({ ...state, pinned: source.pinned }, source.pinFolders ?? []);
+}
+
+/** One guarded write for both pin order and folder membership. Other
+ * windows may also update read, mute or archive marks in this same key. */
+export function saveSessionUpdate(
+  before: SessionUiState, next: SessionUiState, storage: SessionStateStorage | null = defaultStorage(),
+): 'ok' | 'stale' | 'failed' {
+  if (!storage) return 'failed';
+  try {
+    const raw = storage.getItem(SESSION_STATE_STORAGE_KEY);
+    const source: unknown = raw === null ? {} : JSON.parse(raw);
+    if (!isRecord(source)) return 'failed';
+    const pinsChanged = !samePinLayout(before, next);
+    if (pinsChanged && !samePinLayout(before, parseSessionState(source))) return 'stale';
+    if (pinsChanged && !samePinLayout(next, parseSessionState(next))) return 'failed';
+    const output = { ...source };
+    if (pinsChanged) {
+      output.pinned = next.pinned;
+      if (next.pinFolders) output.pinFolders = next.pinFolders;
+      else delete output.pinFolders;
+    }
+    for (const field of ['archived', 'unread', 'muted', 'hidden'] as const) {
+      if (before[field] !== next[field]) output[field] = next[field];
+    }
+    const body = JSON.stringify(output);
+    if (storage.getItem(SESSION_STATE_STORAGE_KEY) !== raw) return 'stale';
+    storage.setItem(SESSION_STATE_STORAGE_KEY, body);
+    return 'ok';
+  } catch {
+    return 'failed';
+  }
+}
+
 function normalizeId(id: string): string {
   return typeof id === 'string' ? id.trim() : '';
 }
@@ -130,7 +201,8 @@ function toggleId(ids: readonly string[], id: string): string[] {
 
 /** Add/remove one pinned id; returns a new state and never mutates the input. */
 export function togglePinned(state: SessionUiState, id: string): SessionUiState {
-  return { ...state, pinned: toggleId(state.pinned, id) };
+  const pinned = toggleId(state.pinned, id);
+  return withPinFolders({ ...state, pinned }, withoutUnpinned(state.pinFolders ?? [], pinned));
 }
 
 /** Add/remove one archived id; returns a new state and never mutates the input. */
@@ -225,13 +297,13 @@ export function forgetSessions(
   ) {
     return state;
   }
-  return {
+  return withPinFolders({
     pinned: [...pinned],
     archived: [...archived],
     unread: [...unread],
     muted: [...muted],
     hidden: [...hidden],
-  };
+  }, withoutUnpinned(state.pinFolders ?? [], pinned));
 }
 
 /**

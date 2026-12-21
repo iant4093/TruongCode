@@ -13,6 +13,7 @@ export type SessionActionId =
   | 'fork'
   | 'move'
   | 'pin'
+  | 'pin-folder'
   | 'section'
   | 'archive'
   | 'unread'
@@ -50,6 +51,7 @@ export interface SessionMenuSection {
 
 export interface SessionMenuOptions {
   sectionLabel?: string;
+  pinFolder?: boolean;
   chatWindow?: { blocked?: string };
   /** True when the row is currently pinned (toggles the Pin label). */
   pinned: boolean;
@@ -184,6 +186,10 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
   const organize: SessionActionItem[] = options.isChild
     ? []
     : [
+        ...(options.pinFolder && options.pinned && !options.crossProject && !options.archived && !options.hidden ? [{
+          id: 'pin-folder' as const, label: 'Organize pin…',
+          description: 'Choose a pin folder in this project',
+        }] : []),
         ...(options.sectionLabel && !options.pinned ? [{
           id: 'section' as const, label: options.sectionLabel,
           description: 'Organize related chats in this workspace',
