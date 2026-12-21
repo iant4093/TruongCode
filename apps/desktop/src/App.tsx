@@ -18,6 +18,7 @@ import {
   CheckCircle2,
   ChevronsUpDown,
   CircleAlert,
+  Clock3,
   Copy,
   FileDiff,
   Folder,
@@ -311,6 +312,11 @@ import { ReviewPanel, SettingsView, SetupView, TerminalPanel } from './component
 import { SearchView } from './components/SearchView';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
 import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
+import { TabSnoozeDialog, returnTime, type SnoozeChoice } from './components/TabMenu';
+import {
+  MAX_SNOOZED, reconcileSnoozes, retainSnooze, sameSnoozeTarget, snoozeTarget, snoozeUntil,
+  verifySnoozeOwners, type SnoozedTab, type SnoozeTarget,
+} from './lib/tabSnooze';
 import type { TabSectionControls } from './components/TabSections';
 import { adjacentTabDrop, applyTabMove, planTabMove, type TabGesture } from './lib/tabDrag';
 import {
@@ -471,6 +477,7 @@ import {
 import { stepFindIndex } from './lib/find';
 import { createTranscriptScanner, type FindOverlayRect, type FindPreview } from './lib/findDom';
 import {
+  HARD_MAX_OPEN_TABS,
   MAX_CLOSED_TABS,
   activateTab,
   closeAllTabs,
@@ -535,6 +542,7 @@ import {
   ZOOM_OPTIONS,
   applyPreferencesToDocument,
   loadPreferences,
+  PREFS_STORAGE_KEY,
   savePreferences,
   saveShortcutEdit,
   type SaveShortcuts,
@@ -1072,6 +1080,7 @@ interface AppState {
   tabSections: TabSection[];
   tabSelection: TabSelection | null;
   tabSectionDialog: TabSectionTarget | null;
+  snoozeDialog: { target: SnoozeTarget | null; anchor: HTMLElement | null } | null;
   navigation: NavigationHistory;
   navigating: boolean;
   mcpPickerOpen: boolean;
@@ -1286,7 +1295,7 @@ function currentSectionSelection(s: AppState, target: Pick<TabSelection, 'worksp
 }
 
 function displayTransitionLocked(cur: AppState, restoring = false): boolean {
-  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.workspaceAccessDialog || !!cur.tabSectionDialog ||
+  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog ||
     (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
     cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
@@ -1584,6 +1593,7 @@ function initialAppState(): AppState {
     tabSections: loadTabSections(),
     tabSelection: null,
     tabSectionDialog: null,
+    snoozeDialog: null,
     navigation: initialNavigation,
     navigating: false,
     mcpPickerOpen: false,
@@ -1856,6 +1866,11 @@ export function App() {
         (changedOwner || next.view !== 'workbench' || next.permissionPending || next.board.permissions.length ||
           next.questions.pending.length || next.secretRequests.pending.length)) {
       next = { ...next, paletteOpen: false };
+    }
+    if (next.snoozeDialog && (changedOwner || prior.view !== next.view || !next.preferences.snoozeTabs ||
+        next.tabSectionDialog || sectionActionBlocked({ ...next, snoozeDialog: null }) ||
+        (next.snoozeDialog.target && !sameSnoozeTarget(next, next.snoozeDialog.target)))) {
+      next = { ...next, snoozeDialog: null };
     }
     if (next.tabSelection || next.tabSectionDialog) {
       const dialog = next.tabSectionDialog;
@@ -3704,7 +3719,20 @@ export function App() {
     if (patch.openTabs && ref.current.tabSections.length) {
       next.openTabs = orderedSectionTabs(patch.openTabs, ref.current.tabSections, sectionOwnersFor(ref.current));
     }
-    if (!savePreferences(next) && requireSave) return false;
+    if (!next.snoozeTabs && next.snoozedTabs.length) next.snoozedTabs = [];
+    if (patch.openTabs && next.snoozedTabs.length) {
+      // An explicit reopen consumes only this exact view. Other views of
+      // the same chat keep their own return times.
+      const remaining = next.snoozedTabs.filter((saved) => !next.openTabs.some((tab) => tab.id === saved.id));
+      if (remaining.length !== next.snoozedTabs.length) next.snoozedTabs = remaining;
+    }
+    if (!savePreferences(next, undefined, prev)) {
+      if (patch.snoozeTabs !== undefined) {
+        pushToast('warning', 'Could not save the tab snooze setting.');
+        return false;
+      }
+      if (requireSave) return false;
+    }
     if (prev.rememberChatPanels && !next.rememberChatPanels) writeChatDocks([]);
     const enablingDesktopNotification =
       (patch.notifyAgent === true && !prev.notifyAgent) ||
@@ -6936,7 +6964,7 @@ export function App() {
   // sidebar clicks keep focusing the composer as before.
   async function handleSelectSession(
     sessionId: string,
-    options: { focusComposer?: boolean; fork?: ForkScope; worker?: WorkerChoice } = {},
+    options: { focusComposer?: boolean; fork?: ForkScope; worker?: WorkerChoice; localOnly?: boolean } = {},
   ) {
     const { fork, worker } = options;
     const focusComposer = options.focusComposer !== false;
@@ -6976,6 +7004,7 @@ export function App() {
     // keeps a running turn alive (view-while-running) and handles pending
     // delete flush, drafts, unread and tab sync.
     if (!fork && !worker && sessionIsInAnotherWorkspace(sessionId)) {
+      if (options.localOnly) return;
       await handleOpenSession(sessionId);
       return;
     }
@@ -8011,10 +8040,12 @@ export function App() {
         chatDocks: s.chatDocks.filter((item) => !item.session || !removedIds.has(item.session)),
         navigation: pruneNavigation(s.navigation, s.preferences.openTabs, s.board.workspacePath, removedIds),
       }));
-      if (nextTabs.length !== prefsNow.openTabs.length) {
+      const snoozedTabs = prefsNow.snoozedTabs.filter((row) => !removedIds.has(row.sessionId));
+      if (nextTabs.length !== prefsNow.openTabs.length || snoozedTabs.length !== prefsNow.snoozedTabs.length) {
         const activeTab = prefsNow.openTabs.find((tab) => tab.id === prefsNow.activeTabId);
         updatePreferences({
           openTabs: nextTabs,
+          ...(snoozedTabs.length !== prefsNow.snoozedTabs.length ? { snoozedTabs } : null),
           ...(activeTab !== undefined && removedIds.has(activeTab.sessionId)
             ? { activeTabId: null }
             : null),
@@ -9140,6 +9171,142 @@ export function App() {
     }
   }
 
+  const checkedSnoozes = useRef(new WeakSet<SnoozedTab>());
+  const snoozeToasts = useRef(new Map<SnoozedTab, number>());
+  useEffect(() => {
+    for (const [receipt, id] of snoozeToasts.current) {
+      if (state.preferences.snoozedTabs.includes(receipt)) continue;
+      snoozeToasts.current.delete(receipt);
+      if (ref.current.toasts.some((toast) => toast.id === id)) dismissToast(id);
+    }
+  }, [state.preferences.snoozedTabs]);
+
+  function showSnoozedTabs(anchor: HTMLElement | null) {
+    const cur = ref.current;
+    if (!cur.preferences.snoozeTabs || !cur.preferences.snoozedTabs.length ||
+        sectionActionBlocked(cur) || cur.tabSectionDialog) return;
+    update((s) => ({ ...s, snoozeDialog: { target: null, anchor } }));
+  }
+
+  function openSnoozeTab(target: SnoozeTarget, anchor: HTMLElement) {
+    const cur = ref.current;
+    const reason = target.active && sessionCloseBlocked(cur);
+    if (reason || !cur.closedMetadataReady || cur.preferences.snoozedTabs.length >= MAX_SNOOZED) {
+      pushToast('info', reason || (!cur.closedMetadataReady
+        ? 'Wait for chat details to load.' : 'Return or cancel a snoozed tab first.'));
+      return;
+    }
+    update((s) => ({ ...s, snoozeDialog: { target, anchor } }));
+  }
+
+  function dismissSnooze(dialog: AppState['snoozeDialog'], restore = true) {
+    if (!dialog || ref.current.snoozeDialog !== dialog) return;
+    update((s) => ({ ...s, snoozeDialog: null }));
+    if (restore) restoreShellFocus(dialog.anchor);
+  }
+
+  async function chooseSnooze(dialog: AppState['snoozeDialog'], choice: SnoozeChoice) {
+    const before = ref.current;
+    if (!dialog || before.snoozeDialog !== dialog) return;
+    if ('tab' in choice) {
+      if (dialog.target || !before.preferences.snoozedTabs.includes(choice.tab)) return;
+      if (choice.cancel) {
+        const snoozedTabs = before.preferences.snoozedTabs.filter((tab) => tab !== choice.tab);
+        if (!updatePreferences({ snoozedTabs }, true)) pushToast('warning', 'Could not cancel this return.');
+      } else {
+        await returnSnoozedTab(() => ref.current.snoozeDialog === dialog, choice.tab);
+      }
+      dismissSnooze(dialog);
+      return;
+    }
+    const target = dialog.target;
+    if (!target || !sameSnoozeTarget(before, target)) return;
+    const { tab, owner, active, next } = target;
+    const verified = (await verifySnoozeOwners([tab], closedChatOwners))?.get(tab.sessionId);
+    const checked = ref.current;
+    if (checked.snoozeDialog !== dialog) return;
+    dismissSnooze(dialog, false);
+    if (!verified || document.hidden || !document.hasFocus() ||
+        verified.workspace !== owner.workspace || verified.createdAt !== owner.createdAt ||
+        !sameSnoozeTarget(checked, target) || (active && sessionCloseBlocked(ref.current))) {
+      pushToast('warning', 'Could not verify this chat. The tab stayed open.');
+      return;
+    }
+    const { openTabs, snoozedTabs } = checked.preferences;
+    if (active && next && next.sessionId !== tab.sessionId) {
+      await handleSelectSession(next.sessionId, { localOnly: true });
+    }
+    const cur = ref.current;
+    const current = closedOwner(cur, tab.sessionId);
+    const now = Date.now();
+    const receipt: SnoozedTab = {
+      id: tab.id, sessionId: tab.sessionId, workspaceId: verified.workspaceId, createdAt: owner.createdAt,
+      closedAt: now, wakeAt: snoozeUntil(choice.duration, now), index: openTabs.indexOf(tab),
+    };
+    if (sectionActionBlocked(cur) || !cur.preferences.snoozeTabs || cur.preferences.snoozedTabs !== snoozedTabs ||
+        snoozedTabs.length >= MAX_SNOOZED || cur.board.workspacePath !== checked.board.workspacePath ||
+        current?.workspace !== owner.workspace || current.createdAt !== owner.createdAt ||
+        (active && next && cur.board.activeSessionId !== next.sessionId) ||
+        cur.preferences.openTabs.length !== openTabs.length ||
+        openTabs.some((entry, i) => entry.id !== cur.preferences.openTabs[i]?.id ||
+          entry.sessionId !== cur.preferences.openTabs[i]?.sessionId)) {
+      pushToast('info', 'The chat changed. The tab was not snoozed.');
+      return;
+    }
+    const remaining = cur.preferences.openTabs.filter((entry) => entry.id !== tab.id);
+    const prefs = { ...cur.preferences, openTabs: remaining };
+    if (!retainSnooze({ ...cur, preferences: prefs }, receipt, now) || !updatePreferences({
+      openTabs: remaining,
+      activeTabId: active ? next?.id ?? null : cur.preferences.activeTabId,
+      snoozedTabs: [...snoozedTabs, receipt].sort((a, b) => a.wakeAt - b.wakeAt),
+    }, true)) {
+      pushToast('warning', 'Could not save the return time. The tab stayed open.');
+      return;
+    }
+    checkedSnoozes.current.add(receipt);
+    update((s) => ({ ...s, closedTabs: s.closedTabs.filter((entry) => entry.id !== tab.id) }));
+    if (active && !next) showHomeAfterLastTab();
+    const toast = pushToast('info', 'Tab snoozed until ' + returnTime(receipt.wakeAt) + '.', {
+      action: { label: 'Undo snooze', onClick: () => {
+        dismissToast(toast);
+        void returnSnoozedTab(() => !settingsActionLocked(ref.current), receipt);
+      } },
+    });
+    snoozeToasts.current.set(receipt, toast);
+  }
+
+  async function returnSnoozedTab(current: () => boolean, chosen?: SnoozedTab) {
+    const before = ref.current;
+    const queue = before.preferences.snoozedTabs;
+    if (before.pendingDelete || !current() || !before.preferences.snoozeTabs || !before.closedMetadataReady ||
+        (chosen && !queue.includes(chosen))) return;
+    const now = Date.now();
+    const candidates = (chosen ? [chosen] : queue).filter((tab) => retainSnooze(before, tab, now));
+    const owners = candidates.length ? await verifySnoozeOwners(candidates, closedChatOwners) : new Map<string, never>();
+    const cur = ref.current;
+    // Re-read capacity and visibility. A superseded queue or a different
+    // workspace invalidates the entire answer, even after switching back.
+    if (!current() || !cur.preferences.snoozeTabs || cur.pendingDelete ||
+        (!chosen && (sectionActionBlocked(cur) || cur.tabSectionDialog || cur.overviewLoading)) ||
+        cur.composerOwner !== before.composerOwner ||
+        cur.preferences.snoozedTabs !== queue || cur.board.workspacePath !== before.board.workspacePath) return;
+    if (!owners) {
+      if (chosen) pushToast('warning', 'Could not verify this chat. Try again later.');
+      return;
+    }
+    const result = reconcileSnoozes(cur, owners, Date.now(), chosen);
+    if (result.snoozedTabs !== queue && !updatePreferences(result, true)) {
+      pushToast('warning', 'Could not save the returning tabs. Try again later.');
+      return;
+    }
+    for (const tab of candidates) checkedSnoozes.current.add(tab);
+    if (chosen && result.snoozedTabs.includes(chosen)) {
+      pushToast('info', 'Waiting for a tab slot and the original project.');
+    } else if (chosen && result.openTabs.length === cur.preferences.openTabs.length) {
+      pushToast('info', 'This saved tab is no longer available.');
+    }
+  }
+
   function rememberClosed(records: readonly OpenTab[], source: AppState) {
     if (records.length === 0) return;
     // Capture the original board. Closing the active tab may have already
@@ -9288,6 +9455,10 @@ export function App() {
     // the sidebar; clicking it opens a fresh tab).
     rememberClosed([result.closed], cur);
     updatePreferences({ openTabs: [], activeTabId: null });
+    showHomeAfterLastTab();
+  }
+
+  function showHomeAfterLastTab() {
     update((s) => ({
       ...s,
       view: 'home',
@@ -9429,6 +9600,7 @@ export function App() {
       sessions,
       scope: {
         open: cur.preferences.openTabs,
+        snoozed: cur.preferences.snoozedTabs,
         closed, resolved, checking: checkingClosedTabs(cur),
         activeSessionId: cur.board.activeSessionId,
         blocked: settingsActionLocked(cur) ? 'Another action is in progress' : undefined,
@@ -9671,6 +9843,18 @@ export function App() {
       },
     });
     const organization = [...sectionMenuItems(cur, tab, anchor), ...moveTabMenuItems(tab.id, anchor)];
+    if (cur.preferences.snoozeTabs && !cur.tabSelection && !sectionActionBlocked(cur)) {
+      const target = snoozeTarget(cur, tab);
+      if (target) organization.push({
+        id: 'snooze-tab', label: 'Snooze tab…', icon: Clock3,
+        onSelect: () => {
+          const latest = ref.current;
+          if (anchor.isConnected && latest.composerOwner === cur.composerOwner &&
+              latest.preferences.snoozeTabs && !sectionActionBlocked(latest) &&
+              sameSnoozeTarget(latest, target)) openSnoozeTab(target, anchor);
+        },
+      });
+    }
     if (organization.length) {
       const multi = cur.tabSelection?.surface === 'tabs' && cur.tabSelection.ids.length > 1 &&
         cur.tabSelection.ids.includes(tab.sessionId);
@@ -10503,6 +10687,13 @@ export function App() {
       case 'worker-previous': return openWorker(family.previous);
       case 'worker-next': return openWorker(family.next);
       case 'archived-sessions': return switchPalette('archived');
+      case 'snoozed-tabs': {
+        if (!cur.paletteOpen || settingsActionLocked(cur)) return;
+        const anchor = paletteReturnFocusRef.current;
+        closePalette(false);
+        showSnoozedTabs(anchor);
+        return;
+      }
       case 'search-closed-tabs': return switchPalette('closed');
     }
     const paletteAnchor = paletteReturnFocusRef.current;
@@ -12476,7 +12667,7 @@ export function App() {
       panelClosedAt.current = null;
     }
 
-    if (cur.tabSectionDialog || cur.workspaceAccessDialog || cur.usageSession || cur.diagnostics || cur.artifactLibrary ||
+    if (cur.snoozeDialog || cur.tabSectionDialog || cur.workspaceAccessDialog || cur.usageSession || cur.diagnostics || cur.artifactLibrary ||
         cur.fast?.status === 'confirming') {
       if (mod && !['a', 'c'].includes(key)) event.preventDefault();
       return;
@@ -13433,7 +13624,8 @@ export function App() {
     });
     return () => { cancelled = true; };
   }, [state.phase, state.closedTabs, state.closedWorkspaceIds, state.closedLookup, state.preferences.openTabs,
-    state.board.activeSessionId, state.board.activeSession, state.board.sessions, state.board.workspacePath, state.overview]);
+    state.preferences.snoozedTabs, state.board.activeSessionId, state.board.activeSession, state.board.sessions,
+    state.board.workspacePath, state.overview]);
 
   useEffect(() => {
     if (state.phase !== 'ready') return;
@@ -13457,12 +13649,69 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [state.phase, state.closedTabs, state.closedWorkspaceIds, state.closedLookup, state.preferences.openTabs,
     state.board.activeSessionId, state.board.activeSession, state.board.sessions, state.board.workspacePath, state.overview,
-    state.pendingDelete, state.sessionUi, state.emptySessionIds, state.closedMetadataReady]);
+    state.pendingDelete, state.sessionUi, state.emptySessionIds, state.closedMetadataReady, state.preferences.snoozedTabs]);
+
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== PREFS_STORAGE_KEY) return;
+      const before = ref.current.preferences;
+      const { snoozeTabs, snoozedTabs } = loadPreferences();
+      if (before.snoozeTabs === snoozeTabs &&
+          JSON.stringify(before.snoozedTabs) === JSON.stringify(snoozedTabs)) return;
+      update((s) => ({ ...s, snoozeDialog: null, preferences: {
+        ...s.preferences, snoozeTabs, snoozedTabs,
+      } }));
+    };
+    window.addEventListener('storage', sync);
+    return () => window.removeEventListener('storage', sync);
+  }, [update]);
+
+  // One deadline while the main window is in the foreground. A background
+  // window neither polls nor restores tabs. Recheck on focus and relaunch.
+  const snoozeReady = state.preferences.snoozeTabs && state.preferences.snoozedTabs.length > 0 &&
+    state.closedMetadataReady && !state.pendingDelete && !state.overviewLoading &&
+    !state.tabSectionDialog && !sectionActionBlocked(state);
+  useEffect(() => {
+    if (!snoozeReady) return;
+    let sequence = 0;
+    let timer: number | undefined;
+    function stop() {
+      sequence++;
+      window.clearTimeout(timer);
+    }
+    function check() {
+      stop();
+      const ticket = sequence;
+      const current = () => sequence === ticket && !document.hidden && document.hasFocus();
+      if (!current()) return;
+      const cur = ref.current;
+      const saved = cur.preferences.snoozedTabs;
+      const now = Date.now();
+      if (saved.some((tab) => !checkedSnoozes.current.has(tab) || tab.wakeAt <= now || !retainSnooze(cur, tab, now))) {
+        void returnSnoozedTab(current);
+      }
+      const deadlines = saved.flatMap((tab) => [tab.wakeAt, tab.closedAt + CLOSED_TAB_AGE + 1])
+        .filter((at) => at > now);
+      if (deadlines.length) timer = window.setTimeout(check, Math.min(...deadlines) - now);
+    }
+    check();
+    window.addEventListener('focus', check);
+    window.addEventListener('blur', stop);
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      stop();
+      window.removeEventListener('focus', check);
+      window.removeEventListener('blur', stop);
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, [snoozeReady, state.preferences.snoozedTabs, state.preferences.openTabs, state.composerOwner,
+    state.sessionUi.hidden, state.sessionUi.archived, state.pendingDelete, state.emptySessionIds,
+    state.board.workspacePath, state.board.sessions, state.overview, state.closedWorkspaceIds]);
 
   const canReopenClosed = useMemo(() => availableClosedTabs(state).length > 0,
     [state.closedTabs, state.closedWorkspaceIds, state.closedLookup, state.preferences.openTabs, state.board.activeSession,
       state.board.activeSessionId, state.board.sessions, state.board.workspacePath, state.overview, state.pendingDelete,
-      state.sessionUi, state.emptySessionIds, state.closedMetadataReady]);
+      state.sessionUi, state.emptySessionIds, state.closedMetadataReady, state.preferences.snoozedTabs]);
 
   // T22: keep persisted tabs/active tab in step with the live backend session.
   // Explicit tab actions set activeTabId first; this effect adds/reuses tabs
@@ -14114,6 +14363,7 @@ export function App() {
     if (!state.diagnostics) diagnosticsFocus.current = null;
   }, [state.diagnostics]);
   const modalOpen =
+    state.snoozeDialog !== null ||
     state.tabSectionDialog !== null ||
     state.workspaceAccessDialog !== null ||
     state.secretEditor !== null ||
@@ -14346,6 +14596,7 @@ export function App() {
     closeSessionBlocked: state.view === 'workbench' ? sessionCloseBlocked(state) : 'Return to the chat first',
     hasOtherTabs: visibleSessionTabs(state).length > 1,
     canReopenTab: canReopenClosed,
+    snoozedCount: state.preferences.snoozedTabs.length,
     closedSearchShortcut: IS_MAC_PLATFORM ? undefined : 'Ctrl+H',
     canToggleSidebar: state.preferences.interfaceLayout === 'side',
     canCycleAgent: workerParent === null && board.mode !== 'explore' && board.agents.length > 0,
@@ -15746,6 +15997,7 @@ export function App() {
       <div className="content-viewport workbench-viewport">
         {sideTabStripVisible && (
           <SessionTabsStrip
+            onSnoozedTabs={state.preferences.snoozedTabs.length ? showSnoozedTabs : undefined}
             onPrepareTabMove={prepareTabMove}
             tabSections={tabSectionControls}
             onSearchClosedTabs={showClosedSearch}
@@ -16071,6 +16323,7 @@ export function App() {
         )}
         {topLayoutActive && (
           <TopTabsBar
+            onSnoozedTabs={state.preferences.snoozedTabs.length ? showSnoozedTabs : undefined}
             onPrepareTabMove={prepareTabMove}
             tabSections={tabSectionControls}
             onSearchClosedTabs={showClosedSearch}
@@ -16485,6 +16738,24 @@ export function App() {
           onToggle={handleSetMcpServerEnabled}
           onDismiss={() => closeMcpPicker()}
           onManage={() => closeMcpPicker(true)}
+        />
+      )}
+      {state.snoozeDialog && (
+        <TabSnoozeDialog
+          full={state.preferences.openTabs.length >= HARD_MAX_OPEN_TABS}
+          target={state.snoozeDialog.target && {
+            title: tabDetailsFor(state.snoozeDialog.target.tab.sessionId, board.activeSession).title,
+            active: state.snoozeDialog.target.active,
+            last: !state.snoozeDialog.target.next,
+          }}
+          rows={state.preferences.snoozedTabs.map((tab) => {
+            const owner = closedOwner(state, tab.sessionId);
+            const known = owner && owner.createdAt === tab.createdAt &&
+              state.closedWorkspaceIds.get(owner.workspace) === tab.workspaceId;
+            return { tab, title: known ? tabDetailsFor(tab.sessionId, board.activeSession).title : 'Saved chat' };
+          })}
+          onDismiss={() => dismissSnooze(state.snoozeDialog)}
+          onChoose={(choice) => chooseSnooze(state.snoozeDialog, choice)}
         />
       )}
       {state.tabSectionDialog && (

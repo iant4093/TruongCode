@@ -11,6 +11,7 @@ import { useEffect, useRef, useState } from 'react';
 import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
 import {
   ChevronDown,
+  Clock3,
   Copy,
   Home,
   MoreHorizontal,
@@ -51,6 +52,7 @@ export function TopTabsBar({
   onSettings,
   onNewTab,
   onSearchClosedTabs,
+  onSnoozedTabs,
   onSelectTab,
   onPrepareTabMove,
   onCloseTab,
@@ -76,6 +78,7 @@ export function TopTabsBar({
   onSettings: () => void;
   onNewTab: () => void;
   onSearchClosedTabs?: ShowClosedSearch;
+  onSnoozedTabs?: (anchor: HTMLElement | null) => void;
   onSelectTab: (tabId: string) => void;
   onPrepareTabMove?: PrepareTabMove;
   onCloseTab: (tabId: string) => void;
@@ -293,6 +296,12 @@ export function TopTabsBar({
               >
                 <RotateCcw size={13} aria-hidden="true" /> Reopen closed tab
               </button>
+              {onSnoozedTabs && (
+                <button type="button" role="menuitem" className="top-tabs-menu-item"
+                  onClick={() => run(() => onSnoozedTabs(menuWrapRef.current?.querySelector('button') ?? null))}>
+                  <Clock3 size={13} aria-hidden="true" /> Snoozed tabs…
+                </button>
+              )}
               {onSearchClosedTabs && (
                 <button type="button" role="menuitem" className="top-tabs-menu-item"
                   onClick={() => run(() => onSearchClosedTabs(menuWrapRef.current?.querySelector('button') ?? undefined))}>

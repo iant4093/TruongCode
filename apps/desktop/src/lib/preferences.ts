@@ -28,6 +28,7 @@ import {
   type KeymapOverrides,
 } from './keymap';
 import { HARD_MAX_OPEN_TABS, normalizeActiveTabId, normalizeOpenTabs, type OpenTab } from './tabs';
+import { parseSnoozes, type SnoozedTab } from './tabSnooze';
 import {
   DEFAULT_THEME_PRESET,
   normalizeThemePreset,
@@ -188,6 +189,9 @@ export interface UiPreferences {
   sidebarVisible: boolean;
   /** Opt in to remembering the safe side panel in each workspace chat. */
   rememberChatPanels: boolean;
+  /** Local foreground returns. Store alongside open tabs so a close is atomic. */
+  snoozeTabs: boolean;
+  snoozedTabs: SnoozedTab[];
   /** Keep the Windows workbench in the notification area after a close. */
   closeToTray: boolean;
   /** T22 open session tabs (id + sessionId; duplicates share a sessionId), max 15. */
@@ -252,6 +256,8 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   interfaceLayout: 'side',
   sidebarVisible: true,
   rememberChatPanels: false,
+  snoozeTabs: false,
+  snoozedTabs: [],
   closeToTray: false,
   openTabs: [],
   activeTabId: null,
@@ -501,6 +507,8 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     interfaceLayout: layoutOk ? (raw.interfaceLayout as InterfaceLayout) : DEFAULT_PREFERENCES.interfaceLayout,
     sidebarVisible: boolOr(raw.sidebarVisible, DEFAULT_PREFERENCES.sidebarVisible),
     rememberChatPanels: boolOr(raw.rememberChatPanels, DEFAULT_PREFERENCES.rememberChatPanels),
+    snoozeTabs: raw.snoozeTabs === true,
+    snoozedTabs: raw.snoozeTabs === true ? parseSnoozes(raw.snoozedTabs, openTabs) : [],
     closeToTray: raw.closeToTray === true,
     openTabs,
     activeTabId,
@@ -517,6 +525,7 @@ export function defaultPreferences(): UiPreferences {
     favouriteModels: [],
     modelPresets: [],
     openTabs: [],
+    snoozedTabs: [],
     keymapOverrides: {},
   };
 }
@@ -558,7 +567,19 @@ function readStoredPreferences(
   try {
     const raw = storage.getItem(key);
     if (raw === null || raw.trim().length === 0) return null;
-    return parsePreferences(JSON.parse(raw) as unknown, isMac);
+    const record: unknown = JSON.parse(raw);
+    const parsed = parsePreferences(record, isMac);
+    if (key === PREFS_STORAGE_KEY && isRecord(record) && record.snoozedTabs !== undefined &&
+        JSON.stringify(record.snoozedTabs) !== JSON.stringify(parsed.snoozedTabs)) {
+      // Remove expired, malformed and already-open receipts even on a
+      // read-only launch. Keep unrelated settings untouched.
+      try {
+        if (storage.getItem(key) === raw) {
+          storage.setItem(key, JSON.stringify({ ...record, snoozedTabs: parsed.snoozedTabs }));
+        }
+      } catch { /* A denied write still leaves clean in-memory preferences. */ }
+    }
+    return parsed;
   } catch {
     return null;
   }
@@ -648,10 +669,36 @@ export function saveShortcutEdit(
 export function savePreferences(
   prefs: UiPreferences,
   storage: PreferenceStorage | null = defaultStorage(),
+  expected?: UiPreferences,
 ): boolean {
   if (storage === null) return false;
   try {
-    storage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    const now = Date.now();
+    const snoozedTabs = prefs.snoozeTabs ? parseSnoozes(prefs.snoozedTabs, prefs.openTabs, now) : [];
+    let body = JSON.stringify({ ...prefs, snoozedTabs });
+    if (expected && (expected.snoozeTabs || prefs.snoozeTabs)) {
+      // A second window may have consumed a return and closed the tab
+      // again during the owner lookup. The queue, not just the open IDs,
+      // must still match. Never re-save a stale receipt on an unrelated edit.
+      const raw = storage.getItem(PREFS_STORAGE_KEY);
+      const stored: unknown = raw === null ? {} : JSON.parse(raw);
+      if (!isRecord(stored) || (stored.snoozeTabs === true) !== expected.snoozeTabs) return false;
+      const open = normalizeOpenTabs(stored.openTabs);
+      const before = parseSnoozes(expected.snoozedTabs, expected.openTabs, now);
+      if (JSON.stringify(parseSnoozes(stored.snoozedTabs, open, now)) !== JSON.stringify(before)) return false;
+      if (expected.snoozedTabs !== prefs.snoozedTabs &&
+          (open.length !== expected.openTabs.length || open.some((tab, i) =>
+            tab.id !== expected.openTabs[i]?.id || tab.sessionId !== expected.openTabs[i]?.sessionId) ||
+            normalizeActiveTabId(open, stored.activeTabId) !== expected.activeTabId)) return false;
+      if (raw !== null && expected.snoozedTabs !== prefs.snoozedTabs) {
+        // Only change the tab fields on a delayed wake or explicit snooze.
+        // Preserve unrelated edits made while the lookup was in flight.
+        body = JSON.stringify({ ...stored, snoozeTabs: prefs.snoozeTabs, snoozedTabs,
+          openTabs: prefs.openTabs, activeTabId: prefs.activeTabId });
+      }
+      if (storage.getItem(PREFS_STORAGE_KEY) !== raw) return false;
+    }
+    storage.setItem(PREFS_STORAGE_KEY, body);
     return true;
   } catch {
     return false;

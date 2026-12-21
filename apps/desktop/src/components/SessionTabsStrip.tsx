@@ -17,6 +17,7 @@ import { useEffect, useRef, useState } from 'react';
 import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
 import {
   ChevronDown,
+  Clock3,
   Copy,
   Loader2,
   MoreHorizontal,
@@ -51,6 +52,7 @@ export function SessionTabsStrip({
   disabled,
   onNewTab,
   onSearchClosedTabs,
+  onSnoozedTabs,
   onSelectTab,
   onPrepareTabMove,
   onCloseTab,
@@ -69,6 +71,7 @@ export function SessionTabsStrip({
   disabled: boolean;
   onNewTab: () => void;
   onSearchClosedTabs?: ShowClosedSearch;
+  onSnoozedTabs?: (anchor: HTMLElement | null) => void;
   onSelectTab: (tabId: string) => void;
   onPrepareTabMove?: PrepareTabMove;
   onCloseTab: (tabId: string) => void;
@@ -284,6 +287,12 @@ export function SessionTabsStrip({
             >
               <RotateCcw size={13} aria-hidden="true" /> Reopen closed tab
             </button>
+            {onSnoozedTabs && (
+              <button type="button" role="menuitem" className="session-tabs-menu-item"
+                onClick={() => run(() => onSnoozedTabs(menuWrapRef.current?.querySelector('button') ?? null))}>
+                <Clock3 size={13} aria-hidden="true" /> Snoozed tabs…
+              </button>
+            )}
             {onSearchClosedTabs && (
               <button type="button" role="menuitem" className="session-tabs-menu-item"
                 onClick={() => run(() => onSearchClosedTabs(menuWrapRef.current?.querySelector('button') ?? undefined))}>

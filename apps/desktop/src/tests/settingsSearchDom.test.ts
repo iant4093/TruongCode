@@ -22,6 +22,7 @@ it('indexes each real settings page and groups partial keyword matches', () => {
   expect(searchSettings(' tErMInaL  cursor ').flat().map(({ label }) => label)).toEqual(['Cursor style', 'Cursor blink']);
   expect(searchSettings('test search')[0]?.[0]?.label).toBe('Test search');
   expect(searchSettings('sidebar')[0]?.[0]?.label).toBe('Sidebar');
+  expect(searchSettings('return tomorrow')[0]?.[0]).toMatchObject({ tab: 'preferences', label: 'Snooze tabs' });
   expect(searchSettings('exa key')[0]?.[0]?.label).toBe('Web search');
   expect(searchSettings('model title')[0]?.[0]?.label).toBe('Title generation model');
   expect(searchSettings('---')).toEqual([]);

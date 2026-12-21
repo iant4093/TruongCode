@@ -180,7 +180,8 @@ async fn dock_or_tray_can_only_reveal_the_existing_main_and_update_flushes_the_l
     history.remember(maximized);
     // Fake monitor queries return None. Events must leave the most
     // recent good frame intact and never construct a fallback window.
-    on_event(app.handle(), &WindowEvent::Focused(false));
+    on_event(&window, &WindowEvent::Focused(false));
+    on_event(&window, &WindowEvent::Resized(PhysicalSize::new(1000, 700)));
     flush(app.handle()).await;
     assert_eq!(History::open(path.clone()).latest(), Some(maximized));
     assert_eq!(app.webview_windows().len(), 2);
@@ -245,4 +246,21 @@ fn chat_frame_uses_smaller_minimum_and_clamps_to_the_current_screen() {
     let plan = geometry::fit_for(Some(saved), &[small], [480, 360]).unwrap();
     assert!(plan.client[0] <= 455 && plan.client[1] <= 310);
     assert!(plan.position[0] >= 3000 && plan.position[1] >= 10);
+}
+
+#[test]
+fn only_geometry_events_can_request_a_native_placement_sample() {
+    assert!(changes_frame(&WindowEvent::Moved(PhysicalPosition::new(
+        -100, 25
+    ))));
+    assert!(changes_frame(&WindowEvent::Resized(PhysicalSize::new(
+        1200, 800
+    ))));
+    for event in [
+        WindowEvent::Focused(true),
+        WindowEvent::Focused(false),
+        WindowEvent::Destroyed,
+    ] {
+        assert!(!changes_frame(&event));
+    }
 }

@@ -2,7 +2,7 @@
 use std::path::Path;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, Runtime, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewWindow, WindowEvent};
 use uuid::Uuid;
 
 use super::{AppRuntime, Arc, Bridge, Owner, FAILED, UNAVAILABLE};
@@ -15,21 +15,23 @@ struct Notice {
     receipt: Uuid,
 }
 
-pub(super) fn capture<R: Runtime>(app: &AppHandle<R>, label: &str, closing: bool) {
-    let bridge = app.state::<Bridge>();
-    let last = bridge.frame(label);
-    let frame = app
-        .get_webview_window(label)
-        .and_then(|w| window_placement::capture(&w, last));
-    bridge.observe_frame(label, frame, closing);
+pub(super) fn capture<R: Runtime>(window: &WebviewWindow<R>) {
+    let bridge = window.app_handle().state::<Bridge>();
+    let label = window.label();
+    let frame = window_placement::capture(window, bridge.frame(label));
+    bridge.observe_frame(label, frame, false);
 }
 
-pub(super) fn on_event<R: Runtime>(app: &AppHandle<R>, label: &str, event: &WindowEvent) {
+pub(super) fn on_event<R: Runtime>(window: &WebviewWindow<R>, event: &WindowEvent) {
+    let app = window.app_handle();
+    let label = window.label();
     match event {
-        WindowEvent::CloseRequested { .. } => capture(app, label, true),
-        WindowEvent::Moved(_)
-        | WindowEvent::Resized(_)
-        | WindowEvent::ScaleFactorChanged { .. } => capture(app, label, false),
+        // Revoke pending sends immediately and retain the last observed
+        // valid placement. Never wait on a closing OS window for its size.
+        WindowEvent::CloseRequested { .. } => {
+            app.state::<Bridge>().observe_frame(label, None, true)
+        }
+        event if window_placement::changes_frame(event) => capture(window),
         WindowEvent::Destroyed => {
             let Some((owner, frame)) = app.state::<Bridge>().dismissed(label) else {
                 return;

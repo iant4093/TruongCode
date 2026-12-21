@@ -9,6 +9,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Interface layout', 'side tabs top tabs inbox navigation'],
     ['Sidebar', 'visible toggle navigation'],
     ['Close to tray', 'windows minimize hide background taskbar notification area'],
+    ['Snooze tabs', 'temporarily close return later wake tomorrow morning snoozed tabs'],
     ['Remember panels per chat', 'shared side panel right dock files review separate sessions tabs restore'],
     ['Follow-up behavior', 'composer steer queue follow up messages'],
     ['Submit question answers with', 'enter keyboard return shortcut'],

@@ -6,6 +6,7 @@ import type { ClosedTab } from './closedTabHistory';
 
 export interface ClosedSearch {
   open: readonly OpenTab[];
+  snoozed?: readonly OpenTab[];
   closed: readonly ClosedTab[];
   checking?: boolean;
   /** Verified, currently listed workspaces for rows outside Home. Never use
@@ -46,8 +47,9 @@ export function closedSearchRows(
     else visible.set(row.id, row);
   }
   const rows: ClosedHit[] = [];
-  const seen = new Set(scope.open.map((tab) => tab.id));
-  const listed = new Set(scope.open.map((tab) => tab.sessionId));
+  const occupied = [...scope.open, ...(scope.snoozed ?? [])];
+  const seen = new Set(occupied.map((tab) => tab.id));
+  const listed = new Set(occupied.map((tab) => tab.sessionId));
   function add(sessionId: string, tab?: ClosedTab, position?: number) {
     if (excluded.has(sessionId) || rows.length >= MAX_CLOSED_TABS) return;
     const session = visible.get(sessionId);

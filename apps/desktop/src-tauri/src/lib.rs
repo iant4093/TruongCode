@@ -327,12 +327,12 @@ fn create_main_window<R: tauri::Runtime>(
         })
         .build()?;
     window_placement::open(&window)?;
-    let handle = app.handle().clone();
+    let main = window.clone();
     window.on_window_event(move |event| {
-        window_placement::on_event(&handle, event);
+        window_placement::on_event(&main, event);
         if matches!(event, tauri::WindowEvent::Destroyed) {
-            chat_window::disconnect(&handle);
-            settings_window::disconnect(&handle);
+            chat_window::disconnect(main.app_handle());
+            settings_window::disconnect(main.app_handle());
         }
     });
     Ok(window)

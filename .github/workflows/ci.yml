@@ -266,39 +266,59 @@ jobs:
       - name: Launch and close the installed Windows desktop
         if: runner.os == 'Windows'
         shell: pwsh
-        timeout-minutes: 3
+        timeout-minutes: 5
         run: |
           $installed = Join-Path $env:RUNNER_TEMP 'TruongCode smoke/truongcode-desktop.exe'
           $profileRoot = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
           $env:TRUONGCODE_WORKSPACE = Join-Path $profileRoot 'Empty workspace'
-          $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $profileRoot 'webview'
           $env:XDG_CONFIG_HOME = Join-Path $profileRoot 'config'
           $env:XDG_STATE_HOME = Join-Path $profileRoot 'state'
           $env:XDG_DATA_HOME = Join-Path $profileRoot 'data'
           New-Item -ItemType Directory -Path $env:TRUONGCODE_WORKSPACE -Force | Out-Null
-          $desktop = Start-Process -FilePath $installed -WorkingDirectory $env:TRUONGCODE_WORKSPACE -PassThru
-          try {
-            $browser = $null
-            $deadline = [DateTime]::UtcNow.AddSeconds(75)
-            do {
-              Start-Sleep -Milliseconds 500
-              $desktop.Refresh()
-              if ($desktop.HasExited) { throw "Desktop exited during launch with $($desktop.ExitCode)" }
-              # A native startup error dialog can have the same title. Require the
-              # workbench's own WebView2 process as well as a responsive window.
-              if ($desktop.MainWindowHandle -ne [IntPtr]::Zero -and $desktop.Responding) {
-                $browser = Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($desktop.Id) AND Name = 'msedgewebview2.exe'"
-                if ($browser) { break }
+          # Close immediately when the native workbench first appears, then
+          # exercise shutdown after the same installation has initialized.
+          # Each launch must create its own WebView2 host and exit cleanly.
+          foreach ($phase in @('startup', 'reopen')) {
+            $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $profileRoot "webview-$phase"
+            $desktop = Start-Process -FilePath $installed -WorkingDirectory $env:TRUONGCODE_WORKSPACE -PassThru
+            try {
+              $browser = $null
+              $deadline = [DateTime]::UtcNow.AddSeconds(75)
+              do {
+                Start-Sleep -Milliseconds 500
+                $desktop.Refresh()
+                if ($desktop.HasExited) { throw "Desktop exited during launch with $($desktop.ExitCode)" }
+                # A native startup error dialog can have the same title. Require the
+                # workbench's own WebView2 process as well as a responsive window.
+                if ($desktop.MainWindowHandle -ne [IntPtr]::Zero -and $desktop.Responding) {
+                  $browser = Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($desktop.Id) AND Name = 'msedgewebview2.exe'"
+                  if ($browser) { break }
+                }
+              } while ([DateTime]::UtcNow -lt $deadline)
+              if (-not $browser) { throw 'The installed workbench did not open a WebView2 window' }
+              if ($phase -eq 'reopen') {
+                Start-Sleep -Seconds 3
+                $desktop.Refresh()
+                if ($desktop.HasExited -or -not $desktop.Responding) { throw 'Reopened desktop became unavailable' }
               }
-            } while ([DateTime]::UtcNow -lt $deadline)
-            if (-not $browser) { throw 'The installed workbench did not open a WebView2 window' }
-            if (-not $desktop.CloseMainWindow() -or -not $desktop.WaitForExit(30000)) {
-              throw 'The default window close did not shut down the installed desktop'
+              $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+              if (-not $desktop.CloseMainWindow()) { throw "Close request was refused during $phase" }
+              if (-not $desktop.WaitForExit(30000)) {
+                $desktop.Refresh()
+                $childCount = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($desktop.Id) AND Name = 'msedgewebview2.exe'").Count
+                throw "Desktop exit timed out during $phase (window $($desktop.MainWindowHandle), responsive $($desktop.Responding), WebView2 children $childCount)"
+              }
+              Write-Host "Windows $phase closed after $($stopwatch.ElapsedMilliseconds) ms"
+              if ($desktop.ExitCode -ne 0) { throw "Desktop exited with $($desktop.ExitCode)" }
+            } finally {
+              if (-not $desktop.HasExited) { $desktop.Kill($true) }
+              $desktop.Dispose()
             }
-            if ($desktop.ExitCode -ne 0) { throw "Desktop exited with $($desktop.ExitCode)" }
-          } finally {
-            if (-not $desktop.HasExited) { $desktop.Kill($true) }
-            $desktop.Dispose()
+          }
+          $position = Join-Path $env:LOCALAPPDATA 'com.iantruong.truongcode/main-window-v1.json'
+          $frame = Get-Content -Raw -LiteralPath $position | ConvertFrom-Json
+          if ($frame.client.Count -ne 2 -or $frame.client[0] -le 0 -or $frame.client[1] -le 0) {
+            throw 'The installed workbench did not persist a usable window size'
           }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

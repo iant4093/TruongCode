@@ -65,9 +65,6 @@ mod native {
             .on_window_event(|window, event| {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     let app = window.app_handle();
-                    if window.label() == "main" {
-                        crate::window_placement::remember(app);
-                    }
                     if super::keep_open(
                         window.label() == "main",
                         app.state::<Preference>().enabled.load(Ordering::Acquire),

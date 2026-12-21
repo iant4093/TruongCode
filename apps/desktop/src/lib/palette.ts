@@ -100,6 +100,7 @@ export type PaletteCommandId =
   | 'close-session-tab'
   | 'reopen-tab'
   | 'search-closed-tabs'
+  | 'snoozed-tabs'
   | 'zoom-in'
   | 'zoom-out'
   | 'zoom-reset'
@@ -161,6 +162,7 @@ export interface PaletteCommandInput {
   closeSessionBlocked?: string;
   hasOtherTabs?: boolean;
   canReopenTab?: boolean;
+  snoozedCount?: number;
   closedSearchShortcut?: string;
   canCycleAgent?: boolean;
   canToggleSidebar?: boolean;
@@ -617,6 +619,10 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     locked ?? input.closeSessionBlocked ?? (input.hasActiveTab ? undefined : 'No active tab'));
   add('reopen-tab', 'Reopen closed tab', 'Restore the last closed tab', ['tab.reopenClosed'], hints.reopenClosedTab,
     locked ?? (input.canReopenTab ? undefined : 'No closed tab'));
+  if (input.snoozedCount) {
+    add('snoozed-tabs', 'Snoozed tabs…', 'Return a tab now or cancel a scheduled return',
+      ['tab.snoozed', 'snooze', 'wake', 'return', 'later'], undefined, locked);
+  }
   add('search-closed-tabs', 'Search recently closed tabs…', 'Restore a tab or open a recent chat',
     ['tab.closedSearch', 'tab history'], input.closedSearchShortcut, locked);
   add('zoom-in', 'Zoom in', 'Enlarge the interface', ['view.zoomIn'], hints.zoomIn);

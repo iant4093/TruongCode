@@ -161,6 +161,8 @@ describe('UI preference defaults', () => {
       interfaceLayout: 'side',
       sidebarVisible: true,
       rememberChatPanels: false,
+      snoozeTabs: false,
+      snoozedTabs: [],
       closeToTray: false,
       openTabs: [],
       activeTabId: null,

@@ -117,7 +117,7 @@ fn open_with_history<R: Runtime>(
     if saved.is_none() {
         // Preserve the initial normal size if maximize is the user's
         // first action and there has never been a move or resize event.
-        remember(window.app_handle());
+        remember(window);
     }
     Ok(())
 }
@@ -162,28 +162,29 @@ pub(crate) fn capture<R: Runtime>(window: &WebviewWindow<R>, last: Option<Frame>
     )
 }
 
-pub(crate) fn remember<R: Runtime>(app: &AppHandle<R>) {
-    let (Some(history), Some(window)) = (
-        app.try_state::<Arc<History>>(),
-        app.get_webview_window("main"),
-    ) else {
+fn remember<R: Runtime>(window: &WebviewWindow<R>) {
+    let Some(history) = window.app_handle().try_state::<Arc<History>>() else {
         return;
     };
-    if let Some(frame) = capture(&window, history.latest()) {
+    if let Some(frame) = capture(window, history.latest()) {
         history.remember(frame);
     }
 }
 
-pub(crate) fn on_event<R: Runtime>(app: &AppHandle<R>, event: &WindowEvent) {
-    if matches!(
+/// Use the handle registered with the listener. Looking up a window by
+/// label also locks the WebView registry, which may be in the middle of
+/// dispatch or teardown. Close and focus-loss handlers must not make
+/// synchronous window queries. The last valid frame is flushed on exit.
+pub(crate) fn changes_frame(event: &WindowEvent) -> bool {
+    matches!(
         event,
-        WindowEvent::Resized(_)
-            | WindowEvent::Moved(_)
-            | WindowEvent::ScaleFactorChanged { .. }
-            | WindowEvent::Focused(false)
-            | WindowEvent::CloseRequested { .. }
-    ) {
-        remember(app);
+        WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
+    )
+}
+
+pub(crate) fn on_event<R: Runtime>(window: &WebviewWindow<R>, event: &WindowEvent) {
+    if changes_frame(event) {
+        remember(window);
     }
 }
 

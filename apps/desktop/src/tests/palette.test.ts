@@ -53,6 +53,13 @@ function session(overrides: Partial<HomeSession> = {}): HomeSession {
 }
 
 describe('paletteCommands', () => {
+  it('offers the snoozed tab manager only when a return is pending', () => {
+    const manager = (count: number) => paletteCommands(commandInput({ snoozedCount: count }))
+      .find((command) => command.id === 'snoozed-tabs');
+    expect(manager(0)).toBeUndefined();
+    expect(manager(2)?.label).toBe('Snoozed tabs…');
+  });
+
   it('lists only direct session close with its own shortcut, even during a turn', () => {
     const close = (input: Partial<PaletteCommandInput>) => paletteCommands(commandInput(input))
       .filter((command) => command.id.startsWith('close-'));

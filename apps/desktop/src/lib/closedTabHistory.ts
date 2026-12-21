@@ -22,6 +22,8 @@ interface Receipt {
   closedAt: number;
 }
 
+export type { Owner as ClosedOwner, Receipt as ClosedReceipt };
+
 /** The same-launch stack also accepts workers and portable tab identifiers.
  * Only owner-checked, canonical top-level views survive a relaunch. */
 export interface ClosedTab extends OpenTab {
@@ -48,7 +50,7 @@ interface Scope {
   sessionUi: { hidden: readonly string[]; archived: readonly string[] };
   emptySessionIds: readonly string[];
   pendingDelete: { hiddenIds: readonly string[] } | null;
-  preferences: { openTabs: readonly OpenTab[] };
+  preferences: { openTabs: readonly OpenTab[]; snoozedTabs?: readonly OpenTab[] };
   closedTabs: readonly ClosedTab[];
   closedMetadataReady: boolean;
   closedWorkspaceIds: ReadonlyMap<string, string | null>;
@@ -60,7 +62,7 @@ function fresh(at: number, now: number) {
 
 // Portable legacy tab IDs can be arbitrary strings. Never write them to
 // history or trust a restored view whose ID names a different session.
-function canonical(id: string, session: string) {
+export function canonicalTabId(id: string, session: string) {
   if (typeof session !== 'string' || !UUID.test(session) || session === '00000000-0000-0000-0000-000000000000' ||
       typeof id !== 'string') return false;
   const base = 'tab:' + session;
@@ -69,17 +71,17 @@ function canonical(id: string, session: string) {
   return Number.isInteger(n) && n >= 2 && n <= HARD_MAX_OPEN_TABS && id === base + '~' + n;
 }
 
-function validReceipt(row: unknown, now: number): row is Receipt {
+export function validClosedReceipt(row: unknown, now: number): row is Receipt {
   if (!row || typeof row !== 'object') return false;
   const { id, sessionId, workspaceId, createdAt, closedAt } = row as Receipt;
-  return canonical(id, sessionId) && typeof workspaceId === 'string' && DIGEST.test(workspaceId) &&
+  return canonicalTabId(id, sessionId) && typeof workspaceId === 'string' && DIGEST.test(workspaceId) &&
     fresh(closedAt, now) && Number.isSafeInteger(createdAt) && createdAt > 0 && createdAt <= closedAt;
 }
 
 function receipts(rows: unknown[], now: number): Receipt[] {
   const newest = new Map<string, Receipt>();
   for (const row of rows) {
-    if (!validReceipt(row, now)) continue;
+    if (!validClosedReceipt(row, now)) continue;
     const { id, sessionId, workspaceId, createdAt, closedAt } = row;
     if ((newest.get(id)?.closedAt ?? 0) > closedAt) continue;
     newest.delete(id);
@@ -152,7 +154,7 @@ export function missingClosedTabs(s: Scope, now = Date.now()) {
       !s.closedTabs.some((tab) => tab.restored)) return;
   const tabs = s.closedTabs.filter((tab) => {
     const saved = tab.restored;
-    return validReceipt(saved, now) && tab.id === saved.id && tab.sessionId === saved.sessionId &&
+    return validClosedReceipt(saved, now) && tab.id === saved.id && tab.sessionId === saved.sessionId &&
       tab.sessionId !== s.board.activeSessionId && !excluded(s, tab.sessionId) &&
       !s.preferences.openTabs.some((open) => open.id === tab.id) && ownerForView(s, tab) === undefined;
   });
@@ -164,6 +166,21 @@ export function missingClosedTabs(s: Scope, now = Date.now()) {
 
 type LookupRequest = NonNullable<ReturnType<typeof missingClosedTabs>>;
 
+/** A malformed batch cannot grant or retire a saved view. */
+export function parseClosedOwners(ids: readonly string[], rows: unknown) {
+  if (!Array.isArray(rows) || rows.length > ids.length) return null;
+  const found = new Map<string, Owner>();
+  for (const row of rows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row) || Object.keys(row).length !== 3 ||
+        !Object.hasOwn(row, 'id') || !Object.hasOwn(row, 'created_at') || !Object.hasOwn(row, 'workspace_path') ||
+        !ids.includes(row.id) || found.has(row.id) ||
+        !Number.isSafeInteger(row.created_at) || row.created_at <= 0 ||
+        !validAccessWorkspace(row.workspace_path)) return null;
+    found.set(row.id, { workspace: row.workspace_path, createdAt: row.created_at });
+  }
+  return found;
+}
+
 /** Check the response against the original batch and the exact still-closed
  * view objects. Ignore a superseded refresh, even on a round trip back to
  * the same workspace. A malformed reply grants no previously missing row. */
@@ -171,18 +188,9 @@ export function resolveClosedLookup(
   s: Scope, request: LookupRequest, rows: unknown, now = Date.now(),
 ): ClosedLookup | null {
   const fresh = missingClosedTabs(s, now);
-  if (!fresh || fresh.overview !== request.overview || !Array.isArray(rows) ||
-      rows.length > request.sessionIds.length) return null;
-  const found = new Map<string, Owner>();
-  for (const row of rows) {
-    if (!row || typeof row !== 'object' || Array.isArray(row) || Object.keys(row).length !== 3 ||
-        !Object.hasOwn(row, 'id') || !Object.hasOwn(row, 'created_at') || !Object.hasOwn(row, 'workspace_path') ||
-        !request.sessionIds.includes(row.id) || found.has(row.id) ||
-        !Number.isSafeInteger(row.created_at) || row.created_at <= 0 ||
-        !validAccessWorkspace(row.workspace_path)) return null;
-    if (!listed(fresh.overview, row.workspace_path)) return null;
-    found.set(row.id, { workspace: row.workspace_path, createdAt: row.created_at });
-  }
+  if (!fresh || fresh.overview !== request.overview) return null;
+  const found = parseClosedOwners(request.sessionIds, rows);
+  if (!found || [...found.values()].some((owner) => !listed(fresh.overview, owner.workspace))) return null;
   const owners = new Map(s.closedLookup?.overview === fresh.overview ? s.closedLookup.owners : []);
   for (const tab of request.tabs) {
     const owner = found.get(tab.sessionId);
@@ -234,7 +242,7 @@ export function closedWorkspacePaths(s: Scope) {
   }
   // Warm the small open set so a close immediately followed by quit can
   // write synchronously without a second digest round trip.
-  for (const tab of s.preferences.openTabs) {
+  for (const tab of [...s.preferences.openTabs, ...(s.preferences.snoozedTabs ?? [])]) {
     const owner = closedOwner(s, tab.sessionId);
     if (owner) paths.add(owner.workspace);
   }
@@ -248,7 +256,7 @@ function excluded(s: Scope, id: string) {
 
 function candidateOwner(s: Scope, tab: ClosedTab, now: number): Owner | undefined {
   const saved = tab.restored;
-  if (!s.closedMetadataReady || !validReceipt(saved, now) || saved.id !== tab.id || saved.sessionId !== tab.sessionId ||
+  if (!s.closedMetadataReady || !validClosedReceipt(saved, now) || saved.id !== tab.id || saved.sessionId !== tab.sessionId ||
       excluded(s, tab.sessionId) || s.preferences.openTabs.some((open) => open.id === tab.id)) return;
   const owner = ownerForView(s, tab);
   if (owner && saved.createdAt === owner.createdAt) return owner;
@@ -267,7 +275,8 @@ export function restoredOwner(s: Scope, tab: ClosedTab, now = Date.now()): Owner
 }
 
 export function availableClosedTabs(s: Scope, now = Date.now()) {
-  return s.closedTabs.filter((tab) => !tab.restored || restoredOwner(s, tab, now));
+  return s.closedTabs.filter((tab) => !s.preferences.snoozedTabs?.some((away) => away.id === tab.id) &&
+    (!tab.restored || restoredOwner(s, tab, now)));
 }
 
 export function matchesRestoredSnapshot(snapshot: WorkspaceSnapshot, id: string, owner: Owner) {
@@ -282,6 +291,7 @@ export function matchesRestoredSnapshot(snapshot: WorkspaceSnapshot, id: string,
 export function retainedClosedTabs(s: Scope, now = Date.now()) {
   return s.closedTabs.filter((tab) => {
     const saved = tab.restored;
+    if (s.preferences.snoozedTabs?.some((away) => away.id === tab.id)) return false;
     if (!saved || !s.closedMetadataReady) return true;
     if (!fresh(saved.closedAt, now) || s.sessionUi.hidden.includes(tab.sessionId) ||
         s.sessionUi.archived.includes(tab.sessionId) || s.emptySessionIds.includes(tab.sessionId) ||

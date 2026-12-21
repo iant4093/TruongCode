@@ -778,6 +778,12 @@ export function PreferencesPanel({
       <SectionTitle>Interface</SectionTitle>
       <LayoutOptions preferences={preferences} onChangePreferences={onChangePreferences}
         sidebarShortcut={sidebarShortcut}>
+        <Row title="Snooze tabs" description={preferences.snoozedTabs.length
+          ? 'Turning this off cancels all scheduled returns. Those tabs stay closed.'
+          : 'Right-click a chat tab to close it temporarily. Tabs return while this window is in focus, without switching chats.'}>
+          <ToggleSwitch label="Snooze tabs" checked={preferences.snoozeTabs} disabled={locked}
+            onChange={(snoozeTabs) => onChangePreferences({ snoozeTabs })} />
+        </Row>
         {trayAvailable() && (
           <Row
             title="Close to tray"

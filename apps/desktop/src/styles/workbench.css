@@ -27247,6 +27247,54 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   white-space: nowrap;
 }
 
+.tab-snooze-dialog {
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+}
+
+.tab-snooze-dialog strong {
+  display: block;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+
+.tab-snooze-dialog p { line-height: 1.5; }
+
+.tab-snooze-dialog .dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.snooze-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(156px, 100%), 1fr));
+  gap: 8px;
+}
+
+.snooze-list {
+  max-height: 44vh;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+}
+
+.snooze-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 10px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.snooze-list li > div { flex: 1 1 128px; min-width: 0; }
+.snooze-list li > div span,
+.tab-snooze-dialog [role="status"] { color: var(--text-muted); font-size: 12px; }
+
 .tab-section-dialog {
   max-height: calc(100vh - 32px);
   overflow: auto;

@@ -117,9 +117,8 @@ fn create<R: Runtime>(
         app.state::<Bridge>()
             .observe_frame(label, Some(frame), false);
     }
-    let app = app.clone();
-    let key = label.to_owned();
-    window.on_window_event(move |event| history::on_event(&app, &key, event));
+    let chat = window.clone();
+    window.on_window_event(move |event| history::on_event(&chat, event));
     Ok(window)
 }
 
@@ -211,7 +210,7 @@ async fn show<R: Runtime>(
         let _ = child.destroy();
         return Err(UNAVAILABLE.into());
     }
-    history::capture(app, &label, false);
+    history::capture(&child);
     Ok(Some(child))
 }
 
