@@ -3,6 +3,7 @@
 
 use super::preference_store::{self, StoreLock};
 use super::state::{AppState, Overlay, ToolStatus, TranscriptEntry};
+use super::theme::ColorMode;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
@@ -66,6 +67,7 @@ pub(super) struct TranscriptDisplay {
     pub terminal_title: bool,
     pub file_context: bool,
     pub paste_summary: bool,
+    pub colors: ColorMode,
     pub prompt_hints: bool,
     tab_strip: TabStrip,
     pub mouse_capture: bool,
@@ -90,6 +92,7 @@ impl Default for TranscriptDisplay {
             terminal_title: false,
             file_context: true,
             paste_summary: true,
+            colors: ColorMode::Auto,
             prompt_hints: true,
             tab_strip: TabStrip::default(),
             mouse_capture: true,
@@ -121,10 +124,11 @@ pub(super) enum Setting {
     Title,
     FileContext,
     PasteSummary,
+    Colors,
 }
 
 impl Setting {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -144,6 +148,7 @@ impl Setting {
         Self::Title,
         Self::FileContext,
         Self::PasteSummary,
+        Self::Colors,
     ];
 
     pub fn label(self) -> &'static str {
@@ -167,6 +172,7 @@ impl Setting {
             Self::Title => "Terminal title",
             Self::FileContext => "File context",
             Self::PasteSummary => "Paste summary",
+            Self::Colors => "Terminal colors",
         }
     }
 
@@ -194,6 +200,7 @@ impl Setting {
             Self::Title => "Show TruongCode and current activity in the terminal title. Chat names and paths stay private.",
             Self::FileContext => "Show file references and local editor selections. Ctrl+X A reviews saved lines. Ctrl+X H clears the selection.",
             Self::PasteSummary => "Fold large pastes while editing. Ctrl+X V reveals them. The prompt keeps the full text.",
+            Self::Colors => "Auto follows NO_COLOR. Launch flags --mono and --color override this setting.",
             Self::Leader => "Wait 250 to 10000 milliseconds for a shortcut after Ctrl+X.",
         }
     }
@@ -235,6 +242,14 @@ impl TranscriptDisplay {
                         value.clone_from(&current[key]);
                     }
                 }
+            }
+        }
+        // Auto is the old on-disk behavior. Omit it only after merging,
+        // so changing an unrelated setting cannot lose another terminal's
+        // explicit choice or reintroduce a color it just reset.
+        if next.get("colors").is_some_and(|value| value == "auto") {
+            if let Some(values) = next.as_object_mut() {
+                values.remove("colors");
             }
         }
         preference_store::replace(
@@ -309,6 +324,7 @@ impl TranscriptDisplay {
             Setting::Title => toggle(self.terminal_title),
             Setting::FileContext => toggle(self.file_context),
             Setting::PasteSummary => toggle(self.paste_summary),
+            Setting::Colors => self.colors.label(),
             Setting::Hints => toggle(self.prompt_hints),
             Setting::Tabs => match self.tab_strip {
                 TabStrip::Auto => "Auto",
@@ -369,6 +385,11 @@ impl TranscriptDisplay {
             Setting::Title => self.terminal_title = !self.terminal_title,
             Setting::FileContext => self.file_context = !self.file_context,
             Setting::PasteSummary => self.paste_summary = !self.paste_summary,
+            Setting::Colors => cycle(
+                &mut self.colors,
+                [ColorMode::Auto, ColorMode::Never, ColorMode::Always],
+                reverse,
+            ),
             Setting::Hints => self.prompt_hints = !self.prompt_hints,
             Setting::Tabs => cycle(
                 &mut self.tab_strip,

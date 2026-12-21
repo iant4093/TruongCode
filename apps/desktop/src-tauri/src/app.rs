@@ -91,7 +91,7 @@ use opencode_tui::tui::completions::{collect_commands, list_workspace_files, MAX
 use opencode_tui::tui::{redo_last_snapshot, undo_last_snapshot, UndoError};
 use tokio::sync::Mutex;
 
-mod chat_window;
+pub(crate) mod chat_window;
 mod draft_picks;
 mod reload;
 pub use draft_picks::DraftSelection;
@@ -169,6 +169,41 @@ pub struct EffortTarget {
 enum DisplayedPrompt {
     Fast(crate::dto::FastTarget),
     Paired(EffortTarget, AgentMode),
+}
+
+/// Non-displayed turns for which the submitter saw one exact destination.
+/// A chat window never carries an agent's cross-session permission.
+#[derive(Clone, Copy)]
+enum ExplicitPrompt<'a> {
+    Handoff(&'a session_control::Permit),
+    Window(&'a chat_window::WindowPermit),
+}
+
+impl ExplicitPrompt<'_> {
+    fn agent(self) -> String {
+        match self {
+            Self::Handoff(p) => p.agent(),
+            Self::Window(p) => p.agent(),
+        }
+    }
+    fn matches(
+        self,
+        state: &Inner,
+        runtime: &Runtime,
+        row: Option<&SessionRecord>,
+        text: &str,
+    ) -> bool {
+        match self {
+            Self::Handoff(p) => p.matches(state, runtime, row),
+            Self::Window(p) => p.matches(state, runtime, row, text),
+        }
+    }
+    fn matches_runner(self, agent: &str, mode: AgentMode, runner: &AgentRunner) -> bool {
+        match self {
+            Self::Handoff(p) => p.matches_runner(agent, mode, runner),
+            Self::Window(p) => p.matches_runner(agent, mode, runner),
+        }
+    }
 }
 
 pub(crate) const PAIRED_PROMPT_CHANGED: &str =
@@ -2153,13 +2188,20 @@ impl AppRuntime {
         attachments: Vec<AttachmentInput>,
         overrides: Option<CommandOverridesDto>,
         displayed: Option<DisplayedPrompt>,
-        handoff: Option<&session_control::Permit>,
+        explicit: Option<ExplicitPrompt<'_>>,
     ) -> Result<SendPromptResult, String> {
         let (fast, paired) = match displayed {
             Some(DisplayedPrompt::Fast(choice)) => (Some(choice), None),
             Some(DisplayedPrompt::Paired(owner, mode)) => (None, Some((owner, mode))),
             None => (None, None),
         };
+        if (matches!(explicit, Some(ExplicitPrompt::Window(_))) || paired.is_some())
+            && prompt.is_none_or(|text| !chat_window::external_text(text))
+        {
+            return Err(
+                "Enter a text prompt. Open provider or secret settings in the workbench.".into(),
+            );
+        }
         if fast.is_some() && (target.is_some() || prompt.is_none() || overrides.is_some()) {
             return Err("Fast mode requires a direct prompt in the displayed chat.".into());
         }
@@ -2248,15 +2290,17 @@ impl AppRuntime {
                 None => state.session.clone(),
             };
             if let Some((owner, mode)) = &paired {
-                if !owner.owns_paired_prompt(*mode, &state, &runtime) {
+                if !owner.owns_paired_prompt(*mode, &state, &runtime)
+                    || !runtime.can_forward_verbatim(prompt_text)
+                {
                     return Err(PAIRED_PROMPT_CHANGED.into());
                 }
             }
             // Covers displayed sends, explicit session queue drains, custom
             // commands, attachment-only prompts and shell auto-resume.
             require_primary(existing.as_ref())?;
-            if let Some(permit) = handoff {
-                if !permit.matches(&state, &runtime, existing.as_ref()) {
+            if let Some(permit) = explicit {
+                if !permit.matches(&state, &runtime, existing.as_ref(), prompt_text) {
                     return Err(session_control::CHANGED.into());
                 }
             }
@@ -2433,8 +2477,8 @@ impl AppRuntime {
                 // Preserve a reviewed custom agent until revalidation. Normal
                 // selection can clear stale definitions. A rejected handoff
                 // or paired prompt must leave the saved agent intact.
-                let session_agent = handoff
-                    .map(session_control::Permit::agent)
+                let session_agent = explicit
+                    .map(ExplicitPrompt::agent)
                     .or_else(|| paired.as_ref().map(|(owner, _)| owner.agent.clone()))
                     .unwrap_or_else(|| persisted_agent(&turn_runtime, &session));
                 let agent = agent_override
@@ -2762,8 +2806,8 @@ impl AppRuntime {
                 );
             }
         };
-        if let Some(permit) = handoff {
-            if !permit.matches(&state, &turn_runtime, Some(&session))
+        if let Some(permit) = explicit {
+            if !permit.matches(&state, &turn_runtime, Some(&session), prompt_text)
                 || !permit.matches_runner(&agent, turn_mode, &runner)
             {
                 state.sync_running_summary();
@@ -2774,6 +2818,7 @@ impl AppRuntime {
         }
         if let Some((owner, mode)) = &paired {
             if !owner.owns_paired_prompt(*mode, &state, &display_runtime)
+                || !turn_runtime.can_forward_verbatim(prompt_text)
                 || owner.session_id != (!created_new).then_some(session.id)
                 || session.parent_id.is_some()
                 || owner.workspace != turn_runtime.workspace_key
@@ -2872,7 +2917,16 @@ impl AppRuntime {
         }
         state.sync_running_summary();
         self.sink.refresh_session(session.id);
-        let receipt = handoff.map(|permit| (permit.source_id, session.clone(), turn_runtime));
+        let receipt = match explicit {
+            Some(ExplicitPrompt::Handoff(permit)) => Some(Some(permit.source_id)),
+            Some(ExplicitPrompt::Window(_)) => Some(None),
+            None => paired.as_ref().map(|_| None),
+        }
+        .map(|source| (source, session.clone(), turn_runtime));
+        let recorded = match explicit {
+            Some(ExplicitPrompt::Window(permit)) => Some(permit.acknowledgement()),
+            _ => None,
+        };
         let inner = Arc::clone(&self.inner);
         let turn_runner = Arc::clone(&runner);
         let turn_session_id = session.id;
@@ -2883,12 +2937,26 @@ impl AppRuntime {
                 (Some(prompt), Some((source, row, runtime))) => {
                     turn_runner
                         .run_turn_with_receipt(&prompt, &|message_id| {
-                            session_control::announce(
-                                &runtime,
-                                &row,
-                                source,
-                                Some((message_id, &prompt)),
-                            );
+                            if let Some(source) = source {
+                                session_control::announce(
+                                    &runtime,
+                                    &row,
+                                    source,
+                                    Some((message_id, &prompt)),
+                                );
+                            } else {
+                                if let Some(ack) = &recorded {
+                                    ack.recorded();
+                                }
+                                runtime.events.publish(
+                                    opencode_core::event::AgentEvent::ExternalPrompt {
+                                        session_id: row.id,
+                                        message_id,
+                                        workspace_path: row.workspace_path.clone(),
+                                        text: prompt.clone(),
+                                    },
+                                );
+                            }
                         })
                         .await
                 }

@@ -48,6 +48,11 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
         }
         press(&mut host, KeyCode::Right).await;
     }
+    assert!(matches!(
+        host.state.overlay,
+        Overlay::Transcript { selected: 18 }
+    ));
+    assert_eq!(Setting::ALL[18], Setting::PasteSummary);
     let preferences = host.state.view;
     assert!(preferences.keep_position);
     assert!(preferences.terminal_title && !preferences.file_context && !preferences.paste_summary);
@@ -64,8 +69,9 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 18 }
+        Overlay::Transcript { selected: 19 }
     ));
+    assert_eq!(Setting::ALL[19], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -131,6 +137,7 @@ async fn palette_finds_display_toggles_without_editing_or_sending_drafts() {
         Setting::Title,
         Setting::FileContext,
         Setting::PasteSummary,
+        Setting::Colors,
     ] {
         let before = host.state.view;
         host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;

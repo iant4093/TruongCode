@@ -32,6 +32,7 @@ import type {
   WorkspaceSnapshot,
 } from '../contract';
 import { rootSessionIdFor } from './accessMode';
+import { recentReceipts, validExternalPrompt, type ExternalPrompt, type PromptReceipts } from './sessionHandoff';
 import { afterCompaction, emptyContext, measureStep, restoreContext, type ContextHistory } from './contextUsage';
 import {
   addUsage,
@@ -111,6 +112,8 @@ export interface WorkbenchState {
   announcement: string;
   /** Turn currently receiving deltas (optimistic send or live events). */
   streamingTurnId: string | null;
+  /** Recent durable request identities for this workspace only. */
+  recentReceipts?: PromptReceipts;
   /** Monotonic id source for notices / live turns. */
   counter: number;
 }
@@ -860,6 +863,10 @@ export function stateFromSnapshot(
 
   return {
     workspacePath: snapshot.workspace_path,
+    recentReceipts: recentReceipts(
+      previous?.workspacePath === snapshot.workspace_path ? previous.recentReceipts : undefined,
+      snapshot.messages,
+    ),
     modelId: snapshot.model_id,
     contextHistory: restoreContext(snapshot.session?.id ?? null, snapshot.messages, snapshot.models, snapshot.context_policy),
     draftModelId: snapshot.session ? undefined : snapshot.base_model_id,
@@ -948,6 +955,7 @@ export function stateFromSessionDetail(
     ...state,
     activeSessionId: session.id,
     activeSession: session,
+    recentReceipts: recentReceipts(state.recentReceipts, detail.messages),
     draftModelId: undefined,
     sessions: upsertSession(state.sessions, session),
     mode: detail.mode,
@@ -1039,20 +1047,41 @@ function applySessionHandoff(state: WorkbenchState, event: Handoff, now: number)
   };
 }
 
+function applyExternalPrompt(
+  state: WorkbenchState, event: ExternalPrompt, now: number,
+): WorkbenchState {
+  const { session_id: id, message_id: message } = event;
+  if (!validExternalPrompt(state, event) || state.recentReceipts?.delivered.includes(message) ||
+      state.recentReceipts?.hydrated.includes(message) ||
+      runningSessionIdsOf(state).includes(id) ||
+      (state.activeSessionId === id && (state.busy || state.streamingTurnId !== null || state.cancelling)) ||
+      state.turns.some((turn) => turn.request?.id === message)) return state;
+
+  const admitted = { ...state, recentReceipts: recentReceipts(state.recentReceipts, message) };
+  if (state.activeSessionId !== id) return markSessionRunning(admitted, id);
+  return {
+    ...beginRequest(admitted, event.text, now, [], 'handoff', message),
+    announcement: 'Received a prompt from another window or device.',
+  };
+}
+
 /** Capture only the incoming turn. The receiver's saved history is loaded if
  * the user opens it. Never seed its transcript from the displayed chat. */
 export function hiddenHandoffBoard(
-  state: WorkbenchState, event: Handoff, now: number,
+  state: WorkbenchState, event: Handoff | ExternalPrompt, now: number,
 ): WorkbenchState | null {
-  if (event.prompt === null || state.activeSessionId === event.session_id) return null;
+  if ((event.type === 'session_handoff' && event.prompt === null) ||
+      state.activeSessionId === event.session_id) return null;
   const session = state.sessions.find((row) => row.id === event.session_id);
-  if (!session) return null;
+  if (!session || session.parent_id !== null) return null;
   const target = {
     ...initialState(), workspacePath: state.workspacePath, sessions: state.sessions,
     activeSessionId: session.id, activeSession: session,
     modelId: session.model_id, mode: session.mode, models: state.models,
   };
-  return applySessionHandoff(target, event, now);
+  const received = event.type === 'external_prompt'
+    ? applyExternalPrompt(target, event, now) : applySessionHandoff(target, event, now);
+  return received === target ? null : received;
 }
 
 function applySessionUpdated(
@@ -1327,6 +1356,8 @@ export function applyAgentEvent(
       return applySessionCreated(state, event);
     case 'session_handoff':
       return applySessionHandoff(state, event, now);
+    case 'external_prompt':
+      return applyExternalPrompt(state, event, now);
     case 'session_updated':
       return applySessionUpdated(state, event);
     case 'permission_requested':

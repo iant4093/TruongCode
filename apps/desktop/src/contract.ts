@@ -34,6 +34,10 @@ export interface ChatWindowSnapshot {
   busy: boolean;
   truncated: boolean;
   messages: ChatWindowMessage[];
+  /** One use, bound to the host's current window, chat and execution settings. */
+  send_token?: string | null;
+  /** Optional custom primary. Mode and model above are the effective route. */
+  agent?: string;
 }
 
 /** Only the workbench can open a window, and only for its displayed primary. */
@@ -62,6 +66,10 @@ export function subscribeChatWindow(receive: (signal: unknown) => void): Promise
 
 export function readChatWindow(): Promise<ChatWindowSnapshot> {
   return invoke('read_chat_window');
+}
+
+export function chatWindowPrompt(token: string, text: string): Promise<void> {
+  return invoke('chat_window_prompt', { token, text });
 }
 
 export function chatWindowControl(
@@ -1075,6 +1083,14 @@ export type AgentEvent =
       message_id?: string | null;
       /** Null for a newly created chat. A string is a saved user prompt. */
       prompt: string | null;
+    }
+  | {
+      /** A persisted human prompt from a paired device or independent chat window. */
+      type: 'external_prompt';
+      session_id: string;
+      message_id: string;
+      workspace_path: string;
+      text: string;
     }
   | {
       type: 'session_updated';

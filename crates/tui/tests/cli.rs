@@ -4440,3 +4440,32 @@ fn run_accepts_unquoted_words_and_reference_short_options() {
     assert_eq!(run.prompt.join(" "), "check --literal");
     assert_eq!(run.worktree.as_deref(), Some("fix-1"));
 }
+
+#[tokio::test]
+async fn forced_terminal_colors_never_reach_run_json_events() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let dir = env.data_home.join("opencode-rs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tui-view.json"), r#"{"colors":"always"}"#).unwrap();
+    let cassette = env.root.path().join("color.jsonl");
+    let body = std::fs::read_to_string(phase1_cassette()).unwrap();
+    std::fs::write(&cassette, format!("{}\n", body.lines().nth(3).unwrap())).unwrap();
+    let server = MockCassetteServer::start(cassette).await;
+    env.write_models(server.base_url());
+    let mut command = env.command(&["run", "--json", "hello"]);
+    command
+        .env("ANTHROPIC_API_KEY", TEST_API_KEY)
+        .env("NO_COLOR", "1");
+    let output = run_child(command, "headless color isolation", None).await;
+    assert_exit(&output, 0, "run --json");
+    let stdout = stdout_of(&output);
+    assert!(!stdout.contains('\u{1b}'));
+    let events = parse_events(&stdout);
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnFinished { .. })
+    ));
+    assert_eq!(server.request_count(), 1);
+    server.shutdown().await;
+}

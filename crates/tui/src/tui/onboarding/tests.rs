@@ -418,3 +418,26 @@ fn abandoned_or_concurrent_setup_cannot_publish_a_staged_default() {
         "# concurrent edit\n"
     );
 }
+
+#[test]
+fn monochrome_startup_retains_provider_focus_and_masked_entry() {
+    let lab = Lab::new();
+    let mut setup = lab.setup(true);
+    setup.launch.colors.choice = Some(crate::tui::theme::ColorMode::Never);
+    let mut terminal = Terminal::new(TestBackend::new(104, 38)).unwrap();
+    terminal.draw(|frame| setup.draw(frame)).unwrap();
+    let cells = terminal.backend().buffer().content();
+    assert!(cells
+        .iter()
+        .all(|cell| cell.bg == ratatui::style::Color::Reset
+            && cell.fg == ratatui::style::Color::Reset));
+    assert!(cells
+        .iter()
+        .any(|cell| cell.modifier.contains(ratatui::style::Modifier::BOLD)));
+    assert!(draw(&mut setup).contains("Enter Continue"));
+    assert_eq!(key(&mut setup, KeyCode::Enter), Step::Redraw);
+    setup.input(Event::Paste(KEY.to_owned()));
+    let shown = draw(&mut setup);
+    assert!(shown.contains("Enter Save and start"));
+    assert!(!shown.contains(KEY));
+}

@@ -31,6 +31,7 @@ impl Setting {
             Self::Title => "terminal window activity",
             Self::FileContext => "editor selection source references",
             Self::PasteSummary => "clipboard multiline folded text",
+            Self::Colors => "monochrome mono copper tide color colour no_color no-color contrast",
         }
     }
 
@@ -81,6 +82,7 @@ impl TranscriptDisplay {
             Setting::Title => self.terminal_title = initial.terminal_title,
             Setting::FileContext => self.file_context = initial.file_context,
             Setting::PasteSummary => self.paste_summary = initial.paste_summary,
+            Setting::Colors => self.colors = initial.colors,
         }
     }
 }

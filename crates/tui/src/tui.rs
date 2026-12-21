@@ -118,6 +118,7 @@ pub struct TuiOptions {
     pub(crate) mini_replay: Option<usize>,
     /// Opt-in terminal retention for a single Mini session.
     pub(crate) mini_scrollback: bool,
+    pub(crate) colors: theme::colors::LaunchColors,
     /// Root --auto is launch-local and is cleared when leaving this workspace.
     pub(crate) auto_approve: bool,
     /// Explicit config/auth roots (tests and embedders). `None` resolves them
@@ -137,6 +138,7 @@ impl TuiOptions {
             model: None,
             mini_replay: None,
             mini_scrollback: false,
+            colors: theme::colors::LaunchColors::detect(),
             auto_approve: false,
             paths: None,
             state_root: None,

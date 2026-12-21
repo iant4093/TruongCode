@@ -27192,7 +27192,7 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   font-size: 11px;
 }
 
-/* A session-bound text reader. No sidebar or composer in this window. */
+/* A session-bound chat window. The workbench owns approvals and settings. */
 .chat-window {
   position: relative;
   display: flex;
@@ -27302,6 +27302,48 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   padding: 24px clamp(18px, 5vw, 40px) 40px;
 }
 
+.chat-window-prompt {
+  flex: none;
+  width: 100%;
+  max-width: 830px;
+  margin: 0 auto;
+  padding: 4px clamp(16px, 5vw, 40px) 14px;
+}
+
+.chat-window-prompt .composer-input {
+  min-height: 55px;
+  max-height: min(144px, 22vh);
+}
+
+.chat-window-prompt-tools {
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+  align-items: center;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.chat-window-prompt-tools .button {
+  flex: none;
+  min-height: 28px;
+  padding: 5px 9px;
+}
+
+#chat-prompt-note { color: var(--text-secondary); font-size: 12px; }
+#chat-prompt-note:empty { display: none; }
+#chat-prompt-note[data-error="true"] { color: var(--danger-text); }
+
+@media (max-height: 460px) {
+  .chat-window-prompt { padding-bottom: 8px; }
+  .chat-window-prompt .composer-input {
+    min-height: 48px;
+    max-height: 48px;
+    padding: 3px 0;
+  }
+}
+
 .chat-window-message {
   min-width: 0;
   -webkit-user-select: text;
@@ -27372,6 +27414,5 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
 }
 
 @media (max-width: 580px) {
-  .chat-window-tools:has(.chat-window-latest) .chat-window-model { display: none; }
-  .chat-window-latest { margin-left: auto; }
+  .chat-window-latest span { display: none; }
 }

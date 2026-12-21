@@ -2,6 +2,7 @@ import {
   readChatWindow, subscribeChatWindow, type ChatWindowMessage, type ChatWindowSnapshot,
   type ChatWindowTarget, type HomeSession, type SessionDto,
 } from '../contract';
+import { isSetupCommand } from './secretCommands';
 import { validAccessWorkspace } from './workspaceAccess';
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -65,14 +66,34 @@ function short(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 512 && encoder.encode(value).byteLength <= 512;
 }
 
+function validAgentLabel(agent: unknown): agent is string {
+  return typeof agent === 'string' && !!agent && agent.length <= 64 && agent.trim() === agent &&
+    encoder.encode(agent).byteLength <= 64 && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(agent);
+}
+
+export function chatPromptError(text: string): string | undefined {
+  if (isSetupCommand(text)) return 'Manage secrets and providers in the workbench.';
+  if (/[\0\ud800-\udfff]/u.test(text)) return 'Remove invalid characters before sending.';
+  if (text.length > MAX_TEXT || encoder.encode(text).byteLength > MAX_TEXT) {
+    return 'Shorten this message to 64 KiB or less.';
+  }
+}
+
 export type ChatIdentity = Pick<ChatWindowSnapshot, 'session_id' | 'created_at'>;
 
 /** Check identity and byte bounds before rendering even a partial reply.
  * Rich message parts, uploads, tool data and unrecognized roles never enter
  * this view. The child remains pinned across retries. */
 export function validChatSnapshot(value: unknown, identity: ChatIdentity | null): value is ChatWindowSnapshot {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 8) return false;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const item = value as ChatWindowSnapshot;
+  const hasToken = Object.hasOwn(item, 'send_token');
+  const hasAgent = Object.hasOwn(item, 'agent');
+  if (Object.keys(item).length !== 8 + Number(hasToken) + Number(hasAgent) ||
+      (hasToken ? item.send_token !== null && (item.busy || !uuid(item.send_token)) : 'send_token' in item) ||
+      (hasAgent ? !validAgentLabel(item.agent) : 'agent' in item)) {
+    return false;
+  }
   if (!uuid(item.session_id) || !Number.isSafeInteger(item.created_at) || item.created_at <= 0 ||
       (identity && (identity.session_id !== item.session_id || identity.created_at !== item.created_at)) ||
       !short(item.title) || !short(item.model_id) || !['build', 'plan', 'explore'].includes(item.mode) ||
@@ -103,7 +124,8 @@ const READ_TIMEOUT = 12000;
  * after its last notification. Idle windows never poll. */
 export function watchChatWindow(
   identity: { current: ChatIdentity | null },
-  deliver: (snapshot: ChatWindowSnapshot | null) => void,
+  deliver: (snapshot: ChatWindowSnapshot | null, fresh: boolean) => void,
+  suspend: () => void,
 ) {
   let active = true;
   let reading = false;
@@ -123,11 +145,12 @@ export function watchChatWindow(
   function unavailable() {
     if (!active) return;
     stop();
-    deliver(null);
+    deliver(null, false);
   }
 
   function schedule() {
     if (!active) return;
+    suspend();
     dirty = true;
     if (reading || delayed !== undefined) return;
     window.clearTimeout(busy);
@@ -140,6 +163,7 @@ export function watchChatWindow(
   }
 
   async function read(initial: boolean) {
+    suspend();
     reading = true;
     dirty = false;
     window.clearTimeout(busy);
@@ -155,7 +179,7 @@ export function watchChatWindow(
       if (!validChatSnapshot(result, identity.current)) return unavailable();
       identity.current ??= { session_id: result.session_id, created_at: result.created_at };
       reading = false;
-      deliver(result);
+      deliver(result, !dirty);
       if (dirty) schedule();
       else if (result.busy) busy = window.setTimeout(refresh, BUSY_FALLBACK);
     } catch {
@@ -170,7 +194,7 @@ export function watchChatWindow(
     window.addEventListener('focus', refresh);
     void read(true);
   });
-  return stop;
+  return { stop, refresh };
 }
 
 export const FIND_LIMIT = 500;

@@ -751,6 +751,7 @@ import {
   type WorkbenchState,
 } from './lib/workbench';
 import { mergeHandoffTurns } from './lib/sessionControl';
+import { keepAdmittedTurns } from './lib/sessionHandoff';
 import {
   backgroundTurnNotice,
   isTransientSwitchError,
@@ -5122,7 +5123,8 @@ export function App() {
     }
     if (busy && runningSessionId !== sessionId) return board;
     hiddenRunningRef.current.delete(sessionId);
-    if (hidden.handoffOnly && !busy) return board;
+    if (hidden.handoffOnly && (!busy || board.activeSession?.id !== sessionId ||
+        board.activeSession.parent_id !== null)) return board;
     const merged = hidden.handoffOnly
       ? mergeHandoffTurns(messages, board.turns, hidden.board)
       : mergeLiveTurns(messages, board.turns, hidden.board);
@@ -5541,14 +5543,14 @@ export function App() {
 
   function handleAgentEvent(event: AgentEvent) {
     if (ref.current.phase !== 'ready') return;
-    if (event.type === 'session_handoff') {
+    if (event.type === 'session_handoff' || event.type === 'external_prompt') {
       flushPendingDeltas();
       const current = ref.current.board;
       const now = Date.now();
       const board = applyAgentEvent(current, event, now);
       if (board === current) return;
-      // A reviewed action targets an independent chat, even when it happens
-      // to land between our first send and its host reply.
+      // Neither an admitted external prompt nor a reviewed handoff is
+      // evidence of ownership of this window's in-flight first send.
       const first = firstSendRef.current;
       if (first && first.workspace === event.workspace_path) {
         (first.handoffs ??= new Set()).add(event.session_id);
@@ -5580,8 +5582,8 @@ export function App() {
       // burst for the matching send. Permissions always go straight to
       // the ownership checks below rather than waiting behind the stream.
       const first = firstSendRef.current;
-      if (first && !first.replaced &&
-          (event.type !== 'session_created' || event.workspace_path === first.workspace)) {
+      if (first && !first.replaced && !first.known.has(event.session_id) &&
+          !first.handoffs?.has(event.session_id) && (event.type !== 'session_created' || event.workspace_path === first.workspace)) {
         if (first.early.length < 128) first.early.push(event);
         else first.needsSync = true;
       }
@@ -6975,8 +6977,9 @@ export function App() {
       if (ref.current.pendingSessionId === sessionId) update((s) => ({ ...s, pendingSessionId: null }));
       return true;
     };
+    const beforeAdmission = handoffRevision.current;
     try {
-      const detail = fork
+      let detail = fork
         ? await loadForkRelative(sessionId, fork.fromSessionId, fork.workspace)
         : await loadSession(sessionId);
       if (releaseStaleLink()) return;
@@ -6989,6 +6992,22 @@ export function App() {
           (cur.board.activeSession?.fork_origin?.session_id !== sessionId && detail.session.fork_origin &&
             detail.session.fork_origin.session_id !== fork.fromSessionId))) {
         throw new Error('The returned chat does not match this fork.');
+      }
+      if (handoffRevision.current !== beforeAdmission && ref.current.board.workspacePath === cur.board.workspacePath) {
+        // Receipts may arrive during load_session for either the incoming or
+        // outgoing display. Flush before caching, and keep only live roots in
+        // this workspace. A completed turn has already left the running set.
+        flushPendingDeltas();
+        const current = ref.current.board;
+        const admitted = runningSessionIdsOf(current).filter((id) => {
+          if (id === current.activeSessionId) return current.streamingTurnId?.startsWith('handoff-');
+          const cached = hiddenRunningRef.current.get(id);
+          return cached?.handoffOnly && cached.workspacePath === current.workspacePath;
+        });
+        if (admitted.length) {
+          captureHiddenRunningView();
+          detail = keepAdmittedTurns(detail, admitted);
+        }
       }
       const nextDraft = draftForSession(detail.session.id);
       const nextBoard = mergeHiddenRunningView(

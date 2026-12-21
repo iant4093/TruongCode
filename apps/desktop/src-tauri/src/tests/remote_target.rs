@@ -21,6 +21,20 @@ async fn remote_target_first_and_followup_prompts_have_unambiguous_native_receip
     let (app, sink) = start_runtime(&fixture).await;
     let draft = app.begin_new_thread().await.unwrap();
     assert!(draft.session.is_none());
+    for blocked in [
+        "/secret PRIVATE=must-stay-local",
+        "  /Connect=must-stay-local",
+        "bad\0",
+        "please repeat desktop-test-key",
+    ] {
+        let reason = app
+            .send_paired_prompt(blocked.into(), target(&draft), draft.mode)
+            .await
+            .unwrap_err();
+        assert!(!reason.contains("must-stay-local"));
+    }
+    assert!(sink.events().is_empty());
+    assert_eq!(provider.request_count(), 0);
     let accepted = app
         .send_paired_prompt("first message".into(), target(&draft), draft.mode)
         .await
@@ -39,6 +53,7 @@ async fn remote_target_first_and_followup_prompts_have_unambiguous_native_receip
             .unwrap_err(),
         PAIRED_PROMPT_CHANGED
     );
+    let start = sink.events().len();
     let next = app
         .send_paired_prompt("second message".into(), target(&view), view.mode)
         .await
@@ -46,12 +61,68 @@ async fn remote_target_first_and_followup_prompts_have_unambiguous_native_receip
     assert_eq!(next.session_id, accepted.session_id);
     assert_eq!(next.created_workspace, None);
     wait_for_turn_requests(&provider, 2, EVENT_TIMEOUT).await;
+    wait_for_turn_finished_from(&sink, accepted.session_id, start, EVENT_TIMEOUT).await;
     wait_until_idle(&app, EVENT_TIMEOUT).await;
     let requests = non_title_requests(&provider);
     assert_eq!(requests.len(), 2);
     assert!(requests[0].contains("first message"));
     assert!(requests[1].contains("second message"));
     assert!(requests.iter().all(|body| !body.contains("stale draft")));
+    let events = sink.events();
+    let receipts: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            AgentEvent::ExternalPrompt {
+                session_id,
+                workspace_path,
+                message_id,
+                text,
+            } => {
+                assert_eq!(*session_id, accepted.session_id);
+                assert_eq!(workspace_path, &view.workspace_path);
+                Some((index, *message_id, text.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    let saved = opencode_storage::repository::SqliteRepository::open(import_file_path(&fixture))
+        .unwrap()
+        .load_messages(accepted.session_id)
+        .unwrap();
+    let users: Vec<_> = saved
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.id)
+        .collect();
+    let deltas: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, e)| {
+            matches!(e,AgentEvent::TextDelta{session_id,..} if *session_id==accepted.session_id)
+                .then_some(index)
+        })
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(users.len(), 2);
+    // Each text_turn fixture emits exactly two consecutive SSE deltas.
+    assert_eq!(deltas.len(), 4);
+    for (pair, answer) in deltas
+        .chunks_exact(2)
+        .zip(["first response", "second response"])
+    {
+        let mut text = String::new();
+        for index in pair {
+            let AgentEvent::TextDelta { delta, .. } = &events[*index] else {
+                unreachable!()
+            };
+            text.push_str(delta);
+        }
+        assert_eq!(text, answer);
+    }
+    assert_eq!((receipts[0].1, receipts[0].2), (users[0], "first message"));
+    assert_eq!((receipts[1].1, receipts[1].2), (users[1], "second message"));
+    assert!(receipts[0].0 < deltas[0] && deltas[1] < receipts[1].0 && receipts[1].0 < deltas[2]);
     app.shutdown().await;
     provider.shutdown().await;
 }

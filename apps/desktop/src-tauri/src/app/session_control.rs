@@ -226,7 +226,7 @@ fn primary(runtime: &Runtime, id: Uuid) -> Result<SessionRecord, ToolError> {
 }
 
 #[derive(PartialEq)]
-struct Route {
+pub(super) struct Route {
     agent: String,
     definition: Option<CustomAgentDefinition>,
     model: ModelSpec,
@@ -272,7 +272,7 @@ impl Route {
         })
     }
 
-    fn stored(runtime: &Runtime, row: &SessionRecord) -> Result<Self, ToolError> {
+    pub(super) fn stored(runtime: &Runtime, row: &SessionRecord) -> Result<Self, ToolError> {
         let agent = runtime
             .repository
             .get_session_agent(row.id)
@@ -284,6 +284,28 @@ impl Route {
         )?;
         route.effort = runtime.chat_effort(Some(row), &route.agent, &route.model);
         Ok(route)
+    }
+
+    pub(super) fn agent(&self) -> &str {
+        &self.agent
+    }
+    pub(super) fn model(&self) -> &str {
+        &self.model.id
+    }
+
+    pub(super) fn matches_runner(
+        &self,
+        row: &SessionRecord,
+        agent: &str,
+        mode: AgentMode,
+        runner: &AgentRunner,
+    ) -> bool {
+        agent == self.agent
+            && mode == row.mode
+            && runner.mode() == mode
+            && runner.config().model == self.model
+            && runner.config().reasoning_effort == self.effort
+            && runner.config().session_id == row.id
     }
 
     fn preview(&self, mode: AgentMode) -> String {
@@ -339,12 +361,8 @@ impl Permit {
         mode: AgentMode,
         runner: &AgentRunner,
     ) -> bool {
-        agent == self.route.agent
-            && mode == self.destination.mode
-            && runner.mode() == mode
-            && runner.config().model == self.route.model
-            && runner.config().reasoning_effort == self.route.effort
-            && runner.config().session_id == self.destination.id
+        self.route
+            .matches_runner(&self.destination, agent, mode, runner)
     }
     async fn deliver(self, app: Arc<AppRuntime>) -> Result<ToolOutput, ToolError> {
         let id = self.destination.id;
@@ -357,7 +375,7 @@ impl Permit {
                 vec![],
                 None,
                 None,
-                Some(&self),
+                Some(super::ExplicitPrompt::Handoff(&self)),
             )
             .await
         })

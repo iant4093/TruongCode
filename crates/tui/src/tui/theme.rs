@@ -8,6 +8,9 @@
 //! truecolor support still render the layout, only with approximated colors.
 //! Tests compare against the named fields so palette tweaks stay in one place.
 
+pub(super) mod colors;
+pub use colors::ColorMode;
+
 use ratatui::style::{Color, Modifier, Style};
 
 use opencode_core::mode::AgentMode;

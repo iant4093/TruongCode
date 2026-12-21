@@ -1417,6 +1417,7 @@ pub struct AppState {
     variant_request: Option<Box<VariantRequest>>,
     /// Display controls only, independent from model effort and tool execution.
     pub(super) view: super::display::TranscriptDisplay,
+    pub(super) colors: super::theme::colors::LaunchColors,
     pub(super) wheel: super::display::Wheel,
     /// Per-entry overrides belong to this replay only, never to settings.
     pub(super) folded_summaries: HashMap<usize, bool>,
@@ -1569,6 +1570,7 @@ impl AppState {
             favorites: Default::default(),
             model_menu: Default::default(),
             view: Default::default(),
+            colors: Default::default(),
             wheel: Default::default(),
             folded_summaries: HashMap::new(),
             commands: tui_builtin_commands(),

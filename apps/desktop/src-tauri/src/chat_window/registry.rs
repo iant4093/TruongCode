@@ -2,7 +2,7 @@
 //! notification cannot deliver content to a closed or replaced webview.
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
 use opencode_core::AgentEvent;
@@ -11,9 +11,15 @@ use tauri::ipc::Channel;
 use uuid::Uuid;
 
 use super::{Owner, UNAVAILABLE};
-use crate::window_placement::Frame;
+use crate::{app::chat_window::Review, window_placement::Frame};
 
 const LIMIT: usize = 10;
+
+pub(super) struct Reading {
+    pub(super) owner: Owner,
+    pub(super) live: Option<ChatWindowMessage>,
+    pub(super) lifetime: Weak<()>,
+}
 
 struct Entry {
     owner: Owner,
@@ -22,6 +28,9 @@ struct Entry {
     live: Option<ChatWindowMessage>,
     frame: Option<Frame>,
     closing: bool,
+    offer: Option<(Uuid, Review)>,
+    lifetime: Arc<()>,
+    sending: Weak<()>,
 }
 
 #[derive(Default)]
@@ -57,6 +66,9 @@ impl Bridge {
                 live: None,
                 frame: None,
                 closing: false,
+                lifetime: Arc::new(()),
+                offer: None,
+                sending: Weak::new(),
             },
         );
         Ok(label)
@@ -75,7 +87,11 @@ impl Bridge {
         if let Ok(mut all) = self.entries() {
             if let Some(entry) = all.get_mut(label) {
                 entry.frame = frame.or(entry.frame);
-                entry.closing |= closing;
+                if closing {
+                    entry.closing = true;
+                    entry.lifetime = Arc::new(());
+                    entry.offer = None;
+                }
             }
         }
     }
@@ -104,21 +120,82 @@ impl Bridge {
         &self,
         label: &str,
         updates: Option<Channel<()>>,
-    ) -> Result<(Owner, Option<ChatWindowMessage>), String> {
+    ) -> Result<Reading, String> {
         let mut entries = self.entries()?;
-        let entry = entries.get_mut(label).ok_or(UNAVAILABLE)?;
-        let old = updates.and_then(|channel| entry.updates.replace(channel));
+        let entry = entries
+            .get_mut(label)
+            .filter(|e| !e.closing)
+            .ok_or(UNAVAILABLE)?;
+        let old = updates.and_then(|channel| {
+            // A reloaded webview must not inherit a prior page's challenge.
+            entry.offer = None;
+            entry.lifetime = Arc::new(());
+            entry.updates.replace(channel)
+        });
         entry.notified = false;
-        let data = (entry.owner.clone(), entry.live.clone());
+        let data = Reading {
+            owner: entry.owner.clone(),
+            live: entry.live.clone(),
+            lifetime: Arc::downgrade(&entry.lifetime),
+        };
         drop(entries);
         drop(old);
         Ok(data)
+    }
+
+    /// The challenge is native and scoped to this exact window. Repeated
+    /// reads of the same view preserve it. No ID in the request selects a chat.
+    pub(super) fn offer(
+        &self,
+        label: &str,
+        lifetime: &Weak<()>,
+        review: Option<Review>,
+    ) -> Result<Option<Uuid>, String> {
+        let mut entries = self.entries()?;
+        let entry = entries
+            .get_mut(label)
+            .filter(|e| !e.closing && Weak::ptr_eq(lifetime, &Arc::downgrade(&e.lifetime)))
+            .ok_or(UNAVAILABLE)?;
+        let Some(review) = review.filter(|r| {
+            r.owns(&entry.owner) && entry.sending.upgrade().is_none() && !entry.notified
+        }) else {
+            entry.offer = None;
+            return Ok(None);
+        };
+        if let Some((token, existing)) = &entry.offer {
+            if *existing == review {
+                return Ok(Some(*token));
+            }
+        }
+        let token = Uuid::new_v4();
+        entry.offer = Some((token, review));
+        Ok(Some(token))
+    }
+
+    pub(super) fn reserve(
+        &self,
+        label: &str,
+        token: Uuid,
+    ) -> Result<(Review, Weak<()>, Arc<()>), String> {
+        let mut entries = self.entries()?;
+        let entry = entries
+            .get_mut(label)
+            .filter(|e| !e.closing && e.sending.upgrade().is_none())
+            .ok_or(UNAVAILABLE)?;
+        let (_, review) = entry
+            .offer
+            .take_if(|(current, review)| *current == token && review.owns(&entry.owner))
+            .ok_or(UNAVAILABLE)?;
+        let pending = Arc::new(());
+        entry.sending = Arc::downgrade(&pending);
+        Ok((review, Arc::downgrade(&entry.lifetime), pending))
     }
 
     pub(super) fn observe(&self, event: &AgentEvent) {
         let id = match event {
             AgentEvent::SessionUpdated { session_id, .. }
             | AgentEvent::SessionHandoff { session_id, .. }
+            | AgentEvent::ExternalPrompt { session_id, .. }
             | AgentEvent::TextDelta { session_id, .. }
             | AgentEvent::ToolCallStarted { session_id, .. }
             | AgentEvent::SteerInjected { session_id, .. }
@@ -141,6 +218,7 @@ impl Bridge {
         };
         let mut wake = Vec::new();
         for entry in entries.values_mut().filter(|e| e.owner.id == id) {
+            entry.offer = None;
             match event {
                 Some(AgentEvent::TextDelta {
                     message_id, delta, ..

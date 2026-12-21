@@ -8,7 +8,7 @@ import { setFieldValue } from '../lib/fieldEdit';
 import { saveAccessModes } from '../lib/accessMode';
 import { draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
 import { draftAt, loadWorkspaceDrafts } from '../lib/workspaceDrafts';
-import { assistantMessage, session, snapshot, textPart, userMessage, SESSION_ID_2 } from './fixtures';
+import { assistantMessage, session, snapshot, textPart, userMessage, SESSION_ID_2, MESSAGE_ID, MESSAGE_ID_2 } from './fixtures';
 
 const host = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -402,4 +402,191 @@ it('ignores a background completion snapshot pointing at a different active sess
   expect(input().value).toBe('My draft');
   expect(get('.turn-bubble-text')).toBeNull();
   expect(document.activeElement).toBe(input());
+});
+
+
+const external = {
+  type: 'external_prompt', session_id: receiver.id, workspace_path: '/work/demo',
+  message_id: MESSAGE_ID, text: '/review human request',
+} as const satisfies AgentEvent;
+
+const externalAdmission = () => ({
+  ...admitted(), messages: [userMessage(MESSAGE_ID, external.text, 1, receiver.id)],
+});
+
+it('renders a human receipt literally, preserves focus and selection, and ignores duplicates before and after sync', async () => {
+  await mount(snapshot({ session: receiver, sessions: [sender, receiver] }));
+  await draft('Local draft in progress');
+  const editor = input();
+  editor.setSelectionRange(3, 8, 'backward');
+  await emit(external, delta, external, { ...external, text: 'Never replace a received request' });
+  await frame();
+  expect(get('.turn-bubble-text').textContent).toBe(external.text);
+  expect(container.querySelectorAll('.turn-bubble-text')).toHaveLength(1);
+  expect(get('.md-streaming').textContent).toContain(delta.delta);
+  expect(input()).toBe(editor);
+  expect(document.activeElement).toBe(editor);
+  expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([3, 8, 'backward']);
+  displayed = { ...completed(), messages: [
+    ...externalAdmission().messages, assistantMessage(delta.message_id, [textPart('Reviewed')], 2, receiver.id),
+  ] };
+  await emit(finish);
+  await emit(external);
+  expect(get('.workbench-scroll').textContent).toContain('Reviewed');
+  expect(container.querySelectorAll('.turn-bubble-text')).toHaveLength(1);
+  expect(row().querySelector('.session-row-running')).toBeNull();
+  expect(document.activeElement).toBe(editor);
+  expect(editor.value).toBe('Local draft in progress');
+  expect(loadDrafts()[draftStorageKey(receiver.id)]).toBe(editor.value);
+  expect(calls('send_prompt')).toHaveLength(0);
+  expect(calls('load_session')).toHaveLength(0);
+});
+
+it('does not replace an already hydrated streamed message with a late external delivery', async () => {
+  await mount(externalAdmission());
+  await emit({ ...external, text: 'Stale duplicate' }, delta);
+  await frame();
+  expect(get('.turn-bubble-text').textContent).toBe(external.text);
+  expect(get('.md-streaming').textContent).toContain(delta.delta);
+  expect(container.querySelectorAll('.turn-bubble-text')).toHaveLength(1);
+  expect(get('.workbench-scroll').textContent).not.toContain('Stale duplicate');
+  expect(calls('send_prompt')).toHaveLength(0);
+});
+
+it('merges a hidden human reply only with its durable prompt, even with equal text and an older snapshot', async () => {
+  saveDrafts({ [draftStorageKey(receiver.id)]: 'Receiver notes' });
+  await mount(snapshot({ session: sender, sessions: [sender, receiver],
+    messages: [userMessage('private', 'Only in the main chat', 1, sender.id)] }));
+  await draft('Sender notes');
+  const editor = input();
+  await emit(external, delta, external, { ...external, message_id: MESSAGE_ID_2, text: 'Wrong live prompt' });
+  await frame();
+  expect(document.activeElement).toBe(editor);
+  expect(editor.value).toBe('Sender notes');
+  expect(row().querySelector('.session-row-running')).not.toBeNull();
+  for (const hidden of [external.text, delta.delta, 'Wrong live prompt']) {
+    expect(container.textContent).not.toContain(hidden);
+    expect(JSON.stringify(localStorage)).not.toContain(hidden);
+  }
+  const invoke = host.invoke.getMockImplementation()!;
+  host.invoke.mockImplementation(async (name: string, ...args: unknown[]) => {
+    if (name === 'load_session') return displayed = {
+      ...admitted(), messages: [
+        userMessage(MESSAGE_ID_2, external.text, 1, receiver.id),
+        assistantMessage('old', [textPart('First answer')], 2, receiver.id),
+      ],
+    };
+    return invoke(name, ...args);
+  });
+  await act(async () => row().click());
+  const timeline = get('.workbench-scroll');
+  expect(timeline.textContent).not.toContain('Only in the main chat');
+  expect(timeline.textContent).toContain('First answer');
+  expect(timeline.querySelectorAll('.turn-bubble-text')).toHaveLength(2);
+  expect(timeline.querySelector('.md-streaming')?.textContent).toContain(delta.delta);
+  expect(input().value).toBe('Receiver notes');
+  expect(loadDrafts()[draftStorageKey(sender.id)]).toBe('Sender notes');
+  expect(calls('send_prompt')).toHaveLength(0);
+});
+
+it('ignores a late hidden receipt while a local first-send reply is still outstanding', async () => {
+  await mount(snapshot({ session: null, sessions: [sender, receiver] }));
+  let reply!: (value: unknown) => void;
+  send.mockReturnValueOnce(new Promise((resolve) => { reply = resolve; }));
+  await draft('My first message');
+  await key('Enter');
+  await draft('Next local message');
+  await emit(external, delta, finish, external, delta);
+  await frame();
+  expect(calls('bootstrap')).toHaveLength(1);
+  expect(get('.turn-bubble-text').textContent).toBe('My first message');
+  expect(row().querySelector('.session-row-running')).toBeNull();
+  expect(row().querySelector('.session-row-unread-dot')).not.toBeNull();
+  displayed = snapshot({ session: own, sessions: [own, receiver, sender],
+    busy: true, running_session_id: own.id, running_session_ids: [own.id],
+    messages: [userMessage('mine', 'My first message', 1, own.id)] });
+  await act(async () => reply({ session_id: own.id, created_workspace: '/work/demo' }));
+  expect(input().value).toBe('Next local message');
+  expect(loadDrafts()[draftStorageKey(own.id)]).toBe('Next local message');
+  expect(loadDrafts()[draftStorageKey(receiver.id)]).toBeUndefined();
+  expect(container.textContent).not.toContain(external.text);
+  expect(get('.workbench-scroll').textContent).not.toContain(delta.delta);
+  expect(calls('send_prompt')).toHaveLength(1);
+});
+
+it('protects a new human stream from a snapshot taken before its admission', async () => {
+  const original = snapshot({ session: receiver, sessions: [receiver, sender],
+    running_session_id: sender.id, running_session_ids: [sender.id] });
+  await mount(original);
+  await draft('Unsubmitted');
+  const settle = holdNextSync();
+  await emit({ ...finish, session_id: sender.id });
+  await emit(external, delta);
+  displayed = externalAdmission();
+  await settle(snapshot({ session: sender, sessions: [sender, receiver] }));
+  await frame();
+  expect(input().value).toBe('Unsubmitted');
+  expect(get('.md-streaming').textContent).toContain(delta.delta);
+  expect(get('.turn-bubble-text').textContent).toBe(external.text);
+  expect(calls('send_prompt')).toHaveLength(0);
+});
+
+it('ignores malformed and unowned external events on a blank draft without changing the roster', async () => {
+  await mount(snapshot({ session: null, sessions: [sender, receiver] }));
+  await draft('Unsent');
+  await emit(
+    { ...external, workspace_path: '/other/project' }, { ...external, session_id: own.id },
+    { ...external, message_id: 'wrong' }, { ...external, text: 'not\0valid' },
+  );
+  expect(row().querySelector('.session-row-running')).toBeNull();
+  expect(container.textContent).not.toContain(external.text);
+  expect(get('.turn-bubble-text')).toBeNull();
+  expect(input().value).toBe('Unsent');
+  expect(document.activeElement).toBe(input());
+  expect(calls('send_prompt')).toHaveLength(0);
+  expect(calls('load_session')).toHaveLength(0);
+  expect(calls('bootstrap')).toHaveLength(1);
+});
+
+
+it('retains both admitted streams when an older idle session load completes after the receipts', async () => {
+  saveDrafts({ [draftStorageKey(receiver.id)]: 'Saved receiver draft' });
+  await mount(snapshot({ session: sender, sessions: [sender, receiver] }));
+  await draft('Keep sender draft');
+  const invoke = host.invoke.getMockImplementation()!;
+  let resolve!: (value: WorkspaceSnapshot) => void;
+  const loading = new Promise<WorkspaceSnapshot>((finish) => { resolve = finish; });
+  let firstLoad = true;
+  const outgoing = { ...external, session_id: sender.id, message_id: MESSAGE_ID_2, text: 'Outgoing window prompt' };
+  host.invoke.mockImplementation(async (name: string, ...args: unknown[]) => {
+    if (name !== 'load_session') return invoke(name, ...args);
+    if (firstLoad) {
+      firstLoad = false;
+      return loading;
+    }
+    return displayed = snapshot({ sessions: [sender, receiver], session: sender,
+      messages: [userMessage(outgoing.message_id, outgoing.text, 5, sender.id)],
+      busy: true, running_session_id: sender.id, running_session_ids: [sender.id, receiver.id] });
+  });
+  await act(async () => row().click());
+  expect(calls('load_session')).toHaveLength(1);
+  await emit(external, delta, outgoing, {
+    ...delta, session_id: sender.id, message_id: 'sender-answer', delta: 'Sender response',
+  });
+  await act(async () => resolve(displayed = snapshot({
+    sessions: [sender, receiver], session: receiver, busy: false, running_session_ids: [],
+  })));
+  await frame();
+  expect(input().value).toBe('Saved receiver draft');
+  expect(get('.turn-bubble-text').textContent).toBe(external.text);
+  expect(get('.md-streaming').textContent).toContain(delta.delta);
+  expect(get('.workbench-scroll').textContent).not.toContain('Sender response');
+  const senderRow = get('.session-row[data-session-id="' + sender.id + '"]');
+  expect(senderRow.querySelector('.session-row-running')).not.toBeNull();
+  await act(async () => senderRow.click());
+  expect(input().value).toBe('Keep sender draft');
+  expect(get('.turn-bubble-text').textContent).toBe(outgoing.text);
+  expect(get('.md-streaming').textContent).toContain('Sender response');
+  expect(get('.workbench-scroll').textContent).not.toContain(delta.delta);
+  expect(calls('send_prompt')).toHaveLength(0);
 });

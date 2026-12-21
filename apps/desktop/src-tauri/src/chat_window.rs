@@ -1,4 +1,4 @@
-//! Independent, session-bound readers. No plugin grants, transcript selectors,
+//! Independent, session-bound chat windows. No plugin grants, transcript selectors,
 //! global event subscriptions or arbitrary window label parameters are exposed.
 mod history;
 mod registry;
@@ -32,8 +32,12 @@ pub(crate) struct Snapshot {
     session_id: Uuid,
     created_at: i64,
     title: String,
-    model_id: String,
-    mode: AgentMode,
+    pub(crate) model_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send_token: Option<Uuid>,
+    pub(crate) mode: AgentMode,
     busy: bool,
     truncated: bool,
     messages: Vec<ChatWindowMessage>,
@@ -55,6 +59,8 @@ impl Snapshot {
             created_at: row.created_at,
             title: label(row.title),
             model_id: label(row.model_id),
+            agent: None,
+            send_token: None,
             mode: row.mode,
             busy,
             truncated: history.truncated,
@@ -66,7 +72,7 @@ impl Snapshot {
 pub(crate) fn child_command(command: &str) -> bool {
     matches!(
         command,
-        "read_chat_window" | "subscribe_chat_window" | "chat_window_control"
+        "read_chat_window" | "subscribe_chat_window" | "chat_window_control" | "chat_window_prompt"
     )
 }
 
@@ -215,11 +221,11 @@ async fn read<R: Runtime>(
     updates: Option<Channel<()>>,
 ) -> Result<Snapshot, String> {
     let bridge = window.state::<Bridge>();
-    let (owner, live) = bridge.read(window.label(), updates)?;
-    let snapshot = state.chat_window_snapshot(&owner, live).await?;
-    if !bridge.contains(window.label()) {
-        return Err(UNAVAILABLE.into());
-    }
+    let reading = bridge.read(window.label(), updates)?;
+    let (mut snapshot, review) = state
+        .chat_window_snapshot(&reading.owner, reading.live)
+        .await?;
+    snapshot.send_token = bridge.offer(window.label(), &reading.lifetime, review)?;
     Ok(snapshot)
 }
 
@@ -238,6 +244,41 @@ pub(crate) async fn read_chat_window<R: Runtime>(
     state: State<'_, Arc<AppRuntime>>,
 ) -> Result<Snapshot, String> {
     read(window, state, None).await
+}
+
+/// Accept exactly the two reviewed fields. Reject unknown routing,
+/// attachments and command arguments before taking a single-use offer.
+#[tauri::command]
+pub(crate) async fn chat_window_prompt<R: Runtime>(
+    window: WebviewWindow<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    let tauri::ipc::InvokeBody::Json(serde_json::Value::Object(fields)) = request.body() else {
+        return Err(UNAVAILABLE.into());
+    };
+    let Some(text) = fields.get("text").and_then(|v| v.as_str()) else {
+        return Err(UNAVAILABLE.into());
+    };
+    if fields.len() != 2 || text.len() > 64 * 1024 || !crate::app::chat_window::external_text(text)
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    let token = fields
+        .get("token")
+        .and_then(|v| v.as_str())
+        .and_then(|s| {
+            let parsed = Uuid::parse_str(s).ok()?;
+            (parsed.to_string() == s).then_some(parsed)
+        })
+        .ok_or(UNAVAILABLE)?;
+    let bridge = window.state::<Bridge>();
+    let (review, lifetime, lease) = bridge.reserve(window.label(), token)?;
+    let result = state
+        .send_window_prompt(review, lifetime, text.to_owned())
+        .await;
+    drop(lease);
+    result
 }
 
 #[derive(Deserialize)]

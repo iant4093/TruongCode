@@ -812,6 +812,11 @@ async fn post_prompt(
     if body.prompt.trim().is_empty() {
         return Err(ApiError::bad("Prompt cannot be empty."));
     }
+    if !crate::app::chat_window::external_text(&body.prompt) {
+        return Err(ApiError::bad(
+            "Enter a text prompt. Manage providers and secrets in the workbench.",
+        ));
+    }
     // A legacy page has no target. Capture the current chat once on receipt.
     // An incomplete or malformed supplied target must never use that fallback.
     let (owner, mode) = match (body.target, body.mode) {

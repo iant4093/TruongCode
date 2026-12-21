@@ -229,3 +229,50 @@ fn mini_scrollback_requires_explicit_opt_in_and_preserves_replay_flags() {
         help.contains("--scrollback") && help.contains("outlive") && help.contains("starting chat")
     );
 }
+
+#[test]
+fn color_flags_apply_only_to_interactive_launches() {
+    use opencode_tui::tui::theme::ColorMode;
+    for prefix in [
+        vec!["opencode-rs"],
+        vec!["opencode-rs", "tui"],
+        vec!["opencode-rs", "mini"],
+    ] {
+        for (flag, mono, color) in [
+            ("--mono", true, None),
+            ("--no-color", true, None),
+            ("--color", false, Some(ColorMode::Always)),
+            ("--color=always", false, Some(ColorMode::Always)),
+            ("--color=never", false, Some(ColorMode::Never)),
+            ("--color=auto", false, Some(ColorMode::Auto)),
+        ] {
+            let cli = Cli::try_parse_from(prefix.iter().copied().chain([flag, "."])).unwrap();
+            let options = match cli.command {
+                None => cli.interactive,
+                Some(Command::Tui(tui)) => tui,
+                Some(Command::Mini(mini)) => mini.interactive,
+                _ => panic!("expected interactive"),
+            };
+            assert_eq!(options.mono, mono);
+            assert_eq!(options.color, color);
+            assert_eq!(
+                options.directory,
+                Some(canonicalize_workspace(std::path::Path::new(".")).unwrap())
+            );
+        }
+        assert!(Cli::try_parse_from(prefix.iter().copied().chain(["--mono", "--color"])).is_err());
+        assert!(Cli::try_parse_from(prefix.iter().copied().chain(["--color=invalid"])).is_err());
+    }
+    let cli = Cli::try_parse_from(["opencode-rs", "run", "--json", "fixture"]).unwrap();
+    assert!(matches!(cli.command,Some(Command::Run(args)) if args.json));
+    for args in [
+        ["run", "--mono", "--json", "fixture"],
+        ["--mono", "run", "--json", "fixture"],
+        ["run", "--color=always", "--json", "fixture"],
+    ] {
+        assert!(
+            Cli::try_parse_from(["opencode-rs"].into_iter().chain(args)).is_err(),
+            "{args:?}"
+        );
+    }
+}

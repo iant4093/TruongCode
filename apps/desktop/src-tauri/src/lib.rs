@@ -366,6 +366,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             chat_window::subscribe_chat_window,
             chat_window::read_chat_window,
             chat_window::chat_window_control,
+            chat_window::chat_window_prompt,
             settings_window::open_settings_window,
             settings_window::sync_settings_window,
             settings_window::subscribe_settings_window,

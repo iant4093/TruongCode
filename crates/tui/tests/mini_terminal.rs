@@ -62,6 +62,18 @@ fn geometry(rows: u16, cols: u16) -> libc::winsize {
 
 impl Pty {
     fn launch(root: &Path, url: &str, args: &[&str]) -> Self {
+        let mut flags = vec!["mini", "--scrollback"];
+        flags.extend_from_slice(args);
+        Self::launch_mode(root, url, &flags, None, None)
+    }
+
+    fn launch_mode(
+        root: &Path,
+        url: &str,
+        args: &[&str],
+        no_color: Option<&str>,
+        saved: Option<&str>,
+    ) -> Self {
         let project = root.join("project");
         fs::create_dir(&project).unwrap();
         let project = canonicalize_workspace(&project).unwrap();
@@ -78,6 +90,14 @@ impl Pty {
             "[[providers]]\nid=\"anthropic\"\nkind=\"anthropic\"\nbase_url=\"{url}\"\napi_key_env=\"PTY_TEST_KEY\"\n[[models]]\nid=\"fixture\"\nprovider=\"anthropic\"\ncontext_window=200000\nmax_output=16384\ninput_cost_per_mtok=1.0\noutput_cost_per_mtok=2.0\n"
         )).unwrap();
         let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        if let Some(colors) = saved {
+            fs::create_dir_all(&paths.data_dir).unwrap();
+            fs::write(
+                paths.data_dir.join("tui-view.json"),
+                serde_json::json!({"colors":colors}).to_string(),
+            )
+            .unwrap();
+        }
         let session = db
             .create_session(
                 &NewSession::new(normalize_path(&project), "fixture").with_title("private_title"),
@@ -137,11 +157,14 @@ impl Pty {
             .env("XDG_STATE_HOME", root.join("state"))
             .env("OPENCODE_RS_MODELS", models)
             .env("PTY_TEST_KEY", KEY)
-            .args(["mini", "--scrollback", "-s", &session.id.to_string()])
             .args(args)
+            .args(["-s", &session.id.to_string()])
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave.try_clone().unwrap());
+        if let Some(no_color) = no_color {
+            cmd.env("NO_COLOR", no_color);
+        }
         // SAFETY: setsid is async-signal-safe. Detach from the invoking
         // terminal and pass only the new slave as standard I/O. Keeping the
         // PTY out of the child session avoids Darwin revoking it on exit,
@@ -226,7 +249,7 @@ impl Pty {
         assert_eq!(unsafe { libc::kill(pid, libc::SIGWINCH) }, 0);
     }
 
-    fn quit(&mut self) -> String {
+    fn shutdown(&mut self) {
         self.send(b"\x03\x03");
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
@@ -245,6 +268,10 @@ impl Pty {
         let text = String::from_utf8_lossy(&self.bytes);
         assert!(!text.contains("\x1b[6n"));
         assert!(!text.contains(KEY));
+    }
+
+    fn primary(bytes: &[u8]) -> String {
+        let text = String::from_utf8_lossy(bytes);
         let mut public = String::new();
         let mut tail = text.as_ref();
         while let Some((outside, inside)) = tail.split_once(ENTER) {
@@ -255,6 +282,12 @@ impl Pty {
                 .1;
         }
         public.push_str(tail);
+        public
+    }
+
+    fn quit(&mut self) -> String {
+        self.shutdown();
+        let public = Self::primary(&self.bytes);
         assert!(public.contains("\x1b[?2004l") && public.contains("\x1b[?25h"));
         assert!(public.rfind("\x1b[J") > public.rfind("again to quit"));
         assert!(!public.contains("\x1b[2J"));
@@ -335,4 +368,148 @@ async fn mini_pty_keeps_drafts_secret_entry_and_approval_details_on_the_alternat
     assert!(requests[0].json().to_string().contains("abc_private_input"));
     assert!(requests[1].body.contains("private tool payload"));
     server.shutdown().await;
+}
+
+// Check actual SGR commands. Resets, reverse, bold and underline are valid
+// in monochrome, including Crossterm's trailing 39/49/59 resets.
+fn has_ansi_colors(text: &str) -> bool {
+    text.split("\x1b[").skip(1).any(|sequence| {
+        let Some(end) = sequence.find(|c: char| !c.is_ascii_digit() && c != ';' && c != ':') else {
+            return false;
+        };
+        sequence[end..].starts_with('m')
+            && sequence[..end].split([';', ':']).any(|code| {
+                matches!(
+                    code.parse::<u16>(),
+                    Ok(30..=38 | 40..=48 | 58 | 90..=97 | 100..=107)
+                )
+            })
+    })
+}
+
+#[test]
+fn terminal_color_policy_applies_to_real_fullscreen_and_native_frames() {
+    let url = "http://127.0.0.1:1";
+    for (mut flags, env, saved, expected) in [
+        (vec!["tui"], Some("1"), None, false),
+        (vec!["tui", "--color"], Some("1"), Some("never"), true),
+        (vec!["--no-color"], None, Some("always"), false),
+        (vec!["mini"], None, Some("never"), false),
+        (vec!["mini", "--scrollback", "--mono"], None, None, false),
+        (vec!["mini", "--scrollback"], Some("1"), None, false),
+        (
+            vec!["mini", "--scrollback", "--color=auto"],
+            Some(""),
+            Some("never"),
+            true,
+        ),
+        (
+            vec!["mini", "--scrollback"],
+            Some("1"),
+            Some("always"),
+            true,
+        ),
+        (vec!["mini", "--scrollback"], None, None, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        if flags.contains(&"--scrollback") {
+            flags.extend(["--replay-limit", "1"]);
+        }
+        let mut term = Pty::launch_mode(root.path(), url, &flags, env, saved);
+        term.wait("RECENT_REPLY");
+        if flags.contains(&"--scrollback") {
+            term.wait("Scrollback on");
+            term.send(F12);
+            term.wait(ENTER);
+            term.wait("RECENT_REPLY");
+            term.send(F12);
+            term.wait("Scrollback on");
+            let public = term.quit();
+            assert_eq!(
+                has_ansi_colors(&public),
+                expected,
+                "{flags:?} {env:?} {saved:?}"
+            );
+            if !expected {
+                assert!(public.contains("\x1b[1m") && public.contains("\x1b[4m"));
+            }
+        } else {
+            term.shutdown();
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let prefs = paths.data_dir.join("tui-view.json");
+        if let Some(colors) = saved {
+            assert_eq!(
+                fs::read_to_string(prefs).unwrap(),
+                serde_json::json!({"colors":colors}).to_string()
+            );
+        } else {
+            assert!(!prefs.exists());
+        }
+        let output = String::from_utf8_lossy(&term.bytes);
+        let alternate = output
+            .split(ENTER)
+            .skip(1)
+            .map(|segment| segment.split_once(LEAVE).unwrap().0)
+            .collect::<String>();
+        assert!(alternate.contains("RECENT_REPLY"));
+        assert_eq!(
+            has_ansi_colors(&alternate),
+            expected,
+            "{flags:?} {env:?} {saved:?}"
+        );
+        if !expected {
+            assert!(
+                alternate.contains("\x1b[7m"),
+                "{flags:?} missing reverse emphasis"
+            );
+        }
+    }
+}
+
+#[test]
+fn settings_change_color_live_under_no_color_then_restore_auto() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch_mode(
+        root.path(),
+        "http://127.0.0.1:1",
+        &["mini", "--scrollback", "--replay-limit", "1"],
+        Some("yes"),
+        None,
+    );
+    term.wait("Scrollback on");
+    // F3 then End selects Terminal colors. Move backward from Auto.
+    term.send(b"\x1bOR\x1b[F");
+    term.wait("Terminal colors");
+    term.send(b"\x1b[D");
+    term.wait("Copper Tide");
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    let colored_end = term.mark;
+    assert!(has_ansi_colors(&String::from_utf8_lossy(
+        &term.bytes[..colored_end]
+    )));
+    term.send(b"\x1bOR\x1b[F");
+    term.wait("Terminal colors");
+    term.send(b"\x1b[C");
+    term.wait("Auto follows");
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    // Bound this assertion to the three reviewed frames. Both Ctrl+C
+    // presses independently repaint the action hint after the test.
+    let before_quit = Pty::primary(&term.bytes[..term.mark]);
+    let public = term.quit();
+    assert_eq!(public.matches("RECENT_REPLY").count(), 1);
+    let closing = public.strip_prefix(&before_quit).unwrap();
+    assert!(closing.contains("again to quit") && !has_ansi_colors(closing));
+    let frames = before_quit
+        .split("\x1b[J")
+        .filter(|frame| frame.contains("Scrollback on"))
+        .map(has_ansi_colors)
+        .collect::<Vec<_>>();
+    assert_eq!(frames, [false, true, false]);
 }

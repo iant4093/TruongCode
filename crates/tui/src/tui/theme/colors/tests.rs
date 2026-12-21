@@ -1,0 +1,209 @@
+use super::*;
+use crate::tui::{
+    render,
+    state::{NoticeKind, Overlay, TranscriptEntry},
+};
+use opencode_core::permission::{PermissionAction, PermissionRequest};
+use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
+use uuid::Uuid;
+
+fn draw(state: &mut AppState, interactive: bool) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(116, 33)).unwrap();
+    terminal
+        .draw(|frame| {
+            if interactive {
+                render::draw_interactive(frame, state)
+            } else {
+                render::draw(frame, state)
+            }
+        })
+        .unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn compare(state: &mut AppState, interactive: bool) -> (Buffer, Buffer) {
+    state.colors.choice = Some(ColorMode::Always);
+    let normal = draw(state, interactive);
+    state.colors.choice = Some(ColorMode::Never);
+    let mono = draw(state, interactive);
+    assert!(normal
+        .content()
+        .iter()
+        .any(|cell| cell.fg == Theme::default().accent));
+    for (before, after) in normal.content().iter().zip(mono.content()) {
+        assert_eq!(before.symbol(), after.symbol());
+        assert_eq!(after.fg, Color::Reset);
+        assert_eq!(after.bg, Color::Reset);
+        let mut expected = ratatui::buffer::Cell::default();
+        expected.set_style(Style::reset().add_modifier(after.modifier));
+        assert_eq!(after.style(), expected.style());
+    }
+    (normal, mono)
+}
+
+#[test]
+fn explicit_color_overrides_saved_modes_and_auto_observes_nonempty_no_color() {
+    use ColorMode::*;
+    for (input, expected) in [
+        (None, false),
+        (Some(""), false),
+        (Some("0"), true),
+        (Some("1"), true),
+    ] {
+        let mut colors = LaunchColors::from_env(input.map(OsStr::new));
+        assert_eq!(colors.monochrome(Auto), expected);
+        assert!(colors.monochrome(Never));
+        assert!(!colors.monochrome(Always));
+        colors.choice = Some(Auto);
+        assert_eq!(colors.monochrome(Never), expected);
+        colors.choice = Some(Always);
+        assert!(!colors.monochrome(Never));
+        colors.choice = Some(Never);
+        assert!(colors.monochrome(Always));
+    }
+}
+
+#[test]
+fn mono_frames_keep_code_text_focus_status_and_warning_cues() {
+    let mut state = AppState::new(".");
+    let theme = Theme::default();
+    state.composer.set_text("caret 文 ↔");
+    let cursor = state.composer.cursor();
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text: "```rust\nlet value = 42;\n```\n**untouched 文**".into(),
+    });
+    state.push_notice(NoticeKind::Error, "danger");
+    state.push_notice(NoticeKind::Warning, "check");
+    for interactive in [false, true] {
+        let (normal, mono) = compare(&mut state, interactive);
+        let text = mono
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(text.contains("let value = 42;") && text.contains("untouched 文"));
+        assert!(text.contains("danger") && text.contains("check"));
+        for (color, accent) in [
+            (theme.error, Modifier::UNDERLINED | Modifier::BOLD),
+            (theme.warning, Modifier::UNDERLINED | Modifier::BOLD),
+            (theme.border_focus, Modifier::BOLD),
+        ] {
+            let mut found = 0;
+            for (a, b) in normal
+                .content()
+                .iter()
+                .zip(mono.content())
+                .filter(|(a, _)| a.fg == color && !a.symbol().trim().is_empty())
+            {
+                assert!(b.modifier.contains(accent), "{a:?} -> {b:?}");
+                found += 1;
+            }
+            assert!(found > 0, "{color:?}");
+        }
+        assert!(mono
+            .content()
+            .iter()
+            .any(|cell| cell.modifier.contains(Modifier::REVERSED)));
+        assert_eq!(state.composer.cursor(), cursor);
+    }
+}
+
+#[test]
+fn mono_frames_keep_picker_selection_and_permission_controls_visible() {
+    let mut state = AppState::new(".");
+    state.overlay = Overlay::Transcript { selected: 0 };
+    let (normal, mono) = compare(&mut state, true);
+    let mut selected = 0;
+    for (_, b) in normal
+        .content()
+        .iter()
+        .zip(mono.content())
+        .filter(|(a, _)| a.bg == Theme::default().selection_bg)
+    {
+        assert!(b.modifier.contains(Modifier::REVERSED | Modifier::BOLD));
+        selected += 1;
+    }
+    assert!(selected > 6);
+    state.close_overlay();
+    let session_id = Uuid::new_v4();
+    state.session_id = Some(session_id);
+    state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id,
+        action: PermissionAction::Shell,
+        target: "cargo test".to_owned(),
+        description: None,
+    });
+    let (_, mono) = compare(&mut state, true);
+    let text = mono
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    for hint in [
+        "permission required",
+        "cargo test",
+        "allow once",
+        "Esc",
+        "deny",
+    ] {
+        assert!(text.contains(hint), "{hint}");
+    }
+    assert!(mono
+        .content()
+        .iter()
+        .any(|c| c.modifier.contains(Modifier::UNDERLINED)));
+    state
+        .pending_permission
+        .as_mut()
+        .unwrap()
+        .request
+        .session_id = Uuid::new_v4();
+    let (_, delegated) = compare(&mut state, true);
+    let text = delegated
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    for hint in [
+        "subagent permission",
+        "cargo test",
+        "allow once",
+        "deny",
+        "Esc",
+    ] {
+        assert!(text.contains(hint), "{hint}");
+    }
+}
+
+#[test]
+fn concurrent_terminal_edits_preserve_explicit_color_and_resets() {
+    use crate::tui::display::TranscriptDisplay;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let prefs = path.join("tui-view.json");
+    std::fs::write(&prefs, r#"{"mouse_capture":false}"#).unwrap();
+    let old = TranscriptDisplay::load(path);
+    assert!(!old.mouse_capture);
+    assert_eq!(old.colors, ColorMode::Auto);
+    let mut mono = old;
+    mono.colors = ColorMode::Never;
+    mono.save(path, Some(old)).unwrap();
+    let mut other = old;
+    other.animations = false;
+    other.save(path, Some(old)).unwrap();
+    let updated = TranscriptDisplay::load(path);
+    assert_eq!(updated.colors, ColorMode::Never);
+    assert!(!updated.animations && !updated.mouse_capture);
+    old.save(path, Some(mono)).unwrap();
+    let mut concurrent = updated;
+    concurrent.scrollbar = true;
+    concurrent.save(path, Some(updated)).unwrap();
+    let final_view = TranscriptDisplay::load(path);
+    assert!(final_view.scrollbar);
+    assert!(!final_view.mouse_capture && !final_view.animations);
+    assert_eq!(final_view.colors, ColorMode::Auto);
+    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&prefs).unwrap()).unwrap();
+    assert!(raw.get("colors").is_none());
+}

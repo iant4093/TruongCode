@@ -16,6 +16,17 @@ use super::{
 #[derive(Debug, Default, Clone, PartialEq, Eq, Args)]
 #[command(group(clap::ArgGroup::new("resume_source").args(["session", "resume"])))]
 pub struct InteractiveArgs {
+    /// Monochrome for this launch. Keep focus, selection and warning cues.
+    #[arg(
+        long,
+        visible_alias = "no-color",
+        alias = "monochrome",
+        conflicts_with = "color"
+    )]
+    pub mono: bool,
+    /// Override saved terminal colors. Auto follows NO_COLOR. Bare --color forces Copper Tide.
+    #[arg(long, value_enum, num_args=0..=1, require_equals=true, default_missing_value="always", value_name="WHEN")]
+    pub color: Option<tui::theme::ColorMode>,
     /// Existing project directory. Defaults to the current working directory.
     #[arg(value_parser = directory)]
     pub directory: Option<PathBuf>,
@@ -132,6 +143,11 @@ async fn launch_with_layout(
     let mut options = TuiOptions::new(root)
         .with_paths(paths.clone())
         .with_mode(mode);
+    options.colors.choice = if args.mono {
+        Some(tui::theme::ColorMode::Never)
+    } else {
+        args.color
+    };
     options.mini_replay = mini.map(|(limit, _)| limit);
     options.mini_scrollback = mini.is_some_and(|(_, scrollback)| scrollback);
     options.auto_approve = auto;
@@ -164,6 +180,7 @@ async fn launch_with_layout(
         (id, None)
     };
     let launch = tui::onboarding::Launch {
+        colors: options.colors,
         alternatives: existing.is_none()
             && args.model.is_none()
             && args.prompt.is_none()

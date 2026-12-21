@@ -447,6 +447,7 @@ impl Host {
             .with_workspace_files(files);
         state.file_menu.guarded = true;
         state.mini_replay = options.mini_replay;
+        state.colors = options.colors;
         state.auto_approve = runtime.permission_engine.mode()
             == opencode_core::permission::engine::PermissionMode::AutoApprove;
         state.view = super::display::TranscriptDisplay::load(&runtime.loaded.paths.data_dir);
@@ -667,6 +668,7 @@ impl Host {
         // enter_terminal enables capture on both Unix and Windows.
         let mut mouse_capture = true;
         let mut title_failed = false;
+        let mut colors = super::theme::colors::ColorOverride::default();
         // Keep this binding outside Host. Project switches replace the
         // host, but never inherit consent to retain another conversation.
         let mut mini = super::mini::Surface::new(
@@ -683,6 +685,7 @@ impl Host {
                 self.state.editor_context = None;
             }
             if dirty {
+                colors.apply(self.state.colors, self.state.view.colors);
                 self.sync_file_search();
                 if !title_failed && super::terminal::title::update(&self.state).is_err() {
                     title_failed = true;

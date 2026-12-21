@@ -829,6 +829,18 @@ async fn csrf_header_and_json_content_type_are_required_on_mutations() {
         app.backend.calls().is_empty(),
         "blocked CSRF attempts never reach runtime"
     );
+    // Protected setup shortcuts never enter the literal paired chat path.
+    for prompt in [
+        " /SECRET=fixture-value",
+        "/connect fixture-value",
+        "bad\0text",
+    ] {
+        let (status, body) =
+            post(&app.router, "/api/prompt", &token, json!({"prompt":prompt})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!body.to_string().contains("fixture-value"));
+    }
+    assert!(app.backend.calls().is_empty());
     // Correct headers succeed.
     let (status, body) = post(
         &app.router,

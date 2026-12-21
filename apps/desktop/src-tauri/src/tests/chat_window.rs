@@ -197,8 +197,18 @@ async fn detached_chat_notices_are_content_free_coalesced_and_limited_to_the_own
         .unwrap()
     };
     let receive = || rx.recv_timeout(EVENT_TIMEOUT).unwrap();
-    assert!(subscribe(23)["messages"].as_array().unwrap().is_empty());
-    subscribe(24);
+    let old = subscribe(23);
+    assert!(old["messages"].as_array().unwrap().is_empty());
+    let new = subscribe(24);
+    assert_ne!(new["send_token"], old["send_token"]);
+    assert!(invoke_ipc(
+        &child,
+        "chat_window_prompt",
+        json!({"token":old["send_token"],"text":"stale subscription"})
+    )
+    .is_err());
+    assert_eq!(read()["send_token"], new["send_token"]);
+    assert_eq!(provider.request_count(), 0);
     let msg = Uuid::new_v4();
     let delta = |owner, text: &str| {
         sink.emit(&AgentEvent::TextDelta {
@@ -336,6 +346,275 @@ async fn reopen_window_targets_only_the_reviewed_chat_without_switching_workspac
     chat_window::disconnect(app.handle());
     assert!(db.recent_chat_windows().unwrap().is_empty());
     assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn window_prompt_uses_a_single_bound_receipt_and_keeps_the_workbench_selection() {
+    let (turn, finish) = ScriptedTurn::gated(text_turn("answer from secondary"));
+    let provider = MockProvider::start(vec![turn]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let runtime = AppRuntime::start(
+        fixture.options(),
+        Arc::new(TauriEventSink::new(app.handle().clone())),
+    )
+    .await;
+    app.manage(runtime.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.listen(crate::AGENT_EVENT_NAME, move |event| {
+        if let Ok(AgentEvent::ExternalPrompt {
+            session_id,
+            message_id,
+            workspace_path,
+            text,
+        }) = serde_json::from_str(event.payload())
+        {
+            let _ = tx.send((session_id, message_id, workspace_path, text));
+        }
+    });
+    let db =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let here = workspace_key(&fixture.workspace);
+    let first = runtime.new_session().await.unwrap().session;
+    let open = |id, at| {
+        invoke_ipc(
+            &main,
+            "open_chat_window",
+            json!({"sessionId":id,"workspacePath":here,"createdAt":at}),
+        )
+        .unwrap()
+    };
+    open(first.id, first.created_at);
+    let child = app
+        .webview_windows()
+        .into_values()
+        .find(|w| chat_window::is_label(w.label()))
+        .unwrap();
+    let read = || invoke_ipc(&child, "read_chat_window", json!({})).unwrap();
+    let ticket = || Uuid::parse_str(read()["send_token"].as_str().unwrap()).unwrap();
+    let send = |token, text: &str| {
+        invoke_ipc(
+            &child,
+            "chat_window_prompt",
+            json!({"token":token,"text":text}),
+        )
+    };
+    let stale = ticket();
+    assert_eq!(ticket(), stale);
+    let second = runtime.new_session().await.unwrap().session;
+    open(second.id, second.created_at);
+    let other = app
+        .webview_windows()
+        .into_values()
+        .find(|w| chat_window::is_label(w.label()) && w.label() != child.label())
+        .unwrap();
+    let body = json!({"token":stale,"text":"wrong window"});
+    for window in [&main, &other] {
+        assert!(invoke_ipc(window, "chat_window_prompt", body.clone()).is_err());
+    }
+    db.append_message(&Message::text(first.id, Role::User, "original question", 2))
+        .unwrap();
+    assert!(send(stale, "stale").is_err());
+    assert_eq!(provider.request_count(), 0);
+    let current = ticket();
+    assert_ne!(current, stale);
+    assert!(send(stale, "stale again").is_err());
+    assert!(invoke_ipc(
+        &child,
+        "chat_window_prompt",
+        json!({"token":current,"sessionId":second.id,"text":"misdirected"})
+    )
+    .is_err());
+    for text in [
+        "",
+        "  \n\t",
+        "bad\0text",
+        "/connect Should-not-be-logged",
+        "  /SeCReT=x",
+        "\u{feff}/secret abc",
+        &"🦀".repeat(16 * 1024 + 1),
+    ] {
+        let error = send(current, text).unwrap_err();
+        assert_eq!(error, chat_window::UNAVAILABLE);
+    }
+    assert_eq!(ticket(), current);
+    assert_eq!(provider.request_count(), 0);
+    let prompt = "  /help literal question 🧪\nnext line  ";
+    send(current, prompt).unwrap();
+    let saved = db.load_messages(first.id).unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[1].role, Role::User);
+    assert_eq!(
+        saved[1].parts,
+        vec![opencode_core::MessagePart::text(prompt)]
+    );
+    assert_eq!(
+        rx.recv_timeout(EVENT_TIMEOUT).unwrap(),
+        (first.id, saved[1].id, here, prompt.to_owned())
+    );
+    wait_for_turn_requests(&provider, 1, EVENT_TIMEOUT).await;
+    let busy = read();
+    assert_eq!(busy["busy"], true);
+    assert!(busy["send_token"].is_null());
+    assert!(send(current, "duplicate-fixture-should-never-arrive").is_err());
+    let displayed = runtime.bootstrap().await.unwrap();
+    assert_eq!(displayed.session.unwrap().id, second.id);
+    assert!(displayed.messages.is_empty());
+    assert_eq!(displayed.running_session_ids, vec![first.id.to_string()]);
+    assert_eq!(provider.request_count(), 1);
+    finish.send(()).unwrap();
+    tokio::time::timeout(EVENT_TIMEOUT, async {
+        while !runtime.running_turns_debug().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(read().to_string().contains("answer from secondary"));
+    let latest = ticket();
+    assert_ne!(current, latest);
+    assert!(send(current, "duplicate-fixture-should-never-arrive").is_err());
+    assert!(db.load_messages(second.id).unwrap().is_empty());
+    assert!(rx.try_recv().is_err());
+    // The mock also receives a detached title call after a successful reply.
+    wait_for_requests(&provider, 2, EVENT_TIMEOUT).await;
+    assert_eq!(provider.request_count(), 2);
+    assert_eq!(title_requests(&provider).len(), 1);
+    let turns = non_title_requests(&provider);
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0].contains("literal question"));
+    assert!(!turns[0].contains("duplicate-fixture-should-never-arrive"));
+    chat_window::disconnect(app.handle());
+    assert!(send(latest, "closed").is_err());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_window_never_falls_back_to_new_models_sensitive_text_or_changed_directories() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let definition = |model| {
+        write_custom_agent(
+            &fixture,
+            "critic",
+            &format!("---\ndescription: Review\nmode: primary\nmodel: {model}\n---\nReview.\n"),
+        )
+    };
+    definition(CHEAP_MODEL);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let runtime = AppRuntime::start(
+        fixture.options(),
+        Arc::new(TauriEventSink::new(app.handle().clone())),
+    )
+    .await;
+    app.manage(runtime.clone());
+    let first = runtime.new_session().await.unwrap().session;
+    let here = workspace_key(&fixture.workspace);
+    assert_eq!(
+        runtime.set_agent("critic").await.unwrap().model_id,
+        CHEAP_MODEL
+    );
+    invoke_ipc(
+        &main,
+        "open_chat_window",
+        json!({"sessionId":first.id,"workspacePath":here,"createdAt":first.created_at}),
+    )
+    .unwrap();
+    let child = app
+        .webview_windows()
+        .into_values()
+        .find(|w| chat_window::is_label(w.label()))
+        .unwrap();
+    let read = || invoke_ipc(&child, "read_chat_window", json!({})).unwrap();
+    let ticket = || {
+        let view = read();
+        assert_eq!(view["agent"], "critic");
+        assert_eq!(view["model_id"], CHEAP_MODEL);
+        Uuid::parse_str(view["send_token"].as_str().unwrap()).unwrap()
+    };
+    let denied = |token, text: &str| {
+        assert_eq!(
+            invoke_ipc(
+                &child,
+                "chat_window_prompt",
+                json!({"token":token,"text":text})
+            )
+            .unwrap_err(),
+            chat_window::UNAVAILABLE
+        )
+    };
+    denied(ticket(), "please repeat desktop-test-key");
+    let old = ticket();
+    definition(TEST_MODEL);
+    denied(old, "stale agent definition");
+    let db =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    assert_eq!(
+        db.get_session_agent(first.id).unwrap().as_deref(),
+        Some("critic")
+    );
+    assert!(runtime.running_turns_debug().await.is_empty());
+    definition(CHEAP_MODEL);
+    let initial = ticket();
+    std::fs::create_dir(fixture.workspace.join("ui")).unwrap();
+    let change = {
+        let host = runtime.clone();
+        let project = here.clone();
+        tokio::spawn(async move {
+            host.change_session_directory(&first.id.to_string(), &project, Some("ui".into()))
+                .await
+        })
+    };
+    let request = wait_for_pending_permission(&runtime).await;
+    assert_eq!(request.session_id, first.id);
+    assert_eq!(request.action, PermissionAction::Read);
+    assert!(request.target.ends_with("/ui"));
+    assert_eq!(
+        invoke_ipc(
+            &child,
+            "reply_permission",
+            json!({"requestId":request.id,"decision":"allow"})
+        )
+        .unwrap_err(),
+        "This command is unavailable from this window."
+    );
+    assert_eq!(runtime.pending_permissions().await.len(), 1);
+    assert!(runtime
+        .reply_permission(&request.id.to_string(), PermissionDecision::Allow)
+        .await
+        .unwrap());
+    change.await.unwrap().unwrap();
+    assert_eq!(
+        db.session_directory(first.id, &here).unwrap().as_deref(),
+        Some("ui")
+    );
+    denied(initial, "wrong working directory");
+    let current = ticket();
+    runtime
+        .set_session_archived(&first.id.to_string(), true)
+        .await
+        .unwrap();
+    runtime
+        .set_session_archived(&first.id.to_string(), false)
+        .await
+        .unwrap();
+    denied(current, "archived and restored");
+    assert!(db.load_messages(first.id).unwrap().is_empty());
+    assert_eq!(provider.request_count(), 0);
+    chat_window::disconnect(app.handle());
     runtime.shutdown().await;
     provider.shutdown().await;
 }

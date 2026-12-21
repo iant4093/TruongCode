@@ -30,6 +30,7 @@ const AUTH: &str = "Cannot save this key. Check the local auth store and try aga
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Launch {
+    pub colors: super::theme::colors::LaunchColors,
     pub alternatives: bool,
     pub prompt: bool,
     pub automatic: bool,
@@ -64,6 +65,7 @@ impl Destination {
 }
 
 struct Setup {
+    saved_color: super::theme::ColorMode,
     destination: Destination,
     launch: Launch,
     form: Form,
@@ -138,6 +140,7 @@ impl Setup {
             destination,
             default,
             launch,
+            saved_color: super::display::TranscriptDisplay::load(&loaded.paths.data_dir).colors,
             form: Form::new(
                 Uuid::nil(),
                 loaded.paths.workspace_root.clone(),
@@ -182,6 +185,7 @@ impl Setup {
                     .map(|target| (target.path(), target.enabled)),
             },
         );
+        super::theme::colors::finish(frame, self.launch.colors.monochrome(self.saved_color));
     }
 
     fn input(&mut self, event: Event) -> Step {
@@ -319,6 +323,8 @@ pub(crate) async fn prepare(
     }
     let mut setup = Setup::new(loaded, model.as_deref(), launch).map_err(message)?;
     let (guard, mut terminal) = enter_terminal()?;
+    let mut colors = super::theme::colors::ColorOverride::default();
+    colors.apply(setup.launch.colors, setup.saved_color);
     let mut input = EventStream::new();
     loop {
         terminal.draw(|frame| setup.draw(frame))?;

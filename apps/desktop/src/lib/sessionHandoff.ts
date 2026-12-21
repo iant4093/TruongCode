@@ -1,0 +1,79 @@
+import type { AgentEvent, MessageDto, SessionDetail } from '../contract';
+import type { WorkbenchState } from './workbench';
+import { normalizeSessionId } from './sessionMentions';
+import { validAccessWorkspace } from './workspaceAccess';
+
+export type ExternalPrompt = Extract<AgentEvent, { type: 'external_prompt' }>;
+// The independent chat window imposes a smaller bound. Paired prompts
+// can use the host's full JSON request allowance.
+const MAX_BYTES = 2 * 1024 * 1024;
+const RECENT_IDS = 256;
+const encoder = new TextEncoder();
+
+function canonicalId(id: string): boolean {
+  return typeof id === 'string' && id.length === 36 && normalizeSessionId(id) === id &&
+    id !== '00000000-0000-0000-0000-000000000000';
+}
+
+/** This event has no authority to create a chat, change workspace, infer a
+ * parent or authorize a navigation. The visible workbench owns the roster. */
+export function validExternalPrompt(board: WorkbenchState, event: ExternalPrompt): boolean {
+  const { session_id: id, message_id: message, text } = event;
+  if (event.workspace_path !== board.workspacePath || !validAccessWorkspace(board.workspacePath) ||
+      !canonicalId(id) || !canonicalId(message) || id === message ||
+      typeof text !== 'string' || text.length > MAX_BYTES || !text.trim() ||
+      /[\u0000\ud800-\udfff]/u.test(text) || encoder.encode(text).length > MAX_BYTES) return false;
+  const active = board.activeSession;
+  if ((board.activeSessionId === id) !== (active?.id === id)) return false;
+  let known = active?.id === id;
+  if (known && active?.parent_id !== null) return false;
+  for (const row of board.sessions) {
+    if (row.id !== id) continue;
+    if (row.parent_id !== null) return false;
+    known = true;
+  }
+  return known;
+}
+
+/** A long transcript refresh must not evict recent hidden admissions.
+ * Keep only bounded message identities, never text or message objects. */
+export interface PromptReceipts {
+  delivered: readonly string[];
+  hydrated: readonly string[];
+}
+
+export function recentReceipts(
+  previous: PromptReceipts | undefined, messages: readonly MessageDto[] | string,
+): PromptReceipts | undefined {
+  if (typeof messages === 'string') {
+    return {
+      delivered: [...(previous?.delivered ?? []).slice(1 - RECENT_IDS), messages],
+      hydrated: previous?.hydrated ?? [],
+    };
+  }
+  const ids = new Set(previous?.hydrated);
+  for (let i = Math.max(0, messages.length - RECENT_IDS); i < messages.length; i++) {
+    const message = messages[i];
+    if (message.role === 'user' && canonicalId(message.id)) ids.add(message.id);
+  }
+  if (ids.size === (previous?.hydrated.length ?? 0)) return previous;
+  return { delivered: previous?.delivered ?? [], hydrated: Array.from(ids).slice(-RECENT_IDS) };
+}
+
+/** A load started before admission can report an idle detail while the
+ * receiving session already has a live reply. Preserve concurrent roots,
+ * including the sender if the user is switching away from a live turn. */
+export function keepAdmittedTurns(detail: SessionDetail, admitted: readonly string[]): SessionDetail {
+  const ids = new Set(detail.running_session_ids ??
+    (detail.running_session_id ? [detail.running_session_id] : []));
+  const target = detail.session.id;
+  for (const id of admitted) {
+    if (id !== target || detail.session.parent_id === null) ids.add(id);
+  }
+  const busy = detail.busy === true || (detail.session.parent_id === null && admitted.includes(target));
+  if (busy) ids.add(target);
+  return {
+    ...detail, busy, running_session_ids: [...ids],
+    running_session_id: busy ? target : detail.running_session_id ?? ids.values().next().value ?? null,
+  };
+}

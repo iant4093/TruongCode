@@ -1,7 +1,10 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, ArrowUpRight, MessagesSquare, Search, X } from 'lucide-react';
-import { chatWindowControl, type ChatWindowMessage, type ChatWindowSnapshot } from '../contract';
-import { chatMatches, QUERY_LIMIT, watchChatWindow, type ChatIdentity, type ChatMatch } from '../lib/chatWindow';
+import { chatWindowControl, chatWindowPrompt, type ChatWindowMessage, type ChatWindowSnapshot } from '../contract';
+import {
+  chatMatches, chatPromptError, QUERY_LIMIT, watchChatWindow, type ChatIdentity, type ChatMatch,
+} from '../lib/chatWindow';
+import { setupCommand } from '../lib/secretCommands';
 import { CaptionButtons, isWindowsPlatform } from './WindowControls';
 
 type Control = Parameters<typeof chatWindowControl>[0];
@@ -102,6 +105,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
   const match = matches[index];
   const model = metadata(data.model_id);
   const mode = data.mode === 'plan' ? 'Plan' : data.mode === 'explore' ? 'Explore' : 'Build';
+  const route = [data.agent, model, mode].filter(Boolean).join(' · ');
 
   function scrollToLatest() {
     const target = log.current;
@@ -153,7 +157,12 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
 
   useEffect(() => {
     window.addEventListener('resize', scrollToLatest);
-    return () => window.removeEventListener('resize', scrollToLatest);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scrollToLatest);
+    if (log.current) observer?.observe(log.current);
+    return () => {
+      window.removeEventListener('resize', scrollToLatest);
+      observer?.disconnect();
+    };
   }, []);
 
   useEffect(() => {
@@ -182,16 +191,19 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
     <>
       <div className="chat-window-tools">
         <span className="chat-window-status" role="status" data-working={data.busy}>
-          {data.busy ? 'Working' : 'Read only'}
+          {data.busy ? 'Working' : data.send_token ? 'Ready' : 'Read only'}
         </span>
-        <span className="chat-window-model"><bdi>{model}</bdi> · {mode}</span>
+        <span className="chat-window-model" title={route}>
+          {data.agent && <><bdi>{data.agent}</bdi> · </>}<bdi>{model}</bdi> · {mode}
+        </span>
         {earlier && (
-          <button type="button" className="button chat-window-latest" onClick={() => {
+          <button type="button" className="button chat-window-latest"
+            aria-label="Jump to latest" title="Jump to latest" onClick={() => {
             closeSearch();
             follow.current = true;
             scrollToLatest();
           }}>
-            <ArrowDown size={14} aria-hidden /> Jump to latest
+            <ArrowDown size={14} aria-hidden /><span>Jump to latest</span>
           </button>
         )}
         <button type="button" className="find-button" onClick={beginSearch} title="Find in chat"
@@ -248,6 +260,105 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
   );
 }
 
+/** Keep a single textarea mounted through streaming, failed reads and
+ * reconnection. No workbench draft, history, attachment or command services. */
+function ChatPrompt({ data, refreshing, send }: {
+  data: ChatWindowSnapshot | null | undefined;
+  refreshing: boolean;
+  send: (token: string, text: string) => Promise<boolean>;
+}) {
+  const field = useRef<HTMLTextAreaElement>(null);
+  const composing = useRef(false);
+  const submitting = useRef(false);
+  const pressed = useRef<string | null>(null);
+  const [draft, setDraft] = useState('');
+  const [draftToken, setDraftToken] = useState<string>();
+  const [sending, setSending] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const token = data?.send_token;
+  const issue = useMemo(() => chatPromptError(draft), [draft]);
+  useLayoutEffect(() => {
+    const input = field.current;
+    if (!input) return;
+    const grow = () => {
+      input.style.height = 'auto';
+      input.style.height = input.scrollHeight + 'px';
+    };
+    grow();
+    window.addEventListener('resize', grow);
+    return () => window.removeEventListener('resize', grow);
+  }, [draft, !!token]);
+
+  if (!token && !draft && !sending) return null;
+  const disabled = !token || refreshing || sending || !!issue || !draft.trim();
+
+  async function submit() {
+    if (disabled || !token || composing.current || submitting.current || field.current?.value !== draft) return;
+    submitting.current = true;
+    setSending(true);
+    setFailed(false);
+    if (await send(token, draft)) {
+      setDraft('');
+      setDraftToken(undefined);
+    } else {
+      setFailed(true);
+    }
+    submitting.current = false;
+    setSending(false);
+  }
+
+  let note = '';
+  if (issue) note = issue;
+  else if (sending) note = 'Sending…';
+  else if (!data) note = 'Reconnect to send this draft.';
+  else if (data.busy) note = 'Wait for this turn to finish before sending.';
+  else if (!token) note = 'Check this chat in the workbench to send.';
+  else if (failed) note = 'Could not send. Check the chat before trying again.';
+  else if (draft && draftToken !== token) note = 'Chat changed. Review your draft before sending.';
+
+  return (
+    <section className="chat-window-prompt" aria-label="Chat message">
+      <div className="composer-card">
+        <textarea className="composer-input" ref={field} value={draft} rows={2}
+          aria-label="Message this chat" aria-describedby="chat-prompt-note chat-prompt-help"
+          placeholder="Message this chat" readOnly={sending || !token}
+          autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
+          onChange={(event) => {
+            if (submitting.current || !token) return;
+            const text = event.currentTarget.value;
+            const local = setupCommand(text);
+            // No inline credentials or setup arguments in a window draft.
+            setDraft(local && !local.bare ? '/' + local.action + ' ' : text);
+            setDraftToken(token);
+            setFailed(false);
+          }}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={() => { composing.current = false; }}
+          onKeyDown={(event) => {
+            if (event.defaultPrevented || event.key !== 'Enter' || event.shiftKey ||
+                event.nativeEvent.isComposing || composing.current || event.keyCode === 229) return;
+            event.preventDefault();
+            if (!event.repeat && !event.metaKey && !event.ctrlKey && !event.altKey) void submit();
+          }} />
+        <span id="chat-prompt-note" role="status" data-error={!!issue || failed}>{note}</span>
+        <div className="chat-window-prompt-tools">
+          <span id="chat-prompt-help">Plain text · Draft expires on close · Approve in workbench</span>
+          <button className="button" type="button" disabled={disabled} title="Enter to send, Shift+Enter for a new line"
+            aria-keyshortcuts="Enter"
+            onPointerDown={() => { pressed.current = token ?? null; }}
+            onMouseDown={(event) => { if (document.activeElement === field.current) event.preventDefault(); }}
+            onClick={(event) => {
+              if (!event.detail || pressed.current === token) void submit();
+              pressed.current = null;
+            }}>
+            Send<ArrowUp size={14} aria-hidden />
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export function ChatWindow() {
   const identity = useRef<ChatIdentity | null>(null);
   const [attempt, retry] = useState(0);
@@ -255,7 +366,45 @@ export function ChatWindow() {
   const [controlError, setControlError] = useState(false);
   const onError = useCallback(() => setControlError(true), []);
 
-  useEffect(() => watchChatWindow(identity, setData), [attempt]);
+  const watcher = useRef<ReturnType<typeof watchChatWindow> | null>(null);
+  const ready = useRef<string | null>(null);
+  const accepted = useRef<string | null>(null);
+  const [refreshing, setRefreshing] = useState(true);
+
+  useEffect(() => {
+    const live = watchChatWindow(identity, (result, fresh) => {
+      const next = result?.send_token && result.send_token === accepted.current
+        ? { ...result, send_token: null } : result;
+      ready.current = fresh ? next?.send_token ?? null : null;
+      setRefreshing(!fresh);
+      setData(next);
+    }, () => {
+      ready.current = null;
+      setRefreshing(true);
+    });
+    watcher.current = live;
+    return () => {
+      ready.current = null;
+      watcher.current = null;
+      live.stop();
+    };
+  }, [attempt]);
+
+  async function send(token: string, text: string) {
+    // Reserve the exact displayed route synchronously. Never retry a failed
+    // request automatically or substitute a newer token for a stale click.
+    if (token !== ready.current) return false;
+    ready.current = null;
+    try {
+      await chatWindowPrompt(token, text);
+      accepted.current = token;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      watcher.current?.refresh();
+    }
+  }
 
   function showWorkbench() {
     setControlError(false);
@@ -287,6 +436,7 @@ export function ChatWindow() {
           </div>
         </div>
       )}
+      <ChatPrompt data={data} refreshing={refreshing} send={send} />
     </div>
   );
 }

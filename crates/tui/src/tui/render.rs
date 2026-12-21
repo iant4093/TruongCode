@@ -69,6 +69,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     if super::debug::draw(frame, state).is_none() {
         draw_frame(frame, state);
     }
+    super::theme::colors::finish(frame, state.monochrome());
 }
 
 /// Resolve a jump only after the frame is laid out. The next wheel event and
@@ -82,6 +83,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     } else {
         draw_chat(frame, state);
     }
+    super::theme::colors::finish(frame, state.monochrome());
     state.debug.painted(start.elapsed());
 }
 

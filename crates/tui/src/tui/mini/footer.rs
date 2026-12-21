@@ -137,8 +137,13 @@ impl Preview {
         } else {
             " Scrollback on for the starting chat".to_owned()
         };
+        let (heading, keys) = if state.monochrome() {
+            ("\x1b[1m", "\x1b[4m")
+        } else {
+            ("\x1b[38;2;255;176;102m", "\x1b[38;2;96;214;199m")
+        };
         format!(
-            "\x1b[38;2;255;176;102m{}\x1b[0m\r\n{}\r\n\x1b[38;2;96;214;199m{}\x1b[0m\r\x1b[2A",
+            "{heading}{}\x1b[0m\r\n{}\r\n{keys}{}\x1b[0m\r\x1b[2A",
             truncate_display(&first, room),
             truncate_display(&detail, room),
             truncate_display(action, room)
