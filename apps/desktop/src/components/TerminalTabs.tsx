@@ -1,9 +1,10 @@
 import { useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
-import { Plus, RotateCcw, SquareTerminal, X } from 'lucide-react';
+import { Bell, Plus, RotateCcw, SquareTerminal, X } from 'lucide-react';
 import { TERMINAL_MAX_TABS, terminalLabel, terminalTabTitle, terminalTabTooltip, type TerminalTab } from '../lib/terminal';
 
 interface TerminalTabsProps {
   tabs: readonly TerminalTab[];
+  ringing: ReadonlySet<string>;
   active: number | null;
   shown: boolean;
   width: number;
@@ -100,7 +101,7 @@ function TerminalName({
 /** Reorder only the strip. The PTYs and xterm containers keep their original
  * keys and positions in the DOM. Pointer capture avoids native file-drop APIs. */
 export function TerminalTabs({
-  tabs, active, shown, width, newTabShortcut, newTabAria, side, activate, close, create, move, rename, notice,
+  tabs, ringing, active, shown, width, newTabShortcut, newTabAria, side, activate, close, create, move, rename, notice,
 }: TerminalTabsProps) {
   const strip = useRef<HTMLDivElement>(null);
   const drag = useRef<Gesture | null>(null);
@@ -185,6 +186,7 @@ export function TerminalTabs({
     <div className="terminal-tabs" role="tablist" aria-label="Terminals" ref={strip}>
       {tabs.map((tab, index) => {
         const selected = tab.key === active;
+        const bell = shown && tab.id !== null && ringing.has(tab.id);
         const position = side(tab.key);
         return (
           <div key={tab.key} className={'terminal-tab' + (selected ? ' is-active' : '') +
@@ -205,6 +207,7 @@ export function TerminalTabs({
                   role="tab"
                   id={'terminal-tab-' + tab.key}
                   aria-selected={selected}
+                  aria-description={bell ? 'Terminal bell' : undefined}
                   aria-controls={'terminal-pane-' + tab.key}
                   aria-keyshortcuts="F2 Alt+ArrowLeft Alt+ArrowRight"
                   className="terminal-tab-main"
@@ -243,11 +246,14 @@ export function TerminalTabs({
                     if (!skipClick.current || event.detail === 0) activate(tab.key);
                   }}
                 >
-                  {position ? (
-                    <span className="terminal-side-label">{position}</span>
-                  ) : (
-                    <SquareTerminal size={13} strokeWidth={1.8} aria-hidden="true" />
-                  )}
+                  <span className="terminal-tab-leading" data-bell={bell || undefined}>
+                    {position ? (
+                      <span className="terminal-side-label">{position}</span>
+                    ) : (
+                      <SquareTerminal size={13} strokeWidth={1.8} aria-hidden="true" />
+                    )}
+                    {bell && <Bell className="terminal-bell" size={13} strokeWidth={2} aria-hidden="true" />}
+                  </span>
                   <span className="terminal-tab-title">{terminalTabTitle(tab)}</span>
                   {tab.status === 'exited' && <span className="terminal-tab-dot is-exited" aria-label="exited" />}
                   {tab.status === 'error' && <span className="terminal-tab-dot is-error" aria-label="failed" />}

@@ -4,9 +4,8 @@ use super::{
     clean, refused, AppRuntime, BackgroundShells, Origin, ToolContext, ToolError, ToolOutput,
 };
 use crate::worktrees::{
-    review_managed_worktrees, review_worktree_create, review_worktree_remove, ManagedWorktree,
+    review_managed_worktrees, review_worktree_create, review_worktree_remove, WorktreeAccess,
 };
-use opencode_core::{PermissionAction, PermissionEffect};
 use std::sync::Arc;
 
 fn unavailable() -> ToolError {
@@ -17,44 +16,12 @@ fn safe(origin: &Origin, value: &str) -> bool {
     clean(value, 4096, false) && origin.runtime.can_forward_verbatim(value)
 }
 
-pub(super) fn allowed(origin: &Origin, action: PermissionAction, target: &str) -> bool {
-    origin.runtime.permission_engine.evaluate(action, target) != PermissionEffect::Deny
-}
-
 pub(super) fn can_inspect(origin: &Origin) -> bool {
-    allowed(origin, PermissionAction::Read, ".git/worktrees")
-        && allowed(origin, PermissionAction::Shell, "git worktree list")
+    WorktreeAccess::Inspect.permitted(&origin.runtime.permission_engine)
 }
 
-fn can_create(origin: &Origin, name: &str, dest: &str) -> bool {
-    can_inspect(origin)
-        && allowed(origin, PermissionAction::Edit, dest)
-        && allowed(
-            origin,
-            PermissionAction::Edit,
-            &format!(".git/worktrees/{name}"),
-        )
-        && allowed(
-            origin,
-            PermissionAction::Edit,
-            &format!(".git/refs/heads/truongcode/{name}"),
-        )
-        && allowed(
-            origin,
-            PermissionAction::Shell,
-            &format!("git worktree add {name}"),
-        )
-}
-
-fn row(item: &ManagedWorktree) -> String {
-    format!(
-        "{} · {} · {}{}{}",
-        item.name,
-        item.branch,
-        item.head,
-        if item.is_current { " · current" } else { "" },
-        if item.locked { " · locked" } else { "" }
-    )
+fn can_create(origin: &Origin, name: &str, destination: &str) -> bool {
+    WorktreeAccess::Create { name, destination }.permitted(&origin.runtime.permission_engine)
 }
 
 pub(super) async fn list(
@@ -82,7 +49,7 @@ pub(super) async fn list(
         {
             return Err(unavailable());
         }
-        entries.push(row(item));
+        entries.push(item.summary());
     }
     if entries.is_empty() {
         entries.push("No managed worktrees found.".to_owned());
@@ -178,7 +145,7 @@ pub(super) async fn create(
     .map_err(|_| unavailable())?;
     let result = format!(
         "Created managed worktree {}. This chat has not moved.",
-        row(&created)
+        created.summary()
     );
     if !runtime.can_forward_verbatim(&result) {
         return Ok(ToolOutput::text(
@@ -188,26 +155,8 @@ pub(super) async fn create(
     Ok(ToolOutput::text(result))
 }
 
-fn can_remove(origin: &Origin, name: &str, dest: &str) -> bool {
-    can_inspect(origin)
-        && allowed(origin, PermissionAction::Read, dest)
-        && allowed(origin, PermissionAction::Edit, dest)
-        && allowed(
-            origin,
-            PermissionAction::Edit,
-            &format!(".git/worktrees/{name}"),
-        )
-        && allowed(origin, PermissionAction::Shell, "git worktree remove")
-        && allowed(
-            origin,
-            PermissionAction::Shell,
-            &format!("git worktree remove {name}"),
-        )
-        && allowed(
-            origin,
-            PermissionAction::Shell,
-            &format!("git worktree remove -- {dest}"),
-        )
+fn can_remove(origin: &Origin, name: &str, destination: &str) -> bool {
+    WorktreeAccess::Remove { name, destination }.permitted(&origin.runtime.permission_engine)
 }
 
 pub(super) async fn remove(

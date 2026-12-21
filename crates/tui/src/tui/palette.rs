@@ -100,6 +100,7 @@ impl Row {
             Todos => ("Review session tasks", "Session", ""),
             Handoffs => ("Manage terminal chat handoffs", "System", ""),
             Aside => ("Ask a side question", "Session", ""),
+            Goal => ("Manage goal", "Session", ""),
             Editor => ("Edit in external editor", "Prompt", "Ctrl+X E"),
             Fast => ("Review one Fast turn · est. 2×", "Prompt", "Ctrl+X F"),
             Copy => ("Copy reply or chat", "Session", ""),
@@ -197,6 +198,9 @@ impl Row {
         if !state.prompt_available() {
             return Some("Finish the pending decision first.");
         }
+        if self.action == Action::Native(Goal) && !state.goal_available() {
+            return Some(super::goal::IDLE);
+        }
         if state.busy
             && !matches!(
                 self.action,
@@ -212,6 +216,7 @@ impl Row {
                             | Diagnostics
                             | Todos
                             | Aside
+                            | Goal
                             | Queue
                             | Workers
                             | Diff
@@ -682,6 +687,7 @@ impl AppState {
                 Todos => self.open_todos(false),
                 Handoffs => return self.request_handoffs(false),
                 Aside => return self.request_aside(false),
+                Goal => return self.request_goal(false),
                 Clear => return vec![Effect::NewSession],
                 Sessions => return vec![Effect::OpenSessions],
                 Status => return vec![Effect::ShowStatus],

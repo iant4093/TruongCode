@@ -2,7 +2,7 @@ import {
   readChatWindow, subscribeChatWindow, type ChatWindowMessage, type ChatWindowSnapshot,
   type ChatWindowTarget, type HomeSession, type SessionDto,
 } from '../contract';
-import { isSetupCommand, sideCommand } from './secretCommands';
+import { goalCommand, isSetupCommand, sideCommand } from './secretCommands';
 import { validAccessWorkspace } from './workspaceAccess';
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -72,6 +72,7 @@ function validAgentLabel(agent: unknown): agent is string {
 }
 
 export function chatPromptError(text: string): string | undefined {
+  if (goalCommand(text) !== null) return 'Review goals separately in the workbench.';
   if (sideCommand(text) !== null) return 'Review side questions separately in the workbench.';
   if (isSetupCommand(text)) return 'Manage secrets and providers in the workbench.';
   if (/[\0\ud800-\udfff]/u.test(text)) return 'Remove invalid characters before sending.';

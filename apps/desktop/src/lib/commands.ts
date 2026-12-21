@@ -35,8 +35,8 @@ export const COMMAND_MODEL_MAX_CHARS = 128;
 export const BUILTIN_COMMAND_AGENTS: readonly string[] = ['build', 'plan', 'explore', 'general'];
 
 /**
- * Built-in slash-command names a custom command may not take (T79): the union
- * of the TUI's eight built-ins and the desktop composer's sixteen built-ins.
+ * Built-in slash commands reserved when saving templates. Hand-written
+ * files with these names remain readable and removable.
  * Mirrors `RESERVED_COMMAND_NAMES` in `crates/integrations`.
  */
 export const RESERVED_COMMAND_NAMES: readonly string[] = [
@@ -60,6 +60,8 @@ export const RESERVED_COMMAND_NAMES: readonly string[] = [
   'terminal',
   'mcp',
   'reload',
+  'btw',
+  'goal',
 ];
 
 /** Editable state of the New/Edit command dialog. */

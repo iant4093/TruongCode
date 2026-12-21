@@ -68,6 +68,7 @@ async fn terminal_move_requires_explicit_confirmation_and_rebuilds_the_destinati
     );
     assert!(preview.contains("Undo points to discard · 1"));
     assert!(preview.contains("effort overrides and worker names"));
+    assert!(preview.contains("Clears saved goals and working directories."));
     host_key_plain(&mut host, KeyCode::Enter).await;
     host.state.handle_paste("y");
     let repeated =

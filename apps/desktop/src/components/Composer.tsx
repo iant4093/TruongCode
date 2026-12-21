@@ -38,6 +38,7 @@ import type {
   DragEvent as ReactDragEvent,
   FormEvent,
   KeyboardEvent,
+  ReactNode,
   Ref,
 } from 'react';
 import {
@@ -153,7 +154,7 @@ import {
 } from '../lib/accessMode';
 import { caretOnFirstLine, caretOnLastLine, type HistoryDirection } from '../lib/drafts';
 import { describeError } from '../lib/format';
-import { setupCommand, sideCommand } from '../lib/secretCommands';
+import { goalCommand, setupCommand, sideCommand } from '../lib/secretCommands';
 import { MAX_QUEUE_ITEMS, resolveComposerSubmitAction } from '../lib/followups';
 import { homeSessionTitle } from '../lib/home';
 import {
@@ -211,6 +212,7 @@ function ComposerImpl({
   busy,
   cancelling,
   statusText,
+  goalIndicator,
   canSend: sendAllowed,
   locked,
   keepFocusWhileLocked = false,
@@ -306,6 +308,7 @@ function ComposerImpl({
   busy: boolean;
   cancelling: boolean;
   statusText: string;
+  goalIndicator?: ReactNode;
   canSend: boolean;
   locked: boolean;
   /** Preserve the already-focused prompt and caret during a temporary refresh. */
@@ -746,17 +749,20 @@ function ComposerImpl({
 
   const setup = useMemo(() => setupCommand(value), [value]);
   const aside = sideCommand(value) !== null;
-  const local = !!setup || aside;
+  const goal = goalCommand(value) !== null;
+  const review = goal ? 'Manage goal' : aside ? 'Review side question' : null;
+  const local = !!setup || !!review;
   const trigger = useMemo(() => {
     if (dismissed || composing || locked || (setup && !setup.bare) ||
-        (aside && value.toLowerCase() !== '/btw')) return null;
+        (aside && value.toLowerCase() !== '/btw') ||
+        (goal && value.toLowerCase() !== '/goal')) return null;
     if (/^\/cd[ \t]/i.test(value) && commands.some((c) => c.builtin && c.name === 'cd')) {
       const query = directoryArgument(value);
       if (query == null || !workspacePath || /[\r\n]/.test(value)) return null;
       return { kind: 'directory' as const, query, start: 0, end: value.length };
     }
     return detectComposerTrigger(value, caret);
-  }, [value, caret, dismissed, composing, locked, commands, workspacePath, setup, aside]);
+  }, [value, caret, dismissed, composing, locked, commands, workspacePath, setup, aside, goal]);
 
   const completingDirectory = trigger?.kind === 'directory';
   const directories = useMemo(() => completingDirectory ? indexedDirectories(files) : [],
@@ -1778,7 +1784,8 @@ function ComposerImpl({
     }
     event.preventDefault();
     if (binding === 'unboundEnter' || event.repeat || !hasText) return;
-    if (aside) {
+    if (review) {
+      if (goal && (binding === 'composerQueue' || binding === 'composerQueueFirst')) return;
       if (!locked && !cancelling && !attachmentBusy && !reader.current) onSend();
       return;
     }
@@ -2406,6 +2413,12 @@ function ComposerImpl({
               : 'Use /connect without arguments. Add your key in provider setup.'}</span>
           </div>
         )}
+        {goal && (
+          <div className="composer-mcp-hint" role="status">
+            <span className="composer-popup-badge">Goal</span>
+            <span>Review before starting. This command stays out of the queue.</span>
+          </div>
+        )}
         {aside && (
           <div className="composer-mcp-hint" role="status">
             <span className="composer-popup-badge">Side question</span>
@@ -2705,10 +2718,10 @@ function ComposerImpl({
                     <ArrowDownToLine size={14} aria-hidden="true" />
                   </button>
                 )}
-                {aside ? (
+                {review ? (
                   <button type="button" className="button composer-queue" onClick={() => onSend()}
                     disabled={locked || cancelling || !!attachmentBusy || !!plusBusy}
-                    aria-label="Review side question" title="Review side question">
+                    aria-label={review} title={review}>
                     <MessageSquare size={14} aria-hidden="true" />
                     <span>Review</span>
                   </button>
@@ -2771,10 +2784,10 @@ function ComposerImpl({
                 type="submit"
                 className="button button-primary composer-send"
                 disabled={!canSend || locked || attachmentBusy !== null || !!media?.blocked}
-                aria-label={aside ? 'Review side question' : 'Send prompt'}
-                title={aside ? 'Review side question' : editingComment ? 'Save or cancel the quote comment first' :
-                  media?.blocked ?? (keys.send + ' · Shift-click to send in place')}
-                aria-description={aside ? undefined : 'Shift-click to keep your place in the chat'}
+                aria-label={review ?? 'Send prompt'}
+                title={review ?? (editingComment ? 'Save or cancel the quote comment first' :
+                  media?.blocked ?? (keys.send + ' · Shift-click to send in place'))}
+                aria-description={review ? undefined : 'Shift-click to keep your place in the chat'}
                 aria-keyshortcuts={keys.sendAria}
                 onClick={(event) => {
                   if (!event.shiftKey) return;
@@ -2784,14 +2797,14 @@ function ComposerImpl({
                       !attachmentBusy && !reader.current && !media?.blocked) onSend('in-place');
                 }}
               >
-                {aside ? <MessageSquare size={16} aria-hidden="true" /> :
+                {review ? <MessageSquare size={16} aria-hidden="true" /> :
                   <ArrowUp size={16} strokeWidth={2.2} aria-hidden="true" />}
               </button>
             )}
           </div>
         </div>
       </form>
-      {(showProjectRow || busy || locked) && (
+      {(showProjectRow || busy || locked || goalIndicator) && (
         <div
           className={`composer-meta${
             showProjectRow || (busy && !locked) ? '' : ' is-status-only'
@@ -2845,6 +2858,7 @@ function ComposerImpl({
               </span>
             </div>
           )}
+          {goalIndicator}
           {busy && !locked && keys.busy && (
             <span className="composer-hint" title={keys.busy}>
               {keys.busy}

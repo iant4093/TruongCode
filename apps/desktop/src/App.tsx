@@ -234,6 +234,8 @@ import {
 import { DiagnosticsDialog } from './components/DiagnosticsDialog';
 import { RecordingIndicator } from './components/DiagnosticsReplay';
 import { DiagnosticHistory } from './lib/diagnosticHistory';
+import { GoalDialog, GoalIndicator, useGoalStatus } from './components/GoalDialog';
+import { goalIntent, type GoalSession } from './lib/goal';
 import { SideQuestionDialog } from './components/SideQuestionDialog';
 import { asideTarget, sameAsideTarget, type SideQuestion } from './lib/sideQuestion';
 import { WorkspaceStatsDialog } from './components/WorkspaceStatsDialog';
@@ -325,7 +327,7 @@ import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
 import { QuickOpen } from './components/QuickOpen';
 import { QuestionBanner, QuestionDock } from './components/QuestionDock';
 import { SecretEditorModal } from './components/SecretsPanel';
-import { isPrivateCommand, isPrivatePrefix, setupCommand, sideCommand, type SetupAction } from './lib/secretCommands';
+import { goalCommand, isPrivateCommand, isPrivatePrefix, setupCommand, sideCommand, type SetupAction } from './lib/secretCommands';
 import { SecretRequestModal } from './components/SecretRequestModal';
 import { QueuedFollowUps } from './components/QueuedFollowUps';
 import { QuoteSelectionPopover } from './components/QuoteSelectionPopover';
@@ -1182,6 +1184,8 @@ interface AppState {
   diagnostics: { action: DiagnosticAction; capture: DiagnosticCapture; replay: boolean } | null;
   usageSession: string | null;
   sideQuestion: SideQuestion | null;
+  goalSession: GoalSession | null;
+  goalRevision: number;
   workspaceStats: {
     target: WorkspaceStatsTarget;
     generation: number;
@@ -1474,7 +1478,7 @@ function sameFileOwner(a: AppState, b: AppState) {
 
 function displayTransitionLocked(cur: AppState, restoring = false): boolean {
   return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.pinFolderDialog ||
-    !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs || !!cur.workerActivity || !!cur.workspaceStats || !!cur.sideQuestion ||
+    !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs || !!cur.workerActivity || !!cur.workspaceStats || !!cur.sideQuestion || !!cur.goalSession ||
     (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
     cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
@@ -1871,6 +1875,8 @@ function initialAppState(): AppState {
     diagnostics: null,
     usageSession: null,
     sideQuestion: null,
+    goalSession: null,
+    goalRevision: 0,
     workspaceStats: null,
     messageNavAnnouncement: null,
     findOpen: false,
@@ -2170,6 +2176,12 @@ export function App() {
     const changedOwner = !sameComposerOrigin(previous.board, next.board) ||
       workerParentId(previous.board) !== workerParentId(next.board) ||
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
+    const goal = next.goalSession;
+    if (goal && (changedOwner || next.paletteOpen || sideQuestionBlocked(next, true) || next.sideQuestion ||
+        goal.tab !== next.preferences.activeTabId || goal.generation !== next.composerOwner ||
+        !sameAsideTarget(goal.target, asideTarget(next.board)))) {
+      next = { ...next, goalSession: null };
+    }
     const aside = next.sideQuestion;
     if (aside && (changedOwner || next.paletteOpen || sideQuestionBlocked(next, true) ||
         aside.tab !== next.preferences.activeTabId || aside.generation !== next.composerOwner ||
@@ -2218,7 +2230,7 @@ export function App() {
     // A display switch can finish while a permission is under review. The
     // dialog owns focus until dismissal, which already restores the composer.
     if (next.focusSignal !== previous.focusSignal &&
-        (next.sideQuestion || next.workspaceStats || next.workerActivity || next.sessionJobs || currentPermission(next.board.permissions))) {
+        (next.sideQuestion || next.goalSession || next.workspaceStats || next.workerActivity || next.sessionJobs || currentPermission(next.board.permissions))) {
       next = { ...next, focusSignal: previous.focusSignal };
     }
     if (changedOwner) {
@@ -2785,6 +2797,11 @@ export function App() {
   /** T31: the pending delete controller (one 8 s undo window at a time). */
   const pendingDeleteControllerRef = useRef<PendingDeleteController | null>(null);
   /** T74: quiet auto-accept sender (shared failure coalescing across requests). */
+  // Explicit goal launches always keep permission prompts manual, including
+  // for children and background tabs. The native engine also enforces this
+  // when a reloaded page no longer has the launch in memory.
+  const manualGoals = useRef(new Set<string>());
+  const goalDrafts = useRef(new Map<string, { command?: string; objective: string }>());
   const autoAcceptControllerRef = useRef<AutoAcceptController | null>(null);
   /**
    * T31: session id for which we navigated to Home because deleting the active
@@ -2953,7 +2970,7 @@ export function App() {
       autoAcceptControllerRef.current = createAutoAcceptController({
         reply: async (id, decision) => {
           try {
-            return await replyPermission(id, decision);
+            return await replyPermission(id, decision, true);
           } catch (error) {
             if (!automaticReplies.current.has(id) || permissionReplies.retired(id)) return false;
             throw error;
@@ -3776,7 +3793,13 @@ export function App() {
   // All three submission paths can bypass the popup (paste, Esc, mouse or
   // remapped keys). A workspace template wins the exact token. A missing
   // menu or unsupported local command must never turn into a prompt.
-  function consumeDesktopAction(cur: AppState): boolean {
+  function consumeDesktopAction(cur: AppState, direct = false): boolean {
+    const goal = goalCommand(cur.draft);
+    if (goal !== null) {
+      if (direct) showGoal(null, goal);
+      else pushToast('info', 'Manage goals directly in the composer.');
+      return true;
+    }
     const question = sideCommand(cur.draft);
     if (question !== null) {
       showSideQuestion(null, question);
@@ -4017,6 +4040,7 @@ export function App() {
     );
     if (customMatch !== null) {
       const text = expandCustomCommandTemplate(customMatch.template, customMatch.argsText);
+      if (goalCommand(text) !== null) return { error: 'Review goals directly, outside a template.' };
       if (isPrivateCommand(text)) return { error: sideCommand(text) !== null
         ? 'Review side questions directly, outside a template.'
         : 'Use a local setup command directly, outside a template.' };
@@ -6321,7 +6345,7 @@ export function App() {
   }
 
   function requestAccessMode(cur: AppState, request: PermissionRequest, root: string | null): AccessMode {
-    if (root === null) return 'ask';
+    if (root === null || manualGoals.current.has(root)) return 'ask';
     const { workspaceAccess: choice, accessModes, board, preferences } = cur;
     if (!choice || accessModes[root] !== undefined) {
       return effectiveAccessMode(accessModes, root, preferences.autoAcceptPermissions);
@@ -6503,6 +6527,7 @@ export function App() {
         ? id : null;
     }
     if (event.type === 'turn_finished') {
+      manualGoals.current.delete(event.session_id);
       lastAllowed.current = null;
       for (const [id, reply] of automaticReplies.current) {
         if (event.session_id !== reply.root && event.session_id !== reply.sessionId) continue;
@@ -7091,7 +7116,7 @@ export function App() {
     flushPendingDeltas();
     const cur = ref.current;
     if (editingQuoteComment(cur.quotes) || cur.attachmentRead || cur.selection || cur.switchingEffort) return;
-    if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeDesktopAction(cur)) return;
+    if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeDesktopAction(cur, source !== 'queue-fallback')) return;
     const speed = source !== 'queue-fallback' && !cur.draft.trimStart().startsWith('/') ? cur.fast : null;
     if (!speed) clearFast();
     if (consumeDirectoryCommand(cur)) return;
@@ -11695,6 +11720,56 @@ export function App() {
     });
   }
 
+  function goalChangeBlocked(cur: AppState): string | undefined {
+    const { board, preferences } = cur;
+    if (cur.fast) return 'Turn off Fast mode to change a goal.';
+    if (cur.pendingAttachments.length || cur.quotes.length) return 'Remove attachments and quotes to change a goal.';
+    const fallback = workspaceFallback(cur.workspaceAccess, board.workspacePath, preferences.autoAcceptPermissions);
+    if (effectiveAccessMode(cur.accessModes, board.activeSessionId, fallback) !== 'ask') {
+      return 'Choose Ask access to change a goal.';
+    }
+    if (queueForSession(queuesRef.current, board.activeSessionId).length) return 'Finish or clear the queued follow-ups first.';
+    if (cur.resyncing || sendInFlightRef.current || mcpPromptBusyRef.current) return 'Wait for this chat to finish updating.';
+  }
+
+  function showGoal(anchor: HTMLElement | null, slash?: string) {
+    const cur = ref.current;
+    if (cur.goalSession || !workbenchInputAvailable(cur) || cur.paletteOpen ||
+        sendInFlightRef.current || mcpPromptBusyRef.current) return;
+    const target = asideTarget(cur.board);
+    const blocked = sideQuestionBlocked(cur);
+    if (!target || blocked) {
+      pushToast('info', blocked ?? 'Open a primary chat to manage a goal.');
+      return;
+    }
+    const parsed = goalIntent(slash);
+    const command = slash === undefined ? undefined : cur.draft;
+    const saved = goalDrafts.current.get(JSON.stringify(target));
+    const entry: GoalSession = {
+      target, command, intent: parsed.intent, generation: cur.composerOwner, tab: cur.preferences.activeTabId,
+      objective: saved && (saved.command === command || parsed.intent === 'status') ? saved.objective : parsed.objective,
+      anchor: anchor ?? document.querySelector('.composer-input'),
+    };
+    update((s) => ({ ...s, goalSession: entry }));
+  }
+
+  function finishGoal(entry: GoalSession, completed?: 'set' | 'resume' | 'clear' | 'pause') {
+    const cur = ref.current;
+    if (cur.goalSession !== entry) return;
+    if (completed === 'set') goalDrafts.current.delete(JSON.stringify(entry.target));
+    const consume = completed && (completed === 'set' || completed === entry.intent || entry.intent === 'status') &&
+      entry.command !== undefined && cur.draft === entry.command;
+    const parked = consume ? draftForSession(entry.target.chat.session_id) : '';
+    update((s) => ({
+      ...s, goalSession: null, goalRevision: s.goalRevision + 1,
+      ...(consume ? {
+        draft: parked === cur.draft || isPrivatePrefix(parked) || isPrivateCommand(parked) ? '' : parked,
+        historyDraft: '', historyCursor: null,
+      } : {}),
+    }));
+    restoreShellFocus(entry.anchor);
+  }
+
   function showSideQuestion(anchor: HTMLElement | null, slash?: string) {
     const cur = ref.current;
     const target = asideTarget(cur.board);
@@ -12609,6 +12684,9 @@ export function App() {
         pushToast('info', 'Text rendering · ' + next.label);
         break;
       }
+      case 'manage-goal':
+        if (cur.paletteOpen) showGoal(paletteAnchor);
+        return;
       case 'side-question':
         if (cur.paletteOpen) showSideQuestion(paletteAnchor);
         return;
@@ -13821,6 +13899,10 @@ export function App() {
     if (!workbenchInputAvailable(cur) || cur.shellMode || cur.attachmentRead ||
         editingQuoteComment(cur.quotes) || workerParentId(cur.board) !== null ||
         sendInFlightRef.current || mcpPromptBusyRef.current || cur.renameBusy) return;
+    if (command.builtin && command.name === 'goal') {
+      showGoal(null, goalCommand(cur.draft) ?? '');
+      return;
+    }
     if (command.builtin && command.name === 'btw') {
       showSideQuestion(null, sideCommand(cur.draft) ?? '');
       return;
@@ -13884,6 +13966,10 @@ export function App() {
     // and focus it; nothing runs until the user sends.
     const template = command.template ?? commandPrefill(name);
     if (template !== null) {
+      if (goalCommand(template) !== null) {
+        pushToast('warning', 'Review goals directly, outside a template.');
+        return;
+      }
       if (isPrivateCommand(template)) {
         pushToast('warning', sideCommand(template) !== null
           ? 'Review side questions directly, outside a template.'
@@ -14488,7 +14574,7 @@ export function App() {
   // on every platform (Cmd+R on macOS is swallowed so the WebView never reloads).
   function handleKeydown(event: KeyboardEvent) {
     const cur = ref.current;
-    if (event.defaultPrevented || cur.phase !== 'ready' || cur.secretEditor || cur.sideQuestion || cur.setupFromComposer) return;
+    if (event.defaultPrevented || cur.phase !== 'ready' || cur.secretEditor || cur.sideQuestion || cur.goalSession || cur.setupFromComposer) return;
     // An IME composition owns the key event; never resolve shortcuts mid-compose.
     if (event.isComposing || event.keyCode === 229 || event.getModifierState?.('AltGraph') ||
         /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return;
@@ -15786,6 +15872,15 @@ export function App() {
 
   // --- Derived view state --------------------------------------------------
   const board = state.board;
+  const goalView = useGoalStatus({
+    target: state.view === 'workbench' && !state.shellMode && !state.pendingSessionId ? asideTarget(board) : null,
+    owner: JSON.stringify([state.composerOwner, state.preferences.activeTabId]),
+    busy: board.busy, revision: state.goalRevision,
+  });
+  const goalIndicator = useMemo(() => goalView?.goal ? (
+    <GoalIndicator view={goalView} onOpen={(anchor) => { if (ownsAction()) showGoal(anchor); }} />
+  ) : null, [goalView, ownsAction]);
+  const goalEntry = state.goalSession;
   const openFiles = useMemo(() => filesForBoard(state.fileTabs, board),
     [state.fileTabs, board.workspacePath, board.activeSessionId, board.activeSession, board.sessions]);
   const recentFiles = useMemo(() => recentFileMatches(openFiles), [openFiles]);
@@ -16378,6 +16473,7 @@ export function App() {
     state.secretEditor !== null ||
     state.fast?.status === 'confirming' ||
     state.sideQuestion !== null ||
+    state.goalSession !== null ||
     state.workspaceStats !== null ||
     state.usageSession !== null ||
     state.diagnostics !== null ||
@@ -16588,6 +16684,7 @@ export function App() {
     fast: offersFast ? { armed: state.fast?.status === 'armed', blocked: speedBlocked } : undefined,
     artifactsBlocked: artifactsBlocked(state),
     sideQuestion: { blocked: sideQuestionBlocked(state) },
+    goal: { blocked: sideQuestionBlocked(state) },
     workspaceStats: { blocked: statsBlocked(state) },
     diagnosticsBlocked: diagnosticsBlocked(state),
     diagnosticsFiles: isTauri(),
@@ -18079,6 +18176,7 @@ export function App() {
               />
             ) : <Composer
               attachFileRef={attachFileRef}
+              goalIndicator={goalIndicator}
               composeTarget={composeInput.target}
               ownsDictation={primaryComposerAvailable(state) ? ownsPrimaryPrompt : undefined}
               promptHistory={primaryComposerAvailable(state) ? promptHistory : undefined}
@@ -19069,6 +19167,24 @@ export function App() {
           onCancel={() => finishFastChoice(state.fast, false)}
           onConfirm={() => finishFastChoice(state.fast, true)}
         />
+      )}
+      {goalEntry && (
+        <GoalDialog session={goalEntry} busy={board.busy} blocked={goalChangeBlocked(state)}
+          current={() => ref.current.goalSession === goalEntry}
+          canReview={() => {
+            const cur = ref.current;
+            return cur.goalSession === goalEntry && !cur.board.busy && !goalChangeBlocked(cur) &&
+              !sideQuestionBlocked(cur) && sameAsideTarget(goalEntry.target, asideTarget(cur.board));
+          }}
+          onEdit={(objective) => {
+            if (ref.current.goalSession !== goalEntry) return;
+            goalDrafts.current.set(JSON.stringify(goalEntry.target), { command: goalEntry.command, objective });
+          }}
+          onLaunch={(launching) => {
+            if (launching) manualGoals.current.add(goalEntry.target.chat.session_id);
+            else manualGoals.current.delete(goalEntry.target.chat.session_id);
+          }}
+          onClose={(completed) => finishGoal(goalEntry, completed)} />
       )}
       {state.sideQuestion && (
         <SideQuestionDialog session={state.sideQuestion}

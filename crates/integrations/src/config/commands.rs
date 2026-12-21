@@ -63,14 +63,12 @@ pub const COMMAND_MODEL_MAX_CHARS: usize = 128;
 pub const BUILTIN_AGENT_NAMES: [&str; 4] = ["build", "plan", "explore", "general"];
 /// Built-in slash-command names that a custom command may not take (T79).
 ///
-/// This is the union of the terminal UI's eight built-ins (`plan`, `build`,
-/// `compact`, `undo`, `redo`, `clear`, `model`, `sessions`) and the desktop
-/// composer's sixteen built-ins (`compact` … `reload`). Existing hand-written
-/// files with these names still load (the loader semantics are unchanged), but
-/// the manager refuses to create or save a custom command under one of them.
-pub const RESERVED_COMMAND_NAMES: [&str; 20] = [
+/// Existing hand-written files with these names still load and can be
+/// removed. The command manager refuses to create or overwrite them.
+pub const RESERVED_COMMAND_NAMES: [&str; 22] = [
     "plan", "build", "compact", "undo", "redo", "clear", "model", "sessions", "new", "review",
     "init", "settings", "rename", "export", "import", "open", "fork", "terminal", "mcp", "reload",
+    "btw", "goal",
 ];
 
 /// One loaded slash command.
@@ -1871,6 +1869,33 @@ mod tests {
             .expect_err("reserved name must be rejected");
         assert!(invalid_message(error).contains("built-in"));
         assert!(!fixture.project_path("review").exists());
+    }
+
+    #[test]
+    fn side_questions_and_goals_keep_legacy_templates_readable_but_block_saves() {
+        let fixture = Fixture::new();
+        for (name, scope, path) in [
+            ("btw", ConfigScope::Project, fixture.project_path("btw")),
+            ("goal", ConfigScope::Global, fixture.global_path("goal")),
+        ] {
+            let draft = input(name, scope);
+            let blocked = || {
+                let error = save_custom_command(&fixture.paths, &draft).unwrap_err();
+                assert!(invalid_message(error).contains(&format!("/{name}")));
+            };
+            blocked();
+            assert!(!path.exists());
+            write_file(&path, "Legacy prompt\n");
+            let commands = load_commands(&fixture.paths).unwrap();
+            assert_eq!(commands[name].body, "Legacy prompt");
+            let listed = load_custom_commands(&fixture.paths).unwrap();
+            assert_eq!(listed.commands[name].body, "Legacy prompt");
+            blocked();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "Legacy prompt\n");
+            delete_custom_command(&fixture.paths, name, scope).unwrap();
+            assert!(!path.exists());
+            assert!(validate_command_name(&format!("{name}-helper")).is_ok());
+        }
     }
 
     #[test]

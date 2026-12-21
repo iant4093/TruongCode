@@ -213,6 +213,47 @@ pub(crate) async fn close_workspace_stats(
 }
 
 #[tauri::command]
+pub(crate) async fn read_goal(
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::aside::Target,
+) -> Result<crate::app::goal::View, String> {
+    state.read_goal(target).await
+}
+
+#[tauri::command]
+pub(crate) async fn prepare_goal(
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::app::goal::Request,
+) -> Result<crate::app::goal::Preview, String> {
+    state.prepare_goal(request).await
+}
+
+#[tauri::command]
+pub(crate) async fn approve_goal(
+    state: State<'_, Arc<AppRuntime>>,
+    approval: crate::app::goal::Approval,
+) -> Result<crate::app::goal::Receipt, String> {
+    state.approve_goal(approval).await
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_goal_review(
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: uuid::Uuid,
+) -> Result<bool, String> {
+    Ok(state.cancel_goal_review(request_id).await)
+}
+
+#[tauri::command]
+pub(crate) async fn pause_goal(
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::aside::Target,
+    turn: uuid::Uuid,
+) -> Result<bool, String> {
+    state.pause_goal(target, turn).await
+}
+
+#[tauri::command]
 pub(crate) async fn prepare_aside(
     state: State<'_, Arc<AppRuntime>>,
     request_id: uuid::Uuid,
@@ -360,8 +401,12 @@ pub async fn reply_permission(
     state: State<'_, Arc<AppRuntime>>,
     request_id: String,
     decision: PermissionDecision,
+    automatic: Option<bool>,
 ) -> Result<bool, String> {
-    state.inner().reply_permission(&request_id, decision).await
+    state
+        .inner()
+        .reply_checked_permission(&request_id, decision, automatic.unwrap_or(false))
+        .await
 }
 
 /// Main-only, read-only recovery for a delayed or lost permission reply.

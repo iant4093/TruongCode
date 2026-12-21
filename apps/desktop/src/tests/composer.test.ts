@@ -391,6 +391,7 @@ describe('desktop command list', () => {
       'cd',
       'terminal',
       'mcp',
+      'goal',
       'reload',
       'btw',
       'explain',
@@ -439,6 +440,7 @@ describe('desktop command list', () => {
       'cd',
       'terminal',
       'mcp',
+      'goal',
       'reload',
       'btw',
     ]);
@@ -456,7 +458,7 @@ describe('desktop command list', () => {
   it('keeps every built-in slash command visible for the bare `/` query (including T69 extras)', () => {
     const commands = buildDesktopCommands(null);
     const visible = filterCommands(commands, '');
-    expect(visible.map((entry) => entry.name)).toEqual([
+    const expected = [
       'compact',
       'undo',
       'redo',
@@ -476,10 +478,12 @@ describe('desktop command list', () => {
       'cd',
       'terminal',
       'mcp',
+      'goal',
       'reload',
       'btw',
-    ]);
-    expect(visible).toHaveLength(21);
+    ];
+    expect(visible.map((entry) => entry.name)).toEqual(expected);
+    expect(visible).toHaveLength(expected.length);
     expect(visible.some((entry) => entry.name === 'plan' || entry.name === 'build')).toBe(false);
     expect(MAX_SLASH_ITEMS).toBeGreaterThanOrEqual(visible.length);
     expect(visible[visible.length - 2]?.name).toBe('reload');

@@ -220,6 +220,8 @@ pub enum Effect {
     SaveHandoffs(Uuid),
     /// Review or send the approved, one-use side question.
     Aside(Uuid),
+    /// One host action bound to a visible local goal panel.
+    Goal(Uuid),
     /// Browse already visible attachments or confirm removal of a staged file.
     Media {
         session: Uuid,
@@ -680,6 +682,7 @@ pub(super) mod workers;
 #[derive(Debug, Clone, Default)]
 pub struct Composer {
     pub(super) rejected_setup: bool,
+    pub(super) typed_goal: Option<Box<super::goal::Typed>>,
     marks: marks::Marks,
     draft_marks: marks::Marks,
     edit: edit::Editor,
@@ -692,6 +695,19 @@ pub struct Composer {
 }
 
 impl Composer {
+    pub(super) fn goal_id(&self) -> Option<Uuid> {
+        if self.history_pos.is_some()
+            || self.marks.has_paste()
+            || self.marks.mcp_pin.is_some()
+            || self.rejected_setup
+            || self.selection().is_some()
+            || self.cursor != self.chars.len()
+        {
+            return None;
+        }
+        self.typed_goal.as_ref()?.matches(self)
+    }
+
     pub(super) fn mcp_pin(&self) -> Option<&super::mcp_prompt::Pin> {
         self.marks.mcp_pin.as_ref()
     }
@@ -728,6 +744,7 @@ impl Composer {
     /// Replace the whole text and put the cursor at the end.
     pub fn set_text(&mut self, text: &str) {
         self.rejected_setup = false;
+        self.typed_goal = None;
         self.marks = Default::default();
         self.draft_marks = Default::default();
         self.edit = Default::default();
@@ -741,6 +758,7 @@ impl Composer {
     /// Clear the text, draft and history cursor (history itself is kept).
     pub fn clear(&mut self) {
         self.rejected_setup = false;
+        self.typed_goal = None;
         self.marks = Default::default();
         self.draft_marks = Default::default();
         self.edit = Default::default();
@@ -1174,6 +1192,8 @@ pub enum Overlay {
     Handoffs(Box<super::app::session_settings::Review>),
     /// A private, transient side question outside the transcript.
     Aside(Box<super::aside::Menu>),
+    /// A foreground-only, billed session goal or its stored progress.
+    Goal(Box<super::goal::Menu>),
     /// Visible attachments only, with a local first-frame thumbnail.
     Media(super::media::MediaViewer),
     /// Search current-session diagnostics without changing the draft.
@@ -1321,6 +1341,7 @@ impl Overlay {
                 | Overlay::Diff(_)
                 | Overlay::Handoffs(_)
                 | Overlay::Aside(_)
+                | Overlay::Goal(_)
                 | Overlay::Diagnostics(_)
                 | Overlay::Stats(_)
                 | Overlay::Todos(_)
@@ -1390,6 +1411,7 @@ pub struct AppState {
     pub(super) live_tab_job: Option<u64>,
     /// Only prompts submitted here establish a stable prefix for /btw.
     pub(super) aside_turn: Option<super::aside::Turn>,
+    pub(super) goal_run: Option<Box<super::goal::Run>>,
     pub(super) mini_turn: Option<super::mini::summary::Measurement>,
     /// Changes when a restored transcript replaces the visible entries.
     pub(super) transcript_epoch: u64,
@@ -1595,6 +1617,7 @@ impl AppState {
             shell_turn: None,
             live_tab_job: None,
             aside_turn: None,
+            goal_run: None,
             mini_turn: None,
             transcript_epoch: 0,
             variant_request: None,
@@ -1856,6 +1879,7 @@ impl AppState {
         self.followups.pause();
         self.live_tab_job = None;
         self.aside_turn = None;
+        self.goal_run = None;
         self.session_id = Some(session.id);
         self.model_menu.invalidate();
         self.model_menu.query.clear();
@@ -2407,9 +2431,11 @@ impl AppState {
             } if self.busy
                 && *workspace_path == opencode_core::normalize_path(&self.workspace_root) =>
             {
-                self.restored_rows.insert(*message_id);
-                self.transcript
-                    .push(TranscriptEntry::User { text: text.clone() });
+                self.goal_receipt();
+                if self.restored_rows.insert(*message_id) {
+                    self.transcript
+                        .push(TranscriptEntry::User { text: text.clone() });
+                }
             }
             AgentEvent::ExternalPrompt { .. } => {}
             AgentEvent::SteerInjected {
@@ -3367,6 +3393,10 @@ impl AppState {
             return CustomCommandSubmit::NotCommand;
         };
         let prompt = expand_command_template(&template, parsed.args_text);
+        if super::goal::command(&prompt) || super::goal::command(&draft) {
+            self.push_notice(NoticeKind::Warning, super::goal::DIRECT);
+            return CustomCommandSubmit::Rejected;
+        }
         if super::mcp_prompt::command(&prompt).is_some() {
             self.push_notice(
                 NoticeKind::Warning,
@@ -3610,6 +3640,7 @@ impl AppState {
                 | Overlay::Diff(_)
                 | Overlay::Handoffs(_)
                 | Overlay::Aside(_)
+                | Overlay::Goal(_)
                 | Overlay::Settings(_)
                 | Overlay::Export(_)
                 | Overlay::Fork(_)
@@ -3633,7 +3664,7 @@ impl AppState {
     /// session filter; `PermissionResolved` clears it through the normal
     /// reducer because that event carries no session id.
     pub fn present_permission(&mut self, request: PermissionRequest) {
-        let interrupted_aside = matches!(self.overlay, Overlay::Aside(_));
+        let interrupted_review = matches!(self.overlay, Overlay::Aside(_) | Overlay::Goal(_));
         if !matches!(&self.overlay, Overlay::Jobs(menu) if menu.owns(&request)) {
             self.interrupt_review();
         }
@@ -3646,8 +3677,8 @@ impl AppState {
         } else {
             self.permission_backlog.push_back(request);
         }
-        if interrupted_aside {
-            // A letter typed into a disappearing side question must not
+        if interrupted_review {
+            // A letter typed into a disappearing review must not
             // approve the main turn's permission before it is painted.
             self.invalidate_permission_frame();
         }
@@ -3881,7 +3912,7 @@ impl AppState {
             Overlay::Jobs(menu) => menu.step(delta > 0, false),
             Overlay::Workers(menu) => menu.step(delta > 0, false),
             Overlay::Diff(menu) => menu.scroll(delta > 0, 1),
-            Overlay::Handoffs(_) | Overlay::Aside(_) => {}
+            Overlay::Handoffs(_) | Overlay::Aside(_) | Overlay::Goal(_) => {}
             Overlay::Media(menu) => {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
@@ -4028,6 +4059,7 @@ impl AppState {
             | Overlay::Diff(_)
             | Overlay::Handoffs(_)
             | Overlay::Aside(_)
+            | Overlay::Goal(_)
             | Overlay::Diagnostics(_)
             | Overlay::Todos(_)
             | Overlay::Stats(_)
@@ -4191,6 +4223,7 @@ impl AppState {
                         | BuiltinCommand::Diff
                         | BuiltinCommand::Handoffs
                         | BuiltinCommand::Aside
+                        | BuiltinCommand::Goal
                         | BuiltinCommand::Media
                         | BuiltinCommand::Diagnostics
                         | BuiltinCommand::Todos
@@ -4257,6 +4290,7 @@ impl AppState {
                     BuiltinCommand::Diff => self.request_diff(true),
                     BuiltinCommand::Handoffs => self.request_handoffs(true),
                     BuiltinCommand::Aside => self.request_aside(true),
+                    BuiltinCommand::Goal => self.request_goal(true),
                     BuiltinCommand::Export => self.request_export(true),
                     BuiltinCommand::Todos => {
                         self.open_todos(true);

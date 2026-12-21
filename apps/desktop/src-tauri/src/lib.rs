@@ -369,7 +369,7 @@ fn create_main_window<R: tauri::Runtime>(
             chat_window::disconnect(&handle);
             settings_window::disconnect(&handle);
             if let Some(runtime) = handle.try_state::<Arc<AppRuntime>>() {
-                runtime.disconnect_aside();
+                runtime.disconnect_reviews(true);
             }
         }
     });
@@ -426,6 +426,11 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             commands::open_workspace_stats,
             commands::read_workspace_stats,
             commands::close_workspace_stats,
+            commands::read_goal,
+            commands::prepare_goal,
+            commands::approve_goal,
+            commands::cancel_goal_review,
+            commands::pause_goal,
             commands::prepare_aside,
             commands::ask_aside,
             commands::cancel_aside,

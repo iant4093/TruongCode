@@ -85,11 +85,13 @@ describe('custom command validation (T79)', () => {
   it('reserves exactly the TUI + desktop built-in slash commands and rejects them for save', () => {
     expect([...RESERVED_COMMAND_NAMES].sort()).toEqual(
       [
+        'btw',
         'build',
         'clear',
         'compact',
         'export',
         'fork',
+        'goal',
         'import',
         'init',
         'mcp',
@@ -107,7 +109,7 @@ describe('custom command validation (T79)', () => {
         'undo',
       ].sort(),
     );
-    expect(RESERVED_COMMAND_NAMES).toHaveLength(20);
+    expect(RESERVED_COMMAND_NAMES).toHaveLength(22);
     for (const name of RESERVED_COMMAND_NAMES) {
       expect(isReservedCommandName(name)).toBe(true);
       const error = validateCommandName(name);
@@ -119,6 +121,14 @@ describe('custom command validation (T79)', () => {
     }
     expect(isReservedCommandName('review2')).toBe(false);
     expect(validateCommandName('review2')).toBeNull();
+  });
+
+  it.each(['btw', 'goal'])('protects /%s from template saves and preserves its legacy row', (name) => {
+    const legacy = setting({ name, path: '/work/.opencode/commands/' + name + '.md' });
+    expect(customCommandEditable(legacy)).toBe(false);
+    expect(commandNameFormatError(name)).toBeNull();
+    expect(validateCustomCommandForm(commandForm({ name })).name).toContain('/' + name);
+    expect(validateCommandName(name + '-helper')).toBeNull();
   });
 
   it('accepts slug names and rejects invalid, path-like, overlong and Windows device names', () => {
@@ -434,7 +444,11 @@ describe('custom command template expansion (T79)', () => {
     };
     const commands = buildDesktopCommands(menu);
     // All desktop built-ins remain, with the custom commands after.
-    expect(commands.filter((command) => command.builtin)).toHaveLength(21);
+    expect(commands.filter((command) => command.builtin).map((command) => command.name)).toEqual([
+      'compact', 'undo', 'redo', 'new', 'review', 'init', 'settings', 'secret', 'connect',
+      'model', 'agent', 'rename', 'export', 'import', 'open', 'fork', 'cd', 'terminal',
+      'mcp', 'goal', 'reload', 'btw',
+    ]);
     expect(commands.map((command) => command.name)).toContain('agent');
     expect(commands.map((command) => command.name)).toContain('secret');
     expect(commands.map((command) => command.name)).toContain('connect');

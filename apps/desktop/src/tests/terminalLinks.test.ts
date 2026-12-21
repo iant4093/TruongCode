@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
 import type { ILink, Terminal } from '@xterm/xterm';
+import type { DirectoryReview, TerminalDirectories } from '../lib/terminalDirectories';
 import { terminalFileProvider, terminalLinkClick, terminalLocations } from '../lib/terminalLinks';
 
 const parsed = (text: string) => terminalLocations(text).map((item) => item.location);
@@ -108,4 +109,32 @@ it('joins soft wraps with wide cells and revokes links on selection, output or s
   expect(open).toHaveBeenCalledTimes(1);
   id = null;
   provider.provideLinks(1, (links) => expect(links).toBeUndefined());
+});
+
+it('passes the exact directory and rechecks its lifetime before and after navigation', () => {
+  const fake = fakeTerminal();
+  let valid = true;
+  const review = vi.fn((): DirectoryReview | null => valid
+    ? { directoryHint: 'file:///work/child', current: () => valid }
+    : null);
+  const directories: TerminalDirectories = {
+    start: vi.fn(), stop: vi.fn(), dispose: vi.fn(), clear: vi.fn(), review,
+  };
+  const open = vi.fn();
+  const provider = terminalFileProvider(fake.term, true, () => 'pty', open, directories);
+  let link!: ILink;
+  provider.provideLinks(1, (links) => { link = links![0]!; });
+  expect(review).toHaveBeenCalledWith({ x: 4, y: 1 }, { x: 7, y: 2 });
+  link.activate(click({ metaKey: true }), link.text);
+  const guard = open.mock.calls[0]![2] as DirectoryReview;
+  expect(guard.directoryHint).toBe('file:///work/child');
+  expect(guard.current()).toBe(true);
+  valid = false;
+  expect(guard.current()).toBe(false);
+  link.activate(click({ metaKey: true }), link.text);
+  expect(open).toHaveBeenCalledTimes(1);
+  provider.provideLinks(1, (links) => expect(links).toBeUndefined());
+  valid = true;
+  fake.rewrite();
+  expect(guard.current()).toBe(false);
 });

@@ -22907,9 +22907,12 @@ async fn another_model_session_is_viewable_while_busy_and_usable_after_hidden_fi
 /// restores the running workspace's full transcript.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cross_workspace_viewing_while_busy_keeps_the_turn_running_and_returns() {
+    // Steering releases the running shell immediately. Keep the provider
+    // response pending until we have inspected the hidden, still-running turn.
+    let (reply, release) = ScriptedTurn::gated(text_turn("A finished across workspaces"));
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn(&delayed_shell(1800, None))),
-        ScriptedTurn::new(text_turn("A finished across workspaces")),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(30_000, None))),
+        reply,
         ScriptedTurn::new(text_turn("New workspace-two thread answer")),
     ])
     .await;
@@ -22936,6 +22939,16 @@ async fn cross_workspace_viewing_while_busy_keeps_the_turn_running_and_returns()
         .await
         .expect("prompt accepted");
     wait_for_tool_started(&sink, session_a.id, "bash", EVENT_TIMEOUT).await;
+    wait_for_event(
+        &sink,
+        |event| {
+            matches!(event, AgentEvent::ToolCallProgress { session_id, delta, .. }
+            if *session_id == session_a.id && delta == "Running in foreground")
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("workspace one's shell is ready to receive a steer");
     let events_before_hidden = sink.events().len();
 
     // Open a session in another workspace while A's turn runs: allowed, no
@@ -23072,6 +23085,10 @@ async fn cross_workspace_viewing_while_busy_keeps_the_turn_running_and_returns()
         .iter()
         .any(|session| session.id == session_a.id));
 
+    wait_for_requests(&provider, 2, EVENT_TIMEOUT).await;
+    release
+        .send(())
+        .expect("the steered turn is waiting for its response");
     // The hidden A turn finishes while the new workspace-two session is shown:
     // its events reached the frontend through the background bridge, the
     // displayed session/workspace did not change, and the background runtime is
@@ -36509,6 +36526,7 @@ mod closed_tabs;
 mod draft_picks;
 mod empty_sessions;
 mod fork_origin;
+mod goal;
 mod jobs;
 mod markdown_export;
 mod move_review;

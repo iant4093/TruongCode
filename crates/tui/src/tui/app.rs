@@ -69,6 +69,8 @@ use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, U
 mod aside_guard;
 #[path = "aside_host.rs"]
 mod aside_host;
+#[path = "goal_host.rs"]
+mod goal_host;
 pub use aside_guard::Guard;
 mod attention;
 mod clipboard;
@@ -142,6 +144,7 @@ type ReviewedPrompt = Box<dyn Fn(&Message) -> Result<(), AgentError> + Send + Sy
 
 /// A paid request is deliberately disjoint from automatic queue drains.
 enum TurnSource {
+    Goal(Box<crate::runtime::goal::ApprovedGoal>),
     Reviewed(ReviewedPrompt),
     Prompt,
     Queue,
@@ -231,6 +234,9 @@ pub(crate) struct Host {
     /// ordinary turn in this workspace with its original prompt brokers.
     live_tabs: std::collections::BTreeMap<Uuid, Box<Host>>,
     live_checked: Option<std::time::Instant>,
+    // Only the foreground host owns a strong reference. A parked or
+    // dropped tab immediately revokes pending Git removal callbacks.
+    checkout_owner: Arc<()>,
     saved_drafts: Option<stash_host::store::Store>,
     variant_base: Option<local_commands::VariantDefaults>,
     options: TuiOptions,
@@ -570,6 +576,7 @@ impl Host {
             variant_base: None,
             live_tabs: Default::default(),
             live_checked: None,
+            checkout_owner: Arc::new(()),
             workspaces: workspace_host::Workspaces::new(&runtime.workspace_root),
             saved_drafts: stash_host::store::Store::new(&runtime),
             runtime,
@@ -639,6 +646,11 @@ impl Host {
                 NoticeKind::Warning,
                 "Use /paste-image or Ctrl+X Y in the terminal to read the clipboard.",
             );
+            return;
+        }
+        if super::goal::command(prompt) {
+            self.state
+                .push_notice(NoticeKind::Warning, super::goal::DIRECT);
             return;
         }
         if super::aside::command(prompt) {
@@ -1005,7 +1017,10 @@ impl Host {
                 if !local
                     && matches!(
                         self.state.overlay,
-                        Overlay::Diff(_) | Overlay::Handoffs(_) | Overlay::Aside(_)
+                        Overlay::Diff(_)
+                            | Overlay::Handoffs(_)
+                            | Overlay::Aside(_)
+                            | Overlay::Goal(_)
                     )
                 {
                     self.state.close_overlay();
@@ -1117,6 +1132,9 @@ impl Host {
             }
             Event::Resize(_, _) => {
                 self.state.invalidate_permission_frame();
+                if let Overlay::Goal(menu) = &mut self.state.overlay {
+                    menu.invalidate();
+                }
                 if let Overlay::Aside(menu) = &mut self.state.overlay {
                     menu.invalidate();
                 }
@@ -1245,6 +1263,11 @@ impl Host {
             self.state.overlay,
             Overlay::Diagnostics(_) | Overlay::Todos(_) | Overlay::Palette(_)
         ) && !matches!(effect, Effect::Quit | Effect::CancelTurn)
+        {
+            return;
+        }
+        if matches!(self.state.overlay, Overlay::Goal(_))
+            && !matches!(effect, Effect::Goal(_) | Effect::Quit | Effect::CancelTurn)
         {
             return;
         }
@@ -1453,6 +1476,7 @@ impl Host {
             Effect::OpenHandoffs(session) => self.open_handoffs(session),
             Effect::SaveHandoffs(ticket) => self.save_handoffs(ticket),
             Effect::Aside(ticket) => self.aside_action(ticket),
+            Effect::Goal(ticket) => self.goal_action(ticket),
             Effect::Queue(request) => {
                 if self.prompt_owner(request.session).is_some() {
                     self.state.apply_queue_request(request, self.active_job);
@@ -1849,6 +1873,11 @@ impl Host {
     }
 
     fn steer_turn(&mut self, session: Uuid) {
+        if super::goal::command(&self.state.composer.text()) {
+            self.state
+                .push_notice(NoticeKind::Warning, super::goal::DIRECT);
+            return;
+        }
         let Some(runner) = self.active_parent(session) else {
             self.state.push_notice(
                 NoticeKind::Warning,
@@ -1874,19 +1903,26 @@ impl Host {
     }
 
     fn start_turn(&mut self, prompt: String, source: TurnSource) {
+        if super::goal::command(&prompt) {
+            self.state
+                .push_notice(NoticeKind::Warning, super::goal::DIRECT);
+            return;
+        }
         self.turn_children.clear();
         // A cancelled runner has a spent cancellation token; rebuild it before
         // starting the next turn so it can actually run.
-        if !matches!(source, TurnSource::ConfirmedFast | TurnSource::Reviewed(_))
-            && (self.runner.is_cancelled() || self.mcp_runner_stale())
+        if !matches!(
+            source,
+            TurnSource::ConfirmedFast | TurnSource::Reviewed(_) | TurnSource::Goal(_)
+        ) && (self.runner.is_cancelled() || self.mcp_runner_stale())
         {
             self.rebuild_runner();
         }
         // T58: accepting a new turn invalidates any pending redo (OpenCode
         // semantics: new work commits the undone state); undo history stays.
-        // A rejected handoff must not discard the other tab's redo. Its
-        // commit closure invalidates redo after the prompt is persisted.
-        if !matches!(source, TurnSource::Reviewed(_)) {
+        // A reviewed handoff or goal invalidates redo in the commit
+        // callback only after the prompt is durably appended.
+        if !matches!(source, TurnSource::Reviewed(_) | TurnSource::Goal(_)) {
             self.runtime
                 .snapshot_history
                 .invalidate_redo(&self.runtime.snapshot_manager, self.session_id);
@@ -1900,7 +1936,8 @@ impl Host {
         let job_id = self.job_seq;
         self.active_job = Some(job_id);
         self.state.debug.start();
-        self.state.live_tab_job = (self.options.mini_replay.is_none()
+        self.state.live_tab_job = (!matches!(source, TurnSource::Goal(_))
+            && self.options.mini_replay.is_none()
             && !self.options.mini_scrollback
             && self.active_agent.is_none()
             && matches!(self.state.mode, AgentMode::Build | AgentMode::Plan)
@@ -1908,7 +1945,7 @@ impl Host {
         .then_some(job_id);
         // A forwarded prompt only becomes visible at commit. It cannot
         // establish a local context boundary at submission time.
-        if !matches!(source, TurnSource::Reviewed(_)) {
+        if !matches!(source, TurnSource::Reviewed(_) | TurnSource::Goal(_)) {
             self.state.begin_aside_turn(self.session_id, job_id);
         }
         self.state
@@ -1924,6 +1961,7 @@ impl Host {
         let files = self.state.pending_files.take();
         tokio::spawn(async move {
             let result = match source {
+                TurnSource::Goal(approved) => runner.run_goal_turn(approved.as_ref()).await,
                 TurnSource::Reviewed(commit) => {
                     runner.run_reviewed_turn(&prompt, commit.as_ref()).await
                 }
@@ -1978,6 +2016,7 @@ impl Host {
                     | Overlay::Diff(_)
                     | Overlay::Handoffs(_)
                     | Overlay::Aside(_)
+                    | Overlay::Goal(_)
                     | Overlay::Diagnostics(_)
                     | Overlay::Todos(_)
                     | Overlay::Stats(_)
@@ -2622,6 +2661,7 @@ impl Host {
     /// Cancel whichever turn/subtask is active and drop the per-turn runner
     /// handles (used before creating or switching sessions).
     fn cancel_turn(&mut self) {
+        self.checkout_owner = Arc::new(());
         self.state.abort_aside_turn();
         self.state.interrupt_queue();
         self.state.followups.pause();
@@ -2643,6 +2683,7 @@ impl Host {
     }
 
     fn cancel_active_work(&mut self) {
+        self.checkout_owner = Arc::new(());
         self.state.abort_aside_turn();
         self.state.prompt_images = None;
         self.bells = Default::default();
@@ -2867,6 +2908,10 @@ impl Host {
                 "Cannot start a command while a turn is running — press Esc to cancel first",
             );
             self.state.composer.set_text(&invocation.draft);
+            return;
+        }
+        if super::goal::command(&invocation.draft) || super::goal::command(&invocation.prompt) {
+            self.fail_command(&invocation, super::goal::DIRECT);
             return;
         }
         self.turn_children.clear();
@@ -3455,6 +3500,7 @@ impl Host {
                         | Overlay::Diff(_)
                         | Overlay::Handoffs(_)
                         | Overlay::Aside(_)
+                        | Overlay::Goal(_)
                 ) {
                     self.deferred_shell = Some(session_id);
                     return;
@@ -3520,6 +3566,7 @@ impl Host {
                         self.rebuild_runner();
                     }
                 }
+                self.finish_goal(job_id);
                 self.state
                     .finish_aside_turn(job_id, can_continue && !denied);
                 // Recheck the source after the turn, before dispatching any
@@ -3727,6 +3774,7 @@ mod tests {
     mod file_search;
     mod fork_picker;
     mod git_diff;
+    mod goal;
     mod jobs;
     mod lineage;
     mod live_replay;

@@ -167,6 +167,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X Y or /paste-image", "Stage one local clipboard image · /detach to remove"),
     ("Ctrl+X X or /export", "Save visible prompts and replies · Ctrl+Y confirms"),
     ("Ctrl+X B or /fork", "Branch before a prompt · /fork N copies through N"),
+    ("/goal", "Review an objective · /goal pause, resume or clear"),
     ("/lineage", "Open a fork’s source or a direct copy"),
     ("Ctrl+X L or /problems", "Filter live diagnostics · Tab by severity"),
     ("Ctrl+X . or Ctrl+F2", "Next favorite model"),
@@ -733,6 +734,12 @@ impl AppState {
         }
 
         if key.code == KeyCode::Enter && !alt && !shift {
+            if super::goal::command(&self.composer.text()) {
+                if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+                    return Vec::new();
+                }
+                return self.request_goal(true);
+            }
             if let Some(effects) = self.typed_mcp_prompt(key.kind == KeyEventKind::Press) {
                 return effects;
             }
@@ -828,6 +835,7 @@ impl AppState {
         if key.code == KeyCode::Enter {
             if shift || alt {
                 self.composer.insert_char('\n');
+                self.note_goal_edit(key.kind);
                 self.refresh_completion_overlay();
                 return Vec::new();
             }
@@ -919,14 +927,17 @@ impl AppState {
                     }
                 }
                 self.composer.insert_char(ch);
+                self.note_goal_edit(key.kind);
                 self.refresh_completion_overlay();
             }
             KeyCode::Backspace => {
                 self.composer.backspace();
+                self.note_goal_edit(key.kind);
                 self.refresh_completion_overlay();
             }
             KeyCode::Delete => {
                 self.composer.delete();
+                self.note_goal_edit(key.kind);
                 self.refresh_completion_overlay();
             }
             KeyCode::Left => {
@@ -974,6 +985,14 @@ impl AppState {
         Vec::new()
     }
 
+    fn note_goal_edit(&mut self, kind: KeyEventKind) {
+        self.composer.typed_goal = if kind == KeyEventKind::Press {
+            super::goal::Typed::capture(&self.composer)
+        } else {
+            None
+        };
+    }
+
     fn tab_shortcut(&self, key: KeyEvent, leader: bool) -> Option<TabAction> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -1012,7 +1031,8 @@ impl AppState {
     // Shared by ordinary Enter and a confirmed Fast turn. Capture history
     // and file markers only after the host has accepted the paid request.
     pub(super) fn take_direct_prompt(&mut self) -> Option<String> {
-        if super::mcp_prompt::command(&self.composer.text()).is_some()
+        if super::goal::command(&self.composer.text())
+            || super::mcp_prompt::command(&self.composer.text()).is_some()
             || super::credentials::reserved(&self.composer.text())
             || self.composer.rejected_setup
         {
@@ -1071,6 +1091,14 @@ impl AppState {
         }
         if matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
             self.leader_at = None;
+        }
+        if let Overlay::Goal(menu) = &mut self.overlay {
+            match kind {
+                MouseEventKind::ScrollUp => menu.scroll(KeyCode::Up),
+                MouseEventKind::ScrollDown => menu.scroll(KeyCode::Down),
+                _ => {}
+            }
+            return;
         }
         if let Overlay::Aside(menu) = &mut self.overlay {
             menu.wheel(kind);
@@ -1523,6 +1551,9 @@ impl AppState {
             && self.activity_switch_available()
         {
             return self.switch_activity();
+        }
+        if matches!(self.overlay, Overlay::Goal(_)) {
+            return self.goal_key(key);
         }
         if matches!(self.overlay, Overlay::Aside(_)) {
             return self.aside_key(key);

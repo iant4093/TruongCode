@@ -56,6 +56,7 @@ mod diff;
 mod excerpt;
 mod export;
 mod fork;
+mod goal;
 pub(super) mod jobs;
 mod mcp;
 mod mcp_prompt;
@@ -78,7 +79,9 @@ const MAX_COMPACTION_LINES: usize = 16;
 
 /// Render one complete frame of the TUI.
 pub fn draw(frame: &mut Frame, state: &AppState) {
-    if let Some(menu) = state.displayed_aside() {
+    if let Some(menu) = state.displayed_goal() {
+        goal::draw(frame, menu);
+    } else if let Some(menu) = state.displayed_aside() {
         aside::draw(frame, menu);
     } else if let Some(menu) = state.displayed_handoffs() {
         session_settings::draw(frame, menu);
@@ -96,6 +99,18 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
     if !state.accepts_scrollbar() {
         state.scrollbar_input = None;
+    }
+    if let Some(menu) = state.displayed_goal() {
+        let paint = goal::draw(frame, menu);
+        if let Overlay::Goal(menu) = &mut state.overlay {
+            menu.paint = paint;
+        }
+        super::theme::colors::finish(frame, state.monochrome());
+        state.debug.painted(start.elapsed());
+        return;
+    }
+    if let Overlay::Goal(menu) = &mut state.overlay {
+        menu.invalidate();
     }
     if let Some(menu) = state.displayed_aside() {
         let paint = aside::draw(frame, menu);
@@ -695,7 +710,12 @@ fn status_glyph(state: &AppState, theme: &Theme) -> (String, String, Style) {
         } else {
             (
                 glyph.to_owned(),
-                "running".to_owned(),
+                if state.goal_active() {
+                    "goal running"
+                } else {
+                    "running"
+                }
+                .to_owned(),
                 Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
             )
         }
@@ -1426,6 +1446,8 @@ fn render_composer(
     } else if state.busy {
         if state.cancelling {
             " prompt · cancelling… ".to_owned()
+        } else if state.goal_active() {
+            " goal running · /goal pause ".to_owned()
         } else {
             " prompt · running… ".to_owned()
         }
@@ -1582,7 +1604,11 @@ fn render_composer(
         if state.cancelling {
             "cancelling — waiting for the runner to stop…".to_owned()
         } else {
-            "running — Esc cancels the turn".to_owned()
+            if state.goal_active() {
+                "Goal running · Esc pauses this turn".to_owned()
+            } else {
+                "running — Esc cancels the turn".to_owned()
+            }
         }
     } else if state.has_files() {
         "Add a prompt or press Enter to send the staged files".to_owned()
@@ -1903,6 +1929,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         | Overlay::Todos(_)
         | Overlay::Handoffs(_)
         | Overlay::Aside(_)
+        | Overlay::Goal(_)
         | Overlay::Credentials(_) => {}
         Overlay::Lineage(_) => {
             add_key_hint(&mut spans, "↑↓", "select", theme);
@@ -2638,7 +2665,11 @@ fn render_modal_overlays(
         Overlay::Mcp(menu) => mcp::draw(frame, area, menu, theme),
         Overlay::Workspaces(menu) => render_workspaces(frame, area, menu, theme),
         Overlay::Tabs { .. } => render_tab_picker(frame, area, state, theme),
-        Overlay::Debug(_) | Overlay::Todos(_) | Overlay::Handoffs(_) | Overlay::Aside(_) => {}
+        Overlay::Debug(_)
+        | Overlay::Todos(_)
+        | Overlay::Handoffs(_)
+        | Overlay::Aside(_)
+        | Overlay::Goal(_) => {}
         Overlay::Lineage(menu) => render_lineage(frame, area, menu, theme),
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
         Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),

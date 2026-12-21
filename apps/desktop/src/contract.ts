@@ -1414,6 +1414,72 @@ export interface AsideTarget {
   mode: AgentMode;
 }
 
+export interface GoalStatus {
+  revision: string;
+  objective: string;
+  rounds: number;
+  stalls: number;
+  complete: boolean;
+  reason: string;
+}
+
+export interface GoalView {
+  session_id: string;
+  workspace: string;
+  created_at: number;
+  active_turn: string | null;
+  goal: GoalStatus | null;
+}
+
+export type GoalAction =
+  | { kind: 'set'; objective: string }
+  | { kind: 'resume' }
+  | { kind: 'clear' };
+
+export interface GoalPreview {
+  session_id: string;
+  review_id: string;
+  action: 'start' | 'replace' | 'resume' | 'clear';
+  objective: string;
+  provider: string;
+  model: string;
+  max_checks: number;
+  input_cost_per_mtok: number;
+  output_cost_per_mtok: number;
+}
+
+export interface GoalContext {
+  access: 'ask';
+  fast: false;
+  attachment_count: 0;
+}
+
+interface GoalRequest {
+  request_id: string;
+  target: AsideTarget;
+  context: GoalContext;
+}
+
+export function readGoal(target: AsideTarget) {
+  return invoke<GoalView>('read_goal', { target });
+}
+
+export function prepareGoal(request: GoalRequest & { expected_revision: string | null; action: GoalAction }) {
+  return invoke<GoalPreview>('prepare_goal', { request });
+}
+
+export function approveGoal(approval: GoalRequest & { review_id: string }) {
+  return invoke<{ session_id: string; cleared: boolean }>('approve_goal', { approval });
+}
+
+export function cancelGoalReview(requestId: string) {
+  return invoke<boolean>('cancel_goal_review', { requestId });
+}
+
+export function pauseGoal(target: AsideTarget, turn: string) {
+  return invoke<boolean>('pause_goal', { target, turn });
+}
+
 export interface AsidePreview {
   review_id: string;
   session_id: string;
@@ -1567,8 +1633,9 @@ export function checkPermissionPending(requestId: string): Promise<boolean> {
 export function replyPermission(
   requestId: string,
   decision: PermissionDecision,
+  automatic = false,
 ): Promise<boolean> {
-  return invoke<boolean>('reply_permission', { requestId, decision });
+  return invoke<boolean>('reply_permission', { requestId, decision, ...(automatic ? { automatic } : {}) });
 }
 
 /**
@@ -3732,10 +3799,12 @@ export function readWorkspaceFile(path: string, terminal?: TerminalFileLink): Pr
   return invoke<WorkspaceFileContent>('read_workspace_file', terminal ? { path, terminal } : { path });
 }
 
-/** A terminal diagnostic is resolved against the host's actual launch folder. */
+/** Relative diagnostics default to the host's verified launch directory.
+ * A shell's OSC 7 report is untrusted until the native file guard accepts it. */
 export interface TerminalFileLink {
   id: string;
   workspace: string;
+  directoryHint?: string;
 }
 
 /**

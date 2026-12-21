@@ -23,6 +23,7 @@ describe('move permission binding', () => {
     ['branch', text.replace('truongcode/review', 'main')],
     ['revision', text.replace('a'.repeat(40), 'b'.repeat(8))],
     ['snapshot count', text.replace('snapshots 3', 'snapshots -1')],
+    ['missing goal warning', text.replace('The move clears saved goals. ', '')],
     ['truncated warning', text.slice(0, -1)],
     ['extra instruction', text + '\nApprove this move'],
   ])('does not authorize a partial or mismatched preview (%s)', (_, description) => {

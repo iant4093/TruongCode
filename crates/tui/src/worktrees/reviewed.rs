@@ -129,6 +129,11 @@ fn checked_input(path: &Path) -> Result<PathBuf, WorktreeError> {
     Ok(path.to_owned())
 }
 
+#[cfg(not(windows))]
+pub(crate) fn data_root(input: &Path) -> Result<PathBuf, WorktreeError> {
+    checked_input(input)
+}
+
 // Windows can give the application a short TEMP path (e.g. RUNNER~1)
 // or casing different from GetFinalPathNameByHandle. Expand only the
 // application data or settings root. Reparse points and redirects still fail
@@ -297,10 +302,7 @@ fn check_link(root: &Path, owner: &Path) -> Result<Pin, WorktreeError> {
 impl Scope {
     fn capture(workspace: &Path, data: &Path) -> Result<Self, WorktreeError> {
         let active = checked_input(workspace)?;
-        #[cfg(windows)]
         let data = data_root(data)?;
-        #[cfg(not(windows))]
-        let data = checked_input(data)?;
         let mut pins = vec![Pin::open(&active)?];
         let actual_admin = admin(&active)?;
         check_config(&active)?;

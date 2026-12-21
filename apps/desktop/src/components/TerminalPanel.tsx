@@ -68,6 +68,7 @@ import {
 import { TerminalStatus } from './PanelStatus';
 import { TerminalPasteDialog, type PendingTerminalPaste } from './TerminalPasteDialog';
 import { bracketedPaste, terminalPaste, TERMINAL_INPUT_LIMIT } from '../lib/terminalPaste';
+import { terminalBell } from '../lib/terminalBell';
 import { terminalTextInput } from '../lib/terminalTextInput';
 import { TerminalTabs } from './TerminalTabs';
 import { TerminalDivider, TerminalSplitButton, type TerminalSplitAction } from './TerminalSplit';
@@ -76,6 +77,7 @@ import {
   TERMINAL_SPLIT_MIN_WIDTH, type TerminalSplit,
 } from '../lib/terminalSplit';
 import { Terminal } from '@xterm/xterm';
+import { terminalDirectories, type TerminalDirectories } from '../lib/terminalDirectories';
 import { terminalFileProvider, terminalLinkClick, type TerminalLocation } from '../lib/terminalLinks';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
@@ -251,12 +253,20 @@ interface TerminalRuntime {
   searchResults: { dispose(): void };
   fileLinks?: { dispose(): void };
   prompts?: TerminalPrompts;
+  bell?: ReturnType<typeof terminalBell>;
+  directories?: TerminalDirectories;
   container: HTMLDivElement;
   /** Unsent input until the PTY is attached. Null rejects an oversized batch. */
   pendingInput: string | null;
   nativePasteFallback: boolean;
   textInput?: ReturnType<typeof terminalTextInput>;
   launch: number;
+}
+
+function stopTerminalOutput(runtime: TerminalRuntime) {
+  runtime.prompts?.stop();
+  runtime.directories?.stop();
+  runtime.bell?.dispose();
 }
 
 interface TerminalMenuState {
@@ -306,6 +316,15 @@ function pasteShortcutLabel(isMac: boolean): string {
   return isMac ? '⌘V' : 'Ctrl+Shift+V';
 }
 
+// xterm computes mouse cells from viewport coordinates and its own raw
+// font metrics. Its host cancels the app frame's CSS zoom, so scale the
+// resolved font instead. Stored appearance choices stay in logical pixels.
+function terminalPixelFontSize(size: number): number {
+  if (typeof document === 'undefined') return size;
+  const zoom = Number(document.documentElement.style.getPropertyValue('--ui-zoom'));
+  return zoom > 0 && Number.isFinite(zoom) ? Math.round(size * zoom * 100) / 100 : size;
+}
+
 /**
  * xterm options for a new runtime: fixed panel options + the current T96/T109
  * appearance (font family stack, size, line height, cursor style/blink) + the
@@ -316,7 +335,7 @@ function terminalOptions(
   appearance: TerminalAppearancePreferences = {},
   palette: TerminalPalettePreference = DEFAULT_TERMINAL_PALETTE,
 ) {
-  return mergeTerminalOptions(
+  const options = mergeTerminalOptions(
     {
       // T103: `@xterm/addon-search@0.16` (the official SearchAddon for xterm 6)
       // needs xterm's proposed API for its selection position (`getSelectionPosition`)
@@ -343,6 +362,7 @@ function terminalOptions(
     appearance,
     readTerminalSystemMono(),
   );
+  return { ...options, fontSize: terminalPixelFontSize(options.fontSize) };
 }
 
 interface TerminalPaletteSurface {
@@ -399,6 +419,8 @@ function TerminalPanelImpl({
   const [listeners, setListeners] = useState<'pending' | 'failed' | 'ready'>('pending');
   const [listenerAttempt, setListenerAttempt] = useState(0);
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
+  const [ringing, setRinging] = useState<ReadonlySet<string>>(() => new Set());
+  const [clearEnabled, setClearEnabled] = useState(false);
   const [activeKey, setActiveKeyState] = useState<number | null>(null);
   const [split, setSplitState] = useState<TerminalSplit | null>(null);
   const [width, setWidth] = useState(0);
@@ -516,6 +538,7 @@ function TerminalPanelImpl({
   const containersRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const panesRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const clearButton = useRef<HTMLButtonElement>(null);
 
   openRef.current = open;
   visibleRef.current = visible;
@@ -845,15 +868,19 @@ function TerminalPanelImpl({
         return tab?.status === 'running' ? tab.id : null;
       }
       if (openFileRef.current) {
+        runtime.directories = terminalDirectories(term);
         runtime.fileLinks = term.registerLinkProvider(terminalFileProvider(
-          term, isMacPlatform(), running, (location, id) => {
+          term, isMacPlatform(), running, (location, id, directory) => {
             if (activeKeyRef.current !== key || menuValueRef.current) return;
             const owner = ownerRef.current;
             const revision = ++actionRevision.current;
             const current = () => revision === actionRevision.current && owner === ownerRef.current &&
-              running() === id && activeKeyRef.current === key && !menuValueRef.current;
-            openFileRef.current?.(location, { id, workspace: owner.workspace }, current);
-          },
+              running() === id && activeKeyRef.current === key && !menuValueRef.current &&
+              (!directory || directory.current());
+            const link: TerminalFileLink = { id, workspace: owner.workspace };
+            if (directory?.directoryHint) link.directoryHint = directory.directoryHint;
+            openFileRef.current?.(location, link, current);
+          }, runtime.directories,
         ));
       }
 
@@ -993,12 +1020,25 @@ function TerminalPanelImpl({
         // must neither undo that exit nor affect the next launch.
         startingRef.current.delete(runtime);
         runtime.prompts?.start();
+        runtime.directories?.start();
+        runtime.bell = terminalBell(runtime.term,
+          () => openRef.current && visibleRef.current && !document.hidden,
+          (on) => {
+            if (!mountedRef.current) return;
+            setRinging((current) => {
+              const next = new Set(current);
+              if (on) next.add(info.id);
+              else next.delete(info.id);
+              return next;
+            });
+          },
+        );
         try {
           if (chat) await attachTerminal(info.id, workspace, chat);
           else await attachTerminal(info.id, workspace);
         } catch (reason) {
           if (stillStarting()) {
-            runtime.prompts?.stop();
+            stopTerminalOutput(runtime);
             runtime.pendingInput = '';
             void closeTerminal(info.id).catch(() => undefined);
             updateTabs((current) => applyTerminalFailure(current, key, terminalErrorMessage(reason)));
@@ -1007,7 +1047,7 @@ function TerminalPanelImpl({
         }
         if (!stillStarting()) return;
         if (changed()) {
-          runtime.prompts?.stop();
+          stopTerminalOutput(runtime);
           void closeTerminal(info.id).catch(() => undefined);
           return;
         }
@@ -1042,7 +1082,9 @@ function TerminalPanelImpl({
   const disposeRuntime = useCallback((runtime: TerminalRuntime) => {
     try {
       runtime.textInput?.dispose();
+      runtime.bell?.dispose();
       runtime.prompts?.dispose();
+      runtime.directories?.dispose();
       runtime.fileLinks?.dispose();
       runtime.searchResults.dispose();
     } catch {
@@ -1194,7 +1236,7 @@ function TerminalPanelImpl({
       const searchWasOpen = searchRef.current.open && activeKeyRef.current === key;
       clearRuntimeSearch(runtime);
       try {
-        runtime.prompts?.stop();
+        stopTerminalOutput(runtime);
         runtime.term.reset();
       } catch {
         // A fresh shell still works even if reset failed.
@@ -1311,20 +1353,25 @@ function TerminalPanelImpl({
           focusRuntime(current.key);
           return;
         case 'clear':
-          runtime?.term.clear();
-          runtime?.prompts?.start();
+          // Check the live buffer at activation, including keyboard clicks.
+          // A full-screen application may have started with the menu open.
+          if (runtime?.term.buffer.active.type !== 'normal') {
+            focusRuntime(current.key);
+            return;
+          }
+          runtime.term.clear();
+          runtime.prompts?.start();
+          runtime.directories?.clear();
           // T103: the cleared buffer invalidates the old match count; swap in
           // a fresh SearchAddon (its line cache would otherwise still hold the
           // pre-clear rows) and re-run the live query on the new buffer.
-          if (runtime !== undefined) {
-            rebuildRuntimeSearch(current.key, runtime);
-            if (searchRef.current.open && current.key === activeKeyRef.current) {
-              runSearchRef.current('restart');
-              // Keep the search interaction active: focus stays in the query
-              // field (Esc still closes the bar and returns to the terminal).
-              searchInputRef.current?.focus();
-              return;
-            }
+          rebuildRuntimeSearch(current.key, runtime);
+          if (searchRef.current.open && current.key === activeKeyRef.current) {
+            runSearchRef.current('restart');
+            // Keep the search interaction active: focus stays in the query
+            // field (Esc still closes the bar and returns to the terminal).
+            searchInputRef.current?.focus();
+            return;
           }
           focusRuntime(current.key);
           return;
@@ -1420,8 +1467,10 @@ function TerminalPanelImpl({
       const tab = tabsRef.current.find((item) => item.id === event.id);
       if (!tab || tab.status === 'exited') return;
       const runtime = runtimesRef.current.get(tab.key);
-      runtime?.prompts?.stop();
-      if (runtime) runtime.pendingInput = '';
+      if (runtime) {
+        stopTerminalOutput(runtime);
+        runtime.pendingInput = '';
+      }
       if (tab.key === activeKeyRef.current) actionRevision.current++;
       updateTabs((current) => applyTerminalExit(current, event));
       if (menuValueRef.current?.key === tab.key) setMenu(null);
@@ -1633,13 +1682,15 @@ function TerminalPanelImpl({
       const theme = terminalPaletteTheme(paletteRef.current, scheme, preset);
       // T109: `system` follows the app's live `--font-mono`; a curated family
       // keeps its own fixed stack (the observer must never override it).
-      const resolvedFontFamily = resolveTerminalAppearance(
+      const appearance = resolveTerminalAppearance(
         appearanceRef.current,
         readTerminalSystemMono(),
-      ).fontFamily;
+      );
+      const pixels = terminalPixelFontSize(appearance.fontSize);
       for (const runtime of runtimesRef.current.values()) {
         runtime.term.options.theme = theme;
-        runtime.term.options.fontFamily = resolvedFontFamily;
+        runtime.term.options.fontFamily = appearance.fontFamily;
+        runtime.term.options.fontSize = pixels;
       }
       const nextSurface = currentPaletteSurface(paletteRef.current);
       const nextSurfaceKey = `${nextSurface.background}|${nextSurface.foreground}`;
@@ -1729,7 +1780,7 @@ function TerminalPanelImpl({
       const viewportY = buffer?.viewportY ?? 0;
       const atBottom = buffer === undefined || viewportY >= buffer.baseY;
       try {
-        if (fontSizeChanged) runtime.term.options.fontSize = fontSize;
+        if (fontSizeChanged) runtime.term.options.fontSize = terminalPixelFontSize(fontSize);
         if (fontFamilyChanged) runtime.term.options.fontFamily = fontFamilyStack;
         if (lineHeightChanged) runtime.term.options.lineHeight = lineHeight;
         if (cursorStyleChanged) runtime.term.options.cursorStyle = cursorStyle;
@@ -1764,6 +1815,24 @@ function TerminalPanelImpl({
     });
     return () => cancelAnimationFrame(frame);
   }, [fontSize, fontFamily, lineHeight, cursorStyle, cursorBlink, fitActive]);
+
+  // Follow alternate-screen transitions without reopening the menu or
+  // moving the keyboard selection to a different action under the user's hand.
+  useLayoutEffect(() => {
+    if (!menu) return;
+    const buffer = runtimesRef.current.get(menu.key)?.term.buffer;
+    const sync = () => {
+      if (menuValueRef.current !== menu) return;
+      const enabled = buffer?.active.type === 'normal';
+      if (!enabled && document.activeElement === clearButton.current) {
+        menuRef.current?.focus({ preventScroll: true });
+      }
+      setClearEnabled(enabled);
+    };
+    sync();
+    const changes = buffer?.onBufferChange(sync);
+    return () => changes?.dispose();
+  }, [menu]);
 
   // Context menu: focus first item, close on outside pointer/window blur.
   useEffect(() => {
@@ -2055,7 +2124,7 @@ function TerminalPanelImpl({
         onKeyDown={handleResizeKeyDown}
       />
       <div className="terminal-tabstrip">
-        <TerminalTabs key={workspacePath} tabs={tabs} active={activeKey} shown={shown} width={width}
+        <TerminalTabs key={workspacePath} tabs={tabs} ringing={ringing} active={activeKey} shown={shown} width={width}
           newTabShortcut={newTabShortcut} newTabAria={newTabAria}
           side={tabSide} activate={activateTab} close={closeTab} create={createTab} move={moveTab} rename={renameTab} notice={setNotice} />
         <div className="terminal-panel-actions">
@@ -2369,6 +2438,7 @@ function TerminalPanelImpl({
       {menu !== null && (
         <div
           ref={menuRef}
+          tabIndex={-1}
           className="terminal-context-menu"
           role="menu"
           aria-label="Terminal actions"
@@ -2453,6 +2523,9 @@ function TerminalPanelImpl({
             type="button"
             role="menuitem"
             className="terminal-menu-item"
+            ref={clearButton}
+            disabled={!clearEnabled}
+            title={clearEnabled ? undefined : 'Unavailable on the alternate screen'}
             data-testid="terminal-menu-clear"
             onClick={() => handleMenuAction('clear')}
           >

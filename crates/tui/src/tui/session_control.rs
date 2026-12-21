@@ -19,6 +19,12 @@ use uuid::Uuid;
 mod idle;
 #[path = "session_control/live.rs"]
 mod live;
+#[path = "session_control/move_chat.rs"]
+mod move_chat;
+#[path = "session_control/remove.rs"]
+mod remove;
+#[path = "session_control/worktrees.rs"]
+mod worktrees;
 
 const STALE: &str = "The chat, project or permission changed. No action was taken.";
 const PRIVATE: &str = "The proposed chat action cannot be shown safely.";
@@ -31,6 +37,17 @@ fn stale() -> ToolError {
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    Move {
+        session_id: Uuid,
+        name: String,
+    },
+    WorktreeList {},
+    WorktreeRemove {
+        name: String,
+    },
+    WorktreeCreate {
+        name: String,
+    },
     Create {
         title: String,
     },
@@ -73,6 +90,19 @@ pub(super) struct Request {
 }
 
 enum Step {
+    Removal(
+        Arc<remove::Preview>,
+        oneshot::Sender<Result<remove::Lease, ToolError>>,
+    ),
+    ReviewMove(
+        Box<move_chat::Target>,
+        oneshot::Sender<Result<move_chat::Review, ToolError>>,
+    ),
+    ApplyMove(Box<move_chat::Review>, Reply),
+    Worktree(
+        Option<Arc<worktrees::Preview>>,
+        oneshot::Sender<Result<worktrees::Scope, ToolError>>,
+    ),
     Prepare(Action, oneshot::Sender<Result<Review, ToolError>>),
     Apply(Box<Review>, Reply),
 }
@@ -80,6 +110,26 @@ enum Step {
 impl Request {
     pub(super) fn handle(self, host: &mut Host) {
         match self.step {
+            Step::Removal(preview, tx) => {
+                if !tx.is_closed() {
+                    let _ = tx.send(preview.verify(host, &self.ctx));
+                }
+            }
+            Step::ReviewMove(target, tx) => {
+                if !tx.is_closed() {
+                    let _ = tx.send(target.preview(host, &self.ctx));
+                }
+            }
+            Step::ApplyMove(review, tx) => {
+                if !tx.is_closed() {
+                    let _ = tx.send(review.apply(host, &self.ctx));
+                }
+            }
+            Step::Worktree(preview, tx) => {
+                if !tx.is_closed() {
+                    let _ = tx.send(worktrees::scope(host, &self.ctx, preview.as_deref()));
+                }
+            }
             Step::Prepare(action, tx) => {
                 if !tx.is_closed() {
                     let _ = tx.send(prepare(host, &self.ctx, action));
@@ -94,6 +144,7 @@ impl Request {
     }
 }
 
+#[derive(Clone)]
 struct SessionTool(mpsc::UnboundedSender<Background>);
 
 pub(super) fn attach(
@@ -142,11 +193,12 @@ impl Tool for SessionTool {
 
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(self.name(),
-            "Only when the user asks, propose an action on a primary chat in this project. Create makes an empty Build chat. Create and rename require a title. Omit session_id only to rename this chat or create one. Prompt forwards text to another open tab without collecting its reply. It steers a live turn or starts a new billed turn in an idle tab. Interrupt stops the reviewed tab's current turn, workers and active background commands. Both require its exact session_id. Each action requires individual approval. Never include credentials.",
+            "Only when the user asks, propose an action on a primary chat in this project. Create makes an empty Build chat. Create and rename require a title. Omit session_id for this chat, new chats and worktree actions. Prompt forwards text to another open tab without collecting its reply. It steers a live turn or starts a new billed turn in an idle tab. Interrupt stops the reviewed tab's current turn, workers and active background commands. Both require its exact session_id. Use worktree_list for managed checkouts and worktree_create with a short name to create one at the current commit without startup scripts or switching chats. Use worktree_remove only on explicit request to remove a clean, unused checkout by name. Its branch and commits are kept. Move takes another idle, unopened primary session_id and managed worktree name. The chat and its children move together, leaving files in place and clearing local history and saved goals. Each action requires individual approval. Never include credentials.",
             json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
-                "action":{"type":"string","enum":["create","rename","prompt","interrupt"]},
+                "action":{"type":"string","enum":["create","rename","prompt","interrupt","worktree_list","worktree_create","worktree_remove","move"]},
                 "session_id":{"type":"string","format":"uuid"},
                 "title":{"type":"string","minLength":1,"maxLength":TITLE_LIMIT},
+                "name":{"type":"string","minLength":1,"description":"Managed checkout name, never a path. For worktree_create, worktree_remove and move."},
                 "text":{"type":"string","minLength":1,"maxLength":live::MAX_TEXT}
             }}))
     }
@@ -159,7 +211,18 @@ impl Tool for SessionTool {
         ctx.ensure_writable()?;
         // Never echo free-form input (including an invalid session ID) into the transcript.
         let action: Action = serde_json::from_value(args).map_err(|_| ToolError::InvalidArguments(
-            "Invalid arguments: use a short title for create or rename, session_id and text for prompt, or session_id for interrupt.".into()))?;
+            "Invalid arguments: use a short title for create or rename, session_id and text for prompt, session_id for interrupt, no arguments for worktree_list, a name for worktree_create or worktree_remove, or session_id and name for move.".into()))?;
+        match action {
+            Action::Move { session_id, name } => {
+                return move_chat::execute(self, ctx, session_id, name).await
+            }
+            Action::WorktreeList {} => return worktrees::execute(self, ctx, None).await,
+            Action::WorktreeRemove { name } => return remove::execute(self, ctx, name).await,
+            Action::WorktreeCreate { name } => {
+                return worktrees::execute(self, ctx, Some(name)).await
+            }
+            _ => {}
+        }
         let review = self
             .exchange(ctx, |reply| Step::Prepare(action, reply))
             .await?;
@@ -204,7 +267,7 @@ fn primary(runtime: &Runtime, id: Uuid) -> Result<SessionRecord, ToolError> {
     Ok(row)
 }
 
-fn prepare(host: &Host, ctx: &ToolContext, action: Action) -> Result<Review, ToolError> {
+fn origin(host: &Host, ctx: &ToolContext) -> Result<(u64, SessionRecord), ToolError> {
     let runtime = &host.runtime;
     let job = host.active_job.ok_or_else(stale)?;
     let runner = host.active_parent(ctx.session_id).ok_or_else(stale)?;
@@ -238,6 +301,12 @@ fn prepare(host: &Host, ctx: &ToolContext, action: Action) -> Result<Review, Too
     {
         return Err(stale());
     }
+    Ok((job, owner))
+}
+
+fn prepare(host: &Host, ctx: &ToolContext, action: Action) -> Result<Review, ToolError> {
+    let (job, owner) = origin(host, ctx)?;
+    let runtime = &host.runtime;
     let protected =
         excerpt_host::reference_protection(runtime, &host.secret_store).map_err(|_| stale())?;
     let safe = |s: &str, limit| safe_text(s, limit) && !protected.contains(s);
@@ -246,6 +315,10 @@ fn prepare(host: &Host, ctx: &ToolContext, action: Action) -> Result<Review, Too
         return Err(ToolError::InvalidInput(PRIVATE.into()));
     }
     let title = match &action {
+        Action::WorktreeList {}
+        | Action::WorktreeCreate { .. }
+        | Action::WorktreeRemove { .. }
+        | Action::Move { .. } => return Err(stale()),
         Action::Create { title } | Action::Rename { title, .. } if safe(title, TITLE_LIMIT) => {
             title
         }

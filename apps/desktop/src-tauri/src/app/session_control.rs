@@ -125,7 +125,9 @@ impl Action {
             Self::Interrupt { .. } => {}
         }
         if fields.into_iter().any(|(s, limit, multiline)| {
-            !clean(s, limit, multiline) || !runtime.can_forward_verbatim(s)
+            !clean(s, limit, multiline)
+                || (multiline && !super::chat_window::external_text(s))
+                || !runtime.can_forward_verbatim(s)
         }) {
             return Err(refused(FORWARD));
         }

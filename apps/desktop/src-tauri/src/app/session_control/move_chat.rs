@@ -1,10 +1,8 @@
 //! Move one reviewed idle family to a named checkout. This does not
 //! construct a destination runtime, open a chat or execute its settings.
 use super::{
-    clean, primary, refused,
-    worktrees::{allowed, can_inspect},
-    AgentEvent, AppRuntime, BackgroundShells, Inner, Origin, PermissionAction, Runtime,
-    ToolContext, ToolError, ToolOutput,
+    primary, refused, worktrees::can_inspect, AgentEvent, AppRuntime, BackgroundShells, Inner,
+    Origin, Runtime, ToolContext, ToolError, ToolOutput,
 };
 use crate::worktrees::{review_worktree_move, ReviewedWorktreeMove};
 use opencode_core::background_shells::ShellEntry;
@@ -13,81 +11,12 @@ use std::{path::Path, sync::Arc};
 use uuid::Uuid;
 
 const CHILD_LIMIT: usize = 16;
-const WARNING: &str = "Messages and models stay with these chats. Their old undo, redo, working directories, effort overrides, worker names and completed shell logs will be cleared. No files will move. Your open chat stays here.";
-
 fn unavailable() -> ToolError {
     refused("Choose another idle, unopened primary chat here and an available managed worktree. Review them again or use Move session manually.")
 }
 
-fn single_line(value: &str, max: usize) -> bool {
-    value.trim() == value
-        && clean(value, max, false)
-        && !value
-            .chars()
-            .any(|c| matches!(c, '\u{200c}' | '\u{200d}' | '\u{2060}'..='\u{206f}'))
-}
-
-fn title(text: &str) -> Result<&str, ToolError> {
-    if text.is_empty() {
-        Ok("(untitled)")
-    } else if single_line(text, super::super::SESSION_TITLE_MAX_CHARS) {
-        Ok(text)
-    } else {
-        Err(unavailable())
-    }
-}
-
 fn can_move(origin: &Origin, target: &ReviewedWorktreeMove) -> bool {
-    can_inspect(origin)
-        && allowed(
-            origin,
-            PermissionAction::Read,
-            &format!(".git/worktrees/{}", target.entry().name),
-        )
-        && allowed(origin, PermissionAction::Read, target.destination())
-        && allowed(origin, PermissionAction::Edit, target.destination())
-}
-
-fn preview(
-    origin: &Origin,
-    family: &SessionMoveReview,
-    target: &ReviewedWorktreeMove,
-) -> Result<String, ToolError> {
-    let entry = target.entry();
-    if ![
-        &origin.runtime.workspace_key,
-        target.repo_root(),
-        target.destination(),
-        &entry.name,
-        &entry.branch,
-        &entry.head,
-    ]
-    .into_iter()
-    .all(|text| single_line(text, 4096))
-    {
-        return Err(unavailable());
-    }
-    let root = family.root();
-    let mut text = format!(
-        "Move chat {}\nTitle {}\nRequested by {}\nWorktree {}\nRepository {}\nBranch {}\nDestination {}\nCommit {}\nChild chats {}",
-        root.id,
-        title(&root.title)?,
-        origin.id,
-        entry.name,
-        target.repo_root(),
-        entry.branch,
-        target.destination(),
-        entry.head,
-        family.sessions().skip(1).count()
-    );
-    for child in family.sessions().skip(1) {
-        text.push_str(&format!("\nChild {} · {}", child.id, title(&child.title)?));
-    }
-    text.push_str(&format!(
-        "\nUndo snapshots {}\n{WARNING}",
-        family.snapshot_count()
-    ));
-    Ok(text)
+    target.permitted(&origin.runtime.permission_engine)
 }
 
 // Hold the exact ordered set of finished jobs the warning describes.
@@ -182,7 +111,9 @@ pub(super) async fn execute(
     })
     .await
     .map_err(|_| unavailable())??;
-    let details = preview(&origin, &family, &target)?;
+    let details = target
+        .agent_preview(origin.id, &origin.runtime.workspace_key, &family)
+        .ok_or_else(unavailable)?;
     let reviewed_jobs = jobs(&family);
     let key = format!("move/{id}/{}", target.entry().name);
     {

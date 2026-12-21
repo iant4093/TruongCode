@@ -182,7 +182,7 @@ it('preserves a chat override while a verified background child inherits the tem
   expect(status().textContent).toContain('Chat choice takes priority');
   await running();
   await ask('verified', child.id);
-  expect(replies()).toEqual([['reply_permission', { requestId: 'verified', decision: 'allow' }]]);
+  expect(replies()).toEqual([['reply_permission', { requestId: 'verified', decision: 'allow', automatic: true }]]);
   expect(get('.permission-target')).toBeNull();
   await running(primary);
   await ask('manual');
@@ -199,7 +199,7 @@ it('allows explicit chat edit grants but keeps the workspace Ask above the globa
   await option(2);
   await running();
   await ask('edit', child.id, 'edit');
-  expect(replies()).toEqual([['reply_permission', { requestId: 'edit', decision: 'allow' }]]);
+  expect(replies()).toEqual([['reply_permission', { requestId: 'edit', decision: 'allow', automatic: true }]]);
   await running(primary);
   await ask('shell');
   expect(replies()).toHaveLength(1);
@@ -312,6 +312,6 @@ it('respects a direct chat Accept all even under the workspace Ask setting', asy
   expect(activeMode()).toBe('acceptAll');
   await running(primary);
   await ask('choice');
-  expect(replies()).toEqual([['reply_permission', { requestId: 'choice', decision: 'allow' }]]);
+  expect(replies()).toEqual([['reply_permission', { requestId: 'choice', decision: 'allow', automatic: true }]]);
   expect(loadPreferences().autoAcceptPermissions).toBe(false);
 });

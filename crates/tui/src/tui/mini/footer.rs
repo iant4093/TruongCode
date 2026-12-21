@@ -95,6 +95,12 @@ impl Preview {
     ) -> String {
         let status = if state.cancelling {
             "Stopping"
+        } else if state.goal_active() {
+            if state.retrying.is_some() {
+                "Goal retrying"
+            } else {
+                "Goal running"
+            }
         } else if state.busy && state.retrying.is_some() {
             "Retrying"
         } else if state.busy {
@@ -131,6 +137,8 @@ impl Preview {
         );
         let action = if state.quit_armed {
             " Press Ctrl+C or Esc again to quit"
+        } else if state.goal_active() {
+            " Esc pauses   /goal for details"
         } else if state.busy {
             " Esc cancels   Type to edit a follow-up"
         } else {

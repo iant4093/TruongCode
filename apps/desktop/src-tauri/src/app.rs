@@ -94,6 +94,7 @@ use tokio::sync::Mutex;
 pub(crate) mod aside;
 pub(crate) mod chat_window;
 mod draft_picks;
+pub(crate) mod goal;
 pub(crate) mod jobs;
 pub(crate) mod markdown_export;
 mod reload;
@@ -173,6 +174,7 @@ pub struct EffortTarget {
 /// Direct sends that must still own the displayed chat when their runtime
 /// finishes building. Neither variant can select a different session by ID.
 enum DisplayedPrompt {
+    Goal(Box<goal::Permit>),
     Fast(crate::dto::FastTarget),
     Paired(EffortTarget, AgentMode),
 }
@@ -589,6 +591,7 @@ impl DesktopOptions {
 /// Mutable state guarded by one short-lived Tokio mutex.
 struct Inner {
     aside: Option<aside::Slot>,
+    goal_review: Option<goal::Ticket>,
     stats: Option<Box<stats::View>>,
     worker_review: Option<workers::Review>,
     move_slot: move_review::MoveSlot,
@@ -677,6 +680,7 @@ impl Inner {
     fn new(mode: AgentMode) -> Self {
         Self {
             aside: None,
+            goal_review: None,
             stats: None,
             worker_review: None,
             move_slot: move_review::MoveSlot::default(),
@@ -714,6 +718,13 @@ impl Inner {
     /// the per-session registry and the displayed session. Call after any
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
+        if self
+            .goal_review
+            .as_ref()
+            .is_some_and(|ticket| !ticket.current(self))
+        {
+            self.goal_review = None;
+        }
         if self.aside.as_ref().is_some_and(|slot| !slot.owns(self)) {
             self.aside = None;
         }
@@ -843,6 +854,9 @@ const TURN_RETIRE_GRACE: std::time::Duration = std::time::Duration::from_millis(
 /// runtime (`Inner::runtime`/`bridge`) is separate; the frontend folds events
 /// by session id.
 struct RunningTurn {
+    // Only an explicitly reviewed goal gets a marker, set after the prompt
+    // and its progress record are committed together.
+    goal: Option<Arc<goal::Marker>>,
     // In-memory identity for this run only, never a session or message ID.
     id: Uuid,
     // Only queued handoffs hold this token. Stamp the final history of
@@ -861,6 +875,9 @@ impl RunningTurn {
     /// The runtime that owns the turn may differ from the displayed one.
     /// Only the explicit user steer commands can release blocking shells.
     fn steer_user(&self, prompt: &str) -> Result<SteerPromptResult, String> {
+        if chat_window::goal_command(prompt) {
+            return Err("Review goals separately in the workbench.".into());
+        }
         if chat_window::side_question(prompt) {
             return Err("Review side questions separately in the workbench.".into());
         }
@@ -988,7 +1005,7 @@ fn session_detail_for(
 
 /// In-process desktop runtime managed as `Arc<AppRuntime>` in Tauri state.
 pub struct AppRuntime {
-    aside_window: std::sync::atomic::AtomicU64,
+    review_window: std::sync::atomic::AtomicU64,
     handle: std::sync::Weak<Self>,
     options: DesktopOptions,
     sink: Arc<dyn EventSink>,
@@ -1925,7 +1942,7 @@ impl AppRuntime {
             .collect();
         let workspace_watch_sink = options.workspace_watch_sink.clone();
         let app = Arc::new_cyclic(|handle| Self {
-            aside_window: std::sync::atomic::AtomicU64::new(0),
+            review_window: std::sync::atomic::AtomicU64::new(0),
             handle: handle.clone(),
             options,
             sink,
@@ -2333,14 +2350,27 @@ impl AppRuntime {
         displayed: Option<DisplayedPrompt>,
         explicit: Option<ExplicitPrompt>,
     ) -> Result<SendPromptResult, String> {
+        if prompt.is_some_and(chat_window::goal_command) {
+            return Err("Review goals separately in the workbench.".into());
+        }
         if prompt.is_some_and(chat_window::side_question) {
             return Err("Review side questions separately in the workbench.".into());
         }
-        let (fast, paired) = match displayed {
-            Some(DisplayedPrompt::Fast(choice)) => (Some(choice), None),
-            Some(DisplayedPrompt::Paired(owner, mode)) => (None, Some((owner, mode))),
-            None => (None, None),
+        let (fast, paired, goal) = match displayed {
+            Some(DisplayedPrompt::Fast(choice)) => (Some(choice), None, None),
+            Some(DisplayedPrompt::Paired(owner, mode)) => (None, Some((owner, mode)), None),
+            Some(DisplayedPrompt::Goal(permit)) => (None, None, Some(permit)),
+            None => (None, None, None),
         };
+        if goal.is_some()
+            && (target.is_some()
+                || prompt.is_none()
+                || !attachments.is_empty()
+                || overrides.is_some()
+                || explicit.is_some())
+        {
+            return Err(goal::STALE.into());
+        }
         if (matches!(explicit, Some(ExplicitPrompt::Window(_))) || paired.is_some())
             && prompt.is_none_or(|text| !chat_window::external_text(text))
         {
@@ -2444,6 +2474,14 @@ impl AppRuntime {
             }
             // Covers displayed sends, explicit session queue drains, custom
             // commands, attachment-only prompts and shell auto-resume.
+            let existing = if let Some(permit) = &goal {
+                if !permit.matches(self, &state, prompt_text) {
+                    return Err(goal::STALE.into());
+                }
+                Some(permit.row.clone())
+            } else {
+                existing
+            };
             require_primary(existing.as_ref())?;
             if let Some(permit) = &explicit {
                 if !permit.matches(&state, &runtime, existing.as_ref(), prompt_text) {
@@ -2569,7 +2607,19 @@ impl AppRuntime {
         // It starts on the session's recorded model — or the command's `model:`
         // override (T91) — and a custom primary agent's model override applies
         // in `build_runner` unless the command overrode the model.
-        let workspace = PathBuf::from(&plan.workspace_key);
+        let mut workspace = PathBuf::from(&plan.workspace_key);
+        if let Some(permit) = &goal {
+            // ConfigPaths can be injected by a host using a symlink spelling
+            // (e.g. macOS /tmp). Preserve its reviewed spelling, but only for
+            // the original checkout and its pinned directory identity.
+            if self.options.paths.is_some() {
+                let Some(original) = permit.workspace(&plan.workspace_key) else {
+                    release_reservation(&self.inner, reserved_id, pending_new).await;
+                    return Err(goal::STALE.into());
+                };
+                workspace = original;
+            }
+        }
         let built = match self
             .build_preferred(&workspace, Some(plan.model_id.clone()), plan.mode)
             .await
@@ -2626,6 +2676,7 @@ impl AppRuntime {
                 let session_agent = explicit
                     .as_ref()
                     .map(ExplicitPrompt::agent)
+                    .or_else(|| goal.as_ref().map(|permit| permit.agent()))
                     .or_else(|| paired.as_ref().map(|(owner, _)| owner.agent.clone()))
                     .unwrap_or_else(|| persisted_agent(&turn_runtime, &session));
                 let agent = agent_override
@@ -2831,6 +2882,7 @@ impl AppRuntime {
             state.running.insert(
                 child_session.id,
                 RunningTurn {
+                    goal: None,
                     id: Uuid::new_v4(),
                     queued_review: Default::default(),
                     _directory: directory,
@@ -2925,6 +2977,25 @@ impl AppRuntime {
         }
 
         // Phase 3: commit the turn atomically and spawn its task.
+        let goal = if let Some(permit) = goal {
+            match permit
+                .approve(
+                    Arc::clone(&turn_runtime),
+                    Arc::clone(&runner),
+                    agent.clone(),
+                )
+                .await
+            {
+                Ok(approved) => Some(approved),
+                Err(reason) => {
+                    release_reservation(&self.inner, reserved_id, pending_new).await;
+                    retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                    return Err(reason.into());
+                }
+            }
+        } else {
+            None
+        };
         let mut state = self.inner.lock().await;
         state.pending_turns.remove(&session.id);
         if pending_new {
@@ -3010,9 +3081,26 @@ impl AppRuntime {
         // T58/T70: accepting a new turn invalidates any pending redo for that
         // session. Redo is read from the displayed runtime's snapshot history,
         // so invalidate there (the turn runtime is only for the run itself).
-        display_runtime
-            .snapshot_history
-            .invalidate_redo(&display_runtime.snapshot_manager, session.id);
+        // A goal invalidates redo on the native commit receipt instead.
+        let goal = if let Some(launch) = goal {
+            match launch.arm(self, &state, Arc::clone(&turn_runtime), session.clone()) {
+                Ok(armed) => {
+                    state.goal_review = None;
+                    Some(armed)
+                }
+                Err(reason) => {
+                    state.sync_running_summary();
+                    drop(state);
+                    retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                    return Err(reason.into());
+                }
+            }
+        } else {
+            display_runtime
+                .snapshot_history
+                .invalidate_redo(&display_runtime.snapshot_manager, session.id);
+            None
+        };
         let displayed_target =
             state.session.as_ref().map(|displayed| displayed.id) == Some(session.id);
         if created_new {
@@ -3051,6 +3139,7 @@ impl AppRuntime {
         state.running.insert(
             session.id,
             RunningTurn {
+                goal: goal.as_ref().map(|turn| Arc::clone(&turn.marker)),
                 id: Uuid::new_v4(),
                 queued_review: Default::default(),
                 _directory: directory,
@@ -3074,6 +3163,10 @@ impl AppRuntime {
         } else {
             (None, None)
         };
+        let (approved_goal, acknowledgement) = match goal {
+            Some(armed) => (Some(armed.approved), Some(armed.acknowledgement)),
+            None => (None, acknowledgement),
+        };
         let paired = paired.is_some();
         let result = SendPromptResult {
             session_id: session.id,
@@ -3085,47 +3178,60 @@ impl AppRuntime {
         let turn_prompt = prompt.map(str::to_owned);
         let handle = tokio::spawn(async move {
             // The runner emits `Error`/`TurnFinished` itself on every path.
-            let result = match (turn_prompt, reviewed) {
-                (Some(prompt), Some((permit, recorded))) => {
-                    turn_runner
-                        .run_reviewed_turn(&prompt, &|message| {
-                            permit.commit(
-                                &turn_runtime,
-                                &session,
-                                message,
-                                &prompt,
-                                &turn_runner,
-                            )?;
-                            if let Some(sender) =
-                                recorded.lock().ok().and_then(|mut slot| slot.take())
-                            {
-                                let _ = sender.send(());
-                            }
-                            Ok(())
-                        })
-                        .await
+            let result = if let Some(approved) = &approved_goal {
+                turn_runner.run_goal_turn(approved.as_ref()).await
+            } else {
+                match (turn_prompt, reviewed) {
+                    (Some(prompt), Some((permit, recorded))) => {
+                        turn_runner
+                            .run_reviewed_turn(&prompt, &|message| {
+                                permit.commit(
+                                    &turn_runtime,
+                                    &session,
+                                    message,
+                                    &prompt,
+                                    &turn_runner,
+                                )?;
+                                if let Some(sender) =
+                                    recorded.lock().ok().and_then(|mut slot| slot.take())
+                                {
+                                    let _ = sender.send(());
+                                }
+                                Ok(())
+                            })
+                            .await
+                    }
+                    (Some(prompt), None) if paired => {
+                        turn_runner
+                            .run_turn_with_receipt(&prompt, &|message_id| {
+                                announce_external_prompt(
+                                    &turn_runtime,
+                                    &session,
+                                    message_id,
+                                    &prompt,
+                                );
+                            })
+                            .await
+                    }
+                    (Some(prompt), None) if fast.is_some() => {
+                        turn_runner
+                            .run_turn_with_fast_mode(&prompt, attachments)
+                            .await
+                    }
+                    (Some(prompt), None) => {
+                        turn_runner
+                            .run_turn_with_attachments(&prompt, attachments)
+                            .await
+                    }
+                    (None, _) => turn_runner.run_background_resume_turn().await,
                 }
-                (Some(prompt), None) if paired => {
-                    turn_runner
-                        .run_turn_with_receipt(&prompt, &|message_id| {
-                            announce_external_prompt(&turn_runtime, &session, message_id, &prompt);
-                        })
-                        .await
-                }
-                (Some(prompt), None) if fast.is_some() => {
-                    turn_runner
-                        .run_turn_with_fast_mode(&prompt, attachments)
-                        .await
-                }
-                (Some(prompt), None) => {
-                    turn_runner
-                        .run_turn_with_attachments(&prompt, attachments)
-                        .await
-                }
-                (None, _) => turn_runner.run_background_resume_turn().await,
             };
             if let Err(error) = result {
-                tracing::warn!(%error, "desktop agent turn failed");
+                if approved_goal.is_some() {
+                    tracing::warn!("desktop goal turn did not complete");
+                } else {
+                    tracing::warn!(%error, "desktop agent turn failed");
+                }
             }
             finish_running_turn(&inner, turn_session_id, &turn_runner).await;
             drop(finish);
@@ -3354,6 +3460,22 @@ impl AppRuntime {
         request_id: &str,
         decision: PermissionDecision,
     ) -> Result<bool, String> {
+        self.reply_checked_permission(request_id, decision, false)
+            .await
+    }
+
+    /// Quiet UI replies skip goal engines, even while the webview is
+    /// reloading, a goal is hidden or an ordinary turn runs alongside it.
+    /// A false delivery leaves the request pending for manual review.
+    pub(crate) async fn reply_checked_permission(
+        &self,
+        request_id: &str,
+        decision: PermissionDecision,
+        automatic: bool,
+    ) -> Result<bool, String> {
+        if automatic && decision != PermissionDecision::Allow {
+            return Ok(false);
+        }
         let id = Uuid::parse_str(request_id.trim())
             .map_err(|error| format!("invalid permission request id `{request_id}`: {error}"))?;
         // T70: every running turn has its own runtime/permission engine, so a
@@ -3369,6 +3491,7 @@ impl AppRuntime {
                 state
                     .running
                     .values()
+                    .filter(|turn| !automatic || turn.goal.is_none())
                     .map(|turn| Arc::clone(&turn.runtime))
                     .collect::<Vec<_>>(),
                 state.runtime.clone(),
@@ -8784,6 +8907,7 @@ impl AppRuntime {
             state.auto_resumed.clear();
             state.running_session_id = None;
             state.aside = None;
+            state.goal_review = None;
             state.runner = None;
             state.busy = false;
             state.draft_effort = None;

@@ -532,7 +532,7 @@ async fn key_rotation_or_stale_session_while_waiting_cannot_disclose_a_late_answ
 }
 
 #[derive(Default)]
-struct Duplex {
+pub(super) struct Duplex {
     main: Arc<tokio::sync::Notify>,
     side: Arc<tokio::sync::Notify>,
     waiting: Arc<tokio::sync::Notify>,

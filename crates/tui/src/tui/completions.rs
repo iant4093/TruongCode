@@ -252,11 +252,13 @@ pub enum BuiltinCommand {
     Handoffs,
     /// Ask a reviewed, one-shot question outside the transcript.
     Aside,
+    /// Start or manage one explicitly approved foreground goal.
+    Goal,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 49] = [
+    pub const ALL: [BuiltinCommand; 50] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -306,6 +308,7 @@ impl BuiltinCommand {
         BuiltinCommand::Todos,
         BuiltinCommand::Handoffs,
         BuiltinCommand::Aside,
+        BuiltinCommand::Goal,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -393,6 +396,7 @@ impl BuiltinCommand {
             BuiltinCommand::Todos => "todos",
             BuiltinCommand::Handoffs => "handoffs",
             BuiltinCommand::Aside => "btw",
+            BuiltinCommand::Goal => "goal",
             BuiltinCommand::Diagnostics => "diagnostics",
             BuiltinCommand::Export => "export",
             BuiltinCommand::Stats => "stats",
@@ -447,6 +451,7 @@ impl BuiltinCommand {
             BuiltinCommand::Todos => "Review tasks and progress in this chat",
             BuiltinCommand::Handoffs => "Review terminal chat actions across all projects",
             BuiltinCommand::Aside => "Ask a side question · review context and cost first",
+            BuiltinCommand::Goal => "Manage goal · objective, pause, resume or clear",
             BuiltinCommand::Diagnostics => "Search language-server issues · Ctrl+X L or /problems",
             BuiltinCommand::Lineage => "Browse the fork source and direct copies in this workspace",
             BuiltinCommand::Debug => "View debug info · /debug panel or /debug console",
@@ -599,6 +604,7 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
                         | BuiltinCommand::Secret
                         | BuiltinCommand::Handoffs
                         | BuiltinCommand::Aside
+                        | BuiltinCommand::Goal
                 )
         })
         .copied()
@@ -651,6 +657,7 @@ pub fn collect_tui_commands(commands: &BTreeMap<String, CommandDefinition>) -> V
                                     | BuiltinCommand::Secret
                                     | BuiltinCommand::Handoffs
                                     | BuiltinCommand::Aside
+                                    | BuiltinCommand::Goal
                             ) && builtin.name().eq_ignore_ascii_case(&definition.name)))
                 })
             })
@@ -1580,7 +1587,8 @@ mod tests {
                 "diff",
                 "todos",
                 "handoffs",
-                "btw"
+                "btw",
+                "goal"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1604,13 +1612,14 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 49);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 50);
         assert_eq!(filter_slash_commands(&palette, "todos").first(), Some(&46));
         assert_eq!(
             filter_slash_commands(&palette, "handoffs").first(),
             Some(&47)
         );
         assert_eq!(filter_slash_commands(&palette, "btw").first(), Some(&48));
+        assert_eq!(filter_slash_commands(&palette, "goal").first(), Some(&49));
         assert_eq!(filter_slash_commands(&palette, "diff").first(), Some(&45));
         assert_eq!(
             filter_slash_commands(&palette, "workers").first(),

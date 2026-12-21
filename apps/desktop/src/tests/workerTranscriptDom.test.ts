@@ -316,7 +316,7 @@ describe('Draft permission ownership', () => {
     await mount(true, false, 'build', true);
     deferSend();
     await ask(worker.id, 'owned-edit', 'edit');
-    expect(replies()).toEqual([['reply_permission', { requestId: 'owned-edit', decision: 'allow' }]]);
+    expect(replies()).toEqual([['reply_permission', { requestId: 'owned-edit', decision: 'allow', automatic: true }]]);
     await ask(worker.id, 'owned-shell');
     expect(modal()?.querySelector('[data-testid="permission-chat-access"]')?.textContent).toBe('Accept edits');
     expect(readDraftAccess()).toEqual({ new: 'ask', [owner.id]: 'acceptEdits' });
@@ -351,7 +351,7 @@ describe('Draft permission ownership', () => {
     await emit({ type: 'permission_resolved', request_id: 'early', decision: 'deny' });
     await emit(created(unrelated, fresh));
     await ask(unrelated, 'verified-child', 'edit');
-    expect(replies()).toEqual([['reply_permission', { requestId: 'verified-child', decision: 'allow' }]]);
+    expect(replies()).toEqual([['reply_permission', { requestId: 'verified-child', decision: 'allow', automatic: true }]]);
     await emit(created(owner.id));
     expect(readDraftAccess()).toEqual({ [fresh]: 'acceptEdits' });
   });

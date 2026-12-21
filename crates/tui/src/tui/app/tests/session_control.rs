@@ -733,3 +733,5 @@ async fn uncommitted_idle_prompt_rechecks_source_opt_in_and_private_values() {
         provider.shutdown();
     }
 }
+
+mod worktrees;

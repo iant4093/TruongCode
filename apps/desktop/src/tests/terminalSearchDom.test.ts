@@ -46,7 +46,26 @@ const xterm = vi.hoisted(() => {
     options: Record<string, unknown>;
     cols = 80;
     rows = 24;
-    buffer = { active: { viewportY: 0, baseY: 0 } };
+    bufferChanged = new Set<() => void>();
+    buffer = {
+      active: { viewportY: 0, baseY: 0, type: 'normal' },
+      onBufferChange: (callback: () => void) => {
+        this.bufferChanged.add(callback);
+        return { dispose: () => this.bufferChanged.delete(callback) };
+      },
+    };
+    switchBuffer(type: 'normal' | 'alternate') {
+      this.buffer.active.type = type;
+      for (const sync of this.bufferChanged) sync();
+    }
+    bells = new Set<() => void>();
+    onBell(callback: () => void) {
+      this.bells.add(callback);
+      return { dispose: () => this.bells.delete(callback) };
+    }
+    ring() {
+      for (const ring of this.bells) ring();
+    }
     resizeCb: ((size: { cols: number; rows: number }) => void) | null = null;
     dataCb: ((data: string) => void) | null = null;
     keyHandler: ((event: KeyboardEvent) => boolean) | null = null;
@@ -78,7 +97,10 @@ const xterm = vi.hoisted(() => {
       this.keyHandler = handler;
     }
     output: number[] = [];
-    write(bytes: Uint8Array): void { this.output.push(...bytes); }
+    write(bytes: Uint8Array | '', done?: () => void): void {
+      if (bytes !== '') this.output.push(...bytes);
+      done?.();
+    }
     dispose(): void {
       this.disposed = true;
     }
@@ -1324,6 +1346,35 @@ describe('TerminalPanel — T103 terminal search', () => {
     expect(statusText()).toBe('Type to search');
   });
 
+  it('scales the xterm font at mount and on live UI zoom without changing the saved size or shell', async () => {
+    const style = document.documentElement.style;
+    const previous = style.getPropertyValue('--ui-zoom');
+    try {
+      style.setProperty('--ui-zoom', '1.2');
+      render({ terminalFontSize: 20 });
+      await flush();
+      const shell = terminal();
+      expect(shell.options.fontSize).toBe(24);
+      style.setProperty('--ui-zoom', '0.8');
+      await flush();
+      expect(shell.options.fontSize).toBe(16);
+      render({ terminalFontSize: 11 });
+      await flush();
+      expect(shell.options.fontSize).toBe(8.8);
+      style.setProperty('--ui-zoom', '1.5');
+      await flush();
+      expect(shell.options.fontSize).toBe(16.5);
+      style.setProperty('--ui-zoom', '1');
+      await flush();
+      expect(shell.options.fontSize).toBe(11);
+      expect(terminal()).toBe(shell);
+      expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+    } finally {
+      if (previous) style.setProperty('--ui-zoom', previous);
+      else style.removeProperty('--ui-zoom');
+    }
+  });
+
   it('keeps the search open across font-size changes and disposes the addon + listener on unmount', async () => {
     xterm.autoResults.set('alpha', { resultIndex: 0, resultCount: 2 });
     render();
@@ -1728,6 +1779,105 @@ describe('side-by-side terminal ownership', () => {
     splitAction('New terminal on the right');
     await flush();
   }
+
+  it('keeps a bounded visual bell on its tab through split swaps, reorder and exit', async () => {
+    await splitNew();
+    const left = terminal();
+    const right = terminal(1);
+    const bells = () => tabButtons().filter((tab) => tab.querySelector('.terminal-bell')).map((tab) => tab.id);
+    await openSearchViaButton();
+    const focus = document.activeElement;
+    const staleRing = Array.from(left.bells)[0];
+    expect(staleRing).toBeTypeOf('function');
+    act(() => {
+      for (let i = 0; i < 2000; i++) left.ring();
+    });
+    expect(bells()).toEqual(['terminal-tab-1']);
+    expect(document.activeElement).toBe(focus);
+    expect(byTestId('terminal-notice')).toBeNull();
+    expect(pane(2).classList.contains('is-active')).toBe(true);
+    splitAction('Swap sides');
+    dispatchKey(tabButtons()[1], { altKey: true, key: 'ArrowLeft' });
+    expect(tabButtons()[1].id).toBe('terminal-tab-1');
+    expect(bells()).toEqual(['terminal-tab-1']);
+    act(() => right.ring());
+    expect(bells()).toEqual(['terminal-tab-2', 'terminal-tab-1']);
+    act(() => listeners.exit?.({ id: 'term-1', code: 0, signal: null }));
+    expect(left.bells.size).toBe(0);
+    act(() => staleRing());
+    expect(bells()).toEqual(['terminal-tab-2']);
+    close(0);
+    expect(bells()).toEqual([]);
+    expect(right.bells.size).toBe(0);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('drops hidden bells and detached shell events across restart and workspace switches', async () => {
+    render();
+    await flush();
+    const old = terminal();
+    const stale = Array.from(old.bells)[0];
+    render({ visible: false });
+    act(() => old.ring());
+    render();
+    expect(container.querySelector('.terminal-bell')).toBeNull();
+    act(() => listeners.exit?.({ id: 'term-1', code: 0, signal: null }));
+    clickTestId('terminal-restart-button');
+    await flush();
+    act(() => stale());
+    expect(container.querySelector('.terminal-bell')).toBeNull();
+    act(() => old.ring());
+    expect(container.querySelector('.terminal-bell')).not.toBeNull();
+    render({ workspacePath: '/new/project' });
+    await flush();
+    expect(old.bells.size).toBe(0);
+    expect(container.querySelector('.terminal-bell')).toBeNull();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('disables Clear only for the alternate screen and follows keyboard menu changes', async () => {
+    await splitNew();
+    const left = terminal();
+    const right = terminal(1);
+    const clear = () => byTestId<HTMLButtonElement>('terminal-menu-clear');
+    act(() => left.switchBuffer('alternate'));
+    context(1);
+    expect(clear()?.disabled).toBe(true);
+    clickTestId('terminal-menu-clear');
+    expect(left.clearCalls).toBe(0);
+    expect(left.bufferChanged.size).toBe(1);
+    context(2);
+    expect(left.bufferChanged.size).toBe(0);
+    expect(clear()?.disabled).toBe(false);
+    clear()?.focus();
+    act(() => right.switchBuffer('alternate'));
+    expect(clear()?.disabled).toBe(true);
+    expect(document.activeElement).toBe(byTestId('terminal-context-menu'));
+    dispatchKey(document.activeElement as HTMLElement, { key: 'Home' });
+    expect(byTestId('terminal-context-menu')?.contains(document.activeElement)).toBe(true);
+    act(() => right.switchBuffer('normal'));
+    expect(clear()?.disabled).toBe(false);
+    clickTestId('terminal-menu-clear');
+    expect([left.clearCalls, right.clearCalls]).toEqual([0, 1]);
+    expect(right.bufferChanged.size).toBe(0);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the live buffer before clearing even when a menu refresh is still pending', async () => {
+    render();
+    await flush();
+    const first = terminal();
+    const addon = searchAddon();
+    context(1);
+    expect(byTestId<HTMLButtonElement>('terminal-menu-clear')?.disabled).toBe(false);
+    first.buffer.active.type = 'alternate';
+    clickTestId('terminal-menu-clear');
+    expect(first.clearCalls).toBe(0);
+    expect(searchAddon()).toBe(addon);
+    expect(addon.disposed).toBe(false);
+    expect(first.bufferChanged.size).toBe(0);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
 
   it('requires a deliberate shell choice, supports keyboard cancellation and reuses both xterms', async () => {
     render();

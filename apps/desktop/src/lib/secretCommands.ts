@@ -34,13 +34,23 @@ export function sideCommand(raw: string): string | null {
   return rest.replace(/^[ \t\n]+/u, '');
 }
 
+// A goal is managed locally until an explicit, separate review. Never
+// interpret the objective as a template argument, queue item or setup key.
+const goalPrefix = /^[\s\p{Cc}\p{Cf}]*\/goal(?=$|[\s=\p{Cc}\p{Cf}])/iu;
+
+export function goalCommand(raw: string): string | null {
+  const match = goalPrefix.exec(raw);
+  if (!match) return null;
+  return raw.slice(match[0].length).replace(/^[ \t\n]+/u, '');
+}
+
 export function isPrivateCommand(raw: string): boolean {
-  return isSetupCommand(raw) || sidePrefix.test(raw);
+  return isSetupCommand(raw) || sidePrefix.test(raw) || goalPrefix.test(raw);
 }
 
 export function isPrivatePrefix(raw: string): boolean {
   const input = raw.trimStart().toLowerCase();
-  return isSetupPrefix(raw) || (!!input && '/btw'.startsWith(input));
+  return isSetupPrefix(raw) || (!!input && ('/btw'.startsWith(input) || '/goal'.startsWith(input)));
 }
 
 export function setupCommand(raw: string): SetupCommand | null {

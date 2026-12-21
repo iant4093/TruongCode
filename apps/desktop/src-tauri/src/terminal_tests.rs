@@ -1743,10 +1743,44 @@ async fn terminal_launch_and_attach_require_the_displayed_chat_and_its_exact_sav
     assert_eq!(linked["path"], "two/example.rs");
     assert_eq!(linked["content"], "shell");
     assert_eq!(preview(&absolute, &origin).unwrap()["content"], "other");
+    let report = |folder: &str| {
+        let slash = if cfg!(windows) { "/" } else { "" };
+        json!({"workspace":workspace, "id":current,
+            "directoryHint":format!("file://localhost{slash}{workspace}/{folder}")})
+    };
+    let one = report("one");
+    let from_report = preview("example.rs", &one).unwrap();
+    assert_eq!(from_report["path"], "one/example.rs");
+    assert_eq!(from_report["content"], "other");
+    assert_eq!(preview("example.rs", &origin).unwrap()["content"], "shell");
+    assert!(preview(&absolute, &one).is_err());
+    for bad in [
+        "..",
+        "%2e%2e",
+        "one/../two",
+        "one%2ftwo",
+        "missing",
+        "one/example.rs",
+    ] {
+        assert!(preview("example.rs", &report(bad)).is_err(), "{bad}");
+    }
+    let stale = json!({"workspace":workspace, "id": id, "directoryHint": one["directoryHint"]});
+    assert!(preview("example.rs", &stale).is_err());
+    let remote = one["directoryHint"]
+        .as_str()
+        .unwrap()
+        .replacen("localhost", "foreign.invalid", 1);
+    assert!(preview(
+        "example.rs",
+        &json!({"workspace":workspace, "id":current, "directoryHint":remote})
+    )
+    .is_err());
     for stale in [
         json!({"workspace":workspace, "id": id}),
         json!({"workspace":absolute, "id": current}),
         json!({"workspace":workspace, "id": current, "cwd":absolute}),
+        json!({"workspace":workspace, "id": current, "directoryHint":null}),
+        json!({"workspace":workspace, "id": current, "directoryHint":""}),
         json!({}),
     ] {
         assert!(preview("example.rs", &stale).is_err());
@@ -1755,9 +1789,26 @@ async fn terminal_launch_and_attach_require_the_displayed_chat_and_its_exact_sav
     let foreign = outside.path().join("example.rs");
     std::fs::write(&foreign, "outside").unwrap();
     assert!(preview(foreign.to_str().unwrap(), &origin).is_err());
+    let outside_root = opencode_tui::runtime::canonicalize_workspace(outside.path()).unwrap();
+    let slash = if cfg!(windows) { "/" } else { "" };
+    let out = format!(
+        "file://{slash}{}",
+        opencode_core::normalize_path(&outside_root)
+    );
+    assert!(preview(
+        "example.rs",
+        &json!({"workspace":workspace, "id":current, "directoryHint":out})
+    )
+    .is_err());
     assert!(preview("../example.rs", &origin).is_err());
     #[cfg(unix)]
     {
+        std::os::unix::fs::symlink(outside.path(), root.join("foreign")).unwrap();
+        assert!(preview("example.rs", &report("foreign")).is_err());
+        std::os::unix::fs::symlink(root.join("two"), root.join("inside")).unwrap();
+        assert!(preview("example.rs", &report("inside")).is_err());
+        std::os::unix::fs::symlink(&foreign, root.join("one/escape.rs")).unwrap();
+        assert!(preview("escape.rs", &one).is_err());
         std::os::unix::fs::symlink(foreign, root.join("two/escape.rs")).unwrap();
         assert!(preview("escape.rs", &origin).is_err());
     }
@@ -1794,8 +1845,10 @@ async fn terminal_launch_and_attach_require_the_displayed_chat_and_its_exact_sav
         preview("./example.rs", &origin).unwrap()["content"],
         "shell"
     );
+    assert_eq!(preview("example.rs", &one).unwrap()["content"], "other");
     assert!(terminals.close(current));
     assert!(preview("example.rs", &origin).is_err());
+    assert!(preview("example.rs", &one).is_err());
     assert!(terminals.wait_until_idle(WAIT));
     runtime.shutdown().await;
     provider.shutdown().await;

@@ -17160,9 +17160,29 @@ html[data-resolved-scheme='light'] .mcp-import-check {
   white-space: nowrap;
 }
 
-.terminal-tab-main > svg {
+.terminal-tab-leading {
+  display: grid;
+  place-items: center;
   flex: none;
+}
+
+.terminal-tab-leading > * {
+  grid-area: 1 / 1;
+}
+
+.terminal-tab-leading > svg:first-child {
   opacity: 0.75;
+}
+
+/* A stationary glyph keeps the label's space, including in split view.
+   No animated flash, including when reduced motion is enabled. */
+.terminal-tab-leading[data-bell] > :first-child {
+  opacity: 0;
+}
+
+.terminal-bell {
+  color: var(--accent-blue);
+  fill: color-mix(in srgb, currentColor 28%, transparent);
 }
 
 .terminal-tab-title {
@@ -17360,6 +17380,9 @@ html[data-resolved-scheme='light'] .mcp-import-check {
 }
 
 .terminal-xterm {
+  /* xterm compares unscaled cell sizes with viewport mouse coordinates.
+     Keep that grid at 1:1 and scale its actual font in TerminalPanel. */
+  zoom: calc(1 / var(--ui-zoom, 1));
   position: relative;
   width: 100%;
   height: 100%;
@@ -17369,8 +17392,8 @@ html[data-resolved-scheme='light'] .mcp-import-check {
    first cell or change terminal dimensions. */
 .terminal-prompt-mark {
   position: absolute;
-  left: -9px;
-  width: 8px;
+  left: calc(-9px * var(--ui-zoom, 1));
+  width: calc(8px * var(--ui-zoom, 1));
   display: grid;
   place-items: center;
   color: var(--text-secondary);
@@ -17378,8 +17401,8 @@ html[data-resolved-scheme='light'] .mcp-import-check {
 
 .terminal-prompt-mark::before {
   content: '';
-  width: 5px;
-  height: 5px;
+  width: calc(5px * var(--ui-zoom, 1));
+  height: calc(5px * var(--ui-zoom, 1));
   border-radius: 50%;
   background: currentColor;
 }
@@ -28051,7 +28074,7 @@ html[data-resolved-scheme='light'] .review-inline-changes.is-active {
 }
 
 .terminal-xterm {
-  font-size: var(--terminal-font-size, 13px);
+  font-size: calc(var(--terminal-font-size, 13px) * var(--ui-zoom, 1));
   font-family: var(
     --terminal-font-family,
     ui-monospace,
@@ -30526,7 +30549,7 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   background: var(--surface-input);
   color: var(--text-primary);
 }
-.confirm-dialog.side-question {
+.confirm-dialog:is(.side-question, .goal-dialog) {
   display: flex;
   flex-direction: column;
   width: min(480px, calc(100vw - 28px));
@@ -30536,29 +30559,29 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   padding: 0;
 }
 
-.side-question > header,
-.side-question > footer,
-.side-question .aside-context {
+:is(.side-question, .goal-dialog) > header,
+:is(.side-question, .goal-dialog) > footer,
+:is(.side-question, .goal-dialog) .aside-context {
   flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.side-question > header {
+:is(.side-question, .goal-dialog) > header {
   padding: 10px 14px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.side-question > header h3 { margin: 0 auto 0 0; font-size: 14px; }
-.side-question > footer {
+:is(.side-question, .goal-dialog) > header h3 { margin: 0 auto 0 0; font-size: 14px; }
+:is(.side-question, .goal-dialog) > footer {
   justify-content: flex-end;
   flex-wrap: wrap;
   border-top: 1px solid var(--border-subtle);
   padding: 10px 14px;
 }
 
-.side-question .aside-body {
+:is(.side-question, .goal-dialog) :is(.aside-body, .goal-body) {
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
@@ -30568,12 +30591,12 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   font-size: 13px;
 }
 
-.side-question .aside-body:focus-visible { outline: 1px solid var(--info-text); outline-offset: -1px; }
-.side-question .aside-body :is(label, strong) { font-weight: 550; }
-.side-question .aside-body p { margin: 8px 0 0; color: var(--text-secondary); line-height: 1.5; }
-.side-question .aside-body p:first-child { margin: 0; }
-.side-question .aside-body .aside-error { color: var(--danger-text); }
-.side-question .aside-body textarea {
+:is(.side-question, .goal-dialog) :is(.aside-body, .goal-body):focus-visible { outline: 1px solid var(--info-text); outline-offset: -1px; }
+:is(.side-question, .goal-dialog) :is(.aside-body, .goal-body) :is(label, strong) { font-weight: 550; }
+:is(.side-question, .goal-dialog) :is(.aside-body, .goal-body) p { margin: 8px 0 0; color: var(--text-secondary); line-height: 1.5; }
+:is(.side-question, .goal-dialog) :is(.aside-body, .goal-body) p:first-child { margin: 0; }
+:is(.side-question, .goal-dialog) :is(.aside-body, .goal-body) :is(.aside-error, .goal-error) { color: var(--danger-text); }
+:is(.side-question, .goal-dialog) :is(.aside-body, .goal-body) textarea {
   display: block;
   width: 100%;
   resize: vertical;
@@ -30586,7 +30609,7 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   padding: 8px;
 }
 
-.side-question .aside-body pre {
+:is(.side-question, .goal-dialog) :is(.aside-body, .goal-body) pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font: inherit;
@@ -30599,9 +30622,60 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
 }
 
 @media (max-height: 470px) {
-  .side-question > header, .side-question > footer { padding: 5px 10px; }
-  .side-question .aside-body { padding: 10px; }
+  :is(.side-question, .goal-dialog) > header, :is(.side-question, .goal-dialog) > footer { padding: 5px 10px; }
+  :is(.side-question, .goal-dialog) :is(.aside-body, .goal-body) { padding: 10px; }
 }
+
+.composer-meta:has(.goal-indicator) {
+  gap: 6px;
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+  pointer-events: auto;
+}
+.composer-meta:has(.goal-indicator) .composer-hint { flex: 1 1 auto; }
+.composer-meta:has(.goal-indicator) .composer-status { flex: 0 1 auto; }
+.goal-indicator {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+  padding: 2px 4px;
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.goal-indicator:is(:hover, :focus-visible) {
+  color: var(--text-primary);
+  background: var(--surface-input);
+}
+@container workbench-shell (max-width: 520px) {
+  .goal-indicator .muted,
+  .composer-meta:has(.goal-indicator) .composer-hint { display: none; }
+}
+.goal-dialog .goal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+}
+.goal-dialog .goal-body label {
+  display: block;
+  margin-top: 12px;
+}
+.goal-dialog :is(.goal-body, footer) .button {
+  max-width: 100%;
+  height: auto;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.goal-dialog footer [role=status] { font-size: 13px; color: var(--text-secondary); }
+.goal-dialog .goal-body pre { unicode-bidi: plaintext; }
 
 .confirm-dialog.worker-activity {
   display: flex;

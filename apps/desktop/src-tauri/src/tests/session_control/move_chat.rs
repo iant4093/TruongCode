@@ -74,7 +74,7 @@ async fn reviewed_move_is_desktop_only_preserves_display_and_moves_the_exact_fam
     let request = begin(&app, &provider, &sink, target).await;
     let source = request.session_id;
     assert_eq!(request.target, format!("session://move/{target}/review"));
-    let expected=format!("Workspace {key}\nMove chat {target}\nTitle Private title\nRequested by {source}\nWorktree review\nRepository {key}\nBranch truongcode/review\nDestination {}\nCommit {}\nChild chats 2\nChild {child} · Private worker\nChild {grandchild} · Nested worker\nUndo snapshots 3\nMessages and models stay with these chats. Their old undo, redo, working directories, effort overrides, worker names and completed shell logs will be cleared. No files will move. Your open chat stays here.",tree.path,tree.head.as_deref().unwrap());
+    let expected=format!("Workspace {key}\nMove chat {target}\nTitle Private title\nRequested by {source}\nWorktree review\nRepository {key}\nBranch truongcode/review\nDestination {}\nCommit {}\nChild chats 2\nChild {child} · Private worker\nChild {grandchild} · Nested worker\nUndo snapshots 3\nMessages and models stay with these chats. The move clears saved goals. Their old undo, redo, working directories, effort overrides, worker names and completed shell logs will be cleared. No files will move. Your open chat stays here.",tree.path,tree.head.as_deref().unwrap());
     assert_eq!(request.description.as_deref(), Some(expected.as_str()));
     let review = db.review_session_move(target).unwrap();
     let remote = crate::remote::RemoteBackend::reply_permission(
@@ -445,7 +445,7 @@ async fn largest_supported_family_keeps_each_child_snapshot_count_and_warning_vi
     for (id, title) in children {
         assert!(preview.contains(&format!("\nChild {id} · {title}\n")));
     }
-    assert!(preview.ends_with("\nUndo snapshots 16\nMessages and models stay with these chats. Their old undo, redo, working directories, effort overrides, worker names and completed shell logs will be cleared. No files will move. Your open chat stays here."));
+    assert!(preview.ends_with("\nUndo snapshots 16\nMessages and models stay with these chats. The move clears saved goals. Their old undo, redo, working directories, effort overrides, worker names and completed shell logs will be cleared. No files will move. Your open chat stays here."));
     assert!(app
         .reply_permission(&request.id.to_string(), PermissionDecision::Deny)
         .await

@@ -115,6 +115,11 @@ impl AppState {
             }
             return;
         }
+        if let super::state::Overlay::Goal(menu) = &mut self.overlay {
+            menu.error = Some("Type the objective here. Paste is disabled.");
+            menu.invalidate();
+            return;
+        }
         if let super::state::Overlay::Aside(menu) = &mut self.overlay {
             menu.paste(text);
             return;
@@ -214,6 +219,7 @@ impl AppState {
         self.close_overlay();
         if self.user_shell == super::state::UserShell::Off {
             if !self.composer.rejected_setup {
+                self.composer.typed_goal = None;
                 self.composer.insert_paste(&text);
                 self.discard_inline_credentials();
             }

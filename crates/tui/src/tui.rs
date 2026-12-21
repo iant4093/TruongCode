@@ -91,6 +91,7 @@ mod file_search;
 mod followups;
 mod fork;
 mod fork_picker;
+mod goal;
 mod jobs_output;
 mod lineage;
 mod mcp;

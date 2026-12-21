@@ -4,14 +4,10 @@ use std::sync::{atomic::Ordering, Arc, Weak};
 
 use opencode_core::{
     agent::{AuxiliaryKind, AuxiliaryMeter},
-    permission::{engine::AgentPermissionPolicy, PermissionScope},
     Role,
 };
 use opencode_integrations::{
-    config::{
-        catalog_for, load_config, load_custom_agents, AuthRevision, ConfigScope,
-        CustomAgentToolPolicy,
-    },
+    config::{catalog_for, load_config, load_custom_agents, AuthRevision},
     env_secrets::EnvSecretStore,
 };
 use opencode_storage::repository::ChatWindowMessage;
@@ -22,8 +18,7 @@ use uuid::Uuid;
 
 use super::{
     chat_window::external_text, session_control::Route, AgentMode, AgentRunner, AppRuntime,
-    EffortTarget, Inner, PermissionAction, PermissionEffect, PermissionMode, PermissionRule,
-    RunningTurn, Runtime, SessionRecord,
+    EffortTarget, Inner, PermissionRule, RunningTurn, Runtime, SessionRecord,
 };
 use crate::worktrees::WorkspaceDirectory;
 
@@ -35,7 +30,7 @@ const BUSY: &str = "Finish the pending decision or side question first.";
 const CANCELLED: &str = "Side question cancelled.";
 type Check<T> = Result<T, &'static str>;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Target {
     pub chat: EffortTarget,
@@ -152,7 +147,7 @@ impl Slot {
 }
 
 impl Target {
-    fn matches(&self, row: &SessionRecord) -> bool {
+    pub(super) fn matches(&self, row: &SessionRecord) -> bool {
         self.chat.session_id == Some(row.id)
             && row.parent_id.is_none()
             && self.created_at == row.created_at
@@ -161,7 +156,7 @@ impl Target {
             && self.base_model == row.model_id
     }
 
-    fn runner_matches(&self, runtime: &Runtime, runner: &AgentRunner) -> bool {
+    pub(super) fn runner_matches(&self, runtime: &Runtime, runner: &AgentRunner) -> bool {
         let config = runner.config();
         self.chat.session_id == Some(config.session_id)
             && config.workspace_root == runtime.workspace_root
@@ -175,34 +170,24 @@ impl Target {
     }
 
     fn permission(&self, runtime: &Runtime) -> Check<Vec<PermissionRule>> {
-        let action = PermissionAction::Subagent;
-        let target = format!("aside:{}/{}", self.provider, self.chat.model);
-        let engine = &runtime.permission_engine;
-        if engine.mode() != PermissionMode::Interactive
-            || engine.evaluate(action, &target) == PermissionEffect::Deny
+        self.permission_for(runtime, AuxiliaryKind::Aside)
+    }
+
+    pub(super) fn permission_for(
+        &self,
+        runtime: &Runtime,
+        kind: AuxiliaryKind,
+    ) -> Check<Vec<PermissionRule>> {
+        let model = runtime
+            .exact_primary_model(&self.chat.agent)
+            .ok_or(DENIED)?;
+        if model.id != self.chat.model
+            || model.provider != self.provider
+            || !runtime.allows_interactive_auxiliary(&self.chat.agent, model, kind)
         {
             return Err(DENIED);
         }
-        if let Some(agent) = runtime.custom_primary_agent(&self.chat.agent) {
-            let definition = &agent.definition;
-            let allowed = match &definition.tools {
-                CustomAgentToolPolicy::Inherit => true,
-                CustomAgentToolPolicy::Allow(names) => names.iter().any(|name| name == "subagent"),
-                CustomAgentToolPolicy::Disable(names) => {
-                    !names.iter().any(|name| name == "subagent")
-                }
-            };
-            let scope = match definition.scope {
-                ConfigScope::Global => PermissionScope::Global,
-                ConfigScope::Project => PermissionScope::Project,
-            };
-            let policy = AgentPermissionPolicy::new(scope, definition.permissions.clone())
-                .map_err(|_| DENIED)?;
-            if !allowed || policy.evaluate(action, &target) == Some(PermissionEffect::Deny) {
-                return Err(DENIED);
-            }
-        }
-        Ok(engine.rules())
+        Ok(runtime.permission_engine.rules())
     }
 }
 
@@ -368,8 +353,28 @@ impl AppRuntime {
     /// Invalidate reviews synchronously. Delayed cleanup cannot revoke a
     /// fresh review that belongs to the next document.
     pub(crate) fn disconnect_aside(&self) {
-        let previous = self.aside_window.fetch_add(1, Ordering::AcqRel);
+        self.disconnect_reviews(false);
+    }
+
+    pub(crate) fn disconnect_reviews(&self, closing: bool) {
+        let previous = self.review_window.fetch_add(1, Ordering::AcqRel);
         let clear = move |state: &mut Inner| {
+            for turn in state.running.values() {
+                if turn
+                    .goal
+                    .as_ref()
+                    .is_some_and(|marker| marker.disconnect(previous, closing))
+                {
+                    turn.runner.cancel();
+                }
+            }
+            if state
+                .goal_review
+                .as_ref()
+                .is_some_and(|ticket| ticket.document() == previous)
+            {
+                state.goal_review = None;
+            }
             if state
                 .aside
                 .as_ref()
@@ -395,7 +400,7 @@ impl AppRuntime {
             .as_ref()
             .filter(|slot| Arc::ptr_eq(&slot.owner, owner))
             .ok_or(STALE)?;
-        if owner.window != self.aside_window.load(Ordering::Acquire)
+        if owner.window != self.review_window.load(Ordering::Acquire)
             || !slot.owns(state)
             || state.check_worktree_removal().is_err()
         {
@@ -485,10 +490,13 @@ impl AppRuntime {
         if question.text.len() > 2048 || question.text.trim().is_empty() {
             return Err("Enter a side question up to 2 KiB.".to_owned());
         }
-        let window = self.aside_window.load(Ordering::Acquire);
+        let window = self.review_window.load(Ordering::Acquire);
         let owner = {
             let mut state = self.inner.lock().await;
-            if self.aside_window.load(Ordering::Acquire) != window {
+            if state.goal_review.is_some() {
+                return Err(BUSY.into());
+            }
+            if self.review_window.load(Ordering::Acquire) != window {
                 return Err(STALE.into());
             }
             if state.aside.as_ref().is_some_and(|slot| {

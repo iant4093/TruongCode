@@ -58,6 +58,18 @@ struct Parked {
 }
 
 impl Workspaces {
+    /// Neither the checkout itself nor a subdirectory may be parked.
+    pub(super) fn parked_checkout(&self, checkout: &Path) -> bool {
+        self.parked.keys().any(|path| path.starts_with(checkout))
+    }
+
+    /// A model-requested move must not touch parked inputs or revive a
+    /// workspace's cached redo history. Use the manual picker in that case.
+    pub(super) fn parked_for_move(&self, dest: &Path, id: Uuid) -> bool {
+        self.parked.contains_key(dest)
+            || self.parked.values().any(|saved| saved.session == Some(id))
+    }
+
     pub(super) fn new(root: &Path) -> Self {
         Self {
             current: directory_id(root).ok(),

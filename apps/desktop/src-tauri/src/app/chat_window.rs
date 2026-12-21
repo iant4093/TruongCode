@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 /// A local side question can never become a stored prompt, even through
 /// an older client, a restored queue, or an external window.
-pub(super) fn side_question(text: &str) -> bool {
+fn local_command(text: &str, name: &str) -> bool {
     let separator = |c: char| {
         c.is_whitespace()
             || c.is_control()
@@ -22,13 +22,22 @@ pub(super) fn side_question(text: &str) -> bool {
     text.trim_start_matches(separator)
         .split(|c: char| separator(c) || c == '=')
         .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("/btw"))
+        .is_some_and(|word| word.eq_ignore_ascii_case(name))
+}
+
+pub(super) fn side_question(text: &str) -> bool {
+    local_command(text, "/btw")
+}
+
+pub(super) fn goal_command(text: &str) -> bool {
+    local_command(text, "/goal")
 }
 
 /// Setup commands may contain credentials. Never pass them through a
 /// literal text transport, including when the caller bypasses the UI.
 pub(crate) fn external_text(text: &str) -> bool {
     if text.len() > 2 * 1024 * 1024
+        || goal_command(text)
         || side_question(text)
         || text.trim().is_empty()
         || text.contains('\0')

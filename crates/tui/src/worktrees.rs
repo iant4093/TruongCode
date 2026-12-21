@@ -60,9 +60,10 @@
 //! No network and no writes outside the app data directory, normal Git
 //! worktree metadata and the target project's `opencode.toml`.
 
+mod agent;
+pub use agent::WorktreeAccess;
 mod removal;
 mod reviewed;
-#[cfg(windows)]
 pub(crate) use reviewed::data_root as checked_user_directory;
 pub use reviewed::{
     review_managed_worktrees, review_worktree_create, review_worktree_move, review_worktree_remove,

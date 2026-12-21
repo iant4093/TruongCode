@@ -50,7 +50,8 @@ pub(super) fn message(source: Uuid, text: &str) -> String {
 }
 
 pub(super) fn prompt_text(text: &str) -> bool {
-    if text.is_empty()
+    if crate::tui::goal::command(text)
+        || text.is_empty()
         || text.trim() != text
         || text.chars().count() > MAX_TEXT
         || text.to_ascii_lowercase().contains(";base64,")
@@ -242,5 +243,16 @@ impl Work {
             }
             _ => Err(stale()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn goal_commands_are_never_forwarded_to_running_or_idle_chats() {
+        for line in ["/goal", "/GoAl resume", "/goal\nmultiline", "/goal clear"] {
+            assert!(!super::prompt_text(line));
+        }
+        assert!(super::prompt_text("Explain /goal without starting it"));
     }
 }

@@ -253,6 +253,8 @@ impl Host {
         next.bells.hidden.clear();
         self.state.prompt_images = None;
         next.state.prompt_images = None;
+        self.checkout_owner = Arc::new(());
+        next.checkout_owner = Arc::new(());
         self.state.exchange_tab_ui(&mut next.state);
         mem::swap(&mut self.workspaces, &mut next.workspaces);
         mem::swap(&mut self.live_tabs, &mut next.live_tabs);

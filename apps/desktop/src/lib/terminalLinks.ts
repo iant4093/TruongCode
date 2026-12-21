@@ -1,4 +1,5 @@
 import type { IBuffer, IBufferCellPosition, ILink, ILinkProvider, Terminal } from '@xterm/xterm';
+import type { DirectoryReview, TerminalDirectories } from './terminalDirectories';
 
 export interface TerminalLocation {
   path: string;
@@ -116,7 +117,8 @@ export function terminalLinkClick(event: MouseEvent, mac: boolean): boolean {
  * Output, scrollback recycling and restart can all invalidate a pending click. */
 export function terminalFileProvider(
   term: Terminal, mac: boolean, running: () => string | null,
-  open: (location: TerminalLocation, id: string) => void,
+  open: (location: TerminalLocation, id: string, directory?: DirectoryReview) => void,
+  directories?: TerminalDirectories,
 ): ILinkProvider {
   return {
     provideLinks(y, callback) {
@@ -130,17 +132,24 @@ export function terminalFileProvider(
         const start = row.cells[match.start]!;
         const last = row.cells[match.end - 1]!;
         if (start.y > y || last.y < y) continue;
+        const relative = !/^(?:\/|[a-z]:\/)/iu.test(match.location.path);
+        const directory = relative ? directories?.review(start, last) : undefined;
+        if (directory === null) continue;
+        const live = () => {
+          if (running() !== id || term.buffer.active !== buffer || term.cols !== cols ||
+              (directory && !directory.current())) return false;
+          const current = visibleLine(buffer, y, cols);
+          return current?.start === row.start && current.text === row.text;
+        };
         const width = buffer.getLine(last.y - 1)?.getCell(last.x - 1)?.getWidth() ?? 1;
         links.push({
           range: { start, end: { x: last.x + width - 1, y: last.y } },
           text: row.text.slice(match.start, match.end),
           activate(event) {
-            if (!terminalLinkClick(event, mac) || term.hasSelection() || running() !== id ||
-                term.buffer.active !== buffer || term.cols !== cols) return;
-            const current = visibleLine(buffer, y, cols);
-            if (current?.start !== row.start || current.text !== row.text) return;
+            if (!terminalLinkClick(event, mac) || term.hasSelection() || !live()) return;
             event.preventDefault();
-            open(match.location, id);
+            if (directories) open(match.location, id, { ...directory, current: live });
+            else open(match.location, id);
           },
         });
       }

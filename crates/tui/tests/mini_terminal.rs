@@ -1253,6 +1253,66 @@ fn mini_pty_enlarges_shell_permission_without_printing_it_to_scrollback() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mini_pty_only_spends_on_a_painted_goal_and_never_prints_private_reviews() {
+    let root = tempfile::tempdir().unwrap();
+    let cassette = root.path().join("fixture.jsonl");
+    let turn = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+        .lines()
+        .nth(3)
+        .unwrap();
+    // A regular text reply in place of a verdict must pause the goal.
+    fs::write(&cassette, format!("{turn}\n{turn}\n")).unwrap();
+    let server = MockCassetteServer::start(cassette).await;
+    let mut term = Pty::launch(root.path(), server.base_url(), &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"/goal PRIVATE_OBJECTIVE\r");
+    term.wait("Start goal");
+    term.wait("Ctrl+Y");
+    term.resize(8, 65);
+    term.wait("Resize for /goal");
+    term.send(b"\x19\x1b");
+    // Synchronize on the original draft before restoring the terminal.
+    // SIGWINCH can otherwise race the key still in the PTY input buffer.
+    term.wait("PRIVATE_OBJECTIVE");
+    assert_eq!(server.request_count(), 0);
+    term.resize(30, 120);
+    term.wait("PRIVATE_OBJECTIVE");
+    term.send(b"\r");
+    term.wait("Ctrl+Y");
+    assert_eq!(server.request_count(), 0);
+    term.send(b"\x19");
+    term.wait("All done");
+    term.wait("Ready");
+    assert_eq!(server.request_count(), 2);
+    term.send(b"/goal\r");
+    term.wait("Goal paused");
+    term.wait("PRIVATE_OBJECTIVE");
+    term.send(b"c");
+    term.wait("Ctrl+Y Clear");
+    term.send(b"\x19");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    for private in [
+        "PRIVATE_OBJECTIVE",
+        "Start goal",
+        "Goal paused",
+        "Clear goal",
+        "Ctrl+Y",
+    ] {
+        assert!(!public.contains(private), "{private}");
+    }
+    assert_eq!(server.request_count(), 2);
+    let requests = server.recorded_requests();
+    assert!(requests[0].json().to_string().contains("PRIVATE_OBJECTIVE"));
+    assert!(requests[1].json().to_string().contains("PRIVATE_OBJECTIVE"));
+    assert!(requests[1]
+        .json()
+        .get("tools")
+        .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mini_pty_side_question_and_answer_never_enter_native_scrollback() {
     let root = tempfile::tempdir().unwrap();
     let cassette = root.path().join("fixture.jsonl");

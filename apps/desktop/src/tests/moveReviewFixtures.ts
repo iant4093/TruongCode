@@ -21,6 +21,6 @@ export const moveRequest = {
     'Child chats 1',
     'Child ' + childId + ' · Explore',
     'Undo snapshots 3',
-    'Messages and models stay with these chats. Their old undo, redo, working directories, effort overrides, worker names and completed shell logs will be cleared. No files will move. Your open chat stays here.',
+    'Messages and models stay with these chats. The move clears saved goals. Their old undo, redo, working directories, effort overrides, worker names and completed shell logs will be cleared. No files will move. Your open chat stays here.',
   ].join('\n'),
 } satisfies PermissionRequest;
