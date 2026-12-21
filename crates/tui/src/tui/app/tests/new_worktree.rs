@@ -1,0 +1,446 @@
+use super::*;
+use crate::{
+    tui::workspace::WorkspaceMenu,
+    worktrees::{validate_worktree_name, worktree_base_dir},
+};
+use crossterm::event::KeyEventKind;
+use opencode_core::{PermissionAction, PermissionRequest};
+
+fn git(f: &TuiFixture, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(&f.workspace)
+        .args([
+            "-c",
+            "user.email=test@example.test",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "commit.gpgSign=false",
+        ])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn init(f: &TuiFixture, config: &str) {
+    f.write_workspace_file("opencode.toml", config);
+    f.write_workspace_file("tracked.txt", "committed");
+    git(f, &["init", "-q", "-b", "main"]);
+    git(f, &["add", "opencode.toml", "tracked.txt"]);
+    git(f, &["commit", "-qm", "fixture"]);
+}
+
+fn menu(host: &Host) -> &WorkspaceMenu {
+    let Overlay::Workspaces(menu) = &host.state.overlay else {
+        panic!(
+            "expected a worktree picker, got {}",
+            rendered_screen(&host.state)
+        )
+    };
+    menu
+}
+
+async fn open(host: &mut Host) {
+    submit_draft(host, "/worktrees").await;
+    let screen = fork_picker::draw(host, 120, 32);
+    assert!(screen.contains("Ctrl+N"), "{screen}");
+    host_key(host, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+    assert!(
+        host.state.checking_out(),
+        "{}",
+        rendered_screen(&host.state)
+    );
+}
+
+async fn review(host: &mut Host, name: &str) -> PathBuf {
+    open(host).await;
+    host_type(host, name).await;
+    host_key_plain(host, KeyCode::Enter).await;
+    let form = menu(host).checkout.as_ref().unwrap();
+    assert!(!form.visible);
+    assert!(form.review.is_some(), "{}", rendered_screen(&host.state));
+    PathBuf::from(form.review.as_ref().unwrap().plan.destination())
+}
+
+fn paint(host: &mut Host) -> String {
+    let screen = fork_picker::draw(host, 128, 32);
+    assert!(screen.contains("Enter Create and open"), "{screen}");
+    assert!(menu(host).checkout.as_ref().unwrap().visible);
+    screen
+}
+
+#[tokio::test]
+async fn new_worktree_switches_to_a_clean_chat_and_keeps_original_edits_without_running_setup() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut opts = f.options();
+    opts.auto_approve = true;
+    let runtime = Runtime::build(opts.runtime_options()).await.unwrap();
+    let mut host = Host::new(runtime, opts).unwrap();
+    let original = host.runtime.workspace_root.clone();
+    let source = host.session_id;
+    init(
+        &f,
+        concat!(
+            "default_model = 'test-cheap'\n[agents.build]\nmodel = 'test-cheap'\n",
+            "[worktree]\nstartup = 'echo unsafe > startup-ran'\n",
+            "[mcp.servers.untrusted]\ncommand = 'project-command-must-not-run'\n",
+        ),
+    );
+    f.write_workspace_file("tracked.txt", "dirty");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.write_workspace_file(
+            ".git/hooks/post-checkout",
+            "#!/bin/sh\necho unsafe > hook-ran\n",
+        );
+        std::fs::set_permissions(
+            f.workspace.join(".git/hooks/post-checkout"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let path = review(&mut host, "review-work").await;
+    assert_eq!(
+        path,
+        worktree_base_dir(
+            &crate::runtime::canonicalize_workspace(&f.paths.data_dir).unwrap(),
+            &original
+        )
+        .join("review-work")
+    );
+    let screen = paint(&mut host);
+    assert!(
+        screen.contains("main")
+            && screen.contains("truongcode/review-work")
+            && screen.contains(&git(&f, &["rev-parse", "HEAD"])),
+        "{screen}"
+    );
+    assert!(!path.exists());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(
+        host.runtime.workspace_root,
+        path,
+        "{}",
+        rendered_screen(&host.state)
+    );
+    assert_ne!(host.session_id, source);
+    assert_eq!(host.runtime.model.id, "test-cheap");
+    assert!(!host.options.auto_approve);
+    assert!(host.active_job.is_none());
+    assert!(host.state.composer.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(path.join("tracked.txt")).unwrap(),
+        "committed"
+    );
+    assert_eq!(f.read_workspace_file("tracked.txt"), "dirty");
+    assert!(!path.join("startup-ran").exists() && !path.join("hook-ran").exists());
+    assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 2);
+    submit_draft(&mut host, "/worktrees").await;
+    host_type(&mut host, "main checkout").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(
+        host.runtime.workspace_root,
+        original,
+        "{}",
+        rendered_screen(&host.state)
+    );
+    assert_eq!(host.session_id, source);
+    assert!(path.is_dir());
+    assert_eq!(host.runtime.model.id, "test-model");
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn new_worktree_generated_name_requires_a_visible_review_and_escape_restores_filter() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    init(&f, "");
+    submit_draft(&mut host, "/worktrees").await;
+    host_type(&mut host, "main").await;
+    let before = menu(&host).clone();
+    host_key(&mut host, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let form = menu(&host).checkout.as_ref().unwrap();
+    assert!(form.name.starts_with("work-"));
+    validate_worktree_name(&form.name).unwrap();
+    let path = PathBuf::from(form.review.as_ref().unwrap().plan.destination());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(!path.exists());
+    paint(&mut host);
+    for (w, h) in [(1, 1), (32, 16), (100, 8)] {
+        let tiny = fork_picker::draw(&mut host, w, h);
+        assert!(!tiny.contains("Enter Create and open"));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(!path.exists());
+        paint(&mut host);
+    }
+    host.handle_terminal_event(Event::Resize(40, 10)).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(!path.exists());
+    paint(&mut host);
+    let repeat = KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+    assert!(host.state.handle_key(repeat, Instant::now()).is_empty());
+    host_key(&mut host, KeyCode::Enter, KeyModifiers::SHIFT).await;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(menu(&host), &before);
+    assert!(!path.exists());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn new_worktree_modal_interrupts_and_invalidates_pending_confirmation() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    init(&f, "");
+    let path = review(&mut host, "protected").await;
+    paint(&mut host);
+    let stale = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: host.session_id,
+        action: PermissionAction::Read,
+        target: "pending".into(),
+        description: None,
+    });
+    host.execute_effect(stale).await;
+    assert!(host.state.pending_permission.is_some());
+    assert!(!host.state.checking_out() && !path.exists());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn new_worktree_rejects_invalid_inputs_and_paste_never_submits_or_changes_a_draft() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    init(&f, "");
+    open(&mut host).await;
+    for invalid in [
+        "bad\nbranch",
+        "../outside",
+        "aux.ext",
+        ".name",
+        "foo.lock",
+        "foo..bar",
+        "--help",
+        "a\u{1b}b",
+        &"a".repeat(65),
+    ] {
+        host.state.handle_paste(invalid);
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        let form = menu(&host).checkout.as_ref().unwrap();
+        assert!(
+            form.review.is_none() && form.error.is_some(),
+            "unexpectedly accepted {invalid:?}"
+        );
+        assert!(host.state.composer.is_empty());
+        host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    }
+    host.state.handle_paste("valid-name");
+    assert!(menu(&host).checkout.as_ref().unwrap().review.is_none());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    paint(&mut host);
+    host.state.handle_paste("\n");
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(host.state.checking_out());
+    host_key_plain(&mut host, KeyCode::Backspace).await;
+    let form = menu(&host).checkout.as_ref().unwrap();
+    assert!(form.review.is_none());
+    assert_eq!(form.name, "valid-name");
+    assert!(host.state.composer.is_empty());
+    assert!(!f.paths.data_dir.join("worktrees").exists());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn new_worktree_rechecks_head_session_and_occupied_path_without_deleting_anything() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let source = host.session_id;
+    init(&f, "");
+    let path = review(&mut host, "renamed").await;
+    paint(&mut host);
+    host.rename_session(source, "Updated source".into());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(!path.exists());
+    let path = review(&mut host, "stale").await;
+    paint(&mut host);
+    git(&f, &["commit", "--allow-empty", "-qm", "new HEAD"]);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(!path.exists());
+    let path = review(&mut host, "occupied").await;
+    paint(&mut host);
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("keep"), "mine").unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(std::fs::read_to_string(path.join("keep")).unwrap(), "mine");
+    assert!(!path.join(".git").exists());
+    assert_eq!(git(&f, &["branch", "--format=%(refname:short)"]), "main");
+    assert_eq!(host.session_id, source);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn new_worktree_refuses_draft_worker_plan_busy_jobs_and_stale_tickets() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let source = host.session_id;
+    init(&f, "");
+    host.state.composer.set_text("my private draft");
+    workspace_shortcut(&mut host, 'w').await;
+    host_key(&mut host, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+    assert!(!host.state.checking_out());
+    assert_eq!(host.state.composer.text(), "my private draft");
+    host.state.composer.clear();
+    for i in 0..4 {
+        let path = review(&mut host, "blocked").await;
+        paint(&mut host);
+        let ticket = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+        match i {
+            0 => host.state.worker_parent = Some(Uuid::new_v4()),
+            1 => host.state.mode = AgentMode::Plan,
+            2 => host.active_job = Some(99),
+            _ => host_key_plain(&mut host, KeyCode::Esc).await,
+        }
+        host.execute_effect(ticket.clone()).await;
+        host.active_job = None;
+        host.state.worker_parent = None;
+        host.state.mode = AgentMode::Build;
+        assert!(!path.exists());
+        host.state.close_overlay();
+        host.execute_effect(ticket).await;
+        assert!(!path.exists());
+    }
+    let path = review(&mut host, "running").await;
+    paint(&mut host);
+    let entry = Arc::new(ShellEntry::new(
+        source,
+        host.runtime.workspace_root.clone(),
+        "busy",
+        None,
+    ));
+    let registry = BackgroundShells::global();
+    registry.register(Arc::clone(&entry)).unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(!path.exists());
+    assert!(entry.status().is_running() && entry.kill_reason().is_none());
+    entry.finish(ShellCompletion {
+        status: ShellStatus::Exited,
+        exit_code: Some(0),
+        signal: None,
+        completed_at: opencode_core::now_millis().max(entry.started_at() + 1),
+    });
+    registry.remove_finished(source);
+    assert_eq!(host.session_id, source);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn new_worktree_explicit_denial_blocks_preview_even_with_auto_approval() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("[permissions]\nedit = 'deny'\n");
+    let mut opts = f.options();
+    opts.auto_approve = true;
+    let runtime = Runtime::build(opts.runtime_options()).await.unwrap();
+    let mut host = Host::new(runtime, opts).unwrap();
+    init(&f, "");
+    open(&mut host).await;
+    host_type(&mut host, "deny").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let form = menu(&host).checkout.as_ref().unwrap();
+    assert!(form.review.is_none());
+    assert!(form.error.unwrap().contains("does not permit"));
+    assert!(!f.paths.data_dir.join("worktrees").exists());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn new_worktree_bad_destination_config_keeps_both_checkout_and_active_chat() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let source = host.session_id;
+    let original = host.runtime.workspace_root.clone();
+    init(&f, "[invalid toml");
+    f.write_workspace_file("opencode.toml", "");
+    let path = review(&mut host, "bad-config").await;
+    paint(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let screen = rendered_screen(&host.state);
+    assert!(
+        screen.contains("configuration could not load") && screen.contains("It was kept"),
+        "{screen}"
+    );
+    assert!(path.join(".git").is_file());
+    assert_eq!(host.session_id, source);
+    assert_eq!(host.runtime.workspace_root, original);
+    assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn new_worktree_blocks_a_saved_destination_duplicate_branch_or_lost_secret_filter() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    init(&f, "");
+    git(&f, &["branch", "truongcode/duplicate"]);
+    open(&mut host).await;
+    host_type(&mut host, "duplicate").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let form = menu(&host).checkout.as_ref().unwrap();
+    assert!(form.review.is_none() && form.error.is_some());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    let path = review(&mut host, "claimed").await;
+    paint(&mut host);
+    host.runtime
+        .repository
+        .create_session(&NewSession::new(
+            opencode_core::normalize_path(&path),
+            "test-model",
+        ))
+        .unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(!path.exists());
+    let path = review(&mut host, "private").await;
+    paint(&mut host);
+    std::fs::write(host.secret_store.path(), "invalid header").unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(!path.exists());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}

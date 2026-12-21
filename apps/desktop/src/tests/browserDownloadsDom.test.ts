@@ -1025,3 +1025,146 @@ describe('T95 BrowserPanel — Open, Reveal and Clear history wiring', () => {
     expect(vi.mocked(readBrowserDownloads)).not.toHaveBeenCalled();
   });
 });
+
+describe('BrowserPanel visibility and in-flight reconciliation', () => {
+  let hidden = false;
+  beforeEach(() => {
+    hidden = false;
+    vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden);
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  });
+
+  async function visibility(hide: boolean) {
+    hidden = hide;
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  }
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const active = (enabled: boolean) => act(async () => {
+    root.render(createElement(BrowserPanel, { open: true, active: enabled, onClose: () => {} }));
+  });
+
+  it('defers initial reads while hidden, keeps live events and refreshes a visible badge once per return', async () => {
+    hidden = true;
+    await renderPanel();
+    await emitDownload(DOWNLOADING);
+    expect(q('[data-browser-downloads-badge]')?.textContent).toBe('1');
+    await advance(9000);
+    expect(readBrowserDownloads).not.toHaveBeenCalled();
+    await visibility(false);
+    await visibility(false);
+    await advance(9000);
+    expect(readBrowserDownloads).toHaveBeenCalledTimes(1);
+    await active(false);
+    await visibility(true);
+    await visibility(false);
+    expect(readBrowserDownloads).toHaveBeenCalledTimes(1);
+    await active(true);
+    expect(readBrowserDownloads).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('queues a single read after a slow list, preserves a newer event and stops on unmount', async () => {
+    await renderPanel();
+    click(toggle());
+    await settle();
+    let release!: (snapshot: BrowserDownloadsSnapshot) => void;
+    let reconcile!: (snapshot: BrowserDownloadsSnapshot) => void;
+    vi.mocked(readBrowserDownloads).mockClear()
+      .mockReturnValueOnce(new Promise((resolve) => { release = resolve; }))
+      .mockReturnValueOnce(new Promise((resolve) => { reconcile = resolve; }));
+    await advance(1500);
+    expect(readBrowserDownloads).toHaveBeenCalledTimes(1);
+    await visibility(true);
+    expect(vi.getTimerCount()).toBe(0);
+    await advance(9000);
+    await visibility(false);
+    await advance(4500);
+    expect(readBrowserDownloads).toHaveBeenCalledTimes(1);
+    await act(async () => release(snapshot([])));
+    expect(readBrowserDownloads).toHaveBeenCalledTimes(2);
+    expect(qa('[data-browser-dl-row]')).toHaveLength(3);
+    await emitDownload(makeEntry({ id: 'newer' }));
+    await act(async () => reconcile(snapshot([])));
+    expect(q('[data-browser-dl-row="newer"]')).not.toBeNull();
+    await act(async () => root.render(null));
+    await visibility(true);
+    await visibility(false);
+    await advance(3000);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(readBrowserDownloads).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps downloads clear in control of the list until it settles, then reconciles new events once', async () => {
+    await renderPanel();
+    click(toggle());
+    await settle();
+    let release!: (snapshot: BrowserDownloadsSnapshot) => void;
+    vi.mocked(clearBrowserDownloads).mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    vi.mocked(readBrowserDownloads).mockClear().mockResolvedValue(snapshot([DOWNLOADING]));
+    click(q('[data-browser-dl-clear]')!);
+    await visibility(true);
+    await emitDownload(DOWNLOADING);
+    await visibility(false);
+    await advance(6000);
+    expect(readBrowserDownloads).not.toHaveBeenCalled();
+    await act(async () => release(snapshot([])));
+    expect(readBrowserDownloads).toHaveBeenCalledTimes(1);
+    expect(q('[data-browser-dl-row="dl_downloading"]')).not.toBeNull();
+  });
+
+  it('waits for both diagnostics streams after an error, rejects a stale page and retries once when visible', async () => {
+    await renderPanel();
+    let release!: () => void;
+    vi.mocked(readBrowserConsole).mockRejectedValueOnce(new Error('Old page error'));
+    vi.mocked(readBrowserNetwork).mockImplementationOnce(() => new Promise((_, reject) => {
+      release = () => reject(new Error('Old network error'));
+    }));
+    click(q('[data-browser-diagnostics-toggle]')!);
+    await settle();
+    await advance(3000);
+    expect(readBrowserConsole).toHaveBeenCalledTimes(1);
+    await visibility(true);
+    expect(vi.getTimerCount()).toBe(0);
+    const tab = stateFor(TAB_ONE, 'http://127.0.0.1:4188/second', 'Second');
+    act(() => lastStateHandler?.({ ...tab, loading: true }));
+    await visibility(false);
+    await advance(4000);
+    expect(readBrowserNetwork).toHaveBeenCalledTimes(1);
+    act(() => lastStateHandler?.(tab));
+    await advance(2000);
+    expect(readBrowserNetwork).toHaveBeenCalledTimes(1);
+    await act(async () => release());
+    expect(readBrowserConsole).toHaveBeenCalledTimes(2);
+    expect(readBrowserNetwork).toHaveBeenCalledTimes(2);
+    expect(q('[data-browser-diag-error]')).toBeNull();
+    await visibility(true);
+    await advance(6000);
+    expect(readBrowserConsole).toHaveBeenCalledTimes(2);
+    vi.mocked(readBrowserConsole).mockRejectedValueOnce(new Error('Current page error'));
+    await visibility(false);
+    expect(readBrowserConsole).toHaveBeenCalledTimes(3);
+    expect(q('[data-browser-diag-error]')?.textContent).toContain('Current page error');
+    await advance(1000);
+    expect(readBrowserConsole).toHaveBeenCalledTimes(4);
+    expect(q('[data-browser-diag-error]')).toBeNull();
+    await active(false);
+    await advance(5000);
+    expect(readBrowserConsole).toHaveBeenCalledTimes(4);
+    await active(true);
+    expect(readBrowserConsole).toHaveBeenCalledTimes(5);
+  });
+});
+
+it('keeps the live browser owner if the startup snapshot completes after a tab event', async () => {
+  let release!: (snapshot: BrowserState) => void;
+  await renderPanel(STATE_ONE, {
+    configure: () => vi.mocked(getBrowserState).mockReturnValueOnce(new Promise((resolve) => { release = resolve; })),
+  });
+  const next = stateFor('tab_live', 'http://127.0.0.1:4188/live', 'Live page');
+  act(() => lastStateHandler?.(next));
+  await act(async () => release(STATE_ONE));
+  click(q('[data-browser-diagnostics-toggle]')!);
+  await settle();
+  expect(readBrowserConsole).toHaveBeenCalledExactlyOnceWith({ tabId: 'tab_live', limit: 400 });
+  expect(readBrowserNetwork).toHaveBeenCalledExactlyOnceWith({ tabId: 'tab_live', limit: 250, includeBodies: true });
+});

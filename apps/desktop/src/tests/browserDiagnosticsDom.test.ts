@@ -816,7 +816,8 @@ describe('BrowserDiagnostics — console & network sheet', () => {
 // BrowserPanel wiring (mocked Tauri contract)
 // ---------------------------------------------------------------------------
 
-const TAB_ONE = 'tab_one';
+// Successful IPC responses identify the requested tab. Use the existing fixture's ID.
+const TAB_ONE = CONSOLE_DIAG.tabId;
 const TAB_TWO = 'tab_two';
 
 function stateFor(tabId: string, url: string, title: string): BrowserState {
@@ -898,8 +899,8 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     expect(toggle().getAttribute('aria-expanded')).toBe('true');
     expect(toggle().getAttribute('aria-pressed')).toBe('true');
     expect(toggle().classList.contains('is-active')).toBe(true);
-    expect(readBrowserConsole).toHaveBeenCalledWith({ limit: 400 });
-    expect(readBrowserNetwork).toHaveBeenCalledWith({ limit: 250, includeBodies: true });
+    expect(readBrowserConsole).toHaveBeenCalledWith({ tabId: TAB_ONE, limit: 400 });
+    expect(readBrowserNetwork).toHaveBeenCalledWith({ tabId: TAB_ONE, limit: 250, includeBodies: true });
 
     const sheet = diag('[data-browser-diagnostics]');
     const content = container.querySelector<HTMLElement>('[data-browser-content]');
@@ -912,6 +913,27 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     expect(diagAll('[data-browser-diag-row="console"]')).toHaveLength(5);
     // Toggle error badge = console errors (2) + network failed (3).
     expect(diag('[data-browser-diagnostics-badge]')?.textContent).toBe('5');
+  });
+
+  it('drops both streams from a foreign tab and ignores a clear response from a different tab', async () => {
+    await renderPanel();
+    vi.mocked(readBrowserConsole).mockResolvedValueOnce({ ...CONSOLE_DIAG, tabId: TAB_TWO });
+    vi.mocked(readBrowserNetwork).mockResolvedValueOnce({ ...NETWORK_DIAG, tabId: TAB_TWO });
+    click(toggle());
+    await settle(10);
+    expect(diagAll('[data-browser-diag-row="console"]')).toHaveLength(0);
+    expect(diag('[data-browser-diagnostics-badge]')).toBeNull();
+
+    click(diag('[data-browser-diag-refresh]') as HTMLElement);
+    await settle(10);
+    expect(diagAll('[data-browser-diag-row="console"]')).toHaveLength(5);
+    vi.mocked(readBrowserConsole).mockResolvedValueOnce({
+      ...CONSOLE_DIAG, tabId: TAB_TWO, entries: [], total: 0, returned: 0, matched: 0, errors: 0, cleared: 5,
+    });
+    click(diag('[data-browser-diag-clear]') as HTMLElement);
+    await settle(10);
+    expect(diagAll('[data-browser-diag-row="console"]')).toHaveLength(5);
+    expect(diag('[data-browser-diag-cleared]')).toBeNull();
   });
 
   it('clears only the active stream, shows the confirmation and the empty state', async () => {
@@ -931,7 +953,7 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     });
     click(diag('[data-browser-diag-clear]') as HTMLElement);
     await settle(10);
-    expect(readBrowserConsole).toHaveBeenCalledWith({ clear: true, limit: 400 });
+    expect(readBrowserConsole).toHaveBeenCalledWith({ tabId: TAB_ONE, clear: true, limit: 400 });
     expect(readBrowserNetwork).not.toHaveBeenCalledWith(
       expect.objectContaining({ clear: true }),
     );
@@ -962,7 +984,7 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     });
     click(diag('[data-browser-diag-clear]') as HTMLElement);
     await settle(10);
-    expect(readBrowserNetwork).toHaveBeenCalledWith({ clear: true, limit: 250 });
+    expect(readBrowserNetwork).toHaveBeenCalledWith({ tabId: TAB_ONE, clear: true, limit: 250 });
     expect(diag('[data-browser-diag-empty="network"]')?.textContent).toContain(
       'No network activity yet.',
     );
@@ -979,8 +1001,8 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     vi.mocked(readBrowserNetwork).mockClear();
     click(diag('[data-browser-diag-refresh]') as HTMLElement);
     await settle(10);
-    expect(readBrowserConsole).toHaveBeenCalledWith({ limit: 400 });
-    expect(readBrowserNetwork).toHaveBeenCalledWith({ limit: 250, includeBodies: true });
+    expect(readBrowserConsole).toHaveBeenCalledWith({ tabId: TAB_ONE, limit: 400 });
+    expect(readBrowserNetwork).toHaveBeenCalledWith({ tabId: TAB_ONE, limit: 250, includeBodies: true });
 
     vi.mocked(readBrowserConsole).mockRejectedValueOnce(new Error('script timed out'));
     vi.mocked(readBrowserNetwork).mockRejectedValueOnce(new Error('script timed out'));
@@ -1060,8 +1082,8 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
       lastStateHandler?.(stateFor(TAB_TWO, 'http://127.0.0.1:3000/second', 'Second'));
     });
     await settle(12);
-    expect(readBrowserConsole).toHaveBeenCalledWith({ limit: 400 });
-    expect(readBrowserNetwork).toHaveBeenCalledWith({ limit: 250, includeBodies: true });
+    expect(readBrowserConsole).toHaveBeenCalledWith({ tabId: TAB_TWO, limit: 400 });
+    expect(readBrowserNetwork).toHaveBeenCalledWith({ tabId: TAB_TWO, limit: 250, includeBodies: true });
     const rows = diagAll('[data-browser-diag-row="console"]');
     expect(rows).toHaveLength(1);
     expect(rows[0].textContent).toContain('second tab error');

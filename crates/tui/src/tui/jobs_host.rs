@@ -15,8 +15,7 @@ use std::sync::Arc;
 use tokio::task::AbortHandle;
 use uuid::Uuid;
 
-#[path = "jobs_output.rs"]
-mod output;
+use crate::tui::jobs_output as output;
 
 const DENIED: &str = "Shell access was denied. No action taken.";
 const UNAVAILABLE: &str = "Shell tool unavailable in this agent.";

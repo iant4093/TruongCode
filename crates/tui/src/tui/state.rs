@@ -19,7 +19,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 #[path = "stash.rs"]
-mod stash;
+pub(in crate::tui) mod stash;
 
 use opencode_core::event::{AgentEvent, TurnStopReason};
 use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
@@ -159,6 +159,8 @@ pub enum Effect {
     Tab { session: Uuid, action: TabAction },
     /// Browse this chat's fork links or visit the last displayed selection.
     Lineage { session: Uuid, ticket: Option<Uuid> },
+    /// A single-use request from the saved draft picker, never the text itself.
+    SavedDraft(Uuid),
     /// Ask for a local price confirmation without sending the draft.
     ReviewFast { session: Uuid, slash: bool },
     /// Authorize only the previously displayed review with this id.
@@ -683,6 +685,7 @@ impl Composer {
     }
 
     pub(super) fn set_mcp_pin(&mut self, pin: Option<super::mcp_prompt::Pin>) {
+        self.marks.memory_only |= pin.is_some();
         self.marks.mcp_pin = pin;
     }
 
@@ -1232,6 +1235,8 @@ pub enum Overlay {
     },
     /// Explicit confirmation before /exit closes the host.
     ConfirmExit,
+    /// User-approved copies stored separately from the in-memory stash.
+    SavedDrafts(Box<stash::saved::Panel>),
     /// Workspace-local unsent drafts, newest first.
     Stash {
         /// Position in the bounded stash, never the draft itself.
@@ -1306,6 +1311,7 @@ impl Overlay {
                 | Overlay::Agent { .. }
                 | Overlay::Variants { .. }
                 | Overlay::ConfirmExit
+                | Overlay::SavedDrafts(_)
                 | Overlay::Stash { .. }
                 | Overlay::Skills { .. }
                 | Overlay::Navigation { .. }
@@ -3485,7 +3491,8 @@ impl AppState {
         self.variant_request = None;
         self.interrupt_queue();
         self.model_menu.invalidate();
-        if matches!(&self.overlay, Overlay::Workspaces(menu) if menu.list.is_chats()) {
+        if matches!(&self.overlay, Overlay::Workspaces(menu) if menu.list.is_chats() || menu.checkout.is_some())
+        {
             self.close_overlay();
             self.suppress_repeat = true;
         }
@@ -3495,6 +3502,7 @@ impl AppState {
         if matches!(
             self.overlay,
             Overlay::Diagnostics(_)
+                | Overlay::SavedDrafts(_)
                 | Overlay::McpPrompt(_)
                 | Overlay::Jobs(_)
                 | Overlay::Workers(_)
@@ -3715,6 +3723,7 @@ impl AppState {
         let agent_rows = self.primary_agent_indices().len();
         let stashed = self.stash_len();
         match &mut self.overlay {
+            Overlay::SavedDrafts(panel) => panel.step(delta),
             Overlay::Stash { selected, deleting } => {
                 *selected = wrap_index(*selected, stashed, delta);
                 *deleting = false;
@@ -3738,6 +3747,9 @@ impl AppState {
             Overlay::Mcp(menu) => menu.select(wrap_index(menu.selected, menu.matches.len(), delta)),
             Overlay::McpPrompt(menu) => menu.step(delta),
             Overlay::Workspaces(menu) => {
+                if menu.checkout.is_some() {
+                    return;
+                }
                 menu.visible_chat = None;
                 menu.selected = wrap_index(menu.selected, menu.matches.len(), delta);
             }
@@ -3946,6 +3958,7 @@ impl AppState {
             | Overlay::None
             | Overlay::ConfirmExit
             | Overlay::Settings(_)
+            | Overlay::SavedDrafts(_)
             | Overlay::Fast(_) => Vec::new(),
         }
     }

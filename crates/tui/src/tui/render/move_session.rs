@@ -17,7 +17,7 @@ fn bounds(area: Rect) -> Rect {
 
 // Preserve every space in a path even at a wrapping boundary. Word wrapping
 // trims them, which can make two different destinations look identical.
-fn path_rows(label: &str, name: &str, width: usize, style: Style) -> Vec<Line<'static>> {
+pub(super) fn path_rows(label: &str, name: &str, width: usize, style: Style) -> Vec<Line<'static>> {
     let text = Line::raw(format!("{label}  \"{}\"", name.escape_debug()));
     let mut lines = Vec::new();
     let mut current = String::new();

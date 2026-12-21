@@ -36361,6 +36361,7 @@ mod closed_tabs;
 mod draft_picks;
 mod empty_sessions;
 mod fork_origin;
+mod jobs;
 mod move_review;
 mod reload;
 mod remote_target;

@@ -366,3 +366,23 @@ fn todos_keep_task_labels_and_reviews_out_of_mini_scrollback() {
     let later = paint(&mut view, &state, 100);
     assert!(!first.contains("private") && !later.contains("private"));
 }
+
+#[test]
+fn saved_drafts_never_render_in_mini_scrollback() {
+    let mut state = demo();
+    let mut view = Surface::new(&state, true).unwrap();
+    state.composer.set_text("private unsent copy");
+    state.stash_draft();
+    let initial = paint(&mut view, &state, 100);
+    state.open_stash();
+    state.open_saved_drafts(true);
+    let entry = state.memory_candidate(0).unwrap();
+    let Overlay::SavedDrafts(panel) = &mut state.overlay else {
+        panic!("missing saved draft picker")
+    };
+    panel.rows = vec![entry].into();
+    assert!(!view.eligible(&state, Size::new(100, 25)));
+    state.close_overlay();
+    let later = paint(&mut view, &state, 100);
+    assert!(!initial.contains("private unsent") && !later.contains("private unsent"));
+}

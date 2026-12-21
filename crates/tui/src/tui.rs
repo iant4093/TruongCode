@@ -74,6 +74,7 @@ pub mod workspace;
 
 pub(crate) mod app;
 mod attachments;
+mod checkout;
 mod clipboard;
 mod credentials;
 mod debug;
@@ -89,6 +90,7 @@ mod file_search;
 mod followups;
 mod fork;
 mod fork_picker;
+mod jobs_output;
 mod lineage;
 mod mcp;
 mod mcp_prompt;
@@ -107,6 +109,27 @@ mod tabs;
 mod thumbnail;
 mod todos;
 mod usage;
+
+/// Render a bounded job tail for an explicitly authorized desktop review.
+/// Only the owner's in-memory ring is used, with the same live credential
+/// filtering and partial-line safeguards as the terminal job viewer.
+pub fn session_job_output(
+    runtime: &crate::runtime::Runtime,
+    entry: &opencode_core::background_shells::ShellEntry,
+) -> Result<(Vec<String>, bool), &'static str> {
+    const PRIVATE: &str = "Could not verify saved credentials. Output hidden.";
+    if entry.workspace_root() != runtime.workspace_root || entry.notice_claimed() {
+        return Err("The background job is no longer available.");
+    }
+    let store =
+        opencode_integrations::env_secrets::EnvSecretStore::from_paths(&runtime.loaded.paths);
+    let saved = store
+        .redaction_values(&runtime.workspace_root)
+        .map_err(|_| PRIVATE)?;
+    let guard = editor::protected_values(&runtime.loaded, saved).map_err(|_| PRIVATE)?;
+    let tail = jobs_output::read(entry, &guard);
+    Ok((tail.lines.to_vec(), tail.clipped))
+}
 
 /// Launch parameters for the interactive TUI.
 #[derive(Debug, Clone)]

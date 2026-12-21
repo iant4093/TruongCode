@@ -118,6 +118,7 @@ export type PaletteCommandId =
   | 'attach-file'
   | 'stop-prompt'
   | 'background-shells'
+  | 'session-jobs'
   | 'manage-secrets'
   | 'workspace-auto-accept'
   | 'toggle-auto-accept';
@@ -173,6 +174,7 @@ export interface PaletteCommandInput {
   canToggleSidebar?: boolean;
   canAttachFile?: boolean;
   canBackgroundShells?: boolean;
+  sessionJobs?: { blocked?: string };
   cancelling?: boolean;
   titleGenerationBlocked?: string;
   shellMode?: boolean;
@@ -666,6 +668,10 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     locked ?? (input.canAttachFile ? undefined : 'Open the chat composer'));
   add('stop-prompt', 'Stop response', 'Cancel the current turn', ['prompt.stop', 'interrupt'], 'Esc',
     !busy || input.cancelling ? 'No active turn' : locked);
+  if (input.sessionJobs && hasSession && !input.worker && !input.shellMode) {
+    add('session-jobs', 'Background jobs', 'Review output or stop a background shell in this chat',
+      ['session.jobs', 'bash_output', 'bash_kill', 'processes', 'tasks'], undefined, input.sessionJobs.blocked ?? locked);
+  }
   if (input.canBackgroundShells && busy && !input.cancelling && !input.worker) {
     add('background-shells', 'Move commands to background', 'Keep running shell commands while the agent continues',
       ['session.background', 'detach', 'bash', 'jobs'], 'Ctrl+B', locked);

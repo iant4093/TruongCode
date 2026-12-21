@@ -480,7 +480,11 @@ impl AppState {
             ));
         }
         for (action, title, key) in [
-            (Action::Stash, "Browse stashed drafts", "F10"),
+            (
+                Action::Stash,
+                "Browse stashed drafts and saved copies",
+                "F10",
+            ),
             (Action::Latest, "Follow latest message", "Ctrl+End"),
             (Action::Previous, "Previous prompt", "Alt+↑"),
             (Action::Next, "Next prompt", "Alt+↓"),

@@ -48,6 +48,7 @@ use crate::tui::state::{
 };
 use crate::tui::theme::Theme;
 
+mod checkout;
 pub(super) mod credentials;
 mod diagnostics;
 mod diff;
@@ -63,6 +64,7 @@ mod move_session;
 mod palette;
 mod settings;
 mod sidebar;
+mod stash;
 mod stats;
 mod todos;
 mod workers;
@@ -150,7 +152,20 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
         }
     }
     let allow_chat = state.tab_idle() && state.worker_parent.is_none();
+    if let Overlay::SavedDrafts(panel) = &mut state.overlay {
+        panel.visible =
+            allow_chat && state.session_id == Some(panel.session) && stash::fits(area, panel);
+    }
+    let checkout_ready = state.can_create_checkout();
     if let Overlay::Workspaces(menu) = &mut state.overlay {
+        if let Some(form) = menu.checkout.as_mut() {
+            form.visible = checkout_ready
+                && state.session_id == Some(menu.session)
+                && form
+                    .review
+                    .as_ref()
+                    .is_some_and(|review| checkout::fits(area, review));
+        }
         menu.visible_chat = if allow_chat && menu.list.is_chats() {
             workspace_chats::visible(area, menu)
         } else {
@@ -1664,13 +1679,35 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Enter", "switch", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);
         }
+        Overlay::SavedDrafts(panel) => {
+            if panel.visible {
+                use crate::tui::state::stash::saved::Mode;
+                match panel.mode {
+                    Mode::List => {
+                        add_key_hint(&mut spans, "Tab", "memory", theme);
+                        add_key_hint(&mut spans, "F5", "refresh", theme);
+                        if !panel.rows.is_empty() {
+                            add_key_hint(&mut spans, "Enter", "copy to prompt", theme);
+                            add_key_hint(&mut spans, "Del / Ctrl+D", "review removal", theme);
+                        }
+                    }
+                    Mode::Save => add_key_hint(&mut spans, "Y", "save local copy", theme),
+                    Mode::Delete => add_key_hint(&mut spans, "Y", "delete saved copy", theme),
+                }
+            }
+            add_key_hint(&mut spans, "Esc", "back", theme);
+        }
         Overlay::Stash { deleting, .. } => {
             if *deleting {
                 add_key_hint(&mut spans, "Del / Ctrl+D", "confirm removal", theme);
             } else {
-                add_key_hint(&mut spans, "Enter", "restore", theme);
-                add_key_hint(&mut spans, "↑↓", "choose", theme);
-                add_key_hint(&mut spans, "Del / Ctrl+D", "remove", theme);
+                add_key_hint(&mut spans, "Tab", "saved drafts", theme);
+                if state.stash_len() != 0 {
+                    add_key_hint(&mut spans, "S", "review save", theme);
+                    add_key_hint(&mut spans, "Enter", "restore", theme);
+                    add_key_hint(&mut spans, "↑↓", "choose", theme);
+                    add_key_hint(&mut spans, "Del / Ctrl+D", "remove", theme);
+                }
             }
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
@@ -1828,6 +1865,16 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
+        Overlay::Workspaces(menu) if menu.checkout.is_some() => {
+            if let Some(form) = &menu.checkout {
+                if form.visible {
+                    add_key_hint(&mut spans, "Enter", "create and open", theme);
+                } else if form.review.is_none() {
+                    add_key_hint(&mut spans, "Enter", "review", theme);
+                }
+            }
+            add_key_hint(&mut spans, "Esc", "cancel", theme);
+        }
         Overlay::Workspaces(menu) if menu.review.is_some() => {
             if menu.review.as_ref().is_some_and(|review| review.visible) {
                 add_key_hint(&mut spans, "Y", "move chat", theme);
@@ -1851,6 +1898,11 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         }
         Overlay::Workspaces(menu) => {
             add_key_hint(&mut spans, "Enter", "open", theme);
+            if menu.list == super::workspace::WorkspaceList::Worktrees
+                && state.can_create_checkout()
+            {
+                add_key_hint(&mut spans, "Ctrl+N", "new worktree", theme);
+            }
             if menu.list == super::workspace::WorkspaceList::Projects {
                 add_key_hint(&mut spans, "Ctrl+F", "chats", theme);
             }
@@ -2416,6 +2468,13 @@ fn render_modal_overlays(
         Overlay::Agent { selected } => render_agent_picker(frame, area, state, *selected, theme),
         Overlay::Skills { .. } | Overlay::Navigation { .. } => {
             render_navigation(frame, area, state, theme)
+        }
+        Overlay::SavedDrafts(panel)
+            if state.tab_idle()
+                && state.stash_available()
+                && state.session_id == Some(panel.session) =>
+        {
+            stash::draw(frame, area, panel, theme);
         }
         Overlay::Stash { selected, deleting } if state.stash_available() => {
             render_stash(frame, area, state, *selected, *deleting, theme);
@@ -3097,14 +3156,14 @@ fn render_stash(
     let rect = centered_rect(
         area,
         area.width.saturating_sub(2).min(92),
-        (count as u16 + 2).clamp(4, 16),
+        (count as u16 + 3).clamp(4, 16),
     );
     let title = if deleting {
         "Press Del or Ctrl+D again to remove".to_owned()
     } else if state.has_files() || !state.composer.is_empty() {
-        "Stash · save your current draft with F9 before restoring".to_owned()
+        "Memory · use F9 on your current draft before restoring".to_owned()
     } else {
-        format!("Stash · {count} · newest first · cleared on exit")
+        format!("Memory · {count} · newest first · cleared on exit")
     };
     let block = modal_block(
         title,
@@ -3118,7 +3177,7 @@ fn render_stash(
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
-    let height = usize::from(inner.height);
+    let height = usize::from(inner.height).saturating_sub(1);
     let start = visible_window(selected, count, height);
     let now = opencode_core::now_millis();
     let mut lines = Vec::new();
@@ -3141,6 +3200,23 @@ fn render_stash(
             let row = truncate_display(&format!("{marker} {preview}"), usize::from(inner.width));
             lines.push(Line::styled(row, style));
         }
+    }
+    if count == 0 {
+        lines.push(Line::styled(
+            "No drafts in memory. Esc then F9 to stash.",
+            theme.muted_style(),
+        ));
+    }
+    if !deleting {
+        let hints = if count == 0 {
+            "Tab Saved drafts"
+        } else {
+            "Tab Saved drafts · S Review saving a copy"
+        };
+        lines.push(Line::styled(
+            truncate_display(hints, usize::from(inner.width)),
+            theme.muted_style(),
+        ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -3586,6 +3662,10 @@ fn render_workspaces(
     menu: &super::workspace::WorkspaceMenu,
     theme: &Theme,
 ) {
+    if let Some(form) = &menu.checkout {
+        checkout::draw(frame, area, form, theme);
+        return;
+    }
     if let Some(review) = &menu.review {
         move_session::draw(frame, area, review, theme);
         return;
@@ -3643,6 +3723,8 @@ fn render_workspaces(
         "Enter to review the move. Files stay in place."
     } else if matches!(menu.list, super::workspace::WorkspaceList::Projects) {
         "Ctrl+F searches chats across projects · /open <folder> opens another project"
+    } else if menu.list == super::workspace::WorkspaceList::Worktrees {
+        "Ctrl+N creates a worktree from the current project in an idle Build chat"
     } else {
         "Drafts and attachments stay with each project"
     };

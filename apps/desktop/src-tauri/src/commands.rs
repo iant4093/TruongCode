@@ -184,6 +184,44 @@ pub async fn background_session_shells(
         .await
 }
 
+/// Read-only identities and timings for shells owned by the displayed primary.
+#[tauri::command]
+pub(crate) async fn list_session_jobs(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: uuid::Uuid,
+    workspace: String,
+) -> Result<Vec<crate::app::jobs::JobRow>, String> {
+    state.list_session_jobs(session_id, &workspace).await
+}
+
+/// Review only the selected, credential-filtered in-memory job tail.
+#[tauri::command]
+pub(crate) async fn read_session_job(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: uuid::Uuid,
+    workspace: String,
+    id: String,
+    notification_id: uuid::Uuid,
+) -> Result<crate::app::jobs::JobOutput, String> {
+    state
+        .read_session_job(session_id, &workspace, &id, notification_id)
+        .await
+}
+
+/// Stop one job. Its completion is still delivered to the owning turn.
+#[tauri::command]
+pub(crate) async fn stop_session_job(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: uuid::Uuid,
+    workspace: String,
+    id: String,
+    notification_id: uuid::Uuid,
+) -> Result<crate::app::jobs::JobRow, String> {
+    state
+        .stop_session_job(session_id, &workspace, &id, notification_id)
+        .await
+}
+
 /// T55: steer the running turn. The prompt is injected at the next step
 /// boundary and persisted as a normal user message carrying `message_id`;
 /// the runner emits `steer_injected` when it is saved. Refused cleanly when no

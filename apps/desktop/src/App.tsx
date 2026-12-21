@@ -10,6 +10,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   AppWindow,
   ArrowDown,
@@ -217,6 +218,11 @@ import {
 } from './contract';
 import { BrandWordmark } from './components/BrandWordmark';
 import { ArtifactLibrary, type ArtifactOwner } from './components/ArtifactLibrary';
+import { SessionJobsDialog } from './components/SessionJobsDialog';
+import {
+  chooseJobAction, requestJobSnapshot, sameJobsOwner, sessionJobsOwner,
+  type JobsAction, type SessionJobsReview,
+} from './lib/sessionJobs';
 import { DiagnosticsDialog } from './components/DiagnosticsDialog';
 import { RecordingIndicator } from './components/DiagnosticsReplay';
 import { DiagnosticHistory } from './lib/diagnosticHistory';
@@ -1129,6 +1135,7 @@ interface AppState {
   mcpPickerOpen: boolean;
   messageNavSession: string | null;
   artifactLibrary: ArtifactOwner | null;
+  sessionJobs: SessionJobsReview | null;
   diagnostics: { action: DiagnosticAction; capture: DiagnosticCapture; replay: boolean } | null;
   usageSession: string | null;
   messageNavAnnouncement: { sessionId: string; turnId?: string; text: string } | null;
@@ -1389,7 +1396,7 @@ function currentSectionSelection(s: AppState, target: Pick<TabSelection, 'worksp
 
 function displayTransitionLocked(cur: AppState, restoring = false): boolean {
   return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.pinFolderDialog ||
-    !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog ||
+    !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs ||
     (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
     cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
@@ -1464,6 +1471,26 @@ function diagnosticsBlocked(s: AppState): string | undefined {
       s.deleteTarget || s.rewindTarget || s.moveTarget || s.secretRequests.pending.length ||
       s.questions.pending.length || currentPermission(s.board.permissions) ||
       isUpdateInFlight(s.update.phase)) return 'Another action is in progress';
+}
+
+function jobsTarget(s: AppState) {
+  return s.view === 'workbench' && !s.shellMode
+    ? sessionJobsOwner(s.board, s.preferences.activeTabId, s.composerOwner) : null;
+}
+
+function jobsBlocked(s: AppState, reviewing = false): string | undefined {
+  if (!jobsTarget(s)) return 'Open a primary Build chat';
+  if (s.phase !== 'ready' || s.setupReconfigure || s.setupFromComposer || s.workspaceBusy || s.workspaceOpen ||
+      s.pendingSessionId || s.navigating || s.selection || s.switchingEffort || s.board.cancelling ||
+      s.deleting || s.moving || s.importing || s.worktreeBusy || s.compacting || s.undoing || s.redoing ||
+      s.rewinding || s.enablingEditing || s.sendingTurnId || s.forkingMessageId || s.secretEditor ||
+      s.pinFolderDialog || s.tabSectionDialog || s.workspaceAccessDialog || s.snoozeDialog || s.permissionPending ||
+      s.fast?.status === 'confirming' || s.usageSession || s.diagnostics || s.artifactLibrary ||
+      s.fileViewerOpen || s.findOpen || s.quickOpenOpen || s.modelPickerOpen || s.mcpPickerOpen ||
+      s.messageNavSession || s.renameOpen || s.rewindTarget || s.deleteTarget || s.moveTarget ||
+      s.questions.pending.length || s.secretRequests.pending.length || isUpdateInFlight(s.update.phase) ||
+      (s.board.activeSessionId && s.pendingDelete?.hiddenIds.includes(s.board.activeSessionId)) ||
+      (!reviewing && (s.resyncing || currentPermission(s.board.permissions)))) return 'Another action is in progress';
 }
 
 /** Saved artifacts stay readable when creation is disabled. Never borrow a
@@ -1698,6 +1725,7 @@ function initialAppState(): AppState {
     mcpPickerOpen: false,
     messageNavSession: null,
     artifactLibrary: null,
+    sessionJobs: null,
     diagnostics: null,
     usageSession: null,
     messageNavAnnouncement: null,
@@ -1941,6 +1969,16 @@ export function App() {
     const changedOwner = !sameComposerOrigin(previous.board, next.board) ||
       workerParentId(previous.board) !== workerParentId(next.board) ||
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
+    if (next.sessionJobs) {
+      // A read or stop can itself ask for permission. Park the same request
+      // behind that dialog, but revoke unsubmitted confirmation on interruption.
+      if (changedOwner || next.paletteOpen || jobsBlocked(next, true) ||
+          !sameJobsOwner(next.sessionJobs.owner, jobsTarget(next))) {
+        next = { ...next, sessionJobs: null };
+      } else if (next.sessionJobs.confirming && (currentPermission(next.board.permissions) || next.resyncing)) {
+        next = { ...next, sessionJobs: { ...next.sessionJobs, confirming: undefined } };
+      }
+    }
     if (next.chatWindowOrigin && (changedOwner || next.view !== 'workbench' ||
         (!next.paletteOpen && !next.sessionMenu))) {
       next = { ...next, chatWindowOrigin: null };
@@ -1954,7 +1992,7 @@ export function App() {
     }
     // A display switch can finish while a permission is under review. The
     // dialog owns focus until dismissal, which already restores the composer.
-    if (next.focusSignal !== previous.focusSignal && currentPermission(next.board.permissions)) {
+    if (next.focusSignal !== previous.focusSignal && (next.sessionJobs || currentPermission(next.board.permissions))) {
       next = { ...next, focusSignal: previous.focusSignal };
     }
     if (changedOwner) {
@@ -2349,6 +2387,14 @@ export function App() {
   const promptCursor = useRef<PromptCursor | null>(null);
   const messageNavFocus = useRef<HTMLElement | null>(null);
   const artifactFocus = useRef<HTMLElement | null>(null);
+  const jobsFocus = useRef<HTMLElement | null>(null);
+  const jobsTrigger = useRef<HTMLButtonElement | null>(null);
+  const jobsMounted = useRef(true);
+  const pendingStops = useRef(new Set<string>());
+  useLayoutEffect(() => {
+    jobsMounted.current = true;
+    return () => { jobsMounted.current = false; };
+  }, []);
   const diagnosticsFocus = useRef<HTMLElement | null>(null);
   const usageFocus = useRef<HTMLButtonElement | null>(null);
   const scrollContentRef = useRef<HTMLDivElement>(null);
@@ -5297,6 +5343,7 @@ export function App() {
       cur.usageSession !== null ||
       cur.diagnostics !== null ||
       cur.artifactLibrary !== null ||
+      cur.sessionJobs !== null ||
       cur.mcpPickerOpen ||
       cur.messageNavSession !== null ||
       currentPermission(cur.board.permissions) !== null ||
@@ -9332,6 +9379,7 @@ export function App() {
       cur.usageSession !== null ||
       cur.diagnostics !== null ||
       cur.artifactLibrary !== null ||
+      cur.sessionJobs !== null ||
       cur.phase !== 'ready' ||
       cur.setupReconfigure ||
       cur.secretRequests.pending.length > 0 ||
@@ -10922,6 +10970,7 @@ export function App() {
       !cur.usageSession &&
       !cur.diagnostics &&
       !cur.artifactLibrary &&
+      !cur.sessionJobs &&
       cur.fast?.status !== 'confirming' &&
       !cur.setupReconfigure &&
       !cur.paletteOpen &&
@@ -11009,6 +11058,57 @@ export function App() {
       const cur = ref.current;
       if (cur.diagnostics || cur.paletteOpen || diagnosticsBlocked(cur)) return;
       (anchor?.isConnected ? anchor : scrollerRef.current)?.focus({ preventScroll: true });
+    });
+  }
+
+  async function runJobsRequest(review: SessionJobsReview) {
+    if (!review.pending || ref.current.sessionJobs !== review || !jobsMounted.current) return;
+    const receipt = review.pending.type === 'stop' ? review.pending.row.notification_id : null;
+    if (receipt) pendingStops.current.add(receipt);
+    const next = await requestJobSnapshot(review);
+    if (receipt) pendingStops.current.delete(receipt);
+    if (jobsMounted.current && ref.current.sessionJobs === review) {
+      update((s) => ({ ...s, sessionJobs: next }));
+    }
+  }
+
+  function openSessionJobs(anchor: HTMLElement | null) {
+    const cur = ref.current;
+    const owner = jobsTarget(state);
+    if (!owner || cur.sessionJobs || cur.paletteOpen || jobsBlocked(cur) ||
+        !sameJobsOwner(owner, jobsTarget(cur))) return;
+    jobsFocus.current = anchor;
+    const review: SessionJobsReview = { owner, rows: [], pending: { type: 'list' } };
+    update((s) => ({ ...s, sessionJobs: review, projectMenuAnchor: null, sessionMenu: null, worktreeMenuAnchor: null }));
+    void runJobsRequest(review);
+  }
+
+  function chooseSessionJob(action: JobsAction) {
+    const review = state.sessionJobs;
+    const cur = ref.current;
+    if (!review || cur.sessionJobs !== review || jobsBlocked(cur)) return;
+    const next = chooseJobAction(review, action);
+    if (!next) return;
+    if ((action.type === 'stop' || action.type === 'confirm') && pendingStops.current.has(action.row.notification_id)) {
+      update((s) => ({ ...s, sessionJobs: {
+        owner: review.owner, rows: [], notice: 'A stop is already pending. Refresh to check the job.',
+      } }));
+      return;
+    }
+    update((s) => ({ ...s, sessionJobs: next }));
+    if (next.pending) void runJobsRequest(next);
+  }
+
+  function closeSessionJobs() {
+    const review = state.sessionJobs;
+    if (!review || ref.current.sessionJobs !== review || currentPermission(ref.current.board.permissions)) return;
+    const anchor = jobsFocus.current;
+    jobsFocus.current = null;
+    update((s) => ({ ...s, sessionJobs: null }));
+    deferShellFocus(anchor, () => {
+      if (!sameJobsOwner(review.owner, jobsTarget(ref.current)) || !canUseWorkbenchOverlay()) return;
+      if (anchor?.isConnected) focusHeaderAction(anchor, jobsTrigger.current);
+      else scrollerRef.current?.focus({ preventScroll: true });
     });
   }
 
@@ -11679,6 +11779,9 @@ export function App() {
         pushToast('info', 'Text rendering · ' + next.label);
         break;
       }
+      case 'session-jobs':
+        if (cur.paletteOpen) openSessionJobs(paletteAnchor);
+        return;
       case 'open-artifacts':
         openArtifacts(paletteAnchor);
         return;
@@ -13560,7 +13663,7 @@ export function App() {
     }
 
     if (cur.pinFolderDialog || cur.snoozeDialog || cur.tabSectionDialog ||
-        cur.workspaceAccessDialog || cur.usageSession || cur.diagnostics || cur.artifactLibrary ||
+        cur.workspaceAccessDialog || cur.usageSession || cur.diagnostics || cur.artifactLibrary || cur.sessionJobs ||
         cur.fast?.status === 'confirming') {
       if (mod && !['a', 'c'].includes(key)) event.preventDefault();
       return;
@@ -15333,6 +15436,9 @@ export function App() {
     }
   }, [showMcpPicker, state.mcpPickerOpen, update]);
   useEffect(() => {
+    if (!state.sessionJobs) jobsFocus.current = null;
+  }, [state.sessionJobs]);
+  useEffect(() => {
     if (!state.artifactLibrary) artifactFocus.current = null;
   }, [state.artifactLibrary]);
   useEffect(() => {
@@ -15348,6 +15454,7 @@ export function App() {
     state.usageSession !== null ||
     state.diagnostics !== null ||
     state.artifactLibrary !== null ||
+    state.sessionJobs !== null ||
     showMcpPicker ||
     messageNavOpen ||
     permissionRequest !== null ||
@@ -15526,6 +15633,7 @@ export function App() {
   }));
   const currentProfile = state.modelPickerOpen ? currentPreset(state) : null;
   const visibleShells = shellTarget(state);
+  const jobs = jobsTarget(state) ? { blocked: jobsBlocked(state) } : undefined;
   const offersFast = fastTarget(board) !== null;
   const selectionBlocked = pickerBlocked(state);
   const reasoningBlocked = effortBlocked(state);
@@ -15600,6 +15708,7 @@ export function App() {
     canCycleAgent: workerParent === null && board.mode !== 'explore' && board.agents.length > 0,
     canAttachFile: !attachFileBlocked(state),
     canBackgroundShells: !!visibleShells,
+    sessionJobs: jobs,
     cancelling: board.cancelling || runningSessionIdFor(board) !== board.activeSessionId,
   }) : [];
   const projectSwitchLocked =
@@ -15967,7 +16076,7 @@ export function App() {
   // previously focused control. When the permission dialog closes, put focus
   // back in the composer (the natural next action).
   useEffect(() => {
-    if (lastPermissionIdRef.current !== null && permissionId === null) {
+    if (lastPermissionIdRef.current !== null && permissionId === null && !ref.current.sessionJobs) {
       update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
     }
     lastPermissionIdRef.current = permissionId;
@@ -16388,6 +16497,10 @@ export function App() {
       chat.push({ id: 'artifacts', label: 'Open chat artifacts', icon: Library,
         enabled: !artifactsDisabled, onSelect: () => openArtifacts(anchor) });
     }
+    if (jobs) {
+      chat.push({ id: 'session-jobs', label: 'Background jobs', icon: Activity,
+        enabled: !jobs.blocked, onSelect: () => openSessionJobs(anchor) });
+    }
     const panels: ContextMenuItem[] = [];
     if (folded('.dock-trigger-group')) {
       panels.push(
@@ -16541,6 +16654,13 @@ export function App() {
                 disabled={artifactsDisabled}
                 onClick={(event) => openArtifacts(event.currentTarget)}>
                 <Library size={15} aria-hidden="true" /><span>Artifacts</span>
+              </button>
+            )}
+            {jobs && (
+              <button type="button" ref={jobsTrigger} className="icon-button topbar-action session-jobs-trigger"
+                aria-label="Background jobs" title={jobs.blocked ?? 'Background jobs'} aria-haspopup="dialog"
+                disabled={!!jobs.blocked} onClick={(event) => openSessionJobs(event.currentTarget)}>
+                <Activity size={15} aria-hidden="true" /><span>Jobs</span>
               </button>
             )}
             {/* T72: one coherent dock group — a collapse/expand toggle for the
@@ -17974,6 +18094,9 @@ export function App() {
           }}
           onClose={closeDiagnostics}
         />
+      )}
+      {state.sessionJobs && !permissionRequest && (
+        <SessionJobsDialog review={state.sessionJobs} onClose={closeSessionJobs} onChoose={chooseSessionJob} />
       )}
       {state.artifactLibrary && (
         <ArtifactLibrary

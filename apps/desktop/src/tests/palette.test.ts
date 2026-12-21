@@ -34,6 +34,17 @@ const BASE: PaletteCommandInput = {
 };
 const commandInput = (overrides: Partial<PaletteCommandInput> = {}) => ({ ...BASE, ...overrides });
 
+it('offers background jobs to the active Build chat even while busy', () => {
+  const jobs = (patch: Partial<PaletteCommandInput>) =>
+    paletteCommands(commandInput({ sessionJobs: {}, ...patch })).find((row) => row.id === 'session-jobs');
+  expect(jobs({ busy: true })?.disabled).toBe(false);
+  expect(jobs({ busy: false })?.label).toBe('Background jobs');
+  expect(jobs({ sessionJobs: { blocked: 'Switching' } })?.disabledReason).toBe('Switching');
+  for (const patch of [{ hasSession: false }, { worker: true }, { shellMode: true }, { sessionJobs: undefined }]) {
+    expect(jobs(patch)).toBeUndefined();
+  }
+});
+
 const NOW = new Date(2026, 11, 15, 12, 0, 0).getTime();
 const HOUR = 3_600_000;
 let seq = 0;

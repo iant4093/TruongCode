@@ -1,0 +1,487 @@
+use super::*;
+use crate::tui::state::stash::saved::Mode;
+use crossterm::event::KeyEventKind;
+
+fn store_path(host: &Host) -> PathBuf {
+    let hash = opencode_storage::snapshots::workspace_hash(&host.runtime.workspace_root);
+    host.runtime
+        .loaded
+        .paths
+        .data_dir
+        .join(format!("tui-drafts-{hash}.json"))
+}
+
+fn draw(host: &mut Host) -> String {
+    fork_picker::draw(host, 112, 27)
+}
+
+async fn memory(host: &mut Host, prompt: &str) {
+    host.state.composer.set_text(prompt);
+    host_key_plain(host, KeyCode::F(9)).await;
+    assert!(host.state.composer.is_empty());
+    host_key_plain(host, KeyCode::F(10)).await;
+    assert!(matches!(host.state.overlay, Overlay::Stash { .. }));
+}
+
+async fn save(host: &mut Host, prompt: &str) {
+    memory(host, prompt).await;
+    host_key_plain(host, KeyCode::Char('s')).await;
+    let screen = draw(host);
+    assert!(
+        screen.contains("Y Save copy") && screen.contains("plain text"),
+        "{screen}"
+    );
+    host_key_plain(host, KeyCode::Char('y')).await;
+    let screen = draw(host);
+    assert!(
+        screen.contains("Saved drafts") && screen.contains(prompt),
+        "{screen}"
+    );
+    host_key_plain(host, KeyCode::Esc).await;
+}
+
+async fn browse(host: &mut Host) -> String {
+    host_key_plain(host, KeyCode::F(10)).await;
+    let screen = draw(host);
+    assert!(screen.contains("Tab Saved drafts"), "{screen}");
+    host_key_plain(host, KeyCode::Tab).await;
+    let screen = draw(host);
+    assert!(screen.contains("Saved drafts"), "{screen}");
+    screen
+}
+
+#[tokio::test]
+async fn saved_drafts_cross_launch_restores_unicode_selection_as_a_copy_and_deletes_only_on_confirmation(
+) {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut first = test_host(&f).await;
+    let path = store_path(&first);
+    let text = "Explain the delta Δ\nand the final 🦀";
+    first.state.composer.set_text(text);
+    host_key(&mut first, KeyCode::Left, KeyModifiers::SHIFT).await;
+    let cursor = first.state.composer.cursor();
+    let selection = first.state.composer.selection();
+    assert!(selection.is_some());
+    host_key_plain(&mut first, KeyCode::F(9)).await;
+    host_key_plain(&mut first, KeyCode::F(10)).await;
+    assert!(!path.exists());
+    host_key_plain(&mut first, KeyCode::Char('s')).await;
+    host_key_plain(&mut first, KeyCode::Char('y')).await;
+    assert!(!path.exists());
+    let screen = draw(&mut first);
+    assert!(
+        screen.contains("Y Save copy") && screen.contains("plain text"),
+        "{screen}"
+    );
+    host_key_plain(&mut first, KeyCode::Char('y')).await;
+    assert!(path.is_file(), "{}", rendered_screen(&first.state));
+    assert_eq!(first.state.stash_len(), 1);
+    let bytes = std::fs::read(&path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(path.metadata().unwrap().mode() & 0o077, 0);
+    }
+    first.runtime.shutdown().await;
+    drop(first);
+    let mut next = test_host(&f).await;
+    assert_eq!(next.state.stash_len(), 0);
+    let screen = browse(&mut next).await;
+    assert!(screen.contains("Explain the delta"));
+    assert!(!format!("{:?}", next.state).contains("Explain the delta"));
+    host_key_plain(&mut next, KeyCode::Enter).await;
+    assert_eq!(next.state.composer.text(), text);
+    assert_eq!(next.state.composer.cursor(), cursor);
+    assert_eq!(next.state.composer.selection(), selection);
+    assert!(next.state.composer.history().is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    browse(&mut next).await;
+    host_key_plain(&mut next, KeyCode::Delete).await;
+    host_key_plain(&mut next, KeyCode::Char('y')).await;
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(draw(&mut next).contains("Delete saved draft?"));
+    host_key_plain(&mut next, KeyCode::Char('y')).await;
+    assert!(draw(&mut next).contains("No saved drafts"));
+    assert_eq!(next.state.composer.text(), text);
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("Explain the delta"));
+    assert!(provider.turn_requests().is_empty());
+    next.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_drafts_confirm_only_after_paint_and_cannot_overwrite_a_prompt() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    memory(&mut host, "Unsent memory").await;
+    let path = store_path(&host);
+    host_key_plain(&mut host, KeyCode::Char('s')).await;
+    assert!(draw(&mut host).contains("Save memory draft"));
+    for (w, h) in [(1, 1), (32, 12), (100, 5)] {
+        let screen = fork_picker::draw(&mut host, w, h);
+        assert!(!screen.contains("Y Save copy"));
+        host_key_plain(&mut host, KeyCode::Char('y')).await;
+        assert!(!path.exists());
+        draw(&mut host);
+    }
+    host.handle_terminal_event(Event::Resize(60, 4)).await;
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert!(!path.exists());
+    draw(&mut host);
+    let repeat =
+        KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat);
+    assert!(host.state.handle_key(repeat, Instant::now()).is_empty());
+    host.state.handle_paste("y\n");
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(matches!(
+        host.state.overlay,
+        Overlay::Stash {
+            selected: 0,
+            deleting: false
+        }
+    ));
+    assert!(!path.exists());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    save(&mut host, "Other memory").await;
+    host.state.composer.set_text("keep current");
+    browse(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "keep current");
+    assert_eq!(host.state.stash_len(), 2);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_drafts_reread_under_lock_and_reject_replaced_selected_content() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut a = test_host(&f).await;
+    let mut b = test_host(&f).await;
+    let path = store_path(&a);
+    save(&mut a, "Alpha row").await;
+    memory(&mut a, "Bravo row").await;
+    host_key_plain(&mut a, KeyCode::Char('s')).await;
+    draw(&mut a);
+    save(&mut b, "Charlie row").await;
+    host_key_plain(&mut a, KeyCode::Char('y')).await;
+    let screen = draw(&mut a);
+    for name in ["Alpha row", "Bravo row", "Charlie row"] {
+        assert!(screen.contains(name), "{screen}");
+    }
+    host_key_plain(&mut a, KeyCode::Delete).await;
+    draw(&mut a);
+    assert!(matches!(&a.state.overlay,Overlay::SavedDrafts(panel) if panel.mode==Mode::Delete));
+    save(&mut b, "Delta row").await;
+    host_key_plain(&mut a, KeyCode::Char('y')).await;
+    let screen = draw(&mut a);
+    assert!(screen.contains("Delta row") && !screen.contains("Bravo row"));
+    host_key_plain(&mut a, KeyCode::Delete).await;
+    draw(&mut a);
+    let replaced = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("Delta row", "Other row");
+    std::fs::write(&path, &replaced).unwrap();
+    host_key_plain(&mut a, KeyCode::Char('y')).await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), replaced);
+    assert!(a.state.composer.is_empty());
+    assert!(provider.turn_requests().is_empty());
+    a.runtime.shutdown().await;
+    b.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_drafts_refuse_unsafe_lines_credentials_attachments_and_marked_context_but_keep_memory(
+) {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let path = store_path(&host);
+    host.secret_store
+        .set(
+            &host.runtime.workspace_root,
+            "DRAFT_VALUE",
+            "project-marker",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    for unsafe_text in [
+        "tui-test-key",
+        "project-marker",
+        "cHJvamVjdC1tYXJrZXI=",
+        "ordinary\n   /move private",
+        "    !run something",
+        "/demo:review arguments",
+        "Authorization: Something",
+        "password=unsafe",
+        "line\u{202e}two",
+        "control\u{1b}",
+        "line\tmore",
+        "some (untrusted reference data only)",
+        "https://name:pass@example.test",
+    ] {
+        memory(&mut host, unsafe_text).await;
+        host_key_plain(&mut host, KeyCode::Char('s')).await;
+        assert!(
+            host.state.overlay.is_none(),
+            "unexpectedly accepted {unsafe_text:?}"
+        );
+        assert!(!path.exists());
+        host_key(&mut host, KeyCode::F(9), KeyModifiers::SHIFT).await;
+        assert_eq!(host.state.composer.text(), unsafe_text);
+        host.state.composer.clear();
+    }
+    f.write_workspace_file("sample.pdf", "%PDF-1.7\npayload\n%%EOF");
+    submit_draft(&mut host, "/attach sample.pdf").await;
+    memory(&mut host, "Discuss attachment").await;
+    host_key_plain(&mut host, KeyCode::Char('s')).await;
+    assert!(host.state.overlay.is_none() && !path.exists());
+    host_key(&mut host, KeyCode::F(9), KeyModifiers::SHIFT).await;
+    assert!(host.state.has_files());
+    host_key_plain(&mut host, KeyCode::F(9)).await;
+    host.state.composer.set_text("Selected source excerpt  ");
+    host.state.composer.note_file(0, "main.rs", true);
+    host.state.composer.line_edge(false, false);
+    host.state.composer.move_right();
+    host.state.composer.insert_char('x');
+    host_key_plain(&mut host, KeyCode::F(9)).await;
+    assert!(host.state.memory_candidate(0).is_none());
+    host_type(&mut host, "/demo:review draft").await;
+    assert!(host.state.composer.mcp_pin().is_some());
+    host.state.composer.line_edge(false, false);
+    host.state.composer.insert_char('x');
+    host.state.composer.set_mcp_pin(None);
+    host.state.stash_draft();
+    assert!(host.state.memory_candidate(0).is_none());
+    assert_eq!(host.state.stash_len(), 3);
+    assert!(!path.exists());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_drafts_are_scoped_to_the_workspace_and_recheck_credentials_at_confirmation() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let target = second_workspace(&f);
+    let mut host = test_host(&f).await;
+    let path = store_path(&host);
+    save(&mut host, "Original project prompt").await;
+    let data = std::fs::read(&path).unwrap();
+    submit_draft(&mut host, "/open ../second project").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.runtime.workspace_root, target);
+    let other_path = store_path(&host);
+    assert_ne!(path, other_path);
+    let screen = browse(&mut host).await;
+    assert!(screen.contains("No saved drafts") && !screen.contains("Original project"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    memory(&mut host, "New private marker").await;
+    host_key_plain(&mut host, KeyCode::Char('s')).await;
+    draw(&mut host);
+    host.secret_store
+        .set(
+            &host.runtime.workspace_root,
+            "SAVE_MARKER",
+            "private marker",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert!(!other_path.exists());
+    assert!(host.state.overlay.is_none());
+    memory(&mut host, "Ordinary prose").await;
+    host_key_plain(&mut host, KeyCode::Char('s')).await;
+    assert!(draw(&mut host).contains("Y Save copy"));
+    std::fs::write(host.secret_store.path(), "invalid header").unwrap();
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert!(!other_path.exists());
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    assert_eq!(host.state.stash_len(), 2);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_drafts_ignore_revoked_tickets_and_changed_session_or_busy_owner() {
+    use opencode_core::{PermissionAction, PermissionRequest};
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let path = store_path(&host);
+    let source = host.session_id;
+    for i in 0..5 {
+        memory(&mut host, "ordinary memory").await;
+        host_key_plain(&mut host, KeyCode::Char('s')).await;
+        draw(&mut host);
+        let request = press_key(&mut host.state, KeyCode::Char('y'))
+            .pop()
+            .unwrap();
+        match i {
+            0 => host.active_job = Some(77),
+            1 => host.state.session_id = Some(Uuid::new_v4()),
+            2 => host.state.worker_parent = Some(Uuid::new_v4()),
+            3 => host_key_plain(&mut host, KeyCode::Esc).await,
+            _ => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: source,
+                action: PermissionAction::Read,
+                target: "pending".into(),
+                description: None,
+            }),
+        }
+        host.execute_effect(request.clone()).await;
+        host.state.worker_parent = None;
+        host.state.session_id = Some(source);
+        host.active_job = None;
+        host.execute_effect(request).await;
+        assert!(!path.exists());
+        host.state.close_overlay();
+    }
+    assert!(host.state.pending_permission.is_some());
+    assert_eq!(host.state.stash_len(), 5);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_drafts_refuse_busy_locks_corrupt_or_aliased_storage_without_overwriting() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let path = store_path(&host);
+    save(&mut host, "First copy").await;
+    let bytes = std::fs::read(&path).unwrap();
+    let lock = path.with_file_name(format!(
+        ".{}.lock",
+        path.file_name().unwrap().to_string_lossy()
+    ));
+    memory(&mut host, "Second copy").await;
+    host_key_plain(&mut host, KeyCode::Char('s')).await;
+    draw(&mut host);
+    let held = crate::tui::preference_store::StoreLock::acquire(&lock).unwrap();
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    drop(held);
+    let mut data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    data["entries"][0]["cursor"] = json!(123456);
+    let corrupt = serde_json::to_vec(&data).unwrap();
+    for bad in [
+        corrupt,
+        b"invalid json".to_vec(),
+        vec![b'a'; 1024 * 1024 + 1],
+    ] {
+        std::fs::write(&path, &bad).unwrap();
+        host_key_plain(&mut host, KeyCode::F(10)).await;
+        host_key_plain(&mut host, KeyCode::Char('s')).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), bad);
+    }
+    #[cfg(unix)]
+    {
+        std::fs::write(&path, &bytes).unwrap();
+        let outside = f.workspace.join("alias");
+        std::fs::hard_link(&path, &outside).unwrap();
+        host_key_plain(&mut host, KeyCode::F(10)).await;
+        host_key_plain(&mut host, KeyCode::Tab).await;
+        assert!(host.state.overlay.is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        host_key_plain(&mut host, KeyCode::F(10)).await;
+        host_key_plain(&mut host, KeyCode::Char('s')).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(std::fs::read(&outside).unwrap(), bytes);
+    }
+    assert_eq!(host.state.stash_len(), 2);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_drafts_refresh_and_restore_only_the_visible_unchanged_entry() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut first = test_host(&f).await;
+    let mut second = test_host(&f).await;
+    assert!(browse(&mut first).await.contains("No saved drafts"));
+    save(&mut second, "Later copy").await;
+    host_key_plain(&mut first, KeyCode::F(5)).await;
+    host_key_plain(&mut first, KeyCode::Enter).await;
+    assert!(first.state.composer.is_empty());
+    assert!(draw(&mut first).contains("Later copy"));
+    browse(&mut second).await;
+    host_key(&mut second, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    draw(&mut second);
+    host_key(&mut second, KeyCode::Char('Y'), KeyModifiers::SHIFT).await;
+    assert!(draw(&mut second).contains("No saved drafts"));
+    host_key_plain(&mut first, KeyCode::Enter).await;
+    assert!(first.state.composer.is_empty());
+    assert!(first.state.overlay.is_none());
+    assert!(provider.turn_requests().is_empty());
+    first.runtime.shutdown().await;
+    second.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_drafts_never_write_in_the_project_or_after_directory_replacement() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let path = store_path(&host);
+    let trusted = host.runtime.loaded.paths.data_dir.clone();
+    let project_data = f.workspace.join("data");
+    std::fs::create_dir(&project_data).unwrap();
+    host.runtime.loaded.paths.data_dir = project_data.clone();
+    assert!(stash_host::store::Store::new(&host.runtime).is_none());
+    host.runtime.loaded.paths.data_dir = trusted;
+    memory(&mut host, "Preserve the draft").await;
+    host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+    assert!(matches!(host.state.overlay, Overlay::Stash { .. }));
+    host_key(&mut host, KeyCode::Char('S'), KeyModifiers::SHIFT).await;
+    draw(&mut host);
+    let previous = f.workspace.with_extension("previous");
+    std::fs::rename(&f.workspace, &previous).unwrap();
+    std::fs::create_dir(&f.workspace).unwrap();
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert!(!path.exists());
+    assert_eq!(host.state.stash_len(), 1);
+    assert!(std::fs::read_dir(previous.join("data"))
+        .unwrap()
+        .next()
+        .is_none());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[test]
+fn saved_drafts_abort_an_atomic_write_if_the_guard_changes_during_sync() {
+    let root = TempDir::new().unwrap();
+    let target = root.path().join("guarded");
+    std::fs::write(&target, "original").unwrap();
+    let calls = std::cell::Cell::new(0);
+    let result = crate::tui::preference_store::replace_checked(
+        root.path(),
+        "guarded",
+        b"replacement",
+        512,
+        || {
+            calls.set(calls.get() + 1);
+            calls.get() < 3
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+}

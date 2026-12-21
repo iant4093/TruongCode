@@ -27,6 +27,9 @@ pub(super) struct Marks {
     // recall, stashing and restoring a draft. Never resolve it by name again
     // after a reconnect or collision unless the user edits the command.
     pub(super) mcp_pin: Option<crate::tui::mcp_prompt::Pin>,
+    // A range can disappear when edited even if most of its contents
+    // remain. Keep file excerpts and MCP arguments out of saved copies.
+    pub(super) memory_only: bool,
     entries: Vec<Mark>,
     expanded: bool,
 }
@@ -118,6 +121,7 @@ impl Composer {
     }
 
     pub(in crate::tui) fn note_file(&mut self, start: usize, label: &str, included: bool) {
+        self.marks.memory_only |= included;
         // Labels are from the guarded picker. Never infer file context from
         // pasted placeholders or copied reference text in a different chat.
         if label.len() > 2100 || label.chars().any(char::is_control) || self.command_prefix() {

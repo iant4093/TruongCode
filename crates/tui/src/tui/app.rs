@@ -92,6 +92,8 @@ mod media_host;
 mod model_host;
 #[path = "search_host.rs"]
 mod search_host;
+#[path = "stash_host.rs"]
+mod stash_host;
 #[path = "tab_host.rs"]
 mod tab_host;
 #[path = "user_shell.rs"]
@@ -201,6 +203,7 @@ enum Background {
 pub(crate) struct Host {
     runtime: Runtime,
     workspaces: workspace_host::Workspaces,
+    saved_drafts: Option<stash_host::store::Store>,
     variant_base: Option<local_commands::VariantDefaults>,
     options: TuiOptions,
     runner: AgentRunner,
@@ -529,6 +532,7 @@ impl Host {
         Ok(Self {
             variant_base: None,
             workspaces: workspace_host::Workspaces::new(&runtime.workspace_root),
+            saved_drafts: stash_host::store::Store::new(&runtime),
             runtime,
             options,
             runner,
@@ -978,10 +982,16 @@ impl Host {
                 self.start_preview();
             }
             Event::Resize(_, _) => {
+                if let Overlay::SavedDrafts(panel) = &mut self.state.overlay {
+                    panel.disarm();
+                }
                 if let Overlay::McpPrompt(menu) = &mut self.state.overlay {
                     menu.visible = false;
                 }
                 if let Overlay::Workspaces(menu) = &mut self.state.overlay {
+                    if let Some(form) = menu.checkout.as_mut() {
+                        form.disarm();
+                    }
                     menu.visible_chat = None;
                 }
                 // No prior frame is a valid confirmation of a resized job panel.
@@ -1002,6 +1012,25 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
+        if matches!(self.state.overlay, Overlay::SavedDrafts(_))
+            && !matches!(
+                effect,
+                Effect::SavedDraft(_) | Effect::Quit | Effect::CancelTurn
+            )
+        {
+            return;
+        }
+        if self.state.checking_out()
+            && !matches!(
+                effect,
+                Effect::Workspace {
+                    action: super::workspace::WorkspaceAction::Checkout(_),
+                    ..
+                } | Effect::Quit
+            )
+        {
+            return;
+        }
         if matches!(self.state.overlay, Overlay::Credentials(_))
             && !matches!(effect, Effect::SaveCredentials(_) | Effect::Quit)
         {
@@ -1211,6 +1240,7 @@ impl Host {
             Effect::SendMcpPrompt(ticket) => self.send_mcp_prompt(ticket),
             Effect::OpenMcp { session, query } => self.show_mcp(session, query),
             Effect::ToggleMcp(ticket) => self.toggle_mcp(ticket),
+            Effect::SavedDraft(ticket) => self.saved_draft(ticket),
             Effect::Workspace { session, action } => {
                 Box::pin(self.workspace_action(session, action)).await;
             }
@@ -1744,7 +1774,8 @@ impl Host {
     /// notices at its first step boundary (and finishes with zero steps and no
     /// provider call if they disappeared in the meantime).
     fn start_auto_resume_turn(&mut self) {
-        if self.state.worker_parent.is_some()
+        if self.state.checking_out()
+            || self.state.worker_parent.is_some()
             || self.state.busy
             || self.quitting
             || matches!(
@@ -3370,10 +3401,12 @@ mod tests {
     mod mcp_prompt;
     mod media;
     mod move_session;
+    mod new_worktree;
     mod open_chat;
     mod palette;
     mod queue;
     mod recall;
+    mod saved_drafts;
     mod scrollbar;
     mod sidebar;
     mod stats;

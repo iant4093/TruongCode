@@ -42,6 +42,8 @@ pub enum WorkspaceAction {
         query: String,
         selected: Option<PathBuf>,
     },
+    /// Preview or create only the worktree named by this visible form.
+    Checkout(Uuid),
     /// Revalidate the chosen destination before staging its runtime.
     Switch(WorkspaceTarget),
     /// Review changes to the current chat without altering either workspace.
@@ -104,6 +106,7 @@ pub struct WorkspaceMenu {
     pub(super) selected: usize,
     pub(super) query: String,
     pub(super) review: Option<Box<MoveReview>>,
+    pub(super) checkout: Option<Box<super::checkout::Form>>,
     pub(super) visible_chat: Option<Uuid>,
 }
 
@@ -133,6 +136,7 @@ impl WorkspaceMenu {
             selected: 0,
             query: String::new(),
             review: None,
+            checkout: None,
             visible_chat: None,
         };
         menu.edit(Some(query));
@@ -170,7 +174,7 @@ impl WorkspaceMenu {
     }
 
     pub(super) fn edit(&mut self, text: Option<&str>) {
-        if self.review.is_some() {
+        if self.review.is_some() || self.checkout.is_some() {
             return;
         }
         self.visible_chat = None;
@@ -233,6 +237,18 @@ impl AppState {
             return Vec::new();
         }
         if slash {
+            if list == Some(WorkspaceList::Worktrees)
+                && (self.composer.has_recall_draft()
+                    || self.composer.cursor() != self.composer.chars().len()
+                    || self.composer.chars().iter().any(|ch| ch.is_control()))
+            {
+                self.push_notice(
+                    NoticeKind::Warning,
+                    "Use Ctrl+X W to browse worktrees without changing your draft.",
+                );
+                self.refresh_completion_overlay();
+                return Vec::new();
+            }
             self.composer.clear();
         }
         self.overlay = Overlay::None;
@@ -254,7 +270,7 @@ impl AppState {
         let Some(row) = menu.selection() else {
             return Vec::new();
         };
-        if menu.review.is_some() {
+        if menu.review.is_some() || menu.checkout.is_some() {
             return Vec::new();
         }
         if menu.list.is_chats()
@@ -333,7 +349,8 @@ impl AppState {
         let Overlay::Workspaces(menu) = &self.overlay else {
             return Vec::new();
         };
-        if menu.review.is_some() || self.session_id != Some(menu.session) {
+        if menu.review.is_some() || menu.checkout.is_some() || self.session_id != Some(menu.session)
+        {
             return vec![];
         }
         let selected = menu.selection().map(|row| row.target.path.clone());

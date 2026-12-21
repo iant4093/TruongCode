@@ -134,6 +134,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'attach-file': Paperclip,
   'stop-prompt': Square,
   'background-shells': SquareTerminal,
+  'session-jobs': Activity,
   'manage-secrets': LockKeyhole,
   'workspace-auto-accept': ShieldCheck,
   'toggle-auto-accept': ShieldCheck,

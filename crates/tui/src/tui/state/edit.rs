@@ -38,7 +38,7 @@ pub(super) struct Editor {
     undo: VecDeque<Change>,
     redo: Vec<Change>,
     typing: bool,
-    private: bool,
+    pub(super) private: bool,
     pub(super) external_input: bool,
 }
 

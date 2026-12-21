@@ -22,11 +22,13 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import { useWindowVisible, windowVisible } from '../lib/visibility';
 import {
   Activity,
   AlertTriangle,
@@ -181,6 +183,13 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
     null,
   );
 
+  const visible = useWindowVisible();
+  const canPoll = open && active && visible && isTauri();
+  const canPollRef = useRef(false);
+  useLayoutEffect(() => {
+    canPollRef.current = canPoll;
+    return () => { canPollRef.current = false; };
+  }, [canPoll]);
   const browserRef = useRef<BrowserState>(EMPTY_BROWSER_STATE);
   const autoOpenRef = useRef(false);
   const findInputRef = useRef<HTMLInputElement | null>(null);
@@ -199,6 +208,9 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
   // live event/clear/newer read; the busy token prevents overlapping reads.
   const downloadsSeqRef = useRef(0);
   const downloadsBusySeqRef = useRef(0);
+  // A return to the foreground during an IPC read needs exactly one
+  // follow-up, even if the old request outlives several visibility changes.
+  const downloadsResume = useRef(false);
   const downloadsClearingRef = useRef(false);
   const downloadActionBusyRef = useRef(false);
   const diagToggleRef = useRef<HTMLButtonElement | null>(null);
@@ -206,6 +218,7 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
   // or a newer request (the in-flight token also prevents overlapping polls).
   const diagSeqRef = useRef(0);
   const diagBusySeqRef = useRef(0);
+  const diagResume = useRef(false);
   const harBusyRef = useRef(false);
   const editingRef = useRef(false);
   const activeRef = useRef(active);
@@ -231,18 +244,22 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
     if (!isTauri()) return;
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    let receivedEvent = false;
     getBrowserState()
       .then((next) => {
-        if (!disposed) {
+        if (!disposed && !receivedEvent) {
           commit(next);
           setTabsLoaded(true);
         }
       })
       .catch((reason: unknown) => {
-        if (!disposed) setError(describeBrowserError(reason));
+        if (!disposed && !receivedEvent) setError(describeBrowserError(reason));
       });
     void listenBrowserState((next) => {
-      if (!disposed) commit(next);
+      if (disposed) return;
+      receivedEvent = true;
+      commit(next);
+      setTabsLoaded(true);
     })
       .then((fn) => {
         if (disposed) fn();
@@ -337,65 +354,83 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
   // needed for the tab badges) only while the Browser tab is visible, the
   // sheet is open and the active page is settled; 1 s cadence, no overlapping
   // polls, stale answers dropped on tab/page change. Stops when closed/hidden.
-  const refreshDiagnostics = useCallback(async () => {
-    if (!isTauri()) return;
+  const ownsDiagnostics = useCallback((seq: number, requested: BrowserState) => {
+    const page = browserRef.current;
+    return diagSeqRef.current === seq && canPollRef.current && windowVisible() &&
+      diagnosticsOpenRef.current && page.active_tab_id === requested.active_tab_id &&
+      page.url === requested.url && page.page_open && !page.loading;
+  }, []);
+
+  const refreshDiagnostics = useCallback(async (resume = false): Promise<void> => {
+    if (!canPollRef.current || !windowVisible() || !diagnosticsOpenRef.current) return;
     const current = browserRef.current;
-    if (!current.page_open || current.loading) return;
-    if (diagBusySeqRef.current !== 0) return;
+    const tabId = current.active_tab_id;
+    if (!tabId || !current.page_open || current.loading) return;
+    if (diagBusySeqRef.current !== 0) {
+      if (resume) diagResume.current = true;
+      return;
+    }
+    diagResume.current = false;
     const seq = diagSeqRef.current + 1;
     diagSeqRef.current = seq;
     diagBusySeqRef.current = seq;
-    const activeId = current.active_tab_id;
     setDiagLoading(true);
     try {
-      const [nextConsole, nextNetwork] = await Promise.all([
-        readBrowserConsole({ limit: 400 }),
+      // A fast failure must not release the slot while the other stream is still reading.
+      const [nextConsole, nextNetwork] = await Promise.allSettled([
+        readBrowserConsole({ tabId, limit: 400 }),
         // T88: the sheet opts into bounded, redacted body snippets so rows can
         // expand them and content types show; tools keep the default (none).
-        readBrowserNetwork({ limit: 250, includeBodies: true }),
+        readBrowserNetwork({ tabId, limit: 250, includeBodies: true }),
       ]);
-      if (diagSeqRef.current !== seq) return;
-      if (browserRef.current.active_tab_id !== activeId) return;
-      setConsoleData(nextConsole);
-      setNetworkData(nextNetwork);
+      if (!ownsDiagnostics(seq, current)) return;
+      if (nextConsole.status === 'rejected') throw nextConsole.reason;
+      if (nextNetwork.status === 'rejected') throw nextNetwork.reason;
+      if (nextConsole.value.tabId !== tabId || nextNetwork.value.tabId !== tabId) return;
+      setConsoleData(nextConsole.value);
+      setNetworkData(nextNetwork.value);
       setDiagError('');
     } catch (reason: unknown) {
-      if (diagSeqRef.current === seq) setDiagError(describeBrowserError(reason));
+      if (ownsDiagnostics(seq, current)) setDiagError(describeBrowserError(reason));
     } finally {
       if (diagBusySeqRef.current === seq) {
         diagBusySeqRef.current = 0;
         setDiagLoading(false);
+        if (diagResume.current) void refreshDiagnostics();
       }
     }
-  }, []);
+  }, [ownsDiagnostics]);
 
   const clearDiagnostics = useCallback(async (kind: BrowserDiagnosticsTab) => {
-    if (!isTauri()) return;
-    if (!browserRef.current.page_open) return;
+    const current = browserRef.current;
+    const tabId = current.active_tab_id;
+    if (!tabId || !canPollRef.current || !windowVisible() || !diagnosticsOpenRef.current ||
+        !current.page_open || current.loading || diagBusySeqRef.current !== 0) return;
     const seq = diagSeqRef.current + 1;
     diagSeqRef.current = seq;
     diagBusySeqRef.current = seq;
     setDiagLoading(true);
     try {
       if (kind === 'console') {
-        const next = await readBrowserConsole({ clear: true, limit: 400 });
-        if (diagSeqRef.current !== seq) return;
+        const next = await readBrowserConsole({ tabId, clear: true, limit: 400 });
+        if (!ownsDiagnostics(seq, current) || next.tabId !== tabId) return;
         setConsoleData(next);
       } else {
-        const next = await readBrowserNetwork({ clear: true, limit: 250 });
-        if (diagSeqRef.current !== seq) return;
+        const next = await readBrowserNetwork({ tabId, clear: true, limit: 250 });
+        if (!ownsDiagnostics(seq, current) || next.tabId !== tabId) return;
         setNetworkData(next);
       }
-      if (diagSeqRef.current === seq) setDiagError('');
+      setDiagError('');
     } catch (reason: unknown) {
-      if (diagSeqRef.current === seq) setDiagError(describeBrowserError(reason));
+      if (ownsDiagnostics(seq, current)) setDiagError(describeBrowserError(reason));
     } finally {
       if (diagBusySeqRef.current === seq) {
         diagBusySeqRef.current = 0;
         setDiagLoading(false);
+        if (diagResume.current) void refreshDiagnostics();
       }
     }
-  }, []);
+  }, [ownsDiagnostics, refreshDiagnostics]);
 
   // T88: Export HAR — native save dialog, then the host builds HAR 1.2 from
   // the live ring (redacted/bounded) and atomically writes the chosen `.har`
@@ -454,7 +489,6 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
   // starts empty on a full navigation); the poll effect below re-reads.
   useEffect(() => {
     diagSeqRef.current += 1;
-    diagBusySeqRef.current = 0;
     setConsoleData(null);
     setNetworkData(null);
     setDiagError('');
@@ -462,22 +496,16 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
   }, [browser.active_tab_id, browser.url]);
 
   useEffect(() => {
-    if (!open || !active || !diagnosticsOpen || !isTauri()) return;
-    if (!browser.page_open) return;
-    void refreshDiagnostics();
-    const timer = window.setInterval(() => {
-      void refreshDiagnostics();
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [
-    open,
-    active,
-    diagnosticsOpen,
-    browser.page_open,
-    browser.active_tab_id,
-    browser.loading,
-    refreshDiagnostics,
-  ]);
+    if (!canPoll || !diagnosticsOpen || !browser.page_open || !browser.active_tab_id || browser.loading) return;
+    void refreshDiagnostics(true);
+    const timer = window.setInterval(() => void refreshDiagnostics(), 1000);
+    return () => {
+      window.clearInterval(timer);
+      diagSeqRef.current += 1;
+      diagResume.current = false;
+    };
+  }, [canPoll, diagnosticsOpen, browser.page_open, browser.active_tab_id, browser.url,
+    browser.loading, refreshDiagnostics]);
 
   const closeDiagnostics = useCallback(() => {
     setDiagnosticsOpen(false);
@@ -488,34 +516,39 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
   // T95: managed browser downloads. A list read is invalidated by a live
   // `browser-download` event / newer read (the event always wins); events
   // upsert newest-first and trim to the host's history cap.
-  const refreshDownloads = useCallback(async (silent = false) => {
-    if (!isTauri()) return;
-    if (downloadsBusySeqRef.current !== 0) return;
+  const refreshDownloads = useCallback(async (silent = false, resume = false): Promise<void> => {
+    if (!canPollRef.current || !windowVisible()) return;
+    if (downloadsBusySeqRef.current !== 0 || downloadsClearingRef.current) {
+      if (resume) downloadsResume.current = true;
+      return;
+    }
+    downloadsResume.current = false;
     const seq = downloadsSeqRef.current + 1;
     downloadsSeqRef.current = seq;
     downloadsBusySeqRef.current = seq;
+    const current = () => downloadsSeqRef.current === seq && canPollRef.current && windowVisible();
     if (!silent) setDownloadsLoading(true);
     try {
       const snapshot = await readBrowserDownloads();
-      if (downloadsSeqRef.current !== seq) return;
+      if (!current()) return;
       setDownloadList(snapshot);
       setDownloadsError('');
     } catch (reason: unknown) {
-      if (downloadsSeqRef.current === seq) setDownloadsError(describeBrowserError(reason));
+      if (current()) setDownloadsError(describeBrowserError(reason));
     } finally {
       if (downloadsBusySeqRef.current === seq) {
         downloadsBusySeqRef.current = 0;
         setDownloadsLoading(false);
+        if (downloadsResume.current) void refreshDownloads(!downloadsOpenRef.current, true);
       }
     }
   }, []);
 
-  // Mount: initial badge/list read + live `browser-download` subscription.
+  // Keep events live while hidden. Only the periodic list reads pause.
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
     let unlisten: (() => void) | null = null;
-    void refreshDownloads(true);
     void listenBrowserDownload((entry: BrowserDownload) => {
       if (disposed) return;
       downloadsSeqRef.current += 1;
@@ -538,25 +571,28 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
       disposed = true;
       unlisten?.();
     };
-  }, [refreshDownloads]);
+  }, []);
 
-  // Opening the Browser panel (or returning to the workbench) refreshes the
-  // badge/history; a closed panel does not poll but events still arrive.
+  // Reconcile the badge once on return. An open sheet owns that read and
+  // keeps polling quietly for missed events, even when no page is loaded.
   useEffect(() => {
-    if (!open || !isTauri()) return;
-    void refreshDownloads(true);
-  }, [open, refreshDownloads]);
+    if (!canPoll) return;
+    if (!downloadsOpenRef.current) void refreshDownloads(true, true);
+    return () => {
+      downloadsSeqRef.current += 1;
+      downloadsResume.current = false;
+    };
+  }, [canPoll, refreshDownloads]);
 
-  // While the sheet is open + visible: one read on open and a quiet 1.5 s poll
-  // as a fallback for missed events; no overlapping reads; stops when hidden.
   useEffect(() => {
-    if (!open || !active || !downloadsOpen || !isTauri()) return;
-    void refreshDownloads();
-    const timer = window.setInterval(() => {
-      void refreshDownloads(true);
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [open, active, downloadsOpen, refreshDownloads]);
+    if (!canPoll || !downloadsOpen) return;
+    void refreshDownloads(false, true);
+    const timer = window.setInterval(() => void refreshDownloads(true), 1500);
+    return () => {
+      window.clearInterval(timer);
+      downloadsResume.current = false;
+    };
+  }, [canPoll, downloadsOpen, refreshDownloads]);
 
   useEffect(() => {
     if (downloadsNotice === '') return;
@@ -579,8 +615,7 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
     setDownloadsError('');
     setDownloadsNotice('');
     setDownloadsOpen(true);
-    void refreshDownloads();
-  }, [refreshDownloads]);
+  }, []);
 
   const toggleDownloads = useCallback(() => {
     if (downloadsOpenRef.current) closeDownloads();
@@ -588,7 +623,7 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
   }, [closeDownloads, openDownloads]);
 
   async function handleClearDownloads() {
-    if (!isTauri() || downloadsClearingRef.current) return;
+    if (!canPollRef.current || !windowVisible() || downloadsClearingRef.current) return;
     downloadsClearingRef.current = true;
     setDownloadsClearing(true);
     setDownloadsError('');
@@ -603,7 +638,7 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
         setDownloadsNoticeError(false);
       } else {
         // A live event landed during the clear: re-read the authoritative list.
-        void refreshDownloads();
+        downloadsResume.current = true;
       }
     } catch (reason: unknown) {
       if (downloadsSeqRef.current === seq) {
@@ -612,6 +647,7 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
     } finally {
       downloadsClearingRef.current = false;
       setDownloadsClearing(false);
+      if (downloadsResume.current) void refreshDownloads(!downloadsOpenRef.current, true);
     }
   }
 
@@ -655,7 +691,7 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
       lastFrameRef.current = frame;
       void setBrowserBounds(frame).catch(() => undefined);
     };
-    if (!open) {
+    if (!open || !visible) {
       hide();
       return;
     }
@@ -702,7 +738,7 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
         void setBrowserBounds(frame).catch(() => undefined);
       }
     };
-  }, [open]);
+  }, [open, visible]);
 
   const submitUrl = useCallback(
     async (event?: FormEvent) => {

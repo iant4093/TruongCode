@@ -1,5 +1,7 @@
-//! Unsent drafts belong to one terminal workspace and never enter history,
-//! provider requests, or disk until the user explicitly restores and sends.
+//! F9 keeps drafts in the current terminal workspace. Copying an eligible
+//! draft to local storage is a separate, explicitly reviewed F10 action.
+#[path = "stash/saved.rs"]
+pub(in crate::tui) mod saved;
 use super::{AppState, NoticeKind, Overlay, UserShell};
 use crate::cli::attachments::PendingFiles;
 use opencode_core::agent::UserAttachment;
@@ -11,6 +13,7 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_STASH_BYTES: usize = 32 * 1024 * 1024;
 
 struct Draft {
+    id: uuid::Uuid,
     text: String,
     cursor: usize,
     selection: super::edit::Selection,
@@ -119,7 +122,10 @@ impl AppState {
             );
             return;
         }
+        self.composer.marks.memory_only |=
+            self.composer.edit.private || self.composer.rejected_setup;
         self.stash.entries.push_front(Draft {
+            id: uuid::Uuid::new_v4(),
             text: self.composer.text(),
             cursor: self.composer.cursor(),
             selection: std::mem::take(&mut self.composer.edit.selection),
@@ -136,10 +142,7 @@ impl AppState {
         if !self.stash_available() {
             return;
         }
-        if self.stash.entries.is_empty() {
-            self.push_notice(NoticeKind::Info, "Stash empty. Press F9 to save a draft.");
-            return;
-        }
+        // Even an empty terminal can open saved drafts from a prior launch.
         self.overlay = Overlay::Stash {
             selected: 0,
             deleting: false,
@@ -180,6 +183,9 @@ impl AppState {
         let Overlay::Stash { selected, deleting } = &mut self.overlay else {
             return;
         };
+        if self.stash.entries.is_empty() {
+            return;
+        }
         if !*deleting {
             *deleting = true;
             return;

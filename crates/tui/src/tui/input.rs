@@ -176,7 +176,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F6", "Hide or show thinking"),
     ("F7", "Hide or restore tool details · /diff reviews live edits"),
     ("F12 in mini --scrollback", "Switch views in the starting chat · terminal retains replies"),
-    ("F9 / Shift+F9 / F10", "Stash / restore / list drafts in memory"),
+    ("F9 / Shift+F9 / F10", "Stash / restore / browse drafts · S saves a copy · Tab lists saved"),
     ("Ctrl+F", "Find messages in this chat"),
     ("Alt+↑ / ↓", "Previous or next prompt"),
     ("Super+Alt+[ / ]", "Previous or next prompt in enhanced terminals"),
@@ -1451,6 +1451,12 @@ impl AppState {
         if matches!(self.overlay, Overlay::Debug(_)) {
             return self.debug_key(key);
         }
+        if matches!(&self.overlay, Overlay::Workspaces(menu) if menu.checkout.is_some()) {
+            return self.checkout_key(key);
+        }
+        if matches!(self.overlay, Overlay::SavedDrafts(_)) {
+            return self.saved_draft_key(key);
+        }
         if matches!(self.overlay, Overlay::Todos(_)) {
             self.handle_todo_key(key);
             return Vec::new();
@@ -1538,6 +1544,15 @@ impl AppState {
             }
             Overlay::Stash { .. } if !alt => {
                 match key.code {
+                    KeyCode::Char('s' | 'S')
+                        if (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                            && key.kind == KeyEventKind::Press =>
+                    {
+                        return self.open_saved_drafts(true);
+                    }
+                    KeyCode::Tab if key.modifiers.is_empty() && key.kind == KeyEventKind::Press => {
+                        return self.open_saved_drafts(false);
+                    }
                     KeyCode::Esc => self.close_overlay(),
                     KeyCode::Up if !ctrl => self.move_overlay_selection(-1),
                     KeyCode::Down if !ctrl => self.move_overlay_selection(1),
@@ -1682,6 +1697,9 @@ impl AppState {
                     KeyCode::Down if !ctrl => self.move_overlay_selection(1),
                     KeyCode::Enter if !ctrl && press => return self.accept_overlay_selection(),
                     KeyCode::Tab if !ctrl && press => return self.refresh_workspaces(true),
+                    KeyCode::Char('n' | 'N') if press && key.modifiers == KeyModifiers::CONTROL => {
+                        self.open_checkout();
+                    }
                     KeyCode::Char('f' | 'F') if ctrl && press => {
                         return self.toggle_workspace_chats()
                     }

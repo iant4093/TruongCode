@@ -1,5 +1,6 @@
-//! User-owned terminal settings. Only static filenames in the global data
-//! directory reach this module. Validate both the path and the opened file.
+//! User-owned terminal preferences and explicitly saved drafts. Names are
+//! fixed or derived from a workspace hash under the global data directory.
+//! Validate both the path and the opened file.
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -87,12 +88,30 @@ pub(super) fn read(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
 
 /// Called with the matching lock held, after validating any existing data.
 pub(super) fn replace(directory: &Path, name: &str, bytes: &[u8], limit: u64) -> io::Result<()> {
-    if bytes.len() as u64 > limit {
+    replace_checked(directory, name, bytes, limit, || true)
+}
+
+/// Revalidate sensitive destinations after creating the temporary file,
+/// then again after sync, before replacing any previous contents.
+pub(super) fn replace_checked(
+    directory: &Path,
+    name: &str,
+    bytes: &[u8],
+    limit: u64,
+    current: impl Fn() -> bool,
+) -> io::Result<()> {
+    if bytes.len() as u64 > limit || !current() {
         return Err(invalid());
     }
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    if !current() {
+        return Err(invalid());
+    }
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
+    if !current() {
+        return Err(invalid());
+    }
     file.persist(directory.join(name))?;
     Ok(())
 }

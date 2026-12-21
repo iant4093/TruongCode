@@ -2415,6 +2415,20 @@ impl RemoteControl {
     /// `[::]:<port>`, default 38421) with a fresh PIN, then self-check the LAN
     /// `/api/health` URL.
     pub async fn start(&self, port: Option<u16>) -> Result<RemoteStatus, String> {
+        self.start_with(port, bind_remote_listeners).await
+    }
+
+    // Keep validation and lifecycle management independent of who owns the
+    // socket before startup. Tests can pass already-bound ephemeral sockets
+    // through this same path without releasing their port between two binds.
+    async fn start_with<F>(
+        &self,
+        port: Option<u16>,
+        bind: impl FnOnce(u16) -> F,
+    ) -> Result<RemoteStatus, String>
+    where
+        F: std::future::Future<Output = std::io::Result<BoundListeners>>,
+    {
         let mut inner = self.inner.lock().await;
         if inner.running.is_some() {
             let port = inner
@@ -2431,7 +2445,7 @@ impl RemoteControl {
             inner.last_error = Some(message.clone());
             return Err(message);
         }
-        let listeners = match bind_remote_listeners(requested).await {
+        let listeners = match bind(requested).await {
             Ok(listeners) => listeners,
             Err(error) => {
                 let message = format!(

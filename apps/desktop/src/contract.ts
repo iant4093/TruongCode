@@ -1406,6 +1406,37 @@ export function backgroundSessionShells(
   return invoke<number>('background_session_shells', { sessionId, workspace, messageId, callIds });
 }
 
+/** Desktop job snapshots contain neither the command nor a path to its logs. */
+export interface SessionJobRow {
+  id: string;
+  notification_id: string;
+  status: 'running' | 'exited' | 'killed' | 'timed_out';
+  stopping: boolean;
+  elapsed_ms: number;
+}
+
+export interface SessionJobOutput {
+  job: SessionJobRow;
+  lines: string[];
+  clipped: boolean;
+}
+
+export function listSessionJobs(sessionId: string, workspace: string): Promise<SessionJobRow[]> {
+  return invoke<SessionJobRow[]>('list_session_jobs', { sessionId, workspace });
+}
+
+export function readSessionJob(
+  sessionId: string, workspace: string, id: string, notificationId: string,
+): Promise<SessionJobOutput> {
+  return invoke<SessionJobOutput>('read_session_job', { sessionId, workspace, id, notificationId });
+}
+
+export function stopSessionJob(
+  sessionId: string, workspace: string, id: string, notificationId: string,
+): Promise<SessionJobRow> {
+  return invoke<SessionJobRow>('stop_session_job', { sessionId, workspace, id, notificationId });
+}
+
 /** Read the status of one permission already shown in the main window. */
 export function checkPermissionPending(requestId: string): Promise<boolean> {
   return invoke<boolean>('check_permission_pending', { requestId });

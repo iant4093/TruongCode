@@ -1849,9 +1849,37 @@ fn tailscale_enable_disable_use_fixed_args_and_report_actionable_failure() {
 // RemoteControl lifecycle over a real loopback listener (mock backend/runner)
 // ---------------------------------------------------------------------------
 
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    listener.local_addr().expect("addr").port()
+async fn start_ephemeral(control: &RemoteControl) -> (u16, RemoteStatus) {
+    let listeners = bind_remote_listeners(0).await.expect("bind ephemeral");
+    let port = listeners.ipv4.local_addr().expect("addr").port();
+    let status = control
+        .start_with(Some(port), |requested| async move {
+            assert_eq!(requested, port);
+            Ok(listeners)
+        })
+        .await
+        .expect("ephemeral server starts");
+    assert_eq!(status.port, port);
+    (port, status)
+}
+
+#[tokio::test]
+async fn concurrent_servers_keep_their_bound_ports_through_start_and_stop() {
+    let server =
+        || RemoteControl::with_parts(MockBackend::new(), ScriptedTailscale::connected(), false);
+    let (a, b) = (server(), server());
+    let ((first, left), (second, right)) = tokio::join!(start_ephemeral(&a), start_ephemeral(&b));
+    assert_ne!(first, second);
+    assert!(left.running && right.running);
+    assert_eq!(a.start(Some(second)).await.unwrap().port, first);
+    assert!(!a.stop().await.running);
+    assert!(b.status().await.running);
+    let socket = tokio::net::TcpStream::connect(("127.0.0.1", second))
+        .await
+        .unwrap();
+    assert_eq!(socket.peer_addr().unwrap().port(), second);
+    drop(socket);
+    assert!(!b.stop().await.running);
 }
 
 #[tokio::test]
@@ -1871,8 +1899,7 @@ async fn lifecycle_start_serves_real_http_then_stop_closes_and_revokes() {
     // Regenerate requires a running server.
     assert!(control.regenerate_pin().await.is_err());
 
-    let port = free_port();
-    let started = control.start(Some(port)).await.expect("server starts");
+    let (port, started) = start_ephemeral(&control).await;
     assert!(started.running);
     assert_eq!(started.port, port);
     let pin = started.pairing_code.clone().expect("pairing code");
@@ -1994,7 +2021,7 @@ async fn lifecycle_start_serves_real_http_then_stop_closes_and_revokes() {
 async fn lifecycle_rejects_bad_ports_and_port_in_use_cleanly() {
     let control =
         RemoteControl::with_parts(MockBackend::new(), ScriptedTailscale::connected(), false);
-    for port in [80u16, 1023, 65535] {
+    for port in [0u16, 80, 1023, 65535] {
         if port == 65535 {
             continue;
         }
@@ -2021,11 +2048,11 @@ async fn lifecycle_tailscale_enable_disable_and_stop_cleanup() {
     let backend = MockBackend::new();
     let runner = ScriptedTailscale::connected();
     let control = RemoteControl::with_parts(backend, runner.clone(), false);
-    let port = free_port();
-    let started = control.start(Some(port)).await.expect("start");
+    let (port, started) = start_ephemeral(&control).await;
     assert!(!started.tailscale.serve_enabled);
     // Must be running before enabling Tailscale.
     let enabled = control.enable_tailscale().await.expect("enable");
+    assert_eq!(enabled.port, port);
     assert!(enabled.tailscale.serve_enabled);
     assert_eq!(
         enabled.urls.tailscale.as_deref(),
@@ -2061,7 +2088,7 @@ async fn lifecycle_tailscale_enable_disable_and_stop_cleanup() {
     );
 
     // Restart and verify disable button path.
-    let restarted = control.start(Some(free_port())).await.expect("restart");
+    let (_, restarted) = start_ephemeral(&control).await;
     assert!(restarted.running);
     let enabled = control.enable_tailscale().await.expect("enable again");
     assert!(enabled.tailscale.serve_enabled);
@@ -2076,7 +2103,7 @@ async fn tailscale_failure_during_enable_is_returned_and_keeps_server_running() 
     let runner = ScriptedTailscale::connected();
     runner.fail_enable("not an operator");
     let control = RemoteControl::with_parts(MockBackend::new(), runner, false);
-    let started = control.start(Some(free_port())).await.expect("start");
+    let (_, started) = start_ephemeral(&control).await;
     assert!(started.running);
     let error = control
         .enable_tailscale()
@@ -2105,7 +2132,7 @@ async fn non_loopback_listener_answers_health_and_self_check_over_detected_lan_i
     };
     let control =
         RemoteControl::with_parts(MockBackend::new(), ScriptedTailscale::connected(), false);
-    let started = control.start(Some(free_port())).await.expect("start");
+    let (_, started) = start_ephemeral(&control).await;
     let expected_lan = format!("http://{ip}:{}", started.port);
     assert_eq!(started.urls.lan.as_deref(), Some(expected_lan.as_str()));
     assert_eq!(started.lan.url.as_deref(), Some(expected_lan.as_str()));

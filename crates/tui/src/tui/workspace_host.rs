@@ -3,6 +3,8 @@
 //! No process-wide directory changes, worktree setup commands or key copying.
 #[path = "workspace_host/chats.rs"]
 mod chats;
+#[path = "workspace_host/checkout.rs"]
+mod checkout;
 #[path = "workspace_host/move_session.rs"]
 mod move_session;
 
@@ -174,8 +176,13 @@ impl Host {
     }
 
     async fn try_workspace_action(&mut self, session: Uuid, action: WorkspaceAction) -> Result<()> {
-        self.check_workspace_owner(session)?;
+        // The checkout form must stay present until its one-use ticket is
+        // consumed. Its handler checks ownership after taking that form.
+        if !matches!(action, WorkspaceAction::Checkout(_)) {
+            self.check_workspace_owner(session)?;
+        }
         match action {
+            WorkspaceAction::Checkout(ticket) => self.checkout_action(session, ticket).await,
             WorkspaceAction::Browse {
                 list,
                 query,
@@ -468,18 +475,7 @@ impl Host {
                 return Err(STALE);
             }
         }
-        let rows = self
-            .runtime
-            .repository
-            .list_sessions_for_workspace(&self.runtime.workspace_key, None)
-            .map_err(|_| STORAGE)?;
-        if rows.iter().any(|row| {
-            BackgroundShells::global().list(row.id).iter().any(|entry| {
-                entry.workspace_root() == self.runtime.workspace_root && entry.status().is_running()
-            })
-        }) {
-            return Err(JOBS);
-        }
+        checkout::check_shells(&self.runtime.repository, &self.runtime.workspace_key)?;
         if let Some(selection) = &target.chat {
             return self.validate_chat(&source, target, selection).map(Some);
         }
@@ -494,9 +490,25 @@ impl Host {
     }
 
     async fn replace_workspace(&mut self, target: WorkspaceTarget, reload: bool) -> Result<()> {
+        self.replace_workspace_checked(target, reload, None).await
+    }
+
+    async fn replace_workspace_checked(
+        &mut self,
+        target: WorkspaceTarget,
+        reload: bool,
+        checkout: Option<&crate::worktrees::ReviewedWorktreeMove>,
+    ) -> Result<()> {
+        let current = || {
+            checkout
+                .is_none_or(|pin| pin.is_current() && Path::new(pin.destination()) == target.path)
+        };
         // Hold both physical directories through configuration and replay.
         let pins = chats::pin_pair(self, &target)?;
         let chat = self.validate_target(&target).await?;
+        if !current() {
+            return Err(STALE);
+        }
         let same = self.runtime.workspace_root == target.path;
         let directory = self.workspaces.current.ok_or(STALE)?;
         let saved = self.workspaces.parked.get(&target.path);
@@ -541,7 +553,7 @@ impl Host {
         // Keep independent transport handles until Host::open succeeds. Every
         // early return after construction must also reap the staged servers.
         let prepare = async {
-            if runtime.workspace_root != target.path || self.validate_target(&target).await? != chat {
+            if runtime.workspace_root != target.path || self.validate_target(&target).await? != chat || !current() {
                 return Err(STALE);
             }
             if let Some(id) = target.session {
@@ -558,6 +570,9 @@ impl Host {
                 runtime.snapshot_history = saved.history.clone();
             }
             let mut next = Host::open(runtime, options, chat.clone(), agent).map_err(|_| STORAGE)?;
+            if !current() {
+                return Err(STALE);
+            }
             // Replay may read from a shared database. Verify the rendered
             // pair one last time before transferring any parked input.
             if let Some((origin, destination)) = &pins {

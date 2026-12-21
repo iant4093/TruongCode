@@ -12,6 +12,7 @@ import { fileTargetLabel, toolFileTarget, type FileNavigation } from '../lib/fil
 import { visibleToolRows, type ToolStepView } from '../lib/ledger';
 import { summarizeTools } from '../lib/toolSummary';
 import { formatDuration, summarizeToolCall } from '../lib/format';
+import { ToolElapsed } from './ElapsedTime';
 import { ToolResultImageGrid } from './ToolResultImages';
 
 const PREVIEW_LINES = 8;
@@ -49,6 +50,11 @@ export function ToolTimeline({
   const targets = useMemo(() => open && navigation
     ? new Map(tools.map((tool) => [tool.callId, toolFileTarget(tool, navigation.workspace)]))
     : null, [open, tools, navigation]);
+  // The collapsed label names the last visible running call. Never borrow
+  // an older call's timestamp when the named call has no known start.
+  const activeStart = summary.running && !open ? rows.reduce<number | null>(
+    (start, row) => row.status === 'running' ? row.startedAt : start, null,
+  ) : null;
   const diffCallId = summary.diffCallId;
   // T75: a run that returned images (for example browser_screenshot) opens by
   // default so the attached thumbnails are visible without an extra click.
@@ -89,6 +95,7 @@ export function ToolTimeline({
             <Loader2 size={13} className="spin tool-summary-spinner" aria-hidden="true" />
           )}
           <span className="tool-summary-label">{summary.label}</span>
+          {activeStart !== null && <ToolElapsed start={activeStart} collapsed />}
           {summary.errorCount > 0 && (
             <span className="tool-summary-error">
               <CircleX size={12} aria-hidden="true" />
@@ -164,9 +171,9 @@ export function ToolTimeline({
                         {tool.images.length === 1 ? 'Image' : `${tool.images.length} images`}
                       </span>
                     )}
-                    <span className="tool-duration tabular">
-                      {tool.status === 'running' ? 'running…' : formatDuration(tool.durationMs)}
-                    </span>
+                    {tool.status === 'running' ? <ToolElapsed start={tool.startedAt} /> : (
+                      <span className="tool-duration tabular">{formatDuration(tool.durationMs)}</span>
+                    )}
                   </button>
                   {file && navigation && (
                     <button

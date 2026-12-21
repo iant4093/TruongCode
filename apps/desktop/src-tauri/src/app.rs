@@ -93,6 +93,7 @@ use tokio::sync::Mutex;
 
 pub(crate) mod chat_window;
 mod draft_picks;
+pub(crate) mod jobs;
 mod reload;
 pub use draft_picks::DraftSelection;
 mod move_review;

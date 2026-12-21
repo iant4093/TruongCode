@@ -164,7 +164,11 @@ impl AppState {
             return;
         }
         if let super::state::Overlay::Workspaces(menu) = &mut self.overlay {
-            if self.pending_permission.is_none() && text.len() <= MAX_PASTE_BYTES {
+            if let Some(form) = menu.checkout.as_mut() {
+                if self.pending_permission.is_none() {
+                    form.append(text);
+                }
+            } else if self.pending_permission.is_none() && text.len() <= MAX_PASTE_BYTES {
                 menu.edit(Some(text));
             }
             return;
