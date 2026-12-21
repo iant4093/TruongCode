@@ -223,7 +223,9 @@ async fn change_directory(
 
 /// A directory checked under the requesting session's read policy. Recheck
 /// after any subsequent user interaction and before saving the relative path.
+#[derive(PartialEq, Eq)]
 pub struct ReviewedDirectory {
+    pin: crate::worktrees::WorkspaceDirectory,
     input: String,
     target: PathBuf,
     relative: String,
@@ -262,7 +264,9 @@ impl ReviewedDirectory {
                 "cd requires an existing directory.".into(),
             ));
         }
+        let pin = crate::worktrees::WorkspaceDirectory::open(&target).map_err(|_| unavailable())?;
         Ok(Self {
+            pin,
             input: input.to_owned(),
             target,
             relative,
@@ -276,7 +280,7 @@ impl ReviewedDirectory {
     pub fn recheck(&self, ctx: &ToolContext) -> Result<(), ToolError> {
         if super::strip_verbatim_prefix(guard_workspace_path(ctx, &self.input)?.canonical)
             != self.target
-            || !self.target.is_dir()
+            || !self.pin.is_current()
         {
             return Err(unavailable());
         }

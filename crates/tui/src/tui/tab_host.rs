@@ -5,6 +5,7 @@ use crate::tui::{
     lineage::{Picker, Row},
     state::TabAction,
 };
+use std::collections::{HashMap, HashSet};
 
 const STALE: &str = "That tab changed or left this workspace. Use /sessions to check saved chats.";
 
@@ -73,6 +74,66 @@ impl Host {
         }
     }
 
+    // A tab can outlive an archive, move or deletion in another client.
+    // Resolve the root of each open or closed worker in this workspace,
+    // without reading any messages, before using the local visit history.
+    fn tab_rows(&self) -> Result<Vec<SessionRecord>, &'static str> {
+        let repo = &self.runtime.repository;
+        let key = &self.runtime.workspace_key;
+        let mut rows = repo
+            .list_sessions_for_workspace(key, None)
+            .map_err(|_| "Could not read saved chats. No tabs were changed.")?;
+        let index: HashMap<_, _> = rows.iter().map(|row| (row.id, row)).collect();
+        let tabs = &self.state.tabs;
+        let mut roots = HashMap::new();
+        for tab in tabs.open.iter().chain(tabs.closed()) {
+            let mut id = tab.id;
+            // Bound malformed ancestry and cycles in stale external rows.
+            for _ in 0..=index.len().min(64) {
+                let Some(row) = index.get(&id) else {
+                    break;
+                };
+                if let Some(parent) = row.parent_id {
+                    id = parent;
+                } else {
+                    roots.insert(tab.id, (id, row.created_at));
+                    break;
+                }
+            }
+        }
+        let ids = roots
+            .values()
+            .map(|&(id, _)| id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let owners = repo
+            .unarchived_session_owners(&ids, false)
+            .map_err(|_| STALE)?
+            .into_iter()
+            .filter_map(|(id, path, created)| (path == *key).then_some((id, created)))
+            .collect::<HashSet<_>>();
+        rows.retain(|row| roots.get(&row.id).is_some_and(|root| owners.contains(root)));
+        // Never orphan a hidden running turn by pruning its tab on refresh.
+        if self.live_tabs.keys().any(|&id| {
+            !rows
+                .iter()
+                .any(|row| row.id == id && tabs.find(id).is_some_and(|tab| tab.owns(row)))
+        }) {
+            return Err(STALE);
+        }
+        Ok(rows)
+    }
+
+    fn protect_tab_titles(&mut self) {
+        let guard = super::Guard::new(&self.runtime, &self.secret_store);
+        let safe = |title: &str| guard.as_ref().is_ok_and(|g| g.safe(title));
+        self.state.tabs.redact_titles(safe);
+        if !self.state.session_title.is_empty() && !safe(&self.state.session_title) {
+            self.state.session_title = "Private chat".to_owned();
+        }
+    }
+
     async fn try_tab_action(
         &mut self,
         session: Uuid,
@@ -99,9 +160,7 @@ impl Host {
             action
         };
         let repo = self.runtime.repository.clone();
-        let rows = repo
-            .list_sessions_for_workspace(&self.runtime.workspace_key, None)
-            .map_err(|_| "Could not read saved chats. No tabs were changed.")?;
+        let rows = self.tab_rows()?;
         let current = rows.iter().find(|row| row.id == session).ok_or(STALE)?;
         if current.parent_id != self.state.worker_parent
             || !self
@@ -113,10 +172,16 @@ impl Host {
             return Err(STALE);
         }
         self.state.tabs.refresh(&rows, session);
+        self.protect_tab_titles();
 
+        let mut visits = None;
         let (target, close_current) = match action {
             TabAction::Browse { query, focus } => {
-                self.state.browse_tabs(query, focus);
+                self.state.browse_tabs(query, focus, false);
+                return Ok(());
+            }
+            TabAction::Closed { query, focus } => {
+                self.state.browse_tabs(query, focus, true);
                 return Ok(());
             }
             TabAction::Select(id) => (self.state.tabs.find(id).ok_or(STALE)?.id, false),
@@ -131,6 +196,29 @@ impl Host {
                     self.state.push_notice(NoticeKind::Info, text);
                     return Ok(());
                 };
+                (id, false)
+            }
+            TabAction::History { forward } => {
+                let Some((id, next)) = self.state.tabs.visits.step(session, forward) else {
+                    self.state.push_notice(
+                        NoticeKind::Info,
+                        if forward {
+                            "No later tab in history."
+                        } else {
+                            "No earlier tab in history."
+                        },
+                    );
+                    return Ok(());
+                };
+                visits = Some(next);
+                (id, false)
+            }
+            TabAction::Restore(id) => {
+                if !self.state.tabs.closed().any(|tab| tab.id == id)
+                    || self.state.tabs.find(id).is_some()
+                {
+                    return Err(STALE);
+                }
                 (id, false)
             }
             TabAction::Reopen => {
@@ -149,7 +237,16 @@ impl Host {
                     self.close_parked_tab(id);
                     return Ok(());
                 }
-                let Some(next) = self.state.tabs.neighbor(session) else {
+                let previous = self
+                    .state
+                    .tabs
+                    .visits
+                    .step(session, false)
+                    .map(|(id, next)| {
+                        visits = Some(next);
+                        id
+                    });
+                let Some(next) = previous.or_else(|| self.state.tabs.neighbor(session)) else {
                     // A terminal always needs a primary chat. Prepare a fresh
                     // one before closing the final view, preserving its draft.
                     self.new_session();
@@ -167,19 +264,23 @@ impl Host {
         let next = rows.iter().find(|row| row.id == target).ok_or(STALE)?;
         if self.active_job.is_some() || self.live_tabs.contains_key(&target) {
             self.change_live_tab(Some(next))?;
-            if close_current {
-                self.close_parked_tab(session);
-            }
-            return Ok(());
+        } else {
+            let (messages, next) = load_checked_tab(&repo, next, |row| {
+                load_replay(&repo, row, self.options.mini_replay)
+                    .map_err(|_| "Could not reopen this chat. The current draft was kept.")
+            })?;
+            confirmed_row(&repo, current)?;
+            self.activate_session(next, &messages).await;
         }
-        let (messages, next) = load_checked_tab(&repo, next, |row| {
-            load_replay(&repo, row, self.options.mini_replay)
-                .map_err(|_| "Could not reopen this chat. The current draft was kept.")
-        })?;
-        confirmed_row(&repo, current)?;
-        self.activate_session(next, &messages).await;
         self.state.suppress_repeat = true;
-        if close_current && self.session_id == target {
+        if self.session_id != target || self.state.session_id != Some(target) {
+            return Err(STALE);
+        }
+        if let Some(visits) = visits {
+            self.state.tabs.visits = visits;
+        }
+        self.protect_tab_titles();
+        if close_current {
             self.close_parked_tab(session);
         }
         Ok(())

@@ -1,0 +1,169 @@
+import { useEffect, useLayoutEffect, useRef, type FocusEvent, type MouseEvent, type RefObject } from 'react';
+import { AlertTriangle, ArrowRight, Copy, Globe2, Lock } from 'lucide-react';
+import type { BrowserState } from '../contract';
+import { browserSecurity, externalBrowserUrl } from '../lib/browser';
+import { copyToClipboard } from '../lib/clipboard';
+import { isMacPlatform } from '../lib/contextMenu';
+import { getContextMenuRequest, hideContextMenu, showContextMenu } from './ContextMenu';
+
+interface BrowserAddressProps {
+  input: RefObject<HTMLInputElement | null>;
+  current: RefObject<BrowserState>;
+  page: BrowserState;
+  enabled: boolean;
+  scope?: string;
+  value: string;
+  invalid: boolean;
+  editing: boolean;
+  edit: (value?: string) => void;
+  revert: () => void;
+  notice: (message: string) => void;
+}
+
+export function BrowserAddress({
+  input, current, page, enabled, scope, value, invalid, editing, edit, revert, notice,
+}: BrowserAddressProps) {
+  const go = useRef<HTMLButtonElement>(null);
+  const lease = useRef(0);
+  const editingInMenu = useRef(false);
+  const security = browserSecurity(page.url);
+  const url = enabled && !editing && page.page_open && page.active_tab_id && page.navigation != null
+    ? externalBrowserUrl(page.url) : null;
+
+  useLayoutEffect(() => {
+    const field = input.current;
+    return () => {
+      lease.current++;
+      const menu = getContextMenuRequest();
+      if (menu?.anchor === field) hideContextMenu();
+    };
+  }, [input, page.active_tab_id, page.navigation, page.url, page.page_open, enabled, scope]);
+
+  function addressMenu(event: MouseEvent) {
+    // During edits, leave selection, Cut/Copy/Paste and keyboard invocation
+    // to the shared text-field menu. A resting address copies the whole URL.
+    if (!url || !input.current) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const ticket = ++lease.current;
+    const valid = () => ticket === lease.current && input.current?.isConnected &&
+      current.current.active_tab_id === page.active_tab_id && current.current.page_open &&
+      current.current.navigation === page.navigation && current.current.url === page.url;
+    showContextMenu({
+      label: 'Browser address', x: event.clientX, y: event.clientY,
+      anchor: input.current, testId: 'browser-address-menu',
+      sections: [{ id: 'address', items: [{
+        id: 'copy-url', label: 'Copy URL', icon: Copy,
+        onSelect: async () => {
+          if (!valid()) return;
+          const copied = await copyToClipboard(url);
+          if (valid()) notice(copied ? 'URL copied.' : 'Could not copy the URL.');
+        },
+      }] }],
+    });
+  }
+
+  function blur(event: FocusEvent) {
+    if (event.relatedTarget === input.current || event.relatedTarget === go.current) return;
+    const request = getContextMenuRequest();
+    if (request?.anchor === input.current && request.testId === 'context-menu-edit') {
+      editingInMenu.current = true;
+      return;
+    }
+    revert();
+  }
+
+  // The shared edit menu is a portal. If dismissed by clicking elsewhere
+  // the field will not receive a second blur, so retire the edit here.
+  useEffect(() => {
+    if (!editing) return;
+    function leaveMenu(event: Event) {
+      if (!editingInMenu.current) return;
+      const target = event.target;
+      if (target instanceof Element && target.closest('#edit-context-menu')) return;
+      if (target === input.current || target === go.current) {
+        editingInMenu.current = false;
+        return;
+      }
+      const finish = () => {
+        if (!editingInMenu.current) return;
+        editingInMenu.current = false;
+        revert();
+      };
+      // A rejected Clipboard API write uses a temporary textarea to copy
+      // the selection. It is gone by the end of this task. Do not revert
+      // the draft under Cut while that fallback briefly holds focus.
+      if (event.type === 'focusin') {
+        queueMicrotask(() => {
+          if (target instanceof Element && target.isConnected && document.activeElement === target) finish();
+        });
+      } else finish();
+    }
+    document.addEventListener('pointerdown', leaveMenu, true);
+    document.addEventListener('focusin', leaveMenu, true);
+    return () => {
+      editingInMenu.current = false;
+      document.removeEventListener('pointerdown', leaveMenu, true);
+      document.removeEventListener('focusin', leaveMenu, true);
+    };
+  }, [editing, input, revert]);
+
+  return (
+    <>
+      <div
+        className={'browser-url-field' + (editing ? ' is-editing' : '') + (invalid ? ' has-error' : '')}
+        onMouseDown={(event) => {
+          if (url && (event.button === 2 || (event.ctrlKey && isMacPlatform()))) event.preventDefault();
+        }}
+        onContextMenu={addressMenu}
+      >
+        {security === 'secure' ? (
+          <Lock size={12} aria-hidden="true" className="browser-url-icon is-secure" />
+        ) : security === 'local' ? (
+          <AlertTriangle size={12} aria-hidden="true" className="browser-url-icon is-local" />
+        ) : (
+          <Globe2 size={12} aria-hidden="true" className="browser-url-icon" />
+        )}
+        <input
+          ref={input}
+          className="browser-url-input"
+          value={value}
+          onChange={(event) => edit(event.target.value)}
+          onFocus={() => edit()}
+          onBlur={blur}
+          onKeyDown={(event) => {
+            if (event.key !== 'Escape' || event.nativeEvent.isComposing || event.keyCode === 229) return;
+            event.preventDefault();
+            event.stopPropagation();
+            revert();
+            input.current?.blur();
+          }}
+          placeholder="https://example.com or localhost:3000"
+          aria-label="Browser URL"
+          aria-invalid={invalid}
+          spellCheck={false}
+          autoComplete="off"
+          autoCapitalize="off"
+          autoCorrect="off"
+          data-browser-url
+        />
+      </div>
+      <button
+        ref={go}
+        type="submit"
+        className="icon-button browser-action"
+        aria-label="Go to URL"
+        title="Go to URL (Enter)"
+        onBlur={blur}
+        onMouseDown={(event) => {
+          // WebKit does not focus buttons on click. Keep the input focused
+          // through form submission instead of discarding the draft on blur.
+          if (event.button === 0) event.preventDefault();
+        }}
+        data-browser-go
+      >
+        <ArrowRight size={14} aria-hidden="true" />
+      </button>
+    </>
+  );
+}

@@ -95,6 +95,7 @@ beforeEach(() => {
         const { action } = args.request;
         return {
           session_id: SESSION_ID, review_id: nonce, provider: model().provider, model: model().id,
+          ...(!instance.session ? { created_at: session().created_at } : {}),
           max_checks: action.kind === 'clear' ? 0 : 43, input_cost_per_mtok: 3, output_cost_per_mtok: 15,
           objective: malformed ? 'PRIVATE unapproved' : action.objective ?? saved?.objective,
           action: action.kind === 'set' ? (saved ? 'replace' : 'start') : action.kind,
@@ -263,4 +264,81 @@ it('keeps unavailable commands local in new chats and during stale model selecti
   expect(field().value).toBe('/GoAl ' + objective);
   expect(calls('prepare_goal')).toHaveLength(0);
   checkPrivate();
+});
+
+const draft = () => snapshot({
+  session: null, sessions: [], messages: [], reasoning_effort: 'high', base_model_id: 'base',
+});
+
+it('waits for an explicit review in the empty thread and revokes the whole reservation on Back or Escape', async () => {
+  instance = draft();
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/goal ' + objective);
+  await key(field(), 'Enter');
+  expect(goalField().value).toBe(objective);
+  expect(document.activeElement).toBe(goalField());
+  expect(modal().textContent).toContain('new chat');
+  expect(calls('read_goal')).toEqual([]);
+  expect(calls('prepare_goal')).toEqual([]);
+  await click('Review goal');
+  const [{ request }] = calls('prepare_goal');
+  expect(request).toEqual({
+    request_id: expect.any(String), expected_revision: null, action: { kind: 'set', objective },
+    context: { access: 'ask', fast: false, attachment_count: 0 },
+    target: {
+      base_model: 'base', mode: 'build', provider: model().provider, effort: 'high',
+      chat: { session_id: null, workspace: '/work/demo', model: model().id, agent: 'build' },
+    },
+  });
+  expect(document.activeElement).toBe(find('.goal-body'));
+  for (const detail of ['/work/demo', 'build mode', 'Agent build', 'high effort', 'Ask access', model().id, model().provider]) {
+    expect(modal().textContent).toContain(detail);
+  }
+  expect(modal().querySelector('pre')?.textContent).toBe(objective);
+  await click('Back');
+  expect(calls('cancel_goal_review')).toEqual([{ requestId: request.request_id }]);
+  expect(document.activeElement).toBe(goalField());
+  await click('Review goal');
+  await key(window, 'Escape');
+  expect(modal()).toBeNull();
+  expect(calls('cancel_goal_review')).toHaveLength(2);
+  expect(field().value).toBe('/goal ' + objective);
+  for (const name of ['send_prompt', 'new_session', 'approve_goal', 'read_goal']) expect(calls(name)).toEqual([]);
+  expect(JSON.stringify(localStorage)).not.toMatch(/PRIVATE|\/goal/i);
+  expect(loadPromptHistory()).toEqual([]);
+});
+
+it.each(['status', 'resume', 'pause', 'clear'])('keeps /goal %s local in an empty thread', async (action) => {
+  instance = draft();
+  await mount();
+  await type(field(), '/goal ' + action);
+  await key(field(), 'Enter');
+  expect(goalField().value).toBe('');
+  await key(window, 'Escape');
+  expect(field().value).toBe('/goal ' + action);
+  for (const name of ['read_goal', 'prepare_goal', 'approve_goal', 'pause_goal', 'new_session', 'send_prompt']) {
+    expect(calls(name)).toEqual([]);
+  }
+});
+
+it('drops a late first-chat preview after a palette dismissal and keeps the existing draft intact', async () => {
+  instance = draft();
+  hold = true;
+  await mount();
+  await type(field(), parked);
+  await key(field(), 'k', { ctrlKey: true });
+  await type(host.querySelector<HTMLInputElement>('.palette-search-input')!, '/goal');
+  const row = [...host.querySelectorAll<HTMLElement>('.palette-row')].find((node) => node.textContent?.includes('Manage goal'))!;
+  await act(async () => row.click());
+  await type(goalField(), objective);
+  await click('Review goal');
+  await key(window, 'Escape');
+  expect(calls('cancel_goal_review')).toEqual([{ requestId: calls('prepare_goal')[0].request.request_id }]);
+  await act(async () => deferred!());
+  expect(modal()).toBeNull();
+  expect(field().value).toBe(parked);
+  expect(JSON.stringify(localStorage)).not.toMatch(/PRIVATE|\/goal/i);
+  expect(calls('approve_goal')).toEqual([]);
+  expect(calls('new_session')).toEqual([]);
 });

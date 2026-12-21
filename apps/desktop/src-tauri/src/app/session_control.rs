@@ -10,8 +10,8 @@ use opencode_core::{
     AgentEvent, ModelSpec, PermissionAction, ProviderSpec, Tool, ToolContext, ToolDefinition,
     ToolError, ToolOutput,
 };
-use opencode_integrations::config::{load_config, CustomAgentDefinition};
-use opencode_tui::runtime::ReviewedDirectory;
+use opencode_integrations::{config::CustomAgentDefinition, env_secrets::EnvSecretStore};
+use opencode_tui::runtime::{aside::Guard, ReviewedDirectory};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -142,6 +142,7 @@ struct Origin {
     id: Uuid,
     runner: Weak<AgentRunner>,
     call: Weak<()>,
+    credentials: Arc<Guard>,
     runtime: Arc<Runtime>,
 }
 impl Origin {
@@ -150,6 +151,7 @@ impl Origin {
         let origin = Self {
             id: ctx.session_id,
             call: Arc::downgrade(call),
+            credentials: Arc::new(Self::credentials(&turn.runtime)?),
             runner: Arc::downgrade(&turn.runner),
             runtime: turn.runtime.clone(),
         };
@@ -180,11 +182,15 @@ impl Origin {
         self.live(state) && self.authorized()
     }
 
+    fn credentials(runtime: &Runtime) -> Result<Guard, ToolError> {
+        Guard::new(runtime, &EnvSecretStore::from_paths(&runtime.loaded.paths))
+            .map_err(|_| changed())
+    }
+
     fn authorized(&self) -> bool {
         self.runtime.loaded.config.session_control
-            && load_config(&self.runtime.loaded.paths).is_ok_and(|cfg| {
-                cfg.session_control && cfg.permissions == self.runtime.loaded.config.permissions
-            })
+            && self.runtime.handoff_settings_current()
+            && Self::credentials(&self.runtime).is_ok_and(|fresh| fresh == *self.credentials)
             && primary(&self.runtime, self.id).is_ok()
     }
 
@@ -437,7 +443,7 @@ impl Tool for SessionTool {
     }
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(self.name(),
-            "Only at the user's explicit request, manage primary chats and managed Git worktrees here. worktree_list takes no parameters and returns approved names, branch, commit and status. worktree_create takes a short name and creates a checkout from the committed HEAD, without switching chats or running startup scripts. worktree_remove takes only a managed name. It removes a clean unused checkout and keeps its branch and commits. Move takes session_id of another idle, non-displayed primary chat here and name of an existing managed worktree. Its child chats move too. Old undo points, directories, effort overrides, worker names and completed shell logs are cleared. No files move and the open chat stays here. Each action needs individual approval. Rename requires a short title and an optional session_id (omit for the current chat). Only prompt, interrupt or move other independent chats. Use subagent for ordinary delegation. Create accepts optional title, existing directory, agent, catalog model and prompt. Prompt requires session_id and text, steers a running turn unless queue is true (wait up to 90 seconds). Interrupt stops the reviewed turn and its running jobs. Never forward credentials. No response is sent back automatically.",
+            "Only at the user's explicit request, manage primary chats and managed Git worktrees here. worktree_list takes no parameters and returns approved names, branch, commit and status. worktree_create takes a short name and creates a checkout from the committed HEAD, without switching chats or running startup scripts. worktree_remove takes only a managed name. It removes a clean unused checkout and keeps its branch and commits. Move takes session_id of another idle, non-displayed primary chat here and name of an existing managed worktree. Its child chats move too. Old undo points, directories, effort overrides, worker names and completed shell logs are cleared. No files move and the open chat stays here. Each action needs individual approval. Rename requires a short title and an optional session_id (omit for the current chat). Only prompt, interrupt or move other independent chats. Use subagent for ordinary delegation. Create accepts optional title, existing directory, agent, catalog model (ID or provider/ID with optional #variant or #default) and prompt. Prompt requires session_id and text, steers a running turn unless queue is true (wait up to 90 seconds). Interrupt stops the reviewed turn and its running jobs. Never forward credentials. No response is sent back automatically.",
             json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
                 "action":{"type":"string","enum":["create","rename","move","prompt","interrupt","worktree_list","worktree_create","worktree_remove"]},
                 "session_id":{"type":"string","format":"uuid"},
@@ -493,8 +499,13 @@ impl Tool for SessionTool {
                     "explore" => (DEFAULT_AGENT_ID, AgentMode::Explore),
                     agent => (agent, AgentMode::Build),
                 };
-                let route = Route::resolve(&origin.runtime, agent, &model)?;
-                let new = NewSession::new(&origin.runtime.workspace_key, model)
+                let choice = origin.runtime.handoff_model(agent, &model)?;
+                let mut route = Route::resolve(&origin.runtime, agent, &choice.stored)?;
+                if route.model != choice.effective {
+                    return Err(changed());
+                }
+                route.effort = choice.effort;
+                let new = NewSession::new(&origin.runtime.workspace_key, choice.stored)
                     .with_title(title.unwrap_or_else(|| {
                         // Explicitly created empty chats must survive pruning.
                         if prompt.is_none() {

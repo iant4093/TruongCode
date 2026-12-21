@@ -624,6 +624,8 @@ struct Inner {
     pending_handoffs: Vec<(Uuid, std::sync::Weak<()>)>,
     /// T70: an on-demand new-session send (no session id yet) is building.
     pending_new_session: bool,
+    /// A first goal may have a runner before its first prompt commits.
+    pending_new_goal: Option<Uuid>,
     /// T70: legacy single-session running id. When the displayed session is
     /// busy this is the displayed session id; otherwise it is the first
     /// running/pending session (stable order), else `None`. New callers use
@@ -694,6 +696,7 @@ impl Inner {
             pending_turns: BTreeSet::new(),
             pending_handoffs: Vec::new(),
             pending_new_session: false,
+            pending_new_goal: None,
             running_session_id: None,
             busy: false,
             transitioning: false,
@@ -775,10 +778,16 @@ impl Inner {
         ids.into_iter().map(|id| id.to_string()).collect()
     }
 
+    fn goal_reservation(&self) -> Option<Uuid> {
+        self.pending_new_goal
+            .or_else(|| self.goal_review.as_ref().and_then(goal::Ticket::reserved))
+    }
+
     /// Cleanup only runs on an idle host. The displayed busy flag alone
     /// misses background and starting turns, including a reserved first send.
     fn can_prune_empty_sessions(&self) -> bool {
-        !self.retired
+        self.goal_reservation().is_none()
+            && !self.retired
             && !self.transitioning
             && !self.display_switching
             && !self.busy
@@ -796,7 +805,9 @@ impl Inner {
 
     /// T78: whether `id` has a running or starting turn in this registry.
     fn session_turn_busy(&self, id: Uuid) -> bool {
-        self.running.contains_key(&id) || self.pending_turns.contains(&id)
+        self.goal_reservation() == Some(id)
+            || self.running.contains_key(&id)
+            || self.pending_turns.contains(&id)
     }
 
     /// T78: whether any running/starting turn (or a fresh-draft send being
@@ -2482,6 +2493,13 @@ impl AppRuntime {
             } else {
                 existing
             };
+            if goal.is_none()
+                && existing
+                    .as_ref()
+                    .is_some_and(|row| state.goal_reservation() == Some(row.id))
+            {
+                return Err(goal::STALE.into());
+            }
             require_primary(existing.as_ref())?;
             if let Some(permit) = &explicit {
                 if !permit.matches(&state, &runtime, existing.as_ref(), prompt_text) {
@@ -3163,14 +3181,26 @@ impl AppRuntime {
         } else {
             (None, None)
         };
-        let (approved_goal, acknowledgement) = match goal {
-            Some(armed) => (Some(armed.approved), Some(armed.acknowledgement)),
-            None => (None, acknowledgement),
+        let (approved_goal, acknowledgement, first_goal) = match goal {
+            Some(armed) => (
+                Some(armed.approved),
+                Some(armed.acknowledgement),
+                armed.first,
+            ),
+            None => (None, acknowledgement, None),
         };
+        if first_goal.is_some() {
+            // Block a competing first send until the receipt settles. Only
+            // the successful append can turn a reservation into this chat.
+            state.pending_new_session = true;
+            state.pending_new_goal = Some(session.id);
+            state.sync_running_summary();
+        }
         let paired = paired.is_some();
         let result = SendPromptResult {
             session_id: session.id,
-            created_workspace: created_new.then(|| session.workspace_path.clone()),
+            created_workspace: (created_new || first_goal.is_some())
+                .then(|| session.workspace_path.clone()),
         };
         let inner = Arc::clone(&self.inner);
         let turn_runner = Arc::clone(&runner);
@@ -3239,7 +3269,17 @@ impl AppRuntime {
         state.turn_tasks.insert(turn_session_id, handle);
         drop(state);
         if let Some(rx) = acknowledgement {
-            rx.await.map_err(|_| session_control::CHANGED.to_owned())?;
+            let committed = rx.await;
+            if let Some(first) = first_goal {
+                let mut state = self.inner.lock().await;
+                state.pending_new_session = false;
+                state.pending_new_goal = None;
+                if committed.is_ok() {
+                    first.commit(self, &mut state);
+                }
+                state.sync_running_summary();
+            }
+            committed.map_err(|_| session_control::CHANGED.to_owned())?;
         }
         Ok(result)
     }
@@ -3609,6 +3649,9 @@ impl AppRuntime {
                 return Err("Finish the running turn before enabling editing.".to_owned());
             }
         }
+        if mode != state.mode {
+            state.goal_review = None;
+        }
         state.mode = mode;
         if let Some(session) = state.session.as_mut() {
             session.mode = mode;
@@ -3649,7 +3692,8 @@ impl AppRuntime {
     /// Sessions belonging to the active workspace, newest first.
     pub async fn list_sessions(&self) -> Result<Vec<SessionDto>, String> {
         let runtime = self.require_runtime().await?;
-        workspace_sessions(&runtime)
+        let state = self.inner.lock().await;
+        workspace_sessions(&runtime, state.goal_reservation())
     }
 
     /// Explicit archive choices shared with other local clients. Home and
@@ -3722,7 +3766,8 @@ impl AppRuntime {
     ///   remaining projects sort by `updated_at` descending, then path.
     pub async fn list_projects(&self) -> Result<Vec<ProjectDto>, String> {
         let runtime = self.require_runtime().await?;
-        workspace_projects(&runtime)
+        let sessions = self.history_rows(&runtime).await?;
+        Ok(projects_from_sessions(&sessions, &runtime.workspace_key))
     }
 
     /// Home overview: the used-project list plus recent top-level sessions
@@ -3744,7 +3789,8 @@ impl AppRuntime {
         workspace: Option<&str>,
     ) -> Result<HomeOverview, String> {
         let runtime = self.require_runtime().await?;
-        let mut overview = home_overview_for(&runtime, workspace)?;
+        let rows = self.history_rows(&runtime).await?;
+        let mut overview = home_overview_for(&runtime, workspace, rows)?;
         overview.running_session_ids = self.inner.lock().await.running_session_ids();
         if workspace.is_some() && !overview.running_session_ids.is_empty() {
             let listed: BTreeSet<String> = overview
@@ -3778,10 +3824,18 @@ impl AppRuntime {
             ids.push(id);
         }
         let runtime = self.require_runtime().await?;
+        let state = self.inner.lock().await;
+        if let Some(reserved) = state.goal_reservation() {
+            ids.retain(|id| *id != reserved);
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
         let records = runtime
             .repository
             .unarchived_session_owners(&ids, true)
             .map_err(|_| "Cannot verify closed chats.".to_owned())?;
+        drop(state);
         Ok(records
             .into_iter()
             .filter(|(_, path, _)| {
@@ -3826,7 +3880,8 @@ impl AppRuntime {
         workspace: Option<&str>,
     ) -> Result<Vec<crate::session_search::SessionSearchHit>, String> {
         let runtime = self.require_runtime().await?;
-        let (_, candidates) = visible_history(runtime.as_ref(), workspace)?;
+        let rows = self.history_rows(&runtime).await?;
+        let (_, candidates) = visible_history(runtime.as_ref(), workspace, rows)?;
         crate::session_search::search_sessions(&runtime.repository, &candidates, query, limit)
     }
 
@@ -3956,8 +4011,13 @@ impl AppRuntime {
             if state.runtime.is_none() {
                 return Err(state.unavailable_error());
             }
-            // No session row is created or deleted here: only the displayed
-            // identity is cleared. `state.mode` (Build on desktop) and the
+            if state.pending_new_goal.is_some() {
+                return Err(goal::BUSY.into());
+            }
+            // A new empty thread has a different owner even when all of its
+            // settings match. Release any unused goal review with the old one.
+            state.goal_review = None;
+            // Only the displayed identity is cleared. `state.mode` (Build on desktop) and the
             // runtime model are kept so the composer shows the same model.
             state.draft_effort = None;
             state.session = None;
@@ -3976,8 +4036,11 @@ impl AppRuntime {
     /// running, pinned, drafted and overlay-held sessions when hiding/pruning.
     pub async fn list_empty_sessions(&self) -> Result<Vec<String>, String> {
         let runtime = self.require_runtime().await?;
+        let state = self.inner.lock().await;
+        let reservation = state.goal_reservation();
         Ok(empty_session_candidates(&runtime)?
             .into_iter()
+            .filter(|(id, _)| Some(*id) != reservation)
             .map(|(id, _)| id.to_string())
             .collect())
     }
@@ -4098,6 +4161,9 @@ impl AppRuntime {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            if state.goal_reservation() == Some(id) {
+                return Err(missing());
             }
             state.check_worktree_removal()?;
             if state.transitioning || state.display_switching {
@@ -7317,6 +7383,7 @@ impl AppRuntime {
                 drop(state);
                 return self.snapshot().await;
             }
+            state.goal_review = None;
             // No active session yet: keep the selection pending; `send_prompt`
             // persists it when it creates the session on demand.
             let Some(session) = state.session.clone() else {
@@ -8995,6 +9062,7 @@ impl AppRuntime {
             foreground_shells,
             policy,
             draft_effort,
+            sessions,
         ) = {
             let state = self.snapshot_state().await;
             let runtime = match &state.runtime {
@@ -9002,6 +9070,7 @@ impl AppRuntime {
                 None => return Err(state.unavailable_error()),
             };
             let draft_effort = state.draft_effort(&runtime).map(|draft| draft.effort);
+            let sessions = workspace_sessions(&runtime, state.goal_reservation())?;
             (
                 runtime,
                 state.session.clone(),
@@ -9014,6 +9083,7 @@ impl AppRuntime {
                 displayed_foreground_shells(&state),
                 context_policy(&state),
                 draft_effort,
+                sessions,
             )
         };
         // T65: report the effective model/effort/variants of the selected agent
@@ -9046,7 +9116,6 @@ impl AppRuntime {
                 effort.as_str()
             ));
         }
-        let sessions = workspace_sessions(&runtime)?;
         let messages = match &session {
             Some(session) => runtime
                 .repository
@@ -9827,6 +9896,21 @@ impl AppRuntime {
         })
     }
 
+    /// Keep an uncommitted first review out of project counts, Home and
+    /// search. Capture the reservation and rows together, then release the
+    /// display lock before checking project directories or reading messages.
+    async fn history_rows(&self, runtime: &Runtime) -> Result<Vec<SessionRecord>, String> {
+        let state = self.inner.lock().await;
+        let mut rows = runtime
+            .repository
+            .list_sessions()
+            .map_err(|error| format!("failed to list sessions: {error}"))?;
+        if let Some(reserved) = state.goal_reservation() {
+            rows.retain(|row| row.id != reserved);
+        }
+        Ok(rows)
+    }
+
     /// Clone the active runtime or return the stored clean error.
     async fn require_runtime(&self) -> Result<Arc<Runtime>, String> {
         let state = self.inner.lock().await;
@@ -10190,7 +10274,10 @@ impl ForkLink<'_> {
 }
 
 /// Sessions recorded for the runtime's workspace, newest first.
-fn workspace_sessions(runtime: &Runtime) -> Result<Vec<SessionDto>, String> {
+fn workspace_sessions(
+    runtime: &Runtime,
+    reserved: Option<Uuid>,
+) -> Result<Vec<SessionDto>, String> {
     let sessions = runtime
         .repository
         .list_sessions_for_workspace(&runtime.workspace_key, None)
@@ -10203,6 +10290,7 @@ fn workspace_sessions(runtime: &Runtime) -> Result<Vec<SessionDto>, String> {
         .unwrap_or_default();
     Ok(sessions
         .iter()
+        .filter(|session| Some(session.id) != reserved)
         .map(|session| {
             let mut dto = SessionDto::from(session);
             dto.fork_origin = origins.get(&session.id).copied();
@@ -10313,11 +10401,8 @@ fn parse_reasoning_effort_arg(raw: Option<&str>) -> Result<Option<ReasoningEffor
 fn visible_history(
     runtime: &Runtime,
     workspace: Option<&str>,
+    mut sessions: Vec<SessionRecord>,
 ) -> Result<(Vec<ProjectDto>, Vec<SessionRecord>), String> {
-    let mut sessions = runtime
-        .repository
-        .list_sessions()
-        .map_err(|error| format!("failed to list sessions: {error}"))?;
     if let Some(path) = workspace {
         sessions.retain(|session| session.workspace_path == path);
     }
@@ -10340,8 +10425,12 @@ fn visible_history(
 
 /// Newest top-level sessions across the visible projects, capped after
 /// applying the optional project filter. Never load messages for this view.
-fn home_overview_for(runtime: &Runtime, workspace: Option<&str>) -> Result<HomeOverview, String> {
-    let (projects, mut sessions) = visible_history(runtime, workspace)?;
+fn home_overview_for(
+    runtime: &Runtime,
+    workspace: Option<&str>,
+    rows: Vec<SessionRecord>,
+) -> Result<HomeOverview, String> {
+    let (projects, mut sessions) = visible_history(runtime, workspace, rows)?;
     sessions.sort_by(|left, right| {
         right
             .updated_at
@@ -10360,16 +10449,6 @@ fn home_overview_for(runtime: &Runtime, workspace: Option<&str>) -> Result<HomeO
         sessions: recent,
         running_session_ids: Vec::new(),
     })
-}
-
-/// Group persisted sessions into recent-project entries for the active
-/// workspace (`runtime.workspace_key`), ordered deterministically.
-fn workspace_projects(runtime: &Runtime) -> Result<Vec<ProjectDto>, String> {
-    let sessions = runtime
-        .repository
-        .list_sessions()
-        .map_err(|error| format!("failed to list projects: {error}"))?;
-    Ok(projects_from_sessions(&sessions, &runtime.workspace_key))
 }
 
 /// Pure grouping/sort step behind [`AppRuntime::list_projects`].

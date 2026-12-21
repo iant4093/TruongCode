@@ -1044,3 +1044,149 @@ async fn shared_guard_caps_scan_count_and_uses_exact_encoded_bytes() {
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+fn answer_ticket(host: &mut Host, key: KeyEvent) -> Option<Uuid> {
+    let effects = host.state.handle_key(key, Instant::now());
+    match effects.as_slice() {
+        [Effect::AsideAnswer(id)] => Some(*id),
+        [] => None,
+        _ => panic!("unexpected action"),
+    }
+}
+
+async fn answer_action(host: &mut Host, key: KeyEvent, id: Uuid) -> Option<String> {
+    let mut copied = None;
+    host.answer_from_key(key, id, async |text| {
+        assert!(copied.replace(text.to_owned()).is_none());
+        Ok("Copied.")
+    })
+    .await;
+    copied
+}
+
+#[tokio::test]
+async fn side_answer_copy_is_single_use_and_retry_requires_a_new_paid_review() {
+    let provider =
+        MockAnthropic::start_scripted(vec![text_sse("A private answer"), text_sse("Second")]).await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    submit_draft(&mut host, "/btw first question").await;
+    draw(&mut host);
+    approve(&mut host).await;
+    reply(&mut host).await;
+    let copy = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+    let retry = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
+    assert!(answer_ticket(&mut host, copy).is_none());
+    let screen = draw(&mut host);
+    assert!(screen.contains("C Copy") && screen.contains("R Edit"));
+    let mut repeat = copy;
+    repeat.kind = KeyEventKind::Repeat;
+    assert!(answer_ticket(&mut host, repeat).is_none());
+    host.state.handle_paste("c\rr\n");
+    assert!(answer_ticket(&mut host, copy).is_none());
+    draw(&mut host);
+    let id = answer_ticket(&mut host, copy).unwrap();
+    assert_eq!(
+        answer_action(&mut host, copy, id).await.as_deref(),
+        Some("A private answer")
+    );
+    assert!(answer_action(&mut host, copy, id).await.is_none());
+    assert!(draw(&mut host).contains("Copied."));
+    assert!(!format!("{:?}", host.state.overlay).contains("private"));
+    let id = answer_ticket(&mut host, retry).unwrap();
+    assert!(answer_action(&mut host, retry, id).await.is_none());
+    assert!(draw(&mut host).contains("first question"));
+    host_type(&mut host, " edited").await;
+    draw(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    approve(&mut host).await;
+    assert_eq!(provider.turn_requests().len(), 1);
+    let screen = draw(&mut host);
+    assert!(screen.contains("first question edited") && screen.contains("Ctrl+Y"));
+    approve(&mut host).await;
+    reply(&mut host).await;
+    assert!(draw(&mut host).contains("Second"));
+    let calls = provider.turn_requests();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].contains("first question edited"));
+    assert!(!calls[1].contains("A private answer"));
+    assert_eq!(usage(&host).asides, 2);
+    assert_eq!(sent(&host), 0);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn side_answer_clipboard_rechecks_owner_exposure_and_credentials_after_the_last_page() {
+    let provider = MockAnthropic::start_scripted(
+        (0..5)
+            .map(|_| text_sse(&format!("{} newly-private-value", "word ".repeat(440))))
+            .collect(),
+    )
+    .await;
+    for case in ["owner", "resize", "key", "policy", "archived"] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        submit_draft(&mut host, "/btw review").await;
+        draw(&mut host);
+        approve(&mut host).await;
+        reply(&mut host).await;
+        let copy = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
+        let paint = |host: &mut Host| super::fork_picker::draw(host, 65, 15);
+        assert!(paint(&mut host).contains("read before copying"));
+        assert!(answer_ticket(&mut host, copy).is_none());
+        host_key_plain(&mut host, KeyCode::End).await;
+        assert!(paint(&mut host).contains("Home"));
+        assert!(answer_ticket(&mut host, copy).is_none());
+        host_key_plain(&mut host, KeyCode::Home).await;
+        for _ in 0..25 {
+            if paint(&mut host).contains("C Copy") {
+                break;
+            }
+            host_key_plain(&mut host, KeyCode::PageDown).await;
+        }
+        let id = answer_ticket(&mut host, copy).unwrap();
+        match case {
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "archived" => host
+                .runtime
+                .repository
+                .set_session_archived(host.session_id, true)
+                .unwrap(),
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(64, 13)).await;
+            }
+            "key" => f
+                .paths
+                .auth_store()
+                .save_api_key("anthropic", "newly-private-value")
+                .unwrap(),
+            _ => f.write_global_config("[permissions]\nsubagent=\"deny\"\n"),
+        }
+        assert!(answer_action(&mut host, copy, id).await.is_none(), "{case}");
+        if matches!(case, "policy" | "key" | "archived") {
+            assert!(!draw(&mut host).contains("newly-private-value"));
+        }
+        assert_eq!(sent(&host), 0);
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn retry_after_main_turn_can_review_the_new_reply_but_never_auto_send() {
+    let (_f, mut host, provider) = foreground().await;
+    submit_draft(&mut host, "/btw help me").await;
+    side_started(&mut host, &provider).await;
+    main_finished(&mut host, &provider).await;
+    provider.side.notify_one();
+    reply(&mut host).await;
+    assert!(draw(&mut host).contains("SIDE final answer"));
+    let key = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
+    let id = answer_ticket(&mut host, key).unwrap();
+    assert!(answer_action(&mut host, key, id).await.is_none());
+    assert!(draw(&mut host).contains("help me"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let screen = draw(&mut host);
+    assert!(screen.contains("STREAMING final answer"), "{screen}");
+    assert!(!screen.contains("SIDE final answer"));
+    assert_eq!(provider.bodies.lock().unwrap().len(), 1);
+}

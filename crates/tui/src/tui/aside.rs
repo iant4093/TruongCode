@@ -93,7 +93,7 @@ pub(super) enum Phase {
     Edit,
     Review(Arc<Review>),
     Waiting(Arc<Review>, Arc<Running>),
-    Answer(Zeroizing<String>),
+    Answer(Arc<Review>, Zeroizing<String>),
     Failed(&'static str),
 }
 
@@ -126,6 +126,7 @@ pub struct Menu {
     pub(super) error: Option<&'static str>,
     pub(super) paint: Paint,
     pub(super) pending: Option<Uuid>,
+    pub(super) answer_key: Option<KeyCode>,
 }
 
 impl fmt::Debug for Menu {
@@ -137,6 +138,7 @@ impl fmt::Debug for Menu {
 impl Menu {
     pub(super) fn invalidate(&mut self) {
         self.pending = None;
+        self.answer_key = None;
         self.paint = Paint::default();
     }
 
@@ -153,6 +155,10 @@ impl Menu {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
+        if matches!(self.phase, Phase::Answer(..)) {
+            self.invalidate();
+            return;
+        }
         if !matches!(self.phase, Phase::Edit) || self.pending.is_some() {
             return;
         }
@@ -211,6 +217,18 @@ impl Menu {
         Vec::new()
     }
 
+    pub(super) fn answer_gesture(&self, key: KeyEvent) -> bool {
+        matches!(self.phase, Phase::Answer(..))
+            && self.paint.visible
+            && key.kind == KeyEventKind::Press
+            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+            && match key.code {
+                KeyCode::Char('c' | 'C') => self.paint.complete,
+                KeyCode::Char('r' | 'R') => true,
+                _ => false,
+            }
+    }
+
     fn scroll(&mut self, code: KeyCode, step: usize) {
         let p = &mut self.paint;
         let offset = match code {
@@ -230,7 +248,7 @@ impl Menu {
     }
 
     pub(super) fn wheel(&mut self, kind: MouseEventKind) {
-        if matches!(self.phase, Phase::Review(_) | Phase::Answer(_)) {
+        if matches!(self.phase, Phase::Review(_) | Phase::Answer(..)) {
             let rows = self.paint.page.min(3);
             match kind {
                 MouseEventKind::ScrollUp => self.scroll(KeyCode::Up, rows),
@@ -366,6 +384,7 @@ impl AppState {
             error: None,
             paint: Paint::default(),
             pending: None,
+            answer_key: None,
         };
         let effects = if menu.question.is_empty() {
             Vec::new()
@@ -413,6 +432,12 @@ impl AppState {
         if matches!(menu.phase, Phase::Edit) {
             return menu.edit(key);
         }
+        if menu.answer_gesture(key) {
+            let id = Uuid::new_v4();
+            menu.pending = Some(id);
+            menu.answer_key = Some(key.code);
+            return vec![Effect::AsideAnswer(id)];
+        }
         if matches!(menu.phase, Phase::Review(_)) && press && menu.paint.visible {
             if key.modifiers.is_empty() && key.code == KeyCode::Tab {
                 menu.include = !menu.include;
@@ -427,7 +452,12 @@ impl AppState {
             }
         }
         if key.modifiers.is_empty() {
-            menu.scroll(key.code, 1);
+            let code = match key.code {
+                KeyCode::Char('k') => KeyCode::Up,
+                KeyCode::Char('j') => KeyCode::Down,
+                code => code,
+            };
+            menu.scroll(code, 1);
         }
         Vec::new()
     }

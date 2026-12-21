@@ -209,6 +209,7 @@ impl AppRuntime {
         } else {
             display
         };
+        state.goal_review = None;
         state.agent = selection.agent.clone();
         state.draft_effort = effort.map(|level| DraftEffort {
             display: Arc::downgrade(&active),

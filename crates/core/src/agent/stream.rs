@@ -193,7 +193,7 @@ impl StepAccumulator {
             self.parts.push(MessagePart::tool_call(
                 call.call_id.clone(),
                 call.name.clone(),
-                call.argument_value(),
+                call.recorded_arguments(),
             ));
             calls.push(call);
         }
@@ -359,6 +359,44 @@ mod tests {
         assert_eq!(
             accumulator.parts,
             vec![MessagePart::reasoning("", Some("sig".to_owned()))]
+        );
+    }
+
+    #[test]
+    fn handoff_history_excludes_proposals_while_dispatch_keeps_the_exact_input() {
+        let mut step = StepAccumulator::new();
+        apply(
+            &mut step,
+            StreamChunk::ToolCallStart {
+                call_id: "call".into(),
+                name: "session_control".into(),
+            },
+        );
+        for fragment in [
+            r#"{"action":"prompt","text":"priv"#,
+            r#"ate","session_id":"recipient"}"#,
+        ] {
+            apply(
+                &mut step,
+                StreamChunk::ToolCallArgsDelta {
+                    call_id: "call".into(),
+                    delta: fragment.into(),
+                },
+            );
+        }
+        let calls = step.finish_pending();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].argument_value(),
+            serde_json::json!({"action":"prompt","text":"private","session_id":"recipient"})
+        );
+        assert_eq!(
+            step.parts,
+            vec![MessagePart::tool_call(
+                "call",
+                "session_control",
+                serde_json::json!({"action":"prompt"})
+            )]
         );
     }
 

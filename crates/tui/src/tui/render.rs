@@ -165,6 +165,18 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
     } else {
         area.width - 2
     });
+    if matches!(state.overlay, Overlay::Tabs { closed: true, .. }) {
+        let visible = state.tab_switch_ready() && closed_tabs_fit(area);
+        if let Overlay::Tabs {
+            matches,
+            selected,
+            painted,
+            ..
+        } = &mut state.overlay
+        {
+            *painted = matches.get(*selected).copied().filter(|_| visible);
+        }
+    }
     if let Overlay::Settings(menu) = &mut state.overlay {
         menu.visible = state.pending_permission.is_none()
             && state.pending_question.is_none()
@@ -2029,9 +2041,15 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 add_key_hint(&mut spans, "Esc", "close", theme);
             }
         }
-        Overlay::Tabs { .. } => {
-            add_key_hint(&mut spans, "Enter", "switch", theme);
-            add_key_hint(&mut spans, "Del", "close tab", theme);
+        Overlay::Tabs { closed, .. } => {
+            if *closed {
+                add_key_hint(&mut spans, "Enter", "reopen", theme);
+                add_key_hint(&mut spans, "Ctrl+L", "open tabs", theme);
+            } else {
+                add_key_hint(&mut spans, "Enter", "switch", theme);
+                add_key_hint(&mut spans, "Del", "close tab", theme);
+                add_key_hint(&mut spans, "Ctrl+L", "closed tabs", theme);
+            }
             add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "back", theme);
         }
@@ -3730,15 +3748,22 @@ fn render_lineage(frame: &mut Frame, area: Rect, menu: &super::lineage::Picker, 
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn closed_tabs_fit(area: Rect) -> bool {
+    area.width >= 38 && area.height >= 8
+}
+
 fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let Overlay::Tabs {
         query,
         matches,
         selected,
+        closed,
+        ..
     } = &state.overlay
     else {
         return;
     };
+    let closed = *closed;
     let unread_count = state.tabs.open.iter().filter(|t| t.unread).count();
     let rect = centered_rect(
         area,
@@ -3748,16 +3773,24 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
             .min(matches.len().clamp(1, 12) as u16 + 4),
     );
     let block = modal_block(
-        format!(
-            "Open tabs · {} · {unread_count} unread",
-            state.tabs.open.len()
-        ),
+        if closed {
+            format!("Recently closed tabs · {}", state.tabs.closed().count())
+        } else {
+            format!(
+                "Open tabs · {} · {unread_count} unread",
+                state.tabs.open.len()
+            )
+        },
         theme.accent,
         theme,
     );
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
+    if closed && !closed_tabs_fit(area) {
+        frame.render_widget(Paragraph::new("Resize to reopen a tab"), inner);
+        return;
+    }
     let width = usize::from(inner.width);
     let query = if query.is_empty() {
         "Type to filter".to_owned()
@@ -3771,13 +3804,17 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     let rows = usize::from(inner.height.saturating_sub(2)).max(1);
     let start = visible_window(*selected, matches.len(), rows);
     if matches.is_empty() {
-        lines.push(Line::styled("No matching tabs", theme.muted_style()));
+        let empty = if closed && state.tabs.recently_closed().is_none() {
+            "No recently closed tabs."
+        } else {
+            "No matching tabs"
+        };
+        lines.push(Line::styled(empty, theme.muted_style()));
     }
     for (position, &id) in matches.iter().enumerate().skip(start).take(rows) {
         let Some((index, tab)) = state
             .tabs
-            .open
-            .iter()
+            .entries(closed)
             .enumerate()
             .find(|(_, tab)| tab.id == id)
         else {
@@ -3809,15 +3846,22 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         } else {
             (" ", Style::new().fg(theme.text))
         };
-        let row = format!(
-            "{marker} {:>2} {current}{unread}{draft}{worker}  {}",
-            index + 1,
-            tab.title
-        );
+        let row = if closed {
+            let short = &id.to_string()[..8];
+            format!("{marker} {short}{draft}{worker}  {}", tab.title)
+        } else {
+            format!(
+                "{marker} {:>2} {current}{unread}{draft}{worker}  {}",
+                index + 1,
+                tab.title
+            )
+        };
         lines.push(Line::styled(truncate_display(&row, width), style));
     }
-    let hint = if state.tabs.recently_closed().is_some() {
-        "Ctrl+R reopens the last closed tab"
+    let hint = if closed {
+        "Enter reopens · Ctrl+L open tabs"
+    } else if state.tabs.recently_closed().is_some() {
+        "Ctrl+L closed tabs · Ctrl+R reopen last"
     } else {
         "Closing a tab keeps the chat and unsent input"
     };

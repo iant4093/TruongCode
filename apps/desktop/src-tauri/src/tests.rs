@@ -4403,6 +4403,18 @@ async fn browser_ipc_validates_policy_bounds_and_clean_errors_before_a_page_exis
 
     // Focus without a page is a harmless no-op.
     invoke_ipc(&webview, "browser_focus", json!({})).expect("focus no-op");
+    invoke_ipc(
+        &webview,
+        "browser_focus",
+        json!({"page":{"tab_id":"closed", "url":"https://example.invalid/", "navigation":2}}),
+    )
+    .expect("stale focus no-op");
+    assert!(invoke_ipc(
+        &webview,
+        "browser_focus",
+        json!({"page":{"tab_id":"closed", "url":"https://example.invalid/"}}),
+    )
+    .is_err());
 
     // External open uses the same hardened URL policy (no shell/JS/file).
     for blocked in ["javascript:alert(1)", "file:///etc/passwd", "about:blank"] {

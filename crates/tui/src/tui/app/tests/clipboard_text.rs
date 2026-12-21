@@ -1,0 +1,288 @@
+use super::*;
+use crate::tui::state::CopyTarget;
+use crossterm::event::KeyEventKind;
+use opencode_core::permission::{PermissionAction, PermissionRequest};
+
+fn enter() -> KeyEvent {
+    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+}
+fn effect(host: &mut Host, key: KeyEvent) -> Option<CopyTarget> {
+    let effects = host.state.handle_key(key, Instant::now());
+    match effects.as_slice() {
+        [Effect::Copy(target)] => Some(*target),
+        [] => None,
+        _ => panic!("unexpected effect"),
+    }
+}
+
+async fn deliver(host: &mut Host, key: KeyEvent, target: CopyTarget) -> Option<String> {
+    let mut text = None;
+    host.copy_from_key(key, target, async |payload| {
+        assert!(text.replace(payload.to_owned()).is_none());
+        Ok("Copied.")
+    })
+    .await;
+    text
+}
+
+async fn copy(host: &mut Host, draft: &str) -> Option<String> {
+    host_type(host, draft).await;
+    let key = enter();
+    let target = effect(host, key)?;
+    deliver(host, key, target).await
+}
+
+fn reply(message_id: Uuid, text: &str) -> TranscriptEntry {
+    TranscriptEntry::Assistant {
+        message_id,
+        text: text.into(),
+    }
+}
+
+#[tokio::test]
+async fn copy_requires_a_single_live_physical_gesture_and_filters_generated_rows() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let id = Uuid::new_v4();
+    host.state.transcript.extend([
+        TranscriptEntry::User {
+            text: "Visible prompt".into(),
+        },
+        TranscriptEntry::User {
+            text: "[PDF: private-document]".into(),
+        },
+        TranscriptEntry::User {
+            text: "[image: private-image]".into(),
+        },
+        TranscriptEntry::User {
+            text: "<background-result>private result</background-result>".into(),
+        },
+        TranscriptEntry::Reasoning {
+            message_id: id,
+            text: "hidden chain".into(),
+        },
+        reply(id, "First reply"),
+        reply(Uuid::new_v4(), "Last reply"),
+    ]);
+    host.state.push_notice(NoticeKind::Info, "private command");
+    assert_eq!(
+        copy(&mut host, "/copy").await.as_deref(),
+        Some("Last reply")
+    );
+    assert!(host.state.composer.is_empty());
+    assert!(deliver(&mut host, enter(), CopyTarget::Reply)
+        .await
+        .is_none());
+    assert_eq!(
+        copy(&mut host, "/copy id").await,
+        Some(host.session_id.to_string())
+    );
+    assert_eq!(
+        copy(&mut host, "/copy chat").await.as_deref(),
+        Some(
+            "## You\n\nVisible prompt\n\n## Assistant\n\nFirst reply\n\n## Assistant\n\nLast reply"
+        )
+    );
+    host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+    host_type(&mut host, "copy").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "/copy");
+    assert_eq!(copy(&mut host, "").await.as_deref(), Some("Last reply"));
+    assert!(host.state.composer.history().is_empty());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn no_clipboard_dispatch_from_synthetic_commands_paste_history_queue_or_repeats() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_command("CoPy", "---\ndescription: older shortcut\n---\npaid prompt");
+    f.write_command("forward", "---\ndescription: forward\n---\n/copy id");
+    let mut host = test_host(&f).await;
+    host.state.transcript.push(reply(Uuid::new_v4(), "private"));
+    assert_eq!(
+        host.state
+            .commands
+            .iter()
+            .filter(|c| c.name.eq_ignore_ascii_case("copy"))
+            .count(),
+        1
+    );
+    host.submit_initial("/copy id").await;
+    assert!(host.state.composer.is_empty());
+    host.submit_initial("/forward now").await;
+    assert!(host.active_job.is_none());
+    host.state.composer.clear();
+    host.state.close_overlay();
+    for case in [
+        "pasted",
+        "history",
+        "queue",
+        "stale",
+        "changed",
+        "repeat",
+        "owner",
+        "hidden",
+        "project",
+        "pending",
+        "target",
+        "archived",
+        "permission",
+    ] {
+        host.state.composer.clear();
+        host.state.close_overlay();
+        let line = "/copy id";
+        match case {
+            "pasted" => host.state.handle_paste(line),
+            "history" => {
+                host.state.composer.record_prompt(line);
+                assert!(host.state.composer.history_prev());
+            }
+            "queue" => {
+                host.state.followups.begin(host.session_id, 2, false);
+                host.state.composer.set_text(line);
+                host.state.queue_draft(host.session_id, 2);
+                assert!(host.state.queued().is_none());
+                host.state.followups.pause();
+            }
+            _ => host_type(&mut host, line).await,
+        }
+        let target = effect(&mut host, enter()).unwrap();
+        let mut key = enter();
+        match case {
+            "stale" => host.state.composer.set_text(line),
+            "changed" => host.state.transcript_epoch += 1,
+            "repeat" => key.kind = KeyEventKind::Repeat,
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "hidden" => host.active_job = Some(28),
+            "project" => host.state.workspace_root = f.workspace.join("elsewhere"),
+            "pending" => host.state.cancelling = true,
+            "archived" => host
+                .runtime
+                .repository
+                .set_session_archived(host.session_id, true)
+                .unwrap(),
+            "permission" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: host.session_id,
+                action: PermissionAction::Read,
+                target: "file".into(),
+                description: None,
+            }),
+            _ => {}
+        }
+        let request = if case == "target" {
+            CopyTarget::Chat
+        } else {
+            target
+        };
+        assert!(deliver(&mut host, key, request).await.is_none(), "{case}");
+        assert_eq!(host.state.composer.text(), line, "{case}");
+        host.state.workspace_root = host.runtime.workspace_root.clone();
+        host.state.session_id = Some(host.session_id);
+        host.active_job = None;
+        host.state.cancelling = false;
+        if case == "archived" {
+            host.runtime
+                .repository
+                .set_session_archived(host.session_id, false)
+                .unwrap();
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+fn continued(host: &mut Host, first: &str, last: &str) {
+    let state = &mut host.state;
+    let final_id = Uuid::new_v4();
+    state.begin_mini_turn(73, &host.runner);
+    state.transcript.extend([
+        reply(Uuid::new_v4(), "tool chatter"),
+        reply(Uuid::new_v4(), first),
+        reply(final_id, last),
+    ]);
+    state.finish_mini_turn(
+        73,
+        Some(&TurnOutcome {
+            session_id: host.session_id,
+            reason: TurnStopReason::Completed,
+            steps: 3,
+            final_message_id: Some(final_id),
+            final_text: Some(format!("{first}{last}")),
+        }),
+    );
+}
+
+#[tokio::test]
+async fn copy_joins_only_verified_continuations_and_omits_quiet_tool_chatter() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini.then_some(0);
+        host.state.mini_quiet = mini;
+        continued(&mut host, "code α", "β\nnext");
+        assert_eq!(
+            copy(&mut host, "/copy").await.as_deref(),
+            Some("code αβ\nnext")
+        );
+        let chat = copy(&mut host, "/copy chat").await.unwrap();
+        assert!(chat.contains("## Assistant\n\ncode αβ\nnext"));
+        assert_eq!(chat.contains("tool chatter"), !mini);
+        host.state
+            .transcript
+            .push(reply(Uuid::new_v4(), "another answer"));
+        assert_eq!(
+            copy(&mut host, "/copy").await.as_deref(),
+            Some("another answer")
+        );
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn configured_credentials_split_across_roles_or_fragments_and_unsafe_controls_are_not_copied()
+{
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    continued(&mut host, "tui-test", "-key");
+    for command in ["/copy", "/copy chat"] {
+        assert!(copy(&mut host, command).await.is_none());
+        assert_eq!(host.state.composer.text(), command);
+        host.state.composer.clear();
+    }
+    host.state.transcript = vec![
+        TranscriptEntry::User {
+            text: "tui-test".into(),
+        },
+        reply(Uuid::new_v4(), "-key"),
+    ];
+    assert!(copy(&mut host, "/copy chat").await.is_none());
+    host.state.composer.clear();
+    host.state
+        .transcript
+        .push(reply(Uuid::new_v4(), "safe\u{202e}bad"));
+    assert!(copy(&mut host, "/copy").await.is_none());
+    host.state.composer.clear();
+    host.state
+        .transcript
+        .push(reply(Uuid::new_v4(), "unsafe before trimming\u{b}"));
+    assert!(copy(&mut host, "/copy").await.is_none());
+    host.state.composer.clear();
+    host.state
+        .transcript
+        .push(reply(Uuid::new_v4(), "rotated-api-token"));
+    host_type(&mut host, "/copy").await;
+    let target = effect(&mut host, enter()).unwrap();
+    f.paths
+        .auth_store()
+        .save_api_key("anthropic", "rotated-api-token")
+        .unwrap();
+    assert!(deliver(&mut host, enter(), target).await.is_none());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

@@ -30657,7 +30657,18 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   .goal-indicator .muted,
   .composer-meta:has(.goal-indicator) .composer-hint { display: none; }
 }
+.goal-dialog .goal-detail {
+  max-height: min(160px, 18vh);
+  overflow: auto;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.goal-dialog .goal-detail:focus-visible {
+  outline: 1px solid var(--info-text);
+  outline-offset: -1px;
+}
 .goal-dialog .goal-actions {
+  scroll-margin-block: 6px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;

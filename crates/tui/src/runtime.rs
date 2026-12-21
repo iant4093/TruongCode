@@ -119,6 +119,8 @@ pub use cd::ReviewedDirectory;
 mod child_models;
 mod decisions;
 mod history;
+pub(crate) mod model_choice;
+pub use model_choice::NewChatModel;
 mod outputs;
 pub mod user_shell;
 mod workspace_read;

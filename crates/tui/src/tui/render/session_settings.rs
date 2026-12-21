@@ -33,9 +33,9 @@ pub(super) fn draw(frame: &mut Frame, menu: &Review) -> bool {
     lines.push(Line::default());
     for detail in [
         "Applies to all projects in the full terminal. Desktop consent stays separate.",
-        "The built-in Build agent can propose creating or renaming chats.",
-        "Every action needs one-time approval. Sending a prompt to another open chat can start a paid turn, incur model costs or steer a running turn.",
-        "Approving an interruption can stop a turn, its workers and its running commands.",
+        "Build can create, rename or move chats and list, create or remove managed worktrees.",
+        "Every action needs one-time approval. Forwarding can steer a turn or start a paid turn now or after the current turn. This can incur model costs.",
+        "Interrupting can stop a turn, its workers and its running commands.",
         "Use /reload after saving to apply the change.",
     ] {
         lines.extend(render_text_block(detail, columns, text, &[]));

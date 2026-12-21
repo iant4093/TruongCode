@@ -64,14 +64,32 @@ impl ParsedCall {
         }
     }
 
-    /// The argument value stored in the assistant [`crate::MessagePart::ToolCall`]
-    /// and shown in `ToolCallStarted`: the parsed JSON, or [`Value::Null`] when
-    /// the raw arguments were malformed.
+    /// Full parsed arguments for tool dispatch. Never dispatch the recorded
+    /// projection in place of the original request.
     pub(crate) fn argument_value(&self) -> Value {
         match &self.arguments {
             CallArguments::Parsed(value) => value.clone(),
             CallArguments::Invalid { .. } => Value::Null,
         }
+    }
+
+    /// Assistant history and tool-start events precede validation. Keep
+    /// proposed chat content, names, IDs and paths in the one-use review,
+    /// even when a proposal is rejected, malformed or interrupted.
+    pub(crate) fn recorded_arguments(&self) -> Value {
+        if self.name != "session_control" {
+            return self.argument_value();
+        }
+        if let CallArguments::Parsed(args) = &self.arguments {
+            if let Some(
+                action @ ("create" | "rename" | "prompt" | "interrupt" | "move" | "worktree_list"
+                | "worktree_create" | "worktree_remove"),
+            ) = args.get("action").and_then(Value::as_str)
+            {
+                return serde_json::json!({"action":action});
+            }
+        }
+        serde_json::json!({})
     }
 
     /// The `serde_json` error when the argument string was malformed.
@@ -94,6 +112,23 @@ mod tests {
             name: "read".to_owned(),
             raw_arguments: raw.to_owned(),
         }
+    }
+
+    #[test]
+    fn only_known_handoff_operations_reach_the_recorded_projection() {
+        for raw in [
+            r#"{"action":"private","text":"private"}"#,
+            r#"{"title":"private"}"#,
+            r#"{"action":"create","title":"private""#,
+        ] {
+            let call = ParsedCall::from_pending(&PendingCall {
+                name: "session_control".into(),
+                ..pending(raw)
+            });
+            assert_eq!(call.recorded_arguments(), json!({}));
+        }
+        let regular = ParsedCall::from_pending(&pending(r#"{"path":"ordinary.txt"}"#));
+        assert_eq!(regular.recorded_arguments(), json!({"path":"ordinary.txt"}));
     }
 
     #[test]

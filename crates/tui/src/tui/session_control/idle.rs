@@ -5,6 +5,7 @@ use super::{
     primary, safe_text, stale, Action, Dispatch, Host, Reply, Review, SessionRecord, ToolContext,
     ToolError, ToolOutput, PRIVATE, TITLE_LIMIT,
 };
+use crate::runtime::aside::{settings_current, Guard};
 use crate::tui::{
     app::{workspace_host::directory_id, TurnSource},
     editor::ProtectedValues,
@@ -15,12 +16,22 @@ use opencode_core::{
     ReasoningEffort,
 };
 use serde_json::json;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use uuid::Uuid;
+
+struct Foreground(Weak<()>);
+
+impl PartialEq for Foreground {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
 
 #[derive(PartialEq)]
 pub(super) struct Start {
-    stamp: Uuid,
+    pub(super) stamp: Uuid,
+    foreground: Foreground,
+    credentials: Guard,
     origin_created_at: i64,
     directory: DirectoryId,
     generation: u64,
@@ -34,14 +45,16 @@ pub(super) fn review(
     id: Uuid,
     text: &str,
     protected: &ProtectedValues,
+    after_turn: bool,
 ) -> Result<Review, ToolError> {
     let runtime = &host.runtime;
     let row = primary(runtime, id)?;
+    let waiting = after_turn && host.live_tabs.contains_key(&id);
     if id == source.id
         || runtime.permission_engine.mode() != PermissionMode::Interactive
-        || !host.idle_tab_target(&row)
+        || !settings_current(&runtime.loaded)
+        || !waiting && (!host.idle_tab_target(&row) || host.state.tabs.running.contains_key(&id))
         || !host.state.tabs.find(id).is_some_and(|t| t.owns(&row))
-        || host.state.tabs.running.contains_key(&id)
         || host.state.followups.waiting(id)
         || runtime.model.retirement_notice().is_some()
     {
@@ -57,7 +70,12 @@ pub(super) fn review(
     let path =
         crate::runtime::cd::current(repo, id, &runtime.workspace_root, &runtime.workspace_root)?;
     let directory = normalize_path(&path);
-    let next = host.new_tab_runtime(row.mode).map_err(|_| stale())?;
+    let next = if waiting {
+        host.replacement_tab_runtime(row.mode)
+    } else {
+        host.new_tab_runtime(row.mode)
+    }
+    .map_err(|_| stale())?;
     let model = &next.model;
     let effort = next.chat_effort(Some(&row), "build", model);
     let payload = message(source.id, text);
@@ -75,8 +93,13 @@ pub(super) fn review(
         return Err(ToolError::InvalidInput(PRIVATE.into()));
     }
     let label = effort.map_or_else(|| "provider default".into(), |e| format!("{e:?}"));
+    let (recipient, delay) = if after_turn {
+        ("running", "Wait up to 90 seconds for this turn to finish successfully. Switching tabs, a pending question or a new permission request cancels delivery.\n")
+    } else {
+        ("idle", "")
+    };
     let description = format!(
-        "Workspace: {}\nFrom chat {}\nTo idle chat {} {}\nModel: {} / {} ({:?}, effort: {label})\nWorking directory: {}\nStart a new paid turn in that tab? It can use its existing history and permitted tools. Any draft stays unsent.\nForward this text?\n{}",
+        "Workspace: {}\nFrom chat {}\nTo {recipient} chat {} {}\nModel: {} / {} ({:?}, effort: {label})\nWorking directory: {}\n{delay}Start a new paid turn in that tab? It can use its existing history and permitted tools. Any draft stays unsent.\nForward this text?\n{}",
         json!(runtime.workspace_key),
         source.id, id, json!(row.title),
         json!(model.provider), json!(model.id), row.mode,
@@ -94,12 +117,15 @@ pub(super) fn review(
         action: Action::Prompt {
             session_id: id,
             text: text.to_owned(),
+            queue: after_turn,
         },
         resource: format!("session://start/{id}"),
         target: Some(row),
         description,
         dispatch: Dispatch::Idle(Start {
             stamp,
+            foreground: Foreground(Arc::downgrade(&host.checkout_owner)),
+            credentials: Guard::new(runtime, &host.secret_store).map_err(|_| stale())?,
             origin_created_at: source.created_at,
             directory: directory_id(&path).map_err(|_| stale())?,
             generation: runtime.mcp.tool_generation(),
@@ -143,6 +169,7 @@ impl Start {
             Action::Prompt {
                 session_id: id,
                 text,
+                ..
             },
             Some(row),
         ) = (action, target)
@@ -183,15 +210,15 @@ impl Start {
             };
             // Another process can disable handoffs, archive the origin
             // or rotate a secret while a long transcript is loading.
-            let config = super::load_config(&loaded.paths).map_err(|_| failed())?;
-            let secrets = secret_store.redaction_values(&root).map_err(|_| failed())?;
-            let protected =
-                crate::tui::editor::protected_values(&loaded, secrets).map_err(|_| failed())?;
+            let credentials =
+                Guard::snapshot(&loaded, &root, &secret_store).map_err(|_| failed())?;
             let path =
                 crate::runtime::cd::current(&repo, id, &root, &root).map_err(|_| failed())?;
-            if !config.terminal_session_control
-                || config.permissions!=loaded.config.permissions
-                || protected.contains(text)
+            if !loaded.config.terminal_session_control
+                || !settings_current(&loaded)
+                || credentials != self.credentials
+                || !credentials.safe(text)
+                || self.foreground.0.strong_count() == 0
                 || !repo.unarchived_session_owners(&[source_id],false).is_ok_and(|owners| {
                     matches!(owners.as_slice(), [(owner,path,created)] if *owner==source_id && path==&row.workspace_path && *created==self.origin_created_at)
                 })

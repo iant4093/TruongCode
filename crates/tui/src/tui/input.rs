@@ -129,9 +129,10 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab · keep turns running"),
     ("Ctrl+X [ / ]", "Previous / next tab"),
     ("Alt+Shift+↑ / ↓", "Previous / next unread tab"),
-    ("Ctrl+X D / U", "Close / reopen tab"),
+    ("Ctrl+X D / U", "Close / reopen tab · /tabs closed to search"),
     ("Ctrl+X ↓ / ↑", "First worker / parent chat"),
     ("Ctrl+X ← / →", "Previous / next sibling worker"),
+    ("Ctrl+X { / }", "Tab history · /tabs back or /tabs forward"),
     ("Ctrl+W / Alt+Backspace", "Delete previous word"),
     ("Ctrl+L / Ctrl+R", "Open the session manager · Ctrl+F pins or unpins a chat"),
     ("Ctrl+U", "Undo the latest snapshot for this session"),
@@ -167,6 +168,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X Y or /paste-image", "Stage one local clipboard image · /detach to remove"),
     ("Ctrl+X X or /export", "Save visible prompts and replies · Ctrl+Y confirms"),
     ("Ctrl+X B or /fork", "Branch before a prompt · /fork N copies through N"),
+    ("/copy", "Copy the last reply · /copy id or /copy chat"),
     ("/goal", "Review an objective · /goal pause, resume or clear"),
     ("/lineage", "Open a fork’s source or a direct copy"),
     ("Ctrl+X L or /problems", "Filter live diagnostics · Tab by severity"),
@@ -734,6 +736,12 @@ impl AppState {
         }
 
         if key.code == KeyCode::Enter && !alt && !shift {
+            if super::clipboard::command(&self.composer.text()) {
+                if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+                    return Vec::new();
+                }
+                return self.copy_request();
+            }
             if super::goal::command(&self.composer.text()) {
                 if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
                     return Vec::new();
@@ -835,7 +843,7 @@ impl AppState {
         if key.code == KeyCode::Enter {
             if shift || alt {
                 self.composer.insert_char('\n');
-                self.note_goal_edit(key.kind);
+                self.note_direct_edit(key.kind);
                 self.refresh_completion_overlay();
                 return Vec::new();
             }
@@ -927,17 +935,17 @@ impl AppState {
                     }
                 }
                 self.composer.insert_char(ch);
-                self.note_goal_edit(key.kind);
+                self.note_direct_edit(key.kind);
                 self.refresh_completion_overlay();
             }
             KeyCode::Backspace => {
                 self.composer.backspace();
-                self.note_goal_edit(key.kind);
+                self.note_direct_edit(key.kind);
                 self.refresh_completion_overlay();
             }
             KeyCode::Delete => {
                 self.composer.delete();
-                self.note_goal_edit(key.kind);
+                self.note_direct_edit(key.kind);
                 self.refresh_completion_overlay();
             }
             KeyCode::Left => {
@@ -985,7 +993,12 @@ impl AppState {
         Vec::new()
     }
 
-    fn note_goal_edit(&mut self, kind: KeyEventKind) {
+    fn note_direct_edit(&mut self, kind: KeyEventKind) {
+        self.composer.copy_intent = if kind == KeyEventKind::Press {
+            super::clipboard::Intent::current(self)
+        } else {
+            None
+        };
         self.composer.typed_goal = if kind == KeyEventKind::Press {
             super::goal::Typed::capture(&self.composer)
         } else {
@@ -1004,6 +1017,18 @@ impl AppState {
             }),
             KeyCode::Char('u' | 'U') if leader => Some(TabAction::Reopen),
             KeyCode::Char('d' | 'D') if leader => self.session_id.map(TabAction::Close),
+            // Only enhanced keyboard protocols distinguish Ctrl+I from Tab.
+            // Ordinary Tab remains the completion key.
+            KeyCode::Char('i' | 'I')
+                if key.modifiers == KeyModifiers::CONTROL && key.kind == KeyEventKind::Press =>
+            {
+                Some(TabAction::History { forward: true })
+            }
+            KeyCode::Char('{' | '}') if leader && key.kind == KeyEventKind::Press => {
+                Some(TabAction::History {
+                    forward: key.code == KeyCode::Char('}'),
+                })
+            }
             KeyCode::Char('[' | ']') if leader => Some(TabAction::Cycle {
                 reverse: key.code == KeyCode::Char('['),
                 unread: false,
@@ -1031,7 +1056,8 @@ impl AppState {
     // Shared by ordinary Enter and a confirmed Fast turn. Capture history
     // and file markers only after the host has accepted the paid request.
     pub(super) fn take_direct_prompt(&mut self) -> Option<String> {
-        if super::goal::command(&self.composer.text())
+        if super::clipboard::command(&self.composer.text())
+            || super::goal::command(&self.composer.text())
             || super::mcp_prompt::command(&self.composer.text()).is_some()
             || super::credentials::reserved(&self.composer.text())
             || self.composer.rejected_setup
@@ -1716,7 +1742,10 @@ impl AppState {
                 query,
                 selected,
                 matches,
+                closed,
+                ..
             } if !alt => {
+                let closed = *closed;
                 let focus = matches.get(*selected).copied();
                 let press = key.kind == KeyEventKind::Press;
                 match key.code {
@@ -1727,25 +1756,40 @@ impl AppState {
                     KeyCode::Up if !ctrl => self.move_overlay_selection(-1),
                     KeyCode::Down if !ctrl => self.move_overlay_selection(1),
                     KeyCode::Enter if !ctrl && press => return self.accept_overlay_selection(),
-                    KeyCode::Delete if !ctrl && press => {
+                    KeyCode::Delete if !ctrl && press && !closed => {
                         if let Some(id) = focus {
                             return self.tab_request(TabAction::Close(id), false);
                         }
                     }
                     KeyCode::F(5) if press => {
-                        return self.tab_request(
-                            TabAction::Browse {
-                                query: query.clone(),
-                                focus,
-                            },
-                            false,
-                        )
+                        let query = query.clone();
+                        let action = if closed {
+                            TabAction::Closed { query, focus }
+                        } else {
+                            TabAction::Browse { query, focus }
+                        };
+                        return self.tab_request(action, false);
                     }
-                    KeyCode::Char('r' | 'R') if ctrl && press => {
+                    KeyCode::Char('l' | 'L') if ctrl && press => {
+                        let query = String::new();
+                        let action = if closed {
+                            TabAction::Browse {
+                                query,
+                                focus: self.session_id,
+                            }
+                        } else {
+                            TabAction::Closed { query, focus: None }
+                        };
+                        return self.tab_request(action, false);
+                    }
+                    KeyCode::Char('r' | 'R') if ctrl && press && !closed => {
                         return self.tab_request(TabAction::Reopen, false);
                     }
                     KeyCode::Char('t' | 'T')
-                        if ctrl && key.modifiers.contains(KeyModifiers::SHIFT) && press =>
+                        if ctrl
+                            && key.modifiers.contains(KeyModifiers::SHIFT)
+                            && press
+                            && !closed =>
                     {
                         return self.tab_request(TabAction::Reopen, false);
                     }

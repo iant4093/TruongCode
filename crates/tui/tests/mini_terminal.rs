@@ -1332,15 +1332,24 @@ async fn mini_pty_side_question_and_answer_never_enter_native_scrollback() {
     term.send(b"\x19");
     term.wait("All done");
     assert!(!String::from_utf8_lossy(&term.bytes[review..term.mark]).contains(LEAVE));
+    term.send(b"r");
+    term.wait("PRIVATE_SIDE_QUESTION");
+    term.send(b" SECOND_TRY\r");
+    term.wait("Review side question");
+    term.wait("Ctrl+Y");
+    assert_eq!(server.request_count(), 1);
+    assert!(!String::from_utf8_lossy(&term.bytes[review..term.mark]).contains(LEAVE));
     term.send(b"\x1b");
     term.wait("Scrollback on");
     let public = term.quit();
     assert_eq!(server.request_count(), 1);
     let body = server.recorded_requests()[0].json().to_string();
     assert!(body.contains("PRIVATE_SIDE_QUESTION"));
+    assert!(!body.contains("SECOND_TRY"));
     assert!(!body.contains("private_question"));
     for private in [
         "PRIVATE_SIDE_QUESTION",
+        "SECOND_TRY",
         "Review side question",
         "All done",
         "Side answer",

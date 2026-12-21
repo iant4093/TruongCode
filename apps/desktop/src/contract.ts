@@ -1414,6 +1414,13 @@ export interface AsideTarget {
   mode: AgentMode;
 }
 
+export interface GoalDraftTarget extends Omit<AsideTarget, 'chat' | 'created_at'> {
+  chat: EffortTarget & { session_id: null };
+  effort: ReasoningVariantId;
+}
+
+export type GoalTarget = AsideTarget | GoalDraftTarget;
+
 export interface GoalStatus {
   revision: string;
   objective: string;
@@ -1438,6 +1445,8 @@ export type GoalAction =
 
 export interface GoalPreview {
   session_id: string;
+  /** Present only when this review reserved the first turn of a draft. */
+  created_at?: number;
   review_id: string;
   action: 'start' | 'replace' | 'resume' | 'clear';
   objective: string;
@@ -1454,9 +1463,9 @@ export interface GoalContext {
   attachment_count: 0;
 }
 
-interface GoalRequest {
+interface GoalRequest<T extends GoalTarget> {
   request_id: string;
-  target: AsideTarget;
+  target: T;
   context: GoalContext;
 }
 
@@ -1464,12 +1473,14 @@ export function readGoal(target: AsideTarget) {
   return invoke<GoalView>('read_goal', { target });
 }
 
-export function prepareGoal(request: GoalRequest & { expected_revision: string | null; action: GoalAction }) {
+export function prepareGoal(request: GoalRequest<GoalTarget> & { expected_revision: string | null; action: GoalAction }) {
   return invoke<GoalPreview>('prepare_goal', { request });
 }
 
-export function approveGoal(approval: GoalRequest & { review_id: string }) {
-  return invoke<{ session_id: string; cleared: boolean }>('approve_goal', { approval });
+export type GoalApproval = GoalRequest<AsideTarget> & { review_id: string };
+
+export function approveGoal(approval: GoalApproval) {
+  return invoke<SendPromptResult & { cleared: boolean }>('approve_goal', { approval });
 }
 
 export function cancelGoalReview(requestId: string) {
@@ -4259,8 +4270,8 @@ export function browserStop(): Promise<BrowserState> {
 /** Give the active tab's native page keyboard focus (user-driven toolbar/URL-bar
  * navigation or tab switch only; agent tools never call this, so they cannot
  * steal composer focus). */
-export function focusBrowser(): Promise<void> {
-  return invoke<void>('browser_focus');
+export function focusBrowser(page: BrowserSelectionPage): Promise<void> {
+  return invoke<void>('browser_focus', { page });
 }
 
 /** Open a new browser tab (blank when `url` is omitted) and make it active. */

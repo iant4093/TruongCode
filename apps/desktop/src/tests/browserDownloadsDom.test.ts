@@ -18,8 +18,14 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BrowserDownloads, type BrowserDownloadsProps } from '../components/BrowserDownloads';
 import { BrowserPanel } from '../components/BrowserPanel';
+import { ContextMenuHost, getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
+import * as clipboard from '../lib/clipboard';
 import {
   clearBrowserDownloads,
+  closeBrowserTab,
+  focusBrowser,
+  focusBrowserTab,
+  navigateBrowser,
   getBrowserState,
   clearBrowserSelection,
   listenBrowserDownload,
@@ -1304,4 +1310,188 @@ it('does not show an unrelated page error when an old tab operation fails', asyn
   act(() => lastStateHandler?.({ ...stateFor(TAB_TWO, 'https://new.example/', 'New'), navigation: 1, sequence: 3 }));
   await act(async () => reject(new Error('Old tab failure')));
   expect(container.textContent).not.toContain('Old tab failure');
+});
+
+describe('browser address and focus', () => {
+  const initial = { ...STATE_ONE, sequence: 10, navigation: 7 };
+  const second = { ...stateFor(TAB_TWO, 'https://example.org/second', 'Second'), sequence: 11, navigation: 8 };
+  const two = { ...initial, tabs: [...initial.tabs, { ...second.tabs[0], active: false }] };
+  const field = () => q('[data-browser-url]') as HTMLInputElement;
+  const go = () => q('[data-browser-go]') as HTMLButtonElement;
+  const menu = () => document.querySelector<HTMLElement>('[data-context-menu]');
+  const draft = 'https://example.org/another-draft';
+  let host: Root;
+  let mount: HTMLDivElement;
+
+  beforeEach(() => {
+    vi.mocked(focusBrowser).mockResolvedValue(undefined);
+    vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true);
+    mount = document.createElement('div');
+    document.body.append(mount);
+    host = createRoot(mount);
+    act(() => host.render(createElement(ContextMenuHost)));
+  });
+
+  afterEach(() => {
+    act(() => { hideContextMenu(); host.unmount(); });
+    mount.remove();
+    vi.restoreAllMocks();
+  });
+
+  function edit() {
+    act(() => {
+      const input = field();
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, draft);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.setSelectionRange(8, 15);
+    });
+  }
+
+  function context() {
+    act(() => {
+      field().dispatchEvent(new MouseEvent('contextmenu', {
+        bubbles: true, cancelable: true, button: 2, clientX: 25, clientY: 100,
+      }));
+    });
+  }
+
+  it('submits the edited URL through Go on pointer and keyboard and binds page focus to the reply', async () => {
+    await renderPanel(initial);
+    edit();
+    const down = new MouseEvent('mousedown', { button: 0, cancelable: true, bubbles: true });
+    act(() => { go().dispatchEvent(down); });
+    expect(down.defaultPrevented).toBe(true);
+    act(() => go().focus());
+    expect(field().value).toBe(draft);
+    vi.mocked(navigateBrowser).mockResolvedValueOnce({ ...initial, url: draft, loading: true, sequence: 11, navigation: 8 });
+    click(go());
+    await settle();
+    expect(navigateBrowser).toHaveBeenCalledExactlyOnceWith(draft);
+    expect(focusBrowser).toHaveBeenCalledExactlyOnceWith({ tab_id: TAB_ONE, navigation: 8, url: draft });
+  });
+
+  it('preserves the draft and selection through edit-menu blur and native horizontal scroll', async () => {
+    await renderPanel(initial);
+    edit();
+    context();
+    expect(menu()?.dataset.contextMenu).toBe('context-menu-edit');
+    expect(field().value).toBe(draft);
+    act(() => { field().dispatchEvent(new Event('scroll')); });
+    expect(menu()?.contains(document.activeElement)).toBe(true);
+    click(menu()!.querySelector('[data-menu-item="copy"]')!);
+    await settle();
+    expect(clipboard.copyToClipboard).toHaveBeenCalledExactlyOnceWith('example');
+    expect(field().value).toBe(draft);
+    expect(document.activeElement).toBe(field());
+    expect([field().selectionStart, field().selectionEnd]).toEqual([8, 15]);
+    press(field(), 'Escape');
+    expect(field().value).toBe(initial.url);
+    expect(navigateBrowser).not.toHaveBeenCalled();
+  });
+
+  it('cuts the draft even when the clipboard fallback briefly focuses a temporary textarea', async () => {
+    await renderPanel(initial);
+    edit();
+    context();
+    vi.mocked(clipboard.copyToClipboard).mockImplementationOnce(async () => {
+      const temporary = document.createElement('textarea');
+      document.body.append(temporary);
+      temporary.focus();
+      temporary.remove();
+      return true;
+    });
+    click(menu()!.querySelector('[data-menu-item="cut"]')!);
+    await settle();
+    expect(clipboard.copyToClipboard).toHaveBeenCalledExactlyOnceWith('example');
+    expect(field().value).toBe('https://.org/another-draft');
+    expect(document.activeElement).toBe(field());
+  });
+
+  it('dismisses on ancestor scroll, wheel, or a detached input and reverts on leaving the editor', async () => {
+    await renderPanel(initial);
+    edit();
+    context();
+    act(() => { field().parentElement!.dispatchEvent(new Event('scroll')); });
+    expect(menu()).toBeNull();
+    act(() => toggle().focus());
+    await settle();
+    expect(field().value).toBe(initial.url);
+    edit();
+    context();
+    act(() => { field().dispatchEvent(new WheelEvent('wheel', { bubbles: true })); });
+    expect(menu()).toBeNull();
+    context();
+    const owner = field();
+    expect(menu()).not.toBeNull();
+    container.remove();
+    act(() => { window.dispatchEvent(new Event('scroll')); });
+    expect(owner.isConnected).toBe(false);
+    expect(menu()).toBeNull();
+    document.body.appendChild(container);
+  });
+
+  it('copies only an explicit resting URL and retires menus on navigation, hide and unmount', async () => {
+    await renderPanel(initial);
+    context();
+    expect(menu()?.dataset.contextMenu).toBe('browser-address-menu');
+    expect(clipboard.copyToClipboard).not.toHaveBeenCalled();
+    click(menu()!.querySelector('[data-menu-item="copy-url"]')!);
+    await settle();
+    expect(clipboard.copyToClipboard).toHaveBeenCalledExactlyOnceWith(initial.url);
+    context();
+    const stale = getContextMenuRequest()!.sections[0].items[0];
+    act(() => lastStateHandler?.({ ...initial, sequence: 11, navigation: 8 }));
+    expect(menu()).toBeNull();
+    await stale.onSelect();
+    expect(clipboard.copyToClipboard).toHaveBeenCalledTimes(1);
+    context();
+    act(() => root.render(createElement(BrowserPanel, { active: false, open: false, onClose: vi.fn() })));
+    expect(menu()).toBeNull();
+    act(() => root.render(createElement(BrowserPanel, { active: true, open: true, onClose: vi.fn() })));
+    context();
+    expect(menu()).not.toBeNull();
+    act(() => root.render(null));
+    expect(menu()).toBeNull();
+  });
+
+  it('keeps a blank or unavailable address on the field editing menu', async () => {
+    await renderPanel({ ...initial, page_open: false, url: '' });
+    context();
+    expect(menu()?.dataset.contextMenu).toBe('context-menu-edit');
+    expect(clipboard.copyToClipboard).not.toHaveBeenCalled();
+  });
+
+  it('never hands focus to an inactive close, an unexpected switch or a superseded user gesture', async () => {
+    await renderPanel(two);
+    edit();
+    vi.mocked(closeBrowserTab).mockResolvedValueOnce({ ...initial, sequence: 11 });
+    click(q('[data-browser-tab-close="' + TAB_TWO + '"]')!);
+    await settle();
+    expect(focusBrowser).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(field());
+    expect(field().value).toBe(draft);
+    press(field(), 'Escape');
+    act(() => lastStateHandler?.({ ...two, sequence: 12 }));
+    vi.mocked(focusBrowserTab).mockResolvedValueOnce({ ...two, sequence: 13 });
+    click(q('[data-browser-tab="' + TAB_TWO + '"]')!);
+    await settle();
+    expect(focusBrowser).not.toHaveBeenCalled();
+    let done!: (state: BrowserState) => void;
+    vi.mocked(focusBrowserTab).mockReturnValueOnce(new Promise((resolve) => { done = resolve; }));
+    click(q('[data-browser-tab="' + TAB_TWO + '"]')!);
+    act(() => toggle().focus());
+    await act(async () => done({ ...second, sequence: 14 }));
+    expect(document.activeElement).toBe(toggle());
+    expect(field().value).toBe(second.url);
+    expect(focusBrowser).not.toHaveBeenCalled();
+  });
+
+  it('hands focus to the expected visible neighbour after an active close only', async () => {
+    await renderPanel(two);
+    vi.mocked(closeBrowserTab).mockResolvedValueOnce(second);
+    click(q('[data-browser-tab-close="' + TAB_ONE + '"]')!);
+    await settle();
+    expect(focusBrowser).toHaveBeenCalledExactlyOnceWith({ tab_id: TAB_TWO, navigation: 8, url: second.url });
+  });
 });

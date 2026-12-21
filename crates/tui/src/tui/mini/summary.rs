@@ -177,17 +177,79 @@ impl TurnSummary {
     }
 }
 
+/// A copy may join output-length continuations only if the runner's
+/// complete text matched these exact rows. Replaying a chat drops the map.
+#[derive(Debug, Default)]
+pub(in crate::tui) struct ReplyGroups {
+    pending: Option<Window>,
+    fragments: std::collections::HashMap<Uuid, Group>,
+}
+
+#[derive(Debug)]
+struct Window {
+    session: Uuid,
+    workspace: PathBuf,
+    job: u64,
+    epoch: u64,
+    first: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Group {
+    first: usize,
+    end: usize,
+    answer: Uuid,
+}
+
+impl ReplyGroups {
+    pub(in crate::tui) fn verified(&self, index: usize, id: Uuid) -> Option<Uuid> {
+        let group = self.fragments.get(&id)?;
+        (group.first..group.end)
+            .contains(&index)
+            .then_some(group.answer)
+    }
+}
+
 impl AppState {
+    fn verified_reply(
+        &mut self,
+        first: usize,
+        outcome: Option<&TurnOutcome>,
+    ) -> Option<(Uuid, Vec<Uuid>)> {
+        let (answer, fragments) = verified_answer(self.transcript.get(first..)?, outcome?)?;
+        if !fragments.is_empty() {
+            let group = Group {
+                first,
+                end: self.transcript.len(),
+                answer,
+            };
+            for id in fragments.iter().copied().chain(std::iter::once(answer)) {
+                self.reply_groups.fragments.insert(id, group);
+            }
+        }
+        Some((answer, fragments))
+    }
+
     pub(in crate::tui) fn begin_mini_turn(&mut self, job: u64, runner: &AgentRunner) {
         self.mini_shell_review = false;
         self.mini_inspect = false;
         self.mini_turn = None;
         let config = runner.config();
-        if self.mini_replay.is_none()
-            || self.worker_parent.is_some()
+        self.reply_groups.pending = None;
+        if self.worker_parent.is_some()
             || self.session_id != Some(config.session_id)
             || self.workspace_root != config.workspace_root
         {
+            return;
+        }
+        if self.mini_replay.is_none() {
+            self.reply_groups.pending = Some(Window {
+                session: config.session_id,
+                workspace: config.workspace_root.clone(),
+                job,
+                epoch: self.transcript_epoch,
+                first: self.transcript.len(),
+            });
             return;
         }
         self.mini_turn = Some(Measurement {
@@ -213,6 +275,25 @@ impl AppState {
     }
 
     pub(in crate::tui) fn finish_mini_turn(&mut self, job: u64, outcome: Option<&TurnOutcome>) {
+        if self
+            .reply_groups
+            .pending
+            .as_ref()
+            .is_some_and(|window| window.job == job)
+        {
+            if let Some(window) = self.reply_groups.pending.take() {
+                if self.mini_replay.is_none()
+                    && self.worker_parent.is_none()
+                    && self.transcript_epoch == window.epoch
+                    && self.session_id == Some(window.session)
+                    && self.workspace_root == window.workspace
+                    && outcome.is_some_and(|o| o.session_id == window.session)
+                {
+                    self.verified_reply(window.first, outcome);
+                }
+            }
+            return;
+        }
         if self.mini_turn.as_ref().is_none_or(|turn| turn.job != job) {
             return;
         }
@@ -247,9 +328,7 @@ impl AppState {
             })
         });
         let (answer, fragments) = self
-            .transcript
-            .get(turn.first_entry..)
-            .and_then(|entries| verified_answer(entries, outcome?))
+            .verified_reply(turn.first_entry, outcome)
             .map_or_else(Default::default, |(id, fragments)| (Some(id), fragments));
         self.transcript
             .push(TranscriptEntry::TurnSummary(TurnSummary {

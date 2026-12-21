@@ -29,6 +29,7 @@ import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import { BrowserAddress } from './BrowserAddress';
 import { useWindowVisible, windowVisible } from '../lib/visibility';
 import {
   Activity,
@@ -42,7 +43,6 @@ import {
   Globe2,
   Info,
   Loader2,
-  Lock,
   Minus,
   Plus,
   Quote,
@@ -99,7 +99,6 @@ import {
   BROWSER_EMPTY_SELECTION_NOTICE,
   browserFindCountLabel,
   browserPageTitle,
-  browserSecurity,
   browserSelectionQuote,
   browserStatusLabel,
   browserTabLabel,
@@ -242,7 +241,28 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
     return () => { selectionTicket.current += 1; controlTicket.current += 1; };
   }, [open, active, visible, domBlocked, quoteScope]);
 
-  const commit = useCallback((next: BrowserState, syncDraft = true) => {
+  // An IPC response may update the panel but must not move focus after
+  // another user action (including a click back into the composer).
+  useEffect(() => {
+    if (!canPoll) return;
+    const interrupt = () => { controlTicket.current++; };
+    const events = ['pointerdown', 'keydown', 'focusin'] as const;
+    for (const event of events) document.addEventListener(event, interrupt, true);
+    window.addEventListener('blur', interrupt);
+    return () => {
+      for (const event of events) document.removeEventListener(event, interrupt, true);
+      window.removeEventListener('blur', interrupt);
+    };
+  }, [canPoll]);
+
+  const focusPage = useCallback((state: BrowserState) => {
+    if (!canPollRef.current || domBlockedRef.current || !windowVisible() || domOverlayOpen(document) ||
+        state !== browserRef.current || !state.page_open || !state.active_tab_id || state.navigation == null) return;
+    void focusBrowser({ tab_id: state.active_tab_id, navigation: state.navigation, url: state.url })
+      .catch(() => undefined);
+  }, []);
+
+  const commit = useCallback((next: BrowserState) => {
     const current = browserRef.current;
     if (current.sequence !== undefined &&
         (next.sequence === undefined || next.sequence <= current.sequence)) return false;
@@ -252,7 +272,7 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
     }
     browserRef.current = next;
     setBrowser(next);
-    if (syncDraft && !editingRef.current) setDraft(next.url);
+    if (!editingRef.current) setDraft(next.url);
     return true;
   }, []);
 
@@ -301,11 +321,13 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
     if (!isTauri() || !open || !tabsLoaded) return;
     if (browserRef.current.tabs.length > 0 || autoOpenRef.current) return;
     autoOpenRef.current = true;
+    const ticket = controlTicket.current;
     openBrowserTab()
       .then((next) => {
         autoOpenRef.current = false;
         if (next.tabs.length > 0 && commit(next)) {
-          if (!next.page_open && canPollRef.current && !editingRef.current) inputRef.current?.focus();
+          if (ticket === controlTicket.current && !next.page_open && canPollRef.current &&
+              !editingRef.current && !domOverlayOpen(document)) inputRef.current?.focus();
         }
       })
       .catch((reason: unknown) => {
@@ -767,7 +789,9 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
     const before = browserRef.current;
     selectionTicket.current += 1;
     return {
-      active: () => ticket === controlTicket.current && canPollRef.current && !domBlockedRef.current,
+      before,
+      active: () => ticket === controlTicket.current && canPollRef.current && !domBlockedRef.current &&
+        windowVisible() && !domOverlayOpen(document),
       samePage: () => ticket === controlTicket.current &&
         before.active_tab_id === browserRef.current.active_tab_id &&
         before.navigation === browserRef.current.navigation,
@@ -790,18 +814,19 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
       const control = beginControl();
       try {
         const next = await navigateBrowser(result.url);
-        if (!commit(next, false) || !control.active()) return;
+        if (!commit(next) || !control.active() || next.active_tab_id !== control.before.active_tab_id) return;
         setDraft(next.url.length > 0 ? next.url : result.url);
-        if (isTauri()) void focusBrowser().catch(() => undefined);
+        focusPage(next);
       } catch (reason: unknown) {
         if (!control.samePage()) return;
         setError(describeBrowserError(reason));
+        setDraft(draft);
         editingRef.current = true;
         setEditing(true);
         inputRef.current?.focus();
       }
     },
-    [beginControl, commit, draft],
+    [beginControl, commit, draft, focusPage],
   );
 
   const runControl = useCallback(
@@ -818,14 +843,14 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
               : action === 'reload'
                 ? await browserReload()
                 : await browserStop();
-        if (!commit(next) || !control.active()) return;
-        if (action !== 'stop' && isTauri()) void focusBrowser().catch(() => undefined);
+        if (!commit(next) || !control.active() || next.active_tab_id !== control.before.active_tab_id) return;
+        if (action !== 'stop') focusPage(next);
       } catch (reason: unknown) {
         if (!control.samePage()) return;
         setError(describeBrowserError(reason));
       }
     },
-    [beginControl, commit],
+    [beginControl, commit, focusPage],
   );
 
   const externalUrl = externalBrowserUrl(browser.url);
@@ -850,15 +875,15 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
       const control = beginControl();
       try {
         const next = await focusBrowserTab(tabId);
-        if (!commit(next) || !control.active()) return;
-        if (next.page_open) void focusBrowser().catch(() => undefined);
+        if (!commit(next) || !control.active() || next.active_tab_id !== tabId) return;
+        if (next.page_open) focusPage(next);
         else inputRef.current?.focus();
       } catch (reason: unknown) {
         if (!control.samePage()) return;
         setError(describeBrowserError(reason));
       }
     },
-    [beginControl, commit],
+    [beginControl, commit, focusPage],
   );
 
   const closeTab = useCallback(
@@ -868,17 +893,20 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
       const control = beginControl();
       try {
         const next = await closeBrowserTab(tabId);
-        if (!commit(next) || !control.active()) return;
-        // The close control disappears with the tab: move keyboard focus to the
-        // new active page, or to the URL bar when that tab is blank.
-        if (next.page_open) void focusBrowser().catch(() => undefined);
+        if (!commit(next) || !control.active() || control.before.active_tab_id !== tabId) return;
+        // Only hand off to the expected neighbour of the closing active tab.
+        const tabs = control.before.tabs;
+        const index = tabs.findIndex((item) => item.id === tabId);
+        const neighbor = tabs[index + 1] ?? tabs[index - 1];
+        if (index < 0 || (neighbor ? next.active_tab_id !== neighbor.id : next.page_open)) return;
+        if (next.page_open) focusPage(next);
         else inputRef.current?.focus();
       } catch (reason: unknown) {
         if (!control.samePage()) return;
         setError(describeBrowserError(reason));
       }
     },
-    [beginControl, commit],
+    [beginControl, commit, focusPage],
   );
 
   const addTab = useCallback(async () => {
@@ -887,7 +915,8 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
     const control = beginControl();
     try {
       const next = await openBrowserTab();
-      if (!commit(next, false) || !control.active()) return;
+      if (!commit(next) || !control.active() || next.page_open ||
+          control.before.tabs.some((tab) => tab.id === next.active_tab_id)) return;
       setDraft(next.url);
       inputRef.current?.focus();
     } catch (reason: unknown) {
@@ -962,10 +991,10 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
       resetFindState();
       if (isTauri() && browserRef.current.page_open) {
         void clearBrowserFind().catch(() => undefined);
-        if (refocus) void focusBrowser().catch(() => undefined);
+        if (refocus) focusPage(browserRef.current);
       }
     },
-    [resetFindState],
+    [focusPage, resetFindState],
   );
 
   const runFind = useCallback(async (query: string, step: 'new' | 'next' | 'prev') => {
@@ -1019,13 +1048,17 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
     [cancelFindTimer, runFind],
   );
 
-  const onInputFocus = useCallback(() => {
+  const editAddress = useCallback((value?: string) => {
     controlTicket.current += 1;
     editingRef.current = true;
     setEditing(true);
+    if (value !== undefined) {
+      setDraft(value);
+      setError('');
+    }
   }, []);
 
-  const onInputBlur = useCallback(() => {
+  const revertAddress = useCallback(() => {
     if (!editingRef.current) return;
     editingRef.current = false;
     setEditing(false);
@@ -1110,7 +1143,6 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
     url: browser.url,
     error: browser.error,
   });
-  const security = browserSecurity(browser.url);
   const backendError =
     browser.error !== null && browser.error !== dismissedError ? browser.error : null;
   const shownError = error.length > 0 ? error : backendError;
@@ -1160,6 +1192,9 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
                   className="browser-tab-close"
                   aria-label={`Close tab: ${label}`}
                   title={`Close tab: ${label}`}
+                  onMouseDown={(event) => {
+                    if (!isActive && event.button === 0) event.preventDefault();
+                  }}
                   onClick={() => void closeTab(tab.id)}
                   data-browser-tab-close={tab.id}
                 >
@@ -1227,65 +1262,19 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
               <RotateCw size={14} aria-hidden="true" />
             </button>
           )}
-          <div
-            className={`browser-url-field${editing ? ' is-editing' : ''}${
-              error.length > 0 ? ' has-error' : ''
-            }`}
-          >
-            {security === 'secure' ? (
-              <Lock size={12} aria-hidden="true" className="browser-url-icon is-secure" />
-            ) : security === 'local' ? (
-              <AlertTriangle
-                size={12}
-                aria-hidden="true"
-                className="browser-url-icon is-local"
-              />
-            ) : (
-              <Globe2 size={12} aria-hidden="true" className="browser-url-icon" />
-            )}
-            <input
-              ref={inputRef}
-              className="browser-url-input"
-              value={draft}
-              onChange={(event) => {
-                controlTicket.current += 1;
-                editingRef.current = true;
-                setEditing(true);
-                setDraft(event.target.value);
-                if (error.length > 0) setError('');
-              }}
-              onFocus={onInputFocus}
-              onBlur={onInputBlur}
-              onKeyDown={(event) => {
-                if (event.key === 'Escape') {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setDraft(browserRef.current.url);
-                  setError('');
-                  editingRef.current = false;
-                  setEditing(false);
-                  inputRef.current?.blur();
-                }
-              }}
-              placeholder="https://example.com or localhost:3000"
-              aria-label="Browser URL"
-              aria-invalid={error.length > 0}
-              spellCheck={false}
-              autoComplete="off"
-              autoCapitalize="off"
-              autoCorrect="off"
-              data-browser-url
-            />
-          </div>
-          <button
-            type="submit"
-            className="icon-button browser-action"
-            aria-label="Go to URL"
-            title="Go to URL (Enter)"
-            data-browser-go
-          >
-            <ArrowRight size={14} aria-hidden="true" />
-          </button>
+          <BrowserAddress
+            input={inputRef}
+            current={browserRef}
+            page={browser}
+            enabled={canPoll}
+            scope={quoteScope}
+            value={draft}
+            invalid={error.length > 0}
+            editing={editing}
+            edit={editAddress}
+            revert={revertAddress}
+            notice={setNotice}
+          />
         </form>
 
         <div className="browser-meta">

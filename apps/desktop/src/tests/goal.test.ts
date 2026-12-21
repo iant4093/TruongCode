@@ -5,7 +5,10 @@ import { chatPromptError } from '../lib/chatWindow';
 import { buildDesktopCommands, desktopAction } from '../lib/composer';
 import { parseDrafts, parsePromptHistory, recordPrompt, setDraftEntry } from '../lib/drafts';
 import { enqueuePrompt, parseQueueStore } from '../lib/followups';
-import { goalError, goalFailure, goalIntent, goalLabel, validGoalReview, validGoalView } from '../lib/goal';
+import {
+  goalApprovalTarget, goalError, goalFailure, goalIntent, goalLabel, goalTarget,
+  sameGoalTarget, validGoalReview, validGoalView,
+} from '../lib/goal';
 import { goalCommand, isPrivateCommand, isPrivatePrefix, setupCommand, sideCommand } from '../lib/secretCommands';
 import { asideTarget } from '../lib/sideQuestion';
 import { stateFromSnapshot } from '../lib/workbench';
@@ -74,6 +77,52 @@ describe('reviewed foreground goals', () => {
     expect(goalFailure('private error')).not.toContain('private');
     expect(goalFailure(new Error('private response'), true)).not.toContain('private');
     expect(goalFailure('The goal contains protected values or unsafe characters.')).toContain('protected');
+  });
+});
+
+describe('first goal in a draft', () => {
+  const draft = stateFromSnapshot(snapshot({
+    session: null, sessions: [], agent: 'coach', reasoning_effort: 'high', base_model_id: 'base',
+  }));
+  const destination = goalTarget(draft)!;
+  const preview = { ...start, created_at: 19 };
+
+  it('tracks the exact custom primary, effective model, base model, route and effort', () => {
+    expect(destination).toEqual({
+      chat: { ...target.chat, session_id: null, agent: 'coach' },
+      mode: 'build', base_model: 'base', provider: model().provider, effort: 'high',
+    });
+    expect(sameGoalTarget(destination, goalTarget({ ...draft }))).toBe(true);
+    expect(sameGoalTarget(target, destination)).toBe(false);
+    expect(sameGoalTarget(destination, target)).toBe(false);
+    for (const changed of [
+      { activeSessionId: SESSION_ID_2 }, { activeSession: session() },
+      { models: [] }, { models: [model(), model()] }, { agent: '' }, { workspacePath: '' },
+    ]) expect(goalTarget({ ...draft, ...changed })).toBeNull();
+    for (const changed of [
+      { workspacePath: '/other' }, { agent: 'build' }, { draftModelId: 'fallback' },
+      { reasoningEffort: null }, { mode: 'plan' as const }, { models: [model({ provider: 'different' })] },
+    ]) expect(sameGoalTarget(destination, goalTarget({ ...draft, ...changed }))).toBe(false);
+  });
+
+  it('accepts only a new, complete host reservation for an exact first objective', () => {
+    expect(goalApprovalTarget(preview, destination, undefined, action)).toEqual({
+      ...target, chat: { ...target.chat, agent: 'coach' }, base_model: 'base', created_at: 19,
+    });
+    expect(goalApprovalTarget(start, target, empty, action)).toBe(target);
+    expect(goalApprovalTarget(preview, target, empty, action)).toBeNull();
+    for (const status of [empty, null, active]) {
+      expect(goalApprovalTarget(preview, destination, status, action)).toBeNull();
+    }
+    for (const kind of ['resume', 'clear'] as const) {
+      expect(goalApprovalTarget(preview, destination, undefined, { kind })).toBeNull();
+    }
+    for (const bad of [
+      { model: 'other' }, { provider: 'other' }, { session_id: 'wrong' },
+      { session_id: '00000000-0000-0000-0000-000000000000' },
+      { objective: 'stale' }, { action: 'replace' },
+      ...[null, undefined, 0, -1, 2.5, 2 ** 53].map((created_at) => ({ created_at })),
+    ]) expect(goalApprovalTarget({ ...preview, ...bad } as GoalPreview, destination, undefined, action)).toBeNull();
   });
 });
 

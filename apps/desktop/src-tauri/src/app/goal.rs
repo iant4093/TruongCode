@@ -1,6 +1,8 @@
 //! Native, single-use reviews for explicitly requested foreground goals.
 //! Only a running turn in this process can carry an active marker. SQLite
 //! stores progress, never consent to run another turn.
+mod first;
+
 use std::sync::{
     atomic::{AtomicU8, Ordering},
     Arc, Weak,
@@ -21,7 +23,7 @@ use super::{
 use crate::worktrees::WorkspaceDirectory;
 
 pub(super) const STALE: &str = "The chat or its settings changed. Review the goal again.";
-const BUSY: &str = "Finish the current job or decision before changing this goal.";
+pub(super) const BUSY: &str = "Finish the current job or decision before changing this goal.";
 const BLOCKED: &str = "Goals require Ask access, standard speed and a text-only prompt.";
 const DENIED: &str = "This session does not allow interactive goal checks.";
 const PRIVATE: &str = "The goal contains protected values or unsafe characters.";
@@ -85,10 +87,17 @@ enum Action {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum Destination {
+    Chat(Target),
+    Draft(first::DraftTarget),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     request_id: Uuid,
-    target: Target,
+    target: Destination,
     expected_revision: Option<Uuid>,
     context: Context,
     action: Action,
@@ -106,6 +115,8 @@ pub(crate) struct Approval {
 #[derive(Serialize)]
 pub(crate) struct Preview {
     session_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<i64>,
     review_id: Uuid,
     action: &'static str,
     model: String,
@@ -119,10 +130,13 @@ pub(crate) struct Preview {
 #[derive(Serialize)]
 pub(crate) struct Receipt {
     session_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_workspace: Option<String>,
     cleared: bool,
 }
 
 struct Owner {
+    first: Option<first::Reservation>,
     request: Uuid,
     nonce: Uuid,
     session: Uuid,
@@ -135,6 +149,7 @@ struct Owner {
 impl Owner {
     fn capture(app: &AppRuntime, state: &Inner, target: Target, request: Uuid) -> Check<Self> {
         let owner = Self {
+            first: None,
             request,
             nonce: Uuid::new_v4(),
             session: target.chat.session_id.ok_or(STALE)?,
@@ -150,6 +165,9 @@ impl Owner {
     }
 
     fn owns(&self, state: &Inner) -> bool {
+        if let Some(first) = &self.first {
+            return first.current(self, state);
+        }
         let (Some(runtime), Some(runner), Some(row)) =
             (&state.runtime, &state.runner, &state.session)
         else {
@@ -212,6 +230,10 @@ pub(super) struct Ticket {
 }
 
 impl Ticket {
+    pub(super) fn reserved(&self) -> Option<Uuid> {
+        self.owner.first.as_ref().map(|_| self.owner.session)
+    }
+
     pub(super) fn document(&self) -> u64 {
         self.owner.window
     }
@@ -270,6 +292,7 @@ fn prepare(
     let model = &runner.config().model;
     let preview = |action, objective: &str, max_checks| Preview {
         session_id: row.id,
+        created_at: owner.first.as_ref().map(|_| row.created_at),
         review_id: owner.nonce,
         action,
         model: model.id.clone(),
@@ -410,6 +433,7 @@ impl TurnGoal for Reviewed {
 }
 
 pub(super) struct Armed {
+    pub(super) first: Option<first::Adoption>,
     pub(super) approved: Box<Reviewed>,
     pub(super) marker: Arc<Marker>,
     pub(super) acknowledgement: oneshot::Receiver<()>,
@@ -512,13 +536,16 @@ impl Launch {
         });
         let committed = marker.clone();
         let (recorded, acknowledgement) = oneshot::channel();
+        let first = self.owner.first.is_some();
         let text = self.approved.objective().to_owned();
         let approved = self.approved.on_commit(move |message| {
             committed.phase.store(RUNNING, Ordering::Release);
             display
                 .snapshot_history
                 .invalidate_redo(&display.snapshot_manager, row.id);
-            announce_external_prompt(&runtime, &row, message.id, &text);
+            if !first {
+                announce_external_prompt(&runtime, &row, message.id, &text);
+            }
             let _ = recorded.send(());
         });
         let reviewed = Reviewed {
@@ -527,6 +554,7 @@ impl Launch {
             turn: approved,
         };
         Ok(Armed {
+            first: first.then_some(first::Adoption(self.owner)),
             approved: Box::new(reviewed),
             marker,
             acknowledgement,
@@ -536,7 +564,8 @@ impl Launch {
 
 impl AppRuntime {
     fn goal_ready(&self, state: &Inner, owner: &Arc<Owner>) -> Check<()> {
-        if self.review_window.load(Ordering::Acquire) != owner.window
+        if owner.first.as_ref().is_some_and(|first| !first.pristine())
+            || self.review_window.load(Ordering::Acquire) != owner.window
             || !state
                 .goal_review
                 .as_ref()
@@ -601,7 +630,15 @@ impl AppRuntime {
         }
         let owner = {
             let mut state = self.inner.lock().await;
-            let owner = Arc::new(Owner::capture(self, &state, target, request_id)?);
+            let owner = Arc::new(match target {
+                Destination::Chat(target) => Owner::capture(self, &state, target, request_id)?,
+                Destination::Draft(draft) => {
+                    if expected_revision.is_some() || !matches!(action, Action::Set { .. }) {
+                        return Err(STALE.into());
+                    }
+                    Owner::reserve(self, &state, draft, request_id)?
+                }
+            });
             if !owner.idle(&state, false)
                 || state
                     .goal_review
@@ -681,6 +718,7 @@ impl AppRuntime {
                     return Ok(Receipt {
                         session_id,
                         cleared: true,
+                        created_workspace: None,
                     });
                 }
                 Decision::Run(permit) => {
@@ -715,9 +753,10 @@ impl AppRuntime {
             {
                 state.goal_review = None;
             }
-            result.map_err(|_| STALE.to_owned())?;
+            let launch = result.map_err(|_| STALE.to_owned())?;
             Ok(Receipt {
                 session_id,
+                created_workspace: launch.created_workspace,
                 cleared: false,
             })
         })

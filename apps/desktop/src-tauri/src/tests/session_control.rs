@@ -308,6 +308,9 @@ async fn invalid_worker_foreign_archived_self_credentials_and_unsafe_text_never_
         json!({"action":"worktree_remove","name":"desktop-test-key"}),
         json!({"action":"create","directory":"../other"}),
         json!({"action":"create","model":"not-a-model"}),
+        json!({"action":"create","model":"anthropic/cheap-model#persistent"}),
+        json!({"action":"create","model":"other/test-model#default"}),
+        json!({"action":"create","model":"anthropic/cheap-model##default"}),
         json!({"action":"interrupt","session_id":target,"text":"ignored?"}),
     ];
     for action in cases {
@@ -822,3 +825,96 @@ async fn declined_or_invalidated_worktree_approval_never_creates_a_checkout_or_b
 mod atomic;
 mod move_chat;
 mod worktree_remove;
+
+#[tokio::test]
+async fn create_resolves_provider_and_variant_before_review_and_persists_the_exact_effort() {
+    for (suffix, effort) in [("high", Some(ReasoningEffort::High)), ("default", None)] {
+        let provider=MockProvider::start(vec![tool(json!({"action":"create","title":"Exact variant","model":format!("anthropic/{CHEAP_MODEL}#{suffix}")})), answer()]).await;
+        let f = enabled(&provider);
+        let path = f.paths.model_catalog.as_ref().unwrap();
+        let models = std::fs::read_to_string(path).unwrap();
+        std::fs::write(
+            path,
+            models.replace("supports_thinking = false", "supports_thinking = true"),
+        )
+        .unwrap();
+        std::fs::write(
+            &f.paths.global_config,
+            "session_control = true\nreasoning_effort = \"medium\"\n",
+        )
+        .unwrap();
+        let (app, sink) = start_runtime(&f).await;
+        let source = app
+            .send_prompt("Set up another chat")
+            .await
+            .unwrap()
+            .session_id;
+        let review = approval(&sink, source).await;
+        let description = review.description.as_deref().unwrap();
+        assert!(
+            description.contains(&format!("anthropic/{CHEAP_MODEL} · effort {suffix}")),
+            "{description}"
+        );
+        allow(&app, &review).await;
+        wait_for_turn_finished(&sink, source, EVENT_TIMEOUT).await;
+        wait_until_idle(&app, EVENT_TIMEOUT).await;
+        let db = repo(&f);
+        let new = db
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id != source)
+            .unwrap();
+        assert_eq!(new.title, "Exact variant");
+        assert_eq!(new.model_id, CHEAP_MODEL);
+        assert_eq!(
+            db.session_effort(&new, "build", CHEAP_MODEL).unwrap(),
+            Some(effort)
+        );
+        assert!(db.load_messages(new.id).unwrap().is_empty());
+        assert_eq!(non_title_requests(&provider).len(), 2);
+        app.shutdown().await;
+        provider.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn changed_provider_catalog_or_credentials_revokes_a_desktop_handoff() {
+    for change in ["route", "credential"] {
+        let provider=MockProvider::start(vec![
+            tool(json!({"action":"create","title":"Must not appear","model":"anthropic/cheap-model#default","prompt":"New receiver"})),
+            answer(),
+        ]).await;
+        let f = enabled(&provider);
+        let (app, sink) = start_runtime(&f).await;
+        let source = app.send_prompt("Ask first").await.unwrap().session_id;
+        let review = approval(&sink, source).await;
+        if change == "route" {
+            let path = f.paths.model_catalog.as_ref().unwrap();
+            let before = std::fs::read_to_string(path).unwrap();
+            let after = before.replace("max_output = 8192", "max_output = 12288");
+            assert_ne!(after, before);
+            std::fs::write(path, after).unwrap();
+        } else {
+            f.paths
+                .auth_store()
+                .save_api_key("anthropic", "rotated-outside-review")
+                .unwrap();
+        }
+        allow(&app, &review).await;
+        wait_for_turn_finished(&sink, source, EVENT_TIMEOUT).await;
+        wait_until_idle(&app, EVENT_TIMEOUT).await;
+        assert_eq!(repo(&f).list_sessions().unwrap().len(), 1);
+        assert!(sink
+            .events()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolCallCompleted { is_error: true, .. })));
+        assert!(!sink
+            .events()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::SessionHandoff { .. })));
+        assert_eq!(non_title_requests(&provider).len(), 2);
+        app.shutdown().await;
+        provider.shutdown().await;
+    }
+}

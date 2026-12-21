@@ -72,7 +72,7 @@ pub(super) fn review(
     let runtime = &host.runtime;
     if id != source.id && !host.live_tabs.contains_key(&id) {
         if let Some(text) = text {
-            return super::idle::review(host, source, job, id, text, protected);
+            return super::idle::review(host, source, job, id, text, protected, false);
         }
     }
     let Some(peer) = host.live_tabs.get(&id).filter(|_| id != source.id) else {
@@ -140,6 +140,7 @@ pub(super) fn review(
             Action::Prompt {
                 session_id: id,
                 text: text.to_owned(),
+                queue: false,
             },
             "prompt",
             details,

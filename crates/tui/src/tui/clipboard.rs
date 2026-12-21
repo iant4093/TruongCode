@@ -6,67 +6,196 @@ mod windows;
 
 use std::io::{self, Write};
 
-use super::state::{AppState, CopyTarget, NoticeKind, TranscriptEntry};
+use super::{
+    export::text_part,
+    state::{AppState, CopyTarget, NoticeKind, TranscriptEntry},
+};
+use crate::runtime::aside::Guard;
 use opencode_core::image::encode_base64;
+use uuid::Uuid;
+use zeroize::Zeroizing;
 
 // Leave room for base64 expansion and the control sequence inside the
 // 100 KiB limit used by a number of terminals.
 const MAX_BYTES: usize = 72 * 1024;
 const TOO_LONG: &str = "Text is too long to copy. Use export for longer conversations.";
 
-fn append(out: &mut String, prefix: &str, text: &str) -> Result<(), &'static str> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(());
-    }
-    let sep = if out.is_empty() { "" } else { "\n\n" };
-    if out.len() + sep.len() + prefix.len() + text.len() > MAX_BYTES {
-        return Err(TOO_LONG);
-    }
-    out.push_str(sep);
-    out.push_str(prefix);
-    out.extend(
-        text.chars()
-            .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t')),
-    );
-    Ok(())
+pub(super) const DIRECT: &str = "Type /copy, /copy id or /copy chat in this terminal.";
+pub(super) const PRIVATE: &str =
+    "Copy blocked because the displayed text contains protected values or unsafe characters.";
+
+pub(super) fn command(text: &str) -> bool {
+    text.split_whitespace()
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("/copy"))
 }
 
-fn payload(state: &AppState, target: CopyTarget) -> Result<String, &'static str> {
-    let mut out = String::new();
-    let entries = &state.transcript;
-    match target {
-        CopyTarget::Id => {
-            return state
-                .session_id
-                .map(|id| id.to_string())
-                .ok_or("No open session.")
+fn target(line: &str) -> Option<CopyTarget> {
+    if !line.is_ascii() || line.chars().any(char::is_control) {
+        return None;
+    }
+    let (name, args) = line.split_once(' ').unwrap_or((line, ""));
+    if !name.eq_ignore_ascii_case("/copy") {
+        return None;
+    }
+    match args.trim() {
+        "" => Some(CopyTarget::Reply),
+        "id" => Some(CopyTarget::Id),
+        "chat" => Some(CopyTarget::Chat),
+        _ => None,
+    }
+}
+
+/// Issued only for a physically entered command or a selected palette row.
+/// Merely parsing a draft, including an identical replacement, grants nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Intent {
+    session: Uuid,
+    epoch: u64,
+    target: CopyTarget,
+    line: String,
+}
+
+impl Intent {
+    pub(super) fn current(state: &AppState) -> Option<Box<Self>> {
+        let chars = state.composer.chars();
+        if chars.len() > 64 || chars.first() != Some(&'/') {
+            return None;
         }
+        let line = state.composer.text();
+        Some(Box::new(Self {
+            session: state.session_id?,
+            epoch: state.transcript_epoch,
+            target: target(&line)?,
+            line,
+        }))
+    }
+
+    pub(super) fn matches(&self, request: CopyTarget) -> bool {
+        self.target == request
+    }
+}
+
+impl AppState {
+    pub(super) fn prepare_copy(&mut self) {
+        self.composer.set_text("/copy");
+        self.composer.copy_intent = Intent::current(self);
+        self.suppress_repeat = true;
+    }
+
+    pub(super) fn copy_request(&mut self) -> Vec<super::state::Effect> {
+        let Some(target) = target(&self.composer.text()) else {
+            self.push_notice(NoticeKind::Warning, DIRECT);
+            return Vec::new();
+        };
+        self.overlay = super::state::Overlay::None;
+        vec![super::state::Effect::Copy(target)]
+    }
+}
+
+#[derive(Default)]
+struct Text {
+    output: Zeroizing<String>,
+    // Formatting must not let two pieces of a protected value slip past
+    // the check merely because a heading or blank line separates them.
+    unformatted: Zeroizing<String>,
+    previous: Option<Uuid>,
+}
+
+impl Text {
+    fn append(
+        &mut self,
+        prefix: &str,
+        text: &str,
+        group: Option<Uuid>,
+    ) -> Result<(), &'static str> {
+        if !super::aside::printable(text) {
+            return Err(PRIVATE);
+        }
+        let text = if group.is_some() { text } else { text.trim() };
+        if text.is_empty() {
+            return Ok(());
+        }
+        let continued = group.is_some() && group == self.previous;
+        self.previous = group;
+        let sep = if self.output.is_empty() || continued {
+            ""
+        } else {
+            "\n\n"
+        };
+        let prefix = if continued { "" } else { prefix };
+        if self.output.len() + sep.len() + prefix.len() + text.len() > MAX_BYTES {
+            return Err(TOO_LONG);
+        }
+        self.output.push_str(sep);
+        self.output.push_str(prefix);
+        self.output.push_str(text);
+        self.unformatted.push_str(text);
+        Ok(())
+    }
+}
+
+fn collect(state: &AppState, target: CopyTarget) -> Result<Text, &'static str> {
+    let mut out = Text::default();
+    if target == CopyTarget::Id {
+        let id = state.session_id.ok_or("No open session.")?;
+        out.output.push_str(&id.to_string());
+        return Ok(out);
+    }
+    let entries = &state.transcript;
+    let hidden = if state.quiet_mini() {
+        super::mini::quiet::hidden(state, 0, entries.len())
+    } else {
+        Default::default()
+    };
+    let visible = |entry: &TranscriptEntry| !matches!(entry, TranscriptEntry::Assistant {message_id,..} if hidden.contains(message_id));
+    let group = |index, id| state.reply_groups.verified(index, id);
+    match target {
         CopyTarget::Chat => {
-            for entry in entries {
+            for (index, entry) in entries.iter().enumerate().filter(|(_, e)| visible(e)) {
+                let Some((_, text)) = text_part(entry) else {
+                    continue;
+                };
                 match entry {
-                    TranscriptEntry::User { text } => append(&mut out, "## You\n\n", text)?,
-                    TranscriptEntry::Assistant { text, .. } => {
-                        append(&mut out, "## Assistant\n\n", text)?
+                    TranscriptEntry::User { .. } => out.append("## You\n\n", text, None)?,
+                    TranscriptEntry::Assistant { message_id, .. } => {
+                        out.append("## Assistant\n\n", text, group(index, *message_id))?
                     }
                     _ => {}
                 }
             }
         }
         CopyTarget::Reply => {
-            for (index, entry) in entries.iter().enumerate().rev() {
+            for (index, entry) in entries.iter().enumerate().rev().filter(|(_, e)| visible(e)) {
                 match entry {
                     TranscriptEntry::Compaction { summary } if !state.summary_folded(index) => {
-                        append(&mut out, "", summary)?;
+                        out.append("", summary, None)?;
                         break;
                     }
                     TranscriptEntry::Assistant {
-                        message_id: last, ..
-                    } => {
-                        for part in entries {
+                        message_id: last,
+                        text,
+                    } if !text.trim().is_empty() => {
+                        let answer = group(index, *last);
+                        let first = entries[..index]
+                            .iter()
+                            .rposition(|e| {
+                                matches!(
+                                    e,
+                                    TranscriptEntry::User { .. }
+                                        | TranscriptEntry::Compaction { .. }
+                                        | TranscriptEntry::TurnSummary(_)
+                                )
+                            })
+                            .map_or(0, |i| i + 1);
+                        for (n, part) in entries[first..=index].iter().enumerate() {
                             if let TranscriptEntry::Assistant { message_id, text } = part {
-                                if message_id == last {
-                                    append(&mut out, "", text)?;
+                                if visible(part)
+                                    && (message_id == last
+                                        || answer.is_some()
+                                            && group(first + n, *message_id) == answer)
+                                {
+                                    out.append("", text, answer)?;
                                 }
                             }
                         }
@@ -76,11 +205,29 @@ fn payload(state: &AppState, target: CopyTarget) -> Result<String, &'static str>
                 }
             }
         }
+        CopyTarget::Id => {}
     }
-    if out.trim().is_empty() {
+    if out.output.trim().is_empty() {
         return Err("No visible text to copy.");
     }
     Ok(out)
+}
+
+pub(super) fn checked(
+    state: &AppState,
+    target: CopyTarget,
+    guard: &Guard,
+) -> Result<Zeroizing<String>, &'static str> {
+    let text = collect(state, target)?;
+    if !guard.safe(&text.output) || !guard.safe(&text.unformatted) {
+        return Err(PRIVATE);
+    }
+    Ok(text.output)
+}
+
+#[cfg(test)]
+fn payload(state: &AppState, target: CopyTarget) -> Result<String, &'static str> {
+    collect(state, target).map(|text| text.output.to_string())
 }
 
 fn osc52(mut writer: impl Write, text: &str) -> io::Result<()> {
@@ -165,16 +312,6 @@ pub(super) async fn send(text: &str) -> io::Result<&'static str> {
     }
     osc52(io::stdout().lock(), text)?;
     Ok("Copy sent to terminal. Requires OSC 52 clipboard support.")
-}
-
-pub(super) async fn copy(state: &mut AppState, target: CopyTarget) {
-    match payload(state, target) {
-        Err(message) => state.push_notice(NoticeKind::Warning, message),
-        Ok(text) => match send(&text).await {
-            Ok(message) => state.push_notice(NoticeKind::Info, message),
-            Err(_) => state.push_notice(NoticeKind::Error, "Clipboard unavailable."),
-        },
-    }
 }
 
 #[cfg(test)]

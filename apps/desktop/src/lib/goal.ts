@@ -1,14 +1,35 @@
-import type { AsideTarget, GoalAction, GoalContext, GoalPreview, GoalView } from '../contract';
+import type { AsideTarget, GoalAction, GoalContext, GoalPreview, GoalTarget, GoalView } from '../contract';
+import { asideTarget, sameAsideTarget } from './sideQuestion';
+import type { WorkbenchState } from './workbench';
 import { isPrivateCommand } from './secretCommands';
 
 export interface GoalSession {
-  target: AsideTarget;
+  target: GoalTarget;
   generation: number;
   tab: string | null;
   anchor: HTMLElement | null;
   command?: string;
   intent: 'status' | 'set' | 'pause' | 'resume' | 'clear';
   objective: string;
+}
+
+export function goalTarget(board: WorkbenchState): GoalTarget | null {
+  if (board.activeSessionId !== null || board.activeSession) return asideTarget(board);
+  const matches = board.models.filter((model) => model.id === board.modelId);
+  if (!board.workspacePath || !board.agent || !board.modelId || matches.length !== 1 || !matches[0]?.provider) return null;
+  return {
+    chat: { session_id: null, workspace: board.workspacePath, agent: board.agent, model: board.modelId },
+    base_model: board.draftModelId ?? board.modelId, provider: matches[0].provider,
+    mode: board.mode, effort: board.reasoningEffort ?? 'default',
+  };
+}
+
+export function sameGoalTarget(a: GoalTarget, b: GoalTarget | null) {
+  if (!b) return false;
+  if (!('effort' in a)) return !('effort' in b) && sameAsideTarget(a, b);
+  return 'effort' in b && a.effort === b.effort && a.mode === b.mode &&
+    a.chat.agent === b.chat.agent && a.chat.model === b.chat.model && a.chat.workspace === b.chat.workspace &&
+    a.base_model === b.base_model && a.provider === b.provider;
 }
 
 export function goalIntent(input = ''): Pick<GoalSession, 'intent' | 'objective'> {
@@ -60,6 +81,28 @@ export function validGoalReview(
     [review.input_cost_per_mtok, review.output_cost_per_mtok].every((n) => Number.isFinite(n) && n >= 0) &&
     (kind === 'clear' ? review.max_checks === 0 :
       Number.isInteger(review.max_checks) && review.max_checks >= 1 && review.max_checks <= 50);
+}
+
+// A draft review is the only point at which the host may supply a new
+// identity. Every other field stays bound to the visible draft choices.
+export function goalApprovalTarget(
+  preview: GoalPreview, target: GoalTarget, status: GoalView | null | undefined, action: GoalAction,
+): AsideTarget | null {
+  if (!('effort' in target)) {
+    return status && preview?.created_at === undefined && validGoalReview(preview, target, status, action) ? target : null;
+  }
+  const created = preview?.created_at;
+  if (status !== undefined || action.kind !== 'set' || !uuid(preview?.session_id) ||
+      created === undefined || !Number.isSafeInteger(created) || created <= 0) return null;
+  const reserved = {
+    chat: { ...target.chat, session_id: preview.session_id }, created_at: created,
+    base_model: target.base_model, provider: target.provider, mode: target.mode,
+  };
+  const empty = {
+    session_id: preview.session_id, created_at: created, workspace: target.chat.workspace,
+    active_turn: null, goal: null,
+  };
+  return validGoalReview(preview, reserved, empty, action) ? reserved : null;
 }
 
 // Provider and bridge failures can contain prompt fragments. Only show

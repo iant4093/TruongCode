@@ -174,7 +174,7 @@ impl AgentRunner {
                 message_id: assistant_id,
                 call_id: call.call_id.clone(),
                 name: call.name.clone(),
-                arguments: call.argument_value(),
+                arguments: call.recorded_arguments(),
             });
         }
 

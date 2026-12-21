@@ -486,3 +486,235 @@ async fn closing_the_main_window_pauses_a_goal_even_after_reload() {
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+fn first_request(snapshot: &WorkspaceSnapshot) -> Value {
+    assert!(snapshot.session.is_none());
+    json!({"request":{
+        "request_id":Uuid::new_v4(),
+        "target":{
+            "chat":{"session_id":null,"workspace":snapshot.workspace_path,"model":snapshot.model_id,"agent":snapshot.agent},
+            "mode":snapshot.mode,"base_model":snapshot.base_model_id,"provider":"anthropic",
+            "effort":snapshot.reasoning_effort.map_or("default",opencode_core::ReasoningEffort::as_str),
+        },
+        "expected_revision":null,
+        "context":{"access":"ask","fast":false,"attachment_count":0},
+        "action":{"kind":"set","objective":OBJECTIVE},
+    }})
+}
+
+fn first_approval(request: &Value, preview: &Value) -> Value {
+    let mut approval = approve(request, preview);
+    let target = &mut approval["approval"]["target"];
+    target.as_object_mut().unwrap().remove("effort");
+    target["created_at"] = preview["created_at"].clone();
+    target["chat"]["session_id"] = preview["session_id"].clone();
+    approval
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_goal_only_announces_and_adopts_a_chat_after_the_reviewed_prompt_commits() {
+    let (first, release) = ScriptedTurn::gated(text_turn("Build complete."));
+    let provider = MockProvider::start(vec![first, done()]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let snapshot = runtime.begin_new_thread().await.unwrap();
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(runtime.clone());
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let request = first_request(&snapshot);
+    let review = invoke_ipc(&view, "prepare_goal", request.clone()).unwrap();
+    let id = Uuid::parse_str(review["session_id"].as_str().unwrap()).unwrap();
+    let row = db.get_session(id).unwrap().unwrap();
+    assert_eq!(review["created_at"], row.created_at);
+    assert_eq!(review["objective"], OBJECTIVE);
+    assert_eq!(review["action"], "start");
+    assert!(db.load_messages(id).unwrap().is_empty());
+    assert!(db.session_goal(&row).unwrap().is_none());
+    assert!(runtime.bootstrap().await.unwrap().sessions.is_empty());
+    assert!(runtime.list_sessions().await.unwrap().is_empty());
+    assert_eq!(runtime.list_projects().await.unwrap()[0].session_count, 0);
+    assert!(runtime.home_overview().await.unwrap().sessions.is_empty());
+    assert!(runtime
+        .closed_chat_owners(vec![id.to_string()])
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(runtime.load_session(&id.to_string()).await.is_err());
+    assert!(runtime
+        .send_prompt_to_session(&id.to_string(), "hijack")
+        .await
+        .is_err());
+    assert!(runtime.prune_empty_sessions(&[]).await.unwrap().is_empty());
+    assert!(runtime.bootstrap().await.unwrap().session.is_none());
+    assert!(provider.requests().is_empty());
+    assert!(!sink
+        .events()
+        .iter()
+        .any(|event| matches!(event, AgentEvent::SessionCreated { .. })));
+    let approval = first_approval(&request, &review);
+    assert_eq!(
+        invoke_ipc(&view, "approve_goal", approval.clone()).unwrap(),
+        json!({"session_id":id,"created_workspace":snapshot.workspace_path,"cleared":false})
+    );
+    assert!(invoke_ipc(&view, "approve_goal", approval).is_err());
+    wait_for_turn_requests(&provider, 1, EVENT_TIMEOUT).await;
+    let running = runtime.bootstrap().await.unwrap();
+    assert_eq!(running.session.as_ref().unwrap().id, id);
+    assert!(running.busy && read(&view, &running)["active_turn"].is_string());
+    assert_eq!(db.load_messages(id).unwrap().len(), 1);
+    assert_eq!(db.session_goal(&row).unwrap().unwrap().objective, OBJECTIVE);
+    release.send(()).unwrap();
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(read(&view, &snapshot)["goal"]["complete"], true);
+    assert_eq!(runtime.list_sessions().await.unwrap().len(), 1);
+    assert_eq!(runtime.list_projects().await.unwrap()[0].session_count, 1);
+    assert_eq!(runtime.home_overview().await.unwrap().sessions[0].id, id);
+    assert_eq!(non_title_requests(&provider).len(), 2);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_cancelled_or_disconnected_first_goal_reviews_never_accumulate_blank_chats() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _) = start_runtime(&fixture).await;
+    let snapshot = runtime.begin_new_thread().await.unwrap();
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(runtime.clone());
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let request = first_request(&snapshot);
+    for (path, bad) in [
+        ("/target/effort", json!("high")),
+        ("/target/mode", json!("plan")),
+        ("/target/provider", json!("wrong")),
+        ("/target/base_model", json!(CHEAP_MODEL)),
+        ("/target/chat/session_id", json!(Uuid::new_v4())),
+        ("/target/chat/workspace", json!("elsewhere")),
+        ("/target/chat/agent", json!("wrong")),
+        ("/target/chat/model", json!(CHEAP_MODEL)),
+        ("/expected_revision", json!(Uuid::new_v4())),
+        ("/context/access", json!("auto")),
+        ("/context/attachment_count", json!(1)),
+        ("/context/fast", json!(true)),
+        ("/action", json!({"kind":"resume"})),
+        ("/action", json!({"kind":"clear"})),
+        ("/action/objective", json!("echo desktop-test-key")),
+        ("/action/objective", json!("/goal hidden")),
+    ] {
+        let mut wrong = request.clone();
+        *wrong["request"].pointer_mut(path).unwrap() = bad;
+        assert!(invoke_ipc(&view, "prepare_goal", wrong).is_err());
+        assert!(db.empty_session_candidates().unwrap().is_empty());
+    }
+    for changed in ["cancel", "reload", "forged", "permissions", "close"] {
+        let review = invoke_ipc(&view, "prepare_goal", request.clone()).unwrap();
+        let approval = first_approval(&request, &review);
+        assert!(invoke_ipc(&view, "prepare_goal", request.clone()).is_err());
+        let config = fixture.read_workspace_file("opencode.toml");
+        match changed {
+            "cancel" => {
+                assert_eq!(
+                    invoke_ipc(
+                        &view,
+                        "cancel_goal_review",
+                        json!({"requestId":request["request"]["request_id"]})
+                    )
+                    .unwrap(),
+                    true
+                );
+            }
+            "reload" => runtime.disconnect_aside(),
+            "close" => runtime.disconnect_reviews(true),
+            "permissions" => fixture.write_workspace_file(
+                "opencode.toml",
+                &format!("{config}\n[permissions]\nsubagent=\"deny\"\n"),
+            ),
+            "forged" => {
+                let mut wrong = approval.clone();
+                wrong["approval"]["context"]["fast"] = json!(true);
+                assert!(invoke_ipc(&view, "approve_goal", wrong).is_err());
+            }
+            _ => unreachable!(),
+        }
+        assert!(invoke_ipc(&view, "approve_goal", approval).is_err());
+        fixture.write_workspace_file("opencode.toml", &config);
+        assert!(
+            db.empty_session_candidates().unwrap().is_empty(),
+            "{changed}"
+        );
+        let current = runtime.bootstrap().await.unwrap();
+        assert!(current.session.is_none() && current.sessions.is_empty() && !current.busy);
+    }
+    assert!(provider.requests().is_empty());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_reviews_are_bound_to_a_single_draft_and_its_primary_agent_and_effort() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("Completed the build.")),
+        done(),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+    write_custom_agent(
+        &fixture,
+        "coach",
+        &format!(
+            "---\ndescription: Coach\nmode: primary\nmodel: {CHEAP_MODEL}\n---\nStay focused.\n"
+        ),
+    );
+    let (runtime, _) = start_runtime(&fixture).await;
+    let snapshot = runtime.begin_new_thread().await.unwrap();
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(runtime.clone());
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let request = first_request(&snapshot);
+    let review = invoke_ipc(&view, "prepare_goal", request.clone()).unwrap();
+    assert!(runtime.list_empty_sessions().await.unwrap().is_empty());
+    runtime.begin_new_thread().await.unwrap();
+    assert!(db.empty_session_candidates().unwrap().is_empty());
+    assert!(invoke_ipc(&view, "approve_goal", first_approval(&request, &review)).is_err());
+    let review = invoke_ipc(&view, "prepare_goal", request.clone()).unwrap();
+    let changed = runtime.set_agent("coach").await.unwrap();
+    assert_eq!(changed.model_id, CHEAP_MODEL);
+    assert!(db.empty_session_candidates().unwrap().is_empty());
+    assert!(invoke_ipc(&view, "approve_goal", first_approval(&request, &review)).is_err());
+    let request = first_request(&changed);
+    let review = invoke_ipc(&view, "prepare_goal", request.clone()).unwrap();
+    let changed = runtime.set_reasoning_effort(Some("high")).await.unwrap();
+    assert!(invoke_ipc(&view, "approve_goal", first_approval(&request, &review)).is_err());
+    assert!(db.empty_session_candidates().unwrap().is_empty());
+    let request = first_request(&changed);
+    assert_eq!(request["request"]["target"]["effort"], "high");
+    let review = invoke_ipc(&view, "prepare_goal", request.clone()).unwrap();
+    assert_eq!(review["model"], CHEAP_MODEL);
+    assert!(provider.requests().is_empty());
+    invoke_ipc(&view, "approve_goal", first_approval(&request, &review)).unwrap();
+    let current = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(current.agent, "coach");
+    assert_eq!(current.model_id, CHEAP_MODEL);
+    assert_eq!(current.reasoning_effort, changed.reasoning_effort);
+    assert_eq!(read(&view, &current)["goal"]["complete"], true);
+    assert_eq!(runtime.list_sessions().await.unwrap().len(), 1);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

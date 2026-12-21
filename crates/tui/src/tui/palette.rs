@@ -37,6 +37,8 @@ enum Action {
     Next,
     Unread,
     Reopen,
+    History(bool),
+    Closed,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -201,7 +203,16 @@ impl Row {
         if self.action == Action::Native(Goal) && !state.goal_available() {
             return Some(super::goal::IDLE);
         }
+        let tab_switch = matches!(
+            self.action,
+            Action::History(_)
+                | Action::Closed
+                | Action::Reopen
+                | Action::Unread
+                | Action::Native(Tabs)
+        );
         if state.busy
+            && !(tab_switch && state.tab_switch_ready())
             && !matches!(
                 self.action,
                 Action::Latest
@@ -239,6 +250,8 @@ impl Row {
                     | Action::Debug(_)
                     | Action::Unread
                     | Action::Reopen
+                    | Action::Closed
+                    | Action::History(_)
                     | Action::Locate(_)
                     | Action::Native(
                         Sessions
@@ -521,6 +534,17 @@ impl AppState {
             (Action::Next, "Next prompt", "Alt+↓"),
             (Action::Unread, "Next unread tab", "Alt+Shift+↓"),
             (Action::Reopen, "Reopen closed tab", "Ctrl+X U"),
+            (
+                Action::Closed,
+                "Browse recently closed tabs",
+                "/tabs closed",
+            ),
+            (Action::History(false), "Go back in tab history", "Ctrl+X {"),
+            (
+                Action::History(true),
+                "Go forward in tab history",
+                "Ctrl+X }",
+            ),
         ] {
             add(Row::new(action, title, "Session", key));
         }
@@ -662,6 +686,11 @@ impl AppState {
         let session = menu.session;
         self.close_overlay();
         self.suppress_repeat = true;
+        if row.action == Action::Native(Copy) {
+            self.prepare_copy();
+            self.refresh_completion_overlay();
+            return Vec::new();
+        }
         if row.prepare() {
             let arguments = matches!(
                 row.action,
@@ -765,6 +794,18 @@ impl AppState {
                 )
             }
             Action::Reopen => return self.tab_request(TabAction::Reopen, false),
+            Action::Closed => {
+                return self.tab_request(
+                    TabAction::Closed {
+                        query: String::new(),
+                        focus: None,
+                    },
+                    false,
+                )
+            }
+            Action::History(forward) => {
+                return self.tab_request(TabAction::History { forward }, false)
+            }
             Action::Custom(_) => {}
         }
         Vec::new()

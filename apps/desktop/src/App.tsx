@@ -135,6 +135,10 @@ import {
   saveCustomCommand,
   saveCustomSkill,
   sendPrompt,
+  approveGoal,
+  type GoalApproval,
+  type GoalPreview,
+  type SendPromptResult,
   sendPromptToSession,
   setAgent,
   setAutoResume,
@@ -235,7 +239,7 @@ import { DiagnosticsDialog } from './components/DiagnosticsDialog';
 import { RecordingIndicator } from './components/DiagnosticsReplay';
 import { DiagnosticHistory } from './lib/diagnosticHistory';
 import { GoalDialog, GoalIndicator, useGoalStatus } from './components/GoalDialog';
-import { goalIntent, type GoalSession } from './lib/goal';
+import { goalIntent, goalTarget, sameGoalTarget, type GoalSession } from './lib/goal';
 import { SideQuestionDialog } from './components/SideQuestionDialog';
 import { asideTarget, sameAsideTarget, type SideQuestion } from './lib/sideQuestion';
 import { WorkspaceStatsDialog } from './components/WorkspaceStatsDialog';
@@ -1580,6 +1584,15 @@ function statsBlocked(s: AppState) {
 
 function sideQuestionBlocked(s: AppState, reviewing = false) {
   if (!asideTarget(s.board)) return 'Open a primary chat with an available model';
+  return chatActionBlocked(s, reviewing);
+}
+
+function goalBlocked(s: AppState, reviewing = false) {
+  if (!goalTarget(s.board)) return 'Choose a primary agent and an available model';
+  return chatActionBlocked(s, reviewing);
+}
+
+function chatActionBlocked(s: AppState, reviewing: boolean) {
   if (s.board.cancelling || s.usageSession || s.workspaceStats || s.attachmentRead ||
       editingQuoteComment(s.quotes)) return 'Another action is in progress';
   // Ordinary primary-turn completion refreshes the same board. The host
@@ -2177,9 +2190,9 @@ export function App() {
       workerParentId(previous.board) !== workerParentId(next.board) ||
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
     const goal = next.goalSession;
-    if (goal && (changedOwner || next.paletteOpen || sideQuestionBlocked(next, true) || next.sideQuestion ||
+    if (goal && (changedOwner || next.paletteOpen || goalBlocked(next, true) || next.sideQuestion ||
         goal.tab !== next.preferences.activeTabId || goal.generation !== next.composerOwner ||
-        !sameAsideTarget(goal.target, asideTarget(next.board)))) {
+        !sameGoalTarget(goal.target, goalTarget(next.board)))) {
       next = { ...next, goalSession: null };
     }
     const aside = next.sideQuestion;
@@ -2599,6 +2612,14 @@ export function App() {
         : { ...s, board: adoptSentSession(s.board, result.session_id) });
       return { ...result, migrated: 0 };
     }
+    return sendFirst(board, () => sendPrompt(...args));
+  }
+
+  /** Only the host receipt can attach the early stream and parked draft to a new root. */
+  async function sendFirst(
+    board: WorkbenchState, send: () => Promise<SendPromptResult>,
+    goal?: { entry: GoalSession; objective: string; createdAt: number },
+  ) {
     if (firstSendRef.current) throw new Error('Wait for the first message to finish sending.');
     const first: FirstSend = {
       workspace: board.workspacePath, mode: ref.current.accessModes[NEW_CHAT_ACCESS_KEY],
@@ -2608,7 +2629,7 @@ export function App() {
     const checkout = checkoutIntent(ref.current);
     firstSendRef.current = first;
     try {
-      const result = await sendPrompt(...args);
+      const result = await send();
       const id = result.session_id;
       const confirmed = first.workspace && result.created_workspace === first.workspace &&
         id && id !== NEW_CHAT_ACCESS_KEY && !first.known.has(id) && !first.handoffs?.has(id) &&
@@ -2637,9 +2658,20 @@ export function App() {
         }
         return { ...result, migrated: 0 };
       }
+      if (goal && !sameGoalTarget(goal.entry.target, goalTarget(ref.current.board))) {
+        return { ...result, migrated: 0 };
+      }
+      // Review and cancellation leave the composer and chat untouched. A goal
+      // receives its local turn only after the native transaction succeeds.
       update((s) => ({
         ...s,
-        board: adoptSentSession(s.board, id),
+        ...(goal ? {
+          draft: restoredGoalDraft(goal.entry, s.draft), historyCursor: null, historyDraft: '',
+          goalSession: null, goalRevision: s.goalRevision + 1, focusSignal: s.focusSignal + 1,
+        } : {}),
+        board: goal
+          ? adoptSentSession(beginOptimisticTurn(s.board, goal.objective), id, goal.createdAt)
+          : adoptSentSession(s.board, id),
         chatDocks: adoptDraftDock(s.chatDocks, first.workspace, id),
         sourceComments: adoptSourceComments(s.sourceComments, first.workspace, id),
       }));
@@ -11735,9 +11767,9 @@ export function App() {
   function showGoal(anchor: HTMLElement | null, slash?: string) {
     const cur = ref.current;
     if (cur.goalSession || !workbenchInputAvailable(cur) || cur.paletteOpen ||
-        sendInFlightRef.current || mcpPromptBusyRef.current) return;
-    const target = asideTarget(cur.board);
-    const blocked = sideQuestionBlocked(cur);
+        firstSendRef.current || sendInFlightRef.current || mcpPromptBusyRef.current) return;
+    const target = goalTarget(cur.board);
+    const blocked = goalBlocked(cur);
     if (!target || blocked) {
       pushToast('info', blocked ?? 'Open a primary chat to manage a goal.');
       return;
@@ -11753,17 +11785,57 @@ export function App() {
     update((s) => ({ ...s, goalSession: entry }));
   }
 
+  function canReviewGoal(entry: GoalSession) {
+    const cur = ref.current;
+    return cur.goalSession === entry && !cur.board.busy && !firstSendRef.current && !goalChangeBlocked(cur) &&
+      !goalBlocked(cur) && sameGoalTarget(entry.target, goalTarget(cur.board));
+  }
+
+  async function launchGoal(entry: GoalSession, approval: GoalApproval, preview: GoalPreview) {
+    if (!canReviewGoal(entry)) throw new Error();
+    const { board } = ref.current;
+    const first = 'effort' in entry.target;
+    const id = preview.session_id;
+    if (first && (board.sessions.some((session) => session.id === id) ||
+        runningSessionIdsOf(board).includes(id) || hiddenRunningRef.current.has(id))) throw new Error();
+    const clearing = preview.action === 'clear';
+    const send = async () => {
+      const receipt = await approveGoal(approval);
+      if (receipt?.session_id !== id || receipt?.cleared !== clearing ||
+          receipt.created_workspace !== (first ? board.workspacePath : undefined)) throw new Error();
+      return receipt;
+    };
+    if (!clearing) manualGoals.current.add(id);
+    try {
+      if (first) {
+        const result = await sendFirst(board, send, {
+          entry, objective: preview.objective, createdAt: approval.target.created_at,
+        });
+        goalDrafts.current.delete(JSON.stringify(entry.target));
+        if (ref.current.board.activeSessionId === id) afterSessionAdopted(id, result.migrated);
+      } else await send();
+    } catch (reason) {
+      if (!clearing) manualGoals.current.delete(id);
+      throw reason;
+    }
+  }
+
+  function restoredGoalDraft(entry: GoalSession, draft: string) {
+    if (entry.command === undefined || draft !== entry.command) return draft;
+    const parked = draftForSession(entry.target.chat.session_id);
+    return parked === draft || isPrivatePrefix(parked) || isPrivateCommand(parked) ? '' : parked;
+  }
+
   function finishGoal(entry: GoalSession, completed?: 'set' | 'resume' | 'clear' | 'pause') {
     const cur = ref.current;
     if (cur.goalSession !== entry) return;
     if (completed === 'set') goalDrafts.current.delete(JSON.stringify(entry.target));
     const consume = completed && (completed === 'set' || completed === entry.intent || entry.intent === 'status') &&
       entry.command !== undefined && cur.draft === entry.command;
-    const parked = consume ? draftForSession(entry.target.chat.session_id) : '';
     update((s) => ({
       ...s, goalSession: null, goalRevision: s.goalRevision + 1,
       ...(consume ? {
-        draft: parked === cur.draft || isPrivatePrefix(parked) || isPrivateCommand(parked) ? '' : parked,
+        draft: restoredGoalDraft(entry, s.draft),
         historyDraft: '', historyCursor: null,
       } : {}),
     }));
@@ -16684,7 +16756,7 @@ export function App() {
     fast: offersFast ? { armed: state.fast?.status === 'armed', blocked: speedBlocked } : undefined,
     artifactsBlocked: artifactsBlocked(state),
     sideQuestion: { blocked: sideQuestionBlocked(state) },
-    goal: { blocked: sideQuestionBlocked(state) },
+    goal: { blocked: goalBlocked(state) },
     workspaceStats: { blocked: statsBlocked(state) },
     diagnosticsBlocked: diagnosticsBlocked(state),
     diagnosticsFiles: isTauri(),
@@ -19171,19 +19243,12 @@ export function App() {
       {goalEntry && (
         <GoalDialog session={goalEntry} busy={board.busy} blocked={goalChangeBlocked(state)}
           current={() => ref.current.goalSession === goalEntry}
-          canReview={() => {
-            const cur = ref.current;
-            return cur.goalSession === goalEntry && !cur.board.busy && !goalChangeBlocked(cur) &&
-              !sideQuestionBlocked(cur) && sameAsideTarget(goalEntry.target, asideTarget(cur.board));
-          }}
+          canReview={() => canReviewGoal(goalEntry)}
           onEdit={(objective) => {
             if (ref.current.goalSession !== goalEntry) return;
             goalDrafts.current.set(JSON.stringify(goalEntry.target), { command: goalEntry.command, objective });
           }}
-          onLaunch={(launching) => {
-            if (launching) manualGoals.current.add(goalEntry.target.chat.session_id);
-            else manualGoals.current.delete(goalEntry.target.chat.session_id);
-          }}
+          onApprove={(approval, preview) => launchGoal(goalEntry, approval, preview)}
           onClose={(completed) => finishGoal(goalEntry, completed)} />
       )}
       {state.sideQuestion && (

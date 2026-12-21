@@ -145,6 +145,9 @@ pub enum TerminalAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TabAction {
     Browse { query: String, focus: Option<Uuid> },
+    Closed { query: String, focus: Option<Uuid> },
+    Restore(Uuid),
+    History { forward: bool },
     Select(Uuid),
     Slot(usize),
     Cycle { reverse: bool, unread: bool },
@@ -220,6 +223,8 @@ pub enum Effect {
     SaveHandoffs(Uuid),
     /// Review or send the approved, one-use side question.
     Aside(Uuid),
+    /// A key-bound copy or fresh edit of a visible side answer.
+    AsideAnswer(Uuid),
     /// One host action bound to a visible local goal panel.
     Goal(Uuid),
     /// Browse already visible attachments or confirm removal of a staged file.
@@ -683,6 +688,7 @@ pub(super) mod workers;
 pub struct Composer {
     pub(super) rejected_setup: bool,
     pub(super) typed_goal: Option<Box<super::goal::Typed>>,
+    pub(super) copy_intent: Option<Box<super::clipboard::Intent>>,
     marks: marks::Marks,
     draft_marks: marks::Marks,
     edit: edit::Editor,
@@ -695,6 +701,15 @@ pub struct Composer {
 }
 
 impl Composer {
+    pub(super) fn copy_origin(&self) -> bool {
+        self.history_pos.is_none()
+            && !self.marks.has_paste()
+            && self.marks.mcp_pin.is_none()
+            && !self.rejected_setup
+            && self.selection().is_none()
+            && self.cursor == self.chars.len()
+    }
+
     pub(super) fn goal_id(&self) -> Option<Uuid> {
         if self.history_pos.is_some()
             || self.marks.has_paste()
@@ -745,6 +760,7 @@ impl Composer {
     pub fn set_text(&mut self, text: &str) {
         self.rejected_setup = false;
         self.typed_goal = None;
+        self.copy_intent = None;
         self.marks = Default::default();
         self.draft_marks = Default::default();
         self.edit = Default::default();
@@ -759,6 +775,7 @@ impl Composer {
     pub fn clear(&mut self) {
         self.rejected_setup = false;
         self.typed_goal = None;
+        self.copy_intent = None;
         self.marks = Default::default();
         self.draft_marks = Default::default();
         self.edit = Default::default();
@@ -1172,8 +1189,10 @@ pub enum Overlay {
     McpPrompt(Box<super::mcp_prompt::Panel>),
     /// Filter recent projects or select an existing checkout.
     Workspaces(super::workspace::WorkspaceMenu),
-    /// A live list of tab ids. Never copy parked drafts into this overlay.
+    /// Open or recently closed IDs. Never copy parked drafts into this overlay.
     Tabs {
+        closed: bool,
+        painted: Option<Uuid>,
         query: String,
         matches: Vec<Uuid>,
         selected: usize,
@@ -1412,6 +1431,7 @@ pub struct AppState {
     /// Only prompts submitted here establish a stable prefix for /btw.
     pub(super) aside_turn: Option<super::aside::Turn>,
     pub(super) goal_run: Option<Box<super::goal::Run>>,
+    pub(super) reply_groups: super::mini::summary::ReplyGroups,
     pub(super) mini_turn: Option<super::mini::summary::Measurement>,
     /// Changes when a restored transcript replaces the visible entries.
     pub(super) transcript_epoch: u64,
@@ -1618,6 +1638,7 @@ impl AppState {
             live_tab_job: None,
             aside_turn: None,
             goal_run: None,
+            reply_groups: Default::default(),
             mini_turn: None,
             transcript_epoch: 0,
             variant_request: None,
@@ -1880,6 +1901,7 @@ impl AppState {
         self.live_tab_job = None;
         self.aside_turn = None;
         self.goal_run = None;
+        self.reply_groups = Default::default();
         self.session_id = Some(session.id);
         self.model_menu.invalidate();
         self.model_menu.query.clear();
@@ -3393,6 +3415,10 @@ impl AppState {
             return CustomCommandSubmit::NotCommand;
         };
         let prompt = expand_command_template(&template, parsed.args_text);
+        if super::clipboard::command(&prompt) || super::clipboard::command(&draft) {
+            self.push_notice(NoticeKind::Warning, super::clipboard::DIRECT);
+            return CustomCommandSubmit::Rejected;
+        }
         if super::goal::command(&prompt) || super::goal::command(&draft) {
             self.push_notice(NoticeKind::Warning, super::goal::DIRECT);
             return CustomCommandSubmit::Rejected;
@@ -3929,8 +3955,12 @@ impl AppState {
                 menu.selected = wrap_index(menu.selected, menu.rows.len(), delta);
             }
             Overlay::Tabs {
-                selected, matches, ..
+                selected,
+                matches,
+                painted,
+                ..
             } => {
+                *painted = None;
                 *selected = wrap_index(*selected, matches.len(), delta);
             }
             Overlay::Sessions {
@@ -3976,12 +4006,22 @@ impl AppState {
             return self.queue_request(super::queue::QueueAction::Restore);
         }
         if let Overlay::Tabs {
-            matches, selected, ..
+            matches,
+            selected,
+            closed,
+            painted,
+            ..
         } = &self.overlay
         {
             let Some(&id) = matches.get(*selected) else {
                 return Vec::new();
             };
+            if *closed {
+                if *painted != Some(id) {
+                    return Vec::new();
+                }
+                return self.tab_request(TabAction::Restore(id), false);
+            }
             return self.tab_request(TabAction::Select(id), false);
         }
         if matches!(self.overlay, Overlay::Workspaces(_)) {
@@ -4308,7 +4348,10 @@ impl AppState {
                     BuiltinCommand::Stats => self.open_stats("", true),
                     BuiltinCommand::Debug => self.open_debug("", true),
                     BuiltinCommand::Lineage => self.request_lineage(true),
-                    BuiltinCommand::Copy => vec![Effect::Copy(CopyTarget::Reply)],
+                    BuiltinCommand::Copy => {
+                        self.prepare_copy();
+                        Vec::new()
+                    }
                     BuiltinCommand::Variants => vec![Effect::OpenVariants],
                     BuiltinCommand::Skills => vec![Effect::OpenSkills(String::new())],
                     BuiltinCommand::Editor => self.request_editor(true),

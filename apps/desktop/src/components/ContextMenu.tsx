@@ -238,6 +238,10 @@ export function dismissOnMenuScroll(event: Event, menu: HTMLElement | null, anch
   const target = event.target;
   if (!(target instanceof Element)) return true;
   if (menu?.contains(target)) return false;
+  // Chromium scrolls a long single-line input back to its start when the
+  // edit menu takes focus. The field itself has not moved on screen.
+  if (event.type === 'scroll' && target === anchor && anchor instanceof HTMLInputElement &&
+      anchor.isConnected && menu?.isConnected && menu.contains(document.activeElement)) return false;
   return event.type !== 'scroll' || !target.classList.contains('workbench-scroll') ||
     !anchor?.isConnected || target.contains(anchor);
 }

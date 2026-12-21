@@ -1,0 +1,326 @@
+use super::fork_picker::draw;
+use super::live_turns::{new_tab, wait_for_tab};
+use super::*;
+use crate::tui::state::TabAction;
+
+async fn history(host: &mut Host, forward: bool) {
+    host.tab_action(host.session_id, TabAction::History { forward })
+        .await;
+}
+
+async fn palette(host: &mut Host, query: &str) {
+    host_key(host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+    host.state.handle_paste(query);
+    assert!(matches!(host.state.overlay, Overlay::Palette(_)));
+    host_key_plain(host, KeyCode::Enter).await;
+}
+
+#[tokio::test]
+async fn tab_history_uses_focus_order_and_only_a_new_visit_discards_forward() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let a = host.session_id;
+    host.state.composer.set_text("alpha");
+    host.state.composer.move_left();
+    let b = new_tab(&mut host).await;
+    let c = new_tab(&mut host).await;
+    workspace_shortcut(&mut host, '1').await;
+    workspace_shortcut(&mut host, '3').await;
+    assert_eq!(host.session_id, c);
+    host.state.composer.set_text("charlie");
+    // In visible slot order the tab before C is B. History takes us to A.
+    workspace_shortcut(&mut host, '{').await;
+    assert_eq!(host.session_id, a);
+    assert_eq!(host.state.composer.text(), "alpha");
+    assert_eq!(host.state.composer.cursor(), 4);
+    workspace_shortcut(&mut host, '{').await;
+    assert_eq!(host.session_id, c);
+    assert_eq!(host.state.composer.text(), "charlie");
+    workspace_shortcut(&mut host, '}').await;
+    assert_eq!(host.session_id, a);
+    // Refused and redundant actions preserve forward history.
+    host.tab_action(a, TabAction::Select(Uuid::new_v4())).await;
+    workspace_shortcut(&mut host, '1').await;
+    palette(&mut host, "forward in tab history").await;
+    assert_eq!(host.session_id, c);
+    palette(&mut host, "back in tab history").await;
+    assert_eq!(host.session_id, a);
+    workspace_shortcut(&mut host, '2').await;
+    assert_eq!(host.session_id, b);
+    submit_draft(&mut host, "/tabs forward").await;
+    assert_eq!(host.session_id, b);
+    assert!(host.state.composer.is_empty());
+    submit_draft(&mut host, "/tabs back").await;
+    assert_eq!(host.session_id, a);
+    assert_eq!(host.state.composer.text(), "alpha");
+    host_key(&mut host, KeyCode::Char('i'), KeyModifiers::CONTROL).await;
+    assert_eq!(host.session_id, b);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn closed_picker_restores_only_the_painted_identity_and_keeps_the_remaining_stack() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.options.mini_replay = mini.then_some(2);
+        host.state.mini_replay = host.options.mini_replay;
+        let a = host.session_id;
+        host.rename_session(a, "Alpha isolate".into());
+        host.state.composer.set_text("hidden alpha draft");
+        host.state.composer.move_left();
+        let b = new_tab(&mut host).await;
+        host.rename_session(b, "Beta isolate".into());
+        host.state.composer.set_text("hidden beta draft");
+        let c = new_tab(&mut host).await;
+        host.tab_action(c, TabAction::Close(a)).await;
+        host.tab_action(c, TabAction::Close(b)).await;
+        assert_eq!(host.state.tabs.open.len(), 1);
+
+        submit_draft(&mut host, "/tabs closed").await;
+        assert!(matches!(
+            host.state.overlay,
+            Overlay::Tabs { closed: true, .. }
+        ));
+        for (w, h) in [(1, 1), (12, 7), (80, 3)] {
+            draw(&mut host, w, h);
+            host_key_plain(&mut host, KeyCode::Enter).await;
+            assert_eq!(host.session_id, c);
+        }
+        let view = draw(&mut host, 92, 23);
+        assert!(
+            view.contains("Recently closed tabs")
+                && view.contains("Beta isolate")
+                && view.contains("[draft]")
+        );
+        assert!(!view.contains("hidden alpha") && !view.contains("hidden beta"));
+        host.state.handle_paste("Alpha");
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, c);
+        let view = draw(&mut host, 92, 23);
+        assert!(view.contains("Alpha isolate") && !view.contains("Beta isolate"));
+        host.handle_terminal_event(Event::Resize(12, 7)).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, c);
+        draw(&mut host, 92, 23);
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, a);
+        assert_eq!(host.state.tabs.open[0].id, a);
+        assert_eq!(host.state.composer.text(), "hidden alpha draft");
+        assert_eq!(host.state.composer.cursor(), "hidden alpha draf".len());
+        assert_eq!(host.state.tabs.recently_closed().unwrap().id, b);
+        host_key(
+            &mut host,
+            KeyCode::Char('T'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        )
+        .await;
+        assert_eq!(host.session_id, b);
+        assert_eq!(host.state.composer.text(), "hidden beta draft");
+        assert!(host.state.tabs.recently_closed().is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_reenters_a_waiting_live_tab_without_restarting_or_acknowledging_its_question() {
+    let provider = MockAnthropic::start_scripted(vec![
+        tool_use_sse("hidden-left", "question", &question_args_one()),
+        text_sse("left completed"),
+    ])
+    .await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let left = host.session_id;
+    submit_draft(&mut host, "run left").await;
+    let job = host.active_job.unwrap();
+    let runner = host.turn_runner.clone().unwrap();
+    let broker = Arc::clone(&host.questions);
+    host.state.composer.set_text("left draft");
+    let right = new_tab(&mut host).await;
+    host.state.composer.set_text("right draft");
+    wait_for_tab(&mut host, left, true).await;
+    let question = host.live_tabs[&left]
+        .state
+        .pending_question
+        .as_ref()
+        .unwrap()
+        .question_id;
+    let repo = host.runtime.repository.clone();
+    repo.set_session_archived(left, true).unwrap();
+    history(&mut host, false).await;
+    assert_eq!(host.session_id, right);
+    assert!(host.live_tabs.contains_key(&left) && host.state.tabs.running[&left].waiting);
+    assert_eq!(host.state.composer.text(), "right draft");
+    repo.set_session_archived(left, false).unwrap();
+
+    history(&mut host, false).await;
+    assert_eq!(host.session_id, left);
+    assert_eq!(host.state.composer.text(), "left draft");
+    assert_eq!(host.active_job, Some(job));
+    assert!(Arc::ptr_eq(&host.questions, &broker));
+    assert!(!runner.is_cancelled());
+    history(&mut host, true).await;
+    assert_eq!(host.session_id, left);
+    assert_eq!(
+        host.state.pending_question.as_ref().unwrap().question_id,
+        question
+    );
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    history(&mut host, true).await;
+    assert_eq!(host.session_id, right);
+    assert_eq!(host.state.composer.text(), "right draft");
+    assert_eq!(provider.turn_requests().len(), 2);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn switched_workspaces_do_not_share_history_or_closed_drafts() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let other = second_workspace(&f);
+    let mut host = test_host(&f).await;
+    let foreign = host
+        .runtime
+        .repository
+        .create_session(&NewSession::new(
+            opencode_core::normalize_path(&other),
+            "test-cheap",
+        ))
+        .unwrap();
+    let original = host.session_id;
+    host.state.composer.set_text("my local draft");
+    let parked = new_tab(&mut host).await;
+    host.state.composer.set_text("parked at origin");
+    let latest = new_tab(&mut host).await;
+    host.rename_session(latest, "latest at origin".into());
+    host.tab_action(latest, TabAction::Close(parked)).await;
+    host.state.composer.set_text("present draft");
+    workspace_shortcut(&mut host, 'p').await;
+    host_type(&mut host, "second project").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, foreign.id);
+    for action in [
+        TabAction::History { forward: false },
+        TabAction::History { forward: true },
+        TabAction::Reopen,
+        TabAction::Restore(parked),
+    ] {
+        host.tab_action(foreign.id, action).await;
+        assert_eq!(host.session_id, foreign.id);
+    }
+    assert!(host.state.composer.is_empty());
+    workspace_shortcut(&mut host, 'p').await;
+    host_type(&mut host, "latest at origin").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, latest);
+    history(&mut host, false).await;
+    assert_eq!(host.session_id, original);
+    assert_eq!(host.state.composer.text(), "my local draft");
+    history(&mut host, true).await;
+    assert_eq!(host.session_id, latest);
+    assert_eq!(host.state.composer.text(), "present draft");
+    workspace_shortcut(&mut host, 'u').await;
+    assert_eq!(host.session_id, parked);
+    assert_eq!(host.state.composer.text(), "parked at origin");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn reopening_skips_archived_tabs_and_rejects_a_changed_target_after_selection() {
+    let provider = MockAnthropic::start().await;
+    for case in ["moved", "archived", "deleted", "origin", "reopen"] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        let repo = host.runtime.repository.clone();
+        let a = host.session_id;
+        host.state.composer.set_text("parked secret draft");
+        let b = new_tab(&mut host).await;
+        let c = new_tab(&mut host).await;
+        host.state.composer.set_text("present draft");
+        host.tab_action(c, TabAction::Close(a)).await;
+        host.tab_action(c, TabAction::Close(b)).await;
+        repo.update_session_title(a, "tui-test-key").unwrap();
+        repo.set_session_archived(b, true).unwrap();
+        workspace_shortcut(&mut host, 't').await;
+        host_key(&mut host, KeyCode::Char('l'), KeyModifiers::CONTROL).await;
+        assert!(
+            matches!(&host.state.overlay,Overlay::Tabs{closed:true,matches,..} if matches.as_slice()==[a])
+        );
+        let view = draw(&mut host, 92, 25);
+        assert!(view.contains("Private chat"), "{view}");
+        assert!(!view.contains("tui-test-key") && !view.contains("parked secret draft"));
+        host_key(&mut host, KeyCode::Char('l'), KeyModifiers::CONTROL).await;
+        assert!(matches!(
+            host.state.overlay,
+            Overlay::Tabs { closed: false, .. }
+        ));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+
+        if case == "reopen" {
+            workspace_shortcut(&mut host, 'u').await;
+            assert_eq!(host.session_id, a);
+            assert_eq!(host.state.composer.text(), "parked secret draft");
+            assert!(!draw(&mut host, 132, 28).contains("tui-test-key"));
+            assert_eq!(repo.get_session(a).unwrap().unwrap().title, "tui-test-key");
+            continue;
+        }
+        palette(&mut host, "recently closed tabs").await;
+        draw(&mut host, 92, 25);
+        match case {
+            "moved" => {
+                repo.move_session_to_workspace(a, "/other").unwrap();
+            }
+            "archived" => repo.set_session_archived(a, true).unwrap(),
+            "deleted" => assert!(repo.delete_session(a).unwrap()),
+            _ => host.state.tabs.open[0].parent = Some(Uuid::new_v4()),
+        }
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, c, "{case}");
+        assert_eq!(host.state.composer.text(), "present draft");
+        assert!(!rendered_screen(&host.state).contains("parked secret draft"));
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn history_skips_old_owners_and_the_children_of_archived_chats() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let a = host.session_id;
+    let parent = new_tab(&mut host).await;
+    let worker = saved_session(&host, "worker", Some(parent));
+    host.load_session(worker.id).await;
+    let changed = new_tab(&mut host).await;
+    let active = new_tab(&mut host).await;
+    host.state.composer.set_text("keep me");
+    host.state
+        .tabs
+        .open
+        .iter_mut()
+        .find(|tab| tab.id == changed)
+        .unwrap()
+        .parent = Some(parent);
+    host.runtime
+        .repository
+        .set_session_archived(parent, true)
+        .unwrap();
+    history(&mut host, false).await;
+    assert_eq!(host.session_id, a);
+    assert!(host.state.tabs.find(worker.id).is_none());
+    assert!(host.state.tabs.find(parent).is_none());
+    assert!(host.state.tabs.find(changed).is_none());
+    history(&mut host, true).await;
+    assert_eq!(host.session_id, active);
+    assert_eq!(host.state.composer.text(), "keep me");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

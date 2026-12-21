@@ -1,12 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
 import { Target, X } from 'lucide-react';
 import {
-  approveGoal, cancelGoalReview, pauseGoal, prepareGoal, readGoal,
-  type AsideTarget, type GoalAction, type GoalPreview, type GoalView,
+  cancelGoalReview, pauseGoal, prepareGoal, readGoal,
+  type AsideTarget, type GoalAction, type GoalApproval, type GoalPreview, type GoalView,
 } from '../contract';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import {
-  goalContext, goalError, goalFailure, goalLabel, validGoalReview, validGoalView, type GoalSession,
+  goalApprovalTarget, goalContext, goalError, goalFailure, goalLabel, validGoalView, type GoalSession,
 } from '../lib/goal';
 import { getContextMenuRequest } from './ContextMenu';
 
@@ -71,11 +71,17 @@ interface Props {
   current: () => boolean;
   canReview: () => boolean;
   onEdit: (text: string) => void;
-  onLaunch: (launching: boolean) => void;
+  onApprove: (approval: GoalApproval, preview: GoalPreview) => Promise<void>;
   onClose: (completed?: GoalAction['kind'] | 'pause') => void;
 }
 
-type Review = { preview: GoalPreview; request: string; status: GoalView; action: GoalAction };
+type Review = {
+  preview: GoalPreview;
+  request: string;
+  target: AsideTarget;
+  status: GoalView | null | undefined;
+  action: GoalAction;
+};
 type Pending = 'preparing' | 'changing' | 'pausing';
 
 function revoke(request: string) {
@@ -86,10 +92,12 @@ const labels: Record<GoalPreview['action'], string> = {
   start: 'Start goal', replace: 'Replace goal', clear: 'Clear goal', resume: 'Resume goal',
 };
 
-export function GoalDialog({ session, busy, blocked, current, canReview, onEdit, onLaunch, onClose }: Props) {
+export function GoalDialog({ session, busy, blocked, current, canReview, onEdit, onApprove, onClose }: Props) {
   const { target, intent } = session;
   const [revision, setRevision] = useState(0);
-  const status = useGoalStatus({ target, busy, revision });
+  const first = 'effort' in target;
+  const status = useGoalStatus({ target: first ? null : target, busy, revision });
+  const loaded = first || !!status;
   const [objective, setObjective] = useState(session.objective);
   const [review, setReview] = useState<Review | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
@@ -143,7 +151,7 @@ export function GoalDialog({ session, busy, blocked, current, canReview, onEdit,
     node.scrollTop = 0;
     composing.current = false;
     if (!review) {
-      if (status && !pending) {
+      if (loaded && !pending) {
         const selector = intent === 'set' || (intent === 'status' && !goal) ? 'textarea' : '[data-intent="' + intent + '"]';
         (dialog.current?.querySelector<HTMLElement>(selector + ':enabled') ?? node).focus({ preventScroll: false });
       }
@@ -175,7 +183,7 @@ export function GoalDialog({ session, busy, blocked, current, canReview, onEdit,
       cancelAnimationFrame(frame);
       painted.current = null;
     };
-  }, [review, !!status, intent]);
+  }, [review, loaded, intent]);
 
   function edit(message: string | null = null) {
     discard();
@@ -193,8 +201,8 @@ export function GoalDialog({ session, busy, blocked, current, canReview, onEdit,
   }, [status, unavailable, review]);
 
   async function prepare(action: GoalAction) {
-    if (!owns() || !canReview() || unavailable || !status || claim.current || changing.current ||
-        composing.current || (action.kind === 'set' && (!objective.trim() || problem))) return;
+    if (!owns() || !canReview() || unavailable || !loaded || claim.current || changing.current ||
+        composing.current || (first && action.kind !== 'set') || (action.kind === 'set' && (!objective.trim() || problem))) return;
     if (typeof globalThis.crypto?.randomUUID !== 'function') {
       setError('A secure review could not be created.');
       return;
@@ -205,11 +213,12 @@ export function GoalDialog({ session, busy, blocked, current, canReview, onEdit,
     setPending('preparing');
     try {
       const result = await prepareGoal({
-        target, request_id: request, context: goalContext, expected_revision: status.goal?.revision ?? null, action,
+        target, request_id: request, context: goalContext, expected_revision: status?.goal?.revision ?? null, action,
       });
       if (!owns() || claim.current !== request) return revoke(request);
-      if (!canReview() || !validGoalReview(result, target, status, action)) throw new Error();
-      setReview({ preview: result, request, status, action });
+      const verified = goalApprovalTarget(result, target, status, action);
+      if (!canReview() || !verified) throw new Error();
+      setReview({ preview: result, request, target: verified, status, action });
       setPending(null);
     } catch (reason) {
       if (owns() && claim.current === request) edit(goalFailure(reason));
@@ -221,27 +230,23 @@ export function GoalDialog({ session, busy, blocked, current, canReview, onEdit,
     if (!event.isTrusted || !review || !owns() || changing.current || !canReview() ||
         painted.current !== review || claim.current !== review.request || unavailable ||
         !ready || !readable() || review.status !== status || getContextMenuRequest()) return;
-    const clearing = review.action.kind === 'clear';
     changing.current = true;
     setPending('changing');
-    if (!clearing) onLaunch(true);
     try {
-      const receipt = await approveGoal({
-        target, request_id: review.request, review_id: review.preview.review_id, context: goalContext,
-      });
-      if (receipt?.session_id !== target.chat.session_id || receipt?.cleared !== clearing) throw new Error();
+      await onApprove({
+        target: review.target, request_id: review.request, review_id: review.preview.review_id, context: goalContext,
+      }, review.preview);
       claim.current = null;
       // The host returns success only after committing this exact prompt or clear.
       onClose(review.action.kind);
     } catch (reason) {
-      if (!clearing) onLaunch(false);
       changing.current = false;
       if (owns()) edit(goalFailure(reason, true));
     }
   }
 
   async function pause(event: MouseEvent<HTMLButtonElement>) {
-    if (!event.isTrusted || !owns() || !status?.active_turn || changing.current || document.hidden) return;
+    if (first || !event.isTrusted || !owns() || !status?.active_turn || changing.current || document.hidden) return;
     changing.current = true;
     setPending('pausing');
     try {
@@ -280,6 +285,10 @@ export function GoalDialog({ session, busy, blocked, current, canReview, onEdit,
                   {preview.action === 'replace' && <p>This replaces the saved objective and resets its progress.</p>}
                   {preview.action === 'resume' && <p>This starts a fresh budget of checks for the paused goal.</p>}
                   <p><strong>{preview.provider} · {preview.model}</strong></p>
+                  {first && (
+                    <p>New chat in <strong>{target.chat.workspace}</strong><br />
+                      Agent {target.chat.agent} · {target.mode} mode · {target.effort} effort · Ask access</p>
+                  )}
                   <p>The objective will be added to this chat. The model may continue working and run up to{' '}
                     <strong>{preview.max_checks} extra checks</strong> on the objective and final answers without tools.
                     Normal permission prompts still apply. The goal won’t resume on its own.</p>
@@ -288,13 +297,13 @@ export function GoalDialog({ session, busy, blocked, current, canReview, onEdit,
                 </>
               )}
             </>
-          ) : status ? (
+          ) : loaded ? (
             <>
-              {goal && (
+              {status && goal && (
                 <>
                   <strong>{goalLabel(status)} · {goal.rounds} {goal.rounds === 1 ? 'check' : 'checks'}</strong>
-                  <pre aria-label="Saved objective">{goal.objective}</pre>
-                  {!active && goal.reason && <p>{goal.reason}</p>}
+                  <pre className="goal-detail" role="region" tabIndex={0} aria-label="Saved objective">{goal.objective}</pre>
+                  {!active && goal.reason && <p className="goal-detail" role="region" tabIndex={0} aria-label="Goal progress">{goal.reason}</p>}
                   {!active && (
                     <div className="goal-actions">
                       {!goal.complete && <button type="button" className="button" data-intent="resume"
@@ -305,7 +314,8 @@ export function GoalDialog({ session, busy, blocked, current, canReview, onEdit,
                   )}
                 </>
               )}
-              {!goal && <p>No goal is saved for this chat.</p>}
+              {first ? <p>A new chat will be saved only after you approve this goal.</p>
+                : !goal && <p>No goal is saved for this chat.</p>}
               {unavailable && !active && <p role="status">{unavailable}</p>}
               {!active && (
                 <>
@@ -337,7 +347,7 @@ export function GoalDialog({ session, busy, blocked, current, canReview, onEdit,
                 {ready ? labels[preview.action] : 'Scroll to review'}
               </button>
             </>
-          ) : !status ? <button type="button" className="button" disabled={status === undefined}
+          ) : !loaded ? <button type="button" className="button" disabled={status === undefined}
             onClick={() => setRevision((n) => n + 1)}>Reload</button>
           : active ? <button type="button" className="button" onClick={pause} data-intent="pause">Pause goal</button>
           : <button type="button" className="button button-primary" onClick={() => prepare({ kind: 'set', objective })}

@@ -74,6 +74,8 @@ mod goal_host;
 pub use aside_guard::Guard;
 mod attention;
 mod clipboard;
+#[path = "clipboard_host.rs"]
+mod clipboard_host;
 #[path = "credentials_host.rs"]
 mod credentials_host;
 #[path = "diff_host.rs"]
@@ -235,8 +237,11 @@ pub(crate) struct Host {
     live_tabs: std::collections::BTreeMap<Uuid, Box<Host>>,
     live_checked: Option<std::time::Instant>,
     // Only the foreground host owns a strong reference. A parked or
-    // dropped tab immediately revokes pending Git removal callbacks.
+    // dropped tab revokes pending checkout removals and paid handoffs.
     checkout_owner: Arc<()>,
+    // A live target can report the end of its own turn once. The source
+    // tool owns the prompt and consent. Neither is stored in this host.
+    handoff_wait: Option<session_control::Handoff>,
     saved_drafts: Option<stash_host::store::Store>,
     variant_base: Option<local_commands::VariantDefaults>,
     options: TuiOptions,
@@ -577,6 +582,7 @@ impl Host {
             live_tabs: Default::default(),
             live_checked: None,
             checkout_owner: Arc::new(()),
+            handoff_wait: None,
             workspaces: workspace_host::Workspaces::new(&runtime.workspace_root),
             saved_drafts: stash_host::store::Store::new(&runtime),
             runtime,
@@ -646,6 +652,11 @@ impl Host {
                 NoticeKind::Warning,
                 "Use /paste-image or Ctrl+X Y in the terminal to read the clipboard.",
             );
+            return;
+        }
+        if super::clipboard::command(prompt) {
+            self.state
+                .push_notice(NoticeKind::Warning, super::clipboard::DIRECT);
             return;
         }
         if super::goal::command(prompt) {
@@ -1060,7 +1071,17 @@ impl Host {
                     );
                 }
                 for effect in effects {
-                    self.execute_effect(effect).await;
+                    match effect {
+                        Effect::Copy(target) if !clipboard => {
+                            self.copy_from_key(key, target, super::clipboard::send_reviewed)
+                                .await
+                        }
+                        Effect::AsideAnswer(id) if !clipboard => {
+                            self.answer_from_key(key, id, super::clipboard::send_reviewed)
+                                .await
+                        }
+                        other => self.execute_effect(other).await,
+                    }
                 }
             }
             Event::Paste(_) if self.state.user_shell.running() => {}
@@ -1140,6 +1161,9 @@ impl Host {
                 }
                 if let Overlay::Handoffs(menu) = &mut self.state.overlay {
                     menu.disarm();
+                }
+                if let Overlay::Tabs { painted, .. } = &mut self.state.overlay {
+                    *painted = None;
                 }
                 if let Overlay::Diff(menu) = &mut self.state.overlay {
                     menu.invalidate_files();
@@ -1468,7 +1492,11 @@ impl Host {
                 }
             }
             Effect::CopyDebug(ticket) => self.state.copy_debug(ticket).await,
-            Effect::Copy(target) => super::clipboard::copy(&mut self.state, target).await,
+            // Only handle_terminal_event carries proof of a physical key.
+            Effect::AsideAnswer(_) => {}
+            Effect::Copy(_) => self
+                .state
+                .push_notice(NoticeKind::Warning, super::clipboard::DIRECT),
             Effect::Media { session, action } => self.media_action(session, action),
             Effect::Jobs(id) => self.authorize_jobs(id),
             Effect::Workers(id) => self.workers_action(id).await,
@@ -1873,6 +1901,11 @@ impl Host {
     }
 
     fn steer_turn(&mut self, session: Uuid) {
+        if super::clipboard::command(&self.state.composer.text()) {
+            self.state
+                .push_notice(NoticeKind::Warning, super::clipboard::DIRECT);
+            return;
+        }
         if super::goal::command(&self.state.composer.text()) {
             self.state
                 .push_notice(NoticeKind::Warning, super::goal::DIRECT);
@@ -1903,6 +1936,11 @@ impl Host {
     }
 
     fn start_turn(&mut self, prompt: String, source: TurnSource) {
+        if super::clipboard::command(&prompt) {
+            self.state
+                .push_notice(NoticeKind::Warning, super::clipboard::DIRECT);
+            return;
+        }
         if super::goal::command(&prompt) {
             self.state
                 .push_notice(NoticeKind::Warning, super::goal::DIRECT);
@@ -2662,6 +2700,7 @@ impl Host {
     /// handles (used before creating or switching sessions).
     fn cancel_turn(&mut self) {
         self.checkout_owner = Arc::new(());
+        self.handoff_wait = None;
         self.state.abort_aside_turn();
         self.state.interrupt_queue();
         self.state.followups.pause();
@@ -2684,6 +2723,7 @@ impl Host {
 
     fn cancel_active_work(&mut self) {
         self.checkout_owner = Arc::new(());
+        self.handoff_wait = None;
         self.state.abort_aside_turn();
         self.state.prompt_images = None;
         self.bells = Default::default();
@@ -2908,6 +2948,12 @@ impl Host {
                 "Cannot start a command while a turn is running — press Esc to cancel first",
             );
             self.state.composer.set_text(&invocation.draft);
+            return;
+        }
+        if super::clipboard::command(&invocation.draft)
+            || super::clipboard::command(&invocation.prompt)
+        {
+            self.fail_command(&invocation, super::clipboard::DIRECT);
             return;
         }
         if super::goal::command(&invocation.draft) || super::goal::command(&invocation.prompt) {
@@ -3569,6 +3615,11 @@ impl Host {
                 self.finish_goal(job_id);
                 self.state
                     .finish_aside_turn(job_id, can_continue && !denied);
+                if let Some(waiter) = self.handoff_wait.take() {
+                    if can_continue && !denied && self.state.queued().is_none() {
+                        waiter.complete(self, job_id);
+                    }
+                }
                 // Recheck the source after the turn, before dispatching any
                 // queued prompt. Other clients can delete this session.
                 let eligible = can_continue
@@ -3761,6 +3812,7 @@ mod tests {
     mod aside;
     mod attention;
     mod clipboard_image;
+    mod clipboard_text;
     mod credentials;
     mod debug;
     mod diagnostics;
@@ -3796,6 +3848,7 @@ mod tests {
     mod session_settings;
     mod sidebar;
     mod stats;
+    mod tab_history;
     mod tabs;
     mod todos;
     mod usage;
@@ -3901,6 +3954,19 @@ mod tests {
         }
 
         async fn start_scripted(responses: Vec<String>) -> Self {
+            Self::start_with_gate(responses, None).await
+        }
+
+        /// Hold only the first non-title response until its test releases it.
+        /// Other tabs can make independent requests in the meantime.
+        async fn start_with_gate(
+            responses: Vec<String>,
+            gate: Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        ) -> Self {
+            let gate = Arc::new(Mutex::new(gate));
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind mock provider");
@@ -3916,6 +3982,7 @@ mod tests {
                     };
                     let recorded = Arc::clone(&recorded);
                     let scripted = Arc::clone(&scripted);
+                    let gate = Arc::clone(&gate);
                     tokio::spawn(async move {
                         let mut buffer: Vec<u8> = Vec::new();
                         let mut scratch = [0u8; 4096];
@@ -3966,11 +4033,17 @@ mod tests {
                         let payload = if body.contains("You create short titles") {
                             text_sse("Mock TUI title")
                         } else {
-                            scripted
+                            let hold = gate.lock().unwrap().take();
+                            let response = scripted
                                 .lock()
                                 .ok()
                                 .and_then(|mut queue| queue.pop_front())
-                                .unwrap_or_else(|| text_sse("TUI auto response"))
+                                .unwrap_or_else(|| text_sse("TUI auto response"));
+                            if let Some((arrived, release)) = hold {
+                                let _ = arrived.send(());
+                                let _ = release.await;
+                            }
+                            response
                         };
                         let head = format!(
                             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",

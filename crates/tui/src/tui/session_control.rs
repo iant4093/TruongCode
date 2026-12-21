@@ -15,12 +15,17 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+#[path = "session_control/create.rs"]
+mod create;
 #[path = "session_control/idle.rs"]
 mod idle;
 #[path = "session_control/live.rs"]
 mod live;
 #[path = "session_control/move_chat.rs"]
 mod move_chat;
+#[path = "session_control/queue.rs"]
+mod queue;
+pub(super) use queue::Handoff;
 #[path = "session_control/remove.rs"]
 mod remove;
 #[path = "session_control/worktrees.rs"]
@@ -48,9 +53,7 @@ enum Action {
     WorktreeCreate {
         name: String,
     },
-    Create {
-        title: String,
-    },
+    Create(Box<create::Input>),
     Rename {
         session_id: Option<Uuid>,
         title: String,
@@ -58,6 +61,8 @@ enum Action {
     Prompt {
         session_id: Uuid,
         text: String,
+        #[serde(default)]
+        queue: bool,
     },
     Interrupt {
         session_id: Uuid,
@@ -66,7 +71,8 @@ enum Action {
 
 #[derive(PartialEq)]
 enum Dispatch {
-    Metadata,
+    Rename,
+    Create(Box<create::Selection>),
     Live(live::Work),
     Idle(idle::Start),
 }
@@ -90,6 +96,7 @@ pub(super) struct Request {
 }
 
 enum Step {
+    CheckDirectory(String, oneshot::Sender<Result<(), ToolError>>),
     Removal(
         Arc<remove::Preview>,
         oneshot::Sender<Result<remove::Lease, ToolError>>,
@@ -103,13 +110,18 @@ enum Step {
         Option<Arc<worktrees::Preview>>,
         oneshot::Sender<Result<worktrees::Scope, ToolError>>,
     ),
-    Prepare(Action, oneshot::Sender<Result<Review, ToolError>>),
+    Prepare(Action, oneshot::Sender<Result<queue::Proposal, ToolError>>),
     Apply(Box<Review>, Reply),
 }
 
 impl Request {
     pub(super) fn handle(self, host: &mut Host) {
         match self.step {
+            Step::CheckDirectory(value, tx) => {
+                if !tx.is_closed() {
+                    let _ = tx.send(create::check_directory(host, &self.ctx, &value));
+                }
+            }
             Step::Removal(preview, tx) => {
                 if !tx.is_closed() {
                     let _ = tx.send(preview.verify(host, &self.ctx));
@@ -132,7 +144,7 @@ impl Request {
             }
             Step::Prepare(action, tx) => {
                 if !tx.is_closed() {
-                    let _ = tx.send(prepare(host, &self.ctx, action));
+                    let _ = tx.send(queue::prepare(host, &self.ctx, action));
                 }
             }
             Step::Apply(review, tx) => {
@@ -193,13 +205,17 @@ impl Tool for SessionTool {
 
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(self.name(),
-            "Only when the user asks, propose an action on a primary chat in this project. Create makes an empty Build chat. Create and rename require a title. Omit session_id for this chat, new chats and worktree actions. Prompt forwards text to another open tab without collecting its reply. It steers a live turn or starts a new billed turn in an idle tab. Interrupt stops the reviewed tab's current turn, workers and active background commands. Both require its exact session_id. Use worktree_list for managed checkouts and worktree_create with a short name to create one at the current commit without startup scripts or switching chats. Use worktree_remove only on explicit request to remove a clean, unused checkout by name. Its branch and commits are kept. Move takes another idle, unopened primary session_id and managed worktree name. The chat and its children move together, leaving files in place and clearing local history and saved goals. Each action requires individual approval. Never include credentials.",
+            "Only when the user asks, propose an action on a primary chat in this project. Create starts an empty chat. Optional fields are title, existing directory in this project, primary agent and model (catalog ID or provider/ID, optionally #variant or #default). Rename requires a title. Omit session_id for this chat, new chats and worktree actions. Prompt forwards text to another open tab without collecting its reply. It starts a new billed turn in an idle tab. In a running tab it steers immediately unless queue is true. Queue waits up to 90 seconds for that turn to finish successfully, then starts one new billed turn. Interrupt stops the reviewed tab's current turn, workers and active background commands. Both require its exact session_id. Use worktree_list for managed checkouts and worktree_create with a short name to create one at the current commit without startup scripts or switching chats. Use worktree_remove only on explicit request to remove a clean, unused checkout by name. Its branch and commits are kept. Move takes another idle, unopened primary session_id and managed worktree name. The chat and its children move together, leaving files in place and clearing local history and saved goals. Each action requires individual approval. Never include credentials.",
             json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
                 "action":{"type":"string","enum":["create","rename","prompt","interrupt","worktree_list","worktree_create","worktree_remove","move"]},
                 "session_id":{"type":"string","format":"uuid"},
                 "title":{"type":"string","minLength":1,"maxLength":TITLE_LIMIT},
+                "agent":{"type":"string","minLength":1,"maxLength":64,"description":"Create only. build, plan, explore or a configured primary agent."},
+                "directory":{"type":"string","minLength":1,"maxLength":1024,"description":"Create only. Existing workspace folder, defaults to the current folder."},
+                "model":{"type":"string","minLength":1,"maxLength":256},
                 "name":{"type":"string","minLength":1,"description":"Managed checkout name, never a path. For worktree_create, worktree_remove and move."},
-                "text":{"type":"string","minLength":1,"maxLength":live::MAX_TEXT}
+                "text":{"type":"string","minLength":1,"maxLength":live::MAX_TEXT},
+                "queue":{"type":"boolean","description":"Prompt only. Wait for a running turn, then start a new one instead of steering."}
             }}))
     }
 
@@ -210,9 +226,10 @@ impl Tool for SessionTool {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         ctx.ensure_writable()?;
         // Never echo free-form input (including an invalid session ID) into the transcript.
-        let action: Action = serde_json::from_value(args).map_err(|_| ToolError::InvalidArguments(
-            "Invalid arguments: use a short title for create or rename, session_id and text for prompt, session_id for interrupt, no arguments for worktree_list, a name for worktree_create or worktree_remove, or session_id and name for move.".into()))?;
+        let mut action: Action = serde_json::from_value(args).map_err(|_| ToolError::InvalidArguments(
+            "Invalid arguments: use an optional title, model, agent and directory for create, a short title for rename, session_id and text for prompt, session_id for interrupt, no arguments for worktree_list, a name for worktree_create or worktree_remove, or session_id and name for move.".into()))?;
         match action {
+            Action::Create(ref mut input) => input.resolve(self, ctx).await?,
             Action::Move { session_id, name } => {
                 return move_chat::execute(self, ctx, session_id, name).await
             }
@@ -223,15 +240,10 @@ impl Tool for SessionTool {
             }
             _ => {}
         }
-        let review = self
+        let proposal = self
             .exchange(ctx, |reply| Step::Prepare(action, reply))
             .await?;
-        ctx.check_permission_with_description(
-            PermissionAction::Subagent,
-            review.resource.clone(),
-            Some(review.description.clone()),
-        )
-        .await?;
+        let review = proposal.approve(ctx).await?;
         self.exchange(ctx, |reply| Step::Apply(Box::new(review), reply))
             .await
     }
@@ -319,54 +331,41 @@ fn prepare(host: &Host, ctx: &ToolContext, action: Action) -> Result<Review, Too
         | Action::WorktreeCreate { .. }
         | Action::WorktreeRemove { .. }
         | Action::Move { .. } => return Err(stale()),
-        Action::Create { title } | Action::Rename { title, .. } if safe(title, TITLE_LIMIT) => {
-            title
-        }
-        Action::Create { .. } | Action::Rename { .. } => {
-            return Err(ToolError::InvalidInput(PRIVATE.into()))
-        }
-        Action::Prompt { session_id, text } => {
-            return live::review(host, &owner, job, *session_id, Some(text), &protected)
-        }
+        Action::Create(input) => return input.review(host, ctx, &owner, job, &protected),
+        Action::Rename { title, .. } if safe(title, TITLE_LIMIT) => title,
+        Action::Rename { .. } => return Err(ToolError::InvalidInput(PRIVATE.into())),
+        Action::Prompt {
+            session_id,
+            text,
+            queue: true,
+        } => return idle::review(host, &owner, job, *session_id, text, &protected, true),
+        Action::Prompt {
+            session_id,
+            text,
+            queue: false,
+        } => return live::review(host, &owner, job, *session_id, Some(text), &protected),
         Action::Interrupt { session_id } => {
             return live::review(host, &owner, job, *session_id, None, &protected)
         }
     };
-    let (target, resource, details) = match &action {
-        Action::Create { .. } => {
-            if !safe(&runtime.model.id, 256) {
-                return Err(stale());
-            }
-            (
-                None,
-                "session://create".into(),
-                format!(
-                    "Create an empty Build chat. No prompt will be sent.\nTitle: {}\nModel: {}",
-                    json!(title),
-                    json!(runtime.model.id)
-                ),
-            )
-        }
-        Action::Rename { session_id, .. } => {
-            let id = session_id.unwrap_or(owner.id);
-            let row = primary(runtime, id)?;
-            if !row.title.is_empty() && !safe(&row.title, TITLE_LIMIT) {
-                return Err(ToolError::InvalidInput(PRIVATE.into()));
-            }
-            if row.title == *title {
-                return Err(ToolError::InvalidInput(
-                    "This chat already has that title.".into(),
-                ));
-            }
-            let details = format!(
-                "Rename chat {id}\nCurrent title: {}\nNew title: {}",
-                json!(row.title),
-                json!(title)
-            );
-            (Some(row), format!("session://rename/{id}"), details)
-        }
-        _ => return Err(stale()),
+    let Action::Rename { session_id, .. } = &action else {
+        return Err(stale());
     };
+    let id = session_id.unwrap_or(owner.id);
+    let row = primary(runtime, id)?;
+    if !row.title.is_empty() && !safe(&row.title, TITLE_LIMIT) {
+        return Err(ToolError::InvalidInput(PRIVATE.into()));
+    }
+    if row.title == *title {
+        return Err(ToolError::InvalidInput(
+            "This chat already has that title.".into(),
+        ));
+    }
+    let details = format!(
+        "Rename chat {id}\nCurrent title: {}\nNew title: {}",
+        json!(row.title),
+        json!(title)
+    );
     let description = format!("Workspace: {}\n{details}", json!(workspace));
     if protected.contains(&description) || !runtime.can_forward_verbatim(&description) {
         return Err(ToolError::InvalidInput(PRIVATE.into()));
@@ -375,15 +374,16 @@ fn prepare(host: &Host, ctx: &ToolContext, action: Action) -> Result<Review, Too
         job,
         owner_created_at: owner.created_at,
         action,
-        target,
-        dispatch: Dispatch::Metadata,
-        resource,
+        target: Some(row),
+        dispatch: Dispatch::Rename,
+        resource: format!("session://rename/{id}"),
         description,
     })
 }
 
 fn apply(host: &mut Host, ctx: &ToolContext, review: Review, reply: Reply) {
     if ctx.cancel.is_cancelled()
+        || matches!(&review.action, Action::Prompt { session_id, queue: true, .. } if host.live_tabs.contains_key(session_id))
         || !prepare(host, ctx, review.action.clone()).is_ok_and(|current| current == review)
     {
         let _ = reply.send(Err(stale()));
@@ -394,46 +394,36 @@ fn apply(host: &mut Host, ctx: &ToolContext, review: Review, reply: Reply) {
         Dispatch::Idle(start) => {
             return start.launch(host, ctx, review.action, review.target, reply)
         }
-        Dispatch::Metadata => metadata(host, review.action, review.target),
+        Dispatch::Rename => rename(host, review.action, review.target),
+        Dispatch::Create(selection) => selection.save(host, ctx),
     };
     let _ = reply.send(result);
 }
 
-fn metadata(
-    host: &mut Host,
+fn rename(
+    host: &Host,
     action: Action,
     target: Option<SessionRecord>,
 ) -> Result<ToolOutput, ToolError> {
-    let runtime = &host.runtime;
-    let row = match action {
-        Action::Create { title } => {
-            let new = NewSession::new(&runtime.workspace_key, &runtime.model.id).with_title(title);
-            runtime
-                .repository
-                .create_session(&new)
-                .map_err(|_| stale())?
-        }
-        Action::Rename { title, .. } => {
-            let row = target.as_ref().ok_or_else(stale)?;
-            runtime
-                .repository
-                .rename_reviewed_session(row, &title)
-                .map_err(|_| stale())?
-                .ok_or_else(stale)?
-        }
-        _ => return Err(stale()),
+    let (Action::Rename { title, .. }, Some(previous)) = (action, target) else {
+        return Err(stale());
     };
+    let runtime = &host.runtime;
+    let row = runtime
+        .repository
+        .rename_reviewed_session(&previous, &title)
+        .map_err(|_| stale())?
+        .ok_or_else(stale)?;
+    Ok(announce(runtime, &row, "Renamed"))
+}
+
+fn announce(runtime: &Runtime, row: &SessionRecord, verb: &str) -> ToolOutput {
     runtime.events.publish(AgentEvent::SessionUpdated {
         session_id: row.id,
         title: Some(row.title.clone()),
         updated_at: row.updated_at,
     });
-    let verb = if target.is_some() {
-        "Renamed"
-    } else {
-        "Created"
-    };
     let mut output = ToolOutput::text(format!("{verb} chat {}.", row.id));
     output.metadata = json!({"session_id":row.id});
-    Ok(output)
+    output
 }

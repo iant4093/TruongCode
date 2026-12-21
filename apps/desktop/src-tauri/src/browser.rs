@@ -655,14 +655,26 @@ impl BrowserSelectionPage {
         }
     }
 
+    fn matches(&self, tab: &BrowserTab) -> bool {
+        tab.state.page_open
+            && tab.id == self.tab_id
+            && tab.nav_generation == self.navigation
+            && tab.state.url == self.url
+    }
+
     fn current(&self, inner: &BrowserInner) -> bool {
-        inner.active_tab().is_some_and(|tab| {
-            tab.state.page_open
-                && !tab.state.loading
-                && tab.id == self.tab_id
-                && tab.nav_generation == self.navigation
-                && tab.state.url == self.url
-        })
+        inner
+            .active_tab()
+            .is_some_and(|tab| self.matches(tab) && !tab.state.loading)
+    }
+
+    // Toolbar navigation hands off focus as loading starts. Unlike quoting,
+    // this does not require a settled document, but it does require a visible
+    // frame that is not temporarily owned by full-page capture.
+    fn focusable(&self, inner: &BrowserInner) -> bool {
+        inner.visible
+            && inner.sync_suspended_tab.as_deref() != Some(self.tab_id.as_str())
+            && inner.active_tab().is_some_and(|tab| self.matches(tab))
     }
 }
 
@@ -2153,9 +2165,12 @@ impl BrowserManager {
     /// Give keyboard focus to the active tab's native page (used after the user
     /// submits the URL bar or presses a toolbar navigation button). Tools never
     /// call this, so agent-driven navigation cannot steal composer focus.
-    pub fn focus(&self) -> Result<(), String> {
+    fn focus(&self, page: Option<&BrowserSelectionPage>) -> Result<(), String> {
         let webview = {
             let inner = lock_inner(&self.inner);
+            if !page.is_some_and(|expected| expected.focusable(&inner)) {
+                return Ok(());
+            }
             inner.active_tab().and_then(|tab| tab.webview.clone())
         };
         match webview {
@@ -2330,8 +2345,38 @@ pub async fn browser_stop(
 /// Focus the active tab's native page (after user-driven URL-bar/toolbar
 /// navigation or tab switching).
 #[tauri::command]
-pub async fn browser_focus(manager: State<'_, Arc<BrowserManager>>) -> Result<(), String> {
-    manager.focus()
+pub async fn browser_focus(
+    manager: State<'_, Arc<BrowserManager>>,
+    page: Option<BrowserSelectionPage>,
+) -> Result<(), String> {
+    let manager = Arc::clone(manager.inner());
+    let (Some(app), Some(page)) = (manager.app.clone(), page) else {
+        // Older clients sent no identity. That cannot authorize a handoff.
+        return Ok(());
+    };
+    // Validate at UI dispatch time. A hidden tab, a navigation, a focus
+    // change to another window or a stalled UI must not redirect typing.
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.clone()
+        .run_on_main_thread(move || {
+            if send.is_closed() {
+                return;
+            }
+            let focused = app
+                .get_window("main")
+                .is_some_and(|window| window.is_focused().unwrap_or(false));
+            let result = if focused {
+                manager.focus(Some(&page))
+            } else {
+                Ok(())
+            };
+            let _ = send.send(result);
+        })
+        .map_err(|error| format!("Could not focus the browser page: {error}"))?;
+    match tokio::time::timeout(Duration::from_millis(500), receive).await {
+        Ok(Ok(result)) => result,
+        _ => Ok(()),
+    }
 }
 
 /// Open the current page in the system default browser through a validated,
@@ -3975,7 +4020,7 @@ mod tests {
         assert_eq!(manager.forward().expect_err("forward"), NO_PAGE_ERROR);
         assert_eq!(manager.reload().expect_err("reload"), NO_PAGE_ERROR);
         assert_eq!(manager.stop().expect_err("stop"), NO_PAGE_ERROR);
-        assert!(manager.focus().is_ok());
+        assert!(manager.focus(None).is_ok());
         manager.shutdown();
 
         // Bounds/visibility are still stored (and clamped) without a webview.
@@ -4258,6 +4303,38 @@ mod tests {
         assert!(manager.clear_selection_for(Some(&page)).is_err());
         manager.close_all();
         assert!(!current());
+    }
+
+    #[test]
+    fn focus_requires_the_visible_expected_page_even_during_a_navigation() {
+        let manager = BrowserManager::detached();
+        let id = manager.open_tab(None).unwrap().active_tab_id.unwrap();
+        manager.seed_tab_state_for_test(&id, "https://example.invalid/", "title", true);
+        let page = {
+            let mut inner = lock_inner(&manager.inner);
+            inner.tabs[0].state.page_open = true;
+            BrowserSelectionPage::from_tab(&inner.tabs[0])
+        };
+        let allowed = || page.focusable(&lock_inner(&manager.inner));
+        assert!(!allowed());
+        lock_inner(&manager.inner).visible = true;
+        assert!(allowed());
+        assert!(!page.current(&lock_inner(&manager.inner)));
+        lock_inner(&manager.inner).sync_suspended_tab = Some(id.clone());
+        assert!(!allowed());
+        lock_inner(&manager.inner).sync_suspended_tab = None;
+        let other = manager.open_tab(None).unwrap().active_tab_id.unwrap();
+        assert!(!allowed());
+        manager.close_tab(&other).unwrap();
+        assert!(allowed());
+        manager.seed_tab_state_for_test(&id, "https://example.invalid/#changed", "title", false);
+        assert!(!allowed());
+        manager.seed_tab_state_for_test(&id, "https://example.invalid/", "new", false);
+        assert!(allowed());
+        lock_inner(&manager.inner).tabs[0].nav_generation += 1;
+        assert!(!allowed());
+        manager.close_all();
+        assert!(!allowed());
     }
 
     #[test]

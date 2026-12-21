@@ -13,6 +13,65 @@ use crate::cli::attachments::PendingFiles;
 
 const CLOSED_LIMIT: usize = 25;
 const FILTER_CHARS: usize = 256;
+const VISIT_LIMIT: usize = 100;
+
+/// In-memory per-workspace navigation. Keep only chat IDs. The host checks
+/// their exact owners before a switch and commits the new cursor on success.
+#[derive(Default, Clone)]
+pub(super) struct Visits {
+    entries: Vec<Uuid>,
+    cursor: usize,
+}
+
+impl Visits {
+    fn record(&mut self, id: Uuid) {
+        if self.entries.get(self.cursor) == Some(&id) {
+            return;
+        }
+        self.entries.truncate(self.cursor + 1);
+        self.entries.push(id);
+        if self.entries.len() > VISIT_LIMIT {
+            self.entries.remove(0);
+        }
+        self.cursor = self.entries.len() - 1;
+    }
+
+    fn retain(&mut self, eligible: impl Fn(Uuid) -> bool) {
+        let at = self.cursor;
+        let kept = self
+            .entries
+            .iter()
+            .take(at + 1)
+            .filter(|&&id| eligible(id))
+            .count();
+        self.entries.retain(|&id| eligible(id));
+        self.cursor = kept.saturating_sub(1);
+    }
+
+    pub(super) fn step(&self, current: Uuid, forward: bool) -> Option<(Uuid, Self)> {
+        if self.entries.get(self.cursor) != Some(&current) {
+            return None;
+        }
+        let mut cursor = self.cursor;
+        loop {
+            cursor = if forward {
+                cursor + 1
+            } else {
+                cursor.checked_sub(1)?
+            };
+            let id = *self.entries.get(cursor)?;
+            if id != current {
+                return Some((
+                    id,
+                    Self {
+                        entries: self.entries.clone(),
+                        cursor,
+                    },
+                ));
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Tab {
@@ -67,6 +126,7 @@ pub(super) struct Tabs {
     pub(super) open: Vec<Tab>,
     // Most recently focused first. Never include a foreign session.
     recent: Vec<Uuid>,
+    pub(super) visits: Visits,
     closed: VecDeque<(usize, Tab)>,
     inputs: HashMap<Uuid, TabInput>,
     // Hidden primary chats only. Never retain request details here.
@@ -105,6 +165,7 @@ impl Tabs {
         }
         self.recent.retain(|&id| id != row.id);
         self.recent.insert(0, row.id);
+        self.visits.record(row.id);
         self.inputs
             .remove(&row.id)
             .filter(|input| input.owner.owns(row))
@@ -132,6 +193,7 @@ impl Tabs {
         };
         let tab = self.open.remove(index);
         self.recent.retain(|&other| other != id);
+        self.visits.retain(|other| other != id);
         self.closed.retain(|(_, t)| t.id != id);
         self.closed.push_front((index, tab));
         // Bound only the shortcut stack. Older unsent drafts remain available
@@ -143,7 +205,34 @@ impl Tabs {
         self.open.retain(|t| t.id != id);
         self.closed.retain(|(_, t)| t.id != id);
         self.recent.retain(|&other| other != id);
+        self.visits.retain(|other| other != id);
         self.inputs.remove(&id);
+    }
+
+    pub(super) fn closed(&self) -> impl Iterator<Item = &Tab> {
+        self.closed.iter().map(|(_, t)| t)
+    }
+
+    pub(super) fn entries(&self, closed: bool) -> impl Iterator<Item = &Tab> {
+        self.open
+            .iter()
+            .take(if closed { 0 } else { self.open.len() })
+            .chain(
+                self.closed()
+                    .take(if closed { self.closed.len() } else { 0 }),
+            )
+    }
+
+    pub(super) fn redact_titles(&mut self, safe: impl Fn(&str) -> bool) {
+        for tab in self
+            .open
+            .iter_mut()
+            .chain(self.closed.iter_mut().map(|(_, tab)| tab))
+        {
+            if !safe(&tab.title) {
+                tab.title = "Private chat".to_owned();
+            }
+        }
     }
 
     pub(super) fn recently_closed(&self) -> Option<&Tab> {
@@ -194,8 +283,9 @@ impl Tabs {
         };
         self.open.retain_mut(update);
         self.closed.retain_mut(|(_, tab)| update(tab));
-        self.recent
-            .retain(|id| self.open.iter().any(|tab| tab.id == *id));
+        let available = |id| self.open.iter().any(|tab| tab.id == id);
+        self.recent.retain(|&id| available(id));
+        self.visits.retain(available);
     }
 
     pub(super) fn rename(&mut self, row: &SessionRecord) {
@@ -257,10 +347,9 @@ impl Tabs {
         self.open.iter().find(|tab| tab.id == id)
     }
 
-    fn filter(&self, query: &str) -> Vec<Uuid> {
+    fn filter(&self, query: &str, closed: bool) -> Vec<Uuid> {
         let query = query.to_lowercase();
-        self.open
-            .iter()
+        self.entries(closed)
             .filter(|tab| {
                 let text = format!("{} {}", tab.title, tab.id).to_lowercase();
                 query.split_whitespace().all(|token| text.contains(token))
@@ -388,6 +477,13 @@ impl AppState {
                 TabAction::Close(id)
             }
             "reopen" | "restore" => TabAction::Reopen,
+            "closed" => TabAction::Closed {
+                query: String::new(),
+                focus: None,
+            },
+            "back" | "forward" => TabAction::History {
+                forward: args.eq_ignore_ascii_case("forward"),
+            },
             "next" => TabAction::Cycle {
                 reverse: false,
                 unread: false,
@@ -420,17 +516,19 @@ impl AppState {
         self.tab_request(action, true)
     }
 
-    pub(super) fn browse_tabs(&mut self, mut query: String, focus: Option<Uuid>) {
+    pub(super) fn browse_tabs(&mut self, mut query: String, focus: Option<Uuid>, closed: bool) {
         query = query
             .chars()
             .filter(|ch| !ch.is_control())
             .take(FILTER_CHARS)
             .collect();
-        let matches = self.tabs.filter(&query);
+        let matches = self.tabs.filter(&query, closed);
         let selected = focus
             .and_then(|id| matches.iter().position(|&target| target == id))
             .unwrap_or_default();
         self.overlay = Overlay::Tabs {
+            closed,
+            painted: None,
             query,
             matches,
             selected,
@@ -439,6 +537,8 @@ impl AppState {
 
     pub(super) fn edit_tab_query(&mut self, text: Option<&str>) {
         let Overlay::Tabs {
+            closed,
+            painted,
             query,
             matches,
             selected,
@@ -455,7 +555,38 @@ impl AppState {
                 query.extend(text.chars().filter(|c| !c.is_control()).take(room));
             }
         }
-        *matches = self.tabs.filter(query);
+        *painted = None;
+        *matches = self.tabs.filter(query, *closed);
         *selected = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn visits_bound_oldest_entries_and_skip_duplicate_or_missing_ids() {
+        let ids = (0..VISIT_LIMIT + 5)
+            .map(|_| Uuid::new_v4())
+            .collect::<Vec<_>>();
+        let mut visits = Visits::default();
+        for &id in &ids {
+            visits.record(id);
+            visits.record(id);
+        }
+        assert_eq!(visits.entries, ids[5..]);
+        for n in (6..ids.len()).rev() {
+            let (id, next) = visits.step(ids[n], false).unwrap();
+            assert_eq!(id, ids[n - 1]);
+            visits = next;
+        }
+        assert!(visits.step(ids[5], false).is_none());
+        visits.retain(|id| id != ids[6]);
+        assert_eq!(visits.step(ids[5], true).unwrap().0, ids[7]);
+        visits.record(ids[1]);
+        assert_eq!(visits.entries, [ids[5], ids[1]]);
+        visits.record(ids[5]);
+        visits.retain(|id| id != ids[1]);
+        assert!(visits.step(ids[5], false).is_none());
     }
 }

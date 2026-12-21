@@ -33,6 +33,37 @@ impl SqliteRepository {
         self.review_primary_prompt(expected, true)
     }
 
+    /// Release an unused first-goal review. Only an unchanged, untitled
+    /// primary created for the review is eligible. Recheck its exact stamp
+    /// and every relationship under the same writer as the deletion.
+    pub fn discard_empty_goal_review(
+        &self,
+        expected: &SessionRecord,
+        stamp: Uuid,
+    ) -> Result<bool, StorageError> {
+        if !expected.title.is_empty() || expected.parent_id.is_some() {
+            return Ok(false);
+        }
+        let mut db = self.lock()?;
+        if db.is_readonly(rusqlite::MAIN_DB)? {
+            return Ok(false);
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !primary(&tx, expected)? || revision::current(&tx, expected.id)? != Some(stamp) {
+            return Ok(false);
+        }
+        let deleted=tx.execute(
+            "DELETE FROM sessions WHERE id=?1
+                AND NOT EXISTS(SELECT 1 FROM sessions WHERE parent_id=?1)
+                AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1)
+                AND NOT EXISTS(SELECT 1 FROM session_goals WHERE session_id=?1)
+                AND NOT EXISTS(SELECT 1 FROM session_fork_origins WHERE session_id=?1 OR source_session_id=?1)",
+            [expected.id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(deleted == 1)
+    }
+
     fn review_primary_prompt(
         &self,
         expected: &SessionRecord,
@@ -142,6 +173,64 @@ mod tests {
 
     fn prompt(id: Uuid) -> Message {
         Message::text(id, Role::User, "approved", 22)
+    }
+
+    #[test]
+    fn first_goal_cleanup_only_releases_the_unchanged_empty_primary_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("review.sqlite");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let other = SqliteRepository::open(&path).unwrap();
+        let review = || {
+            let row = repo
+                .create_session(&NewSession::new("/work", "model"))
+                .unwrap();
+            let stamp = repo.review_empty_prompt(&row).unwrap().unwrap();
+            (row, stamp)
+        };
+        for change in [
+            "unmodified",
+            "agent",
+            "child",
+            "title",
+            "message",
+            "archived",
+        ] {
+            let (row, stamp) = review();
+            assert!(!repo
+                .discard_empty_goal_review(&row, Uuid::new_v4())
+                .unwrap());
+            match change {
+                "agent" => {
+                    other.set_session_agent(row.id, Some("coach")).unwrap();
+                    other.set_session_agent(row.id, None).unwrap();
+                }
+                "child" => {
+                    other
+                        .create_session(&NewSession::new("/work", "model").with_parent_id(row.id))
+                        .unwrap();
+                }
+                "title" => {
+                    other.update_session_title(row.id, "Keep this").unwrap();
+                }
+                "message" => {
+                    other.append_message(&prompt(row.id)).unwrap();
+                }
+                "archived" => {
+                    other.set_session_archived(row.id, true).unwrap();
+                }
+                _ => {}
+            }
+            assert_eq!(
+                repo.discard_empty_goal_review(&row, stamp).unwrap(),
+                change == "unmodified"
+            );
+            assert!(!repo.discard_empty_goal_review(&row, stamp).unwrap());
+            assert_eq!(
+                other.get_session(row.id).unwrap().is_none(),
+                change == "unmodified"
+            );
+        }
     }
 
     #[test]

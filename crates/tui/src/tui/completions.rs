@@ -442,7 +442,7 @@ impl BuiltinCommand {
             BuiltinCommand::Move => "Move chat to a project or Git worktree after review",
             BuiltinCommand::Reload => "Reload config, prompts, skills and tools · Ctrl+X R",
             BuiltinCommand::Fast => "Review one Fast turn · est. 2× token cost · Ctrl+X F",
-            BuiltinCommand::Tabs => "Browse open chats · Ctrl+X T · /tabs reopen",
+            BuiltinCommand::Tabs => "Browse open chats · /tabs back, forward, closed or reopen",
             BuiltinCommand::Queue => "Pause and edit waiting prompts · Ctrl+X Q",
             BuiltinCommand::Media => "Browse images and PDFs · Ctrl+X I",
             BuiltinCommand::Jobs => "Inspect or stop this chat's background shells",
@@ -658,6 +658,7 @@ pub fn collect_tui_commands(commands: &BTreeMap<String, CommandDefinition>) -> V
                                     | BuiltinCommand::Handoffs
                                     | BuiltinCommand::Aside
                                     | BuiltinCommand::Goal
+                                    | BuiltinCommand::Copy
                             ) && builtin.name().eq_ignore_ascii_case(&definition.name)))
                 })
             })

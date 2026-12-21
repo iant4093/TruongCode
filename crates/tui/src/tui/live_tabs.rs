@@ -2,9 +2,8 @@
 //! can leave the foreground. Keep their runner, cancellation token and exact
 //! broker queues together. Inactive transcripts are released on completion.
 use super::{
-    local_commands::VariantDefaults,
-    tab_host::{confirmed_row, load_checked_tab},
-    AgentMode, Background, Effect, Host, NoticeKind, SessionRecord, Uuid,
+    local_commands::VariantDefaults, tab_host::load_checked_tab, AgentMode, Background, Effect,
+    Host, NoticeKind, SessionRecord, Uuid,
 };
 use crate::tui::tabs::Activity;
 use std::{mem, sync::Arc};
@@ -142,6 +141,15 @@ impl Host {
                 "Four chats are open for live work. Return to one or wait for it to finish.",
             );
         }
+        self.replacement_tab_runtime(mode)
+    }
+
+    // A queued handoff reuses its existing tab slot. The capacity check
+    // in new_tab_runtime still runs before a new Host can be constructed.
+    pub(super) fn replacement_tab_runtime(
+        &self,
+        mode: AgentMode,
+    ) -> Result<super::Runtime, &'static str> {
         let mut runtime = self.runtime.for_terminal_tab(mode).map_err(|_| INVALID)?;
         // A temporary override (including Persistent) belongs to the current
         // chat. Match restore_variant on normal idle navigation.
@@ -215,7 +223,7 @@ impl Host {
             {
                 return Err(INVALID);
             }
-            let row = confirmed_row(&repo, row)?;
+            let (_, row) = load_checked_tab(&repo, row, |_| Ok(()))?;
             (self.live_tabs.remove(&row.id).ok_or(INVALID)?, row)
         } else {
             if !parking {
@@ -255,6 +263,10 @@ impl Host {
         next.state.prompt_images = None;
         self.checkout_owner = Arc::new(());
         next.checkout_owner = Arc::new(());
+        next.handoff_wait = None;
+        for peer in self.live_tabs.values_mut() {
+            peer.handoff_wait = None;
+        }
         self.state.exchange_tab_ui(&mut next.state);
         mem::swap(&mut self.workspaces, &mut next.workspaces);
         mem::swap(&mut self.live_tabs, &mut next.live_tabs);
@@ -372,6 +384,11 @@ impl Host {
                 }
             }
             let activity = peer.activity();
+            // Answering a new question or permission requires visiting the
+            // tab. Never leave the source waiting for itself during a switch.
+            if activity.waiting || activity.queued != 0 {
+                peer.handoff_wait = None;
+            }
             let done = peer.active_job.is_none();
             let old = self.state.tabs.running.get(&id);
             let needs_input = activity.waiting && !old.is_some_and(|old| old.waiting);

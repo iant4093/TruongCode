@@ -41,7 +41,7 @@ impl Host {
         {
             return false;
         }
-        let finishing = matches!(menu.phase, Phase::Waiting(..))
+        let finishing = matches!(menu.phase, Phase::Waiting(..) | Phase::Answer(..))
             && self.state.turn_finished_seen
             && self.state.last_stop == Some(super::TurnStopReason::Completed);
         if menu.settled {
@@ -67,11 +67,7 @@ impl Host {
         let runtime = &self.runtime;
         let model = &config.model;
         if !self.tab_owner_matches(&row)
-            || !self
-                .state
-                .tabs
-                .find(row.id)
-                .is_some_and(|tab| tab.owns(&row))
+            || !self.visible_copy_owner(&row)
             || self.options.auto_approve
             || !self.aside_scope_current(menu)
             || self.runner.is_cancelled()
@@ -216,6 +212,56 @@ impl Host {
         ));
     }
 
+    /// The original snapshot is required even after the foreground turn
+    /// settles. A new question will capture its own context on Enter.
+    pub(super) async fn answer_from_key(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+        ticket: Uuid,
+        send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
+    ) {
+        let Overlay::Aside(menu) = &mut self.state.overlay else {
+            return;
+        };
+        if menu.pending != Some(ticket) {
+            return;
+        }
+        menu.pending = None;
+        if menu.answer_key.take() != Some(key.code) || !menu.answer_gesture(key) {
+            return;
+        }
+
+        let fresh = self.aside_review();
+        let Overlay::Aside(menu) = &mut self.state.overlay else {
+            return;
+        };
+        let Phase::Answer(review, answer) = &menu.phase else {
+            return;
+        };
+        if !fresh.is_ok_and(|(current, guard)| {
+            current == **review && review.workspace.is_current() && guard.safe(answer)
+        }) {
+            menu.question.clear();
+            menu.cursor = 0;
+            menu.set_phase(Phase::Failed(STALE));
+            return;
+        }
+        if matches!(key.code, crossterm::event::KeyCode::Char('r' | 'R')) {
+            if menu.settled {
+                menu.turn = None;
+                menu.settled = false;
+            }
+            menu.cursor = menu.question.len();
+            menu.set_phase(Phase::Edit);
+            menu.error = Some("Edit the question. Enter for a fresh review.");
+        } else {
+            menu.error = Some(match send(answer).await {
+                Ok(status) => status,
+                Err(_) => "Clipboard unavailable.",
+            });
+        }
+    }
+
     pub(super) fn finish_aside(&mut self, reply: Reply) {
         let Some(menu) = self.state.displayed_aside() else {
             if matches!(&self.state.overlay,Overlay::Aside(menu) if matches!(&menu.phase,Phase::Waiting(_,running) if running.id==reply.id))
@@ -233,7 +279,7 @@ impl Host {
         let phase = match self.aside_review() {
             Ok((current, guard)) if current == **review => match reply.result {
                 Ok(answer) if guard.safe(&answer) && running.guard.safe(&answer) => {
-                    Phase::Answer(answer)
+                    Phase::Answer(Arc::clone(review), answer)
                 }
                 Ok(_) => Phase::Failed(PRIVATE),
                 Err(reason) => Phase::Failed(reason),
@@ -241,7 +287,10 @@ impl Host {
             _ => Phase::Failed(STALE),
         };
         if let Overlay::Aside(menu) = &mut self.state.overlay {
-            menu.question.clear();
+            if !matches!(phase, Phase::Answer(..)) {
+                menu.question.clear();
+                menu.cursor = 0;
+            }
             menu.set_phase(phase);
         }
     }

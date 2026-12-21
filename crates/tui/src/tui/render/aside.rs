@@ -89,7 +89,7 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
             ));
             "Asking · /btw"
         }
-        Phase::Answer(answer) => {
+        Phase::Answer(_, answer) => {
             lines.extend(crate::tui::markdown::render_markdown(
                 answer, columns, &theme,
             ));
@@ -155,7 +155,24 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
             (format!("{status}   {scroll}"), hint)
         }
         Phase::Waiting(_, _) => ("".to_owned(), "Esc Cancel request"),
-        Phase::Answer(_) | Phase::Failed(_) => (scroll, "Esc Close"),
+        Phase::Answer(..) => {
+            let detail = if !paint.visible {
+                "Resize to review".to_owned()
+            } else if paint.offset > paint.reviewed {
+                "Home to read skipped lines".to_owned()
+            } else if !paint.complete {
+                "PgDn to read before copying".to_owned()
+            } else {
+                menu.error.map_or(scroll, str::to_owned)
+            };
+            let keys = if paint.complete {
+                "C Copy · R Edit and retry · Esc Close"
+            } else {
+                "R Edit and retry · Esc Close"
+            };
+            (detail, keys)
+        }
+        Phase::Failed(_) => (scroll, "Esc Close"),
     };
     let rect = centered_rect(area, width, height);
     let block = modal_block(title.to_owned(), theme.accent, &theme);

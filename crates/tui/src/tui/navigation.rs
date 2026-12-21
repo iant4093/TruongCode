@@ -2,10 +2,7 @@
 //! history, inspect prompt drafts, or forward search text to a provider.
 use super::{
     sessions::validate_session_title,
-    state::{
-        AppState, CopyTarget, Effect, NoticeKind, Overlay, RelativeSession, TranscriptEntry,
-        UserShell,
-    },
+    state::{AppState, Effect, NoticeKind, Overlay, RelativeSession, TranscriptEntry, UserShell},
 };
 
 const QUERY_LIMIT: usize = 256;
@@ -173,20 +170,7 @@ impl AppState {
                 self.overlay = Overlay::None;
                 return Some(self.open_relative(relative));
             }
-            "copy" => {
-                let target = match args.trim() {
-                    "" => CopyTarget::Reply,
-                    "id" => CopyTarget::Id,
-                    "chat" => CopyTarget::Chat,
-                    _ => {
-                        self.push_notice(NoticeKind::Warning, "Use /copy, /copy id or /copy chat.");
-                        return Some(Vec::new());
-                    }
-                };
-                self.overlay = Overlay::None;
-                self.composer.clear();
-                return Some(vec![Effect::Copy(target)]);
-            }
+            "copy" => return Some(self.copy_request()),
             "editor" => return Some(self.request_editor(true)),
             "skills" if self.worker_parent.is_some() => self.worker_notice(),
             "skills" => {
