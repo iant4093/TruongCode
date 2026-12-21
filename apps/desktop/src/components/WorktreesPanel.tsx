@@ -34,7 +34,6 @@ import {
   validateWorktreeStartup,
   validateWorktreeName,
   worktreeBadges,
-  worktreeBaseOptions,
   worktreeBranchLabel,
   worktreeCanOpen,
   worktreeCanRemove,
@@ -49,6 +48,7 @@ import {
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { Badge, type BadgeTone } from './ui';
 import { Spinner } from './ui';
+import { WorktreeBase, useWorktreeBase } from './WorktreeBase';
 
 const BADGE_TONES: Record<string, BadgeTone> = {
   Main: 'muted',
@@ -286,7 +286,8 @@ export function WorktreesPanel({
   onDismissStartupReport,
 }: WorktreesPanelProps) {
   const [name, setName] = useState('');
-  const [base, setBase] = useState('');
+  const selection = useWorktreeBase(worktrees, !!worktrees && !loading && !error);
+  const { base } = selection;
   const [localError, setLocalError] = useState<string | null>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   // T48: startup script editor. `startupDraft` mirrors the saved backend value;
@@ -297,21 +298,13 @@ export function WorktreesPanel({
     setStartupDraft(startupSaved);
   }, [startupSaved]);
 
-  const options = worktreeBaseOptions(worktrees?.branches ?? []);
-  const branchesKey = (worktrees?.branches ?? []).join('\n');
-  useEffect(() => {
-    if (base.length > 0 && !options.some((option) => option.value === base)) {
-      setBase('');
-    }
-    // `branchesKey` stands in for the options array identity.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [base, branchesKey]);
-
   const creating = busy === 'create';
-  const formLocked = mutateLocked || creating;
+  const formLocked = switchLocked || mutateLocked || busy !== null || loading || !!error;
+  const startupUnavailable = !startup || startupLoading || !!startupError || startupSaving;
+  const createBlocked = formLocked || selection.blocked || startupUnavailable;
   const initialLoading = loading && worktrees === null && error === null;
   const nonGit = isNotGitRepository(error);
-  const formError = localError ?? createError;
+  const formError = selection.error ?? localError ?? createError;
   const confirmTarget =
     confirmPath !== null
       ? (worktrees?.worktrees.find((entry) => entry.path === confirmPath) ?? null)
@@ -334,7 +327,7 @@ export function WorktreesPanel({
 
   async function submitCreate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (formLocked) return;
+    if (createBlocked) return;
     const message = validateWorktreeName(name);
     if (message !== null) {
       setLocalError(message);
@@ -345,7 +338,7 @@ export function WorktreesPanel({
     const ok = await onCreate(name.trim(), base);
     if (ok) {
       setName('');
-      setBase('');
+      selection.choose('');
       nameRef.current?.focus();
     }
   }
@@ -677,8 +670,8 @@ export function WorktreesPanel({
                       name="worktree-name"
                       placeholder="e.g. fix-login"
                       aria-label="Worktree name"
-                      aria-invalid={formError !== null ? true : undefined}
-                      aria-describedby={formError !== null ? 'worktree-create-error' : undefined}
+                      aria-invalid={!selection.error && formError !== null ? true : undefined}
+                      aria-describedby={!selection.error && formError !== null ? 'worktree-create-error' : undefined}
                       value={name}
                       onChange={(event) => {
                         setName(event.target.value);
@@ -689,23 +682,12 @@ export function WorktreesPanel({
                       spellCheck={false}
                     />
                   </label>
-                  <label className="settings-field settings-worktree-field">
-                    <span>Base branch</span>
-                    <select
-                      className="text-input settings-worktree-base-select"
-                      name="worktree-base"
-                      aria-label="Base branch"
-                      value={base}
-                      onChange={(event) => setBase(event.target.value)}
-                      disabled={formLocked}
-                    >
-                      {options.map((option) => (
-                        <option key={option.value} value={option.value}>
-                          {option.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  <WorktreeBase
+                    settings
+                    state={selection}
+                    disabled={formLocked}
+                    errorId="worktree-create-error"
+                  />
                 </div>
                 {formError !== null && (
                   <div
@@ -722,12 +704,14 @@ export function WorktreesPanel({
                       ? startupConfigured
                         ? 'Creating the worktree and running the startup script…'
                         : 'Creating the worktree…'
-                      : worktreeCreateHint(name, base, worktrees.worktrees_dir)}
+                      : startupUnavailable
+                        ? 'Verify the startup settings before creating a worktree.'
+                        : worktreeCreateHint(name, base, worktrees.worktrees_dir)}
                   </p>
                   <button
                     type="submit"
                     className="button button-primary settings-worktree-create-button"
-                    disabled={formLocked}
+                    disabled={createBlocked}
                     aria-busy={creating ? true : undefined}
                     data-worktree-creating={creating ? 'true' : undefined}
                     title={`Create a new worktree from ${

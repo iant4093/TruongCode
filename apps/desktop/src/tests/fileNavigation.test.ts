@@ -42,6 +42,40 @@ describe('transcript link destinations', () => {
     expect(replyTarget(href, workspace)).toBeNull();
   });
 
+  it.each([
+    ['docs/guide.md#usage-2', 'docs/guide.md', 'usage-2'],
+    ['./docs/guide.MARKDOWN#budget_3', 'docs/guide.MARKDOWN', 'budget_3'],
+    ['file:///work/demo/plan%20%232.mdx#%C3%9CBER%20%E5%89%8D%E7%AB%AF', 'plan #2.mdx', 'ÜBER 前端'],
+    ['file://localhost/work/demo/doc%2Emd#caf%C3%A9', 'doc.md', 'café'],
+  ] as const)('separates the decoded heading from the local path in %s', (href, path, heading) => {
+    const target = { kind: 'file' as const, path, heading };
+    expect(replyTarget(href, workspace)).toEqual(target);
+    expect(fileTargetLabel(target)).toBe('Open ' + path + ' at heading ' + heading);
+  });
+
+  it('keeps Markdown line ranges, drive paths and external fragments distinct', () => {
+    expect(replyTarget('docs/a.md#L3-L9', workspace)).toEqual(file('docs/a.md', 3));
+    expect(replyTarget('docs/a.md:4-6', workspace)).toEqual(file('docs/a.md', 4));
+    expect(replyTarget('d:\\repo\\Docs\\Guide.md#overview', 'D:/Repo')).toEqual({
+      kind: 'file', path: 'Docs/Guide.md', heading: 'overview',
+    });
+    const url = 'https://example.org/guide.md#usage';
+    expect(replyTarget(url, workspace)).toEqual({ kind: 'external', url });
+  });
+
+  it.each([
+    '#usage', 'note.txt#usage', 'note.md.txt#usage', 'note.md#', 'note.md#%20', 'note.md#intro#other',
+    'note.md#bad%', 'note.md#%250A', 'note.md#%00', 'note.md#%23intro', 'note.md#%2Fintro',
+    'note.md#%E2%80%AE', 'note.md#%4C3', 'note.md#L0', 'note.md#L3-L1', 'note.md#L3-x',
+    'note.md#L4294967296', 'note.md#intro:3', 'note.md:3#intro', 'note.md#https://example.com',
+    'note.md#intro%3Ffoo', '../note.md#intro', '/work/demo-extra/note.md#intro',
+    'file://remote/work/demo/guide.md#intro', 'file:///work/demo/../demo/guide.md#intro',
+    'file:///work/demo/src%5Cguide.md#intro', 'file:///work/demo/CON.md#intro',
+    'file:///work/demo/%252E%252E/guide.md#intro', 'file:///work/demo/guide.md?q=x#intro',
+  ])('rejects ambiguous or unsafe local heading %s', (href) => {
+    expect(replyTarget(href, workspace)).toBeNull();
+  });
+
   it('classifies only explicit web or mail links as external', () => {
     for (const url of ['https://example.com/a?q=b#c', 'http://localhost:3000/', 'mailto:test@example.org']) {
       expect(replyTarget(url, workspace)).toEqual({ kind: 'external', url });

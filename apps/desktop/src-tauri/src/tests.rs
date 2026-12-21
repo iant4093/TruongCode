@@ -18950,11 +18950,32 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
         "worktree DTO must not leak internal session fields"
     );
 
-    // `create_worktree` takes `{ name, base }`; explicit base + omitted base.
+    // Omitted or stale workspace identity must never select the current checkout.
+    let owner = runtime.bootstrap().await.unwrap().workspace_path;
+    assert!(invoke_ipc(&webview, "create_worktree", json!({"name": "no-owner"})).is_err());
+    for wrong in [String::new(), format!("{owner}/other"), format!("{owner}/")] {
+        let rejected = invoke_ipc(
+            &webview,
+            "create_worktree",
+            json!({"expectedWorkspace": wrong, "name":"stale", "base":"main"}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            rejected,
+            json!("The workspace changed. Refresh worktrees and try again.")
+        );
+    }
+    assert_eq!(
+        invoke_ipc(&webview, "list_worktrees", json!({})).unwrap(),
+        listed
+    );
+    assert!(!Path::new(dir).join("stale").exists());
+
+    // Explicit base + omitted base for the exact displayed workspace.
     let created = invoke_ipc(
         &webview,
         "create_worktree",
-        json!({"name": "ipc-worktree", "base": "main"}),
+        json!({"expectedWorkspace": owner, "name": "ipc-worktree", "base": "main"}),
     )
     .expect("create_worktree IPC ok");
     assert_eq!(created["worktree"]["name"], "ipc-worktree");
@@ -18975,8 +18996,12 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
         .expect("created worktree path")
         .to_owned();
 
-    let head_made = invoke_ipc(&webview, "create_worktree", json!({"name": "ipc-head"}))
-        .expect("create_worktree default base IPC ok");
+    let head_made = invoke_ipc(
+        &webview,
+        "create_worktree",
+        json!({"expectedWorkspace": owner, "name": "ipc-head"}),
+    )
+    .expect("create_worktree default base IPC ok");
     assert_eq!(head_made["worktree"]["branch"], "truongcode/ipc-head");
     assert_eq!(head_made["startup"]["status"], "skipped");
     let head_path = head_made["worktree"]["path"]
@@ -18985,8 +19010,12 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
         .to_owned();
 
     // Invalid name/base cross as exact clean validation copy; nothing is created.
-    let bad_name = invoke_ipc(&webview, "create_worktree", json!({"name": "Bad Name"}))
-        .expect_err("invalid worktree name");
+    let bad_name = invoke_ipc(
+        &webview,
+        "create_worktree",
+        json!({"expectedWorkspace": owner, "name": "Bad Name"}),
+    )
+    .expect_err("invalid worktree name");
     assert_eq!(
         bad_name,
         json!(
@@ -18996,7 +19025,7 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
     let bad_base = invoke_ipc(
         &webview,
         "create_worktree",
-        json!({"name": "bad-base", "base": "nope"}),
+        json!({"expectedWorkspace": owner, "name": "bad-base", "base": "nope"}),
     )
     .expect_err("invalid base branch");
     assert_eq!(
@@ -19008,6 +19037,14 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
     let opened = invoke_ipc(&webview, "open_workspace", json!({"path": created_path}))
         .expect("open_workspace IPC ok");
     assert_eq!(opened["workspace_path"], created_path.as_str());
+    // A different checkout from the very same repository is a different owner.
+    assert!(invoke_ipc(
+        &webview,
+        "create_worktree",
+        json!({"expectedWorkspace": owner, "name":"after-switch", "base":"main"})
+    )
+    .is_err());
+    assert!(!Path::new(dir).join("after-switch").exists());
     let listed = invoke_ipc(&webview, "list_worktrees", json!({})).expect("list current IPC ok");
     let rows = listed["worktrees"].as_array().expect("worktree rows");
     assert_eq!(rows.len(), 3);
@@ -19217,10 +19254,15 @@ $path = $env:TRUONGCODE_WORKTREE_PATH
         "the command requires `script`, not `startup`"
     );
 
+    let owner = runtime.bootstrap().await.unwrap().workspace_path;
     // create_worktree returns `{ worktree, startup }` and runs the script once
     // inside the new checkout with the env paths set.
-    let created = invoke_ipc(&webview, "create_worktree", json!({"name": "ipc-started"}))
-        .expect("create_worktree IPC ok with startup");
+    let created = invoke_ipc(
+        &webview,
+        "create_worktree",
+        json!({"expectedWorkspace": owner, "name": "ipc-started"}),
+    )
+    .expect("create_worktree IPC ok with startup");
     let created_path = created["worktree"]["path"]
         .as_str()
         .expect("created worktree path")
@@ -19263,8 +19305,12 @@ $path = $env:TRUONGCODE_WORKTREE_PATH
         json!({"script": failing_script}),
     )
     .expect("save failing startup IPC ok");
-    let broken = invoke_ipc(&webview, "create_worktree", json!({"name": "ipc-broken"}))
-        .expect("create IPC still succeeds when startup fails");
+    let broken = invoke_ipc(
+        &webview,
+        "create_worktree",
+        json!({"expectedWorkspace": owner, "name": "ipc-broken"}),
+    )
+    .expect("create IPC still succeeds when startup fails");
     assert_eq!(broken["startup"]["status"], "failed");
     assert_eq!(broken["startup"]["exit_code"], 3);
     assert!(broken["startup"]["output"]
@@ -34061,10 +34107,18 @@ async fn move_session_ipc_commands_are_registered_with_the_documented_wire_shape
     assert_eq!(renamed["session"]["title"], "Move over IPC");
 
     // A real Git worktree is a known target.
+    assert_eq!(
+        runtime
+            .bootstrap()
+            .await
+            .expect("current owner")
+            .workspace_path,
+        source_key
+    );
     let worktree = invoke_ipc(
         &webview,
         "create_worktree",
-        json!({"name": "ipc-target", "base": null}),
+        json!({"expectedWorkspace": source_key, "name": "ipc-target", "base": null}),
     )
     .expect("create worktree over IPC");
     let worktree_path = worktree["worktree"]["path"]

@@ -428,3 +428,61 @@ fn mini_folder_mentions_are_browsed_in_fullscreen_without_scrollback() {
     assert!(state.transcript.is_empty());
     assert!(!paint(&mut view, &state, 100).contains("private folder"));
 }
+
+#[test]
+fn mini_staged_images_stay_on_the_alternate_screen_even_when_previews_are_enabled() {
+    use crate::cli::attachments::PendingFiles;
+    use crate::tui::{
+        render,
+        theme::ColorMode,
+        thumbnail::{self, PromptImages},
+    };
+    use opencode_core::MessagePart;
+
+    let mut state = demo();
+    let mut view = Surface::new(&state, true).unwrap();
+    let size = Size::new(90, 26);
+    state.view.image_previews = true;
+    state.colors.choice = Some(ColorMode::Always);
+    assert!(view.eligible(&state, size));
+    let pixel = image::RgbaImage::from_pixel(3, 2, image::Rgba([238, 10, 27, 255]));
+    let mut image = std::io::Cursor::new(Vec::new());
+    pixel.write_to(&mut image, image::ImageFormat::Png).unwrap();
+    let encoded = opencode_core::encode_base64(image.get_ref());
+    state.pending_files = PendingFiles::from_stored_media(vec![MessagePart::image(
+        "image/png",
+        &encoded,
+        Some("private-capture.png".into()),
+    )])
+    .unwrap();
+    assert!(!view.eligible(&state, size));
+    let mut images = PromptImages::new(&state, state.session_id.unwrap());
+    images
+        .ready
+        .push((0, thumbnail::decode("image/png", &encoded).unwrap()));
+    state.prompt_images = Some(images);
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(size.width, size.height))
+            .unwrap();
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut state))
+        .unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains('▀') && screen.contains("1 private-capture.png"));
+    assert!(!view.eligible(&state, size));
+    assert_eq!(state.pending_files.take().len(), 1);
+    // Even before the next host redraw evicts the stale thumbnail, Mini
+    // cannot include pending metadata, pixels, or original image data.
+    let scrollback = paint(&mut view, &state, size.width);
+    assert!(
+        !scrollback.contains('▀')
+            && !scrollback.contains("private-capture")
+            && !scrollback.contains("iVBOR")
+    );
+}

@@ -241,6 +241,8 @@ impl Host {
         // switch. Keep the request IDs so existing prompts stay quiet.
         self.bells.hidden.clear();
         next.bells.hidden.clear();
+        self.state.prompt_images = None;
+        next.state.prompt_images = None;
         self.state.exchange_tab_ui(&mut next.state);
         mem::swap(&mut self.workspaces, &mut next.workspaces);
         mem::swap(&mut self.live_tabs, &mut next.live_tabs);

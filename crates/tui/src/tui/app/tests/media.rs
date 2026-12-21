@@ -4,6 +4,10 @@ use crossterm::event::KeyEventKind;
 use opencode_core::message::ToolResultImage;
 use opencode_core::permission::{PermissionAction, PermissionRequest};
 
+// Gallery and prompt tests share the production decoder quota. Isolate
+// their runtimes so the tests cannot starve one another under parallel CI.
+static MEDIA_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn png(width: u32, height: u32) -> Vec<u8> {
     let image = image::RgbaImage::from_pixel(width, height, image::Rgba([253, 61, 89, 255]));
     let mut output = std::io::Cursor::new(Vec::new());
@@ -41,6 +45,7 @@ async fn finish_preview(host: &mut Host) {
 
 #[tokio::test]
 async fn staged_browsing_uses_snapshots_and_visible_confirmations_without_losing_edits() {
+    let _media = MEDIA_TEST.lock().await;
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);
     let mut host = test_host(&fixture).await;
@@ -107,6 +112,7 @@ async fn staged_browsing_uses_snapshots_and_visible_confirmations_without_losing
 
 #[tokio::test]
 async fn gallery_obeys_visible_replay_and_tool_detail_boundaries_and_drops_stale_results() {
+    let _media = MEDIA_TEST.lock().await;
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);
     let mut host = test_host(&fixture).await;
@@ -292,4 +298,233 @@ async fn sent_media_is_read_only_and_composer_commands_stay_out_of_history() {
     assert_eq!(endpoint.turn_requests().len(), 1);
     assert!(!endpoint.turn_requests()[0].contains("/media"));
     endpoint.shutdown();
+}
+
+fn prompt_frame(host: &mut Host, width: u16, height: u16) -> String {
+    host.sync_prompt_images(ratatui::layout::Rect::new(0, 0, width, height));
+    display(host, width, height)
+}
+
+async fn next_prompt_image(host: &mut Host) -> Background {
+    assert!(host
+        .state
+        .prompt_images
+        .as_ref()
+        .is_some_and(|batch| batch.pending.is_some()));
+    let message = tokio::time::timeout(Duration::from_secs(10), host.bg_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(message, Background::Media { .. }));
+    message
+}
+
+#[tokio::test]
+async fn prompt_thumbnails_require_an_explicit_local_preference_and_fit_the_editor() {
+    let _media = MEDIA_TEST.lock().await;
+    use crate::tui::{
+        display::{Setting, TranscriptDisplay},
+        theme::ColorMode,
+    };
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_workspace_file("tui-view.json", r#"{"image_previews":true}"#);
+    let mut host = test_host(&fixture).await;
+    assert!(!host.state.view.image_previews);
+    let photo = fixture.workspace.join("photo.png");
+    std::fs::write(&photo, png(6, 4)).unwrap();
+    submit_draft(&mut host, "/attach photo.png").await;
+    std::fs::remove_file(photo).unwrap();
+    assert!(prompt_frame(&mut host, 90, 26).contains("1 photo.png"));
+    assert!(host.state.prompt_images.is_none());
+    submit_draft(&mut host, "/settings thumbnail").await;
+    assert!(
+        matches!(&host.state.overlay, Overlay::Settings(menu) if menu.choice() == Some(Setting::ImagePreviews))
+    );
+    assert!(prompt_frame(&mut host, 90, 26).contains("Image previews"));
+    super::display::press(&mut host, KeyCode::Right).await;
+    assert!(TranscriptDisplay::load(&fixture.paths.data_dir).image_previews);
+    super::display::press(&mut host, KeyCode::Esc).await;
+    assert!(matches!(host.state.overlay, Overlay::Transcript { .. }));
+    assert!(!prompt_frame(&mut host, 90, 26).contains('▀'));
+    assert!(host.state.prompt_images.is_none());
+    super::display::press(&mut host, KeyCode::Esc).await;
+    assert!(host.state.overlay.is_none());
+    host.state.colors.choice = Some(ColorMode::Never);
+    assert!(!prompt_frame(&mut host, 90, 26).contains('▀'));
+    assert!(host.state.prompt_images.is_none());
+    host.state.colors.choice = Some(ColorMode::Always);
+    host.state.composer.set_text("preserve this draft");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    for (width, height) in [(90, 12), (43, 40), (1, 1)] {
+        assert!(!prompt_frame(&mut host, width, height).contains('▀'));
+        assert!(host.state.prompt_images.is_none());
+    }
+    assert!(!prompt_frame(&mut host, 90, 26).contains('▀'));
+    let event = next_prompt_image(&mut host).await;
+    host.handle_background(event).await;
+    let screen = prompt_frame(&mut host, 90, 26);
+    assert!(screen.contains('▀') && screen.contains("1 photo.png"));
+    assert!(screen.contains("preserve this draft"));
+    assert!(!screen.contains("iVBOR") && !screen.contains('\u{1b}'));
+    assert!(!format!("{:?}", host.state).contains("iVBOR"));
+    assert!(!rendered_screen(&host.state).contains('▀'));
+    for (width, height) in [(43, 26), (90, 12)] {
+        let small = prompt_frame(&mut host, width, height);
+        assert!(!small.contains('▀'));
+        assert!(small.contains("1 photo.png") && small.contains("preserve this draft"));
+    }
+    assert_eq!(host.state.composer.cursor(), cursor);
+    assert_eq!(host.state.composer.text(), "preserve this draft");
+    assert!(host.state.composer.history().is_empty());
+    host.state.open_help();
+    assert!(!prompt_frame(&mut host, 90, 26).contains('▀'));
+    host.state.close_overlay();
+    assert!(prompt_frame(&mut host, 90, 26).contains('▀'));
+    assert!(host.bg_rx.try_recv().is_err());
+    host.state.change_view(Setting::ImagePreviews, false);
+    assert!(!prompt_frame(&mut host, 90, 26).contains('▀'));
+    assert!(host.state.prompt_images.is_none());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn prompt_thumbnails_reject_old_batches_removal_tab_switch_and_submission() {
+    let _media = MEDIA_TEST.lock().await;
+    use crate::cli::attachments::PendingFiles;
+    use crate::tui::theme::ColorMode;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let first = host.session_id;
+    host.state.colors.choice = Some(ColorMode::Always);
+    host.state.view.image_previews = true;
+    let encoded = opencode_core::encode_base64(&png(6, 4));
+    let restore = || {
+        PendingFiles::from_stored_media(vec![MessagePart::image(
+            "image/png",
+            &encoded,
+            Some("photo.png".into()),
+        )])
+        .unwrap()
+    };
+    host.state.pending_files = restore();
+    prompt_frame(&mut host, 96, 24);
+    let old = next_prompt_image(&mut host).await;
+    host.state.pending_files = restore();
+    host.handle_background(old).await;
+    assert!(host.state.prompt_images.is_none());
+    prompt_frame(&mut host, 96, 24);
+    let old = next_prompt_image(&mut host).await;
+    assert!(host.state.pending_files.remove(0));
+    host.handle_background(old).await;
+    assert!(host.state.prompt_images.is_none());
+
+    host.state.pending_files = restore();
+    prompt_frame(&mut host, 96, 24);
+    let old = next_prompt_image(&mut host).await;
+    host.new_session();
+    host.handle_background(old).await;
+    assert!(host.state.prompt_images.is_none());
+    assert!(!prompt_frame(&mut host, 96, 24).contains('▀'));
+    host.load_session(first).await;
+    assert!(!prompt_frame(&mut host, 96, 24).contains('▀'));
+    let restored = next_prompt_image(&mut host).await;
+    host.handle_background(restored).await;
+    assert!(prompt_frame(&mut host, 96, 24).contains('▀'));
+    host.state.pending_files = restore();
+    assert!(!display(&mut host, 96, 24).contains('▀'));
+    prompt_frame(&mut host, 96, 24);
+    let old = next_prompt_image(&mut host).await;
+    assert_eq!(host.state.pending_files.take().len(), 1);
+    host.handle_background(old).await;
+    assert!(host.state.prompt_images.is_none());
+    assert!(!prompt_frame(&mut host, 96, 24).contains('▀'));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn prompt_thumbnails_skip_documents_and_bad_decodes_and_yield_to_permissions() {
+    use crate::cli::attachments::PendingFiles;
+    use crate::tui::theme::ColorMode;
+    let _media = MEDIA_TEST.lock().await;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.colors.choice = Some(ColorMode::Always);
+    host.state.view.image_previews = true;
+    let encoded = opencode_core::encode_base64(&png(6, 4));
+    host.state.pending_files = PendingFiles::from_stored_media(vec![
+        MessagePart::document("application/pdf", "JVBERi0xLjc=", Some("first.pdf".into())),
+        MessagePart::image("image/png", "iVBORw0KGgo=", Some("bad.png".into())),
+        MessagePart::image("image/png", &encoded, Some("good.png".into())),
+        MessagePart::document("application/pdf", "JVBERi0xLjc=", Some("last.pdf".into())),
+    ])
+    .unwrap();
+    host.state.composer.set_text("keep typing");
+    prompt_frame(&mut host, 56, 36);
+    // The first row has a PDF and an undecodable image. Neither gets pixels.
+    let event = next_prompt_image(&mut host).await;
+    assert!(matches!(event, Background::Media { preview: None, .. }));
+    host.handle_background(event).await;
+    assert!(!prompt_frame(&mut host, 56, 36).contains('▀'));
+    let event = next_prompt_image(&mut host).await;
+    assert!(matches!(
+        event,
+        Background::Media {
+            preview: Some(_),
+            ..
+        }
+    ));
+    let permission = |session_id| PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id,
+        action: PermissionAction::Read,
+        target: "other.txt".into(),
+        description: None,
+    };
+    host.state.present_permission(permission(host.session_id));
+    host.handle_background(event).await;
+    assert!(host.state.prompt_images.is_none());
+    assert!(!prompt_frame(&mut host, 56, 36).contains('▀'));
+    assert!(host.state.prompt_images.is_none());
+    host.state.pending_permission = None;
+    for index in [1, 2] {
+        prompt_frame(&mut host, 56, 36);
+        let event = next_prompt_image(&mut host).await;
+        assert_eq!(
+            host.state
+                .prompt_images
+                .as_ref()
+                .unwrap()
+                .pending
+                .unwrap()
+                .1,
+            index
+        );
+        host.handle_background(event).await;
+    }
+    let screen = prompt_frame(&mut host, 56, 36);
+    let first = screen.find("1 first.pdf").unwrap();
+    let preview = screen.find('▀').unwrap();
+    let third = screen.find("3 good.png").unwrap();
+    assert!(first < preview && preview < third);
+    assert!(screen.contains("2 bad.png") && screen.contains("4 last.pdf"));
+    assert!(screen.contains("keep typing") && !screen.contains("iVBOR"));
+    let batch = host.state.prompt_images.as_ref().unwrap();
+    assert_eq!(batch.ready.len(), 1);
+    assert_eq!(batch.ready[0].0, 2);
+    assert_eq!(batch.next, 4);
+    assert_eq!(batch.row_count(2), 1);
+    host.state.present_permission(permission(host.session_id));
+    assert!(!display(&mut host, 56, 36).contains('▀'));
+    assert!(!prompt_frame(&mut host, 56, 36).contains('▀'));
+    assert!(host.state.prompt_images.is_none());
+    assert_eq!(host.state.pending_files.iter().len(), 4);
+    assert_eq!(host.state.composer.text(), "keep typing");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
 }

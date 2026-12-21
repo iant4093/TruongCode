@@ -9,6 +9,8 @@
 use crate::replay_key;
 
 mod charge;
+mod chat_calls;
+mod chat_history;
 mod content;
 mod deepseek;
 mod google;
@@ -659,6 +661,12 @@ fn encode_for_endpoint(
         });
     }
     let mut prepared = build_request_body(request, protocol);
+    chat_history::normalize(
+        &mut prepared.messages,
+        endpoint,
+        &request.model_id,
+        protocol,
+    );
     if matches!(protocol, Some(ChatWire::Mistral(_))) {
         mistral::project(&mut prepared.messages)?;
     }
@@ -1243,8 +1251,8 @@ struct ResponseState {
     native_chat: Option<PrivateHistory>,
     thinking_open: bool,
     private_errors: bool,
-    tools: BTreeMap<u64, PendingToolCall>,
-    last_tool_index: Option<u64>,
+    tools: BTreeMap<chat_calls::Slot, PendingToolCall>,
+    last_tool_index: Option<chat_calls::Slot>,
     next_free_index: u64,
     usage: usage::Accumulator,
     chat_billing: Option<charge::Source>,
@@ -1835,48 +1843,27 @@ impl ResponseState {
             // Unknown tool-call shape: ignore it (forward compatibility).
             return;
         }
-        // Missing indexes are common on compatible routes. A previously
-        // seen ID is more reliable than its position in a sparse update.
-        let matched = id.and_then(|id| {
-            self.tools
-                .iter()
-                .find(|(_, call)| call.id.as_deref() == Some(id))
-                .map(|(index, _)| *index)
-        });
-        if explicit_index
-            .zip(matched)
-            .is_some_and(|(given, known)| given != known)
-        {
-            self.fail_stream("Provider reused a tool call ID across indexes.".into());
-            return;
-        }
-        let index = match explicit_index.or(matched) {
-            Some(index) => index,
-            None => {
-                let fallback = if batch_len > 1 {
-                    position as u64
-                } else {
-                    self.last_tool_index.unwrap_or(position as u64)
-                };
-                if id.is_some()
-                    && self
-                        .tools
-                        .get(&fallback)
-                        .is_some_and(|call| call.id.is_some())
-                {
-                    // A new ID identifies a separate call, even if it arrived
-                    // as a single-element array with no explicit index.
-                    while self.tools.contains_key(&self.next_free_index) {
-                        self.next_free_index += 1;
-                    }
-                    self.next_free_index
-                } else {
-                    fallback
-                }
+        // Generic Chat relays such as Ollama can send multiple complete
+        // function headers at the same index. An isolated change to the id
+        // or name still fails. Never apply this convention to native routes.
+        let header = self.native_chat.is_none()
+            && self.direct_chat.is_none()
+            && id.is_some_and(|value| !value.trim().is_empty())
+            && name.is_some_and(|value| !value.trim().is_empty())
+            && raw.is_none_or(|v| v.is_null() || v.is_string())
+            && item
+                .get("type")
+                .is_none_or(|v| v.is_null() || v.as_str() == Some("function"));
+        let slot = match self.chat_slot(explicit_index, id, position, batch_len, header) {
+            Ok(slot) => slot,
+            Err(message) => {
+                self.fail_stream(message.into());
+                return;
             }
         };
-        self.last_tool_index = Some(index);
-        let call = self.tools.entry(index).or_default();
+        self.last_tool_index = Some(slot);
+        let index = slot.wire;
+        let call = self.tools.entry(slot).or_default();
         if call.started_call_id.is_some()
             && (id.is_some_and(|value| call.id.as_deref() != Some(value))
                 || name.is_some_and(|value| call.name.as_deref() != Some(value)))
@@ -1999,7 +1986,8 @@ impl ResponseState {
                 .find(|(_, call)| call.started_call_id.is_none() && call.has_payload())
             {
                 let message = format!(
-                    "tool call at index {index} ended before its id and name were received"
+                    "tool call at index {} ended before its id and name were received",
+                    index.wire
                 );
                 self.fail_stream(message);
                 return;

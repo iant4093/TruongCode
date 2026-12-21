@@ -5293,15 +5293,45 @@ impl AppRuntime {
         ))
     }
 
-    /// T17 read-only file viewer: read a workspace-relative file with strict
-    /// containment, a 512 KiB cap and binary detection. Never exposes paths
-    /// outside the active workspace and never writes.
+    // Keep decoding and archive parsing off the runtime executor. A dropped
+    // request cannot release a slot until its blocking work really ends.
+    async fn read_preview<T: Send + 'static>(
+        &self,
+        path: &str,
+        read: impl FnOnce(&std::path::Path, &str) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let runtime = self.require_runtime().await?;
+        let permit = SLOTS
+            .acquire()
+            .await
+            .map_err(|_| "File previews are unavailable.".to_owned())?;
+        let check_owner = |active: &Arc<Runtime>| {
+            Arc::ptr_eq(active, &runtime)
+                .then_some(())
+                .ok_or_else(|| "The workspace changed while opening the preview.".to_owned())
+        };
+        check_owner(&self.require_runtime().await?)?;
+        let root = runtime.workspace_root.clone();
+        let path = path.to_owned();
+        let result = tokio::task::spawn_blocking(move || {
+            let _slot = permit;
+            read(&root, &path)
+        })
+        .await
+        .map_err(|_| "The file preview could not be prepared.".to_owned())?;
+        check_owner(&self.require_runtime().await?)?;
+        result
+    }
+
+    /// T17 read-only file viewer with a 512 KiB text cap, binary detection
+    /// and a separately bounded, local-only Office preview.
     pub async fn read_workspace_file(
         &self,
         path: &str,
     ) -> Result<crate::workspace_files::WorkspaceFileContent, String> {
-        let runtime = self.require_runtime().await?;
-        crate::workspace_files::read_file(&runtime.workspace_root, path)
+        self.read_preview(path, crate::workspace_files::read_file)
+            .await
     }
 
     /// T59/T83 FileViewer media preview: read an allowlisted workspace-relative
@@ -5312,8 +5342,8 @@ impl AppRuntime {
         &self,
         path: &str,
     ) -> Result<crate::workspace_files::WorkspaceMedia, String> {
-        let runtime = self.require_runtime().await?;
-        crate::workspace_files::read_media(&runtime.workspace_root, path)
+        self.read_preview(path, crate::workspace_files::read_media)
+            .await
     }
 
     /// T83 FileViewer live refresh: lightweight path-guarded stat probe
@@ -7340,6 +7370,17 @@ impl AppRuntime {
         Ok(list)
     }
 
+    #[cfg(test)]
+    pub async fn create_worktree(
+        &self,
+        name: &str,
+        base: Option<&str>,
+    ) -> Result<WorktreeCreateResult, String> {
+        let runtime = self.require_runtime().await?;
+        self.create_worktree_for_workspace(&runtime.workspace_key, name, base)
+            .await
+    }
+
     /// T37/T48: create worktree `truongcode/<name>` at the app-managed worktrees
     /// folder, based on `HEAD` (default) or an existing local branch, then run
     /// the base repository's project-level startup script once inside it. The
@@ -7348,13 +7389,30 @@ impl AppRuntime {
     ///
     /// Resolves with the new worktree row **and** the startup result; a script
     /// failure or timeout never removes the worktree and never errors here.
-    pub async fn create_worktree(
+    pub async fn create_worktree_for_workspace(
         &self,
+        expected_workspace: &str,
         name: &str,
         base: Option<&str>,
     ) -> Result<WorktreeCreateResult, String> {
+        // Match the exact workspace displayed when the branch was chosen.
+        // Never resolve a new runtime after accepting this request.
+        let runtime = {
+            let state = self.inner.lock().await;
+            state
+                .runtime
+                .as_ref()
+                .filter(|runtime| {
+                    !state.retired
+                        && !state.transitioning
+                        && !state.display_switching
+                        && !expected_workspace.is_empty()
+                        && runtime.workspace_key == expected_workspace
+                })
+                .cloned()
+                .ok_or("The workspace changed. Refresh worktrees and try again.")?
+        };
         crate::worktrees::validate_worktree_name(name).map_err(|error| error.to_string())?;
-        let runtime = self.require_runtime().await?;
         let workspace = runtime.workspace_root.clone();
         let data_dir = self.paths_for(&workspace)?.data_dir;
         let name = name.trim().to_owned();
@@ -10540,6 +10598,53 @@ fn empty_session_cleanup_blocks_reservations_even_when_display_is_idle() {
     assert!(!state.can_prune_empty_sessions());
     state.display_switching = false;
     assert!(state.can_prune_empty_sessions());
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_files_in_flight_preview_cannot_follow_a_workspace_switch() {
+    use crate::{
+        bridge::test_support::RecordingSink,
+        tests::{MockProvider, WorkspaceFixture},
+    };
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let second = fixture.add_workspace("second-preview");
+    std::fs::write(fixture.workspace_root().join("example.txt"), "previous").expect("first");
+    std::fs::write(second.join("example.txt"), "current").expect("second");
+    let app = AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await;
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (resume, pause) = std::sync::mpsc::channel();
+    let task = tokio::spawn({
+        let app = Arc::clone(&app);
+        async move {
+            app.read_preview("example.txt", move |root, path| {
+                let file = crate::workspace_files::read_file(root, path)?;
+                assert_eq!(file.content, "previous");
+                started.send(()).expect("notify");
+                pause
+                    .recv_timeout(std::time::Duration::from_secs(20))
+                    .expect("resume");
+                Ok(file)
+            })
+            .await
+        }
+    });
+    ready.await.expect("first read");
+    app.open_workspace(&second.to_string_lossy())
+        .await
+        .expect("switch");
+    resume.send(()).expect("finish old read");
+    let error = task.await.expect("task").expect_err("wrong owner");
+    assert!(error.contains("workspace changed"));
+    assert_eq!(
+        app.read_workspace_file("example.txt")
+            .await
+            .expect("current")
+            .content,
+        "current"
+    );
+    app.shutdown().await;
 }
 
 #[cfg(test)]

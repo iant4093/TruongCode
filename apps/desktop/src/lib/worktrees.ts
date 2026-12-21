@@ -7,6 +7,7 @@
 import type {
   WorktreeInfo,
   WorktreeList,
+  WorktreeSettings,
   WorktreeStartupResult,
   WorktreeStartupStatus,
 } from '../contract';
@@ -25,6 +26,14 @@ export function worktreesForWorkspace(list: WorktreeList | null, workspace: stri
   if (!root || !normalizeProjectPath(list.repo_root) || /(^|\/)\.{1,2}(\/|$)/.test(path)) return false;
   if (current[0].is_main && root !== normalizeProjectPath(list.repo_root)) return false;
   return path === root || path.startsWith(root.endsWith('/') ? root : root + '/');
+}
+
+/** The inventory and startup configuration come from separate host calls.
+ * Both a linked checkout and its primary must show the primary config. */
+export function worktreeSettingsMatch(list: WorktreeList, settings: WorktreeSettings): boolean {
+  const root = normalizeProjectPath(list.repo_root);
+  return !!root && typeof settings.startup === 'string' &&
+    normalizeProjectPath(settings.config_path) === root.replace(/\/$/, '') + '/opencode.toml';
 }
 
 /** Largest accepted worktree name (mirrors the Rust host). */

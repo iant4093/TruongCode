@@ -79,7 +79,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     if let Some(menu) = state.displayed_diff() {
         diff::draw(frame, menu, &Theme::default());
     } else if super::debug::draw(frame, state).is_none() && todos::draw(frame, state).is_none() {
-        draw_frame(frame, state);
+        draw_frame(frame, state, false);
     }
     super::theme::colors::finish(frame, state.monochrome());
 }
@@ -308,7 +308,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
             && state.pending_question.is_none()
             && state.pending_secret.is_none();
     }
-    let (viewport, modals) = draw_frame(frame, state);
+    let (viewport, modals) = draw_frame(frame, state, true);
     state.bind_scrollbar(viewport.as_ref().and_then(|view| view.track));
     state.permission_view = modals.permission;
     if let Some(help) = modals.help {
@@ -337,7 +337,11 @@ struct ModalLayout {
     help: Option<HelpScroll>,
 }
 
-fn draw_frame(frame: &mut Frame, state: &AppState) -> (Option<Viewport>, ModalLayout) {
+fn draw_frame(
+    frame: &mut Frame,
+    state: &AppState,
+    interactive: bool,
+) -> (Option<Viewport>, ModalLayout) {
     let theme = Theme::default();
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -358,7 +362,17 @@ fn draw_frame(frame: &mut Frame, state: &AppState) -> (Option<Viewport>, ModalLa
         .saturating_sub(status_height)
         .saturating_sub(tabs_height)
         .saturating_sub(footer_height);
-    let composer_height = composer_height(state, area.width).min(remaining);
+    let images = state
+        .prompt_images
+        .as_ref()
+        .filter(|images| interactive && images.matches(state) && fits_prompt_images(state, area));
+    let extra = images.map_or(0, |images| {
+        let columns = file_columns(usize::from(area.width.saturating_sub(2)));
+        images.row_count(columns) * PREVIEW_HEIGHT
+    });
+    let composer_height = composer_height(state, area.width)
+        .saturating_add(extra)
+        .min(remaining);
     let transcript_height = remaining.saturating_sub(composer_height);
 
     let status_area = Rect::new(area.x, area.y, area.width, status_height);
@@ -388,7 +402,7 @@ fn draw_frame(frame: &mut Frame, state: &AppState) -> (Option<Viewport>, ModalLa
     }
     let transcript_area = sidebar::draw(frame, transcript_area, state, &theme);
     let offset = render_transcript(frame, transcript_area, state, &theme);
-    render_composer(frame, composer_area, state, &theme);
+    render_composer(frame, composer_area, state, &theme, images);
     render_footer(frame, footer_area, state, &theme);
     render_completion_popups(frame, area, composer_area, state, &theme);
     (offset, render_modal_overlays(frame, area, state, &theme))
@@ -1268,7 +1282,28 @@ fn composer_height(state: &AppState, width: u16) -> u16 {
     u16::try_from(visible + 2 + file_rows + queued_rows).unwrap_or(u16::MAX)
 }
 
-fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+const PREVIEW_HEIGHT: u16 = 3;
+
+/// Budget for every row before starting a decode. Leave room for the
+/// status, tabs, footer and at least six lines of transcript.
+pub(super) fn fits_prompt_images(state: &AppState, area: Rect) -> bool {
+    if area.width < 44 || !state.overlay.is_none() || !state.can_preview_images() {
+        return false;
+    }
+    let columns = file_columns(usize::from(area.width - 2));
+    let rows = state.pending_files.iter().len().div_ceil(columns) as u16;
+    area.height
+        .saturating_sub(composer_height(state, area.width))
+        >= 9 + rows * PREVIEW_HEIGHT
+}
+
+fn render_composer(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    images: Option<&super::thumbnail::PromptImages>,
+) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -1423,6 +1458,21 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
         for (row, items) in files.chunks(columns).enumerate() {
             if inner.height <= 1 {
                 break;
+            }
+            if let Some(images) = images.filter(|batch| batch.has_row(row, columns)) {
+                for (index, image) in &images.ready {
+                    if index / columns == row {
+                        let cell = Rect::new(
+                            inner.x + (index % columns * cell_width) as u16,
+                            inner.y,
+                            cell_width.saturating_sub(1) as u16,
+                            PREVIEW_HEIGHT,
+                        );
+                        media::render_thumbnail(frame, cell, image, theme);
+                    }
+                }
+                inner.height -= PREVIEW_HEIGHT;
+                inner.y += PREVIEW_HEIGHT;
             }
             let mut line = String::new();
             for (column, (_, name)) in items.iter().enumerate() {

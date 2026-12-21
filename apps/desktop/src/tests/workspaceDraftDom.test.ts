@@ -3,19 +3,28 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import type { NewThreadSelection, WorkspaceSnapshot, WorktreeCreateResult, WorktreeList } from '../contract';
+import type { AgentEvent, NewThreadSelection, WorkspaceSnapshot, WorktreeCreateResult, WorktreeList } from '../contract';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { ACCESS_MODE_STORAGE_KEY, loadAccessModes } from '../lib/accessMode';
 import { DRAFTS_STORAGE_KEY, loadDrafts } from '../lib/drafts';
 import { FOLLOWUPS_STORAGE_KEY, loadQueueStore } from '../lib/followups';
+import { setFieldValue } from '../lib/fieldEdit';
 import { NEW_THREAD_DRAFT_STORAGE_KEY } from '../lib/newThreadDraft';
 import { draftAt, loadWorkspaceDrafts, saveWorkspaceDrafts } from '../lib/workspaceDrafts';
 import { model, session, snapshot, SESSION_ID, SESSION_ID_2 } from './fixtures';
 
-const bridge = vi.hoisted(() => ({ invoke: vi.fn(), send: vi.fn(), restore: vi.fn() }));
+const bridge = vi.hoisted(() => ({
+  invoke: vi.fn(), send: vi.fn(), restore: vi.fn(),
+  agent: null as null | ((event: { payload: AgentEvent }) => void),
+}));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, receive: typeof bridge.agent) => {
+    if (name === 'agent-event') bridge.agent = receive;
+    return () => {};
+  },
+}));
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 
 const alpha = '/work/alpha';
@@ -45,6 +54,7 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn();
   localStorage.clear();
   displayed = pending();
+  bridge.agent = null;
   bridge.restore.mockReset().mockImplementation((selection: NewThreadSelection) => {
     displayed = {
       ...displayed,
@@ -435,7 +445,7 @@ describe('Git draft workspace commands', () => {
     await prepare();
     noWrites();
     await act(async () => create().click());
-    expect(calls('create_worktree')).toEqual([['create_worktree', { name: 'ticket', base: 'release' }]]);
+    expect(calls('create_worktree')).toEqual([['create_worktree', { expectedWorkspace: alpha, name: 'ticket', base: 'release' }]]);
     expect(calls('open_workspace')).toEqual([['open_workspace', { path: created.worktree.path }]]);
     expect(input().value).toBe('');
     expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBe('Alpha only');
@@ -459,6 +469,94 @@ describe('Git draft workspace commands', () => {
     expect(input().value).toBe('Still here');
     expect(menu()).toBeNull();
     expectNoSideEffects();
+  });
+
+  async function openSettings() {
+    await key(palette);
+    await click('.palette-command-row[aria-label="Settings"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await click('#settings-tab-worktrees');
+  }
+
+  it('drops the old Settings form across an external workspace switch even with the same branch names', async () => {
+    displayed = pending(alpha, { session: session(), sessions: [session()] });
+    const host = git();
+    await mount();
+    await openSettings();
+    const name = () => container.querySelector<HTMLInputElement>('[name="worktree-name"]')!;
+    const select = () => container.querySelector<HTMLSelectElement>('[name="worktree-base"]')!;
+    const startup = () => container.querySelector<HTMLTextAreaElement>('[aria-label="Startup script"]')!;
+    const original = name();
+    act(() => {
+      setFieldValue(name(), 'work', 4);
+      setFieldValue(startup(), 'echo unsaved', 12);
+      select().value = 'release';
+      select().dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(name().value).toBe('work');
+    expect(select().value).toBe('release');
+    expect(startup().value).toBe('echo unsaved');
+    displayed = pending(bravo, { session: session(), sessions: [session()] });
+    host.list.mockResolvedValue({
+      ...inventory(), repo_name: 'bravo', repo_root: bravo, worktrees: [checkout('bravo', true)],
+    });
+    host.settings.mockResolvedValue({ startup: 'echo configured', config_path: bravo + '/opencode.toml' });
+    await act(async () => { bridge.agent!({ payload: {
+      type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1,
+    } }); });
+    expect(name()).not.toBe(original);
+    expect(name().value).toBe('');
+    expect(select().value).toBe('');
+    expect(startup().value).toBe('echo configured');
+    noWrites();
+  });
+
+  it('creates from Settings only with the displayed base and verified startup settings', async () => {
+    const host = git();
+    await mount();
+    await openSettings();
+    const fill = () => act(() => {
+      const name = container.querySelector<HTMLInputElement>('[name="worktree-name"]')!;
+      const select = container.querySelector<HTMLSelectElement>('[name="worktree-base"]')!;
+      setFieldValue(name, 'ticket', 6);
+      select.value = 'release';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const submit = () => container.querySelector<HTMLButtonElement>('.settings-worktree-create-button')!;
+    fill();
+    host.settings.mockResolvedValueOnce({ startup: 'other', config_path: bravo + '/opencode.toml' });
+    await click('#settings-panel-worktrees .settings-page-actions button');
+    expect(submit().disabled).toBe(true);
+    await act(async () => { submit().form!.requestSubmit(); });
+    noWrites();
+    await click('#settings-panel-worktrees .settings-page-actions button');
+    expect(submit().disabled).toBe(false);
+    await act(async () => submit().click());
+    expect(calls('create_worktree')).toEqual([['create_worktree', {
+      expectedWorkspace: alpha, name: 'ticket', base: 'release',
+    }]]);
+    expect(calls('open_workspace')).toEqual([]);
+  });
+
+  it('filters long branch lists in the menu and preserves the current selection on Escape', async () => {
+    git({ ...inventory(), branches: ['main', ...Array.from({ length: 95 }, (_, i) => 'feature/test-' + i)] });
+    await mount();
+    await key(branch, input());
+    const filter = menu()!.querySelector<HTMLInputElement>('[aria-label="Filter base branches"]')!;
+    act(() => {
+      const base = field('base') as HTMLSelectElement;
+      base.value = 'main';
+      base.dispatchEvent(new Event('change', { bubbles: true }));
+      filter.focus();
+      setFieldValue(filter, 'test-94', 7);
+    });
+    expect(create().disabled).toBe(true);
+    expect((field('base') as HTMLSelectElement).options[1]?.value).toBe('feature/test-94');
+    await key({ key: 'Escape' }, filter);
+    expect(filter.value).toBe('');
+    expect((field('base') as HTMLSelectElement).value).toBe('main');
+    expect(create().disabled).toBe(false);
+    noWrites();
   });
 
   it('blocks a missing selected branch and an unreadable startup setting after refresh', async () => {

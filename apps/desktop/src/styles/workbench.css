@@ -13974,6 +13974,118 @@ button.file-viewer-ln[aria-pressed="true"] {
   background: var(--surface-main);
 }
 
+/* Office packages are projected as inert text and saved values by the host. */
+.office-navigation, .office-notice {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 7px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.office-navigation { overflow: clip; font-variant-numeric: tabular-nums; }
+.office-navigation > :not(select) { flex: none; }
+.office-navigation .settings-select {
+  min-width: 0;
+  width: min(22rem, 64%);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.office-notice {
+  gap: 9px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.office-notice .badge { flex: none; }
+
+.office-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.office-content:focus-visible, .office-table-scroll:focus-visible {
+  outline: 1px solid var(--accent-blue);
+  outline-offset: -2px;
+}
+
+.office-prose, .office-empty {
+  margin: 0 auto;
+  padding: 22px clamp(12px, 4%, 36px) 36px;
+  max-width: 840px;
+  font-size: 14px;
+  line-height: 1.62;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.office-empty { color: var(--text-muted); }
+.office-prose :is(h1,h2,h3,h4,h5,h6,p,li) { white-space: pre-wrap; }
+.office-prose :is(h1,h2,h3,h4,h5,h6) { margin: 1.2em 0 0.55em; line-height: 1.3; }
+.office-prose h1 { font-size: 1.6em; }
+.office-prose h2 { font-size: 1.35em; }
+.office-prose h3 { font-size: 1.15em; }
+.office-prose :is(h4,h5,h6) { font-size: 1em; }
+.office-prose :is(p,ul) { margin: 0 0 0.8em; }
+.office-prose > :first-child { margin-top: 0; }
+.office-prose ul { padding-inline-start: 1.4em; }
+
+.office-table-scroll { max-width: 100%; overflow-x: auto; margin-block: 0 1em; }
+.office-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.office-table :is(th,td) {
+  min-width: 10ch;
+  max-width: 36ch;
+  padding: 6px 10px;
+  border-right: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.office-table-scroll .office-table {
+  border-top: 1px solid var(--border-subtle);
+  border-left: 1px solid var(--border-subtle);
+}
+.office-table th {
+  position: sticky;
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.office-table thead th { top: 0; z-index: 2; }
+.office-table th:first-child { left: 0; min-width: 5ch; }
+.office-table thead th:first-child { z-index: 3; }
+.office-table tbody th { z-index: 1; text-align: right; }
+
+@media (max-height: 460px), (max-width: 640px) {
+  .office-navigation, .office-notice { padding: 3px 7px; gap: 4px; font-size: 11px; }
+  .office-navigation .settings-select { min-height: 26px; padding-block: 2px; }
+  .office-prose, .office-empty { padding-top: 10px; font-size: 13px; }
+  .office-table :is(th,td) { padding: 3px 7px; }
+}
+
+@media (max-height: 460px) {
+  .file-viewer-panel.has-tabs:has(.office-preview) {
+    .file-viewer-head { flex-wrap: nowrap; }
+    .file-viewer-lang, .file-viewer-size { display: none; }
+    .file-viewer-live { padding: 1px 6px; min-height: 25px; }
+  }
+}
+
 /* Markdown reuses the transcript MarkdownView (existing .md-* styles, light
    and dark aware): readable measure with room for tables/code to scroll. */
 .file-preview-markdown-wrap .file-preview-scroll {
@@ -14028,8 +14140,8 @@ button.file-viewer-ln[aria-pressed="true"] {
 
 /* Leave room to read below a heading after a jump in a short window. */
 @media (max-height: 460px) {
-  .file-viewer-layer:has([data-markdown-preview], .file-viewer-code-wrap) { padding: 5px; }
-  .file-viewer-panel.has-tabs:has([data-markdown-preview], .file-viewer-code-wrap) {
+  .file-viewer-layer:has([data-markdown-preview], .file-viewer-code-wrap, .office-preview) { padding: 5px; }
+  .file-viewer-panel.has-tabs:has([data-markdown-preview], .file-viewer-code-wrap, .office-preview) {
     .file-tabs-bar { padding: 1px 6px; }
     .file-viewer-head { padding: 4px 6px; gap: 3px 6px; }
     .file-viewer-name-row { flex-wrap: nowrap; }
@@ -18369,6 +18481,33 @@ html[data-resolved-scheme='light'] .composer-worktree-switcher.is-worktree-activ
   flex: 0 0 132px;
 }
 
+.worktree-base {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 4px;
+}
+
+.worktree-base [role='status'] {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.worktree-base .text-input {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.worktree-menu-fields:has(.worktree-base input[type='search']) {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.worktree-menu-fields:has(.worktree-base input[type='search']) .worktree-menu-field-base {
+  flex: none;
+}
+
 .worktree-menu-field .text-input {
   min-height: 29px;
   padding: 4px 8px;
@@ -18573,6 +18712,7 @@ html[data-resolved-scheme='light'] .composer-worktree-switcher.is-worktree-activ
 
 .settings-worktree-form-grid {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   gap: 12px;
 }
@@ -18583,7 +18723,7 @@ html[data-resolved-scheme='light'] .composer-worktree-switcher.is-worktree-activ
 }
 
 .settings-worktree-field:last-child {
-  flex: 0 1 210px;
+  flex: 1 1 210px;
 }
 
 .settings-worktree-field .text-input {

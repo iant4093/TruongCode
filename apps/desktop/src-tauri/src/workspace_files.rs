@@ -37,6 +37,9 @@ use opencode_tui::tui::completions::{list_workspace_files, search_workspace_file
 
 use crate::attachments::encode_base64;
 
+mod office;
+pub use office::{OfficeBlock, OfficeKind, OfficePreview, OfficeSection};
+
 /// Maximum rows returned by a Quick Open query (backend clamp).
 pub const MAX_QUICK_OPEN_RESULTS: usize = 50;
 /// Maximum bytes returned by the read-only viewer; files are truncated beyond this.
@@ -94,6 +97,10 @@ pub struct WorkspaceFileContent {
     pub truncated: bool,
     pub binary: bool,
     pub content: String,
+    /// Local plain-text view of selected Office package parts. Binary file
+    /// bytes and markup are never sent to the renderer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub office: Option<OfficePreview>,
 }
 
 /// T59 image preview payload returned by `read_workspace_media`.
@@ -355,18 +362,26 @@ pub fn read_file(root: &Path, raw: &str) -> Result<WorkspaceFileContent, String>
     let path = opencode_core::normalize_path(&target.relative);
     let metadata = &target.metadata;
     let size = metadata.len();
-    let mut bytes = target.read_prefix(MAX_READ_BYTES + 1, raw)?;
-    let truncated = bytes.len() > MAX_READ_BYTES;
-    if truncated {
-        bytes.truncate(MAX_READ_BYTES);
-    }
-    let decoded = decode_text(bytes, truncated);
-    let binary = decoded.is_none();
     let (dir, name) = split_path(&path);
     let extension = Path::new(&name)
         .extension()
         .and_then(|value| value.to_str())
         .map(str::to_owned);
+    let candidate = extension
+        .as_deref()
+        .and_then(OfficeKind::from_extension)
+        .filter(|_| size <= office::MAX_PACKAGE as u64);
+    let cap = if candidate.is_some() {
+        office::MAX_PACKAGE
+    } else {
+        MAX_READ_BYTES
+    };
+    let mut bytes = target.read_prefix(cap + 1, raw)?;
+    let office = candidate.and_then(|kind| office::preview(kind, &bytes));
+    let truncated = bytes.len() > MAX_READ_BYTES;
+    bytes.truncate(MAX_READ_BYTES);
+    let decoded = decode_text(bytes, truncated);
+    let binary = decoded.is_none();
     let language = extension
         .as_deref()
         .and_then(language_for_extension)
@@ -382,6 +397,7 @@ pub fn read_file(root: &Path, raw: &str) -> Result<WorkspaceFileContent, String>
         truncated: truncated && !binary,
         binary,
         content: decoded.unwrap_or_default(),
+        office,
     })
 }
 

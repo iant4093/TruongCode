@@ -84,6 +84,7 @@ pub(super) struct TranscriptDisplay {
     verbosity: Verbosity,
     pub scrollbar: bool,
     pub sidebar: bool,
+    pub image_previews: bool,
     separate_exploration: bool,
     summaries: Summaries,
     pub hide_thinking: bool,
@@ -114,6 +115,7 @@ impl Default for TranscriptDisplay {
             verbosity: Verbosity::default(),
             scrollbar: false,
             sidebar: false,
+            image_previews: false,
             separate_exploration: false,
             summaries: Summaries::default(),
             hide_thinking: false,
@@ -166,11 +168,12 @@ pub(super) enum Setting {
     DiffLayout,
     DiffTree,
     Bell,
+    ImagePreviews,
     Sidebar,
 }
 
 impl Setting {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -193,6 +196,7 @@ impl Setting {
         Self::DiffLayout,
         Self::DiffTree,
         Self::Bell,
+        Self::ImagePreviews,
         Self::Sidebar,
         // Keep the Mini controls anchored to End and End, Up.
         Self::TurnSummary,
@@ -225,6 +229,7 @@ impl Setting {
             Self::PasteSummary => "Paste summary",
             Self::TurnSummary => "Mini turn summary",
             Self::Colors => "Terminal colors",
+            Self::ImagePreviews => "Image previews",
             Self::Sidebar => "Session sidebar",
         }
     }
@@ -264,6 +269,7 @@ impl Setting {
             Self::FileContext => "Show file references and local editor selections. Ctrl+X A reviews saved lines. Ctrl+X H clears the selection.",
             Self::PasteSummary => "Fold large pastes while editing. Ctrl+X V reveals them. The prompt keeps the full text.",
             Self::TurnSummary => "Mini shows time, steps, tokens and final context when reported. Auto hides at low verbosity. Existing scrollback is unchanged.",
+            Self::ImagePreviews => "Show staged images in a full-screen prompt when space and color allow. Ctrl+X I opens the full preview.",
             Self::Sidebar => "Usage, task progress and MCP connections on wide primary chats (over 120 columns). Hidden in Mini.",
             Self::Colors => "Auto follows NO_COLOR. Launch flags --mono and --color override this setting.",
             Self::Leader => "Wait 250 to 10000 milliseconds for a shortcut after Ctrl+X.",
@@ -320,6 +326,9 @@ impl TranscriptDisplay {
             }
             if values.get("bell").is_some_and(|v| v == "off") {
                 values.remove("bell");
+            }
+            if values.get("image_previews").and_then(|v| v.as_bool()) == Some(false) {
+                values.remove("image_previews");
             }
             for key in ["colors", "turn_summary"] {
                 if values.get(key).is_some_and(|value| value == "auto") {
@@ -421,6 +430,7 @@ impl TranscriptDisplay {
                 TurnSummaries::Hide => "Hide",
             },
             Setting::Colors => self.colors.label(),
+            Setting::ImagePreviews => toggle(self.image_previews),
             Setting::Sidebar => toggle(self.sidebar),
             Setting::Hints => toggle(self.prompt_hints),
             Setting::Tabs => match self.tab_strip {
@@ -463,6 +473,7 @@ impl TranscriptDisplay {
                 reverse,
             ),
             Setting::Scrollbar => self.scrollbar = !self.scrollbar,
+            Setting::ImagePreviews => self.image_previews = !self.image_previews,
             Setting::Sidebar => self.sidebar = !self.sidebar,
             Setting::Exploration => self.separate_exploration = !self.separate_exploration,
             Setting::Summaries => cycle(
@@ -612,6 +623,7 @@ impl AppState {
             option,
             Setting::Verbosity
                 | Setting::Scrollbar
+                | Setting::ImagePreviews
                 | Setting::Sidebar
                 | Setting::Exploration
                 | Setting::Summaries

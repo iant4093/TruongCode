@@ -184,6 +184,7 @@ import {
 } from './ContextMenu';
 
 import { FileSource, type FileContextActions } from './FileSource';
+import { OfficeReader } from './OfficeReader';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
 import { useFileViewerKeys } from '../lib/fileViewerKeys';
 import { FileTabsBar, type FileTabControls } from './FileTabsBar';
@@ -283,7 +284,11 @@ export function FileViewer({
 
   // T59 preview state. `auto` follows the default for the current kind; a
   // click on Preview/Source pins an explicit choice for this open file.
-  const previewKind: FilePreviewKind = previewKindForFile(file);
+  const previewKind: FilePreviewKind = useMemo(() => {
+    const kind = previewKindForFile(file);
+    if (kind === 'office' && tabs && tabs.tabs.active !== path) return 'none';
+    return kind;
+  }, [file, path, tabs?.tabs.active]);
   const headingTarget = !initialLine && previewKind === 'markdown' && !!initialHeading;
   const initialMode = initialLine ? 'source' : headingTarget ? 'preview' : position?.mode ?? 'auto';
   const [modeChoice, setModeChoice] = useState<FileViewModeChoice>(initialMode);
@@ -1598,7 +1603,10 @@ export function FileViewer({
               </button>
             </div>
           ) : file && previewKind !== 'none' && mode === 'preview' ? (
-            previewKind === 'markdown' ? (
+            previewKind === 'office' && file.office ? (
+              <OfficeReader preview={file.office}
+                key={JSON.stringify([tabs?.tabs.workspace, tabs?.tabs.root, path, file.path, file.office.kind])} />
+            ) : previewKind === 'markdown' ? (
               renderMarkdownPreview(file)
             ) : previewKind === 'mermaid' ? (
               renderMermaidPreview(file)

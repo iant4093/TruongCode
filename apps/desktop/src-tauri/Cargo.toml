@@ -45,6 +45,8 @@ directories.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 toml.workspace = true
+quick-xml.workspace = true
+zip.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 # T105: native recursive filesystem watcher for the active workspace

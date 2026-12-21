@@ -771,6 +771,7 @@ import {
 import {
   composerWorktreeControl,
   worktreeBaseOptions,
+  worktreeSettingsMatch,
   worktreesForWorkspace,
   type WorktreePickerTarget,
   worktreeCreatedToast,
@@ -3973,9 +3974,10 @@ export function App() {
     if (seq !== worktreesSeqRef.current || ref.current.board.workspacePath !== workspace) return;
     if (listResult.status === 'fulfilled') {
       const list = listResult.value;
-      const settings = settingsResult.status === 'fulfilled' ? settingsResult.value : null;
-      const settingsError =
-        settingsResult.status === 'rejected' ? describeError(settingsResult.reason) : null;
+      const settings = settingsResult.status === 'fulfilled' && settingsResult.value &&
+        worktreeSettingsMatch(list, settingsResult.value) ? settingsResult.value : null;
+      const settingsError = settingsResult.status === 'rejected' ? describeError(settingsResult.reason) :
+        settings ? null : 'The startup settings do not match this repository. Refresh worktrees.';
       update((s) =>
         s.phase === 'ready'
           ? {
@@ -9057,19 +9059,22 @@ export function App() {
     if (
       worktreeSwitchBlocked() ||
       cur.board.busy ||
-      (surface === 'menu' && (!currentWorktreePicker() || !cur.worktreeSettings ||
-        !worktreeBaseOptions(cur.worktrees?.branches ?? []).some((option) => option.value === base))) ||
-      cur.board.workspacePath.trim().length === 0
+      (surface === 'menu' ? !currentWorktreePicker() :
+        cur.view !== 'settings' || cur.settingsTab !== 'worktrees') ||
+      cur.board.workspacePath !== state.board.workspacePath ||
+      cur.worktrees !== state.worktrees || cur.worktreeSettings !== state.worktreeSettings ||
+      cur.worktreesLoading || cur.worktreesError || !cur.worktrees ||
+      !worktreesForWorkspace(cur.worktrees, cur.board.workspacePath) ||
+      cur.worktreeSettingsLoading || cur.worktreeSettingsError || !cur.worktreeSettings ||
+      !worktreeSettingsMatch(cur.worktrees, cur.worktreeSettings) ||
+      !worktreeBaseOptions(cur.worktrees.branches).some((option) => option.value === base)
     ) {
       return false;
     }
     update((s) => ({ ...s, worktreeBusy: 'create', worktreeCreateError: null }));
     let created: WorktreeCreateResult;
     try {
-      created = await createWorktree(
-        name.trim(),
-        base.trim().length > 0 ? base.trim() : null,
-      );
+      created = await createWorktree(cur.board.workspacePath, name.trim(), base || null);
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -15571,7 +15576,7 @@ export function App() {
           return;
         }
         fileViewerReturnFocusRef.current = anchor;
-        void loadFileViewer(target.path, target.line);
+        void loadFileViewer(target.path, target.line, undefined, target.heading);
       },
     };
   }, [board.activeSessionId, board.workspacePath]);
@@ -16065,8 +16070,9 @@ export function App() {
   const worktreeMutateLocked = worktreeSwitchLocked || board.busy;
   const worktreeControl = composerWorktreeControl(state.worktrees, state.worktreesError);
   const pickerOpen = state.worktreeMenuAnchor !== null;
-  const staleWorktrees = pickerOpen && state.worktrees !== null &&
-    !worktreesForWorkspace(state.worktrees, board.workspacePath);
+  const staleWorktrees = state.worktrees !== null && !worktreesForWorkspace(state.worktrees, board.workspacePath);
+  const worktreesError = staleWorktrees ? 'These checkouts no longer match this workspace. Refresh the list.' :
+    state.worktreesError;
   const draftPickerBlocked = pickerOpen && state.worktreeMenuTarget !== 'name' && !!draftBlocked;
   // T46: quote cards never satisfy the send rule; `hasSendablePrompt` is the
   // shared pure predicate (raw prompt text or image attachments), used by
@@ -17310,9 +17316,9 @@ export function App() {
         onStartMcpOAuth={handleStartMcpOAuth}
         onSignOutMcp={handleSignOutMcp}
         onRetryMcpAuth={handleRetryMcpAuth}
-        worktrees={state.worktrees}
+        worktrees={staleWorktrees ? null : state.worktrees}
         worktreesLoading={state.worktreesLoading}
-        worktreesError={state.worktreesError}
+        worktreesError={worktreesError}
         worktreeBusy={state.worktreeBusy}
         worktreeCreateError={state.worktreeCreateError}
         worktreeActionError={state.worktreeActionError}
@@ -18181,16 +18187,18 @@ export function App() {
         !state.setupReconfigure &&
         state.view === 'workbench' && (
           <WorktreeMenu
+            key={board.workspacePath}
             anchor={state.worktreeMenuAnchor}
             target={state.worktreeMenuTarget}
             list={staleWorktrees ? null : state.worktrees}
             loading={state.worktreesLoading}
-            error={staleWorktrees ? 'These checkouts no longer match this workspace. Refresh the list.' : state.worktreesError}
+            error={worktreesError}
             busy={state.worktreeBusy}
             createError={state.worktreeCreateError}
             switchLocked={worktreeSwitchLocked || draftPickerBlocked}
             createLocked={worktreeMutateLocked}
-            settingsUnavailable={!state.worktreeSettings && !state.worktreeSettingsLoading}
+            settingsUnavailable={!state.worktreesLoading &&
+              (!state.worktreeSettings || !!state.worktreeSettingsError || state.worktreeSettingsLoading)}
             startupConfigured={
               state.worktreeSettings !== null &&
               state.worktreeSettings.startup.trim().length > 0

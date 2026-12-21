@@ -2527,3 +2527,174 @@ async fn media_stream_errors_never_echo_sse_fields_or_bad_json() {
         assert_eq!(server.requests().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn reused_parallel_chat_index_tracks_newest_header_and_stable_ids_independently() {
+    let chunks=replay_deltas(vec![
+        json!({"tool_calls":[{"index":0,"id":"paris","function":{"name":"lookup","arguments":"{\"city\":\"Paris\"}"}}]}),
+        json!({"tool_calls":[{"index":0,"id":"london","function":{"name":"lookup","arguments":"{\"city\":\""}}]}),
+        // A real index 1 must not collide with a new call at index 0.
+        json!({"tool_calls":[{"index":1,"id":"extra","function":{"name":"time","arguments":"{"}}]}),
+        json!({"tool_calls":[{"index":0,"id":"paris","function":{"arguments":" "}}]}),
+        json!({"tool_calls":[{"index":0,"function":{"arguments":"London\"}"}},{"index":1,"function":{"arguments":"}"}}]}),
+        json!({"tool_calls":[{"index":0,"id":"third","function":{"name":"time","arguments":"{"}}]}),
+        json!({"tool_calls":[{"function":{"arguments":"}"}}]}),
+    ]).await;
+    let start = |id: &str, name: &str| {
+        Ok(StreamChunk::ToolCallStart {
+            call_id: id.into(),
+            name: name.into(),
+        })
+    };
+    let arg = |id: &str, delta: &str| {
+        Ok(StreamChunk::ToolCallArgsDelta {
+            call_id: id.into(),
+            delta: delta.into(),
+        })
+    };
+    assert_eq!(
+        chunks,
+        vec![
+            start("paris", "lookup"),
+            arg("paris", r#"{"city":"Paris"}"#),
+            start("london", "lookup"),
+            arg("london", r#"{"city":""#),
+            start("extra", "time"),
+            arg("extra", "{"),
+            arg("paris", " "),
+            arg("london", r#"London"}"#),
+            arg("extra", "}"),
+            start("third", "time"),
+            arg("third", "{"),
+            arg("third", "}"),
+            Ok(StreamChunk::Done {
+                stop_reason: "stop".into()
+            })
+        ]
+    );
+}
+
+#[tokio::test]
+async fn repeated_wire_indices_never_authorize_an_ambiguous_replacement() {
+    for item in [
+        json!({"index":0,"id":"new","function":{"arguments":"{}"}}),
+        json!({"index":0,"id":"new","function":{"name":"write","arguments":{"path":"private"}}}),
+        json!({"index":0,"id":"new","type":"unknown","function":{"name":"write"}}),
+        json!({"index":0,"id":"first","function":{"name":"write"}}),
+        json!({"index":1,"id":"second","function":{"name":"read"}}),
+    ] {
+        let chunks=replay_deltas(vec![
+            json!({"tool_calls":[{"index":0,"id":"first","function":{"name":"read","arguments":"{}"}},
+                {"index":0,"id":"second","function":{"name":"read","arguments":"{}"}}]}),
+            json!({"tool_calls":[item]}),
+        ]).await;
+        assert!(
+            matches!(chunks.last(), Some(Err(ProviderError::Stream { .. }))),
+            "{chunks:?}"
+        );
+        assert_eq!(chunks.len(), 5, "{chunks:?}");
+        assert!(!format!("{chunks:?}").contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn local_strict_templates_coalesce_users_and_bridge_finished_batches_in_order() {
+    let session = Uuid::new_v4();
+    for (model, strict) in [
+        ("mistral:latest", true),
+        ("mistralai/Devstral-2", true),
+        ("notmistral", false),
+    ] {
+        let server = MockServer::from_cassette("basic_text.jsonl").await;
+        let mut request = base_request();
+        request.model_id = model.into();
+        request.messages = vec![
+            Message::text(session, Role::User, "One", 1),
+            Message::text(session, Role::User, "Two", 2),
+            Message::new(
+                session,
+                Role::Assistant,
+                vec![
+                    MessagePart::tool_call("a", "read", json!({})),
+                    MessagePart::tool_call("b", "read", json!({})),
+                ],
+                3,
+            ),
+            Message::new(
+                session,
+                Role::Tool,
+                vec![
+                    MessagePart::tool_result_with_images(
+                        "a",
+                        "read",
+                        "Preview",
+                        false,
+                        false,
+                        vec![ToolResultImage::new("image/png", "AQ==", None)],
+                    ),
+                    MessagePart::tool_result("b", "read", "Failed", true, false),
+                ],
+                4,
+            ),
+            Message::text(session, Role::User, "Follow up", 5),
+            Message::new(
+                session,
+                Role::User,
+                vec![MessagePart::document("application/pdf", "JVBERi0=", None)],
+                6,
+            ),
+        ];
+        let chunks = collect_chunks(&provider(&server.base_url), request).await;
+        assert!(
+            matches!(chunks.last(), Some(Ok(StreamChunk::Done { .. }))),
+            "{chunks:?}"
+        );
+        let requests = server.requests();
+        let rows = requests[0].body["messages"].as_array().unwrap();
+        let roles = rows
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        if strict {
+            assert_eq!(
+                roles,
+                [
+                    "system",
+                    "user",
+                    "assistant",
+                    "tool",
+                    "tool",
+                    "assistant",
+                    "user"
+                ]
+            );
+            assert_eq!(rows[1]["content"], "One\nTwo");
+            assert_eq!(rows[3]["tool_call_id"], "a");
+            assert_eq!(rows[4]["tool_call_id"], "b");
+            assert_eq!(rows[5]["content"], "Tool results received.");
+            let parts = rows[6]["content"].as_array().unwrap();
+            assert_eq!(parts.len(), 4);
+            assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AQ==");
+            assert_eq!(parts[2]["text"], "Follow up");
+            assert_eq!(
+                parts[3]["file"]["file_data"],
+                "data:application/pdf;base64,JVBERi0="
+            );
+        } else {
+            assert_eq!(
+                roles,
+                [
+                    "system",
+                    "user",
+                    "user",
+                    "assistant",
+                    "tool",
+                    "tool",
+                    "user",
+                    "user",
+                    "user"
+                ]
+            );
+        }
+    }
+}

@@ -46,12 +46,15 @@ pub(super) fn load(paths: &[PathBuf]) -> Result<Vec<UserAttachment>, CliError> {
 /// Own the validated snapshot of each explicitly selected local file. Paths
 /// are discarded at staging time. No send or removal reopens the other files.
 #[derive(Default)]
-pub(crate) struct PendingFiles(Vec<(UserAttachment, usize)>);
+pub(crate) struct PendingFiles {
+    files: Vec<(UserAttachment, usize)>,
+    batch: uuid::Uuid,
+}
 
 impl std::fmt::Debug for PendingFiles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingFiles")
-            .field("count", &self.0.len())
+            .field("count", &self.files.len())
             .finish()
     }
 }
@@ -84,6 +87,17 @@ impl ClipboardImage {
 }
 
 impl PendingFiles {
+    /// A preview belongs to one exact staging operation, even when two
+    /// different drafts happen to contain identical names and bytes.
+    pub(crate) fn batch_id(&self) -> uuid::Uuid {
+        self.batch
+    }
+
+    fn stage(&mut self, file: UserAttachment, size: usize) {
+        self.files.push((file, size));
+        self.batch = uuid::Uuid::new_v4();
+    }
+
     /// Restore stored bytes without resolving names or reopening any file.
     /// The import validator checks every signature, base64 payload, name,
     /// per-file cap and aggregate budget before anything becomes a draft.
@@ -145,32 +159,34 @@ impl PendingFiles {
                 }
                 _ => return Err(INVALID),
             };
-            files.0.push((file, bytes));
+            files.stage(file, bytes);
         }
         Ok(files)
     }
 
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &UserAttachment> {
-        self.0.iter().map(|(file, _)| file)
+        self.files.iter().map(|(file, _)| file)
     }
 
     pub(crate) fn remove(&mut self, index: usize) -> bool {
-        if index >= self.0.len() {
+        if index >= self.files.len() {
             return false;
         }
-        self.0.remove(index);
+        self.files.remove(index);
+        self.batch = uuid::Uuid::new_v4();
         true
     }
 
     pub(crate) fn take(&mut self) -> Vec<UserAttachment> {
-        self.0.drain(..).map(|(file, _)| file).collect()
+        self.batch = uuid::Uuid::nil();
+        self.files.drain(..).map(|(file, _)| file).collect()
     }
 
     fn remaining_budget(&self) -> (usize, usize, usize) {
         let mut remaining = MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES;
         let mut image_remaining = MAX_MESSAGE_TOTAL_IMAGE_BYTES;
         let mut images = 0;
-        for (file, size) in &self.0 {
+        for (file, size) in &self.files {
             remaining -= size;
             if matches!(file, UserAttachment::Image(_)) {
                 image_remaining -= size;
@@ -183,7 +199,8 @@ impl PendingFiles {
     pub(crate) fn clipboard_image_limit(&self) -> Result<usize, &'static str> {
         let (remaining, image_remaining, images) = self.remaining_budget();
         let limit = remaining.min(image_remaining).min(MAX_MESSAGE_IMAGE_BYTES);
-        if self.0.len() >= MAX_MESSAGE_ATTACHMENTS || images >= MAX_MESSAGE_IMAGES || limit == 0 {
+        if self.files.len() >= MAX_MESSAGE_ATTACHMENTS || images >= MAX_MESSAGE_IMAGES || limit == 0
+        {
             return Err("Attachment limit reached. Use /detach before pasting another image.");
         }
         Ok(limit)
@@ -196,12 +213,12 @@ impl PendingFiles {
         if image.size > self.clipboard_image_limit()? {
             return Err("Clipboard image exceeds the remaining attachment budget.");
         }
-        self.0.push((image.file, image.size));
+        self.stage(image.file, image.size);
         Ok(())
     }
 
     pub(crate) fn append(&mut self, path: &Path) -> Result<(), CliError> {
-        if self.0.len() >= MAX_MESSAGE_ATTACHMENTS {
+        if self.files.len() >= MAX_MESSAGE_ATTACHMENTS {
             return Err(too_many());
         }
         let (remaining, image_remaining, images) = self.remaining_budget();
@@ -241,7 +258,7 @@ impl PendingFiles {
                 name: sanitize_image_name(name),
             })
         };
-        self.0.push((attachment, bytes.len()));
+        self.stage(attachment, bytes.len());
         Ok(())
     }
 }
@@ -311,6 +328,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_id_tracks_restore_restage_clipboard_removal_and_take() {
+        let png = b"\x89PNG\r\n\x1a\n";
+        let restore = || {
+            PendingFiles::from_stored_media(vec![MessagePart::Image {
+                media_type: "image/png".into(),
+                data: encode_base64(png),
+                name: Some("picture.png".into()),
+            }])
+            .unwrap()
+        };
+        let mut staged = restore();
+        let restored = staged.batch_id();
+        assert_ne!(restored, restore().batch_id());
+        assert!(!staged.remove(99));
+        assert_eq!(staged.batch_id(), restored);
+        assert!(staged.remove(0));
+        let removed = staged.batch_id();
+        assert_ne!(removed, restored);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("picture.png");
+        std::fs::write(&path, png).unwrap();
+        staged.append(&path).unwrap();
+        let restaged = staged.batch_id();
+        assert_ne!(restaged, removed);
+        assert_ne!(restaged, restored);
+        staged
+            .append_clipboard_image(ClipboardImage::from_png(png).unwrap())
+            .unwrap();
+        let pasted = staged.batch_id();
+        assert_ne!(pasted, restaged);
+        assert_eq!(staged.take().len(), 2);
+        assert_ne!(staged.batch_id(), pasted);
+    }
+
+    #[test]
     fn clipboard_shares_image_and_document_byte_budgets_and_checks_again_on_append() {
         // Represent prior large files by their accounted sizes. Never allocate
         // full-sized images or PDFs just to exercise aggregate limits.
@@ -329,22 +381,24 @@ mod tests {
             })
         };
         let image_total = MAX_MESSAGE_TOTAL_IMAGE_BYTES - 512;
-        let mut staged = PendingFiles(vec![
-            (png(), MAX_MESSAGE_IMAGE_BYTES),
-            (png(), image_total - MAX_MESSAGE_IMAGE_BYTES),
-        ]);
+        let mut staged = PendingFiles::default();
+        staged.stage(png(), MAX_MESSAGE_IMAGE_BYTES);
+        staged.stage(png(), image_total - MAX_MESSAGE_IMAGE_BYTES);
         assert_eq!(staged.clipboard_image_limit(), Ok(512));
-        staged.0.push((
+        staged.stage(
             pdf(),
             MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES - image_total - 256,
-        ));
+        );
         assert_eq!(staged.clipboard_image_limit(), Ok(256));
         let prepared = |size| ClipboardImage { file: png(), size };
         assert!(staged.append_clipboard_image(prepared(257)).is_err());
         assert_eq!(staged.iter().len(), 3);
         staged.append_clipboard_image(prepared(256)).unwrap();
         assert!(staged.clipboard_image_limit().is_err());
-        let filled = PendingFiles((0..MAX_MESSAGE_ATTACHMENTS).map(|_| (pdf(), 1)).collect());
+        let mut filled = PendingFiles::default();
+        for _ in 0..MAX_MESSAGE_ATTACHMENTS {
+            filled.stage(pdf(), 1);
+        }
         assert!(filled.clipboard_image_limit().is_err());
     }
 }

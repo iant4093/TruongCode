@@ -14,6 +14,7 @@ impl Setting {
         match self {
             Self::Verbosity => "messages detail density compact",
             Self::Scrollbar => "scroll bar viewport position",
+            Self::ImagePreviews => "thumbnail images media attachments pictures preview prompt",
             Self::Sidebar => "side bar overview panel usage tasks todo progress mcp servers",
             Self::Exploration => "exploration collapse files searches read grep",
             Self::Summaries => "fold summaries condensed context",
@@ -72,6 +73,7 @@ impl TranscriptDisplay {
         match option {
             Setting::Verbosity => self.verbosity = initial.verbosity,
             Setting::Scrollbar => self.scrollbar = initial.scrollbar,
+            Setting::ImagePreviews => self.image_previews = initial.image_previews,
             Setting::Sidebar => self.sidebar = initial.sidebar,
             Setting::Exploration => self.separate_exploration = initial.separate_exploration,
             Setting::Summaries => self.summaries = initial.summaries,

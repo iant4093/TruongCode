@@ -1,12 +1,15 @@
-//! Decode only the selected in-memory image, off the terminal event loop.
+//! Decode only approved in-memory images, off the terminal event loop.
 //! A fast sequence of arrow keys coalesces into the most recent selection.
 use super::{Background, Host, NoticeKind, Overlay, Uuid};
 use crate::tui::{
-    media::{MediaAction, Preview},
-    thumbnail::{self, Thumbnail},
+    media::{Item, MediaAction, Preview},
+    render,
+    thumbnail::{self, PromptImages, Thumbnail},
 };
+use opencode_core::agent::UserAttachment;
+use ratatui::layout::Rect;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 // A discarded workspace may still be finishing its last decode.
 static DECODERS: Semaphore = Semaphore::const_new(2);
@@ -87,6 +90,17 @@ impl Host {
         };
         let (session, selection) = (menu.session, menu.selection);
         self.active_preview = Some(selection);
+        self.decode_media(permit, session, selection, mime, source);
+    }
+
+    fn decode_media(
+        &self,
+        permit: SemaphorePermit<'static>,
+        session: Uuid,
+        selection: Uuid,
+        mime: &'static str,
+        source: Arc<str>,
+    ) {
         let sender = self.bg_tx.clone();
         tokio::spawn(async move {
             let preview = tokio::task::spawn_blocking(move || {
@@ -104,6 +118,101 @@ impl Host {
         });
     }
 
+    /// Only the live, idle primary may display its pending files. This
+    /// path never resolves their names or queries storage during a redraw.
+    fn prompt_image_owner(&self, session: Uuid) -> bool {
+        self.state.can_preview_images()
+            && !self.quitting
+            && self.terminal_action.is_none()
+            && self.active_job.is_none()
+            && self.turn_runner.is_none()
+            && self.subtask.is_none()
+            && self.session_id == session
+            && self.state.session_id == Some(session)
+            && self.runner.config().session_id == session
+            && self.runner.config().workspace_root == self.runtime.workspace_root
+            && self.state.workspace_root == self.runtime.workspace_root
+    }
+
+    /// Called only for dirty alternate-screen frames. Each completion wakes
+    /// the normal event loop to admit at most one more decode for this draft.
+    pub(super) fn sync_prompt_images(&mut self, area: Rect) {
+        if !self.prompt_image_owner(self.session_id) {
+            self.state.prompt_images = None;
+            return;
+        }
+        if self
+            .state
+            .prompt_images
+            .as_ref()
+            .is_some_and(|batch| !batch.matches(&self.state))
+        {
+            self.state.prompt_images = None;
+        }
+        let count = self.state.pending_files.iter().len();
+        if self
+            .state
+            .prompt_images
+            .as_ref()
+            .is_some_and(|batch| batch.pending.is_some() || batch.next >= count)
+            || !render::fits_prompt_images(&self.state, area)
+        {
+            return;
+        }
+
+        let mut batch = self
+            .state
+            .prompt_images
+            .take()
+            .unwrap_or_else(|| PromptImages::new(&self.state, self.session_id));
+        let mut request = None;
+        for (index, file) in self.state.pending_files.iter().enumerate().skip(batch.next) {
+            batch.next = index + 1;
+            if !matches!(file, UserAttachment::Image(_)) {
+                continue;
+            }
+            let item = Item::staged(index, file);
+            let Ok(permit) = DECODERS.try_acquire() else {
+                // A busy decoder is never a reason to block the editor.
+                batch.next = index;
+                break;
+            };
+            let Some(source) = self.state.preview_source(&item) else {
+                continue;
+            };
+            let selection = Uuid::new_v4();
+            batch.pending = Some((selection, index));
+            request = Some((permit, selection, item.mime, source));
+            break;
+        }
+        self.state.prompt_images = Some(batch);
+        if let Some((permit, selection, mime, source)) = request {
+            self.decode_media(permit, self.session_id, selection, mime, source);
+        }
+    }
+
+    fn finish_prompt_image(&mut self, session: Uuid, selection: Uuid, preview: Option<Thumbnail>) {
+        let Some(batch) = &self.state.prompt_images else {
+            return;
+        };
+        let Some((ticket, index)) = batch.pending else {
+            return;
+        };
+        if ticket != selection {
+            return;
+        }
+        if !self.prompt_image_owner(session) || !batch.matches(&self.state) {
+            self.state.prompt_images = None;
+            return;
+        }
+        if let Some(batch) = &mut self.state.prompt_images {
+            batch.pending = None;
+            if let Some(image) = preview {
+                batch.ready.push((index, image));
+            }
+        }
+    }
+
     fn metadata_only(&mut self) {
         if let Overlay::Media(menu) = &mut self.state.overlay {
             menu.preview = Preview::Metadata;
@@ -117,6 +226,7 @@ impl Host {
         preview: Option<Thumbnail>,
     ) {
         if self.active_preview != Some(selection) {
+            self.finish_prompt_image(session, selection, preview);
             return;
         }
         self.active_preview = None;

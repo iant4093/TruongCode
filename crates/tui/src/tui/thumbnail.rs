@@ -1,6 +1,9 @@
 //! Bounded first-frame decoding for the terminal. This module takes only
 //! previously admitted bytes. No path, URI or external renderer is involved.
-use std::io::Cursor;
+use std::{io::Cursor, path::PathBuf};
+
+use super::state::AppState;
+use uuid::Uuid;
 
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use opencode_core::{
@@ -17,6 +20,67 @@ pub(super) const MAX_ENCODED: usize = MAX_MESSAGE_IMAGE_BYTES.div_ceil(3) * 4;
 pub(super) struct Thumbnail {
     pub(super) original: (u32, u32),
     pub(super) pixels: image::RgbaImage,
+}
+
+/// Keep decoded pixels local to an exact unsent draft. Files are limited
+/// by the message attachment cap. Never keep paths to the original files.
+pub(super) struct PromptImages {
+    session: Uuid,
+    workspace: PathBuf,
+    batch: Uuid,
+    pub(super) pending: Option<(Uuid, usize)>,
+    pub(super) next: usize,
+    pub(super) ready: Vec<(usize, Thumbnail)>,
+}
+
+impl std::fmt::Debug for PromptImages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptImages")
+            .field("count", &self.ready.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PromptImages {
+    pub(super) fn new(state: &AppState, session: Uuid) -> Self {
+        Self {
+            session,
+            workspace: state.workspace_root.clone(),
+            batch: state.pending_files.batch_id(),
+            pending: None,
+            next: 0,
+            ready: Vec::new(),
+        }
+    }
+
+    pub(super) fn has_row(&self, row: usize, columns: usize) -> bool {
+        self.ready.iter().any(|(index, _)| index / columns == row)
+    }
+
+    pub(super) fn row_count(&self, columns: usize) -> u16 {
+        // Decoding walks the draft in order. Mixed PDF-only rows take
+        // no extra space, and failed decodes keep their text labels.
+        self.ready
+            .chunk_by(|(left, _), (right, _)| left / columns == right / columns)
+            .count() as u16
+    }
+
+    pub(super) fn matches(&self, state: &AppState) -> bool {
+        state.session_id == Some(self.session)
+            && state.workspace_root == self.workspace
+            && state.pending_files.batch_id() == self.batch
+    }
+}
+
+impl AppState {
+    pub(super) fn can_preview_images(&self) -> bool {
+        self.view.image_previews
+            && self.has_files()
+            && !self.monochrome()
+            && self.worker_parent.is_none()
+            && self.tab_idle()
+            && !self.composer.rejected_setup
+    }
 }
 
 fn dimensions_allowed(width: u32, height: u32) -> bool {

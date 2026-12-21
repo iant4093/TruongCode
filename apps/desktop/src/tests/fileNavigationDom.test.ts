@@ -160,6 +160,59 @@ async function openGuide(content: string) {
   expect(container.querySelector(previewLink)).not.toBeNull();
 }
 
+it('opens a local reply at a decoded heading without adding the fragment to the read or saved tab', async () => {
+  const file = markdown('docs/guide #2.md', 'Introduction\n\n### ÜBER *前端*!\n\nMore');
+  const hash = window.location.hash;
+  bridge.read.mockResolvedValueOnce(file);
+  await mount('[**Guide**](file:///work/demo/docs/guide%20%232.md#%C3%9CBER%20%E5%89%8D%E7%AB%AF)');
+  expect(bridge.read).not.toHaveBeenCalled();
+  expect(container.querySelector(link)?.getAttribute('title')).toBe('Open docs/guide #2.md at heading ÜBER 前端');
+  expect((await activate(link + ' strong')).defaultPrevented).toBe(true);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(file.path);
+  expect(container.querySelector('.file-tab-label[aria-selected=true]')?.getAttribute('aria-label')).toBe(file.path);
+  expect(container.querySelector(preview + ' h3')).not.toBeNull();
+  expect(document.activeElement).toBe(container.querySelector(preview + ' h3'));
+  expect(window.location.hash).toBe(hash);
+  expect(bridge.external).not.toHaveBeenCalled();
+  expect(window.open).not.toHaveBeenCalled();
+});
+
+it('retains the source jump for Markdown line links and opens a second reply at the requested duplicate', async () => {
+  const guide = markdown('docs/guide.md', '# Usage\n\nBody\n\n## Usage');
+  await mount('[Lines](docs/guide.md#L3-L4) [Again](docs/guide.md#usage-1)');
+  bridge.read.mockResolvedValueOnce(guide).mockResolvedValueOnce(guide);
+  await activate(link);
+  expect(container.querySelector('.file-viewer-line[data-jump]')?.textContent).toContain('Body');
+  await activate('button[aria-label="Close file viewer"]');
+  await activate(link + '[data-reply-link$="usage-1"]');
+  expect(document.activeElement).toBe(container.querySelector(preview + ' h2'));
+  expect(bridge.read.mock.calls).toEqual([['docs/guide.md'], ['docs/guide.md']]);
+});
+
+it('keeps inactive reply anchors inert when tampered, middle-clicked or delivered after a workspace switch', async () => {
+  let finish!: (file: WorkspaceFileContent) => void;
+  bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>((resolve) => { finish = resolve; }));
+  await mount('[Open](docs/guide.md#usage) [Other](file://remote/work/demo/guide.md#usage) [Binary](out.pdf#usage)');
+  expect(container.querySelectorAll(link)).toHaveLength(1);
+  expect((await activate(link, 'auxclick', { button: 1 })).defaultPrevented).toBe(true);
+  const anchor = container.querySelector(link)!;
+  anchor.setAttribute('data-reply-link', '../docs/guide.md#usage');
+  expect((await activate(link)).defaultPrevented).toBe(true);
+  expect(bridge.read).not.toHaveBeenCalled();
+  anchor.setAttribute('data-reply-link', 'docs/guide.md#usage');
+  await activate(link);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith('docs/guide.md');
+  const next = session({ id: SESSION_ID_2 });
+  displayed = snapshot({ workspace_path: '/work/next', session: next, sessions: [next] });
+  await act(async () => bridge.agent?.({
+    payload: { type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 },
+  }));
+  await act(async () => finish(markdown('docs/guide.md', '# Usage\n\nStale reply result')));
+  expect(container.querySelector('.file-viewer-layer')).toBeNull();
+  expect(container.textContent).not.toContain('Stale reply result');
+  expect(bridge.external).not.toHaveBeenCalled();
+});
+
 it('moves within the displayed preview, including colliding duplicate names, without a second read or global ID', async () => {
   const hash = window.location.hash;
   await openGuide('[**Jump**](#usage-2) [Unicode](./guide.md#%C3%9CBER%20%E5%89%8D%E7%AB%AF) [Miss](#absent)\n\n' +

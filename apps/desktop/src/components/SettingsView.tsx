@@ -698,6 +698,7 @@ export function SettingsView({
 
           {activeTab === 'worktrees' && (
             <WorktreesPanel
+              key={board.workspacePath}
               worktrees={worktrees}
               loading={worktreesLoading}
               error={worktreesError}

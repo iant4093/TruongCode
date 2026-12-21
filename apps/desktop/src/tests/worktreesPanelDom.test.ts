@@ -116,6 +116,111 @@ describe('WorktreesPanel — T48 startup script', () => {
     return props;
   }
 
+  const nameField = () => container.querySelector<HTMLInputElement>('[name="worktree-name"]')!;
+  const baseField = () => container.querySelector<HTMLSelectElement>('[name="worktree-base"]')!;
+  const submit = () => container.querySelector<HTMLButtonElement>('.settings-worktree-create-button')!;
+  const selectBase = (value: string) => act(() => {
+    baseField().value = value;
+    baseField().dispatchEvent(new Event('change', { bubbles: true }));
+  });
+
+  it('preserves a selected base across loading and blocked refresh, and never substitutes HEAD', async () => {
+    const onCreate = vi.fn(async () => true);
+    render({ onCreate });
+    act(() => setFieldValue(nameField(), 'work', 4));
+    selectBase('main');
+    rerender({ onCreate, worktrees: null, loading: true });
+    rerender({ onCreate, worktrees: null, error: 'Refresh failed' });
+    rerender({ onCreate });
+    expect(baseField().value).toBe('main');
+    expect(nameField().value).toBe('work');
+    expect(submit().disabled).toBe(false);
+
+    rerender({ onCreate, worktrees: { ...repoList(), branches: ['next'] } });
+    expect(baseField().value).toBe('main');
+    expect(baseField().selectedOptions[0]?.disabled).toBe(true);
+    expect(baseField().getAttribute('aria-invalid')).toBe('true');
+    expect(nameField().hasAttribute('aria-invalid')).toBe(false);
+    expect(container.textContent).toContain('This branch is no longer available.');
+    expect(submit().disabled).toBe(true);
+    await act(async () => { submit().form!.requestSubmit(); });
+    expect(onCreate).not.toHaveBeenCalled();
+
+    // A recreated branch can point to a new commit. It needs a fresh choice.
+    rerender({ onCreate });
+    expect(submit().disabled).toBe(true);
+    expect(baseField().value).not.toBe('');
+    expect(baseField().selectedOptions[0]?.textContent).toContain('Confirm · main');
+    selectBase('main');
+    expect(submit().disabled).toBe(false);
+    await act(async () => submit().click());
+    expect(onCreate).toHaveBeenCalledWith('work', 'main');
+  });
+
+  it('allows Current HEAD only after explicitly replacing a missing branch', async () => {
+    const onCreate = vi.fn(async () => true);
+    render({ onCreate });
+    act(() => setFieldValue(nameField(), 'fix', 3));
+    selectBase('main');
+    rerender({ onCreate, worktrees: { ...repoList(), branches: [] } });
+    expect(submit().disabled).toBe(true);
+    selectBase('');
+    expect(submit().disabled).toBe(false);
+    await act(async () => submit().click());
+    expect(onCreate).toHaveBeenCalledWith('fix', '');
+  });
+
+  it('blocks direct form submission until both Git and startup settings are verified', async () => {
+    const onCreate = vi.fn(async () => true);
+    render({ onCreate });
+    act(() => setFieldValue(nameField(), 'test', 4));
+    for (const update of [
+      { loading: true }, { startupLoading: true }, { startup: null }, { startupSaving: true },
+      { startupError: 'Unavailable' }, { busy: 'remove:/test' }, { switchLocked: true },
+    ]) {
+      rerender({ onCreate, ...update });
+      expect(submit().disabled).toBe(true);
+      await act(async () => { submit().form!.requestSubmit(); });
+    }
+    expect(onCreate).not.toHaveBeenCalled();
+    rerender({ onCreate });
+    expect(submit().disabled).toBe(false);
+  });
+
+  it('finds a late local branch by substring without choosing it or creating from a filter', async () => {
+    const branches = Array.from({ length: 140 }, (_, i) => 'feature/area-' + i);
+    const onCreate = vi.fn(async () => true);
+    render({ onCreate, worktrees: { ...repoList(), branches } });
+    act(() => setFieldValue(nameField(), 'test', 4));
+    const filter = container.querySelector<HTMLInputElement>('[aria-label="Filter base branches"]')!;
+    expect(filter.getAttribute('aria-controls')).toBe(baseField().id);
+    act(() => setFieldValue(filter, 'REA-139', 7));
+    expect(baseField().options).toHaveLength(2);
+    expect(baseField().options[1]?.value).toBe('feature/area-139');
+    expect(container.textContent).toContain('One match · feature/area-139');
+    expect(submit().disabled).toBe(true);
+    await act(async () => {
+      filter.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(baseField());
+    expect(onCreate).not.toHaveBeenCalled();
+    selectBase('feature/area-139');
+    expect(filter.value).toBe('');
+    expect(baseField().value).toBe('feature/area-139');
+    expect(submit().disabled).toBe(false);
+    act(() => setFieldValue(filter, 'nowhere', 7));
+    expect(submit().disabled).toBe(true);
+    expect(baseField().disabled).toBe(true);
+    expect(container.textContent).toContain('No matches.');
+    act(() => {
+      filter.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(filter.value).toBe('');
+    expect(baseField().value).toBe('feature/area-139');
+    await act(async () => submit().click());
+    expect(onCreate).toHaveBeenCalledWith('test', 'feature/area-139');
+  });
+
   function startupInput(): HTMLTextAreaElement {
     const input = container.querySelector('textarea[aria-label="Startup script"]');
     expect(input).not.toBeNull();

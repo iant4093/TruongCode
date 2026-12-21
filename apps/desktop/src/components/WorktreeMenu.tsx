@@ -26,7 +26,6 @@ import {
   isNotGitRepository,
   validateWorktreeName,
   worktreeBadges,
-  worktreeBaseOptions,
   worktreeBranchLabel,
   worktreeBranchName,
   worktreeCanOpen,
@@ -34,6 +33,7 @@ import {
   type WorktreePickerTarget,
 } from '../lib/worktrees';
 import { Spinner } from './ui';
+import { WorktreeBase, useWorktreeBase } from './WorktreeBase';
 
 /** Shared id so the composer trigger can point `aria-controls` at the popover. */
 export const WORKTREE_MENU_ID = 'worktree-menu';
@@ -83,13 +83,10 @@ export function WorktreeMenu({
   callbacks.current.onClose = onClose;
   const [position, setPosition] = useState<CSSProperties>({});
   const [name, setName] = useState('');
-  const [base, setBase] = useState('');
+  const selection = useWorktreeBase(list, !!list && !loading && !error);
+  const { base } = selection;
   const [localError, setLocalError] = useState<string | null>(null);
   const focusedOnce = useRef(false);
-
-  const options = worktreeBaseOptions(list?.branches ?? []);
-  // Do not silently substitute Current HEAD for a branch that disappeared.
-  const missingBase = !loading && !!base && !options.some((option) => option.value === base);
 
   // Fixed positioning against the trigger rect, clamped inside the viewport
   // and flipped upward when the composer trigger has no room below.
@@ -160,6 +157,8 @@ export function WorktreeMenu({
     };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (event.target instanceof HTMLInputElement && event.target.type === 'search' &&
+          event.target.value && menuRef.current?.contains(event.target)) return;
       event.preventDefault();
       event.stopPropagation();
       callbacks.current.onClose();
@@ -176,9 +175,9 @@ export function WorktreeMenu({
   }, [anchor]);
 
   const creating = busy === 'create';
-  const formLocked = switchLocked || createLocked || creating || loading;
-  const formError = missingBase ? 'This branch is no longer available. Choose another base.' :
-    localError ?? createError;
+  const formLocked = switchLocked || createLocked || busy !== null || loading || !!error;
+  const createBlocked = formLocked || settingsUnavailable || selection.blocked;
+  const formError = selection.error ?? localError ?? createError;
   const nonGit = isNotGitRepository(error);
   const loaded = list !== null && !nonGit;
   const initialLoading = loading && list === null && error === null;
@@ -189,7 +188,7 @@ export function WorktreeMenu({
 
   async function submitCreate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (formLocked || settingsUnavailable || missingBase) return;
+    if (createBlocked) return;
     const message = validateWorktreeName(name);
     if (message !== null) {
       setLocalError(message);
@@ -200,7 +199,7 @@ export function WorktreeMenu({
     const ok = await onCreate(name.trim(), base);
     if (ok) {
       setName('');
-      setBase('');
+      selection.choose('');
       setLocalError(null);
     }
   }
@@ -383,8 +382,8 @@ export function WorktreeMenu({
                   name="worktree-name"
                   placeholder="e.g. fix-login"
                   aria-label="New worktree name"
-                  aria-invalid={!missingBase && formError !== null ? true : undefined}
-                  aria-describedby={!missingBase && formError !== null ? 'worktree-menu-error' : undefined}
+                  aria-invalid={!selection.error && formError !== null ? true : undefined}
+                  aria-describedby={!selection.error && formError !== null ? 'worktree-menu-error' : undefined}
                   value={name}
                   onChange={(event) => {
                     setName(event.target.value);
@@ -395,28 +394,13 @@ export function WorktreeMenu({
                   spellCheck={false}
                 />
               </label>
-              <label className="worktree-menu-field worktree-menu-field-base">
-                <span>Base branch</span>
-                <select
-                  ref={branchRef}
-                  size={target === 'branch' ? Math.min(4, Math.max(2, options.length)) : undefined}
-                  className="text-input"
-                  name="worktree-base"
-                  aria-label="Base branch"
-                  aria-invalid={missingBase || undefined}
-                  aria-describedby={missingBase ? 'worktree-menu-error' : undefined}
-                  value={base}
-                  onChange={(event) => setBase(event.target.value)}
-                  disabled={formLocked}
-                >
-                  {missingBase && <option value={base} disabled>Missing · {base}</option>}
-                  {options.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <WorktreeBase
+                state={selection}
+                branchRef={branchRef}
+                expanded={target === 'branch'}
+                disabled={formLocked}
+                errorId="worktree-menu-error"
+              />
             </div>
             {formError !== null && (
               <div id="worktree-menu-error" className="error-banner worktree-menu-error" role="alert">
@@ -449,7 +433,7 @@ export function WorktreeMenu({
             <button
               type="submit"
               className="button button-primary worktree-menu-create"
-              disabled={formLocked || settingsUnavailable || missingBase}
+              disabled={createBlocked}
               aria-busy={creating ? true : undefined}
               data-worktree-creating={creating ? 'true' : undefined}
               title="Create the worktree and switch this workspace to it"

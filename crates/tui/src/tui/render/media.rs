@@ -100,7 +100,7 @@ pub(super) fn render_browser(frame: &mut Frame, area: Rect, menu: &MediaViewer, 
     );
 }
 
-fn render_thumbnail(frame: &mut Frame, area: Rect, image: &Thumbnail, theme: &Theme) {
+pub(super) fn render_thumbnail(frame: &mut Frame, area: Rect, image: &Thumbnail, theme: &Theme) {
     let (w, h) = image.pixels.dimensions();
     if w == 0 || h == 0 || area.width == 0 || area.height == 0 {
         return;

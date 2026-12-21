@@ -21,8 +21,10 @@
 //    everything else is a no-op (never an app-level navigation).
 import type { WorkspaceFileContent, WorkspaceMedia } from '../contract';
 import { formatFileSize } from './files';
+import { validOfficePreview, type PreviewFile } from './officePreview';
 
 export type FilePreviewKind =
+  | 'office'
   | 'markdown'
   | 'mermaid'
   | 'table'
@@ -121,6 +123,7 @@ const MEDIA_PREVIEW_KINDS: ReadonlySet<FilePreviewKind> = new Set<FilePreviewKin
 ]);
 /** Preview kinds that are text-based and safe to auto-refresh on a stat change. */
 const TEXT_PREVIEW_KINDS: ReadonlySet<FilePreviewKind> = new Set<FilePreviewKind>([
+  'office',
   'markdown',
   'mermaid',
   'table',
@@ -139,12 +142,11 @@ function extensionFromName(name: string): string {
  * PDF) are detected from the extension even when `read_workspace_file` flagged
  * the bytes as binary; text previews (Markdown, Mermaid, tables, HTML) require
  * decodable UTF-8 text so a binary `.md` never renders an empty page.
- * Everything else keeps the raw source view.
+ * Only validated host-projected Office data can enable that binary reader.
  */
-export function previewKindForFile(
-  file: Pick<WorkspaceFileContent, 'name' | 'extension' | 'binary'> | null,
-): FilePreviewKind {
+export function previewKindForFile(file: PreviewFile | null): FilePreviewKind {
   if (file === null) return 'none';
+  if (file.office !== undefined) return validOfficePreview(file) ? 'office' : 'none';
   const extension = (file.extension ?? extensionFromName(file.name)).toLowerCase();
   if (IMAGE_EXTENSIONS.has(extension)) return 'image';
   if (AUDIO_EXTENSIONS.has(extension)) return 'audio';
@@ -173,18 +175,21 @@ export function resolveFileViewMode(
   choice: FileViewModeChoice,
 ): FileViewMode {
   if (kind === 'none') return 'source';
+  if (kind === 'office') return 'preview';
   if (choice === 'auto') return defaultFileViewMode(kind);
   return choice;
 }
 
-/** The Preview/Source segmented control is only shown when a preview exists. */
+/** A projected Office document has no raw Source view. */
 export function previewToggleVisible(kind: FilePreviewKind): boolean {
-  return kind !== 'none';
+  return kind !== 'none' && kind !== 'office';
 }
 
 /** Short description of the preview kind for accessible labels and tooltips. */
 export function previewKindLabel(kind: FilePreviewKind): string {
   switch (kind) {
+    case 'office':
+      return 'Office preview';
     case 'markdown':
       return 'Markdown preview';
     case 'mermaid':

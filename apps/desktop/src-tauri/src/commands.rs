@@ -1382,10 +1382,14 @@ pub async fn list_worktrees(state: State<'_, Arc<AppRuntime>>) -> Result<Worktre
 #[tauri::command]
 pub async fn create_worktree(
     state: State<'_, Arc<AppRuntime>>,
+    expected_workspace: String,
     name: String,
     base: Option<String>,
 ) -> Result<WorktreeCreateResult, String> {
-    state.inner().create_worktree(&name, base.as_deref()).await
+    state
+        .inner()
+        .create_worktree_for_workspace(&expected_workspace, &name, base.as_deref())
+        .await
 }
 
 /// T37: remove a listed worktree (never forced; the branch is kept). Resolves

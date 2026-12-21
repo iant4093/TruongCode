@@ -795,6 +795,7 @@ impl Host {
                     false
                 };
                 if native {
+                    self.state.prompt_images = None;
                     self.state.scrollbar_input = None;
                 } else {
                     if mouse_capture != self.state.view.mouse_capture {
@@ -811,7 +812,10 @@ impl Host {
                         }
                     }
                     terminal
-                        .draw(|frame| render::draw_interactive(frame, &mut self.state))
+                        .draw(|frame| {
+                            self.sync_prompt_images(frame.area());
+                            render::draw_interactive(frame, &mut self.state);
+                        })
                         .map_err(TuiError::Io)?;
                 }
                 let mode = if native
@@ -1791,6 +1795,7 @@ impl Host {
         self.state.begin_mini_turn(job_id, &runner);
         self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
+        self.state.prompt_images = None;
         let files = self.state.pending_files.take();
         tokio::spawn(async move {
             let result = match source {
@@ -2486,6 +2491,7 @@ impl Host {
     /// Cancel whichever turn/subtask is active and drop the per-turn runner
     /// handles (used before creating or switching sessions).
     fn cancel_active_work(&mut self) {
+        self.state.prompt_images = None;
         self.bells = Default::default();
         self.state.shell_turn = None;
         self.state.live_tab_job = None;

@@ -61,7 +61,7 @@ impl Item {
         }
     }
 
-    fn staged(index: usize, file: &UserAttachment) -> Self {
+    pub(super) fn staged(index: usize, file: &UserAttachment) -> Self {
         let source = Source::Staged(index);
         match file {
             UserAttachment::Image(image) => Self::new(

@@ -3063,10 +3063,11 @@ export function listWorktrees(): Promise<WorktreeList> {
  * undo the worktree). Switch to it with `openWorkspace`.
  */
 export function createWorktree(
+  expectedWorkspace: string,
   name: string,
   base: string | null = null,
 ): Promise<WorktreeCreateResult> {
-  return invoke<WorktreeCreateResult>('create_worktree', { name, base });
+  return invoke<WorktreeCreateResult>('create_worktree', { expectedWorkspace, name, base });
 }
 
 /**
@@ -3608,6 +3609,16 @@ export interface WorkspaceFileMatch {
   dir: string;
 }
 
+export type OfficeBlock =
+  | { kind: 'heading' | 'text' | 'bullet'; text: string; level: number }
+  | { kind: 'table'; rows: string[][] };
+
+export interface OfficePreview {
+  kind: 'document' | 'spreadsheet' | 'presentation';
+  sections: { name: string; blocks: OfficeBlock[] }[];
+  truncated: boolean;
+}
+
 export interface WorkspaceFileContent {
   path: string;
   name: string;
@@ -3628,6 +3639,8 @@ export interface WorkspaceFileContent {
   /** True for NUL/invalid-UTF-8 data; `content` is empty in that case. */
   binary: boolean;
   content: string;
+  /** Bounded display-only extraction from a supported Office package. */
+  office?: OfficePreview;
 }
 
 /** Quick Open (⌘P): bounded, .gitignore-aware workspace file search. */

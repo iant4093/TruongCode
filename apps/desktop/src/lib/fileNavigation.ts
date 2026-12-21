@@ -5,7 +5,7 @@ import type { ToolStepView } from './ledger';
 import { parseUnifiedDiff, type DiffFile } from './diff';
 import { validTabPath } from './fileTabs';
 
-export type FileTarget = { kind: 'file'; path: string; line?: number };
+export type FileTarget = { kind: 'file'; path: string; line?: number; heading?: string };
 export type ReplyTarget = FileTarget | { kind: 'external'; url: string };
 export interface FileNavigation {
   workspace: string;
@@ -70,11 +70,23 @@ export function replyTarget(href: string, workspace: string): ReplyTarget | null
     if (!line || !end || end < line) return null;
     raw = raw.slice(0, suffix.index);
   }
-  if (raw.includes('#')) return null;
+  // Split before decoding so a literal %23 in the filename stays part of
+  // the path. A line suffix and a second fragment must never combine.
+  const hash = raw.indexOf('#');
   try {
-    const decoded = decodeURIComponent(raw);
+    const decoded = decodeURIComponent(hash < 0 ? raw : raw.slice(0, hash));
     if (/%[a-f0-9]{2}/i.test(decoded)) return null;
-    return fileTarget(decoded, workspace, line);
+    const target = fileTarget(decoded, workspace, line);
+    if (hash < 0) return target;
+    if (!target || line || !/\.(?:md|markdown|mdx)$/i.test(target.path)) return null;
+
+    const heading = decodeURIComponent(raw.slice(hash + 1));
+    // Keep malformed or doubly encoded line jumps, separators and URL-like
+    // fragments inert. The reader matches text in its own sanitized headings.
+    if (heading !== heading.trim() || UNSAFE.test(heading) || /^L\d/i.test(heading) ||
+        /[#:?\\/<>"\ud800-\udfff]|%[a-f0-9]{2}/iu.test(heading) ||
+        !/[\p{Alphabetic}\p{N}_-]/u.test(heading)) return null;
+    return { ...target, heading };
   } catch { return null; }
 }
 
@@ -124,5 +136,6 @@ export function reviewFileTarget(file: ReviewFile, workspace: string): FileTarge
 }
 
 export function fileTargetLabel(target: FileTarget) {
-  return 'Open ' + target.path + (target.line ? ' at line ' + target.line : '');
+  const suffix = target.line ? ' at line ' + target.line : target.heading ? ' at heading ' + target.heading : '';
+  return 'Open ' + target.path + suffix;
 }

@@ -1487,6 +1487,7 @@ pub struct AppState {
     pub(super) followups: super::followups::Followups,
     pub(super) media_history: super::media::MediaHistory,
     pub(super) pending_files: crate::cli::attachments::PendingFiles,
+    pub(super) prompt_images: Option<super::thumbnail::PromptImages>,
     stash: stash::Stash,
     /// First press time of an idle Esc / Ctrl+C double-tap.
     pub last_interrupt_at: Option<Instant>,
@@ -1537,6 +1538,7 @@ impl AppState {
         std::mem::swap(&mut self.composer, &mut saved.composer);
         std::mem::swap(&mut self.tabs, &mut saved.tabs);
         std::mem::swap(&mut self.followups, &mut saved.followups);
+        self.prompt_images = None;
         std::mem::swap(&mut self.pending_files, &mut saved.pending_files);
         std::mem::swap(&mut self.stash, &mut saved.stash);
     }
@@ -1630,6 +1632,7 @@ impl AppState {
             followups: Default::default(),
             media_history: Default::default(),
             pending_files: Default::default(),
+            prompt_images: None,
             stash: Default::default(),
             last_interrupt_at: None,
             quit_armed: false,
@@ -1803,6 +1806,7 @@ impl AppState {
         self.debug.reset_session();
         self.file_menu.reset();
         let local = session.workspace_path == opencode_core::normalize_path(&self.workspace_root);
+        self.prompt_images = None;
         if local {
             self.leave_tab();
         } else {

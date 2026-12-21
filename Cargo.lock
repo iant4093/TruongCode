@@ -6772,6 +6772,7 @@ dependencies = [
  "opencode-tui",
  "portable-pty",
  "qrcode",
+ "quick-xml",
  "reqwest",
  "serde",
  "serde_json",
@@ -6791,6 +6792,7 @@ dependencies = [
  "uuid",
  "webview2-com",
  "windows-sys 0.101.0",
+ "zip",
 ]
 
 [[package]]

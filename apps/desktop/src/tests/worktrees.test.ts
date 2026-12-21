@@ -27,6 +27,7 @@ import {
   worktreeBadges,
   worktreeBaseLabel,
   worktreeBaseOptions,
+  worktreeSettingsMatch,
   worktreesForWorkspace,
   worktreeBranchLabel,
   worktreeBranchName,
@@ -71,6 +72,15 @@ function list(overrides: Partial<WorktreeList> = {}): WorktreeList {
 }
 
 describe('worktree inventory ownership', () => {
+  it('pairs startup settings with the primary checkout for either platform', () => {
+    const settings = (config_path: string) => ({ startup: '', config_path });
+    expect(worktreeSettingsMatch(list(), settings('/work/truongcode/opencode.toml'))).toBe(true);
+    expect(worktreeSettingsMatch(list(), settings('/work/other/opencode.toml'))).toBe(false);
+    expect(worktreeSettingsMatch(list(), settings('/work/truongcode/copy/opencode.toml'))).toBe(false);
+    expect(worktreeSettingsMatch(list({ repo_root: 'C:/work/main/' }), settings('C:\\work\\main\\opencode.toml'))).toBe(true);
+    expect(worktreeSettingsMatch(list({ repo_root: '/' }), settings('/opencode.toml'))).toBe(true);
+  });
+
   it('accepts checkout subfolders and linked checkouts and rejects stale paths on both platforms', () => {
     expect(worktreesForWorkspace(list(), '/work/truongcode/bin')).toBe(true);
     expect(worktreesForWorkspace(list(), '/work/truongcode-copy')).toBe(false);

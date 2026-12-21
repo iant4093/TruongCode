@@ -414,3 +414,33 @@ async fn direct_mistral_delivers_native_object_arguments_verbatim_as_json() {
     ));
     assert!(alias.next_item().await.is_none());
 }
+
+#[tokio::test]
+async fn direct_endpoints_reject_a_second_header_reusing_a_live_index() {
+    let delta = |id: &str| {
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":id,
+        "type":"function","function":{"name":"list","arguments":"{}"}}]}}]})
+    };
+    for (id, base) in [
+        ("openai", "https://api.openai.com/v1"),
+        ("openrouter", ROUTER),
+        ("mistral", "https://api.mistral.ai/v1"),
+    ] {
+        let input = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            delta("first"),
+            delta("other")
+        );
+        let mut state = stream(id, base, &input);
+        assert!(
+            matches!(state.next_item().await,Some(Ok(StreamChunk::ToolCallStart{call_id,..})) if call_id=="first")
+        );
+        assert!(
+            matches!(state.next_item().await,Some(Ok(StreamChunk::ToolCallArgsDelta{call_id,..})) if call_id=="first")
+        );
+        assert!(
+            matches!(state.next_item().await,Some(Err(ProviderError::Stream{message})) if message.contains("identity"))
+        );
+        assert!(state.next_item().await.is_none());
+    }
+}
