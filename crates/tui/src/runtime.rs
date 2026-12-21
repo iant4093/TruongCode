@@ -597,7 +597,100 @@ pub struct Runtime {
     env_secret_provider: Option<Arc<dyn EnvSecretProvider>>,
 }
 
+/// One stream of decisions belongs to one interactive runner and its children.
+/// Two live terminals in the same project must not resolve each other's requests.
+struct RuntimeDecisions {
+    events: EventBus,
+    permission_engine: Arc<PermissionEngine>,
+    permission_tracker: PermissionTracker,
+    permission_requester: Arc<dyn PermissionRequester>,
+}
+
+impl RuntimeDecisions {
+    fn new(
+        workspace_key: &str,
+        repository: &SqliteRepository,
+        rules: Vec<PermissionRule>,
+        mode: PermissionMode,
+    ) -> Result<Self, RuntimeError> {
+        let events = EventBus::new(EventBus::DEFAULT_CAPACITY);
+        let permission_tracker = PermissionTracker::new();
+        let approval_workspace = workspace_key.to_owned();
+        let approval_repository = repository.clone();
+        let approval_hook = Arc::new(move |_request: &PermissionRequest, rule: &PermissionRule| {
+            approval_repository
+                .upsert_approval(&approval_workspace, rule.action, &rule.pattern, rule.effect)
+                .map(|_record| ())
+                .map_err(|error| PermissionError::Other(error.to_string()))
+        });
+        let engine =
+            PermissionEngine::new(events.clone(), rules, mode)?.with_approval_hook(approval_hook);
+        let permission_engine = Arc::new(engine);
+        let engine_requester: Arc<dyn PermissionRequester> = permission_engine.clone();
+        let permission_requester: Arc<dyn PermissionRequester> =
+            Arc::new(DenialRecordingRequester {
+                inner: engine_requester,
+                tracker: permission_tracker.clone(),
+            });
+
+        Ok(Self {
+            events,
+            permission_engine,
+            permission_tracker,
+            permission_requester,
+        })
+    }
+}
+
 impl Runtime {
+    /// Split off a chat in the same terminal without reconnecting MCP, rerunning
+    /// setup or rereading a different project. LSP, the repository, snapshots
+    /// and per-session file tracking keep their original lifetimes. The TUI
+    /// attaches the new form brokers before constructing the first runner.
+    /// Only the terminal owner shuts down these shared services.
+    pub(crate) fn for_terminal_tab(&self, mode: AgentMode) -> Result<Self, RuntimeError> {
+        let decisions = RuntimeDecisions::new(
+            &self.workspace_key,
+            &self.repository,
+            self.permission_engine.rules(),
+            self.permission_engine.mode(),
+        )?;
+        Ok(Self {
+            workspace_root: self.workspace_root.clone(),
+            workspace_key: self.workspace_key.clone(),
+            loaded: self.loaded.clone(),
+            db_path: self.db_path.clone(),
+            repository: self.repository.clone(),
+            snapshot_manager: self.snapshot_manager.clone(),
+            snapshot_history: self.snapshot_history.clone(),
+            events: decisions.events,
+            permission_engine: decisions.permission_engine,
+            permission_tracker: decisions.permission_tracker,
+            permission_requester: decisions.permission_requester,
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            mode,
+            reasoning_effort: self.reasoning_effort,
+            explicit_variant: self.explicit_variant,
+            explore_provider: self.explore_provider.clone(),
+            explore_model: self.explore_model.clone(),
+            general_provider: self.general_provider.clone(),
+            general_model: self.general_model.clone(),
+            custom_agents: self.custom_agents.clone(),
+            title_generation: self.title_generation.clone(),
+            system_prompt: self.system_prompt.clone(),
+            tools: self.tools.clone(),
+            foreground_shells: self.foreground_shells.clone(),
+            file_tracker: self.file_tracker.clone(),
+            lsp: self.lsp.clone(),
+            mcp: self.mcp.clone(),
+            mcp_outcomes: self.mcp_outcomes.clone(),
+            mcp_managed_tool_names: self.mcp_managed_tool_names.clone(),
+            tool_output_dir: self.tool_output_dir.clone(),
+            env_secret_provider: self.env_secret_provider.clone(),
+        })
+    }
+
     /// Resolve config, providers, tools, permissions, persistence, snapshots
     /// and optional LSP/MCP for `options.workspace_root`, returning the fully
     /// wired runtime.
@@ -833,31 +926,16 @@ impl Runtime {
             None => BashTool::new().with_env_secrets(Arc::clone(&env_secret_provider)),
         }
         .with_handoffs(foreground_shells.clone());
-        let events = EventBus::new(EventBus::DEFAULT_CAPACITY);
-        let permission_tracker = PermissionTracker::new();
-
-        // --- permission rules: config layers, then persisted project approvals
+        // Order matches the effective policy: config layers, then approved grants.
         let mut rules = loaded.config.permissions.clone();
         let stored_approvals = repository.list_approvals(&workspace_key)?;
         rules.extend(stored_approvals.iter().map(ApprovalRecord::to_rule));
-
-        let approval_workspace = workspace_key.clone();
-        let approval_repository = repository.clone();
-        let approval_hook = Arc::new(move |_request: &PermissionRequest, rule: &PermissionRule| {
-            approval_repository
-                .upsert_approval(&approval_workspace, rule.action, &rule.pattern, rule.effect)
-                .map(|_record| ())
-                .map_err(|error| PermissionError::Other(error.to_string()))
-        });
-        let engine = PermissionEngine::new(events.clone(), rules, options.permission_mode)?
-            .with_approval_hook(approval_hook);
-        let permission_engine = Arc::new(engine);
-        let engine_requester: Arc<dyn PermissionRequester> = permission_engine.clone();
-        let permission_requester: Arc<dyn PermissionRequester> =
-            Arc::new(DenialRecordingRequester {
-                inner: engine_requester,
-                tracker: permission_tracker.clone(),
-            });
+        let RuntimeDecisions {
+            events,
+            permission_engine,
+            permission_tracker,
+            permission_requester,
+        } = RuntimeDecisions::new(&workspace_key, &repository, rules, options.permission_mode)?;
 
         // --- built-in tools + MCP tools ---------------------------------------
         let formatters = opencode_tools::formatter::Formatters::new(

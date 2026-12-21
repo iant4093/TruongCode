@@ -45,15 +45,19 @@ import {
   ArrowUp,
   AtSign,
   Bot,
+  Brain,
   Check,
   ChevronDown,
   ChevronsUpDown,
   CornerDownRight,
+  Cpu,
   FileText,
   Folder,
   GitBranch,
   ListPlus,
+  LockKeyhole,
   MessageSquare,
+  Pencil,
   Plus,
   Quote as QuoteIcon,
   Shield,
@@ -176,7 +180,7 @@ import { DictationControls } from './DictationControls';
 import { isTauri } from '../lib/tauri';
 import type { ComposeTarget } from '../lib/typeToCompose';
 import { modelDisplayLabel, workspaceBasename, type ShortcutAria } from '../lib/view';
-import { placePopover } from '../lib/popover';
+import { placeComposerMenu } from '../lib/composerPopover';
 import { Dropdown } from './Dropdown';
 import { PLUS_MENU_ID, PlusMenu, type PlusMenuAction } from './PlusMenu';
 import { PROJECT_MENU_ID } from './ProjectMenu';
@@ -529,7 +533,7 @@ function ComposerImpl({
   // PDF is in the mix.
   const queueErrors = documentCount > 0 ? ATTACHMENT_ERRORS : IMAGE_ERRORS;
   const [accessOpen, setAccessOpen] = useState(false);
-  const [accessPosition, setAccessPosition] = useState<CSSProperties>({});
+  const [menuPosition, setMenuPosition] = useState<CSSProperties>({});
   const accessRef = useRef<HTMLDivElement>(null);
   // T65: custom primary agent picker (shown only when `agents` is non-empty).
   const [agentOpen, setAgentOpen] = useState(false);
@@ -624,28 +628,29 @@ function ComposerImpl({
           : COMPOSER_PLACEHOLDER;
   const queueFull = queuedCount >= MAX_QUEUE_ITEMS;
 
-  // The workspace action makes this menu tall on compact windows. Use the
-  // same measured placement as the project picker and keep its DOM inside
-  // the composer so the frame's inert and dismissal guards still apply.
+  // Both menus stay inside the composer for the frame's inert and dismissal
+  // guards. A long agent list scrolls independently of the current draft.
   useLayoutEffect(() => {
-    if (!accessOpen) return;
+    if (!accessOpen && !agentOpen) return;
+    const trigger = agentOpen ? agentTriggerRef.current : accessTriggerRef.current;
+    if (!trigger) return;
     const place = () => {
-      const trigger = accessTriggerRef.current;
-      if (!trigger?.isConnected) return;
-      const { left, width, top, bottom, maxHeight } = placePopover(
-        trigger.getBoundingClientRect(), { width: window.innerWidth, height: window.innerHeight },
-        { align: 'end', preferredWidth: 292, estimatedHeight: 250 },
-      );
-      setAccessPosition({ left, width, top, bottom, maxHeight });
+      if (!trigger.isConnected) return;
+      setMenuPosition(placeComposerMenu(trigger, agentOpen
+        ? { preferredWidth: 304, estimatedHeight: 300 }
+        : { align: 'end', preferredWidth: 292, estimatedHeight: 250 }, 'frame'));
     };
     place();
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(place) : null;
+    observer?.observe(trigger.closest('.composer-card') ?? trigger);
     window.addEventListener('resize', place);
     window.addEventListener('scroll', place, true);
     return () => {
+      observer?.disconnect();
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', place, true);
     };
-  }, [accessOpen]);
+  }, [accessOpen, agentOpen, busy]);
 
   // Close the access-mode menu on outside interaction; a locked composer
   // (viewing another session / resync) or an Explore session dismisses it too.
@@ -1454,6 +1459,7 @@ function ComposerImpl({
     if (accessControlDisabled()) return;
     setDismissed(true);
     setPlusOpen(false);
+    setAgentOpen(false);
     setAccessOpen(true);
     requestAnimationFrame(() => focusAccessOption(focus === 'first' ? 1 : -1));
   }
@@ -1519,6 +1525,7 @@ function ComposerImpl({
     if (agentPickerDisabled) return;
     setDismissed(true);
     setPlusOpen(false);
+    setAccessOpen(false);
     setAgentOpen(true);
     requestAnimationFrame(() => {
       // Open with focus on the currently selected option, not always the first.
@@ -2403,6 +2410,7 @@ function ComposerImpl({
                   <div
                     id={agentMenuId}
                     className="composer-agent-menu"
+                    style={menuPosition}
                     role="menu"
                     aria-label="Agent"
                     onKeyDown={handleAgentMenuKeyDown}
@@ -2418,7 +2426,7 @@ function ComposerImpl({
                           data-agent-option={option.id}
                           className={`composer-agent-option${selected ? ' is-active' : ''}`}
                           onClick={() => chooseAgent(option.id)}
-                          title={`${option.label} — ${option.description}`}
+                          title={`${option.label} · ${option.badge} — ${option.description}`}
                         >
                           <span className="composer-agent-option-top">
                             <span className="composer-agent-option-label">{option.label}</span>
@@ -2436,9 +2444,16 @@ function ComposerImpl({
             {mode !== 'build' && (
               <span
                 className="composer-readonly-note"
+                role="note"
+                aria-label={mode === 'plan' ? 'Plan · Read-only' : 'Read-only'}
                 title={mode === 'plan' ? 'Plan sessions run read-only' : 'Subagent sessions run read-only in Explore mode'}
               >
-                {mode === 'plan' ? 'Plan · Read-only' : 'Read-only'}
+                {mode === 'plan' ? <>Plan<span> · Read-only</span></> : (
+                  <>
+                    <LockKeyhole className="composer-compact-icon" size={13} aria-hidden="true" />
+                    <span>Read-only</span>
+                  </>
+                )}
               </span>
             )}
             {mode !== 'build' && onEnableEditing && (
@@ -2449,12 +2464,14 @@ function ComposerImpl({
                   enableEditingDisabled || busy || cancelling || locked || modePending ||
                   agentPending || modelBusy || modelPickerOpen || reasoningPending || queuedCount > 0
                 }
+                aria-label={modePending ? 'Enabling…' : 'Enable editing'}
                 onClick={onEnableEditing}
                 title={queuedCount > 0
                   ? 'Finish or remove queued prompts before enabling editing'
                   : 'Allow editing in this chat with the current access settings'}
               >
-                {modePending ? 'Enabling…' : 'Enable editing'}
+                <Pencil className="composer-compact-icon" size={14} aria-hidden="true" />
+                <span>{modePending ? 'Enabling…' : 'Enable editing'}</span>
               </button>
             )}
             <button
@@ -2469,6 +2486,7 @@ function ComposerImpl({
               disabled={!!selectionBlocked || selectionBusy || cancelling || modelBusy || locked || visibleModels.length === 0}
               onClick={onOpenModelPicker}
             >
+              <Cpu className="composer-compact-icon" size={15} aria-hidden="true" />
               <span className="composer-model-label">{modelDisplayLabel(models, modelId)}</span>
               <ChevronDown size={14} aria-hidden="true" />
             </button>
@@ -2485,31 +2503,34 @@ function ComposerImpl({
                 disabled={!!fastBlocked || busy || cancelling || modelBusy || modelPickerOpen || locked}
                 onClick={() => onToggleFast()}
               >
-                <Zap size={14} aria-hidden="true" />{fastArmed ? 'Fast · 1 turn' : 'Standard'}
+                <Zap size={14} aria-hidden="true" /><span>{fastArmed ? 'Fast · 1 turn' : 'Standard'}</span>
               </button>
             )}
             {reasoningVariants.length > 1 && (
-              <Dropdown
-                key={reasoningOwner}
-                label="Reasoning variant"
-                className="composer-variant-dropdown"
-                value={reasoningEffort ?? 'default'}
-                options={reasoningVariants.map(
-                  (variant) => [variant.id, variant.label] as const,
-                )}
-                triggerLabel={reasoningPending ? 'Applying…' : undefined}
-                onChange={(next) =>
-                  onReasoningEffort(next === 'default' ? null : (next as ReasoningEffort))
-                }
-                disabled={reasoningDisabled || reasoningPending || selectionBusy || cancelling || modelBusy || locked || modelPickerOpen}
-                title={
-                  reasoningPending
-                    ? 'Applying reasoning variant…'
-                    : reasoningEffort === 'persistent'
-                      ? 'Persistent asks the model to follow through and verify within the turn limit. It may use more tokens.'
-                      : `Reasoning effort: ${reasoningEffort ?? 'default'} · ${modelId}`
-                }
-              />
+              <div className="composer-reasoning">
+                <Brain className="composer-compact-icon" size={14} aria-hidden="true" />
+                <Dropdown
+                  key={reasoningOwner}
+                  label="Reasoning variant"
+                  className="composer-variant-dropdown"
+                  value={reasoningEffort ?? 'default'}
+                  options={reasoningVariants.map(
+                    (variant) => [variant.id, variant.label] as const,
+                  )}
+                  triggerLabel={reasoningPending ? 'Applying…' : undefined}
+                  onChange={(next) =>
+                    onReasoningEffort(next === 'default' ? null : (next as ReasoningEffort))
+                  }
+                  disabled={reasoningDisabled || reasoningPending || selectionBusy || cancelling || modelBusy || locked || modelPickerOpen}
+                  title={
+                    reasoningPending
+                      ? 'Applying reasoning variant…'
+                      : reasoningEffort === 'persistent'
+                        ? 'Persistent asks the model to follow through and verify within the turn limit. It may use more tokens.'
+                        : `Reasoning effort: ${reasoningEffort ?? 'default'} · ${modelId}`
+                  }
+                />
+              </div>
             )}
             <div
               className={`composer-access${accessMode === 'acceptAll' ? ' is-accept-all' : ''}${
@@ -2556,7 +2577,7 @@ function ComposerImpl({
                 <div
                   id={accessMenuId}
                   className="composer-access-menu"
-                  style={accessPosition}
+                  style={menuPosition}
                   role="menu"
                   aria-label="Access mode"
                   onKeyDown={handleAccessMenuKeyDown}
@@ -2739,7 +2760,7 @@ function ComposerImpl({
             </div>
           )}
           {busy && !locked && keys.busy && (
-            <span className="composer-hint">
+            <span className="composer-hint" title={keys.busy}>
               {keys.busy}
             </span>
           )}
@@ -2748,7 +2769,7 @@ function ComposerImpl({
               {busy ? (
                 <>
                   <span className="pulse-dot" aria-hidden="true" />
-                  {statusText || 'Working…'}
+                  <span title={statusText || 'Working…'}>{statusText || 'Working…'}</span>
                 </>
               ) : (
                 lockedStatus ?? 'Refreshing workspace state…'

@@ -80,6 +80,8 @@ mod fast;
 mod fork_host;
 #[path = "jobs_host.rs"]
 mod jobs_host;
+#[path = "live_tabs.rs"]
+mod live_tabs;
 #[path = "local_commands.rs"]
 mod local_commands;
 #[path = "mcp_host.rs"]
@@ -203,6 +205,10 @@ enum Background {
 pub(crate) struct Host {
     runtime: Runtime,
     workspaces: workspace_host::Workspaces,
+    /// Only the foreground host owns this map. Each hidden host is a live
+    /// ordinary turn in this workspace with its original prompt brokers.
+    live_tabs: std::collections::BTreeMap<Uuid, Box<Host>>,
+    live_checked: Option<std::time::Instant>,
     saved_drafts: Option<stash_host::store::Store>,
     variant_base: Option<local_commands::VariantDefaults>,
     options: TuiOptions,
@@ -260,6 +266,9 @@ pub(crate) struct Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        if let Some(turn) = &self.turn_runner {
+            turn.cancel();
+        }
         if self.state.user_shell.running() {
             self.runner.cancel();
         }
@@ -531,6 +540,8 @@ impl Host {
         });
         Ok(Self {
             variant_base: None,
+            live_tabs: Default::default(),
+            live_checked: None,
             workspaces: workspace_host::Workspaces::new(&runtime.workspace_root),
             saved_drafts: stash_host::store::Store::new(&runtime),
             runtime,
@@ -693,6 +704,7 @@ impl Host {
     /// and return the exit code derived from the last turn.
     pub(crate) async fn run(mut self, mut terminal: TuiTerminal) -> Result<i32, TuiError> {
         let result = self.event_loop(&mut terminal).await;
+        self.cancel_live_tabs();
         self.file_index.cancel();
         self.active_excerpt = None;
         // T101: resolve any still-waiting `question` tool as cancelled before
@@ -714,6 +726,8 @@ impl Host {
         let start_root = self.runtime.workspace_root.clone();
         let mut client = None;
         let mut input = EventStream::new();
+        let mut live = tokio::time::interval(TICK_INTERVAL);
+        live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ticker = tokio::time::interval(TICK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Restoring Windows selection mode can disable ENABLE_WINDOW_INPUT
@@ -878,6 +892,9 @@ impl Host {
                     if let Some(surface) = &mini {
                         dirty = surface.resized(terminal.size()?);
                     }
+                }
+                _ = live.tick(), if !self.live_tabs.is_empty() => {
+                    dirty |= self.poll_live_tabs().await;
                 }
                 _ = ticker.tick(), if self.state.busy => {
                     // Without animations, refresh elapsed tool time about
@@ -1144,6 +1161,9 @@ impl Host {
         if matches!(effect, Effect::Tab { .. }) && !self.state.overlay.is_none() {
             return;
         }
+        if self.handle_live_navigation(&effect) {
+            return;
+        }
         if matches!(effect, Effect::NewSession | Effect::LoadSession(_))
             && (!self.state.tab_idle()
                 || self.active_job.is_some()
@@ -1378,6 +1398,7 @@ impl Host {
                 self.state.clear_secret_requests();
             }
             Effect::Quit => {
+                self.cancel_live_tabs();
                 self.questions.cancel_all();
                 self.state.clear_questions();
                 self.secrets.cancel_all();
@@ -1541,14 +1562,14 @@ impl Host {
                     }
                     _ => decision,
                 };
-                if decision == PermissionDecision::Deny {
-                    self.state.followups.pause();
-                }
                 let accepted = self
                     .runtime
                     .permission_engine
                     .respond(request_id, decision)
                     .await;
+                if accepted && decision == PermissionDecision::Deny {
+                    self.state.followups.pause();
+                }
                 if !accepted {
                     self.state.permission_response_lost(request_id);
                 }
@@ -1725,6 +1746,12 @@ impl Host {
         let job_id = self.job_seq;
         self.active_job = Some(job_id);
         self.state.debug.start();
+        self.state.live_tab_job = (self.options.mini_replay.is_none()
+            && !self.options.mini_scrollback
+            && self.active_agent.is_none()
+            && matches!(self.state.mode, AgentMode::Build | AgentMode::Plan)
+            && self.state.worker_parent.is_none())
+        .then_some(job_id);
         self.state
             .followups
             .begin(self.session_id, job_id, source == TurnSource::Queue);
@@ -1959,6 +1986,11 @@ impl Host {
     }
 
     async fn activate_session(&mut self, session: SessionRecord, messages: &[Message]) {
+        if !self.live_tabs.is_empty() && !self.idle_tab_target(&session) {
+            self.state
+                .push_notice(NoticeKind::Warning, live_tabs::BLOCKED);
+            return;
+        }
         self.remember_tab_update();
         self.cancel_active_work();
         self.active_job = None;
@@ -2423,6 +2455,7 @@ impl Host {
     /// handles (used before creating or switching sessions).
     fn cancel_active_work(&mut self) {
         self.state.shell_turn = None;
+        self.state.live_tab_job = None;
         self.file_index.cancel();
         self.state.file_menu.reset();
         self.active_excerpt = None;
@@ -3162,6 +3195,7 @@ impl Host {
                     && matches!(&result, Ok(outcome) if outcome.reason == TurnStopReason::Completed && outcome.session_id == self.session_id);
                 self.active_job = None;
                 self.state.shell_turn = None;
+                self.state.live_tab_job = None;
                 self.turn_runner = None;
                 self.subtask = None;
                 self.turn_children.clear();
@@ -3229,6 +3263,7 @@ impl Host {
                 }
                 self.active_job = None;
                 self.state.shell_turn = None;
+                self.state.live_tab_job = None;
                 self.turn_runner = None;
                 self.turn_children.clear();
                 self.state.clear_questions();
@@ -3334,6 +3369,7 @@ impl Host {
                 }
                 self.active_job = None;
                 self.state.shell_turn = None;
+                self.state.live_tab_job = None;
                 self.turn_runner = None;
                 self.subtask = None;
                 self.turn_children.clear();
@@ -3397,6 +3433,7 @@ mod tests {
     mod fork_picker;
     mod jobs;
     mod lineage;
+    mod live_turns;
     mod mcp;
     mod mcp_prompt;
     mod media;

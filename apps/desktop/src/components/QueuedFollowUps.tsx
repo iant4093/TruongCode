@@ -4,7 +4,7 @@
 // "Send next" action for queues held after a manual Stop (or restored after a
 // reload). Auto-drain after a naturally finished turn is orchestrated by App;
 // this component is presentation + local edit state only.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import {
   ChevronDown,
@@ -23,6 +23,7 @@ import {
 } from '../lib/followups';
 import { commandOverrideSummary } from '../lib/commands';
 
+const COMPACT_QUEUE = '(max-height: 560px)';
 const EDIT_TOO_LONG = 'Prompt is too long to queue.';
 const EDIT_EMPTY = 'Prompt cannot be empty.';
 
@@ -54,10 +55,38 @@ export function QueuedFollowUps({
   onSendNext,
 }: QueuedFollowUpsProps) {
   const rootRef = useRef<HTMLElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const listId = useId();
+  const restoreEdit = useRef<string | null>(null);
+  const [compact, setCompact] = useState(() =>
+    typeof window !== 'undefined' && !!window.matchMedia?.(COMPACT_QUEUE).matches);
+  const [expanded, setExpanded] = useState(false);
   const editRef = useRef<HTMLTextAreaElement>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
+
+  // Keep an active editor and its selection mounted when the window
+  // changes size. Short windows disclose the list above the toolbar.
+  useEffect(() => {
+    const query = window.matchMedia?.(COMPACT_QUEUE);
+    if (!query) return;
+    const resize = () => {
+      setCompact(query.matches);
+      setExpanded(!!rootRef.current?.querySelector('.followup-queue-list:focus-within'));
+    };
+    query.addEventListener('change', resize);
+    return () => query.removeEventListener('change', resize);
+  }, []);
+
+  useEffect(() => {
+    if (!compact || !expanded || editingId !== null) return;
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) setExpanded(false);
+    };
+    document.addEventListener('pointerdown', outside, true);
+    return () => document.removeEventListener('pointerdown', outside, true);
+  }, [compact, expanded, editingId]);
 
   // A queued prompt can leave the strip while it is being edited (auto-drain
   // after a turn finishes, or a clear): drop the stale editor.
@@ -79,16 +108,18 @@ export function QueuedFollowUps({
     textarea.setSelectionRange(end, end);
   }, [editingId]);
 
-  function focusEditButton(id: string) {
-    requestAnimationFrame(() => {
-      const button = rootRef.current?.querySelector<HTMLButtonElement>(
-        `[data-queue-edit="${id}"]`,
-      );
-      button?.focus();
-    });
-  }
+  // Restore in the same commit so the next Escape still belongs to the
+  // queue. A removed item cannot transfer focus to a different prompt.
+  useLayoutEffect(() => {
+    const id = restoreEdit.current;
+    if (id === null || editingId !== null) return;
+    restoreEdit.current = null;
+    const buttons = rootRef.current?.querySelectorAll<HTMLButtonElement>('[data-queue-edit]');
+    Array.from(buttons ?? []).find((button) => button.dataset.queueEdit === id)?.focus();
+  }, [editingId]);
 
   function beginEdit(item: QueuedPrompt) {
+    setExpanded(true);
     setEditingId(item.id);
     setEditText(item.text);
     setEditError(null);
@@ -98,7 +129,7 @@ export function QueuedFollowUps({
     setEditingId(null);
     setEditText('');
     setEditError(null);
-    focusEditButton(id);
+    restoreEdit.current = id;
   }
 
   function saveEdit(id: string) {
@@ -135,6 +166,7 @@ export function QueuedFollowUps({
   }
 
   const editing = editingId !== null;
+  const visible = !compact || expanded || editing;
   const canSendNext = !busy && !cancelling && !locked && !editing;
   const sendNextTitle = busy
     ? 'Sends after this turn'
@@ -147,11 +179,39 @@ export function QueuedFollowUps({
   return (
     <section
       ref={rootRef}
-      className="followup-queue"
+      className={`followup-queue${compact ? ' is-compact' : ''}`}
+      onBlur={(event) => {
+        if (compact && !editing && event.relatedTarget instanceof Node &&
+            !event.currentTarget.contains(event.relatedTarget)) setExpanded(false);
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || !visible || (!compact && !editing)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (editingId !== null) closeEdit(editingId);
+        else {
+          setExpanded(false);
+          toggleRef.current?.focus();
+        }
+      }}
       aria-label="Queued follow-ups"
       data-testid="followup-queue"
     >
       <div className="followup-queue-head">
+        {compact && (
+          <button
+            ref={toggleRef}
+            type="button"
+            className="followup-queue-action followup-queue-toggle"
+            aria-label={visible ? 'Collapse queued prompts' : 'Expand queued prompts'}
+            aria-expanded={visible}
+            aria-controls={listId}
+            disabled={editing}
+            onClick={() => setExpanded(!visible)}
+          >
+            {visible ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronUp size={14} aria-hidden="true" />}
+          </button>
+        )}
         <span className="followup-queue-title" role="status" aria-live="polite">
           <ListOrdered size={13} strokeWidth={1.8} aria-hidden="true" />
           <span className="followup-queue-count">Queued ({items.length})</span>
@@ -186,7 +246,7 @@ export function QueuedFollowUps({
           </button>
         </div>
       </div>
-      <ol className="followup-queue-list">
+      <ol id={listId} className="followup-queue-list" hidden={!visible}>
         {items.map((item, index) => {
           const isEditing = editingId === item.id;
           const position = index + 1;

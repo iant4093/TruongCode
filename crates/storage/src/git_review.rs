@@ -40,6 +40,9 @@
 //! [`MAX_REVIEW_GIT_TIME`]. List output and individual Git commands are
 //! output-capped as well; a cut list sets `totals.truncated`.
 
+mod isolation;
+mod untracked;
+
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -139,21 +142,8 @@ struct GitRunner {
 impl GitRunner {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = git_process(Some(self.checkout.as_path()));
-        command
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("LC_ALL", "C")
-            // Global options before the subcommand: no pager, literal pathspecs
-            // (a tracked `a[1].txt` must never expand as a glob), unquoted
-            // UTF-8 output, and no fsmonitor hook side effects.
-            .args([
-                "--no-pager",
-                "--literal-pathspecs",
-                "-c",
-                "core.quotepath=false",
-                "-c",
-                "core.fsmonitor=false",
-            ])
-            .stdin(Stdio::null());
+        isolation::harden(&mut command);
+        command.stdin(Stdio::null());
         // Git for Windows cannot chdir into a deep subdirectory even with
         // core.longpaths. Keep the pathspec rooted at the checkout and make
         // patch headers, numstat and name-status relative to the workspace.
@@ -182,6 +172,14 @@ impl GitRunner {
     /// Run one Git command with an output cap, a wall-clock deadline and an
     /// early kill once the cap is crossed.
     fn run_output(&self, args: &[&str], cap: usize) -> Result<GitOutput, SnapshotError> {
+        // Another process can enable a filter after repository discovery.
+        if matches!(args.first(), Some(&"diff" | &"status")) {
+            self.check_config()?;
+        }
+        self.run_command(args, cap)
+    }
+
+    fn run_command(&self, args: &[&str], cap: usize) -> Result<GitOutput, SnapshotError> {
         if Instant::now() >= self.deadline {
             return Err(review_timeout());
         }
@@ -399,6 +397,7 @@ fn detect_repo(
     if canonical_root != anchor {
         runner.checkout = GitWorktreePath::new(&canonical_root)?;
     }
+    runner.check_config()?;
     Ok(Some(RepoContext { workspace, runner }))
 }
 
@@ -683,6 +682,7 @@ fn assemble_files(
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            "--ignore-submodules=all",
             "-M",
             "-C",
             "--find-copies-harder",
@@ -771,50 +771,24 @@ fn review_worktree_file(
             truncated,
         }
     };
-    let absolute = repo.workspace.join(path);
-    let metadata = match std::fs::symlink_metadata(&absolute) {
-        Ok(metadata) => metadata,
-        Err(_) => return Ok(added(0, String::new(), false, true)),
-    };
-    if metadata.is_dir() {
-        // Nested Git repositories are listed as `dir/` by `git status`; the
-        // review does not descend into them.
-        return Ok(added(0, String::new(), false, true));
-    }
-    if metadata.file_type().is_symlink() {
-        let target = match std::fs::read_link(&absolute) {
-            Ok(target) => target.to_string_lossy().into_owned(),
-            Err(_) => return Ok(added(0, String::new(), false, true)),
-        };
-        if remaining_total == 0 {
-            return Ok(added(1, String::new(), false, true));
+    let mut buffer = match untracked::read(&repo.workspace, path) {
+        Some(untracked::Contents::File(bytes)) => bytes,
+        Some(untracked::Contents::Link(target)) => {
+            if remaining_total == 0 {
+                return Ok(added(1, String::new(), false, true));
+            }
+            let budget = MAX_REVIEW_FILE_DIFF_BYTES.min(remaining_total);
+            let content = format!("{target}\n");
+            let (diff, cut, clamped) = build_added_diff(path, &content, "120000", budget);
+            return Ok(added(
+                1,
+                diff,
+                false,
+                cut || clamped || target.len() > MAX_REVIEW_LINE_CHARS,
+            ));
         }
-        let budget = MAX_REVIEW_FILE_DIFF_BYTES.min(remaining_total);
-        let content = format!("{target}\n");
-        let (diff, cut, clamped) = build_added_diff(path, &content, "120000", budget);
-        return Ok(added(
-            1,
-            diff,
-            false,
-            cut || clamped || target.len() > MAX_REVIEW_LINE_CHARS,
-        ));
-    }
-    if !metadata.is_file() {
-        return Ok(added(0, String::new(), false, true));
-    }
-
-    let mut buffer = Vec::new();
-    {
-        let file = match std::fs::File::open(&absolute) {
-            Ok(file) => file,
-            Err(_) => return Ok(added(0, String::new(), false, true)),
-        };
-        file.take(MAX_REVIEW_UNTRACKED_READ as u64)
-            .read_to_end(&mut buffer)
-            .map_err(|error| {
-                SnapshotError::Io(format!("read untracked review file `{path}`: {error}"))
-            })?;
-    }
+        None => return Ok(added(0, String::new(), false, true)),
+    };
     let read_truncated = buffer.len() > MAX_REVIEW_FILE_DIFF_BYTES;
     if read_truncated {
         buffer.truncate(MAX_REVIEW_FILE_DIFF_BYTES);
@@ -1036,6 +1010,7 @@ fn collect_tracked(
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        "--ignore-submodules=all",
         "-M",
         "-C",
         "--find-copies-harder",
@@ -1076,6 +1051,7 @@ fn collect_tracked(
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        "--ignore-submodules=all",
         "-M",
         "-C",
         "--find-copies-harder",
@@ -1148,6 +1124,7 @@ fn collect_worktree_paths(
     let args = [
         "status",
         "--porcelain=v1",
+        "--ignore-submodules=all",
         "-z",
         "--untracked-files=all",
         "--no-renames",
@@ -1445,6 +1422,7 @@ fn upstream_branch(runner: &GitRunner) -> Option<String> {
 // ===========================================================================
 #[cfg(test)]
 mod tests {
+    mod isolation_tests;
     use super::*;
     use tempfile::TempDir;
 

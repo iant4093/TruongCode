@@ -126,7 +126,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+S", "Steer a running turn with the current text draft"),
     ("Ctrl+N", "Start a new session"),
     ("Ctrl+X T / 1…0", "Browse tabs / select tab 1…10"),
-    ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
+    ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab · keep turns running"),
     ("Ctrl+X [ / ]", "Previous / next tab"),
     ("Alt+Shift+↑ / ↓", "Previous / next unread tab"),
     ("Ctrl+X D / U", "Close / reopen tab"),

@@ -368,3 +368,154 @@ describe('Question reply recovery', () => {
     expect(skip).not.toHaveBeenCalled();
   });
 });
+
+describe('Question draft lifetime', () => {
+  const home = async () => {
+    await act(async () => get('.sidebar-brand').click());
+    expect(get('.question-dock')).toBeNull();
+    expect(get('.question-banner-answer')).not.toBeNull();
+  };
+  const reopen = () => act(async () => get('.question-banner-answer').click());
+  const input = () => container.querySelector<HTMLTextAreaElement>('.question-other-input')!;
+  const type = (value: string) => act(async () => {
+    const text = input();
+    text.focus();
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(text, value);
+    text.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+
+  it('recovers the exact answer and review page across Home, without saving text or calling the host with it', async () => {
+    await mount();
+    const prompts = { ...question, questions: [
+      ...question.questions,
+      { question: 'Which plan?', multiple: true, custom: true, options: [{ label: 'Second' }] },
+    ] };
+    await ask(prompts);
+    await type('Window-local note');
+    await act(async () => get('.question-next').click());
+    await act(async () => get('[data-question-index="1"] input').click());
+    await act(async () => get('.question-next').click());
+    await home();
+    await ask(structuredClone(prompts));
+    expect(get('.question-dock')).toBeNull();
+    await reopen();
+    expect(get('.question-review').textContent).toContain('Window-local note');
+    expect(get('.question-review').textContent).toContain('Second');
+    expect(JSON.stringify(localStorage)).not.toContain('Window-local note');
+    expect(JSON.stringify(sessionStorage)).not.toContain('Window-local note');
+    expect(JSON.stringify(host.invoke.mock.calls)).not.toContain('Window-local note');
+    await act(async () => get('.question-submit').click());
+    expect(answer).toHaveBeenCalledWith({
+      questionId: prompts.id,
+      answers: [{ selected: [], custom: 'Window-local note' }, { selected: [0], custom: null }],
+    });
+    expect(get('.question-dock')).toBeNull();
+    await ask(prompts);
+    expect(get('.question-dock')).toBeNull();
+    await ask(queued);
+    expect(input().value).toBe('');
+  });
+
+  it('restores a background chat answer when an unrelated root finishes', async () => {
+    await mount();
+    skip.mockResolvedValueOnce({ id: queued.id, status: 'skipped' });
+    await ask(queued);
+    await type('Only for the background chat');
+    await home();
+    await emit({ type: 'turn_finished', session_id: owner.id, reason: 'completed', steps: 1 });
+    await reopen();
+    expect(input().value).toBe('Only for the background chat');
+    await act(async () => get('.question-skip').click());
+    expect(skip).toHaveBeenCalledWith({ questionId: queued.id });
+    expect(answer).not.toHaveBeenCalled();
+    expect(input()).toBeNull();
+  });
+
+  it('forgets cancelled and skipped requests while away from the workbench', async () => {
+    await mount();
+    await ask();
+    await type('Old draft');
+    await home();
+    await emit({ id: question.id, status: 'cancelled' }, 'question-resolved');
+    expect(get('.question-banner-answer')).toBeNull();
+    await ask(queued);
+    expect(input().value).toBe('');
+    await type('Different reply');
+    await home();
+    await emit({ id: queued.id, status: 'skipped' }, 'question-resolved');
+    await ask({ ...queued, id: 'fresh' });
+    expect(input().value).toBe('');
+    expect(answer).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
+  });
+
+  it('discards answers on a conflicting duplicate and fences the stale button without accepting changed metadata', async () => {
+    await mount();
+    await ask();
+    await type('Private working draft');
+    const stale = get('.question-submit');
+    await act(async () => {
+      host.listeners.get('question-asked')!({ payload: {
+        ...question, call_id: 'new-call', session_id: other.id,
+        questions: [{ ...question.questions[0], question: 'Changed question' }],
+      } });
+      stale.click();
+    });
+    expect(answer).not.toHaveBeenCalled();
+    expect(input().value).toBe('');
+    expect(get('.question-text').textContent).toBe('What next?');
+    expect(container.textContent).not.toContain('Private working draft');
+  });
+
+  it('never takes focus or accepts a reply behind a private input or permission prompt', async () => {
+    await mount();
+    const secret = { id: 'secret-request', session_id: owner.id, call_id: 'private-input',
+      name: 'DEMO_VARIABLE', scope: 'project', created_at: NOW };
+    await emit(secret, 'secret-requested');
+    const privateInput = get('.secret-prompt-form input[type="password"]');
+    expect(document.activeElement).toBe(privateInput);
+    await ask();
+    expect(document.activeElement).toBe(privateInput);
+    expect(get('.question-dock').hasAttribute('inert')).toBe(true);
+    await act(async () => get('.question-skip').click());
+    expect(skip).not.toHaveBeenCalled();
+    await emit({ ...secret, status: 'cancelled' }, 'secret-resolved');
+    expect(get('.question-dock').hasAttribute('inert')).toBe(false);
+    await type('My note');
+    await permit();
+    expect(get('.permission-dialog').contains(document.activeElement)).toBe(true);
+    expect(get('.question-dock').hasAttribute('inert')).toBe(true);
+    await act(async () => get('.question-submit').click());
+    expect(answer).not.toHaveBeenCalled();
+    await resolved();
+    expect(input().value).toBe('My note');
+    expect(get('.question-dock').hasAttribute('inert')).toBe(false);
+  });
+
+  it('restores the disabled form and status action after a quiet timeout away from the workbench', async () => {
+    const receipt = delayed<unknown>();
+    answer.mockReturnValueOnce(receipt.promise);
+    await mount();
+    await ask();
+    await type('In progress');
+    await act(async () => get('.question-submit').click());
+    await home();
+    expect(get('.question-banner-answer').disabled).toBe(true);
+    pending.mockResolvedValueOnce([question]);
+    await elapsed(30_000);
+    expect(get('.question-banner-answer').disabled).toBe(false);
+    expect(get('.question-banner-answer').textContent).toBe('View status');
+    await reopen();
+    expect(input().value).toBe('In progress');
+    expect(input().disabled).toBe(true);
+    expect(get('.question-submit').disabled).toBe(true);
+    pending.mockResolvedValueOnce([]);
+    await act(async () => check().click());
+    expect(get('.question-dock')).toBeNull();
+    await ask(queued);
+    await act(async () => { receipt.resolve({ id: question.id, status: 'answered' }); });
+    expect(input().value).toBe('');
+    expect(answer).toHaveBeenCalledTimes(1);
+    expect(skip).not.toHaveBeenCalled();
+  });
+});

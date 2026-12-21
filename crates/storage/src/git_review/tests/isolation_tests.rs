@@ -1,0 +1,166 @@
+use super::*;
+use std::fs;
+
+fn changed_fixture() -> RepoFixture {
+    let fixture = RepoFixture::new();
+    fixture.write("tracked.txt", "before\n");
+    fixture.write(".gitattributes", "*.txt filter=probe diff=probe\n");
+    fixture.commit("fixture");
+    fixture.write("tracked.txt", "after the review\n");
+    fixture
+}
+
+#[test]
+fn review_child_is_independent_of_credentials_and_git_environment() {
+    let mut command = Command::new("git");
+    let inherited = [
+        "ANTHROPIC_API_KEY",
+        "SERVICE_API_KEY",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DIR",
+        "GIT_SSH_COMMAND",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_CONFIG_COUNT",
+        "GIT_INDEX_FILE",
+        "GIT_EXEC_PATH",
+        "GIT_ASKPASS",
+    ];
+    for name in inherited {
+        command.env(name, "private-value");
+    }
+    isolation::harden(&mut command);
+    let env: HashMap<_, _> = command
+        .get_envs()
+        .map(|(key, value)| (key.to_str().unwrap(), value.and_then(|v| v.to_str())))
+        .collect();
+    for name in inherited {
+        assert!(!env.contains_key(name), "{name}")
+    }
+    assert_eq!(env.get("GIT_ALLOW_PROTOCOL"), Some(&Some("")));
+    assert_eq!(env.get("GIT_NO_LAZY_FETCH"), Some(&Some("1")));
+    assert_eq!(env.get("GIT_CONFIG_NOSYSTEM"), Some(&Some("1")));
+    assert_eq!(env.get("GIT_CONFIG_GLOBAL"), Some(&Some(null_config())));
+    assert_eq!(env.get("GIT_OPTIONAL_LOCKS"), Some(&Some("0")));
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    for value in [
+        "core.hooksPath=/dev/null",
+        "core.fsmonitor=false",
+        "submodule.recurse=false",
+        "status.submoduleSummary=false",
+    ] {
+        assert!(args.contains(&value));
+    }
+}
+
+#[test]
+fn review_refuses_checkout_filters_includes_promisors_and_unsafe_configuration() {
+    for (name, value) in [
+        ("filter.probe.clean", "echo unsafe > filter-ran"),
+        ("filter.probe.process", "echo unsafe > filter-ran"),
+        ("filter.probe.smudge", "echo unsafe > filter-ran"),
+        ("include.path", "extra.cfg"),
+        ("includeIf.onbranch:other.path", "extra.cfg"),
+        ("remote.origin.promisor", "true"),
+        ("extensions.partialclone", "origin"),
+        ("extensions.worktreeConfig", "true"),
+        ("core.alternateRefsCommand", "echo unsafe > filter-ran"),
+    ] {
+        let fixture = changed_fixture();
+        fixture.git(&["config", name, value]);
+        for source in [ReviewSource::Uncommitted, ReviewSource::Branch] {
+            let error =
+                review_git_changes(&fixture.workspace, Uuid::new_v4(), source, None).unwrap_err();
+            assert!(!error.to_string().contains(value), "{name}: {error}");
+        }
+        assert!(!fixture.workspace.join("filter-ran").exists());
+    }
+}
+
+#[test]
+fn review_rechecks_configuration_between_discovery_and_diff() {
+    let fixture = changed_fixture();
+    let repo = detect_repo(&fixture.workspace, Instant::now() + MAX_REVIEW_GIT_TIME)
+        .unwrap()
+        .unwrap();
+    fixture.git(&["config", "filter.probe.clean", "echo unsafe > filter-ran"]);
+    assert!(collect_tracked(&repo.runner, "HEAD", false).is_err());
+    assert!(collect_worktree_paths(&repo.runner, &repo, true).is_err());
+    assert!(!fixture.workspace.join("filter-ran").exists());
+}
+
+#[test]
+fn review_skips_submodules_and_never_runs_checkout_hooks_monitor_or_diff_drivers() {
+    let fixture = changed_fixture();
+    let child = fixture.workspace.join("nested");
+    fs::create_dir(&child).unwrap();
+    git_in(&child, &["init", "-q", "-b", "main"]);
+    let head = fixture.git(&["rev-parse", "HEAD"]);
+    fixture.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{},nested", head.trim()),
+    ]);
+    fixture.git(&["commit", "-q", "-m", "track gitlink"]);
+    fixture.write("nested/dirty", "will not be read");
+    let hooks = fixture.root.join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    for name in ["post-index-change", "fsmonitor"] {
+        let path = hooks.join(name);
+        fs::write(&path, "#!/bin/sh\necho unsafe > \"$0.invoked\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let hook_path = hooks.to_string_lossy().replace('\\', "/");
+    let monitor_path = format!("{hook_path}/fsmonitor");
+    for path in [&fixture.workspace, &child] {
+        git_in(path, &["config", "core.hooksPath", &hook_path]);
+        git_in(path, &["config", "core.fsmonitor", &monitor_path]);
+    }
+    for name in ["diff.external", "diff.probe.textconv", "diff.probe.command"] {
+        fixture.git(&["config", name, "echo unsafe > helper-ran"]);
+    }
+    for source in [ReviewSource::Uncommitted, ReviewSource::Branch] {
+        let review = fixture.review(source, None);
+        assert_eq!(paths(&review), vec!["tracked.txt"]);
+        assert!(file(&review, "tracked.txt")
+            .diff
+            .contains("+after the review"));
+    }
+    assert!(!fixture.workspace.join("helper-ran").exists());
+    assert!(!hooks.join("post-index-change.invoked").exists());
+    assert!(!hooks.join("fsmonitor.invoked").exists());
+}
+
+#[test]
+fn untracked_reads_reject_escapes_and_hardlinks_but_support_deep_unicode_names() {
+    let fixture = RepoFixture::new();
+    let root = fs::canonicalize(&fixture.workspace).unwrap();
+    let other = fixture.root.join("outside");
+    fs::write(&other, "not in scope").unwrap();
+    fs::hard_link(&other, root.join("hard")).unwrap();
+    assert!(untracked::read(&root, "hard").is_none());
+    assert!(untracked::read(&root, "../outside").is_none());
+    assert!(untracked::read(&root, ".git/config").is_none());
+    let deep = format!("{}identifier Δ.txt", "component/".repeat(26));
+    fixture.write(&deep, "plain draft");
+    assert!(
+        matches!(untracked::read(&root,&deep),Some(untracked::Contents::File(s)) if s==b"plain draft")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&fixture.root, root.join("redirect")).unwrap();
+        assert!(untracked::read(&root, "redirect/outside").is_none());
+        symlink("../outside", root.join("link")).unwrap();
+        assert!(
+            matches!(untracked::read(&root,"link"),Some(untracked::Contents::Link(name)) if name=="../outside")
+        );
+    }
+}

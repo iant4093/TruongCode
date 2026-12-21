@@ -54,7 +54,9 @@ fn command(workspace: &Path, probe: bool) -> Result<Command, &'static str> {
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!("{flag}{}", include_str!("windows.ps1")))
         .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::piped())
+        // Only a recording can ever accept a finish command. In particular
+        // the capability check never waits for a parent-side input handle.
+        .stdin(if probe { Stdio::null() } else { Stdio::piped() })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -127,12 +129,25 @@ mod tests {
             .to_string_lossy()
             .to_ascii_lowercase()
             .ends_with(r"\system32\windowspowershell\v1.0\powershell.exe"));
-        let result = tokio::time::timeout(std::time::Duration::from_secs(25), probe.output())
+        // Only the known no-audio probe can write to this anonymous file.
+        // Read all its output after exit without depending on EOF on an
+        // inherited pipe from a concurrent test process. A real recording
+        // always uses the private in-memory pipe.
+        use std::io::{Read, Seek};
+        let mut output = tempfile::tempfile().unwrap();
+        probe.stdout(Stdio::from(output.try_clone().unwrap()));
+        let mut child = probe.spawn().unwrap();
+        assert!(child.stdin.is_none() && child.stderr.is_none());
+        let status = tokio::time::timeout(std::time::Duration::from_secs(25), child.wait())
             .await
-            .unwrap()
+            .expect("Windows PowerShell did not exit after the installed speech probe")
             .unwrap();
-        assert!(result.status.success());
-        let status = std::str::from_utf8(&result.stdout).unwrap().trim();
+        assert!(status.success(), "{status}");
+        output.rewind().unwrap();
+        let mut response = String::new();
+        let bytes = output.take(128).read_to_string(&mut response).unwrap();
+        assert!((1..128).contains(&bytes) && response.ends_with('\n'));
+        let status = response.trim();
         // Windows Server images may not include the desktop speech assembly.
         assert!(matches!(status, "probe" | "unavailable"), "{status:?}");
     }

@@ -69,6 +69,14 @@ pub(super) struct Tabs {
     recent: Vec<Uuid>,
     closed: VecDeque<(usize, Tab)>,
     inputs: HashMap<Uuid, TabInput>,
+    // Hidden primary chats only. Never retain request details here.
+    pub(super) running: HashMap<Uuid, Activity>,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) struct Activity {
+    pub(super) waiting: bool,
+    pub(super) queued: usize,
 }
 
 impl fmt::Debug for Tabs {
@@ -308,6 +316,11 @@ impl AppState {
 
     pub(super) fn tab_has_draft(&self, id: Uuid) -> bool {
         self.followups.waiting(id)
+            || self
+                .tabs
+                .running
+                .get(&id)
+                .is_some_and(|activity| activity.queued > 0)
             || if self.session_id == Some(id) {
                 self.user_shell == UserShell::Off && (!self.composer.is_empty() || self.has_files())
             } else {
@@ -333,12 +346,23 @@ impl AppState {
             && self.permission_backlog.is_empty()
     }
 
+    pub(super) fn tab_switch_ready(&self) -> bool {
+        self.tab_idle()
+            || (self.busy
+                && self.live_tab_job.is_some()
+                && self.mini_replay.is_none()
+                && self.worker_parent.is_none()
+                && self.active_agent.is_none()
+                && self.prompt_available())
+    }
+
     pub(super) fn tab_request(&mut self, action: TabAction, slash: bool) -> Vec<Effect> {
         self.suppress_repeat = true;
         let Some(session) = self.session_id else {
             return Vec::new();
         };
-        if !self.tab_idle()
+        if !self.tab_switch_ready()
+            || (self.busy && matches!(action, TabAction::Close(_)))
             || (self.overlay.is_modal() && !matches!(self.overlay, Overlay::Tabs { .. }))
         {
             self.push_notice(

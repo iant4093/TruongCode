@@ -256,6 +256,7 @@ export const BROWSER_DOM_OVERLAY_SELECTOR = [
   '.composer-popup',
   '.plus-menu',
   '.composer-access-menu',
+  '.composer-agent-menu',
   '.dropdown-menu',
   '.followup-queue',
   '.image-lightbox-backdrop',

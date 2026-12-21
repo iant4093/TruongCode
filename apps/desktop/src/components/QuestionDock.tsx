@@ -1,8 +1,8 @@
 // T43 — the agent question dock.
 //
 // Rendered above the composer in the workbench while the agent is blocked on
-// the desktop `question` tool. It shows every question of the active request
-// stacked in one scrollable card: radio options for single-select, checkboxes
+// the desktop `question` tool. Multi-question requests use a numbered tab
+// strip and review step. Radio options for single-select, checkboxes
 // for multi-select, an always-available "Other…" text input when the question
 // allows custom answers (OpenCode adds "Type your own answer" automatically),
 // inline required/validation errors, Submit and Skip. The host validates the
@@ -21,10 +21,12 @@
 // `questionEnter`: Enter mode submits on Enter (Shift+Enter newline/select);
 // ModEnter mode submits on ⌘Enter/Ctrl+Enter while plain Enter selects a
 // focused option or adds a newline in the custom answer. Buttons keep their
-// native Enter activation (Submit submits, Skip skips) and Mod+Enter always
-// submits. The hint next to the actions names the configured key.
-import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { CircleHelp, Loader2 } from 'lucide-react';
+// native Enter activation (Submit submits, Skip skips). In a multi-question
+// form the submit shortcut advances to the next question or review first.
+import { useLayoutEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { ChevronDown, ChevronLeft, ChevronUp, CircleHelp, Loader2 } from 'lucide-react';
+import type { QuestionPage } from '../lib/questionDrafts';
+import { QuestionReview, QuestionSteps } from './QuestionReview';
 import type { PendingQuestion, QuestionAnswerInput, QuestionPrompt } from '../contract';
 import { replyStatusMessage, type ReplyStatus } from '../lib/pendingReply';
 import { questionSubmitKeyNote, type QuestionSubmitKey } from '../lib/preferences';
@@ -32,6 +34,7 @@ import {
   buildQuestionAnswers,
   emptyDrafts,
   questionEnterAction,
+  questionNavigation,
   questionProgress,
   questionTitle,
   selectOption,
@@ -44,6 +47,9 @@ import {
 
 export interface QuestionDockProps {
   pending: PendingQuestion;
+  saved?: QuestionPage;
+  obscured?: boolean;
+  onDraft?: (page: QuestionPage) => void;
   /** Number of pending requests in the queue (the dock shows the first). */
   pendingCount: number;
   /** A submit/skip command for this question is in flight. */
@@ -77,6 +83,9 @@ function detectMacPlatform(): boolean {
 export function QuestionDock({
   pending,
   pendingCount,
+  saved,
+  obscured = false,
+  onDraft,
   busy,
   progress,
   error,
@@ -86,41 +95,72 @@ export function QuestionDock({
   submitKey = 'enter',
   isMac = detectMacPlatform(),
 }: QuestionDockProps) {
-  const [drafts, setDrafts] = useState<QuestionDraft[]>(() => emptyDrafts(pending));
+  const [page, setPage] = useState<QuestionPage>(() => saved ?? { drafts: emptyDrafts(pending), index: 0 });
+  const { drafts, index } = page;
+  const [minimized, setMinimized] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<number, string>>({});
   const rootRef = useRef<HTMLElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const focusTab = useRef(false);
+  const readyAt = useRef(0);
   const baseId = useId();
   const total = pending.questions.length;
+  const multi = total > 1;
+  const review = multi && index === total;
   const recovering = progress && progress.phase !== 'sending';
 
-  // Focus the first answer control when the dock appears; restore the prior
-  // focus (usually the composer) when it goes away.
-  useEffect(() => {
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  useLayoutEffect(() => {
+    // A request can arrive while the user is still typing in the composer.
+    // Give submit and numeric shortcuts a short pause unless they interact.
+    readyAt.current = saved ? 0 : performance.now() + 800;
+    const previous = document.activeElement;
     const root = rootRef.current;
-    const firstOption = root?.querySelector<HTMLElement>(
-      'input[type="radio"], input[type="checkbox"]',
-    );
-    const firstText = root?.querySelector<HTMLElement>('input[type="text"], textarea');
-    // A custom-only question (no options) focuses its "Other…" text input;
-    // every other question focuses its first option control.
-    const first =
-      pending.questions[0]?.options.length === 0
-        ? firstText ?? firstOption
-        : firstOption ?? firstText;
-    first?.focus();
     return () => {
-      const previous = previousFocusRef.current;
-      if (previous && previous.isConnected) {
-        previous.focus();
+      if (previous instanceof HTMLElement && previous.isConnected &&
+          (root?.contains(document.activeElement) || document.activeElement === document.body)) {
+        previous.focus({ preventScroll: true });
       }
     };
   }, []);
 
+  function focusQuestion(at: number, tab = false) {
+    const root = rootRef.current;
+    if (!root) return;
+    const strip = root.querySelector<HTMLElement>('[aria-selected="true"]');
+    strip?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    const pane = root.querySelector('.question-panes');
+    if (pane) pane.scrollTop = 0;
+    const field = root.querySelector('[data-question-index="' + at + '"]');
+    const text = field?.querySelector('textarea');
+    const input = field?.querySelector<HTMLInputElement>('input:checked') ?? field?.querySelector('input');
+    const control = !pending.questions[at]?.options.length || drafts[at]?.other ? text ?? input : input;
+    const target = tab ? strip : control ?? root.querySelector<HTMLElement>('.question-review-panel');
+    target?.focus({ preventScroll: true });
+    if (control && !tab && drafts[at]?.selected.length) {
+      control.scrollIntoView?.({ block: 'nearest' });
+    }
+  }
+
+  useLayoutEffect(() => {
+    if (!minimized && !obscured) focusQuestion(index, focusTab.current);
+    focusTab.current = false;
+  }, [index, minimized, obscured]);
+
+  function save(next: QuestionPage) {
+    setPage(next);
+    onDraft?.(next);
+  }
+
+  function choose(at: number, tab = false) {
+    if (busy || obscured || at < 0 || at > total) return;
+    readyAt.current = 0;
+    if (at === index) return focusQuestion(at, tab);
+    focusTab.current = tab;
+    save({ drafts, index: at });
+  }
+
   function updateDraft(index: number, next: QuestionDraft) {
-    setDrafts((current) => current.map((draft, position) => (position === index ? next : draft)));
+    if (busy || obscured) return;
+    save({ index: page.index, drafts: drafts.map((draft, i) => i === index ? next : draft) });
     setFieldErrors((current) => {
       if (!(index in current)) return current;
       const copy = { ...current };
@@ -130,48 +170,30 @@ export function QuestionDock({
     onClearError?.();
   }
 
-  function focusQuestion(index: number) {
-    const root = rootRef.current;
-    if (!root) return;
-    const question = pending.questions[index];
-    const optionTarget = root.querySelector<HTMLElement>(
-      `[data-question-index="${index}"] input[type="radio"], [data-question-index="${index}"] input[type="checkbox"]`,
-    );
-    const textTarget = root.querySelector<HTMLElement>(
-      `[data-question-index="${index}"] input[type="text"], [data-question-index="${index}"] textarea`,
-    );
-    const target =
-      question !== undefined && question.options.length === 0
-        ? textTarget ?? optionTarget
-        : optionTarget ?? textTarget;
-    target?.focus();
+  function advance() {
+    if (busy) return;
+    if (!multi || review) return submitDock();
+    const error = validateQuestionDraft(pending.questions[index], drafts[index]);
+    if (error) {
+      setFieldErrors((current) => ({ ...current, [index]: error }));
+      focusQuestion(index);
+      return;
+    }
+    choose(index + 1);
   }
 
   function submitDock() {
-    if (busy) return;
-    // Validate every question so all missing answers are visible at once;
-    // focus the first invalid one.
-    const errors: Record<number, string> = {};
-    let firstInvalid: number | null = null;
-    pending.questions.forEach((prompt, index) => {
-      const error = validateQuestionDraft(
-        prompt,
-        drafts[index] ?? { selected: [], other: false, custom: '' },
-      );
-      if (error !== null) {
-        errors[index] = error;
-        if (firstInvalid === null) firstInvalid = index;
-      }
-    });
-    if (firstInvalid !== null) {
-      setFieldErrors(errors);
-      focusQuestion(firstInvalid);
-      return;
-    }
+    if (busy || obscured || minimized) return;
     const result = buildQuestionAnswers(pending, drafts);
     if (!result.ok) {
-      setFieldErrors({ [result.index]: result.error });
-      focusQuestion(result.index);
+      // Mark every incomplete question and reveal the first one.
+      const errors: Record<number, string> = {};
+      pending.questions.forEach((prompt, i) => {
+        const error = validateQuestionDraft(prompt, drafts[i]);
+        if (error !== null) errors[i] = error;
+      });
+      setFieldErrors(errors);
+      choose(result.index);
       return;
     }
     setFieldErrors({});
@@ -188,7 +210,8 @@ export function QuestionDock({
    * mode rules; this only maps the DOM target and performs the action.
    */
   function handleFormKeyDown(event: ReactKeyboardEvent<HTMLFormElement>) {
-    if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+    if (obscured || minimized || event.defaultPrevented || event.nativeEvent.isComposing ||
+        event.nativeEvent.keyCode === 229) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
     if (target === null) return;
     let kind: QuestionEnterTarget = 'other';
@@ -200,6 +223,28 @@ export function QuestionDock({
       kind = 'option';
     } else if (target.closest('button') !== null) {
       kind = 'button';
+    }
+    if (event.key === 'Tab') readyAt.current = 0;
+    const shortcut = !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+    const tab = target.getAttribute('role') === 'tab';
+    if (shortcut && (tab || kind === 'option')) {
+      const controls = tab ? [] : Array.from(
+        target.closest('fieldset')?.querySelectorAll<HTMLInputElement>('input') ?? [],
+      );
+      const at = tab ? index : controls.findIndex((input) => input === target);
+      const next = questionNavigation(event.key, at, tab ? total + 1 : controls.length, tab);
+      if (next !== undefined) {
+        event.preventDefault();
+        if (event.repeat || busy) return;
+        if (tab) return choose(next, true);
+        const numeric = /^[1-9]$/.test(event.key);
+        if (numeric && performance.now() < readyAt.current) return;
+        readyAt.current = 0;
+        const option = controls[next];
+        option.focus();
+        if (numeric || (option.type === 'radio' && next !== at)) option.click();
+        return;
+      }
     }
     if (kind === 'button' && event.repeat && (event.key === 'Enter' || event.key === ' ')) {
       event.preventDefault();
@@ -216,7 +261,7 @@ export function QuestionDock({
     });
     if (action === 'submit') {
       event.preventDefault();
-      if (!event.repeat) submitDock();
+      if (!event.repeat && performance.now() >= readyAt.current) advance();
       return;
     }
     if (action === 'select') {
@@ -229,15 +274,20 @@ export function QuestionDock({
   }
 
   function handleSkip() {
-    if (busy) return;
+    if (busy || obscured || minimized) return;
     onSkip();
   }
 
+  const actionKey = submitKey === 'enter' ? 'Enter' : isMac ? '⌘Enter' : 'Ctrl+Enter';
+  const toggleLabel = (minimized ? 'Expand ' : 'Minimize ') + (multi ? 'questions' : 'question');
   return (
     <section
       ref={rootRef}
+      inert={obscured}
       className={`question-dock${busy ? ' is-busy' : ''}`}
       data-question-dock
+      data-question-multi={multi || undefined}
+      data-minimized={minimized || undefined}
       data-question-id={pending.id}
       aria-label={`${questionTitle(pending)} from the agent`}
       aria-busy={(busy && !recovering) || undefined}
@@ -253,6 +303,15 @@ export function QuestionDock({
               {pendingCount} pending
             </span>
           )}
+          <button type="button" className="question-toggle" disabled={busy}
+            aria-controls={baseId + '-form'} aria-expanded={!minimized}
+            aria-label={toggleLabel} title={toggleLabel}
+            onKeyDown={(event) => {
+              if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+            }}
+            onClick={(event) => { if (event.detail < 2) setMinimized(!minimized); }}>
+            {minimized ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+          </button>
         </div>
         <p className="question-dock-sub">
           The agent is waiting for your answer before it continues.
@@ -261,23 +320,42 @@ export function QuestionDock({
 
       <form
         className="question-dock-form"
+        id={baseId + '-form'}
+        hidden={minimized}
         onSubmit={handleSubmit}
         onKeyDown={handleFormKeyDown}
+        onClickCapture={() => { readyAt.current = 0; }}
+        onInputCapture={() => { readyAt.current = 0; }}
         noValidate
       >
-        {pending.questions.map((prompt, index) => (
-          <QuestionField
-            key={`${pending.id}:${index}`}
-            prompt={prompt}
-            index={index}
-            total={total}
-            baseId={baseId}
-            draft={drafts[index] ?? { selected: [], other: false, custom: '' }}
-            error={fieldErrors[index] ?? null}
-            busy={busy}
-            onChange={(next) => updateDraft(index, next)}
-          />
-        ))}
+        {multi && <QuestionSteps
+          baseId={baseId} pending={pending} drafts={drafts} index={index} busy={busy}
+          onChoose={(at) => choose(at, true)}
+        />}
+        <div className="question-panes">
+          {pending.questions.map((prompt, index) => (
+            <div key={index} hidden={index !== page.index}
+              role={multi ? 'tabpanel' : undefined} id={baseId + '-panel-' + index}
+              aria-labelledby={multi ? baseId + '-step-' + index : undefined}>
+              <QuestionField
+                prompt={prompt}
+                index={index}
+                total={total}
+                baseId={baseId}
+                draft={drafts[index] ?? { selected: [], other: false, custom: '' }}
+                error={fieldErrors[index] ?? null}
+                busy={busy}
+                onChange={(next) => updateDraft(index, next)}
+              />
+            </div>
+          ))}
+          {multi && (
+            <div role="tabpanel" className="question-review-panel" tabIndex={-1} hidden={!review}
+              id={baseId + '-panel-' + total} aria-labelledby={baseId + '-step-' + total}>
+              {review && <QuestionReview pending={pending} drafts={drafts} busy={busy} onChoose={choose} />}
+            </div>
+          )}
+        </div>
 
         {error !== null && error.length > 0 && (
           <p className="question-error question-dock-error" role="alert">
@@ -286,19 +364,34 @@ export function QuestionDock({
         )}
 
         <div className="question-actions">
-          <button type="submit" className="button button-primary question-submit" disabled={busy}
-            onClick={(event) => { if (event.detail > 1) event.preventDefault(); }}>
-            {busy ? (
-              <>
-                <Loader2 size={14} className="spin" aria-hidden="true" />
-                Sending…
-              </>
-            ) : (
-              'Submit'
-            )}
-          </button>
+          {multi && !busy && (
+            <button type="button" className="button button-quiet question-back"
+              aria-label="Previous question" disabled={index === 0}
+              onClick={(event) => { if (event.detail < 2) choose(index - 1); }}>
+              <ChevronLeft size={15} aria-hidden="true" /><span>Back</span>
+            </button>
+          )}
+          {multi && !review && !busy ? (
+            <button type="button" key="advance" className="button button-primary question-next"
+              onClick={(event) => { if (event.detail < 2) advance(); }}>
+              {index + 1 < total ? 'Next' : 'Review'}
+            </button>
+          ) : (
+            <button type="submit" key="submit" className="button button-primary question-submit" disabled={busy}
+              onClick={(event) => { if (event.detail > 1) event.preventDefault(); }}>
+              {busy ? (
+                <>
+                  <Loader2 size={14} className="spin" aria-hidden="true" />
+                  Sending…
+                </>
+              ) : (
+                'Submit'
+              )}
+            </button>
+          )}
           <button
             type="button"
+            title="Continue without answering"
             className="button button-quiet question-skip"
             onClick={(event) => { if (event.detail < 2) handleSkip(); }}
             disabled={busy}
@@ -311,12 +404,12 @@ export function QuestionDock({
                 disabled={progress.phase === 'checking'} onClick={progress.check}>
                 Check status
               </button>
-              <span className="question-actions-hint" role="status">{replyStatusMessage(progress.phase)}</span>
+              <span className="question-actions-hint question-recovery" role="status">{replyStatusMessage(progress.phase)}</span>
             </>
           ) : (
             <>
               <span className="question-keys-hint" data-question-keys-hint>
-                {questionSubmitKeyNote(submitKey, isMac)}
+                {multi ? actionKey + (review ? ' submits' : ' continues') : questionSubmitKeyNote(submitKey, isMac)}
               </span>
               <span className="question-actions-hint">
                 Skip tells the agent to continue without these answers — the turn is not cancelled.
@@ -361,6 +454,11 @@ function QuestionField({
       aria-describedby={error !== null ? errorId : undefined}
     >
       <legend className="question-legend">
+        {error !== null && (
+          <span id={errorId} className="question-error" role="alert">
+            {error}
+          </span>
+        )}
         {total > 1 && (
           <span className="question-progress" data-question-progress>
             {questionProgress(index, total)}
@@ -384,6 +482,7 @@ function QuestionField({
                 type={prompt.multiple ? 'checkbox' : 'radio'}
                 name={groupName}
                 value={optionIndex}
+                aria-keyshortcuts={String(optionIndex + 1)}
                 checked={checked}
                 disabled={busy}
                 onChange={(event) =>
@@ -396,6 +495,7 @@ function QuestionField({
                   <span className="question-option-desc">{option.description}</span>
                 )}
               </span>
+              {total > 1 && <kbd aria-hidden="true">{optionIndex + 1}</kbd>}
             </label>
           );
         })}
@@ -408,6 +508,7 @@ function QuestionField({
                 type={prompt.multiple ? 'checkbox' : 'radio'}
                 name={groupName}
                 value="other"
+                aria-keyshortcuts={String(prompt.options.length + 1)}
                 checked={draft.other}
                 disabled={busy}
                 onChange={(event) => onChange(toggleOther(draft, prompt, event.target.checked))}
@@ -427,19 +528,13 @@ function QuestionField({
               autoComplete="off"
               spellCheck={false}
               onFocus={() => {
-                if (!draft.other) onChange(toggleOther(draft, prompt, true));
+                if (!prompt.options.length && !draft.other) onChange(toggleOther(draft, prompt, true));
               }}
               onChange={(event) => onChange(setCustomText(draft, prompt, event.target.value))}
             />
           </>
         )}
       </div>
-
-      {error !== null && (
-        <p id={errorId} className="question-error" role="alert">
-          {error}
-        </p>
-      )}
     </fieldset>
   );
 }
@@ -453,10 +548,12 @@ function QuestionField({
 export function QuestionBanner({
   pending,
   busy,
+  recovering = false,
   onAnswer,
 }: {
   pending: PendingQuestion;
   busy: boolean;
+  recovering?: boolean;
   onAnswer: () => void;
 }) {
   return (
@@ -476,9 +573,9 @@ export function QuestionBanner({
         type="button"
         className="button button-primary question-banner-answer"
         onClick={onAnswer}
-        disabled={busy}
+        disabled={busy && !recovering}
       >
-        Answer
+        {recovering ? 'View status' : 'Answer'}
       </button>
     </div>
   );

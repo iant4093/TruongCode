@@ -10,7 +10,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { AtSign, FileText, ImagePlus, Mic, Paperclip, Terminal } from 'lucide-react';
-import { placePopover } from '../lib/popover';
+import { placeComposerMenu } from '../lib/composerPopover';
 import type { InputMedia } from '../contract';
 import { mediaHints } from '../lib/inputMedia';
 
@@ -99,17 +99,12 @@ export function PlusMenu({
         callbacks.current.onClose(false);
         return;
       }
-      const placement = placePopover(
-        anchor.getBoundingClientRect(),
-        { width: window.innerWidth, height: window.innerHeight },
-        { minWidth: 272, preferredWidth: 288, maxHeight: dictation ? 332 : 280, estimatedHeight: dictation ? 262 : 210 },
-      );
-      setPosition({
-        left: placement.left,
-        width: placement.width,
-        maxHeight: placement.maxHeight,
-        ...(placement.side === 'up' ? { bottom: placement.bottom } : { top: placement.top }),
-      });
+      setPosition(placeComposerMenu(anchor, {
+        minWidth: 272,
+        preferredWidth: 288,
+        maxHeight: dictation ? 332 : 280,
+        estimatedHeight: dictation ? 262 : 210,
+      }, 'body'));
     };
     place();
     window.addEventListener('resize', place);

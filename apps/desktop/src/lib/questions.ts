@@ -33,7 +33,7 @@ export interface QuestionDraft {
   custom: string;
 }
 
-/** App-level state of the pending-question queue. Drafts live in the dock. */
+/** App-level state of the pending-question queue. Drafts stay in memory. */
 export interface QuestionsState {
   /** Pending questions in arrival order; the dock shows the first. */
   pending: PendingQuestion[];
@@ -122,29 +122,71 @@ export function questionEnterAction(input: QuestionEnterInput): QuestionEnterAct
   return submitKey === 'enter' ? 'submit' : 'none';
 }
 
+/** Bound navigation to the current tab strip or answer group. Ignore
+ * shortcuts with modifiers, IME and typing targets in the dock handler. */
+export function questionNavigation(key: string, index: number, count: number, tabs: boolean): number | undefined {
+  if (count < 1 || index < 0 || index >= count) return undefined;
+  if (key === 'Home') return 0;
+  if (key === 'End') return count - 1;
+  if (key === 'ArrowLeft' || (!tabs && key === 'ArrowUp')) return Math.max(0, index - 1);
+  if (key === 'ArrowRight' || (!tabs && key === 'ArrowDown')) return Math.min(count - 1, index + 1);
+  if (!tabs && /^[1-9]$/.test(key) && Number(key) <= count) return Number(key) - 1;
+  return undefined;
+}
+
 /** True when `value` looks like a `PendingQuestion` Tauri payload. */
 export function isPendingQuestionPayload(value: unknown): value is PendingQuestion {
   if (typeof value !== 'object' || value === null) return false;
   const candidate = value as Record<string, unknown>;
   if (typeof candidate.id !== 'string' || candidate.id.length === 0) return false;
   if (typeof candidate.call_id !== 'string') return false;
-  if (typeof candidate.session_id !== 'string') return false;
-  if (typeof candidate.created_at !== 'number') return false;
-  if (!Array.isArray(candidate.questions) || candidate.questions.length === 0) return false;
+  if (typeof candidate.session_id !== 'string' || !candidate.session_id) return false;
+  if (!Number.isSafeInteger(candidate.created_at)) return false;
+  if (!Array.isArray(candidate.questions) || !candidate.questions.length || candidate.questions.length > 8) {
+    return false;
+  }
   return candidate.questions.every((item) => {
     if (typeof item !== 'object' || item === null) return false;
     const question = item as Record<string, unknown>;
     return (
       typeof question.question === 'string' &&
-      Array.isArray(question.options) &&
-      question.options.every(
-        (option) =>
-          typeof option === 'object' &&
-          option !== null &&
-          typeof (option as Record<string, unknown>).label === 'string',
-      )
+      (question.header === undefined || typeof question.header === 'string') &&
+      (question.multiple === undefined || typeof question.multiple === 'boolean') &&
+      (question.custom === undefined || typeof question.custom === 'boolean') &&
+      Array.isArray(question.options) && question.options.length <= 8 &&
+      question.options.every((option) => {
+        if (typeof option !== 'object' || option === null) return false;
+        const row = option as Record<string, unknown>;
+        return typeof row.label === 'string' && (row.description === undefined || typeof row.description === 'string');
+      })
     );
   });
+}
+
+/** Only the bounded question contract crosses from the event into a draft.
+ * Capture nested choices so a caller cannot retarget selected indices later. */
+function captureQuestion({ id, created_at, session_id, call_id, questions }: PendingQuestion): PendingQuestion {
+  const prompts = questions.map(({ header, question, multiple = false, custom = true, options }) => {
+    const choices = options.map(({ label, description }) => Object.freeze({ label, description }));
+    Object.freeze(choices);
+    return Object.freeze({ header, question, multiple, custom, options: choices });
+  });
+  Object.freeze(prompts);
+  return Object.freeze({ id, created_at, session_id, call_id, questions: prompts });
+}
+
+/** Tauri may reorder JSON keys. Compare exactly what the user is answering. */
+export function sameQuestionRequest(a: PendingQuestion, b: PendingQuestion): boolean {
+  return a === b || (a.id === b.id && a.session_id === b.session_id && a.call_id === b.call_id &&
+    a.created_at === b.created_at && a.questions.length === b.questions.length &&
+    a.questions.every((prompt, index) => {
+      const next = b.questions[index];
+      return prompt.question === next.question && prompt.header === next.header &&
+        (prompt.multiple ?? false) === (next.multiple ?? false) &&
+        (prompt.custom ?? true) === (next.custom ?? true) && prompt.options.length === next.options.length &&
+        prompt.options.every(({ label, description }, i) =>
+          label === next.options[i].label && description === next.options[i].description);
+    }));
 }
 
 /**
@@ -163,10 +205,8 @@ export function checkedQuestionQueue(
     if (!isPendingQuestionPayload(entry) || ids.has(entry.id)) return undefined;
     ids.add(entry.id);
     const current = known.find((item) => item.id === entry.id);
-    if (current && (entry.session_id !== current.session_id || entry.call_id !== current.call_id ||
-        entry.created_at !== current.created_at ||
-        JSON.stringify(entry.questions) !== JSON.stringify(current.questions))) return undefined;
-    pending.push(current ?? entry);
+    if (current && !sameQuestionRequest(current, entry)) return undefined;
+    pending.push(current ?? captureQuestion(entry));
   }
   return pending;
 }
@@ -199,7 +239,7 @@ export function upsertPendingQuestion(
   pending: PendingQuestion,
 ): QuestionsState {
   if (state.pending.some((entry) => entry.id === pending.id)) return state;
-  return { ...state, pending: [...state.pending, pending], error: null };
+  return { ...state, pending: [...state.pending, captureQuestion(pending)], error: null };
 }
 
 /**
@@ -226,8 +266,7 @@ export function applyQuestionResolved(
 /**
  * Reconcile the queue with the authoritative `pending_questions` response
  * (mount/reload recovery and stale-answer refresh). Server order wins; unknown
- * local entries are dropped. Drafts are owned by the dock keyed by question id,
- * so an unchanged pending question keeps the user's in-progress answers.
+ * local entries are dropped. Only a fully unchanged request keeps its draft.
  */
 export function reconcileQuestions(
   state: QuestionsState,
@@ -237,11 +276,7 @@ export function reconcileQuestions(
     pending.length === state.pending.length &&
     pending.every((entry, index) => {
       const current = state.pending[index];
-      return (
-        current !== undefined &&
-        current.id === entry.id &&
-        JSON.stringify(current.questions) === JSON.stringify(entry.questions)
-      );
+      return current !== undefined && sameQuestionRequest(current, entry);
     });
   if (same) return state;
   const ids = new Set(pending.map((entry) => entry.id));
@@ -331,7 +366,7 @@ function hasDisallowedControl(text: string): boolean {
   for (const character of text) {
     const code = character.codePointAt(0) ?? 0;
     if (code < 0x20 && code !== 0x09 && code !== 0x0a) return true;
-    if (code === 0x7f) return true;
+    if (code >= 0x7f && code <= 0x9f) return true;
   }
   return false;
 }
@@ -345,7 +380,10 @@ export function validateQuestionDraft(prompt: QuestionPrompt, draft: QuestionDra
   const hasOption = selected.length > 0;
   const otherActive = prompt.custom && draft.other;
   const customText = otherActive ? draft.custom.trim() : '';
-  if (customText.length > QUESTION_CUSTOM_MAX_CHARS) {
+  // Rust uses chars().count(), so astral characters count once.
+  if (customText.length > QUESTION_CUSTOM_MAX_CHARS &&
+      (customText.length > 2 * QUESTION_CUSTOM_MAX_CHARS ||
+       Array.from(customText).length > QUESTION_CUSTOM_MAX_CHARS)) {
     return `Your answer must be at most ${QUESTION_CUSTOM_MAX_CHARS} characters.`;
   }
   if (hasDisallowedControl(customText)) {

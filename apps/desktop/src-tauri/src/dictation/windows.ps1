@@ -9,7 +9,8 @@ try {
     $recognizers = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
     if ($ProbeOnly) {
         [Console]::WriteLine('probe')
-        return
+        [Console]::Out.Flush()
+        exit 0
     }
     if ($recognizers.Count -eq 0) { throw 'Missing language' }
     $engine = [System.Speech.Recognition.SpeechRecognitionEngine]::new()
@@ -40,6 +41,8 @@ try {
     [Console]::WriteLine('text:' + $text)
 } catch {
     [Console]::WriteLine($failure)
+    [Console]::Out.Flush()
+    if ($ProbeOnly) { exit 0 }
 } finally {
     if ($null -ne $engine) { $engine.Dispose() }
 }

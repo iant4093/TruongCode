@@ -483,6 +483,7 @@ import {
   retainedClosedTabs, saveClosedTabs, type ClosedLookup, type ClosedTab,
 } from './lib/closedTabHistory';
 import { PendingReply, type ReplyProgress } from './lib/pendingReply';
+import { ownsQuestionForm, QuestionDrafts, type QuestionForm } from './lib/questionDrafts';
 import {
   applyQuestionResolved,
   checkedQuestionQueue,
@@ -491,6 +492,7 @@ import {
   isPendingQuestionPayload,
   isQuestionResolvedPayload,
   reconcileQuestions,
+  sameQuestionRequest,
   upsertPendingQuestion,
   type QuestionsState,
 } from './lib/questions';
@@ -1759,6 +1761,7 @@ export function App() {
   const [permissionProgress, setPermissionProgress] = useState<ReplyProgress<PermissionRequest> | null>(null);
   const [questionProgress, setQuestionProgress] = useState<ReplyProgress<PendingQuestion> | null>(null);
   const [permissionReplies] = useState(() => new PendingReply<PermissionRequest>(15_000, setPermissionProgress));
+  const [questionDrafts] = useState(() => new QuestionDrafts());
   const [questionReplies] = useState(() => new PendingReply<PendingQuestion>(30_000, setQuestionProgress));
   const automaticReplies = useRef(new Map<string, {
     root: string; sessionId: string; sender: PendingReply<PermissionRequest>;
@@ -1773,9 +1776,10 @@ export function App() {
     lastAllowed.current = null;
     permissionReplies.clear();
     questionReplies.clear();
+    questionDrafts.clear();
     for (const reply of automaticReplies.current.values()) reply.sender.clear();
     automaticReplies.current.clear();
-  }, [permissionReplies, questionReplies]);
+  }, [permissionReplies, questionReplies, questionDrafts]);
   const pinRevision = useRef(0);
   const homeReadRevision = useRef(0);
   const [sectionHistory] = useState(() => new TabSectionHistory());
@@ -2108,6 +2112,12 @@ export function App() {
           automaticReplies.current.get(item.id)?.sender.clear();
         }
       }
+    }
+    if (next.phase !== 'ready' || next.setupReconfigure) {
+      questionDrafts.clear();
+    } else if (previous.questions.pending.length || next.questions.pending.length) {
+      questionDrafts.sync(next.questions.pending, (id) => permissionScope(next.board, id),
+        next.board, next.view === 'workbench');
     }
     if (previous.questions.pending !== next.questions.pending) {
       for (const item of previous.questions.pending) {
@@ -5551,6 +5561,27 @@ export function App() {
   }
 
   // --- T43: structured questions ------------------------------------------
+  // A UUID cannot change its contents or owner. Never merge a conflicting
+  // delivery, transfer answers, or treat such a snapshot as proof of absence.
+  function discardConflictingDrafts(items: unknown[], known: readonly PendingQuestion[]) {
+    let discarded = false;
+    for (const item of items) {
+      if (!isPendingQuestionPayload(item)) continue;
+      const current = known.find((candidate) => candidate.id === item.id);
+      if (current && questionDrafts.get(current) && !sameQuestionRequest(current, item)) {
+        questionDrafts.discard(current);
+        discarded = true;
+      }
+    }
+    if (discarded) update((s) => ({ ...s }));
+  }
+
+  function verifyQuestionQueue(items: unknown, known: readonly PendingQuestion[]) {
+    const queue = checkedQuestionQueue(items, known);
+    if (!queue && Array.isArray(items)) discardConflictingDrafts(items, known);
+    return queue;
+  }
+
   /** A bootstrap snapshot may arrive after a live ask, reply or cancellation. */
   async function refreshPendingQuestions() {
     const ticket = ++questionLoad.current;
@@ -5559,7 +5590,7 @@ export function App() {
       const result = await pendingQuestions();
       if (ticket !== questionLoad.current || ref.current.phase !== 'ready') return;
       const current = ref.current.questions;
-      const queue = checkedQuestionQueue(result, current.pending);
+      const queue = verifyQuestionQueue(result, current.pending);
       if (!queue) return;
       const pending = queue.filter((item) => !questionReplies.retired(item.id));
       // Concurrent activity owns the dock. An older read can fill in a missed
@@ -5586,6 +5617,10 @@ export function App() {
     // reload) must not chime or notify a second time — only a newly queued
     // question does.
     const isNewArrival = isNewQuestionArrival(ref.current.questions, payload.id);
+    if (!isNewArrival) {
+      discardConflictingDrafts([payload], ref.current.questions.pending);
+      return;
+    }
     const cur = ref.current;
     const closeWorkspace = cur.workspaceOpen && !cur.workspaceBusy;
     paletteReturnFocusRef.current = null;
@@ -5609,12 +5644,10 @@ export function App() {
       moveError: s.moving ? s.moveError : null,
       view: 'workbench',
     }));
-    if (isNewArrival) {
-      // Focused: in-app chime only. Away: the same chime plus a short OS
-      // notification (never the question text — see formatNotification).
-      maybePlaySound('questions', payload.session_id);
-      maybeNotifyDesktop('questions', {}, payload.session_id);
-    }
+    // Focused: in-app chime only. Away: the same chime plus a short OS
+    // notification (never the question text — see formatNotification).
+    maybePlaySound('questions', payload.session_id);
+    maybeNotifyDesktop('questions', {}, payload.session_id);
   }
 
   /** `question-resolved` event: clear the dock for that id (answered, skipped
@@ -5628,18 +5661,30 @@ export function App() {
     });
   }
 
-  /** The component submits for the exact form it rendered, never the next head. */
-  async function handleQuestionReply(pending: PendingQuestion, answers?: QuestionAnswerInput[]) {
+  function currentQuestionForm(pending: PendingQuestion, form: QuestionForm) {
     const cur = ref.current;
-    if (cur.phase !== 'ready' || cur.questions.pending[0] !== pending ||
-        cur.questions.busyId !== null || currentPermission(cur.board.permissions) !== null) return;
+    return cur.phase === 'ready' && cur.view === 'workbench' && !cur.setupReconfigure &&
+      cur.questions.pending[0] === pending && questionDrafts.get(pending) === form &&
+      cur.questions.busyId === null && currentPermission(cur.board.permissions) === null &&
+      !cur.secretEditor && !cur.secretRequests.pending.length;
+  }
+
+  /** The component submits for the exact form it rendered, never the next head. */
+  async function handleQuestionReply(pending: PendingQuestion, form: QuestionForm, answers?: QuestionAnswerInput[]) {
+    if (!currentQuestionForm(pending, form)) return;
+    // Hidden running chat caches can change between React commits.
+    const { board } = ref.current;
+    if (!ownsQuestionForm(form, permissionScope(board, pending.session_id), board)) {
+      update((s) => ({ ...s }));
+      return;
+    }
     const { id } = pending;
     update((s) => ({ ...s, questions: { ...s.questions, busyId: id, error: null } }));
     const result = await questionReplies.submit(pending, async () => {
       const receipt = answers ? await answerQuestion(id, answers) : await skipQuestion(id);
       return isQuestionResolvedPayload(receipt) && receipt.id === id &&
         receipt.status === (answers ? 'answered' : 'skipped');
-    }, async () => checkedQuestionQueue(await pendingQuestions(), [pending])?.includes(pending));
+    }, async () => verifyQuestionQueue(await pendingQuestions(), [pending])?.includes(pending));
     if (result === 'discarded' || ref.current.questions.pending[0] !== pending) return;
     update((s) => ({
       ...s,
@@ -15276,6 +15321,7 @@ export function App() {
   // T43: the dock shows the oldest pending question; later ones surface as
   // soon as it is answered/skipped (the backend keeps them in arrival order).
   const activeQuestion = state.questions.pending[0] ?? null;
+  const questionForm = activeQuestion && questionDrafts.get(activeQuestion);
   // T111: the modal shows the oldest pending secret request; later ones
   // surface as soon as it is saved/skipped (host FIFO order, T70 by id).
   const activeSecretRequest = state.secretRequests.pending[0] ?? null;
@@ -17040,9 +17086,14 @@ export function App() {
             onRestore={() => recoverUnassignedDraft(board.workspacePath, state.composerOwner, unassigned)}
           />
         )}
-        {activeQuestion !== null && (
+        {activeQuestion && questionForm && (
           <QuestionDock
-            key={activeQuestion.id}
+            key={questionForm.key}
+            saved={questionForm.page}
+            obscured={!!permissionRequest || !!activeSecretRequest || !!state.secretEditor}
+            onDraft={(page) => {
+              if (currentQuestionForm(activeQuestion, questionForm)) questionForm.page = page;
+            }}
             pending={activeQuestion}
             pendingCount={state.questions.pending.length}
             busy={state.questions.busyId === activeQuestion.id}
@@ -17050,9 +17101,11 @@ export function App() {
             submitKey={state.preferences.questionSubmitKey}
             isMac={IS_MAC_PLATFORM}
             progress={questionProgress?.request === activeQuestion ? questionProgress : undefined}
-            onSubmit={(answers) => void handleQuestionReply(activeQuestion, answers)}
-            onSkip={() => void handleQuestionReply(activeQuestion)}
-            onClearError={() => clearQuestionError(activeQuestion)}
+            onSubmit={(answers) => void handleQuestionReply(activeQuestion, questionForm, answers)}
+            onSkip={() => void handleQuestionReply(activeQuestion, questionForm)}
+            onClearError={() => {
+              if (currentQuestionForm(activeQuestion, questionForm)) clearQuestionError(activeQuestion);
+            }}
           />
         )}
         {workerParent !== null ? (
@@ -17797,8 +17850,9 @@ export function App() {
           <QuestionBanner
             pending={activeQuestion}
             busy={state.questions.busyId === activeQuestion.id}
+            recovering={questionProgress?.request === activeQuestion && questionProgress.phase !== 'sending'}
             onAnswer={() =>
-              update((s) => ({
+              update((s) => s.questions.pending[0] !== activeQuestion ? s : ({
                 ...s,
                 view: 'workbench',
                 paletteOpen: false,

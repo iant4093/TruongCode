@@ -1,0 +1,383 @@
+//! Running tabs in the same full-screen terminal. Only primary prompt turns
+//! can leave the foreground. Keep their runner, cancellation token and exact
+//! broker queues together. Inactive transcripts are released on completion.
+use super::{
+    local_commands::VariantDefaults, AgentMode, Background, Effect, Host, NoticeKind,
+    SessionRecord, Uuid,
+};
+use crate::tui::tabs::Activity;
+use std::{mem, sync::Arc};
+
+pub(super) const BLOCKED: &str =
+    "Finish running tabs before changing projects, models or saved chats.";
+const INVALID: &str = "The chat or project changed. No tabs were switched.";
+const UNSAFE: &str = "Finish the current action or answer its prompt before changing tabs.";
+const LIMIT: usize = 4;
+
+impl Host {
+    /// A peer shares the project services and snapshot manager. Don't replace
+    /// either service, or edit a hidden chat's saved identity, while it runs.
+    pub(super) fn handle_live_navigation(&mut self, effect: &Effect) -> bool {
+        let in_use = !self.live_tabs.is_empty();
+        let result = match *effect {
+            Effect::NewSession if self.active_job.is_some() => self.change_live_tab(None),
+            Effect::LoadSession(id)
+                if self.active_job.is_some() || self.live_tabs.contains_key(&id) =>
+            {
+                self.runtime
+                    .repository
+                    .get_session(id)
+                    .ok()
+                    .flatten()
+                    .ok_or(INVALID)
+                    .and_then(|row| self.change_live_tab(Some(&row)))
+            }
+            Effect::DeleteSession { id }
+            | Effect::SetSessionArchived { id, .. }
+            | Effect::RenameSession { id, .. }
+                if in_use && (id == self.session_id || self.live_tabs.contains_key(&id)) =>
+            {
+                Err(BLOCKED)
+            }
+            Effect::Workspace { .. }
+            | Effect::ChangeDirectory { .. }
+            | Effect::Undo
+            | Effect::Redo
+            | Effect::ConnectModel(_)
+            | Effect::SaveCredentials(_)
+            | Effect::ToggleMcp(_)
+            | Effect::SwitchModel(_)
+            | Effect::CycleModel { .. }
+            | Effect::CycleFavorite { .. }
+            | Effect::SetAgent(_)
+                if in_use =>
+            {
+                Err(BLOCKED)
+            }
+            _ => return false,
+        };
+        if let Err(message) = result {
+            self.state.push_notice(NoticeKind::Warning, message);
+        }
+        true
+    }
+
+    pub(super) fn check_tab_origin(&self, id: Uuid) -> Result<(), &'static str> {
+        if self.session_id != id
+            || self.state.session_id != Some(id)
+            || !self.state.overlay.is_none()
+            || !self.state.tab_switch_ready()
+            || self.terminal_action.is_some()
+            || self.active_preview.is_some()
+            || self.active_clipboard.is_some()
+            || self.active_excerpt.is_some()
+            || self.job_review.is_some()
+            || self.worker_review.is_some()
+            || self.subtask.is_some()
+            || self.quitting
+        {
+            return Err(UNSAFE);
+        }
+        match (self.active_job, &self.turn_runner) {
+            (None, None) if self.state.tab_idle() => {
+                if self.state.worker_parent.is_none() {
+                    self.check_workspace_owner(id).map_err(|_| INVALID)?;
+                } else if !self.workspace_identity_matches() {
+                    return Err(INVALID);
+                }
+            }
+            (Some(job), Some(runner))
+                if self.state.live_tab_job == Some(job)
+                    && self.state.busy
+                    && !runner.is_cancelled()
+                    && self.options.mini_replay.is_none()
+                    && !self.options.mini_scrollback
+                    && runner.config().session_id == id
+                    && runner.mode() == self.state.mode
+                    && runner.config().model == self.runtime.model
+                    && Arc::ptr_eq(
+                        &runner.config().permission_requester,
+                        &self.runtime.permission_requester,
+                    )
+                    && self.prompt_owner(id).is_some_and(|row| {
+                        self.tab_owner_matches(&row)
+                            && self.state.tabs.find(id).is_some_and(|tab| tab.owns(&row))
+                    }) => {}
+            _ => return Err(UNSAFE),
+        }
+        Ok(())
+    }
+
+    fn primary_tab_target(&self, row: &SessionRecord) -> bool {
+        row.parent_id.is_none()
+            && row.workspace_path == self.runtime.workspace_key
+            && matches!(row.mode, AgentMode::Build | AgentMode::Plan)
+            && row.model_id == self.runtime.model.id
+            && matches!(self.runtime.repository.get_session_agent(row.id), Ok(None))
+    }
+
+    pub(super) fn idle_tab_target(&self, row: &SessionRecord) -> bool {
+        !self.live_tabs.contains_key(&row.id) && self.primary_tab_target(row)
+    }
+
+    fn tab_owner_matches(&self, row: &SessionRecord) -> bool {
+        self.session_id == row.id
+            && self.state.session_id == Some(row.id)
+            && self.state.worker_parent.is_none()
+            && self.active_agent.is_none()
+            && self.state.active_agent.is_none()
+            && self.runner.config().session_id == row.id
+            && self.runner.config().workspace_root == self.runtime.workspace_root
+            && self.state.mode == row.mode
+            && self.runner.mode() == row.mode
+            && self.state.model_id == row.model_id
+            && self.primary_tab_target(row)
+            && self.workspace_identity_matches()
+    }
+
+    fn new_tab_host(&self, target: Option<&SessionRecord>) -> Result<Box<Self>, &'static str> {
+        if self.live_tabs.len() >= LIMIT - 1 {
+            return Err(
+                "Four chats are open for live work. Return to one or wait for it to finish.",
+            );
+        }
+        let mode = target.map_or(self.state.mode, |row| row.mode);
+        let mut runtime = self.runtime.for_terminal_tab(mode).map_err(|_| INVALID)?;
+        // A temporary override (including Persistent) belongs to the current
+        // chat. Match restore_variant on normal idle navigation.
+        match self.variant_base {
+            Some(VariantDefaults::Temporary {
+                runtime: effort,
+                config,
+                explicit,
+            }) => {
+                runtime.reasoning_effort = effort;
+                runtime.loaded.config.reasoning_effort = config;
+                runtime.explicit_variant = explicit;
+            }
+            Some(VariantDefaults::Saved { explicit }) => runtime.explicit_variant = explicit,
+            None => {}
+        }
+        let host = Host::open(runtime, self.options.clone(), target.cloned(), None)
+            .map_err(|_| "Could not open a second chat. The original turn is still running.")?;
+        Ok(Box::new(host))
+    }
+
+    pub(super) fn change_live_tab(
+        &mut self,
+        target: Option<&SessionRecord>,
+    ) -> Result<(), &'static str> {
+        let previous = self.session_id;
+        self.check_tab_origin(previous)?;
+        let parking = self.active_job.is_some();
+        if self.state.worker_parent.is_some()
+            || self.active_agent.is_some()
+            || self.state.active_agent.is_some()
+            || self.options.mini_replay.is_some()
+            || self.options.mini_scrollback
+        {
+            return Err(UNSAFE);
+        }
+        let repo = self.runtime.repository.clone();
+        if let Some(row) = target {
+            if row.id == previous {
+                return Ok(());
+            }
+            if !self.primary_tab_target(row)
+                || self
+                    .state
+                    .tabs
+                    .find(row.id)
+                    .is_some_and(|tab| !tab.owns(row))
+            {
+                return Err(BLOCKED);
+            }
+        }
+        let resumed = target.is_some_and(|row| self.live_tabs.contains_key(&row.id));
+        let (mut next, row) = if let Some(row) = target.filter(|_| resumed) {
+            let peer = self.live_tabs.get(&row.id).ok_or(INVALID)?;
+            // Reject replaced rows before detaching the existing broker. The
+            // selected chat can be awaiting a decision, so do not use its
+            // outgoing-tab prompt guard for this incoming check.
+            if !peer.tab_owner_matches(row)
+                || peer.active_job.is_none()
+                || peer.active_job != peer.state.live_tab_job
+                || !peer.live_tabs.is_empty()
+                || !self.state.tabs.find(row.id).is_some_and(|t| t.owns(row))
+                || !matches!(repo.get_session(row.id), Ok(Some(ref current)) if current == row)
+            {
+                return Err(INVALID);
+            }
+            (self.live_tabs.remove(&row.id).ok_or(INVALID)?, row.clone())
+        } else {
+            if !parking {
+                return Err(INVALID);
+            }
+            let next = self.new_tab_host(target)?;
+            let row = repo
+                .get_session(next.session_id)
+                .ok()
+                .flatten()
+                .ok_or(INVALID)?;
+            if target.is_some_and(|saved| *saved != row)
+                || !next.tab_owner_matches(&row)
+                || !self.workspace_identity_matches()
+            {
+                return Err(INVALID);
+            }
+            (next, row)
+        };
+
+        // All identity checks precede the exchange. Do not run a fallible
+        // operation after taking ownership of a hidden turn.
+        self.remember_tab_update();
+        self.file_index.cancel();
+        self.state.file_menu.reset();
+        self.state.leave_tab();
+        self.state
+            .followups
+            .transfer_paused(parking.then_some(previous), &mut next.state.followups);
+        self.state.exchange_tab_ui(&mut next.state);
+        mem::swap(&mut self.workspaces, &mut next.workspaces);
+        mem::swap(&mut self.live_tabs, &mut next.live_tabs);
+        mem::swap(self, &mut next);
+        self.state.tabs.running.remove(&row.id);
+        self.state.enter_tab(&row);
+        self.state.reset_interrupt();
+        self.state.leader_at = None;
+        self.state.suppress_repeat = true;
+        self.state.scrollbar_input = None;
+        if parking {
+            self.state.tabs.running.insert(previous, next.activity());
+            self.live_tabs.insert(previous, next);
+        }
+        Ok(())
+    }
+
+    fn activity(&self) -> Activity {
+        Activity {
+            waiting: self.state.pending_permission.is_some()
+                || self.state.pending_secret.is_some()
+                || self.state.pending_question.is_some(),
+            queued: self.state.queued().map_or(0, |prompts| prompts.len()),
+        }
+    }
+
+    /// A hidden host never responds to commands or starts an automatic
+    /// background shell resume. The foreground receives those notices too.
+    async fn poll_hidden_turn(&mut self) {
+        // Leave time for keyboard and other hosts even under a sustained stream.
+        // Always process SessionCreated before a child's question or secret.
+        for _ in 0..512 {
+            use tokio::sync::broadcast::error::TryRecvError;
+            match self.events.try_recv() {
+                Ok(event) => self.handle_agent_event(event),
+                Err(TryRecvError::Lagged(count)) => self.missed_events(count),
+                Err(TryRecvError::Closed | TryRecvError::Empty) => break,
+            }
+        }
+        if !self.events.is_empty() {
+            return;
+        }
+        while let Ok(event) = self.question_rx.try_recv() {
+            self.handle_question_event(event);
+        }
+        while let Ok(event) = self.secret_rx.try_recv() {
+            self.handle_secret_event(event);
+        }
+        while let Ok(message) = self.bg_rx.try_recv() {
+            if matches!(message, Background::Turn { .. }) {
+                self.handle_background(message).await;
+            }
+        }
+    }
+
+    pub(super) async fn poll_live_tabs(&mut self) -> bool {
+        let mut dirty = false;
+        let validate = self
+            .live_checked
+            .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(1));
+        if validate {
+            self.live_checked = Some(std::time::Instant::now());
+        }
+        for id in self.live_tabs.keys().copied().collect::<Vec<_>>() {
+            let Some(peer) = self.live_tabs.get_mut(&id) else {
+                continue;
+            };
+            if validate {
+                let valid = peer
+                    .runtime
+                    .repository
+                    .get_session(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| {
+                        peer.tab_owner_matches(&row)
+                            && self.state.tabs.find(id).is_some_and(|tab| tab.owns(&row))
+                    });
+                if !valid {
+                    peer.cancel_active_work();
+                    self.live_tabs.remove(&id);
+                    self.state.tabs.running.remove(&id);
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        "Stopped a hidden turn because its project or chat changed.",
+                    );
+                    dirty = true;
+                    continue;
+                }
+            }
+            peer.poll_hidden_turn().await;
+            let activity = peer.activity();
+            let done = peer.active_job.is_none();
+            let old = self.state.tabs.running.get(&id);
+            let needs_input = activity.waiting && !old.is_some_and(|old| old.waiting);
+            if !done && old == Some(&activity) {
+                continue;
+            }
+            let failed = done && peer.state.last_exit_code != 0;
+            if done {
+                peer.state
+                    .followups
+                    .transfer_paused(None, &mut self.state.followups);
+                self.state.tabs.running.remove(&id);
+                self.live_tabs.remove(&id);
+            } else {
+                self.state.tabs.running.insert(id, activity);
+            }
+            if done || needs_input {
+                self.state.tabs.mark_unread(id);
+                if let Some(position) = self.state.tabs.open.iter().position(|tab| tab.id == id) {
+                    let number = position + 1;
+                    let action = if number <= 10 {
+                        format!("Ctrl+X {}", number % 10)
+                    } else {
+                        "Ctrl+X T".into()
+                    };
+                    let message = if failed {
+                        "stopped"
+                    } else if done {
+                        "finished"
+                    } else {
+                        "needs input"
+                    };
+                    self.state.push_notice(
+                        NoticeKind::Info,
+                        format!("Tab {number} {message} · {action} to open"),
+                    );
+                }
+            }
+            dirty = true;
+        }
+        dirty
+    }
+
+    pub(super) fn cancel_live_tabs(&mut self) {
+        for peer in self.live_tabs.values_mut() {
+            peer.quitting = true;
+            peer.cancel_active_work();
+        }
+        self.live_tabs.clear();
+        self.state.tabs.running.clear();
+    }
+}

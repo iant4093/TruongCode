@@ -10,6 +10,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { domOverlayOpen } from '../lib/browser';
 import { Composer } from '../components/Composer';
 import type { AgentOption, ComposerSkill, HomeSession } from '../contract';
 import { buildDesktopCommands } from '../lib/composer';
@@ -84,6 +85,8 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
     agent?: string;
     onAgent?: (agentId: string) => void;
     busy?: boolean;
+    onBackgroundShells?: () => void;
+    onCancel?: () => void;
     locked?: boolean;
     mode?: 'build' | 'plan' | 'explore';
     agentPending?: boolean;
@@ -156,7 +159,8 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
       onQueue,
       onSteer,
       queuedCount: 0,
-      onCancel: noop,
+      onBackgroundShells: options.onBackgroundShells,
+      onCancel: options.onCancel ?? noop,
       attachments: [],
       onAttachmentsChange: noop,
       quotes: [],
@@ -329,6 +333,70 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
     });
     await flush();
     expect(menu()).toBeNull();
+  });
+
+  it('keeps a long agent list below window controls and hides the native page only while the menu is open', async () => {
+    const name = 'workspace-implementation-review';
+    container.className = 'workspace panel-shell';
+    vi.spyOn(container, 'getBoundingClientRect').mockReturnValue(new DOMRect(200, 48, 280, 312));
+    const { onAgent } = render({
+      agents: [{ ...AGENTS[0], name, description: 'Long description '.repeat(12) }, ...AGENTS], agent: name,
+    });
+    const button = trigger()!;
+    button.style.setProperty('--ui-zoom', '1.2');
+    let rect = new DOMRect(352, 260, 32, 34);
+    vi.spyOn(button, 'getBoundingClientRect').mockImplementation(() => rect);
+    vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(480);
+    vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(360);
+    expect(button.getAttribute('aria-label')).toBe('Agent: ' + name);
+    expect(domOverlayOpen(document)).toBe(false);
+    act(() => button.click());
+    await flush();
+    expect(domOverlayOpen(document)).toBe(true);
+    const style = menu()!.style;
+    const pixels = (value: string) => Number.parseFloat(value) * 1.2;
+    expect(pixels(style.left) + pixels(style.width)).toBeLessThan(480);
+    expect(360 - pixels(style.bottom) - pixels(style.maxHeight)).toBeGreaterThan(48);
+    expect(pixels(style.maxHeight)).toBeGreaterThan(140);
+    expect(document.activeElement).toBe(options()[1]);
+    rect = new DOMRect(16, 66, 32, 34);
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(style.bottom).toBe('');
+    expect(pixels(style.top)).toBeGreaterThan(100);
+    expect(pixels(style.top) + pixels(style.maxHeight)).toBeLessThan(360);
+    act(() => { menu()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    await flush();
+    expect(domOverlayOpen(document)).toBe(false);
+    expect(document.activeElement).toBe(button);
+    expect(onAgent).not.toHaveBeenCalled();
+  });
+
+  it.each(['steer', 'queue'] as const)('labels compact running controls and keeps %s separate from background and Stop', (behavior) => {
+    const onBackgroundShells = vi.fn();
+    const onCancel = vi.fn();
+    const { onSend, onQueue, onSteer } = render({
+      value: 'Follow up', agents: AGENTS, busy: true, followUpBehavior: behavior,
+      onBackgroundShells, onCancel,
+    });
+    const controls = [...container.querySelectorAll<HTMLButtonElement>('.composer-actions button')];
+    expect(controls.map(button => button.getAttribute('aria-label'))).toEqual([
+      'Move commands to background', behavior === 'steer' ? 'Steer the running turn' : 'Queue follow-up', 'Stop',
+    ]);
+    expect(controls.every(button => button.type === 'button' && !button.disabled)).toBe(true);
+    expect(controls[1].getAttribute('aria-keyshortcuts')).toContain('Enter');
+    expect(container.querySelector('.composer-model-trigger')?.getAttribute('aria-label')).toContain('Model:');
+    expect(container.querySelector('.composer-access-trigger')?.getAttribute('aria-label')).toBe('Access mode: Ask');
+    act(() => controls[0].click());
+    expect(onBackgroundShells).toHaveBeenCalledTimes(1);
+    expect(onQueue).not.toHaveBeenCalled();
+    expect(onSteer).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+    act(() => controls[1].click());
+    expect(behavior === 'steer' ? onSteer : onQueue).toHaveBeenCalledTimes(1);
+    expect(behavior === 'steer' ? onQueue : onSteer).not.toHaveBeenCalled();
+    act(() => controls[2].click());
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onSend).not.toHaveBeenCalled();
   });
 
   it('disables the picker while busy, locked, pending or in a read-only Explore session', () => {

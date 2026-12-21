@@ -614,3 +614,158 @@ describe('QuestionDock — T69 submit-key preference', () => {
     expect(harness.onSubmit).not.toHaveBeenCalled();
   });
 });
+
+describe('Question navigation and review', () => {
+  const tabs = (container: HTMLElement) => Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+  const visible = (container: HTMLElement) => container.querySelectorAll('[role="tabpanel"]:not([hidden])');
+  const active = (container: HTMLElement) => container.querySelector<HTMLButtonElement>('[aria-selected="true"]')!;
+
+  it('uses one visible question at a time, retains choices and shows the exact combined answers before sending', () => {
+    const { container, onSubmit, onSkip } = renderDock();
+    expect(visible(container)).toHaveLength(1);
+    expect(active(container).getAttribute('aria-controls')).toBe(visible(container)[0].id);
+    expect(container.querySelector('.question-count')?.textContent).toBe('0 of 2 answered');
+    expect(container.querySelector('.question-submit')).toBeNull();
+    click(button(container, 'Next'));
+    expect(errors(container)).toEqual(['Select an option or type your own answer.']);
+    click(optionInput(container, 'React'));
+    click(button(container, 'Next'));
+    expect(document.activeElement).toBe(optionInput(container, 'Auth'));
+    expect(active(container)).toBe(tabs(container)[1]);
+    expect(tabs(container)[0].getAttribute('aria-label')).toContain('Answered');
+    click(optionInput(container, 'Auth'));
+    click(optionInput(container, 'Search'));
+    typeInto(customInput(container, 'Which features'), '  <img src=x>  ');
+    click(container.querySelector<HTMLButtonElement>('.question-next')!);
+    expect(visible(container)).toHaveLength(1);
+    expect(visible(container)[0].getAttribute('aria-labelledby')).toBe(active(container).id);
+    expect(active(container)).toBe(tabs(container)[2]);
+    expect(document.activeElement).toBe(visible(container)[0]);
+    expect(container.querySelector('.question-count')?.textContent).toBe('2 of 2 answered');
+    const reviewed = () => Array.from(container.querySelectorAll('.question-review-value'), (item) => item.textContent);
+    expect(reviewed()).toEqual(['React', 'Auth', 'Search', '<img src=x>']);
+    expect(container.querySelector('img')).toBeNull();
+    click(container.querySelector<HTMLButtonElement>('.question-edit')!);
+    expect(document.activeElement).toBe(optionInput(container, 'React'));
+    click(optionInput(container, 'Svelte'));
+    click(tabs(container)[2]);
+    expect(reviewed()).toEqual(['Svelte', 'Auth', 'Search', '<img src=x>']);
+    expect(onSubmit).not.toHaveBeenCalled();
+    click(button(container, 'Submit'));
+    expect(onSubmit).toHaveBeenCalledWith([
+      { selected: [1], custom: null }, { selected: [0, 2], custom: '<img src=x>' },
+    ]);
+    expect(onSkip).not.toHaveBeenCalled();
+  });
+
+  it('bounds roving focus, jumps to the first invalid answer, and never activates a hidden tab on repeats', () => {
+    const { container, onSubmit } = renderDock();
+    const strip = tabs(container);
+    expect(strip.map((item) => item.tabIndex)).toEqual([0, -1, -1]);
+    click(strip[0]);
+    pressKey(strip[0], 'ArrowLeft');
+    expect(document.activeElement).toBe(strip[0]);
+    pressKey(strip[0], 'ArrowRight');
+    expect(document.activeElement).toBe(strip[1]);
+    expect(strip.map((item) => item.tabIndex)).toEqual([-1, 0, -1]);
+    expect(pressKey(strip[1], 'ArrowRight', { altKey: true }).defaultPrevented).toBe(false);
+    act(() => { strip[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, repeat: true })); });
+    expect(document.activeElement).toBe(strip[1]);
+    pressKey(strip[1], 'End');
+    pressKey(strip[2], 'ArrowRight');
+    expect(document.activeElement).toBe(strip[2]);
+    expect(container.querySelectorAll('.question-review-missing')).toHaveLength(2);
+    pressKey(strip[2], 'Home');
+    expect(document.activeElement).toBe(strip[0]);
+    click(optionInput(container, 'Svelte'));
+    click(strip[2]);
+    click(button(container, 'Submit'));
+    expect(document.activeElement).toBe(optionInput(container, 'Auth'));
+    expect(active(container)).toBe(strip[1]);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it('ignores arrival keystrokes, digits in custom text, composition, modifiers and held keys', () => {
+    const now = vi.spyOn(performance, 'now').mockReturnValue(100);
+    const { container, onSubmit } = renderDock();
+    const first = optionInput(container, 'React');
+    pressKey(first, '1');
+    pressKey(first, 'Enter');
+    expect(first.checked).toBe(false);
+    expect(errors(container)).toEqual([]);
+    now.mockReturnValue(900);
+    pressKey(first, '2');
+    const second = optionInput(container, 'Svelte');
+    expect(second.checked).toBe(true);
+    expect(document.activeElement).toBe(second);
+    for (const modifiers of [{ altKey: true }, { shiftKey: true }, { metaKey: true }, { ctrlKey: true }]) {
+      expect(pressKey(second, '1', modifiers).defaultPrevented).toBe(false);
+    }
+    for (const detail of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+      for (const key of ['1', 'Enter']) {
+        act(() => { second.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ...detail })); });
+      }
+    }
+    expect(second.checked).toBe(true);
+    expect(active(container)).toBe(tabs(container)[0]);
+    pressKey(second, 'Enter');
+    const search = optionInput(container, 'Search');
+    pressKey(optionInput(container, 'Auth'), '3');
+    expect(search.checked).toBe(true);
+    pressKey(search, 'ArrowUp');
+    expect(document.activeElement).toBe(optionInput(container, 'Billing'));
+    expect(optionInput(container, 'Billing').checked).toBe(false);
+    const text = customInput(container, 'Which features');
+    act(() => text.focus());
+    typeInto(text, '21');
+    for (const key of ['1', '2', 'ArrowRight', 'Home', 'End']) {
+      expect(pressKey(text, key).defaultPrevented).toBe(false);
+    }
+    expect(optionInput(container, 'Auth').checked).toBe(false);
+    expect(text.value).toBe('21');
+    pressKey(text, 'Enter');
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(active(container)).toBe(tabs(container)[2]);
+    pressKey(visible(container)[0] as HTMLElement, 'Enter');
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the Mod+Enter preference through selection, review and explicit send', () => {
+    const { container, onSubmit } = renderDock({ submitKey: 'modEnter' });
+    const first = optionInput(container, 'React');
+    pressKey(first, 'Enter');
+    expect(first.checked).toBe(true);
+    pressKey(first, 'Enter', { metaKey: true });
+    expect(active(container)).toBe(tabs(container)[1]);
+    const text = customInput(container, 'Which features');
+    typeInto(text, 'Line one\nLine two');
+    expect(pressKey(text, 'Enter').defaultPrevented).toBe(false);
+    pressKey(text, 'Enter', { ctrlKey: true });
+    expect(active(container)).toBe(tabs(container)[2]);
+    expect(onSubmit).not.toHaveBeenCalled();
+    pressKey(visible(container)[0] as HTMLElement, 'Enter', { ctrlKey: true });
+    expect(onSubmit).toHaveBeenCalledWith([{ selected: [0], custom: null }, { selected: [], custom: 'Line one\nLine two' }]);
+  });
+
+  it('minimizes and reopens without skipping or overwriting a selected option when tabbing past custom text', () => {
+    const { container, onSubmit, onSkip } = renderDock();
+    click(optionInput(container, 'Svelte'));
+    act(() => customInput(container, 'Which framework').focus());
+    expect(optionInput(container, 'Svelte').checked).toBe(true);
+    const toggle = container.querySelector<HTMLButtonElement>('.question-toggle')!;
+    click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelector('form')?.hidden).toBe(true);
+    click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement).toBe(optionInput(container, 'Svelte'));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+  });
+
+  it('keeps one simple question free of tabs, overview and next/previous steps', () => {
+    const { container } = renderDock({ pending: pending([pending().questions[0]]) });
+    expect(container.querySelector('[role="tablist"], .question-back, .question-next, .question-review')).toBeNull();
+    expect(button(container, 'Submit')).toBeTruthy();
+  });
+});

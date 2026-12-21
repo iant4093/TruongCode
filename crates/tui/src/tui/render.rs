@@ -3299,7 +3299,12 @@ fn render_tab_strip(frame: &mut Frame, area: Rect, state: &AppState, theme: &The
         if selected {
             style = style.bg(theme.selection_bg).add_modifier(Modifier::BOLD);
         }
-        let unread = if tab.unread { "●" } else { "" };
+        let unread = match state.tabs.running.get(&tab.id) {
+            Some(activity) if activity.waiting => " ?",
+            Some(_) => " …",
+            None if tab.unread => "●",
+            None => "",
+        };
         let draft = if state.tab_has_draft(tab.id) { "*" } else { "" };
         let worker = if tab.parent.is_some() { "↳ " } else { "" };
         let title = format!(" {}{draft}{unread} {worker}{}", index + 1, tab.title);
@@ -3549,7 +3554,12 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         } else {
             ""
         };
-        let unread = if tab.unread { " [unread]" } else { "" };
+        let unread = match state.tabs.running.get(&id) {
+            Some(activity) if activity.waiting => " [needs input]",
+            Some(_) => " [running]",
+            None if tab.unread => " [unread]",
+            None => "",
+        };
         let draft = if state.tab_has_draft(id) {
             " [draft]"
         } else {

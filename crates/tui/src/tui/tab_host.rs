@@ -1,5 +1,5 @@
-//! One interactive runner owns the foreground. Switching tabs never detaches
-//! or cancels that runner, starts a turn, or acknowledges a completion notice.
+//! Switching tabs does not cancel a runner, start a turn or acknowledge a
+//! completion notice. An existing live turn resumes with its original host.
 use super::{load_replay, Host, NoticeKind, Overlay, Uuid};
 use crate::tui::{
     lineage::{Picker, Row},
@@ -30,22 +30,11 @@ impl Host {
         session: Uuid,
         action: TabAction,
     ) -> Result<(), &'static str> {
-        if self.session_id != session
-            || self.state.session_id != Some(session)
-            || !self.state.overlay.is_none()
-            || !self.state.tab_idle()
-            || self.terminal_action.is_some()
-            || self.active_job.is_some()
-            || self.turn_runner.is_some()
-            || self.subtask.is_some()
-            || self.quitting
-        {
-            return Err("Only an idle chat can change tabs.");
-        }
-        if self.state.worker_parent.is_none() {
-            self.check_workspace_owner(session).map_err(|_| STALE)?;
-        } else if !self.workspace_identity_matches() {
-            return Err(STALE);
+        self.check_tab_origin(session)?;
+        if let TabAction::Close(id) = &action {
+            if self.active_job.is_some() || self.live_tabs.contains_key(id) {
+                return Err("Wait for this turn to finish or cancel it before closing the tab.");
+            }
         }
 
         // Resolve slot shortcuts before refreshing. A deleted first tab must
@@ -128,6 +117,13 @@ impl Host {
             return Ok(());
         }
         let next = rows.iter().find(|row| row.id == target).ok_or(STALE)?;
+        if self.active_job.is_some() || self.live_tabs.contains_key(&target) {
+            self.change_live_tab(Some(next))?;
+            if close_current {
+                self.close_parked_tab(session);
+            }
+            return Ok(());
+        }
         let messages = load_replay(&repo, next, self.options.mini_replay)
             .map_err(|_| "Could not reopen this chat. The current draft was kept.")?;
         if ![current, next].into_iter().all(

@@ -62,6 +62,22 @@ impl Followups {
         self.active.is_some_and(|(id, _)| id == session)
     }
 
+    /// The active job token must stay on its runner. Move only drafts for
+    /// the other (paused) chats when changing which host is on screen.
+    pub(super) fn transfer_paused(&mut self, keep: Option<Uuid>, to: &mut Self) {
+        let mut paused = std::mem::take(&mut self.drafts);
+        if let Some(id) = keep {
+            if let Some(drafts) = paused.remove(&id) {
+                self.drafts.insert(id, drafts);
+            }
+        }
+        for (id, mut drafts) in paused {
+            to.drafts.entry(id).or_default().append(&mut drafts);
+        }
+        self.revision = Uuid::new_v4();
+        to.revision = Uuid::new_v4();
+    }
+
     pub(super) fn waiting(&self, session: Uuid) -> bool {
         self.drafts.contains_key(&session)
     }
@@ -128,6 +144,12 @@ impl AppState {
                 .values()
                 .map(VecDeque::len)
                 .sum::<usize>()
+                + self
+                    .tabs
+                    .running
+                    .values()
+                    .map(|activity| activity.queued)
+                    .sum::<usize>()
                 >= TOTAL
             {
                 "Queue full. Restore pending prompts in other sessions first."

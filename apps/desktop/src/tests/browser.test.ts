@@ -234,6 +234,7 @@ describe('HTML overlay probe', () => {
       '.composer-popup',
       '.plus-menu',
       '.composer-access-menu',
+      '.composer-agent-menu',
       '.dropdown-menu',
       '.followup-queue',
       '.image-lightbox-backdrop',

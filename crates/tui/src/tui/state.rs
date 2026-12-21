@@ -1358,6 +1358,8 @@ pub struct AppState {
     pub(crate) mini_replay: Option<usize>,
     /// Only a regular, unmodified primary Build turn may inspect live shells.
     pub(super) shell_turn: Option<u64>,
+    /// Exact primary turn minted by the host. Never set by the reducer.
+    pub(super) live_tab_job: Option<u64>,
     pub(super) mini_turn: Option<super::mini::summary::Measurement>,
     /// Changes when a restored transcript replaces the visible entries.
     pub(super) transcript_epoch: u64,
@@ -1511,6 +1513,19 @@ impl WorkspaceInput {
 }
 
 impl AppState {
+    /// Keep project-wide state with the physical terminal. Chat-specific
+    /// prompt brokers, drafts and transcript state live with their own turn.
+    pub(super) fn exchange_tab_ui(&mut self, other: &mut Self) {
+        use std::mem::swap;
+        swap(&mut self.tabs, &mut other.tabs);
+        swap(&mut self.stash, &mut other.stash);
+        swap(&mut self.favorites, &mut other.favorites);
+        swap(&mut self.recent_models, &mut other.recent_models);
+        swap(&mut self.view, &mut other.view);
+        swap(&mut self.colors, &mut other.colors);
+        swap(&mut self.editor_context, &mut other.editor_context);
+    }
+
     pub(super) fn swap_workspace_input(&mut self, saved: &mut WorkspaceInput) {
         self.followups.pause();
         std::mem::swap(&mut self.composer, &mut saved.composer);
@@ -1539,6 +1554,7 @@ impl AppState {
         Self {
             mini_replay: None,
             shell_turn: None,
+            live_tab_job: None,
             mini_turn: None,
             transcript_epoch: 0,
             variant_request: None,
@@ -1792,6 +1808,7 @@ impl AppState {
         }
         self.user_shell = UserShell::Off;
         self.followups.pause();
+        self.live_tab_job = None;
         self.session_id = Some(session.id);
         self.model_menu.invalidate();
         self.model_menu.query.clear();
