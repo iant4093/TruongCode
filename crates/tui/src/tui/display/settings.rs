@@ -33,6 +33,10 @@ impl Setting {
             Self::Speed => "mouse wheel lines sensitivity",
             Self::Acceleration => "mouse wheel momentum",
             Self::Leader => "keyboard leader chord delay prefix shortcut",
+            Self::ExtraLeader => "keyboard keybind shortcut leader alternative prefix ctrl+x",
+            Self::LeaderDigits => "keyboard keybind shortcut prefix ctrl+x 123 numbers pins tabs",
+            Self::AltArrows => "keyboard keybind shortcut alt up down arrows tabs prompts",
+            Self::TabLayout => "vertical horizontal tabs column sidebar strip left layout",
             Self::Title => "terminal window activity",
             Self::Bell => {
                 "alert sound notifications unfocused focus always input permission done completion"
@@ -93,6 +97,10 @@ impl TranscriptDisplay {
             Setting::Speed => self.wheel_quarters = initial.wheel_quarters,
             Setting::Acceleration => self.acceleration = initial.acceleration,
             Setting::Leader => self.leader_ms = initial.leader_ms,
+            Setting::ExtraLeader => self.f11_leader = initial.f11_leader,
+            Setting::LeaderDigits => self.leader_pins = initial.leader_pins,
+            Setting::AltArrows => self.alt_arrow_tabs = initial.alt_arrow_tabs,
+            Setting::TabLayout => self.vertical_tabs = initial.vertical_tabs,
             Setting::Title => self.terminal_title = initial.terminal_title,
             Setting::Bell => self.bell = initial.bell,
             Setting::FileContext => self.file_context = initial.file_context,

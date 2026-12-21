@@ -77,9 +77,9 @@ use tauri::{
 use uuid::Uuid;
 
 use crate::browser_diag::{
-    console_read_script, network_read_script, parse_console_diagnostics, parse_network_diagnostics,
-    ConsoleDiagnostics, ConsoleQuery, NetworkDiagnostics, NetworkQuery, DIAGNOSTICS_INIT_SCRIPT,
-    MAX_NETWORK_ENTRIES,
+    console_read_script, metadata_text, network_read_script, parse_console_diagnostics,
+    parse_network_diagnostics, sanitize_url, ConsoleDiagnostics, ConsoleQuery, NetworkDiagnostics,
+    NetworkQuery, DIAGNOSTICS_INIT_SCRIPT, MAX_NETWORK_ENTRIES, MAX_TITLE_CHARS,
 };
 use crate::browser_downloads::{
     BrowserDownload, BrowserDownloads, DownloadStore, BROWSER_DOWNLOAD_EVENT,
@@ -396,18 +396,16 @@ fn is_local_http_host(host: &str) -> bool {
     !host.contains('.')
 }
 
-/// A short, single-line form of a URL for error text (never full page data).
-fn short_url(raw: &str, max_chars: usize) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .take(max_chars)
-        .collect();
-    if raw.chars().count() > max_chars {
-        format!("{cleaned}…")
-    } else {
-        cleaned
-    }
+/// Error banners can also be returned by a tool. Keep the reason, never
+/// the rejected destination (which can itself contain a credential).
+fn blocked_navigation(url: &Url) -> String {
+    let reason = match validate_parsed_url(url) {
+        Err(BrowserUrlError::UnsupportedScheme(_)) => "Unsupported address type.".to_owned(),
+        Err(BrowserUrlError::InsecureHttp(_)) => "Use HTTPS for public hosts.".to_owned(),
+        Err(error) => error.to_string(),
+        Ok(()) => "Blocked by the browser URL policy.".to_owned(),
+    };
+    format!("Blocked navigation. {reason}")
 }
 
 // ---------------------------------------------------------------------------
@@ -1014,22 +1012,11 @@ fn handle_navigation(
     tab_id: &str,
     url: &Url,
 ) -> bool {
-    debug_log(&format!(
-        "on_navigation [{tab_id}] {}",
-        short_url(url.as_str(), 140)
-    ));
+    debug_log(&format!("on_navigation [{tab_id}]"));
     if !is_allowed_browser_url(url) {
         let mut inner = lock_inner(shared);
-        let reason = match validate_parsed_url(url) {
-            Err(error) => error.to_string(),
-            Ok(()) => "Blocked by the browser URL policy.".to_owned(),
-        };
         if let Some(index) = inner.tab_index(tab_id) {
-            let message = format!(
-                "Blocked navigation to {}: {reason}",
-                short_url(url.as_str(), 160)
-            );
-            inner.tabs[index].set_error(message);
+            inner.tabs[index].set_error(blocked_navigation(url));
         }
         drop(inner);
         publish_shared(app, shared);
@@ -1078,10 +1065,7 @@ fn handle_page_load(
 ) {
     match event {
         PageLoadEvent::Started => {
-            debug_log(&format!(
-                "page load started [{tab_id}] {}",
-                short_url(url.as_str(), 140)
-            ));
+            debug_log(&format!("page load started [{tab_id}]"));
             let url_string = url.as_str().to_owned();
             let (interrupted_capture, outgoing_find) = {
                 let mut inner = lock_inner(shared);
@@ -1105,10 +1089,7 @@ fn handle_page_load(
             publish_shared(app, shared);
         }
         PageLoadEvent::Finished => {
-            debug_log(&format!(
-                "page load finished [{tab_id}] {}",
-                short_url(url.as_str(), 140)
-            ));
+            debug_log(&format!("page load finished [{tab_id}]"));
             // T76 fallback: the initialization script normally installs the
             // diagnostics bridge at document start. Re-evaluate it once after
             // load (it is idempotent) so a page whose document-start injection
@@ -1134,7 +1115,6 @@ fn handle_page_load(
             let _ = webview.eval_with_callback(
                 "({ url: String(location.href), title: String(document.title || '') })",
                 move |raw| {
-                    debug_log(&format!("title callback raw={}", short_url(&raw, 200)));
                     let Some(value) = parse_eval_value(&raw) else {
                         return;
                     };
@@ -1478,8 +1458,8 @@ impl BrowserManager {
             };
             (webview, tab.id.clone(), new_zoom)
         };
-        if let Err(error) = webview.set_zoom(new_zoom) {
-            let detail = format!("Could not zoom the page: {error}");
+        if webview.set_zoom(new_zoom).is_err() {
+            let detail = "Could not zoom the page.".to_owned();
             let mut inner = lock_inner(&self.inner);
             if let Some(index) = inner.tab_index(&tab_id) {
                 inner.tabs[index].set_error(detail.clone());
@@ -1709,24 +1689,20 @@ impl BrowserManager {
             }
         };
         if let Some((webview, outgoing_find)) = existing {
-            debug_log(&format!(
-                "navigate existing [{tab_id}] {}",
-                short_url(url.as_str(), 140)
-            ));
+            debug_log(&format!("navigate existing [{tab_id}]"));
             // T53: a navigation ends any in-page find; clear its highlight in
             // the outgoing document (same-document/hash navigations keep it
             // otherwise). A new document has no find state at all.
             find::retire(outgoing_find);
-            if let Err(error) = webview.navigate(url) {
+            if webview.navigate(url).is_err() {
                 {
                     let mut inner = lock_inner(&self.inner);
                     if let Some(index) = inner.tab_index(tab_id) {
-                        inner.tabs[index]
-                            .set_error(format!("Could not navigate to the page: {error}"));
+                        inner.tabs[index].set_error("Could not navigate to the page.".to_owned());
                     }
                 }
                 self.publish();
-                return Err(format!("Could not navigate to the page: {error}"));
+                return Err("Could not navigate to the page.".to_owned());
             }
             self.publish();
             return Ok(self.state());
@@ -1812,18 +1788,12 @@ impl BrowserManager {
         // Policy is enforced for every top-level navigation of this tab
         // (link click, redirect, script navigation, form submit, navigate()).
         .on_navigation(move |target| handle_navigation(&shared_nav, &app_nav, &tab_nav, target))
-        .on_new_window(move |target, _features| {
-            debug_log(&format!(
-                "on_new_window blocked [{tab_popup}] {}",
-                short_url(target.as_str(), 140)
-            ));
+        .on_new_window(move |_target, _features| {
+            debug_log(&format!("on_new_window blocked [{tab_popup}]"));
             {
                 let mut inner = lock_inner(&shared_popup);
                 if let Some(index) = inner.tab_index(&tab_popup) {
-                    inner.tabs[index].set_error(format!(
-                        "Pop-up blocked: {}",
-                        short_url(target.as_str(), 160)
-                    ));
+                    inner.tabs[index].set_error("Pop-up blocked.".to_owned());
                 }
             }
             publish_shared(&app_popup, &shared_popup);
@@ -1853,11 +1823,7 @@ impl BrowserManager {
                     match outcome {
                         Ok((entry, path)) => {
                             *destination = path;
-                            debug_log(&format!(
-                                "download requested [{tab_download}] {} -> {}",
-                                short_url(url.as_str(), 140),
-                                entry.filename
-                            ));
+                            debug_log(&format!("download requested [{tab_download}]"));
                             emit_download(&app_download, &entry);
                             true
                         }
@@ -1876,18 +1842,17 @@ impl BrowserManager {
                     }
                 }
                 DownloadEvent::Finished { url, path, success } => {
-                    // macOS reports `path: None`; the store falls back to the
-                    // destination assigned at request time. Unmatched or
-                    // duplicate finishes return `None` and emit nothing.
-                    let updated = {
-                        let mut store = lock_downloads(&downloads_store);
-                        store.finish(&url, path.as_deref(), success)
-                    };
-                    if let Some(entry) = updated {
+                    // The store resolves only this tab's requests. WebKit
+                    // and failed WebView2 downloads may omit the path.
+                    let updates = lock_downloads(&downloads_store).finish_in(
+                        &tab_download,
+                        &url,
+                        path.as_deref(),
+                        success,
+                    );
+                    for entry in updates {
                         debug_log(&format!(
-                            "download finished [{tab_download}] {} -> {} ({:?})",
-                            short_url(url.as_str(), 140),
-                            entry.filename,
+                            "download finished [{tab_download}] {:?}",
                             entry.status
                         ));
                         emit_download(&app_download, &entry);
@@ -1925,12 +1890,8 @@ impl BrowserManager {
         .initialization_script(DIAGNOSTICS_INIT_SCRIPT);
 
         debug_log(&format!(
-            "creating child webview [{tab_id}] label={label} at ({}, {}) {}x{} for {}",
-            bounds.x,
-            bounds.y,
-            bounds.w,
-            bounds.h,
-            short_url(url_string.as_str(), 140)
+            "creating child webview [{tab_id}] label={label} at ({}, {}) {}x{}",
+            bounds.x, bounds.y, bounds.w, bounds.h
         ));
         let created = window.add_child(
             builder,
@@ -1939,7 +1900,7 @@ impl BrowserManager {
         );
         let webview = match created {
             Ok(webview) => webview,
-            Err(error) => {
+            Err(_) => {
                 {
                     let mut inner = lock_inner(&self.inner);
                     if let Some(index) = inner.tab_index(tab_id) {
@@ -1947,13 +1908,13 @@ impl BrowserManager {
                         tab.history.clear();
                         tab.state = TabState {
                             page_open: false,
-                            error: Some(format!("Could not open the in-app browser view: {error}")),
+                            error: Some("Could not open the in-app browser view.".to_owned()),
                             ..TabState::default()
                         };
                     }
                 }
                 self.publish();
-                return Err(format!("Could not open the in-app browser view: {error}"));
+                return Err("Could not open the in-app browser view.".to_owned());
             }
         };
 
@@ -2039,11 +2000,10 @@ impl BrowserManager {
             }
         };
         debug_log(&format!(
-            "move history {} [{resolved_id}] -> {}",
-            if going_back { "back" } else { "forward" },
-            short_url(&target, 140)
+            "move history {} [{resolved_id}]",
+            if going_back { "back" } else { "forward" }
         ));
-        if let Err(error) = webview.navigate(target_url) {
+        if webview.navigate(target_url).is_err() {
             // Roll the model back so it keeps matching the page on screen.
             {
                 let mut inner = lock_inner(&self.inner);
@@ -2059,14 +2019,14 @@ impl BrowserManager {
                     }
                     tab.sync_history_flags();
                     tab.set_error(format!(
-                        "Could not {} in the browser history: {error}",
+                        "Could not {} in the browser history.",
                         if going_back { "go back" } else { "go forward" }
                     ));
                 }
             }
             self.publish();
             return Err(format!(
-                "Could not {} the page: {error}",
+                "Could not {} the page.",
                 if going_back {
                     "go back to"
                 } else {
@@ -2101,15 +2061,15 @@ impl BrowserManager {
             };
             (webview, tab.id.clone())
         };
-        if let Err(error) = webview.reload() {
+        if webview.reload().is_err() {
             {
                 let mut inner = lock_inner(&self.inner);
                 if let Some(index) = inner.tab_index(&resolved_id) {
-                    inner.tabs[index].set_error(format!("Could not reload the page: {error}"));
+                    inner.tabs[index].set_error("Could not reload the page.".to_owned());
                 }
             }
             self.publish();
-            return Err(format!("Could not reload the page: {error}"));
+            return Err("Could not reload the page.".to_owned());
         }
         self.publish();
         Ok(self.state())
@@ -2134,8 +2094,8 @@ impl BrowserManager {
             };
             (webview, tab.id.clone())
         };
-        if let Err(error) = webview.eval("window.stop()") {
-            return Err(format!("Could not stop loading the page: {error}"));
+        if webview.eval("window.stop()").is_err() {
+            return Err("Could not stop loading the page.".to_owned());
         }
         {
             let mut inner = lock_inner(&self.inner);
@@ -2750,8 +2710,8 @@ impl BrowserManager {
                     }
                 }
             })
-            .map_err(|error| {
-                BrowserToolError::Unavailable(format!("Could not run page script: {error}"))
+            .map_err(|_| {
+                BrowserToolError::Unavailable("Could not run the page script.".to_owned())
             })?;
         match tokio::time::timeout(BROWSER_EVAL_TIMEOUT, receiver).await {
             Ok(Ok(raw)) => parse_eval_value(&raw).ok_or_else(|| {
@@ -2795,8 +2755,8 @@ impl BrowserManager {
         let mut result = parse_console_diagnostics(&value, target.id().unwrap_or_default(), query);
         if result.url.is_empty() {
             let state = self.tool_state(target.id())?;
-            result.url = state.url;
-            result.title = state.title;
+            result.url = sanitize_url(&state.url);
+            result.title = metadata_text(&state.title, MAX_TITLE_CHARS);
         }
         self.confirm_document(target)?;
         Ok(result)
@@ -2825,8 +2785,8 @@ impl BrowserManager {
         let mut result = parse_network_diagnostics(&value, target.id().unwrap_or_default(), query);
         if result.url.is_empty() {
             let state = self.tool_state(target.id())?;
-            result.url = state.url;
-            result.title = state.title;
+            result.url = sanitize_url(&state.url);
+            result.title = metadata_text(&state.title, MAX_TITLE_CHARS);
         }
         self.confirm_document(target)?;
         Ok(result)
@@ -3381,7 +3341,7 @@ impl BrowserCapture<'_> {
                         .filter(|value| value.is_finite() && *value >= 0.0)
                         .unwrap_or(tile.top_css);
                     debug_log(&format!(
-                    "full-page tile {}/{} top={} measured_top={} view_height={} measured_css_height={} captured={}x{} probe={last_probe}",
+                    "full-page tile {}/{} top={} measured_top={} view_height={} measured_css_height={} captured={}x{}",
                     index + 1,
                     tiles.len(),
                     format_css(tile.top_css),
@@ -3715,6 +3675,24 @@ mod tests {
                 validate_browser_url(allowed).is_ok(),
                 "expected allowed: {allowed}"
             );
+        }
+    }
+
+    #[test]
+    fn blocked_navigation_does_not_quote_private_destinations() {
+        for raw in [
+            "https://user:fixture-canary@fixture.invalid/?token=fixture-canary",
+            "http://fixture.invalid/path?code=fixture-canary",
+            "file:///private/fixture-canary",
+            "javascript:fixture-canary",
+            "data:text/plain,fixture-canary",
+            "fixture-canary:do-not-open",
+        ] {
+            let url = Url::parse(raw).expect("synthetic URL");
+            assert!(!is_allowed_browser_url(&url));
+            let notice = blocked_navigation(&url);
+            assert!(notice.starts_with("Blocked navigation"));
+            assert!(!notice.contains("fixture-canary"));
         }
     }
 
@@ -4926,7 +4904,10 @@ mod tests {
         std::fs::write(&destination, b"report bytes").expect("write file");
         {
             let mut store = lock_downloads(&manager.downloads);
-            let completed = store.finish(&url, None, true).expect("finish");
+            let completed = store
+                .finish_in(&tab_id, &url, None, true)
+                .pop()
+                .expect("finish");
             assert_eq!(completed.id, entry.id);
         }
 

@@ -2,7 +2,8 @@
 // safe snippet highlight splitting (host-provided UTF-16 offsets), labels, and
 // archived/pinned ordering over ranked hits. No DOM or Tauri access.
 
-import type { ProjectDto, SearchHighlight, SearchSource, SessionSearchHit } from '../contract';
+import type { MessageDto, ProjectDto, SearchHighlight, SearchSource, SessionSearchHit } from '../contract';
+import { validAccessWorkspace } from './workspaceAccess';
 import { excludeArchived, excludeHidden, orderPinnedFirst } from './sessionState';
 
 /** Empty value means All projects. Never infer a project from its label,
@@ -33,6 +34,44 @@ export const SEARCH_DEBOUNCE_MS = 180;
 
 /** `empty` → recents, `too-short` → min-length hint, `ready` → search. */
 export type SearchQueryState = 'empty' | 'too-short' | 'ready';
+
+export interface SearchTarget {
+  sessionId: string;
+  workspace: string;
+  createdAt: number;
+  messageId: string;
+  query: string;
+}
+
+const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+/** A title match opens the chat normally. Message-only results lead to the
+ * selected snippet, or the first displayed snippet when opening the row. */
+export function searchTarget(hit: SessionSearchHit, value: string, index = 0): SearchTarget | null {
+  const query = value.trim();
+  const snippet = hit.snippets[index];
+  if (hit.parent_id !== null || hit.title_matches !== 0 || !(hit.message_matches > 0) ||
+      snippet?.source !== 'message' || !snippet.message_id || !UUID.test(snippet.message_id) ||
+      !UUID.test(hit.id) || !validAccessWorkspace(hit.workspace_path) ||
+      !Number.isSafeInteger(hit.created_at) || hit.created_at < 0 ||
+      searchQueryState(query) !== 'ready' || searchCharCount(query) > SEARCH_QUERY_MAX_CHARS) return null;
+  return {
+    sessionId: hit.id, workspace: hit.workspace_path, createdAt: hit.created_at,
+    messageId: snippet.message_id, query,
+  };
+}
+
+/** Search snippets are sanitized excerpts and cannot establish transcript
+ * identity. Require a single exact stored record and let Find check what
+ * is actually visible after formatting. */
+export function matchesSearchMessage(target: SearchTarget, messages: readonly MessageDto[]): boolean {
+  const matches = messages.filter((item) => item.id === target.messageId);
+  const message = matches[0];
+  if (matches.length !== 1 || !message || message.session_id !== target.sessionId ||
+      (message.role !== 'user' && message.role !== 'assistant')) return false;
+  const needle = target.query.toLowerCase();
+  return message.parts.some((part) => part.type === 'text' && part.text.toLowerCase().includes(needle));
+}
 
 /** Count Unicode scalar values so one emoji is one character, not two. */
 export function searchCharCount(text: string): number {

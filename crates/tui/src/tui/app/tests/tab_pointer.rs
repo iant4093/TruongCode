@@ -343,6 +343,14 @@ async fn moving_a_waiting_tab_preserves_its_runner_and_the_pending_question() {
         .as_ref()
         .unwrap()
         .question_id;
+    host.state.view.vertical_tabs = true;
+    let vertical = lines(&mut host, W, H);
+    assert!(
+        vertical[2].contains(" ? Live") && vertical[2].contains('*'),
+        "{:?}",
+        vertical[2]
+    );
+    host.state.view.vertical_tabs = false;
     let frame = row(&mut host, W, H);
     let from = x(&frame, "Live");
     let to = x(&frame, "Other");
@@ -370,5 +378,176 @@ async fn moving_a_waiting_tab_preserves_its_runner_and_the_pending_question() {
     host_key_plain(&mut host, KeyCode::Esc).await;
     assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
     assert_eq!(provider.turn_requests().len(), 2);
+    provider.shutdown();
+}
+
+fn lines(host: &mut Host, width: u16, height: u16) -> Vec<String> {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut host.state))
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(usize::from(width))
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+        .collect()
+}
+
+async fn vertical(f: &TuiFixture) -> (Host, [Uuid; 3]) {
+    let (mut host, ids) = three(f).await;
+    host.state.view.vertical_tabs = true;
+    host.state.view.save(&f.paths.data_dir, None).unwrap();
+    (host, ids)
+}
+
+#[tokio::test]
+async fn vertical_layout_keeps_sidebar_scrollbar_drafts_and_horizontal_fallback() {
+    use crate::tui::display::Setting;
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let (mut host, _) = three(&f).await;
+    assert!(!host.state.view.vertical_tabs);
+    assert!(lines(&mut host, W, H)[1].contains("Beta"));
+    let cursor = host.state.composer.cursor();
+    host.state.change_view(Setting::TabLayout, false);
+    let frame = lines(&mut host, W, H);
+    assert!(frame[1].contains("Open tabs · 3"));
+    for (i, name) in ["Wide", "Beta", "Gamma"].iter().enumerate() {
+        assert!(
+            frame[i + 2].contains(name) && frame[i + 2].contains('*'),
+            "{:?}",
+            frame[i + 2]
+        );
+    }
+    assert!(frame.concat().contains("private gamma"));
+    assert!(!frame.concat().contains("private beta"));
+    assert_eq!(host.state.transcript_width, 64);
+    host.state.view.scrollbar = true;
+    host.state.view.sidebar = true;
+    let wide = lines(&mut host, 158, 30);
+    assert!(wide[1].contains("Open tabs") && wide[1].contains("Session usage"));
+    assert_eq!(host.state.transcript_width, 158 - 42 - 42 - 1);
+    let both = lines(&mut host, 131, 30);
+    assert!(both[1].contains("Open tabs") && both[1].contains("Session usage"));
+    assert_eq!(host.state.transcript_width, 64);
+    let fallback = lines(&mut host, 130, 30);
+    assert!(!fallback[1].contains("Open tabs"));
+    assert!(fallback[1].contains("Gamma") && fallback[2].contains("Session usage"));
+    let narrow = lines(&mut host, 88, 24);
+    assert!(!narrow[1].contains("Open tabs") && narrow[1].contains("Gamma"));
+    assert!(lines(&mut host, 89, 24)[1].contains("Open tabs"));
+    host.state.change_view(Setting::Tabs, true);
+    assert!(!lines(&mut host, W, H)[1].contains("Open tabs"));
+    host.state.change_view(Setting::Tabs, false);
+    assert!(lines(&mut host, W, H)[1].contains("Open tabs"));
+    host.state.mini_replay = Some(1);
+    assert!(!lines(&mut host, W, H)[1].contains("Open tabs"));
+    assert_eq!(host.state.composer.cursor(), cursor);
+    assert_eq!(host.state.composer.text(), "private gamma");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn vertical_rows_support_drag_picker_close_and_keyboard_reopen() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let (mut host, [a, b, c]) = vertical(&f).await;
+    let plain = KeyModifiers::NONE;
+    lines(&mut host, W, H);
+    for (x, y) in [(5, 0), (5, 1), (5, 5), (39, 2), (40, 3), (W - 1, 4)] {
+        assert!(!send(&mut host, Down(Middle), x, y, plain).await);
+    }
+    assert!(send(&mut host, Down(Left), 8, 2, plain).await);
+    assert!(send(&mut host, Drag(Left), 5, 4, plain).await);
+    lines(&mut host, W, H);
+    assert!(send(&mut host, Up(Left), 5, 4, plain).await);
+    assert_eq!(order(&host), [b, c, a]);
+    assert_eq!(host.session_id, c);
+    lines(&mut host, W, H);
+    assert!(send(&mut host, Down(Left), 7, 2, plain).await);
+    assert!(send(&mut host, Up(Left), 7, 2, plain).await);
+    assert_eq!(host.session_id, b);
+    assert_eq!(host.state.composer.text(), "private beta");
+    lines(&mut host, W, H);
+    assert!(send(&mut host, Down(Right), 7, 4, plain).await);
+    assert!(send(&mut host, Up(Right), 7, 4, plain).await);
+    assert!(
+        matches!(&host.state.overlay, Overlay::Tabs { selected,matches,.. } if matches[*selected] == a)
+    );
+    lines(&mut host, W, H);
+    host_key(&mut host, KeyCode::Left, KeyModifiers::SHIFT).await;
+    assert_eq!(order(&host), [b, a, c]);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    lines(&mut host, W, H);
+    assert!(send(&mut host, Down(Middle), 7, 3, plain).await);
+    assert!(send(&mut host, Up(Middle), 7, 3, plain).await);
+    assert_eq!(order(&host), [b, c]);
+    workspace_shortcut(&mut host, 'u').await;
+    assert_eq!(host.session_id, a);
+    assert_eq!(host.state.composer.text(), "private alpha");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn vertical_hits_expire_on_resize_obscured_rows_and_layout_changes() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let (mut host, ids) = vertical(&f).await;
+    let plain = KeyModifiers::NONE;
+    for n in 0..5 {
+        host.state.view.vertical_tabs = true;
+        host.state.view.mouse_capture = true;
+        lines(&mut host, W, H);
+        assert!(send(&mut host, Down(Left), 8, 2, plain).await);
+        assert!(send(&mut host, Drag(Left), 8, 4, plain).await);
+        match n {
+            0 => {
+                host.handle_terminal_event(Event::Resize(74, H)).await;
+            }
+            1 => {
+                lines(&mut host, 74, H);
+            }
+            2 => host.state.view.vertical_tabs = false,
+            3 => host.state.view.mouse_capture = false,
+            _ => host.state.open_help(),
+        }
+        send(&mut host, Up(Left), 8, 4, plain).await;
+        assert_eq!(order(&host), ids);
+        assert_eq!(host.session_id, ids[2]);
+    }
+    assert!(matches!(host.state.overlay, Overlay::Help));
+    assert_eq!(host.state.composer.text(), "private gamma");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn long_tab_columns_follow_key_selection_without_enabling_hidden_rows() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let (mut host, _) = vertical(&f).await;
+    for i in 4..=10 {
+        let id = new_tab(&mut host).await;
+        host.rename_session(id, format!("Choice {i}"));
+    }
+    let ids = order(&host);
+    let last = lines(&mut host, W, 12);
+    assert!(last[1].contains("Open tabs · 10") && last[1].contains('↑'));
+    assert!(last.concat().contains("Choice 10"));
+    assert!(!last.concat().contains("Beta"));
+    host_key(&mut host, KeyCode::Char('5'), KeyModifiers::CONTROL).await;
+    assert_eq!(host.session_id, ids[4]);
+    let middle = lines(&mut host, W, 12);
+    assert!(middle[1].contains('↑') && middle.concat().contains('↓'));
+    // The status bar also displays the selected title. Check the actual numbered tab.
+    assert!(middle[4].contains("5 Choice 5"), "{middle:?}");
+    assert!(!send(&mut host, Down(Left), 6, 1, KeyModifiers::NONE).await);
+    assert!(!send(&mut host, Down(Left), 6, 7, KeyModifiers::NONE).await);
+    assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }

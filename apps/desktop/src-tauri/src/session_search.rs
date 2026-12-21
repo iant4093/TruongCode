@@ -122,6 +122,9 @@ pub struct SearchHighlight {
 pub struct SessionSearchSnippet {
     /// Title, message text or tool content.
     pub source: SearchSource,
+    /// Only ordinary user or assistant text can be targeted in the timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<uuid::Uuid>,
     /// Sanitized plain text: markdown markers and control characters removed,
     /// whitespace collapsed, capped at [`SEARCH_SNIPPET_MAX_CHARS`].
     pub text: String,
@@ -215,7 +218,7 @@ pub fn search_sessions(
             break;
         }
         let mut accumulator = SessionAccumulator::new(session);
-        accumulator.add_matches(SearchSource::Title, &session.title, &needle);
+        accumulator.add_matches(SearchSource::Title, &session.title, &needle, None);
 
         let messages = repository.load_messages(session.id).map_err(|error| {
             format!(
@@ -245,7 +248,12 @@ pub fn search_sessions(
                 };
                 let text = truncate_to_chars(text.as_ref(), SEARCH_MAX_PART_SCAN_CHARS);
                 bytes_scanned = bytes_scanned.saturating_add(text.len());
-                accumulator.add_matches(source, text, &needle);
+                let message_id = (matches!(message.role, Role::User | Role::Assistant)
+                    && matches!(part, MessagePart::Text { .. })
+                    && message.session_id == session.id
+                    && !message.id.is_nil())
+                .then_some(message.id);
+                accumulator.add_matches(source, text, &needle, message_id);
                 if bytes_scanned >= SEARCH_MAX_TEXT_BYTES {
                     break 'messages;
                 }
@@ -293,7 +301,13 @@ impl<'a> SessionAccumulator<'a> {
 
     /// Count every non-overlapping occurrence in `text` and, while there is
     /// snippet budget left, keep the first match's plain-text context.
-    fn add_matches(&mut self, source: SearchSource, text: &str, needle: &Needle) {
+    fn add_matches(
+        &mut self,
+        source: SearchSource,
+        text: &str,
+        needle: &Needle,
+        message_id: Option<uuid::Uuid>,
+    ) {
         let ranges = find_ci_ranges(text, needle);
         if ranges.is_empty() {
             return;
@@ -313,7 +327,7 @@ impl<'a> SessionAccumulator<'a> {
         if self.snippets.len() >= SEARCH_MAX_SNIPPETS {
             return;
         }
-        let Some(snippet) = build_snippet(source, text, &ranges, needle) else {
+        let Some(snippet) = build_snippet(source, text, &ranges, needle, message_id) else {
             return;
         };
         if self
@@ -549,6 +563,7 @@ fn build_snippet(
     text: &str,
     ranges: &[(usize, usize)],
     needle: &Needle,
+    message_id: Option<uuid::Uuid>,
 ) -> Option<SessionSearchSnippet> {
     let (start, end) = *ranges.first()?;
     if start >= end {
@@ -624,6 +639,7 @@ fn build_snippet(
         .collect();
     Some(SessionSearchSnippet {
         source,
+        message_id,
         text: plain,
         highlights,
     })
@@ -808,6 +824,73 @@ mod tests {
             "Composer"
         );
         assert!(hit.score >= 1_000_000);
+    }
+
+    #[test]
+    fn only_visible_text_snippets_identify_a_timeline_message() {
+        let db = SqliteRepository::open_in_memory().expect("open repo");
+        let chat = session(&db, WORKSPACE_A, "Release plan");
+        let ask = Message::new(
+            chat.id,
+            Role::User,
+            vec![
+                MessagePart::text("Check the package"),
+                MessagePart::document("application/pdf", "contents", Some("manual.pdf".into())),
+                MessagePart::image("image/png", "contents", Some("picture.png".into())),
+            ],
+            10,
+        );
+        let reply = Message::new(
+            chat.id,
+            Role::Assistant,
+            vec![
+                MessagePart::reasoning("hidden notes", None),
+                MessagePart::text("Package checked"),
+                MessagePart::tool_call("call", "read", serde_json::json!({"path":"readme.md"})),
+            ],
+            20,
+        );
+        db.append_message(&ask).expect("prompt");
+        db.append_message(&reply).expect("reply");
+        append(
+            &db,
+            chat.id,
+            Role::User,
+            vec![MessagePart::compaction("Older summary", ask.id)],
+        );
+        append(
+            &db,
+            chat.id,
+            Role::Tool,
+            vec![MessagePart::text("Execution details")],
+        );
+        let hits = run_search(&db, "package", None);
+        let snippets = &hits[0].snippets;
+        assert_eq!(snippets.len(), 2);
+        for (row, expected) in snippets.iter().zip([ask.id, reply.id]) {
+            assert_eq!(row.message_id, Some(expected));
+            let wire = serde_json::to_value(row).expect("wire");
+            assert_eq!(wire["message_id"], expected.to_string());
+        }
+        for other in [
+            "release",
+            "manual",
+            "picture",
+            "summary",
+            "readme",
+            "execution",
+        ] {
+            let found = run_search(&db, other, None);
+            let snippet = &found[0].snippets[0];
+            assert_eq!(snippet.message_id, None, "{other}");
+            let wire = serde_json::to_value(snippet).expect("wire");
+            assert!(wire.get("message_id").is_none());
+            let legacy: SessionSearchSnippet = serde_json::from_value(wire).expect("legacy");
+            assert_eq!(&legacy, snippet);
+        }
+        for private in ["hidden", "contents"] {
+            assert!(run_search(&db, private, None).is_empty());
+        }
     }
 
     #[test]

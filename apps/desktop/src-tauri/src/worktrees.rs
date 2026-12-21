@@ -26,58 +26,7 @@ fn changed() -> WorktreeError {
 }
 
 fn stamp(path: &Path, directory: bool) -> Result<String, WorktreeError> {
-    let meta = path.symlink_metadata().map_err(|_| changed())?;
-    if meta.file_type().is_symlink() || !(meta.is_dir() || !directory && meta.is_file()) {
-        return Err(changed());
-    }
-    // Never fall back to mtime: Git writes the directory on normal use.
-    // A filesystem without creation times can still be opened explicitly.
-    let created = meta
-        .created()
-        .map_err(|_| changed())?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| changed())?
-        .as_nanos();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok(format!("{}:{}:{created}", meta.dev(), meta.ino()))
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_READ_ATTRIBUTES,
-        };
-        // A new directory can inherit its predecessor's timestamp on NTFS.
-        // Include the volume and file index, and never follow a reparse point.
-        let handle = std::fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(|_| changed())?;
-        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-        // SAFETY: this call borrows a live handle and writable output storage.
-        if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-            return Err(changed());
-        }
-        // SAFETY: the successful call initialized the record.
-        let info = unsafe { info.assume_init() };
-        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-        if index == 0
-            || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != meta.is_dir()
-        {
-            return Err(changed());
-        }
-        Ok(format!("{}:{index}:{created}", info.dwVolumeSerialNumber))
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        Ok(created.to_string())
-    }
+    crate::file_identity::stamp(path, directory, false).ok_or_else(changed)
 }
 
 fn identity(path: &str) -> Result<String, WorktreeError> {

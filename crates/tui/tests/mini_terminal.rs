@@ -523,6 +523,34 @@ fn settings_change_color_live_under_no_color_then_restore_auto() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mini_usage_history_opens_only_on_the_alternate_screen_and_never_submits() {
+    let root = tempfile::tempdir().unwrap();
+    let cassette = root.path().join("turn.jsonl");
+    let final_answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+        .lines()
+        .nth(3)
+        .unwrap();
+    fs::write(&cassette, format!("{final_answer}\n")).unwrap();
+    let server = MockCassetteServer::start(cassette).await;
+    let mut term = Pty::launch(root.path(), server.base_url(), &["--no-replay", "--mono"]);
+    term.wait("Scrollback on");
+    term.send(b"local question\r");
+    term.wait("All done");
+    term.wait("Scrollback on");
+    term.send(b"/usage history\r");
+    term.wait(ENTER);
+    term.wait("Step usage");
+    term.wait("Context");
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert!(public.contains("All done"));
+    assert!(!public.contains("Step usage"));
+    assert_eq!(server.request_count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hidden_mini_summary_stays_out_of_both_views_and_live_controls_still_work() {
     let root = tempfile::tempdir().unwrap();
     let cassette = root.path().join("turn.jsonl");
@@ -863,6 +891,54 @@ async fn mini_pty_scrollbar_drag_tracks_only_the_fullscreen_transcript() {
     assert!(!public.contains("PRIVATE_POINTER_PROMPT"));
     assert_eq!(public.matches("MIDDLE_ROW").count(), 1);
     server.shutdown().await;
+}
+
+#[test]
+fn terminal_vertical_tabs_keep_session_titles_private_across_resize_and_keyboard_switching() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            r#"{"tab_strip":"always","vertical_tabs":true}"#,
+        )
+        .unwrap();
+        let url = "http://127.0.0.1:1";
+        if mini {
+            let mut term = Pty::launch(root.path(), url, &["--replay-limit", "1"]);
+            term.wait("Scrollback on");
+            term.send(F12);
+            term.wait(ENTER);
+            term.wait("RECENT_REPLY");
+            term.send(F12);
+            term.wait("Scrollback on");
+            term.quit();
+            assert!(!String::from_utf8_lossy(&term.bytes).contains("Open tabs ·"));
+            continue;
+        }
+        let mut term = Pty::launch_mode(root.path(), url, &["tui"], None, None);
+        term.wait(ENTER);
+        term.wait("Open tabs · 1");
+        term.wait("RECENT_REPLY");
+        term.send(b"\x0e");
+        term.wait("New chat");
+        term.resize(30, 74);
+        term.wait("private_title");
+        term.resize(30, 120);
+        term.wait("Open tabs · 2");
+        term.send(b"\x18");
+        term.wait("guide");
+        term.send(b"1");
+        term.wait("RECENT_REPLY");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("private_title") && !public.contains("RECENT_REPLY"));
+    }
 }
 
 #[test]
@@ -1585,4 +1661,36 @@ fn mini_pty_find_occurrences_preview_privately_and_cancel_back_to_scrollback() {
     let public = term.quit();
     assert_eq!(public.matches("RECENT_REPLY").count(), 1);
     assert!(!public.contains("recent_reply") && !public.contains("1/3"));
+}
+
+#[test]
+fn mini_pty_optional_f11_guide_matches_ctrl_x_and_stays_private() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"\x1bOR/f11");
+    term.wait(ENTER);
+    term.wait("F11 leader");
+    term.send(b"\x1b[C\x1bOR");
+    term.wait("Scrollback on");
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(paths.data_dir.join("tui-view.json")).unwrap()).unwrap();
+    assert_eq!(saved["f11_leader"], true);
+    for prefix in [&b"\x1b[23~"[..], b"\x18"] {
+        term.send(prefix);
+        term.wait("Ctrl+X/F11   ? guide   Esc cancel");
+        term.send(b"?");
+        term.wait(ENTER);
+        term.wait("Ctrl+X/F11 shortcuts");
+        term.wait("Ctrl+X Enter");
+        term.send(b"\x1b");
+        term.wait("Scrollback on");
+    }
+    let public = term.quit();
+    assert!(!public.contains("F11 leader") && !public.contains("Ctrl+X Enter"));
 }

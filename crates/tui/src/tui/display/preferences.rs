@@ -411,3 +411,29 @@ fn continuous_diff_is_opt_in_and_merges_without_overwriting_a_second_terminal() 
     assert!(all.save(dir, Some(original)).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
 }
+
+#[test]
+fn shortcut_preferences_merge_independently_and_omit_defaults_on_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SETTINGS);
+    let base = TranscriptDisplay::default();
+    let mut one = base;
+    one.change(Setting::ExtraLeader, false);
+    one.change(Setting::AltArrows, false);
+    one.save(dir.path(), Some(base)).unwrap();
+    let mut two = base;
+    two.change(Setting::LeaderDigits, false);
+    two.save(dir.path(), Some(base)).unwrap();
+    let both = TranscriptDisplay::load(dir.path());
+    assert!(both.f11_leader && both.alt_arrow_tabs && both.leader_pins);
+    base.save(dir.path(), Some(both)).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    for field in ["f11_leader", "alt_arrow_tabs", "leader_pins"] {
+        assert!(!raw.contains(field));
+        let invalid = format!(r#"{{"{field}":"untrusted","mouse_capture":false}}"#);
+        std::fs::write(&path, &invalid).unwrap();
+        assert_eq!(TranscriptDisplay::load(dir.path()), base);
+        assert!(one.save(dir.path(), Some(base)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+    }
+}

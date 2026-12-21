@@ -104,10 +104,14 @@ pub(super) struct TranscriptDisplay {
     turn_summary: TurnSummaries,
     pub prompt_hints: bool,
     tab_strip: TabStrip,
+    pub vertical_tabs: bool,
     pub mouse_capture: bool,
     wheel_quarters: u8,
     acceleration: bool,
     leader_ms: u16,
+    pub f11_leader: bool,
+    pub leader_pins: bool,
+    pub alt_arrow_tabs: bool,
 }
 
 impl Default for TranscriptDisplay {
@@ -136,10 +140,14 @@ impl Default for TranscriptDisplay {
             turn_summary: TurnSummaries::Auto,
             prompt_hints: true,
             tab_strip: TabStrip::default(),
+            vertical_tabs: false,
             mouse_capture: true,
             wheel_quarters: (super::state::MOUSE_SCROLL_LINES * 4) as u8,
             acceleration: false,
             leader_ms: 2_000,
+            f11_leader: false,
+            leader_pins: false,
+            alt_arrow_tabs: false,
         }
     }
 }
@@ -162,6 +170,10 @@ pub(super) enum Setting {
     Speed,
     Acceleration,
     Leader,
+    ExtraLeader,
+    LeaderDigits,
+    AltArrows,
+    TabLayout,
     Title,
     FileContext,
     PasteSummary,
@@ -176,7 +188,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 31] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -202,6 +214,10 @@ impl Setting {
         Self::Bell,
         Self::ImagePreviews,
         Self::Sidebar,
+        Self::ExtraLeader,
+        Self::LeaderDigits,
+        Self::AltArrows,
+        Self::TabLayout,
         // Keep the Mini controls anchored to End and End, Up.
         Self::TurnSummary,
         Self::Colors,
@@ -228,6 +244,10 @@ impl Setting {
             Self::Speed => "Scroll speed",
             Self::Acceleration => "Scroll acceleration",
             Self::Leader => "Ctrl+X timeout",
+            Self::ExtraLeader => "F11 leader",
+            Self::LeaderDigits => "Leader digits",
+            Self::AltArrows => "Alt+↑ / ↓",
+            Self::TabLayout => "Tab layout",
             Self::Title => "Terminal title",
             Self::Bell => "Terminal bell",
             Self::FileContext => "File context",
@@ -278,7 +298,11 @@ impl Setting {
             Self::ImagePreviews => "Show staged images in a full-screen prompt when space and color allow. Ctrl+X I opens the full preview.",
             Self::Sidebar => "Usage, task progress and MCP connections on wide primary chats (over 120 columns). Hidden in Mini.",
             Self::Colors => "Auto follows NO_COLOR. Launch flags --mono and --color override this setting.",
-            Self::Leader => "Wait 250 to 10000 milliseconds for a shortcut after Ctrl+X.",
+            Self::Leader => "Wait 250 to 10000 milliseconds for a shortcut after Ctrl+X or the optional F11.",
+            Self::ExtraLeader => "Also start Ctrl+X shortcuts with F11 if your terminal passes it through. F11 then ? shows the guide.",
+            Self::LeaderDigits => "Ctrl+X then 1…9 opens a tab or pinned chat. 0 stays tab 10. Ctrl+digits and Alt+digits stay independent.",
+            Self::AltArrows => "Move between sent prompts or open tabs. Alt+Shift+↑ / ↓ still visits unread tabs.",
+            Self::TabLayout => "Vertical lists tabs on the left. Narrow windows use the horizontal strip. Ctrl+X T opens all tabs.",
         }
     }
 }
@@ -333,7 +357,14 @@ impl TranscriptDisplay {
             if values.get("bell").is_some_and(|v| v == "off") {
                 values.remove("bell");
             }
-            for key in ["image_previews", "diff_continuous"] {
+            for key in [
+                "image_previews",
+                "diff_continuous",
+                "f11_leader",
+                "leader_pins",
+                "alt_arrow_tabs",
+                "vertical_tabs",
+            ] {
                 if values.get(key).and_then(|v| v.as_bool()) == Some(false) {
                     values.remove(key);
                 }
@@ -445,6 +476,13 @@ impl TranscriptDisplay {
             Setting::Colors => self.colors.label(),
             Setting::ImagePreviews => toggle(self.image_previews),
             Setting::Sidebar => toggle(self.sidebar),
+            Setting::TabLayout => {
+                if self.vertical_tabs {
+                    "Vertical"
+                } else {
+                    "Horizontal"
+                }
+            }
             Setting::Hints => toggle(self.prompt_hints),
             Setting::Tabs => match self.tab_strip {
                 TabStrip::Auto => "Auto",
@@ -455,6 +493,21 @@ impl TranscriptDisplay {
             Setting::Speed => return format!("{:.2} lines", f32::from(self.wheel_quarters) / 4.0),
             Setting::Acceleration => toggle(self.acceleration),
             Setting::Leader => return format!("{} ms", self.leader_ms),
+            Setting::ExtraLeader => toggle(self.f11_leader),
+            Setting::LeaderDigits => {
+                if self.leader_pins {
+                    "Pinned chats"
+                } else {
+                    "Tabs"
+                }
+            }
+            Setting::AltArrows => {
+                if self.alt_arrow_tabs {
+                    "Tabs"
+                } else {
+                    "Prompts"
+                }
+            }
         }
         .to_owned()
     }
@@ -548,6 +601,10 @@ impl TranscriptDisplay {
                 };
             }
             Setting::Acceleration => self.acceleration = !self.acceleration,
+            Setting::ExtraLeader => self.f11_leader = !self.f11_leader,
+            Setting::LeaderDigits => self.leader_pins = !self.leader_pins,
+            Setting::AltArrows => self.alt_arrow_tabs = !self.alt_arrow_tabs,
+            Setting::TabLayout => self.vertical_tabs = !self.vertical_tabs,
             Setting::Leader => {
                 self.leader_ms = if reverse {
                     self.leader_ms.saturating_sub(250).max(250)
@@ -639,6 +696,8 @@ impl AppState {
                 | Setting::Scrollbar
                 | Setting::ImagePreviews
                 | Setting::Sidebar
+                | Setting::Tabs
+                | Setting::TabLayout
                 | Setting::Exploration
                 | Setting::Summaries
                 | Setting::TurnSummary

@@ -69,15 +69,28 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 26 }
+        Overlay::Transcript { selected: 30 }
     ));
-    assert_eq!(Setting::ALL[26], Setting::Colors);
+    assert_eq!(Setting::ALL[30], Setting::Colors);
     press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 25 }
+        Overlay::Transcript { selected: 29 }
     ));
-    assert_eq!(Setting::ALL[25], Setting::TurnSummary);
+    assert_eq!(Setting::ALL[29], Setting::TurnSummary);
+    for (index, expected) in [
+        (28, Setting::TabLayout),
+        (27, Setting::AltArrows),
+        (26, Setting::LeaderDigits),
+        (25, Setting::ExtraLeader),
+    ] {
+        press(&mut host, KeyCode::Up).await;
+        assert!(
+            matches!(host.state.overlay, Overlay::Transcript { selected } if selected == index)
+        );
+        assert_eq!(Setting::ALL[index], expected);
+        assert!(rendered_screen(&host.state).contains(expected.label()));
+    }
     press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
@@ -102,6 +115,10 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
         (KeyCode::Down, 22, Setting::Bell, "Terminal bell"),
         (KeyCode::Down, 23, Setting::ImagePreviews, "Image previews"),
         (KeyCode::Down, 24, Setting::Sidebar, "Session sidebar"),
+        (KeyCode::Down, 25, Setting::ExtraLeader, "F11 leader"),
+        (KeyCode::Down, 26, Setting::LeaderDigits, "Leader digits"),
+        (KeyCode::Down, 27, Setting::AltArrows, "Alt+↑ / ↓"),
+        (KeyCode::Down, 28, Setting::TabLayout, "Tab layout"),
     ] {
         press(&mut host, key).await;
         let Overlay::Transcript { selected } = host.state.overlay else {
@@ -115,14 +132,14 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::Down).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 25 }
+        Overlay::Transcript { selected: 29 }
     ));
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 26 }
+        Overlay::Transcript { selected: 30 }
     ));
-    assert_eq!(Setting::ALL[26], Setting::Colors);
+    assert_eq!(Setting::ALL[30], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -500,5 +517,42 @@ async fn settings_arrows_change_only_the_visible_result_and_keep_the_filter() {
     press(&mut host, KeyCode::F(3)).await;
     assert!(host.state.overlay.is_none());
     assert!(host.state.composer.history().is_empty() && provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn navigation_shortcuts_are_searchable_local_reversible_and_survive_restart() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let before = host.state.view;
+    for (query, setting) in [
+        ("f11", Setting::ExtraLeader),
+        ("leader digits", Setting::LeaderDigits),
+        ("alt arrows", Setting::AltArrows),
+    ] {
+        submit_draft(&mut host, &format!("/settings {query}")).await;
+        let page = settings_screen(&mut host);
+        assert!(page.contains(setting.label()), "{page}");
+        press(&mut host, KeyCode::Right).await;
+        assert_ne!(host.state.view.value(setting), before.value(setting));
+        press(&mut host, KeyCode::F(3)).await;
+    }
+    let saved = host.state.view;
+    assert!(saved.alt_arrow_tabs && saved.leader_pins && saved.f11_leader);
+    drop(host);
+    let mut host = test_host(&fixture).await;
+    assert_eq!(host.state.view, saved);
+    host.state.composer.set_text("local draft");
+    press(&mut host, KeyCode::F(3)).await;
+    press(&mut host, KeyCode::Char('r')).await;
+    press(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.view, before);
+    assert_eq!(host.state.composer.text(), "local draft");
+    assert_eq!(
+        crate::tui::display::TranscriptDisplay::load(&fixture.paths.data_dir),
+        before
+    );
+    assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }

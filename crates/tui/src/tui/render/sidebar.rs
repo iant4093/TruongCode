@@ -11,7 +11,7 @@ use ratatui::{
 const WIDTH: u16 = 42;
 const MIN_HEIGHT: u16 = 14;
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) -> Rect {
+pub(super) fn content_width(area: Rect, state: &AppState) -> u16 {
     if !state.view.sidebar
         || area.width <= 120
         || area.height < MIN_HEIGHT
@@ -19,6 +19,15 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
         || state.worker_parent.is_some()
         || state.mini_replay.is_some()
     {
+        area.width
+    } else {
+        area.width - WIDTH
+    }
+}
+
+pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) -> Rect {
+    let width = content_width(area, state);
+    if width == area.width {
         return area;
     }
     let panel = Rect::new(area.right() - WIDTH, area.y, WIDTH, area.height);
@@ -126,8 +135,5 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
     }
     rows.push(Line::styled("/mcps · Manage connections", muted));
     frame.render_widget(Paragraph::new(rows).style(style).block(block), panel);
-    Rect {
-        width: area.width - WIDTH,
-        ..area
-    }
+    Rect { width, ..area }
 }

@@ -406,6 +406,8 @@ export interface SearchHighlight {
 export interface SessionSearchSnippet {
   /** Which content matched: the title, message text or tool content. */
   source: SearchSource;
+  /** Only ordinary prompt or reply text has a visible message target. */
+  message_id?: string;
   /** Sanitized plain text (markdown markers/control chars stripped, ≤160 chars). */
   text: string;
   /** Query highlights in `text` (UTF-16 offsets, ascending, disjoint). */

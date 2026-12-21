@@ -473,11 +473,7 @@ impl Host {
                 self.state.tabs.mark_unread(id);
                 if let Some(position) = self.state.tabs.open.iter().position(|tab| tab.id == id) {
                     let number = position + 1;
-                    let action = if number <= 10 {
-                        format!("Ctrl+X {}", number % 10)
-                    } else {
-                        "Ctrl+X T".into()
-                    };
+                    let action = self.state.view.tab_hint(number);
                     let message = if failed {
                         "stopped"
                     } else if done {

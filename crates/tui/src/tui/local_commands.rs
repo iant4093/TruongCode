@@ -372,7 +372,7 @@ impl Host {
             model
         };
         let message = format!(
-            "{} · {} · {}\n{model}\n{}",
+            "{} · {} · {}\n{model}\n{}\n/status history · inspect steps and jump to replies",
             self.session_id,
             self.state.mode.as_str(),
             self.state.active_agent.as_deref().unwrap_or("default"),

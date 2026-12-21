@@ -530,8 +530,12 @@ impl AppState {
                 "F10",
             ),
             (Action::Latest, "Follow latest message", "Ctrl+End"),
-            (Action::Previous, "Previous prompt", "Alt+↑"),
-            (Action::Next, "Next prompt", "Alt+↓"),
+            (
+                Action::Previous,
+                "Previous prompt",
+                self.view.prompt_hint(false),
+            ),
+            (Action::Next, "Next prompt", self.view.prompt_hint(true)),
             (Action::Unread, "Next unread tab", "Alt+Shift+↓"),
             (Action::Reopen, "Reopen closed tab", "Ctrl+X U"),
             (

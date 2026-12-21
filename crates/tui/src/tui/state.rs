@@ -1254,6 +1254,8 @@ pub enum Overlay {
     Todos(super::todos::View),
     /// Local usage over retained workspace history.
     Stats(Box<super::stats::View>),
+    /// Usage for the assistant steps shown in this transcript.
+    UsageHistory(Box<super::usage::history::History>),
     /// In-memory system diagnostics for the current chat.
     Debug(Box<super::debug::View>),
     /// Independent top-level branches of the current chat.
@@ -1401,6 +1403,7 @@ impl Overlay {
                 | Overlay::Aside(_)
                 | Overlay::Goal(_)
                 | Overlay::Diagnostics(_)
+                | Overlay::UsageHistory(_)
                 | Overlay::Stats(_)
                 | Overlay::Todos(_)
                 | Overlay::Lineage(_)
@@ -3726,6 +3729,7 @@ impl AppState {
                 | Overlay::Settings(_)
                 | Overlay::Export(_)
                 | Overlay::Fork(_)
+                | Overlay::UsageHistory(_)
                 | Overlay::Stats(_)
                 | Overlay::Todos(_)
                 | Overlay::Lineage(_)
@@ -3999,6 +4003,7 @@ impl AppState {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
             Overlay::Todos(menu) => menu.scroll(delta),
+            Overlay::UsageHistory(menu) => menu.scroll(delta),
             Overlay::Stats(menu) => menu.scroll(delta),
             Overlay::Debug(menu) => menu.scroll(delta),
             Overlay::Lineage(menu) => {
@@ -4173,6 +4178,7 @@ impl AppState {
             | Overlay::Goal(_)
             | Overlay::Diagnostics(_)
             | Overlay::Todos(_)
+            | Overlay::UsageHistory(_)
             | Overlay::Stats(_)
             | Overlay::Lineage(_)
             | Overlay::Debug(_)

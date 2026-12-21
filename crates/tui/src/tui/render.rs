@@ -71,6 +71,7 @@ mod stash;
 mod stats;
 pub(super) mod tab_strip;
 mod todos;
+mod usage;
 mod workers;
 mod workspace_chats;
 
@@ -447,12 +448,10 @@ fn draw_frame(
         );
     }
     let status_height = 1u16.min(area.height);
-    let tabs_height = u16::from(tab_strip_visible(area, state));
     let footer_height = u16::from(area.height > status_height && show_footer(state));
     let remaining = area
         .height
         .saturating_sub(status_height)
-        .saturating_sub(tabs_height)
         .saturating_sub(footer_height);
     let images = state
         .prompt_images
@@ -468,6 +467,23 @@ fn draw_frame(
         composer_height(state, area.width).saturating_add(extra)
     }
     .min(remaining);
+    // The vertical layout shares only the transcript. Determine its
+    // available width after reserving the complete composer and sidebar.
+    let visible = tab_strip_visible(area, state);
+    let tab_width = if visible && state.view.vertical_tabs {
+        vertical_tab_width(
+            Rect {
+                height: remaining.saturating_sub(composer_height),
+                ..area
+            },
+            state,
+        )
+    } else {
+        0
+    };
+    let tabs_height = u16::from(visible && tab_width == 0);
+    let remaining = remaining.saturating_sub(tabs_height);
+    let composer_height = composer_height.min(remaining);
     let transcript_height = remaining.saturating_sub(composer_height);
 
     let status_area = Rect::new(area.x, area.y, area.width, status_height);
@@ -492,12 +508,20 @@ fn draw_frame(
     } else {
         render_status(frame, status_area, state, &theme);
     }
-    let tabs = if tabs_height > 0 {
+    let mut transcript_area = sidebar::draw(frame, transcript_area, state, &theme);
+    let tabs = if tab_width > 0 {
+        let column = Rect {
+            width: tab_width,
+            ..transcript_area
+        };
+        transcript_area.x = column.right();
+        transcript_area.width -= tab_width;
+        render_tab_column(frame, column, state, &theme, interactive)
+    } else if tabs_height > 0 {
         render_tab_strip(frame, tabs_area, state, &theme, interactive)
     } else {
         None
     };
-    let transcript_area = sidebar::draw(frame, transcript_area, state, &theme);
     let content = transcript_content(transcript_area, state);
     let width = usize::from(content.width).max(1);
     let preview = super::find::Preview::new(state, width);
@@ -1771,7 +1795,10 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
     }
     let mut spans: Vec<Span<'static>> = Vec::new();
     if state.leader_pending() {
-        spans.push(Span::styled(" Ctrl+X ", theme.keycap()));
+        spans.push(Span::styled(
+            format!(" {} ", state.view.leader_label()),
+            theme.keycap(),
+        ));
         for (key, label) in [
             ("?", "guide"),
             ("Esc", "cancel"),
@@ -2058,6 +2085,11 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "↑↓", "select", theme);
             add_key_hint(&mut spans, "Enter", "open chat", theme);
             add_key_hint(&mut spans, "Esc", "back", theme);
+        }
+        Overlay::UsageHistory(_) => {
+            add_key_hint(&mut spans, "↑↓", "step", theme);
+            add_key_hint(&mut spans, "Enter", "jump", theme);
+            add_key_hint(&mut spans, "Esc", "close", theme);
         }
         Overlay::Stats(_) => {
             add_key_hint(&mut spans, "← →", "range", theme);
@@ -2816,6 +2848,7 @@ fn render_modal_overlays(
         Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),
         Overlay::Jobs(menu) => jobs::draw(frame, area, menu, theme),
         Overlay::Workers(menu) => workers::draw(frame, area, menu, theme),
+        Overlay::UsageHistory(menu) => usage::draw(frame, area, menu, state, theme),
         Overlay::Stats(menu) => {
             stats::draw(frame, menu, theme);
         }
@@ -3659,6 +3692,124 @@ fn tab_strip_visible(area: Rect, state: &AppState) -> bool {
         && area.width >= 30
 }
 
+fn vertical_tab_width(area: Rect, state: &AppState) -> u16 {
+    if area.height < 6 {
+        return 0;
+    }
+    let available = Rect {
+        width: sidebar::content_width(area, state),
+        ..area
+    };
+    // Keep at least 64 text columns after the optional scrollbar. A
+    // narrower space uses the existing horizontal strip with no lost tabs.
+    let width = transcript_content(available, state)
+        .width
+        .saturating_sub(64)
+        .min(42);
+    if width >= 24 {
+        width
+    } else {
+        0
+    }
+}
+
+fn tab_label(
+    state: &AppState,
+    theme: &Theme,
+    index: usize,
+    tab: &super::tabs::Tab,
+    slot: usize,
+    interactive: bool,
+) -> Span<'static> {
+    let selected = Some(tab.id) == state.session_id;
+    let color = if selected {
+        theme.accent
+    } else if tab.unread {
+        theme.secondary
+    } else {
+        theme.muted
+    };
+    let mut style = Style::new().fg(color);
+    if selected {
+        style = style.bg(theme.selection_bg).add_modifier(Modifier::BOLD);
+    }
+    let unread = match state.tabs.running.get(&tab.id) {
+        Some(activity) if activity.waiting => " ?",
+        Some(_) => " …",
+        None if tab.unread => "●",
+        None => "",
+    };
+    let draft = if state.tab_has_draft(tab.id) { "*" } else { "" };
+    let worker = if tab.parent.is_some() { "↳ " } else { "" };
+    let title = format!(" {}{draft}{unread} {worker}{}", index + 1, tab.title);
+    let clipped = truncate_display(&title, slot.saturating_sub(1));
+    let pad = slot.saturating_sub(Span::raw(&clipped).width());
+    let label = format!("{clipped}{}", " ".repeat(pad));
+    if interactive && state.tab_pointer.highlighted(tab.id) {
+        style = style.fg(theme.accent).add_modifier(Modifier::UNDERLINED);
+    }
+    Span::styled(label, style)
+}
+
+fn render_tab_column(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    interactive: bool,
+) -> Option<tab_strip::Projection> {
+    let tabs = &state.tabs.open;
+    let active = tabs
+        .iter()
+        .position(|tab| Some(tab.id) == state.session_id)?;
+    let block = Block::new()
+        .borders(Borders::RIGHT)
+        .border_style(Style::new().fg(theme.border))
+        .style(Style::new().bg(theme.surface));
+    let inner = block.inner(area);
+    let mut map = if interactive {
+        tab_strip::Projection::new(inner, state)
+    } else {
+        None
+    };
+    let width = usize::from(inner.width);
+    let height = usize::from(inner.height);
+    let overflow = tabs.len() > height.saturating_sub(1);
+    let count = tabs
+        .len()
+        .min(height.saturating_sub(1 + usize::from(overflow)));
+    let start = active.saturating_sub(count / 2).min(tabs.len() - count);
+    let mut header = format!(" Open tabs · {}", tabs.len());
+    if start > 0 {
+        header.push_str(&format!("  ↑{start}"));
+    }
+    let mut lines = vec![Line::styled(
+        header,
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+    )];
+    for (index, tab) in tabs.iter().enumerate().skip(start).take(count) {
+        let span = tab_label(state, theme, index, tab, width, map.is_some());
+        if let Some(map) = &mut map {
+            map.add(index, tab.identity(), 0, lines.len(), span.width());
+        }
+        lines.push(Line::from(span));
+    }
+    if overflow {
+        let below = tabs.len() - start - count;
+        let more = if below == 0 {
+            String::new()
+        } else {
+            format!("↓{below}  ")
+        };
+        lines.push(Line::styled(
+            format!(" {more}Ctrl+X T all tabs"),
+            theme.muted_style(),
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+    map
+}
+
 fn render_tab_strip(
     frame: &mut Frame,
     area: Rect,
@@ -3692,39 +3843,12 @@ fn render_tab_strip(
     let mut column = line.iter().map(Span::width).sum::<usize>();
     for (offset, tab) in tabs.iter().skip(start).take(count).enumerate() {
         let index = start + offset;
-        let selected = index == active;
-        let color = if selected {
-            theme.accent
-        } else if tab.unread {
-            theme.secondary
-        } else {
-            theme.muted
-        };
-        let mut style = Style::new().fg(color);
-        if selected {
-            style = style.bg(theme.selection_bg).add_modifier(Modifier::BOLD);
-        }
-        let unread = match state.tabs.running.get(&tab.id) {
-            Some(activity) if activity.waiting => " ?",
-            Some(_) => " …",
-            None if tab.unread => "●",
-            None => "",
-        };
-        let draft = if state.tab_has_draft(tab.id) { "*" } else { "" };
-        let worker = if tab.parent.is_some() { "↳ " } else { "" };
-        let title = format!(" {}{draft}{unread} {worker}{}", index + 1, tab.title);
-        let clipped = truncate_display(&title, slot.saturating_sub(1));
-        let pad = slot.saturating_sub(Span::raw(&clipped).width());
-        let label = format!("{clipped}{}", " ".repeat(pad));
-        let cells = Span::raw(&label).width();
+        let span = tab_label(state, theme, index, tab, slot, map.is_some());
         if let Some(map) = &mut map {
-            map.add(index, tab.identity(), column, cells);
-            if state.tab_pointer.highlighted(tab.id) {
-                style = style.fg(theme.accent).add_modifier(Modifier::UNDERLINED);
-            }
+            map.add(index, tab.identity(), column, 0, span.width());
         }
-        column += cells;
-        line.push(Span::styled(label, style));
+        column += span.width();
+        line.push(span);
     }
     let remaining = tabs.len().saturating_sub(start + count);
     if remaining > 0 {
@@ -4352,7 +4476,10 @@ fn render_help(
         Line::from(vec![
             Span::styled(format!(" {key} "), theme.keycap()),
             Span::raw("  "),
-            Span::styled(*action, Style::new().fg(theme.text)),
+            Span::styled(
+                state.view.binding_action(key, action),
+                Style::new().fg(theme.text),
+            ),
         ])
     };
     // A bare "/" opens the palette. Named commands belong alongside
@@ -4417,9 +4544,9 @@ fn render_help(
     }
     content.push(Line::from(Span::styled(
         if leader {
-            "Press Ctrl+X, then the key"
+            format!("Press {}, then the key", state.view.leader_label())
         } else {
-            "Ctrl+X shortcuts"
+            format!("{} shortcuts", state.view.leader_label())
         },
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
     )));
@@ -4437,11 +4564,10 @@ fn render_help(
     frame.render_widget(Clear, rect);
     let block = modal_block(
         if leader {
-            "Ctrl+X shortcuts · Esc close"
+            format!("{} shortcuts · Esc close", state.view.leader_label())
         } else {
-            "help · keymap & commands · Press Esc to close"
-        }
-        .to_owned(),
+            "help · keymap & commands · Press Esc to close".to_owned()
+        },
         theme.accent,
         theme,
     );

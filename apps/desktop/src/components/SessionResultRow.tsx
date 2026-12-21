@@ -72,6 +72,7 @@ export function SessionResultRow({
   hidden = false,
   search,
   onOpen,
+  onPickSnippet,
   onBackground,
   onUnarchive,
   onUnhide,
@@ -93,6 +94,7 @@ export function SessionResultRow({
   /** T24 full-text hit: match count + snippets rendered under the title line. */
   search?: Pick<SessionSearchHit, 'match_count' | 'snippets'>;
   onOpen: (sessionId: string) => void;
+  onPickSnippet?: (index: number) => void;
   onBackground?: BackgroundOpen;
   /** Present on Search rows when the session is archived (Unarchive button). */
   onUnarchive?: (sessionId: string) => void;
@@ -119,7 +121,12 @@ export function SessionResultRow({
       event.stopPropagation();
       if (hint) onBackground(session, event.currentTarget);
     } else if (event.button === 0 && event.type === 'click') {
-      onOpen(session.id);
+      const snippet = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-snippet-index]') : null;
+      if (onPickSnippet && snippet && event.currentTarget.contains(snippet)) {
+        onPickSnippet(Number(snippet.dataset.snippetIndex));
+      } else {
+        onOpen(session.id);
+      }
     }
   }
   return (
@@ -249,6 +256,7 @@ export function SessionResultRow({
                   className="session-result-snippet"
                   key={`${snippet.source}-${index}`}
                   data-source={snippet.source}
+                  data-snippet-index={index}
                 >
                   <span className="session-result-source">{sourceLabel(snippet.source)}</span>
                   <span className="session-result-snippet-text">

@@ -64,6 +64,6 @@ export const StreamingText = memo(function StreamingText({ streaming, ...markdow
   }, [streaming, retain, text]);
 
   return streaming || retain
-    ? <div ref={root} className="md-streaming" />
+    ? <div ref={root} className="md-streaming" data-find-message-id={markdown.findMessageId} />
     : <MarkdownView {...markdown} />;
 });

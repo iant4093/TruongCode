@@ -1,18 +1,18 @@
 //! Only the unobscured, interactive frame can install pointer targets.
 //! The capture holds IDs and cell coordinates, never titles or draft text.
 use crate::tui::{
+    display::TranscriptDisplay,
     state::{AppState, Effect, TabAction},
     tabs::Identity,
     workspace::DirectoryId,
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Rect;
-use std::ops::Range;
+use ratatui::layout::{Position, Rect};
 use uuid::Uuid;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Hit {
-    columns: Range<u16>,
+    cells: Rect,
     index: usize,
     owner: Identity,
 }
@@ -23,6 +23,7 @@ pub(super) struct Projection {
     owner: Uuid,
     epoch: u64,
     count: usize,
+    view: TranscriptDisplay,
     hits: Vec<Hit>,
 }
 
@@ -36,21 +37,33 @@ impl Projection {
             owner: state.session_id?,
             epoch: state.transcript_epoch,
             count: state.tabs.open.len(),
+            view: state.view,
             hits: Vec::new(),
         })
     }
 
-    pub(super) fn add(&mut self, index: usize, owner: Identity, offset: usize, width: usize) {
-        let Some(limit) = offset
-            .checked_add(width)
-            .filter(|&end| end <= usize::from(self.area.width))
-        else {
+    pub(super) fn add(
+        &mut self,
+        index: usize,
+        owner: Identity,
+        column: usize,
+        row: usize,
+        width: usize,
+    ) {
+        if row >= usize::from(self.area.height)
+            || width == 0
+            || column.saturating_add(width) > usize::from(self.area.width)
+        {
             return;
-        };
-        let start = self.area.x.saturating_add(offset as u16);
-        let end = self.area.x.saturating_add(limit as u16);
+        }
+        let cells = Rect::new(
+            self.area.x.saturating_add(column as u16),
+            self.area.y.saturating_add(row as u16),
+            width as u16,
+            1,
+        );
         self.hits.push(Hit {
-            columns: start..end,
+            cells,
             index,
             owner,
         });
@@ -59,6 +72,7 @@ impl Projection {
     fn current(&self, state: &AppState) -> bool {
         state.session_id == Some(self.owner)
             && self.epoch == state.transcript_epoch
+            && state.view == self.view
             && state.view.tabs_visible(self.count)
             && state.tabs.open.len() == self.count
             && self.hits.iter().all(|hit| {
@@ -70,12 +84,10 @@ impl Projection {
             })
     }
     fn hit(&self, event: MouseEvent) -> Option<Uuid> {
-        if event.row != self.area.y {
-            return None;
-        }
+        let cell = Position::new(event.column, event.row);
         self.hits
             .iter()
-            .find(|hit| hit.columns.contains(&event.column))
+            .find(|hit| hit.cells.contains(cell))
             .map(|hit| hit.owner.id)
     }
 }

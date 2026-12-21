@@ -159,7 +159,8 @@ const SNAPSHOT: &str = r#"
       try {
         const link = new URL(el.getAttribute('href'), document.baseURI);
         if (link.protocol === 'https:' || link.protocol === 'http:') {
-          line += ' -> ' + paint(link.origin + link.pathname, 160);
+          const path = /%(?:25|3f|23|3a|40|3d|26)/i.test(link.pathname) ? '/[omitted]' : link.pathname;
+          line += ' -> ' + paint(link.origin + path, 160);
         }
       } catch {}
     }

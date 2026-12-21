@@ -62,6 +62,7 @@ use crate::tui::state::{
 };
 
 mod edit;
+mod shortcuts;
 
 /// Additional draft shortcuts in the help overlay.
 pub(super) const EDIT_BINDINGS: &[(&str, &str)] = &[
@@ -129,7 +130,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Enter or Ctrl+U in /queue", "Restore draft · Del twice removes"),
     ("Ctrl+S", "Steer this turn · running shells continue in background"),
     ("Ctrl+N", "Start a new session"),
-    ("Ctrl+X T / 1…0", "Browse tabs / select tab 1…10"),
+    (shortcuts::LEADER_DIGITS, "Browse tabs / select tab 1…10 · also Ctrl+1…0"),
     ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab · keep turns running"),
     ("Ctrl+X [ / ]", "Previous / next tab"),
     ("Alt+Shift+↑ / ↓", "Previous / next unread tab"),
@@ -186,7 +187,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F9 / Shift+F9 / F10", "Stash / restore / browse drafts · S saves a copy · Tab lists saved"),
     ("Ctrl+F / Super+F", "Find visible messages in this chat"),
     ("Ctrl+F in a permission prompt", "Toggle full screen · PgUp / PgDn or wheel to read"),
-    ("Alt+↑ / ↓", "Previous or next prompt"),
+    (shortcuts::ALT_ARROWS, "Previous or next prompt"),
     ("Super+Alt+[ / ]", "Previous or next prompt in enhanced terminals"),
     ("Alt+PgUp / PgDn", "Previous or next message"),
     ("Ctrl+Home / End", "First message or follow latest"),
@@ -344,10 +345,7 @@ impl AppState {
             return self.handle_overlay_key(key);
         }
 
-        if key.kind == KeyEventKind::Press
-            && key.modifiers == KeyModifiers::CONTROL
-            && matches!(key.code, KeyCode::Char('x' | 'X'))
-        {
+        if key.kind == KeyEventKind::Press && self.view.leader_key(key) {
             self.reset_interrupt();
             self.leader_at = Some(now);
             self.suppress_repeat = true;
@@ -389,12 +387,8 @@ impl AppState {
             return Vec::new();
         }
 
-        if let Some(slot) = pin_shortcut(key) {
-            return if key.kind == KeyEventKind::Press {
-                self.request_pinned(slot, false)
-            } else {
-                Vec::new()
-            };
+        if let Some(effects) = self.navigation_effects(key, false) {
+            return effects;
         }
 
         // 4. Ctrl+C always means cancel (busy) or arm/complete double-tap quit.
@@ -425,43 +419,40 @@ impl AppState {
         // Any other key disarms a pending idle quit.
         self.reset_interrupt();
 
-        if key.kind == KeyEventKind::Press {
-            if key.modifiers == KeyModifiers::CONTROL
-                && matches!(key.code, KeyCode::Char('b' | 'B'))
-                && self.overlay.is_none()
+        if key.kind == KeyEventKind::Press
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('b' | 'B'))
+            && self.overlay.is_none()
+        {
+            if let (Some(session), Some((message, _))) =
+                (self.session_id, self.foreground_shells().next())
             {
-                if let (Some(session), Some((message, _))) =
-                    (self.session_id, self.foreground_shells().next())
-                {
-                    let calls = self
-                        .foreground_shells()
-                        .take_while(|(id, _)| *id == message)
-                        .map(|(_, call)| call.to_owned())
-                        .collect();
-                    return vec![Effect::BackgroundShells {
-                        session,
-                        message,
-                        calls,
-                    }];
-                }
+                let calls = self
+                    .foreground_shells()
+                    .take_while(|(id, _)| *id == message)
+                    .map(|(_, call)| call.to_owned())
+                    .collect();
+                return vec![Effect::BackgroundShells {
+                    session,
+                    message,
+                    calls,
+                }];
             }
-            if let Some(action) = self.tab_shortcut(key, false) {
-                return self.tab_request(action, false);
+        }
+        #[cfg(unix)]
+        if key.kind == KeyEventKind::Press
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('z' | 'Z'))
+        {
+            if self.busy || self.cancelling {
+                self.push_notice(
+                    NoticeKind::Warning,
+                    "Wait for the turn to finish before suspending.",
+                );
+                return Vec::new();
             }
-            #[cfg(unix)]
-            if key.modifiers == KeyModifiers::CONTROL
-                && matches!(key.code, KeyCode::Char('z' | 'Z'))
-            {
-                if self.busy || self.cancelling {
-                    self.push_notice(
-                        NoticeKind::Warning,
-                        "Wait for the turn to finish before suspending.",
-                    );
-                    return Vec::new();
-                }
-                self.suppress_repeat = true;
-                return vec![Effect::Terminal(crate::tui::state::TerminalAction::Suspend)];
-            }
+            self.suppress_repeat = true;
+            return vec![Effect::Terminal(crate::tui::state::TerminalAction::Suspend)];
         }
 
         // Terminals report Shift+Tab as either BackTab or a modified Tab.
@@ -765,11 +756,6 @@ impl AppState {
             }
         }
 
-        if alt && matches!(key.code, KeyCode::Up | KeyCode::Down) {
-            self.adjacent_prompt(key.code == KeyCode::Down);
-            return Vec::new();
-        }
-
         // 8. Tab toggles BUILD <-> PLAN when no completion popup is open.
         if key.code == KeyCode::Tab && !alt {
             return self.toggle_mode();
@@ -968,8 +954,8 @@ impl AppState {
     // Unbound sequences are consumed. Their final key must never edit
     // the draft, submit it, enter a shell, or act on a completion popup.
     fn leader_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        if let Some(action) = self.tab_shortcut(key, true) {
-            return self.tab_request(action, false);
+        if let Some(effects) = self.navigation_effects(key, true) {
+            return effects;
         }
         if key.code == KeyCode::Char('?')
             || (key.modifiers == KeyModifiers::SHIFT && key.code == KeyCode::Char('/'))
@@ -1067,53 +1053,6 @@ impl AppState {
             };
         }
         Vec::new()
-    }
-
-    fn tab_shortcut(&self, key: KeyEvent, leader: bool) -> Option<TabAction> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Char('t' | 'T') if leader => Some(TabAction::Browse {
-                query: String::new(),
-                focus: self.session_id,
-            }),
-            KeyCode::Char('u' | 'U') if leader => Some(TabAction::Reopen),
-            KeyCode::Char('d' | 'D') if leader => self.session_id.map(TabAction::Close),
-            // Only enhanced keyboard protocols distinguish Ctrl+I from Tab.
-            // Ordinary Tab remains the completion key.
-            KeyCode::Char('i' | 'I')
-                if key.modifiers == KeyModifiers::CONTROL && key.kind == KeyEventKind::Press =>
-            {
-                Some(TabAction::History { forward: true })
-            }
-            KeyCode::Char('{' | '}') if leader && key.kind == KeyEventKind::Press => {
-                Some(TabAction::History {
-                    forward: key.code == KeyCode::Char('}'),
-                })
-            }
-            KeyCode::Char('[' | ']') if leader => Some(TabAction::Cycle {
-                reverse: key.code == KeyCode::Char('['),
-                unread: false,
-            }),
-            KeyCode::Char('t' | 'T') if ctrl && shift && !alt => Some(TabAction::Reopen),
-            KeyCode::Char('w' | 'W') if ctrl && !alt && shift => {
-                self.session_id.map(TabAction::Close)
-            }
-            KeyCode::Char(ch @ '0'..='9') if leader || (ctrl && !alt && !shift) => {
-                let number = usize::from(ch as u8 - b'0');
-                Some(TabAction::Slot((number + 9) % 10))
-            }
-            KeyCode::Tab | KeyCode::BackTab if ctrl && !alt => Some(TabAction::Cycle {
-                reverse: shift || key.code == KeyCode::BackTab,
-                unread: false,
-            }),
-            KeyCode::Up | KeyCode::Down if alt && shift && !ctrl => Some(TabAction::Cycle {
-                reverse: key.code == KeyCode::Up,
-                unread: true,
-            }),
-            _ => None,
-        }
     }
 
     // Shared by ordinary Enter and a confirmed Fast turn. Capture history
@@ -1250,6 +1189,7 @@ impl AppState {
                 | Overlay::Settings(_)
                 | Overlay::Model { .. }
                 | Overlay::Palette(_)
+                | Overlay::UsageHistory(_)
                 | Overlay::Stats(_)
                 | Overlay::Todos(_)
                 | Overlay::Debug(_)
@@ -1626,6 +1566,10 @@ impl AppState {
         }
         if matches!(self.overlay, Overlay::Todos(_)) {
             self.handle_todo_key(key);
+            return Vec::new();
+        }
+        if matches!(self.overlay, Overlay::UsageHistory(_)) {
+            self.usage_history_key(key);
             return Vec::new();
         }
         if matches!(self.overlay, Overlay::Stats(_)) {

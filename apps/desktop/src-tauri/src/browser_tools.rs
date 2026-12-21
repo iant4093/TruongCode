@@ -69,7 +69,8 @@ use crate::browser::{
     MAX_BROWSER_TABS,
 };
 use crate::browser_diag::{
-    sanitize_url, ConsoleDiagnostics, ConsoleQuery, NetworkDiagnostics, NetworkQuery,
+    metadata_text, page_address, sanitize_url, ConsoleDiagnostics, ConsoleQuery,
+    NetworkDiagnostics, NetworkQuery,
 };
 
 /// Prefix on every tool reply that contains browser page data.
@@ -596,16 +597,18 @@ async fn gate(ctx: &ToolContext, target: String) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn page_notice_block(state: &BrowserState) -> String {
-    let title = if state.title.trim().is_empty() {
-        "(untitled)"
-    } else {
-        state.title.trim()
+fn page_metadata(state: &BrowserState) -> (String, String) {
+    let title = match state.title.trim() {
+        "" => "(untitled)".to_owned(),
+        title => metadata_text(title, 200),
     };
+    (title, page_address(&state.url))
+}
+
+fn page_notice_block(state: &BrowserState) -> String {
+    let (title, url) = page_metadata(state);
     format!(
-        "{UNTRUSTED_NOTICE}\nURL: {}\nTitle: {}\nLoading: {}",
-        sanitize_url(&state.url),
-        clip(title, 200),
+        "{UNTRUSTED_NOTICE}\nURL: {url}\nTitle: {title}\nLoading: {}",
         if state.loading { "yes" } else { "no" }
     )
 }
@@ -728,7 +731,7 @@ fn action_error(value: &Value) -> String {
     let message = value.get("message").or_else(|| value.get("error"));
     message
         .and_then(Value::as_str)
-        .map(|text| clip(text, 180))
+        .map(|text| metadata_text(text, 180))
         .unwrap_or_else(|| "The page did not confirm this action.".to_owned())
 }
 
@@ -747,8 +750,8 @@ fn read_string(value: &Value, key: &str) -> String {
 /// Format a `browser_snapshot` JS result for the model. `tab_id` is the tab
 /// the snapshot was taken in (included in the output so agents can target it).
 pub fn format_snapshot(value: &Value, tab_id: Option<&str>) -> String {
-    let url = sanitize_url(&read_string(value, "url"));
-    let title = read_string(value, "title");
+    let url = page_address(&read_string(value, "url"));
+    let title = metadata_text(&read_string(value, "title"), 300);
     let elements = read_string(value, "elements");
     let text = read_string(value, "text");
     let mut out = String::new();
@@ -790,7 +793,7 @@ pub fn format_snapshot(value: &Value, tab_id: Option<&str>) -> String {
 
 /// Format a `browser_find` JS result for the model.
 pub fn format_find(value: &Value) -> String {
-    let url = sanitize_url(&read_string(value, "url"));
+    let url = page_address(&read_string(value, "url"));
     let count = value.get("count").and_then(Value::as_u64).unwrap_or(0);
     let truncated = value
         .get("truncated")
@@ -852,7 +855,7 @@ pub fn format_evaluate(value: &Value) -> Result<String, ToolError> {
         let message = read_string(value, "error");
         return Err(ToolError::Other(format!(
             "The page script threw: {}",
-            clip(&message, 400)
+            metadata_text(&message, 400)
         )));
     }
     let result = value.get("value").cloned().unwrap_or(Value::Null);
@@ -882,9 +885,11 @@ fn diagnostics_tab_label(tab_id: &str) -> &str {
 }
 
 fn diagnostics_page_label(url: &str, title: &str) -> String {
+    let url = sanitize_url(url);
+    let title = metadata_text(title, 300);
     match (url.is_empty(), title.is_empty()) {
         (true, true) => "(no page URL)".to_owned(),
-        (false, true) => url.to_owned(),
+        (false, true) => url,
         (true, false) => format!("{title:?}"),
         (false, false) => format!("{url} — {title:?}"),
     }
@@ -909,6 +914,7 @@ fn format_console_entry(entry: &crate::browser_diag::ConsoleEntry, base: u64) ->
         indent_continuation(&entry.text, "    ")
     );
     if let Some(source) = entry.source.as_deref() {
+        let source = sanitize_url(source);
         match entry.line {
             Some(number) => line.push_str(&format!(" ({source}:{number})")),
             None => line.push_str(&format!(" ({source})")),
@@ -944,13 +950,14 @@ fn ws_messages(count: u64) -> &'static str {
 /// bytes per direction, duration and the negotiated subprotocol. Message
 /// payloads are never captured, so nothing here can print one.
 fn format_websocket_entry(entry: &crate::browser_diag::NetworkEntry, base: u64) -> String {
+    let url = sanitize_url(&entry.url);
     let header = format!(
         "[{}] #{} ",
         diagnostics_offset(base, entry.started_at),
         entry.seq
     );
     let Some(ws) = entry.ws.as_ref() else {
-        return format!("{header}WS {} [websocket]", entry.url);
+        return format!("{header}WS {} [websocket]", url);
     };
     let close_code = ws.close_code;
     let close_suffix = |code: u16| -> String {
@@ -972,28 +979,24 @@ fn format_websocket_entry(entry: &crate::browser_diag::NetworkEntry, base: u64) 
         .unwrap_or("WebSocket error");
     let mut line = header;
     match ws.state.as_str() {
-        "connecting" => line.push_str(&format!("WS connecting {}", entry.url)),
-        "closing" => line.push_str(&format!("WS closing {}", entry.url)),
+        "connecting" => line.push_str(&format!("WS connecting {}", url)),
+        "closing" => line.push_str(&format!("WS closing {}", url)),
         "closed" => {
-            line.push_str(&format!(
-                "WS closed{} {}",
-                close_suffix(close_code),
-                entry.url
-            ));
+            line.push_str(&format!("WS closed{} {}", close_suffix(close_code), url));
         }
-        "failed" => line.push_str(&format!("WS failed: {error_label} {}", entry.url)),
+        "failed" => line.push_str(&format!("WS failed: {error_label} {}", url)),
         "error" => {
             if close_code > 0 {
                 line.push_str(&format!(
                     "WS closed abnormally{} {}",
                     close_suffix(close_code),
-                    entry.url
+                    url
                 ));
             } else {
-                line.push_str(&format!("WS error: {error_label} {}", entry.url));
+                line.push_str(&format!("WS error: {error_label} {}", url));
             }
         }
-        _ => line.push_str(&format!("WS open {}", entry.url)),
+        _ => line.push_str(&format!("WS open {}", url)),
     }
     let mut metrics = format!(
         "sent {} {}/{} B, recv {} {}/{} B, {}",
@@ -1021,7 +1024,7 @@ fn format_network_entry(entry: &crate::browser_diag::NetworkEntry, base: u64) ->
         diagnostics_offset(base, entry.started_at),
         entry.seq,
         entry.method,
-        entry.url
+        sanitize_url(&entry.url)
     );
     let mut metrics = format!("{} ms", entry.duration_ms);
     if entry.size_bytes > 0 {
@@ -1474,7 +1477,7 @@ impl BrowserTool {
                     .await
                     .map_err(tool_error)?;
                 let target = match (selector.as_deref(), reference.as_deref()) {
-                    (Some(selector), _) => format!("selector {selector:?}"),
+                    (Some(_), _) => "the selected element".to_owned(),
                     (_, Some(reference)) => format!("ref {reference}"),
                     _ => "element".to_owned(),
                 };
@@ -1522,12 +1525,8 @@ impl BrowserTool {
         };
         drop(capture);
         self.bridge.confirm_document(&target).map_err(tool_error)?;
-        let title = if state.title.trim().is_empty() {
-            "(untitled)".to_owned()
-        } else {
-            clip(state.title.trim(), 200)
-        };
-        let url = clip(&state.url, 300);
+        let (title, url) = page_metadata(&state);
+        let url = clip(&url, 300);
         let size = format!("{}×{} px", shot.width, shot.height);
         let mut output = String::new();
         output.push_str(UNTRUSTED_NOTICE);
@@ -1648,7 +1647,7 @@ impl BrowserTool {
         out.push_str(&page_notice_block(&state));
         out.push_str(loading_note(&state));
         if let Some(error) = &state.error {
-            out.push_str(&format!("\nBrowser error: {error}"));
+            out.push_str(&format!("\nBrowser error: {}", metadata_text(error, 300)));
         }
         Ok(ToolOutput::text(out))
     }
@@ -1766,11 +1765,14 @@ impl BrowserTool {
             let state = self.bridge.tool_state(tab_id).map_err(tool_error)?;
             let elapsed = started.elapsed().as_millis();
             let outcome = if found {
-                format!("Found {:?} on the page after {elapsed} ms.", clip(text, 80))
+                format!(
+                    "Found {:?} on the page after {elapsed} ms.",
+                    metadata_text(text, 80)
+                )
             } else {
                 format!(
                     "Timed out after {elapsed} ms waiting for {:?}; the text was not found.",
-                    clip(text, 80)
+                    metadata_text(text, 80)
                 )
             };
             return Ok(ToolOutput::text(format!(
@@ -1896,10 +1898,10 @@ impl BrowserTool {
         )
         .await?;
         let state = self.bridge.tool_state(tab_id).map_err(tool_error)?;
-        let action = read_string(&value, "action");
+        let action = metadata_text(&read_string(&value, "action"), 120);
         Ok(ToolOutput::text(format!(
             "Pressed {:?}{}.\n{}{}",
-            key,
+            metadata_text(key, 80),
             if action.is_empty() {
                 String::new()
             } else {
@@ -1985,15 +1987,15 @@ impl BrowserTool {
                 tab.title.trim()
             };
             let url = if tab.url.is_empty() {
-                "(blank)"
+                "(blank)".to_owned()
             } else {
-                tab.url.as_str()
+                page_address(&tab.url)
             };
             out.push_str(&format!(
                 "{} {} — {:?} — {}{}\n",
                 if tab.active { "*" } else { " " },
                 tab.id,
-                clip(title, 120),
+                metadata_text(title, 120),
                 url,
                 if tab.loading { " [loading]" } else { "" }
             ));
@@ -2072,7 +2074,7 @@ impl BrowserTool {
         out.push_str(&page_notice_block(&state));
         out.push_str(loading_note(&state));
         if let Some(error) = &state.error {
-            out.push_str(&format!("\nBrowser error: {error}"));
+            out.push_str(&format!("\nBrowser error: {}", metadata_text(error, 300)));
         }
         Ok(ToolOutput::text(out))
     }
@@ -2426,7 +2428,21 @@ impl Tool for BrowserTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        self.execute_op(self.op, args, ctx).await
+        // Permission review uses the original target. A denial also becomes
+        // a model-visible tool error, where the action alone is sufficient.
+        self.execute_op(self.op, args, ctx)
+            .await
+            .map_err(|error| match error {
+                ToolError::PermissionDenied { action, .. } => ToolError::PermissionDenied {
+                    action,
+                    target: self.op.name().to_owned(),
+                },
+                ToolError::Other(message) => ToolError::Other(metadata_text(&message, 1024)),
+                ToolError::InvalidInput(message) => {
+                    ToolError::InvalidInput(metadata_text(&message, 1024))
+                }
+                other => other,
+            })
     }
 }
 
@@ -2882,6 +2898,73 @@ mod tests {
             }
         }
         assert!(requester.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tab_list_notices_and_screenshot_captions_do_not_change_the_actual_address() {
+        let manager = Arc::new(BrowserManager::detached());
+        let tab = manager
+            .open_tab(None)
+            .expect("blank tab")
+            .active_tab_id
+            .expect("active");
+        let address = "https://fixture.invalid/app?custom=fixture-canary#fixture-canary";
+        let title = format!("Dashboard {address}");
+        manager.seed_tab_state_for_test(&tab, address, &title, false);
+        let requester = RecordingRequester::new(PermissionDecision::Allow);
+        let ctx = context(Arc::clone(&requester), AgentMode::Build);
+        let reply = BrowserTool::new(Arc::clone(&manager), BrowserOp::TabsList)
+            .execute(json!({}), &ctx)
+            .await
+            .expect("tab list");
+        let state = manager.state();
+        let (caption, location) = page_metadata(&state);
+        let page = json!({"url":address,"title":title});
+        for text in [
+            reply.content,
+            page_notice_block(&state),
+            format!("{caption} {location}"),
+            format_snapshot(&page, None),
+            format_find(&page),
+        ] {
+            assert!(!text.contains("fixture-canary"), "{text}");
+            assert!(text.contains("https://fixture.invalid/app"));
+        }
+        assert_eq!(state.url, address);
+        assert_eq!(state.title, title);
+        assert_eq!(state.tabs[0].url, address);
+        assert_eq!(
+            requester.requests(),
+            vec![(PermissionAction::Browser, "tabs list".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn review_keeps_original_target_but_denied_output_does_not_repeat_it() {
+        let address = "https://fixture.invalid/preview?custom=fixture-canary#fixture-canary";
+        for (op, verb) in [
+            (BrowserOp::Navigate, "navigate to"),
+            (BrowserOp::TabsOpen, "tabs open"),
+        ] {
+            let requester = RecordingRequester::new(PermissionDecision::Deny);
+            let ctx = context(Arc::clone(&requester), AgentMode::Build);
+            let denied = tool(op)
+                .execute(json!({"url":address}), &ctx)
+                .await
+                .expect_err("denied");
+            assert_eq!(
+                requester.requests(),
+                vec![(PermissionAction::Browser, format!("{verb} {address}"))]
+            );
+            assert!(!denied.to_string().contains("fixture-canary"));
+            assert_eq!(
+                denied,
+                ToolError::PermissionDenied {
+                    action: PermissionAction::Browser,
+                    target: op.name().into()
+                }
+            );
+        }
     }
 
     #[test]

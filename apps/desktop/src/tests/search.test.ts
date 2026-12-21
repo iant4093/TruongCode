@@ -12,6 +12,8 @@ import {
   hiddenSearchHitCount,
   highlightSegments,
   matchCountLabel,
+  matchesSearchMessage,
+  searchTarget,
   normalizeSearchQuery,
   searchCharCount,
   searchProjectOptions,
@@ -20,6 +22,7 @@ import {
   sourceLabel,
   visibleSearchHits,
 } from '../lib/search';
+import { assistantMessage, MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, textPart, userMessage } from './fixtures';
 
 const NOW = new Date(2026, 11, 15, 12, 0, 0).getTime();
 
@@ -370,5 +373,43 @@ describe('snippet and hit shapes compose with row helpers', () => {
       'composer',
     ]);
     expect(matchCountLabel(hit().match_count)).toBe('2 matches');
+  });
+});
+
+describe('targeting a message from Search', () => {
+  const first = snippet({ message_id: MESSAGE_ID });
+  const second = snippet({ message_id: MESSAGE_ID_2 });
+  const row = hit({ id: SESSION_ID, title_matches: 0, message_matches: 2, snippets: [first, second] });
+
+  it('binds the chosen snippet to this chat, project, creation and literal query', () => {
+    expect(searchTarget(row, '  Composer  ')).toEqual({
+      workspace: row.workspace_path, createdAt: row.created_at, sessionId: row.id,
+      query: 'Composer', messageId: MESSAGE_ID,
+    });
+    expect(searchTarget(row, 'Composer', 1)?.messageId).toBe(MESSAGE_ID_2);
+    expect(searchTarget(row, 'Composer', 2)).toBeNull();
+    expect(searchTarget(row, 'x')).toBeNull();
+    expect(searchTarget(row, 'x'.repeat(SEARCH_QUERY_MAX_CHARS + 1))).toBeNull();
+    for (const change of [
+      { title_matches: 1 }, { parent_id: SESSION_ID_2 }, { message_matches: 0 }, { workspace_path: '../other' },
+      { created_at: NaN }, { snippets: [snippet()] }, { snippets: [snippet({ message_id: 'invalid' })] },
+      { snippets: [snippet({ source: 'tool', message_id: MESSAGE_ID })] },
+      { snippets: [snippet({ source: 'title', message_id: MESSAGE_ID })] },
+    ]) expect(searchTarget({ ...row, ...change }, 'composer')).toBeNull();
+  });
+
+  it('requires one current prompt or reply with that text, even if another message still matches', () => {
+    const target = searchTarget(row, 'Composer')!;
+    const user = userMessage(MESSAGE_ID, 'Use composer');
+    const assistant = assistantMessage(MESSAGE_ID, [textPart('Use COMPOSER')]);
+    const other = userMessage(MESSAGE_ID_2, 'Composer');
+    expect(matchesSearchMessage(target, [user, other])).toBe(true);
+    expect(matchesSearchMessage(target, [other, assistant])).toBe(true);
+    for (const messages of [
+      [other], [user, assistant], [user, user], [other, { ...user, session_id: SESSION_ID_2 }],
+      [{ ...user, role: 'tool' as const }], [{ ...user, role: 'system' as const }],
+      [other, userMessage(MESSAGE_ID, 'Updated request')],
+      [other, assistantMessage(MESSAGE_ID, [{ type: 'reasoning', text: 'Composer' }])],
+    ]) expect(matchesSearchMessage(target, messages)).toBe(false);
   });
 });

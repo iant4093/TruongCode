@@ -670,3 +670,45 @@ async fn pin_switch_keeps_the_same_live_job_and_requires_its_pending_question_fi
     assert_eq!(provider.turn_requests().len(), 2);
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn local_assignments_switch_live_tabs_or_pins_without_swapping_drafts() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.options.mini_replay = mini.then_some(2);
+        host.state.mini_replay = host.options.mini_replay;
+        let first = host.session_id;
+        let second = saved_session(&host, "My pinned chat", None);
+        pin_saved(&mut host, &second).await;
+        let (path, _) = files(&host);
+        let before_pins = fs::read(&path).unwrap();
+        host.state.view.f11_leader = true;
+        host.state.view.alt_arrow_tabs = true;
+        host.state.view.leader_pins = true;
+        host.state.view.save(&fixture.paths.data_dir, None).unwrap();
+        host.state.composer.set_text("first draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        host_key_plain(&mut host, KeyCode::F(11)).await;
+        host_key_plain(&mut host, KeyCode::Char('1')).await;
+        assert_eq!(host.session_id, second.id);
+        host.state.composer.set_text("second draft");
+        host_key(&mut host, KeyCode::Char('1'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.session_id, first);
+        assert_eq!(host.state.composer.text(), "first draft");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        host_key(&mut host, KeyCode::Down, KeyModifiers::ALT).await;
+        assert_eq!(host.session_id, second.id);
+        assert_eq!(host.state.composer.text(), "second draft");
+        host_key(&mut host, KeyCode::Up, KeyModifiers::ALT).await;
+        assert_eq!(host.session_id, first);
+        workspace_shortcut(&mut host, '1').await;
+        assert_eq!(host.session_id, second.id);
+        assert_eq!(host.state.composer.text(), "second draft");
+        assert_eq!(fs::read(path).unwrap(), before_pins);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

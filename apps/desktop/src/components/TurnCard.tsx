@@ -182,7 +182,8 @@ function UserMessageText({
 /** Keep ordinary prompts intact for selection. Render oversized folded
  * prompts from a short prefix until expanded or searched. Whole-message
  * actions always use the original request. */
-function FoldablePrompt({ text, reveal, onResize, children, selectAll }: {
+function FoldablePrompt({ text, reveal, onResize, children, selectAll, messageId }: {
+  messageId?: string;
   selectAll: Ref<() => void>;
   text: string;
   reveal: boolean;
@@ -249,7 +250,7 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll }: {
 
   return (
     <>
-      <div id={id} className={`turn-bubble-text${folded ? ' is-folded' : ''}`}
+      <div id={id} data-find-message-id={messageId} className={`turn-bubble-text${folded ? ' is-folded' : ''}`}
         onFocusCapture={() => { if (folded) change(true); }}>
         <div ref={body}>{children(folded ? promptPreview(text) : text)}</div>
       </div>
@@ -624,10 +625,15 @@ function TurnCardImpl({
               </div>
             )}
             {turn.request.text && (foldUserMessages ? (
-              <FoldablePrompt text={turn.request.text} reveal={revealPrompts} onResize={onPromptResize} selectAll={selectPrompt}>
+              <FoldablePrompt text={turn.request.text} reveal={revealPrompts} onResize={onPromptResize}
+                selectAll={selectPrompt} messageId={revealPrompts ? turn.request.id ?? undefined : undefined}>
                 {prompt}
               </FoldablePrompt>
-            ) : <div className="turn-bubble-text">{prompt(turn.request.text)}</div>)}
+            ) : (
+              <div className="turn-bubble-text" data-find-message-id={revealPrompts ? turn.request.id : undefined}>
+                {prompt(turn.request.text)}
+              </div>
+            ))}
           </div>
         </div>
       )}
@@ -701,6 +707,7 @@ function TurnCardImpl({
                     <StreamingText
                       key={item.block.id}
                       streaming={item.block.id === streamingTailId}
+                      findMessageId={revealPrompts ? item.block.messageId : undefined}
                       text={item.block.text}
                       sessionLinks={sessionLinks}
                       navigation={navigation}

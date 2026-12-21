@@ -629,6 +629,28 @@ describe('Git draft workspace commands', () => {
       noImplicitActions();
     });
 
+    it('waits for the new composer when a frame runs before the project commit', async () => {
+      saveCheckoutChoice(alpha, undefined, fresh);
+      const host = checked();
+      await mount();
+      const identify = host.identify.getMockImplementation()!;
+      host.identify.mockImplementationOnce((workspace: string) => {
+        // A frame can precede React's pending project commit on a busy host.
+        vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+          queueMicrotask(() => callback(performance.now()));
+          return 1;
+        });
+        return identify(workspace);
+      });
+      await project(bravo);
+      await frame();
+      expect(displayed.workspace_path).toBe(bravo);
+      expect(host.identify).toHaveBeenCalledWith(bravo);
+      expect(menu()).toBeTruthy();
+      expect(document.activeElement).toBe(field('name'));
+      expect(calls('create_worktree')).toEqual([]);
+    });
+
     it('applies the fresh project setting after opening a blank project and leaves explicit worktree choices alone', async () => {
       saveCheckoutChoice(alpha, undefined, fresh);
       const host = checked();

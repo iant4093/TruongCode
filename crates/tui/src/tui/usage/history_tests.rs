@@ -1,0 +1,242 @@
+use super::*;
+use crate::tui::{completions::SlashCommand, render, state::ToolCard, usage::Profile};
+use opencode_core::{Message, MessagePart, ProviderKind, Role, TokenUsage};
+use ratatui::{backend::TestBackend, Terminal};
+use std::time::Instant;
+
+fn chat() -> AppState {
+    let mut state = AppState::new("workspace");
+    state.session_id = Some(Uuid::new_v4());
+    for (id, kind) in [
+        ("cached", ProviderKind::Anthropic),
+        ("inclusive", ProviderKind::OpenAiCompat),
+    ] {
+        state
+            .usage
+            .routes
+            .insert(id.to_owned(), Profile::new(id, kind, 100));
+    }
+    state
+}
+
+fn reply(s: &mut AppState, model: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    s.transcript.push(TranscriptEntry::Assistant {
+        message_id: id,
+        text: "visible reply".into(),
+    });
+    s.usage_step(
+        id,
+        model,
+        TokenUsage {
+            input_tokens: 20,
+            output_tokens: 5,
+            cache_read_tokens: 10,
+            cache_write_tokens: 3,
+        },
+        0.1234,
+    );
+    id
+}
+
+fn view(s: &AppState) -> &History {
+    let Overlay::UsageHistory(menu) = &s.overlay else {
+        panic!("missing history")
+    };
+    menu
+}
+fn key(s: &mut AppState, code: KeyCode) {
+    assert!(s
+        .handle_key(KeyEvent::new(code, KeyModifiers::NONE), Instant::now())
+        .is_empty());
+}
+fn screen(s: &mut AppState, w: u16, h: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| render::draw_interactive(f, s)).unwrap();
+    term.backend()
+        .buffer()
+        .content()
+        .chunks(usize::from(w))
+        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn terminal_usage_history_reports_actual_independent_context_and_jumps_without_sending() {
+    let mut state = chat();
+    reply(&mut state, "cached");
+    let second = reply(&mut state, "inclusive");
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: second,
+        text: "continued".into(),
+    });
+    state.usage_step(second, "inclusive", TokenUsage::default(), 9.0);
+    state.composer.set_text("/usage history");
+    key(&mut state, KeyCode::Enter);
+    assert!(state.composer.is_empty());
+    assert_eq!(state.tokens.steps, 2);
+    assert_eq!(view(&state).len(), 2);
+    let full = screen(&mut state, 100, 30);
+    assert!(
+        full.contains("Step usage · 1 / 2")
+            && full.contains("Context 25 / 100")
+            && full.contains("Cache 10 read / 3 written")
+            && full.contains("$0.1234"),
+        "{full}"
+    );
+    key(&mut state, KeyCode::Down);
+    let narrow = screen(&mut state, 48, 18);
+    assert!(
+        narrow.contains("Context 38 / 100") && narrow.contains("In 33 · Out 5"),
+        "{narrow}"
+    );
+    key(&mut state, KeyCode::Enter);
+    assert!(state.overlay.is_none());
+    assert_eq!(state.pending_jump, Some(0));
+    assert_eq!(state.navigation_cursor, Some(0));
+}
+
+#[test]
+fn usage_history_restore_and_live_deduplicate_and_never_display_foreign_model_ids() {
+    let mut s = chat();
+    let session = s.session_id.unwrap();
+    for (role, id) in [
+        (Role::User, session),
+        (Role::Assistant, Uuid::new_v4()),
+        (Role::Assistant, session),
+    ] {
+        let mut message = Message::text(id, role, "reply", 0);
+        message.parts.push(MessagePart::StepMeta {
+            model_id: "private\x1b[2J".into(),
+            input_tokens: 30,
+            output_tokens: 1,
+            cache_read_tokens: 20,
+            cache_write_tokens: 0,
+            cost_usd: f64::NAN,
+        });
+        s.transcript.push(TranscriptEntry::Assistant {
+            message_id: message.id,
+            text: "ok".into(),
+        });
+        s.restore_usage(&message);
+        s.restore_usage(&message);
+        if role == Role::Assistant && id == session {
+            s.usage_step(message.id, "cached", TokenUsage::default(), 1.);
+        }
+    }
+    s.open_usage_history();
+    assert_eq!(s.tokens.steps, 1);
+    assert_eq!(view(&s).len(), 1);
+    let display = screen(&mut s, 91, 24);
+    assert!(
+        display.contains("Unknown model") && display.contains("Context — / —"),
+        "{display}"
+    );
+    assert!(!display.contains("private") && !display.contains("NaN"));
+    assert!(!format!("{:?}", s.overlay).contains("private"));
+}
+
+#[test]
+fn history_rechecks_the_session_epoch_and_exact_target_before_jumping() {
+    for change in 0..4 {
+        let mut state = chat();
+        reply(&mut state, "cached");
+        state.open_usage_history();
+        match change {
+            0 => state.transcript_epoch += 1,
+            1 => state.session_id = Some(Uuid::new_v4()),
+            2 => {
+                state.transcript[0] = TranscriptEntry::User {
+                    text: "different".into(),
+                }
+            }
+            _ => state.cancelling = true,
+        }
+        state.usage_history_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(state.overlay.is_none());
+        assert_eq!(state.pending_jump, None);
+    }
+}
+
+#[test]
+fn history_excludes_private_and_unloaded_mini_steps_and_targets_visible_tool_cards() {
+    let mut state = chat();
+    let first = reply(&mut state, "cached");
+    let mut tool = ToolCard::new("call", "edit", serde_json::json!({}));
+    tool.message_id = Some(first);
+    state.transcript.clear();
+    state.transcript.push(TranscriptEntry::Tool(Box::new(tool)));
+    let hidden = reply(&mut state, "cached");
+    let mut tool = ToolCard::new("call2", "read", serde_json::json!({}));
+    tool.message_id = Some(hidden);
+    state.transcript.push(TranscriptEntry::Tool(Box::new(tool)));
+    state.usage_step(Uuid::new_v4(), "cached", TokenUsage::default(), 0.);
+    state.mini_replay = Some(3);
+    state.mini_quiet = true;
+    state.open_usage_history();
+    assert_eq!(view(&state).len(), 0);
+    assert!(screen(&mut state, 80, 17).contains("No usage reported"));
+    key(&mut state, KeyCode::Esc);
+    state.mini_quiet = false;
+    state.open_usage_history();
+    assert_eq!(view(&state).len(), 2);
+    key(&mut state, KeyCode::End);
+    key(&mut state, KeyCode::Enter);
+    assert_eq!(state.pending_jump, Some(0));
+    assert_eq!(state.selected_tool, Some(0));
+}
+
+#[test]
+fn history_respects_custom_aliases_and_preserves_multiline_and_off_cursor_drafts() {
+    let mut state = chat();
+    state
+        .commands
+        .push(SlashCommand::custom("usage", "custom", "prompt"));
+    state.composer.set_text("/usage history");
+    assert_eq!(state.typed_navigation(), None);
+    assert_eq!(state.composer.text(), "/usage history");
+    state.composer.set_text("/status history\n");
+    assert_eq!(state.typed_navigation(), Some(vec![]));
+    assert!(!state.overlay.is_modal());
+    assert_eq!(state.composer.text(), "/status history\n");
+    state.composer.set_text("/status history");
+    key(&mut state, KeyCode::Left);
+    assert_eq!(state.typed_navigation(), Some(vec![]));
+    assert_eq!(state.composer.text(), "/status history");
+    assert!(!state.overlay.is_modal());
+}
+
+#[test]
+fn history_handles_paging_resizing_and_wide_model_labels_without_unbounded_rendering() {
+    let mut state = chat();
+    let label = "雪\u{202e}🧊".repeat(160);
+    state.usage.routes.insert(
+        "wide".into(),
+        Profile::new(&label, ProviderKind::Anthropic, 0),
+    );
+    for _ in 0..45 {
+        reply(&mut state, "wide");
+    }
+    state.open_usage_history();
+    key(&mut state, KeyCode::PageDown);
+    assert_eq!(view(&state).selected, 8);
+    state.move_overlay_selection(3);
+    assert_eq!(view(&state).selected, 11);
+    for (w, h) in [(16, 5), (34, 11), (49, 16), (82, 22), (172, 40)] {
+        let display = screen(&mut state, w, h);
+        assert!(!display.contains('\u{202e}'));
+        if w >= 49 {
+            assert!(
+                display.contains("12 / 45") && display.contains('雪'),
+                "{display}"
+            );
+        }
+    }
+    key(&mut state, KeyCode::Home);
+    assert_eq!(view(&state).selected, 0);
+    key(&mut state, KeyCode::End);
+    assert_eq!(view(&state).selected, 44);
+    key(&mut state, KeyCode::Esc);
+    assert_eq!(state.pending_jump, None);
+}

@@ -106,6 +106,10 @@ impl AppState {
             {
                 return Some(self.pinned_command(args))
             }
+            "status" if args.trim().eq_ignore_ascii_case("history") => {
+                self.open_usage_history();
+                return Some(Vec::new());
+            }
             "stats" => return Some(self.open_stats(args.trim(), true)),
             "mcps" => return Some(self.request_mcp(args.trim(), true)),
             "debug" => return Some(self.open_debug(args.trim(), true)),

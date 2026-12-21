@@ -32,6 +32,8 @@ import {
   hiddenSearchHitCount,
   searchProjectOptions,
   searchQueryState,
+  searchTarget,
+  type SearchTarget,
   sessionCountLabel,
   visibleSearchHits,
 } from '../lib/search';
@@ -74,6 +76,7 @@ export function SearchView({
   hiddenIds = [],
   pendingDeletedIds = [],
   onOpenSession,
+  onOpenMatch,
   onBackground,
   onUnarchive,
   onUnhide,
@@ -112,6 +115,7 @@ export function SearchView({
   /** T31: pending-delete ids — always omitted until the undo window settles. */
   pendingDeletedIds?: readonly string[];
   onOpenSession: (sessionId: string) => void;
+  onOpenMatch?: (target: SearchTarget, current: () => boolean) => void;
   onBackground?: BackgroundOpen;
   /** Restore an archived session from a "Show archived" result row. */
   onUnarchive: (sessionId: string) => void;
@@ -294,6 +298,23 @@ export function SearchView({
     hit.workspace_path === direct?.workspace_path && hit.created_at === direct.created_at ? hit : null;
   const visibleHits: (HomeSession | SessionSearchHit)[] = direct
     ? [...(reference ? [reference] : []), ...textHits.filter((row) => row.id !== direct.id)] : textHits;
+  function choose(row: HomeSession | SessionSearchHit, snippet = 0) {
+    if (row === reference && historyOverview && onPickReference) {
+      onPickReference(row, historyOverview);
+      return;
+    }
+    const target = onOpenMatch && 'match_count' in row && !hiddenSet.has(row.id) && !archivedSet.has(row.id) &&
+      searchReady?.hits.filter((item) => item.id === row.id).length === 1 && searchTarget(row, trimmed, snippet);
+    if (!target || !onOpenMatch) {
+      onOpenSession(row.id);
+      return;
+    }
+    const sequence = searchSeq.current;
+    const current = () => searchSeq.current === sequence && !!inputRef.current?.isConnected &&
+      inputRef.current.value.trim() === target.query;
+    if (current()) onOpenMatch(target, current);
+  }
+
   const hasResults = !unavailable && (filtering ? visibleHits : recents).some((row) => row.id !== pendingSessionId);
   const initialLoading = loading && sessions.length === 0 && queryState === 'empty';
   const allSessionsPending =
@@ -611,8 +632,8 @@ export function SearchView({
                       running={runningIdSet.has(hit.id)}
                       hidden={hiddenSet.has(hit.id)}
                       search={'match_count' in hit ? hit : undefined}
-                      onOpen={hit === reference && historyOverview && onPickReference
-                        ? () => onPickReference(hit, historyOverview) : onOpenSession}
+                      onOpen={() => choose(hit)}
+                      onPickSnippet={onOpenMatch ? (index) => choose(hit, index) : undefined}
                       onBackground={onBackground}
                       onUnarchive={onUnarchive}
                       onUnhide={onUnhide}

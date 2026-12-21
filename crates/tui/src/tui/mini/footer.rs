@@ -154,7 +154,7 @@ impl Preview {
             " > Type to edit  F1 help  Ctrl+L clear"
         };
         let detail = if leader {
-            " Ctrl+X   ? guide   Esc cancel".to_owned()
+            format!(" {}   ? guide   Esc cancel", state.view.leader_label())
         } else if let Some(partial) = self.partial(state, protect) {
             format!(" | {}", tail(&partial, room.saturating_sub(3)))
         } else if state.busy {

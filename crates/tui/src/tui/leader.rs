@@ -41,7 +41,7 @@ impl AppState {
         let active = self.leader_deadline().is_some_and(|end| now < end);
         self.leader_at = None;
         let interrupted = self.interrupted_leader.take().is_some_and(|end| now < end);
-        if (!active && !interrupted)
+        if (!interrupted && (!active || self.view.leader_key(key)))
             || (key.code != KeyCode::Enter && !(key.modifiers - KeyModifiers::SHIFT).is_empty())
         {
             return NextKey::Ordinary;
@@ -300,5 +300,83 @@ mod tests {
         state.apply_queue_request(request, Some(7));
         assert!(state.composer.is_empty());
         assert_eq!(state.queued().unwrap().front().unwrap(), "replacement");
+    }
+
+    #[test]
+    fn f11_opt_in_restarts_the_deadline_and_reflects_the_current_keys_in_help() {
+        let mut state = state();
+        let now = Instant::now();
+        assert!(press(&mut state, KeyCode::F(11), now).is_empty());
+        assert!(state.leader_at.is_none());
+        state.view.f11_leader = true;
+        state.view.alt_arrow_tabs = true;
+        state.view.leader_pins = true;
+        for modifier in [
+            KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+        ] {
+            assert!(state
+                .handle_key(KeyEvent::new(KeyCode::F(11), modifier), now)
+                .is_empty());
+            assert!(state.leader_at.is_none());
+        }
+        prefix(&mut state, now);
+        let later = now + Duration::from_millis(10);
+        assert!(press(&mut state, KeyCode::F(11), later).is_empty());
+        assert_eq!(
+            state.leader_deadline(),
+            Some(later + state.view.leader_window())
+        );
+        let line = draw(&mut state, 40, 9);
+        assert!(
+            line.contains("Ctrl+X/F11") && line.contains("guide") && line.contains("cancel"),
+            "{line}"
+        );
+        assert!(press(&mut state, KeyCode::Char('?'), later).is_empty());
+        let page = draw(&mut state, 118, 60);
+        assert!(page.contains("Ctrl+X/F11 shortcuts") && page.contains("pins 1…9"));
+        assert!(!page.contains("Browse tabs / select tab"));
+        assert!(press(&mut state, KeyCode::Esc, later).is_empty());
+        state.open_help();
+        let page = draw(&mut state, 154, 92);
+        let row = page.lines().find(|row| row.contains("Alt+↑ / ↓")).unwrap();
+        assert!(row.contains("Previous or next tab"), "{row}");
+        assert!(press(&mut state, KeyCode::Esc, later).is_empty());
+        assert!(press(&mut state, KeyCode::F(11), later).is_empty());
+        let deadline = state.leader_deadline().unwrap();
+        assert!(press(&mut state, KeyCode::Char('4'), deadline).is_empty());
+        assert_eq!(state.composer.text(), "4");
+    }
+
+    #[test]
+    fn f11_and_ctrl_x_never_approve_a_new_permission_or_send_an_idle_draft() {
+        let mut state = state();
+        let now = Instant::now();
+        state.view.f11_leader = true;
+        state.composer.set_text("keep");
+        assert!(press(&mut state, KeyCode::F(11), now).is_empty());
+        assert!(press(&mut state, KeyCode::Enter, now).is_empty());
+        assert_eq!(state.composer.text(), "keep");
+        assert!(!state.busy);
+        assert!(press(&mut state, KeyCode::F(11), now).is_empty());
+        state.present_permission(PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id: state.session_id.unwrap(),
+            action: PermissionAction::Read,
+            target: "file".into(),
+            description: None,
+        });
+        draw(&mut state, 100, 28);
+        assert!(press(&mut state, KeyCode::Char('y'), now).is_empty());
+        assert!(press(&mut state, KeyCode::F(11), now).is_empty());
+        assert!(state.leader_at.is_none());
+        assert!(state
+            .pending_permission
+            .as_ref()
+            .unwrap()
+            .answered
+            .is_none());
+        assert_eq!(state.composer.text(), "keep");
     }
 }

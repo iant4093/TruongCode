@@ -23,6 +23,8 @@ export interface FindPreview {
 
 export interface TranscriptFindScan {
   total: number;
+  /** Only set when a requested message has a visible matching text run. */
+  targetIndex?: number;
   rects: FindOverlayRect[];
   previews: FindPreview[];
 }
@@ -139,6 +141,7 @@ export function createTranscriptScanner(query: string) {
   return (
     content: HTMLElement, scroller: HTMLElement, current: number, preview: boolean,
     mode: 'refresh' | 'navigate' = 'refresh',
+    targetMessage?: string,
   ): TranscriptFindScan => {
     const results: TranscriptFindScan = { total: 0, rects: [], previews: [] };
     if (!needle) return results;
@@ -149,7 +152,13 @@ export function createTranscriptScanner(query: string) {
 
     // A broad search can have hundreds of thousands of matches. The total and
     // navigation stay exact while layout and preview work follow a small window.
-    const active = Math.max(0, Math.min(current, results.total - 1));
+    if (targetMessage) {
+      const target = blocks.find(({ pieces }) =>
+        pieces[0]?.node.parentElement?.closest<HTMLElement>('[data-find-message-id]')?.dataset.findMessageId === targetMessage);
+      if (!target) return results;
+      results.targetIndex = target.first;
+    }
+    const active = results.targetIndex ?? Math.max(0, Math.min(current, results.total - 1));
     const first = (limit: number) => Math.max(0,
       Math.min(results.total - limit, active - Math.floor(limit / 2)));
     const markFrom = first(FIND_HIGHLIGHT_LIMIT);
@@ -185,6 +194,11 @@ export function createTranscriptScanner(query: string) {
           });
         }
       }
+    }
+    // A CSS-hidden block can still have text. Don't jump to another
+    // message when the requested text has no visible rectangle.
+    if (targetMessage && typeof range.getClientRects === 'function' && !results.rects.some((rect) => rect.index === active)) {
+      delete results.targetIndex;
     }
     return results;
   };

@@ -138,3 +138,36 @@ it('does no empty-query work and reuses the text index only for clean movement i
   expect(scan(replacement, scroller, 0, true, 'navigate').total).toBe(0);
   matches.mockRestore();
 });
+
+it('centers the bounded result window on the specified message, including inline splits', () => {
+  const before = FIND_HIGHLIGHT_LIMIT + FIND_PREVIEW_LIMIT + 4;
+  content.innerHTML = '<p>' + 'needle '.repeat(before) + '</p>' +
+    '<div data-find-message-id="wanted"><p>ne<strong>ed</strong>le</p><p>needle</p></div>';
+  const scan = createTranscriptScanner('needle');
+  const target = scan(content, scroller, 0, true, 'refresh', 'wanted');
+  expect(target.total).toBe(before + 2);
+  expect(target.targetIndex).toBe(before);
+  expect(target.rects).toHaveLength(FIND_HIGHLIGHT_LIMIT);
+  expect(target.rects.some((item) => item.index === before)).toBe(true);
+  expect(target.previews.some((item) => item.index === before && item.match === 'needle')).toBe(true);
+  const next = scan(content, scroller, 0, true, 'navigate');
+  expect(next.targetIndex).toBeUndefined();
+  expect(next.rects[0]?.index).toBe(0);
+});
+
+it('refuses to redirect an absent or hidden result to unrelated visible text', () => {
+  content.innerHTML = '<p>needle</p><div hidden data-find-message-id="hidden">needle</div>' +
+    '<details><summary>Details</summary><p data-find-message-id="closed">needle</p></details>' +
+    '<div data-find-message-id="zero">needle</div>';
+  Object.defineProperty(Range.prototype, 'getClientRects', {
+    configurable: true,
+    value(this: Range) {
+      return this.startContainer.parentElement?.dataset.findMessageId === 'zero' ? [] : [new DOMRect(1, 2, 3, 4)];
+    },
+  });
+  const scan = createTranscriptScanner('needle');
+  for (const id of ['absent', 'hidden', 'closed', 'zero', 'x]']) {
+    expect(scan(content, scroller, 0, true, 'refresh', id).targetIndex).toBeUndefined();
+  }
+  expect(scan(content, scroller, 0, true).rects[0]?.index).toBe(0);
+});

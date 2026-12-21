@@ -7,6 +7,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     path::PathBuf,
+    sync::Arc,
 };
 
 use opencode_core::{
@@ -16,6 +17,38 @@ use opencode_core::{
 use uuid::Uuid;
 
 use super::state::{format_tokens, AppState};
+
+pub(super) mod history;
+
+// Ids must come from an actual model route. History imported from another
+// machine can contain arbitrary strings in StepMeta, even terminal controls.
+#[derive(Clone)]
+struct Profile {
+    label: Arc<str>,
+    kind: ProviderKind,
+    window: u32,
+}
+
+impl Profile {
+    fn new(model: &str, kind: ProviderKind, window: u32) -> Self {
+        Self {
+            label: model
+                .chars()
+                .filter(|&ch| super::find::safe_character(ch))
+                .take(80)
+                .collect::<String>()
+                .into(),
+            kind,
+            window,
+        }
+    }
+}
+
+struct Report {
+    profile: Option<Profile>,
+    usage: TokenUsage,
+    cost: Option<f64>,
+}
 
 fn adapter(kind: ProviderKind) -> &'static str {
     match kind {
@@ -69,10 +102,10 @@ enum Latest {
 
 #[derive(Default)]
 pub(super) struct Usage {
-    routes: HashMap<String, ProviderKind>,
+    routes: HashMap<String, Profile>,
     pub(super) providers: usize,
     current: Option<Route>,
-    seen: HashSet<Uuid>,
+    reports: HashMap<Uuid, Report>,
     summaries: HashSet<Uuid>,
     latest: Latest,
     // Only tokens counted outside the raw provider input are added here.
@@ -85,7 +118,7 @@ pub(super) struct Usage {
 impl fmt::Debug for Usage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Usage")
-            .field("count", &self.seen.len())
+            .field("count", &self.reports.len())
             .finish_non_exhaustive()
     }
 }
@@ -98,7 +131,10 @@ impl Usage {
             .iter()
             .filter_map(|model| {
                 let kind = catalog.provider(&model.provider)?.kind;
-                Some((model.id.clone(), kind))
+                Some((
+                    model.id.clone(),
+                    Profile::new(&model.id, kind, model.context_window),
+                ))
             })
             .collect();
     }
@@ -140,7 +176,7 @@ impl Usage {
     }
 
     pub(super) fn has_report(&self, id: Uuid) -> bool {
-        self.seen.contains(&id)
+        self.reports.contains_key(&id)
     }
 }
 
@@ -229,7 +265,7 @@ impl AppState {
     pub(super) fn usage_step(&mut self, id: Uuid, model: &str, usage: TokenUsage, cost: f64) {
         // The same step may arrive on the event bus just after a saved chat
         // was opened. Step numbers restart each turn, so only IDs are safe.
-        if !self.usage.seen.insert(id) {
+        if self.usage.has_report(id) {
             return;
         }
         let valid_cost =
@@ -238,13 +274,31 @@ impl AppState {
         self.usage.invalid_cost |= valid_cost.is_none();
         self.tokens
             .add_usage(&usage, valid_cost.unwrap_or_default());
-        let kind = self
+        let catalog = self.usage.routes.get(model);
+        let profile = match self
             .usage
             .current
             .as_ref()
             .filter(|route| route.model == model && route.current(self))
-            .map(|route| route.kind)
-            .or_else(|| self.usage.routes.get(model).copied());
+        {
+            Some(route)
+                if !catalog.is_some_and(|profile| {
+                    profile.kind == route.kind && profile.window == route.limit
+                }) =>
+            {
+                Some(Profile::new(&route.model, route.kind, route.limit))
+            }
+            _ => catalog.cloned(),
+        };
+        let kind = profile.as_ref().map(|p| p.kind);
+        self.usage.reports.insert(
+            id,
+            Report {
+                profile,
+                usage,
+                cost: valid_cost,
+            },
+        );
         let Some(kind) = kind else {
             // A removed custom route has no reliable cache convention.
             // The cache-only case is unambiguous for both adapters.

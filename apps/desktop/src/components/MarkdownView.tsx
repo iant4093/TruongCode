@@ -35,6 +35,7 @@ import { MermaidDiagram } from './MermaidDiagram';
 
 const MarkdownViewImpl: FC<{
   text: string;
+  findMessageId?: string;
   /** T44: known session titles/workspaces for `@session:` chip labels. */
   sessionLinks?: ReadonlyMap<string, SessionLinkTarget>;
   /** T44: open a session chip target (stable callback); enables session chips. */
@@ -49,7 +50,7 @@ const MarkdownViewImpl: FC<{
    * becomes a diagram.
    */
   mermaid?: boolean | 'closed';
-}> = ({ text, sessionLinks, onOpenSessionLink, navigation, mermaid = false }) => {
+}> = ({ text, findMessageId, sessionLinks, onOpenSessionLink, navigation, mermaid = false }) => {
   const [appearanceTick, setAppearanceTick] = useState(0);
   const timers = useRef<Set<number>>(new Set());
 
@@ -188,7 +189,8 @@ const MarkdownViewImpl: FC<{
   // separately in `lib/mermaid.ts`).
   if (rendered.kind === 'mixed') {
     return (
-      <div ref={root} className="md-body" onClick={handleClick} onAuxClick={handleClick}>
+      <div ref={root} className="md-body" data-find-message-id={findMessageId}
+        onClick={handleClick} onAuxClick={handleClick}>
         {rendered.segments.map((segment, index) =>
           segment.kind === 'markdown' ? (
             segment.html.length > 0 ? (
@@ -212,6 +214,7 @@ const MarkdownViewImpl: FC<{
     <div
       ref={root}
       className="md-body"
+      data-find-message-id={findMessageId}
       onClick={handleClick}
       onAuxClick={handleClick}
       dangerouslySetInnerHTML={{ __html: rendered.html }}

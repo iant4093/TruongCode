@@ -467,87 +467,168 @@ pub fn is_sensitive_query_name(name: &str) -> bool {
     if lower.contains("credential") {
         return true;
     }
-    matches!(lower.as_str(), "auth" | "key" | "code" | "sig")
+    matches!(
+        lower.as_str(),
+        "auth" | "key" | "code" | "sig" | "jwt" | "sid" | "sso" | "otp" | "pin" | "state"
+    ) || [
+        "cookie",
+        "csrf",
+        "xsrf",
+        "bearer",
+        "passcode",
+        "assertion",
+        "verifier",
+    ]
+    .iter()
+    .any(|part| lower.contains(part))
 }
 
-fn strip_userinfo(base: &str) -> String {
-    let Some((scheme, rest)) = base.split_once("://") else {
-        return base.to_owned();
-    };
-    let (authority, tail) = match rest.find('/') {
-        Some(index) => (&rest[..index], &rest[index..]),
-        None => (rest, ""),
-    };
-    let authority = match authority.rsplit_once('@') {
-        Some((_, host)) => host,
-        None => authority,
-    };
-    format!("{scheme}://{authority}{tail}")
-}
-
-fn redact_loose_url(raw: &str) -> String {
-    let before_hash = raw.split('#').next().unwrap_or(raw);
-    let (base, query) = match before_hash.split_once('?') {
-        Some((base, query)) => (base, Some(query)),
-        None => (before_hash, None),
-    };
-    let mut out = strip_userinfo(base);
-    if let Some(query) = query {
-        out.push('?');
-        for (index, pair) in query.split('&').enumerate() {
-            if index > 0 {
-                out.push('&');
-            }
-            match pair.split_once('=') {
-                Some((name, _value)) if is_sensitive_query_name(name) => {
-                    out.push_str(name);
-                    out.push_str("=REDACTED");
-                }
-                _ => out.push_str(pair),
-            }
-        }
-    }
-    out
-}
-
-/// Sanitize a page-supplied URL for display/storage: strip embedded
-/// credentials, redact token-like query parameter values, drop the fragment,
-/// omit `data:` URLs, and cap at [`MAX_URL_CHARS`]. Never executes or fetches
-/// the URL; it is only ever rendered/printed as plain text.
+/// Diagnostic resource URLs retain ordinary query fields. A page header
+/// doesn't need any query string. Neither projection is used for navigation
+/// or local review.
 pub fn sanitize_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    project_url(raw, true)
+}
+
+pub(crate) fn page_address(raw: &str) -> String {
+    project_url(raw, false)
+}
+
+const OMITTED_URL: &str = "[URL omitted]";
+
+fn project_url(raw: &str, diagnostic: bool) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
         return String::new();
     }
-    if trimmed
+    if raw
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
     {
         return "data:[omitted]".to_owned();
     }
-    let sanitized = match Url::parse(trimmed) {
-        Ok(mut parsed) => {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            let pairs: Vec<(String, String)> = parsed
-                .query_pairs()
-                .map(|(name, value)| {
-                    if is_sensitive_query_name(&name) {
-                        (name.into_owned(), "REDACTED".to_owned())
-                    } else {
-                        (name.into_owned(), value.into_owned())
-                    }
-                })
-                .collect();
-            if !pairs.is_empty() {
-                parsed.query_pairs_mut().clear().extend_pairs(pairs);
-            }
-            parsed.set_fragment(None);
-            parsed.to_string()
-        }
-        Err(_) => redact_loose_url(trimmed),
+    // Bound both the untrusted parser input and the work spent decoding
+    // query pairs. Never return a malformed URL as a fallback.
+    if raw.len() > 64 * 1024 {
+        return OMITTED_URL.to_owned();
+    }
+    let Ok(mut parsed) = Url::parse(raw) else {
+        return OMITTED_URL.to_owned();
     };
-    clip_chars(&sanitized, MAX_URL_CHARS)
+    match parsed.scheme() {
+        "http" | "https" => {}
+        "ws" | "wss" if diagnostic => {}
+        "about" if parsed.as_str() == "about:blank" => return "about:blank".to_owned(),
+        "data" => return "data:[omitted]".to_owned(),
+        "blob" if diagnostic => {
+            let origin = parsed.origin().ascii_serialization();
+            return clip_chars(&format!("blob:{origin}/[omitted]"), MAX_URL_CHARS);
+        }
+        _ => return OMITTED_URL.to_owned(),
+    }
+    if parsed.host_str().is_none()
+        || parsed.set_password(None).is_err()
+        || parsed.set_username("").is_err()
+    {
+        return OMITTED_URL.to_owned();
+    }
+    parsed.set_fragment(None);
+
+    // Encoded URL syntax in a path can disguise a nested URL, userinfo
+    // or a query. Do not try to decode and re-serialize those as paths.
+    let path = parsed.path().to_ascii_lowercase();
+    if ["%25", "%3f", "%23", "%3a", "%40", "%3d", "%26"]
+        .iter()
+        .any(|part| path.contains(part))
+        || path.split(['/', ';']).any(|piece| {
+            piece
+                .split_once('=')
+                .is_some_and(|(name, _)| is_sensitive_query_name(name))
+        })
+    {
+        parsed.set_path("/[omitted]");
+    }
+
+    if !diagnostic {
+        parsed.set_query(None);
+    } else if parsed.query().is_some() {
+        let pairs: Vec<_> = parsed
+            .query_pairs()
+            .take(64)
+            .map(|(name, value)| {
+                // query_pairs decodes one layer. A second layer, malformed
+                // escapes, nested destinations or assignment syntax must not
+                // bypass key redaction. Omit ambiguous keys as well as values.
+                if name.is_empty()
+                    || name.len() > 80
+                    || !name.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'[' | b']')
+                    })
+                {
+                    return ("param".to_owned(), "REDACTED".to_owned());
+                }
+                let hide = is_sensitive_query_name(&name)
+                    || value.contains(['%', '?', '#', '&', '@', '=', ':', ';'])
+                    || value.chars().any(char::is_control);
+                (
+                    name.into_owned(),
+                    if hide {
+                        "REDACTED".to_owned()
+                    } else {
+                        value.into_owned()
+                    },
+                )
+            })
+            .collect();
+        parsed.set_query(None);
+        if !pairs.is_empty() {
+            parsed.query_pairs_mut().extend_pairs(pairs);
+        }
+    }
+    clip_chars(parsed.as_str(), MAX_URL_CHARS)
+}
+
+/// Titles, stack frames and platform notices sometimes echo the address.
+/// Keep ordinary prose, discard URL-shaped tokens with private components,
+/// and bound the result again after substitutions.
+pub(crate) fn metadata_text(raw: &str, limit: usize) -> String {
+    let clean = sanitize_text(raw, limit);
+    let mut out = String::with_capacity(clean.len());
+    for part in clean.split_inclusive(char::is_whitespace) {
+        let token = part.trim_end();
+        let lower = token.to_ascii_lowercase();
+        let private = lower
+            .split_once("://")
+            .is_some_and(|(_, rest)| !rest.is_empty())
+            || lower.contains('?') && lower.contains('=')
+            || [
+                "data:",
+                "blob:",
+                "javascript:",
+                "file:",
+                "mailto:",
+                "tel:",
+                "sms:",
+                "view-source:",
+                "%25",
+                "%3a",
+                "%3f",
+                "%40",
+                "%23",
+                "%3d",
+                "%26",
+                r"\/\/",
+            ]
+            .iter()
+            .any(|p| lower.contains(p));
+        if private {
+            out.push_str(OMITTED_URL);
+            out.push_str(&part[token.len()..]);
+        } else {
+            out.push_str(part);
+        }
+    }
+    clip_chars(&redact_assignments(&out), limit)
 }
 
 /// Normalize and bound untrusted console/exception text: `\r\n`/`\r` → `\n`,
@@ -1217,7 +1298,7 @@ fn parse_console_entry(value: &Value, index: usize) -> Option<ConsoleEntry> {
     if !CONSOLE_LEVELS.contains(&level.as_str()) {
         return None;
     }
-    let text = sanitize_text(
+    let text = metadata_text(
         obj.get("text").and_then(Value::as_str).unwrap_or(""),
         MAX_CONSOLE_TEXT_CHARS,
     );
@@ -1239,7 +1320,7 @@ fn parse_console_entry(value: &Value, index: usize) -> Option<ConsoleEntry> {
     let stack = obj
         .get("stack")
         .and_then(Value::as_str)
-        .map(|stack| sanitize_text(stack, MAX_STACK_CHARS))
+        .map(|stack| metadata_text(stack, MAX_STACK_CHARS))
         .filter(|stack| !stack.is_empty());
     Some(ConsoleEntry {
         id,
@@ -1268,7 +1349,7 @@ fn sanitize_ws_protocol(raw: &str) -> String {
 /// characters are escaped (via [`sanitize_text`]) and newlines/tabs become
 /// spaces so the reason stays a single bounded line (≤200 chars).
 fn sanitize_ws_reason(raw: &str) -> String {
-    sanitize_text(raw, MAX_WS_REASON_CHARS).replace(['\n', '\t'], " ")
+    metadata_text(raw, MAX_WS_REASON_CHARS).replace(['\n', '\t'], " ")
 }
 
 /// T94: parse and re-validate the WebSocket metadata sub-object. A missing or
@@ -1414,7 +1495,7 @@ fn parse_network_entry(
     } else {
         obj.get("error")
             .and_then(Value::as_str)
-            .map(|error| sanitize_text(error, MAX_ERROR_CHARS))
+            .map(|error| metadata_text(error, MAX_ERROR_CHARS))
             .filter(|error| !error.is_empty())
     };
     let resource_type = if is_websocket {
@@ -1727,7 +1808,7 @@ fn page_url(obj: Option<&serde_json::Map<String, Value>>) -> String {
 fn page_title(obj: Option<&serde_json::Map<String, Value>>) -> String {
     obj.and_then(|map| map.get("pageTitle"))
         .and_then(Value::as_str)
-        .map(|title| sanitize_text(title, MAX_TITLE_CHARS))
+        .map(|title| metadata_text(title, MAX_TITLE_CHARS))
         .unwrap_or_default()
 }
 
@@ -1947,6 +2028,93 @@ mod tests {
         assert!(!loose.contains("user:pw"), "{loose}");
         assert!(!loose.contains("abc"), "{loose}");
         assert!(!loose.contains("frag"), "{loose}");
+    }
+
+    #[test]
+    fn project_urls_before_clipping_and_reject_nested_encoded_and_opaque_data() {
+        for input in [
+            "https://fixture.invalid/path?%74oken=fixture-canary",
+            "https://fixture.invalid/path?%2574oken=fixture-canary",
+            "https://fixture.invalid/path?api%255Fkey=fixture-canary",
+            "https://fixture.invalid/path?redirect=https%3A%2F%2Fexample.invalid%2F%3Ffoo%3Dfixture-canary",
+            "https://fixture.invalid/path?other=foo%26token%3Dfixture-canary",
+            "https://fixture.invalid/path%253Fname%253Dfixture-canary",
+            "https://fixture.invalid/path%3Fname%3Dfixture-canary",
+            "https://fixture.invalid/token=fixture-canary",
+            "https://user:fixture-canary@fixture.invalid/path#fixture-canary",
+            "https://user:fixture-canary@[broken/",
+            "https%3A%2F%2Fuser%3Afixture-canary%40fixture.invalid",
+            "wss://user:fixture-canary@fixture.invalid/socket?sid=fixture-canary",
+            "blob:https://fixture.invalid/fixture-canary",
+            "data:text/plain,fixture-canary",
+            "javascript:fixture-canary",
+            "file:///tmp/fixture-canary",
+            "mailto:fixture-canary@fixture.invalid",
+            "app-test:fixture-canary",
+            "//user:fixture-canary@fixture.invalid/path",
+        ] {
+            let projected = sanitize_url(input);
+            assert!(!projected.contains("fixture-canary"), "{projected}");
+            assert!(!page_address(input).contains("fixture-canary"));
+            assert_eq!(projected, sanitize_url(&projected));
+        }
+        assert_eq!(
+            page_address("https://fixture.invalid/app?custom=private#fragment"),
+            "https://fixture.invalid/app"
+        );
+        assert_eq!(
+            page_address("http://localhost:5173/路径"),
+            "http://localhost:5173/%E8%B7%AF%E5%BE%84"
+        );
+        assert_eq!(page_address("about:blank"), "about:blank");
+        assert_eq!(
+            sanitize_url("https://fixture.invalid/?q=plain&page=2&jwt=opaque"),
+            "https://fixture.invalid/?q=plain&page=2&jwt=REDACTED"
+        );
+        assert_eq!(sanitize_url(&"x".repeat(70_000)), OMITTED_URL);
+    }
+
+    #[test]
+    fn private_addresses_in_titles_console_stacks_and_network_errors_are_omitted() {
+        let address =
+            "https://user:fixture-canary@fixture.invalid/path?token=fixture-canary#fixture-canary";
+        let payload = json!({
+            "available":true,
+            "pageTitle":format!("Fixture • {address}"),
+            "pageUrl":address,
+            "entries":[
+              {"level":"error","source":address,"text":format!("Error {address}"),"stack":format!("Trace\n at request ({address}:24)")},
+              {"kind":"fetch","method":"GET","url":address,"status":0,"error":format!("Failed to load {address}")},
+            ]
+        });
+        let console = parse_console_diagnostics(
+            &payload,
+            "tab",
+            &ConsoleQuery::new(None, None, None).expect("query"),
+        );
+        let network = parse_network_diagnostics(
+            &payload,
+            "tab",
+            &NetworkQuery::new(None, None, None, None, None).expect("query"),
+        );
+        assert!(console.title.starts_with("Fixture"));
+        assert_eq!(console.entries.len(), 1);
+        assert_eq!(network.entries.len(), 1);
+        assert!(console.entries[0]
+            .stack
+            .as_deref()
+            .is_some_and(|value| value.starts_with("Trace")));
+        assert!(network.entries[0]
+            .error
+            .as_deref()
+            .is_some_and(|value| value.starts_with("Failed")));
+        for data in [
+            serde_json::to_string(&network).expect("network"),
+            serde_json::to_string(&console).expect("console"),
+        ] {
+            assert!(!data.contains("fixture-canary"));
+            assert!(data.contains("token=REDACTED"));
+        }
     }
 
     #[test]

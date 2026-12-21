@@ -42,6 +42,7 @@ mod diagnostics_capture;
 mod dictation;
 pub mod dto;
 pub mod export_file;
+mod file_identity;
 pub mod mcp_auth;
 pub mod mcp_import;
 pub mod open_in;

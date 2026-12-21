@@ -29,11 +29,14 @@
 //!   (not a symlink) whose canonical parent is the managed directory.
 //! * **Honest lifecycle** — `on_download` only reports `Requested` and
 //!   `Finished` (there is no progress/bytes callback and no cancel hook), so
-//!   entries go `downloading` → `completed` / `failed`. A failure (or a
-//!   "successful" finish whose file is missing or replaced by a symlink) marks
-//!   the entry failed and removes the partial regular file; a duplicate
-//!   `Finished` for the same URL is ignored. The tracked destination is the
-//!   fallback when the platform reports no path (macOS always reports `None`).
+//!   entries go `downloading` → `completed` / `failed`. Native completion is
+//!   scoped to the original tab, full request identity and, when supplied,
+//!   the assigned destination. A pathless callback cannot select between
+//!   concurrent identical requests. Mixed outcomes are never guessed.
+//!   The native callback carries no file handle. A successful callback pins
+//!   the file identity for subsequent Open and Reveal, but cannot prove
+//!   provenance before that first check. Failed native downloads may leave
+//!   a partial file. Unverified files are never opened or removed.
 //! * **Bounded history** — at most [`MAX_DOWNLOAD_HISTORY`] entries are kept in
 //!   memory (oldest finished entries are evicted first; in-flight entries are
 //!   never evicted, and when every slot is in-flight a new request is denied
@@ -61,6 +64,11 @@
 //! writes files any other way is outside this module's control (the child
 //! webview is still sandboxed/incognito with all permission requests denied).
 
+mod ownership;
+#[cfg(test)]
+mod tests_ownership;
+
+use ownership::{Outcome, Ownership};
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
@@ -73,6 +81,7 @@ use tauri::Url;
 use uuid::Uuid;
 
 use crate::browser_diag::sanitize_url;
+use crate::file_identity::stamp;
 use opencode_core::now_millis;
 
 /// Tauri event carrying one [`BrowserDownload`] entry (requested or finished).
@@ -580,6 +589,7 @@ fn verified_download_file(dir: &Path, filename: &str) -> Result<PathBuf, String>
 pub struct DownloadStore {
     explicit_dir: Option<PathBuf>,
     entries: Vec<BrowserDownload>,
+    ownership: Ownership,
 }
 
 impl DownloadStore {
@@ -592,17 +602,27 @@ impl DownloadStore {
     pub fn with_dir(dir: PathBuf) -> Self {
         Self {
             explicit_dir: Some(dir),
-            entries: Vec::new(),
+            ..Self::default()
         }
     }
 
-    /// Resolve and prepare the managed directory for one operation.
-    fn managed_dir(&self) -> Result<PathBuf, String> {
-        let base = match &self.explicit_dir {
-            Some(dir) => dir.clone(),
-            None => runtime_downloads_dir()?,
-        };
-        prepare_downloads_dir(&base)
+    fn base_dir(&self) -> Result<PathBuf, String> {
+        self.explicit_dir
+            .clone()
+            .map_or_else(runtime_downloads_dir, Ok)
+    }
+
+    /// Finish and Open must never create, chmod or follow a replacement
+    /// directory. Check the original root before touching a child path.
+    fn existing_dir(&self, entry: &BrowserDownload) -> Option<PathBuf> {
+        let base = self.base_dir().ok()?;
+        let expected = self.ownership.directories.get(&entry.id)?;
+        if &stamp(&base, true, true)? != expected {
+            return None;
+        }
+        let root = fs::canonicalize(base).ok()?;
+        (&stamp(&root, true, true)? == expected && is_direct_child(&root, Path::new(&entry.path)))
+            .then_some(root)
     }
 
     /// Newest-first entries.
@@ -637,8 +657,31 @@ impl DownloadStore {
         url: &Url,
         suggested: Option<&str>,
     ) -> Result<(BrowserDownload, PathBuf), String> {
-        let dir = self.managed_dir()?;
+        let result = self.reserve(tab_id, tab_label, url, suggested);
+        if result.is_err() && tab_id.is_some() {
+            self.ownership.declined(tab_id, url);
+        }
+        result
+    }
+
+    fn reserve(
+        &mut self,
+        tab_id: Option<&str>,
+        tab_label: Option<&str>,
+        url: &Url,
+        suggested: Option<&str>,
+    ) -> Result<(BrowserDownload, PathBuf), String> {
+        let base = self.base_dir()?;
+        let dir = prepare_downloads_dir(&base)?;
+        let directory = stamp(&dir, true, true)
+            .filter(|identity| stamp(&base, true, true).as_ref() == Some(identity))
+            .ok_or_else(|| "The downloads folder could not be verified.".to_owned())?;
         let filename = derive_download_filename(url, suggested);
+        let reserved: std::collections::HashSet<_> = self
+            .entries
+            .iter()
+            .map(|entry| entry.filename.to_uppercase())
+            .collect();
         let (stem, ext) = split_extension(&filename);
         let mut chosen: Option<(String, PathBuf)> = None;
         for index in 1..=MAX_FILENAME_ATTEMPTS {
@@ -650,7 +693,7 @@ impl DownloadStore {
             // Reserve names already tracked (in-flight or finished history) so
             // two downloads never share a destination, even before either has
             // created its file.
-            if self.entries.iter().any(|entry| entry.filename == candidate) {
+            if reserved.contains(&candidate.to_uppercase()) {
                 continue;
             }
             match fs::symlink_metadata(&path) {
@@ -676,7 +719,7 @@ impl DownloadStore {
                 .position(|entry| entry.status != DownloadStatus::Downloading)
             {
                 Some(index) => {
-                    self.entries.remove(index);
+                    self.ownership.forget(&self.entries.remove(index).id);
                 }
                 None => {
                     return Err("Too many downloads are already in progress.".to_owned());
@@ -697,112 +740,117 @@ impl DownloadStore {
             size_bytes: None,
             error: None,
         };
+        self.ownership
+            .reserve(tab_id, url, &entry.id, &path, directory);
         self.entries.push(entry.clone());
         Ok((entry, path))
     }
 
-    /// Apply a `Finished` event. Matches the oldest in-flight entry with the
-    /// same sanitized URL (the platform reports only the URL; macOS always
-    /// reports `path: None`). Returns the updated entry exactly once; duplicate
-    /// or unmatched finishes are ignored (`None`) and never emit an event.
-    ///
-    /// On success the file is verified (regular file, not a symlink) and its
-    /// size recorded; a missing/unverifiable file is a failure. On failure the
-    /// partial file (if any) is removed. A reported path is used only when it
-    /// is a direct child of the managed directory; otherwise the tracked
-    /// destination is the fallback.
+    /// Ordered completion for callers that requested without a tab. This
+    /// cannot resolve any tab-bound download. Native callers use finish_in.
     pub fn finish(
         &mut self,
         url: &Url,
         reported_path: Option<&Path>,
         success: bool,
     ) -> Option<BrowserDownload> {
-        let display_url = sanitize_url(url.as_str());
-        let index = self.entries.iter().position(|entry| {
-            entry.status == DownloadStatus::Downloading && entry.url == display_url
-        })?;
-        let dir = self.managed_dir().ok();
-        let now = now_millis();
-        let tracked = PathBuf::from(&self.entries[index].path);
-
-        // Resolve the final path: accept the platform-reported path only when it
-        // is a direct child of the canonical managed dir; otherwise fall back
-        // to the destination we assigned at request time.
-        let mut final_path = tracked.clone();
-        if let (Some(reported), Some(dir)) = (reported_path, dir.as_deref()) {
-            if is_direct_child(dir, reported) {
-                if let Some(name) = reported.file_name().and_then(|name| name.to_str()) {
-                    if is_safe_filename(name) {
-                        final_path = reported.to_path_buf();
-                    }
+        let (id, outcome) = self
+            .ownership
+            .resolve(None, url, reported_path, success)
+            .pop()?;
+        let index = self.entries.iter().position(|entry| entry.id == id)?;
+        // A direct caller may supply the final filename of its own successful
+        // download. It cannot adopt any other reserved or completed path.
+        if let (true, Some(reported), Some(dir)) = (
+            success,
+            reported_path,
+            self.existing_dir(&self.entries[index]),
+        ) {
+            if let Some(name) = reported.file_name().and_then(|name| name.to_str()) {
+                if is_direct_child(&dir, reported)
+                    && is_safe_filename(name)
+                    && !self
+                        .entries
+                        .iter()
+                        .any(|entry| entry.filename.to_uppercase() == name.to_uppercase())
+                {
+                    self.entries[index].filename = name.to_owned();
+                    self.entries[index].path = reported.to_string_lossy().into_owned();
                 }
             }
         }
-        let adopted_name = final_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_owned);
-        let adopted_path = final_path.to_string_lossy().into_owned();
+        self.complete(&id, outcome)
+    }
+
+    /// Deliver only to this native tab. A completion can reconcile several
+    /// previously ambiguous results. Emit their updates after releasing the lock.
+    pub fn finish_in(
+        &mut self,
+        tab: &str,
+        url: &Url,
+        reported_path: Option<&Path>,
+        success: bool,
+    ) -> Vec<BrowserDownload> {
+        self.ownership
+            .resolve(Some(tab), url, reported_path, success)
+            .into_iter()
+            .filter_map(|(id, outcome)| self.complete(&id, outcome))
+            .collect()
+    }
+
+    fn complete(&mut self, id: &str, outcome: Outcome) -> Option<BrowserDownload> {
+        let index = self.entries.iter().position(|entry| entry.id == id)?;
+        let entry = &self.entries[index];
+        let dir = self.existing_dir(entry);
+        let file = dir.as_ref().map(|root| root.join(&entry.filename));
+        let result = match (outcome, dir.as_deref(), file.as_deref()) {
+            (Outcome::Completed, Some(root), Some(path)) => match fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_file() => verified_download_file(root, &entry.filename)
+                    .ok()
+                    .and_then(|path| stamp(&path, false, true))
+                    .map(|identity| (identity, meta.len()))
+                    .ok_or(DOWNLOAD_UNSAFE_ERROR),
+                Ok(_) => Err(DOWNLOAD_UNSAFE_ERROR),
+                Err(_) => Err(DOWNLOAD_MISSING_ERROR),
+            },
+            (Outcome::Failed, _, _) => Err(DOWNLOAD_FAILED_ERROR),
+            _ => Err(DOWNLOAD_UNSAFE_ERROR),
+        };
 
         let entry = &mut self.entries[index];
-        if final_path != tracked {
-            // The reported path won: update the tracked filename/path so
-            // Open/Reveal target the actual (still contained) file.
-            match adopted_name {
-                Some(name) if is_safe_filename(&name) => {
-                    entry.filename = name;
-                    entry.path = adopted_path;
-                }
-                _ => {
-                    final_path = tracked.clone();
-                }
+        entry.finished_at = Some(now_millis());
+        match result {
+            Ok((identity, bytes)) => {
+                self.ownership.files.insert(id.into(), identity);
+                entry.status = DownloadStatus::Completed;
+                entry.size_bytes = Some(bytes);
             }
-        }
-
-        if success {
-            match fs::symlink_metadata(&final_path) {
-                Ok(meta) if meta.file_type().is_file() => {
-                    entry.status = DownloadStatus::Completed;
-                    entry.size_bytes = Some(meta.len());
-                    entry.finished_at = Some(now);
-                    entry.error = None;
-                }
-                Ok(_) => {
-                    if let Some(dir) = dir.as_deref() {
-                        cleanup_partial(dir, &final_path);
+            Err(message) => {
+                // Only ordered direct writers can attest which partial file
+                // they wrote. Native callbacks never authorize deletion.
+                if entry.tab_id.is_none() {
+                    if let (Some(dir), Some(file)) = (dir, file) {
+                        cleanup_partial(&dir, &file);
                     }
-                    entry.status = DownloadStatus::Failed;
-                    entry.size_bytes = None;
-                    entry.finished_at = Some(now);
-                    entry.error = Some(DOWNLOAD_UNSAFE_ERROR.to_owned());
                 }
-                Err(_) => {
-                    entry.status = DownloadStatus::Failed;
-                    entry.size_bytes = None;
-                    entry.finished_at = Some(now);
-                    entry.error = Some(DOWNLOAD_MISSING_ERROR.to_owned());
-                }
+                entry.status = DownloadStatus::Failed;
+                entry.error = Some(message.into());
+                self.ownership.forget(id);
             }
-        } else {
-            if let Some(dir) = dir.as_deref() {
-                cleanup_partial(dir, &final_path);
-                if final_path != tracked {
-                    cleanup_partial(dir, &tracked);
-                }
-            }
-            entry.status = DownloadStatus::Failed;
-            entry.size_bytes = None;
-            entry.finished_at = Some(now);
-            entry.error = Some(DOWNLOAD_FAILED_ERROR.to_owned());
         }
-        Some(self.entries[index].clone())
+        Some(entry.clone())
     }
 
     /// Clear finished history only (completed + failed entries). Files are
     /// never deleted, in-flight downloads keep running and stay listed.
     pub fn clear_finished(&mut self) -> BrowserDownloads {
-        self.entries
-            .retain(|entry| entry.status == DownloadStatus::Downloading);
+        self.entries.retain(|entry| {
+            let keep = entry.status == DownloadStatus::Downloading;
+            if !keep {
+                self.ownership.forget(&entry.id);
+            }
+            keep
+        });
         self.snapshot()
     }
 
@@ -824,10 +872,20 @@ impl DownloadStore {
             }
             DownloadStatus::Completed => {}
         }
+        if !is_safe_filename(&entry.filename) {
+            return Err("The download path is not allowed.".to_owned());
+        }
         let dir = self
-            .managed_dir()
-            .map_err(|_| "The downloads folder is no longer available.".to_owned())?;
-        verified_download_file(&dir, &entry.filename)
+            .existing_dir(entry)
+            .ok_or_else(|| "The downloads folder is no longer available.".to_owned())?;
+        let path = verified_download_file(&dir, &entry.filename)?;
+        if Path::new(&entry.path) != path
+            || stamp(&path, false, true)
+                .is_none_or(|current| self.ownership.files.get(id) != Some(&current))
+        {
+            return Err("The downloaded file has changed. Download it again.".to_owned());
+        }
+        Ok(path)
     }
 }
 
@@ -997,7 +1055,10 @@ mod tests {
             .request(Some("tab_1"), Some("Tab 1"), url, None)
             .expect("request");
         write_file(&path, bytes);
-        store.finish(url, None, true).expect("finish")
+        store
+            .finish_in("tab_1", url, None, true)
+            .pop()
+            .expect("finish")
     }
 
     // ---- filename sanitization -------------------------------------------------
@@ -1507,7 +1568,10 @@ mod tests {
         write_file(&destination, b"hello world");
 
         // macOS always reports path: None — the tracked destination is used.
-        let completed = store.finish(&target, None, true).expect("finish");
+        let completed = store
+            .finish_in("tab_1", &target, None, true)
+            .pop()
+            .expect("finish");
         assert_eq!(completed.id, requested.id);
         assert_eq!(completed.status, DownloadStatus::Completed);
         assert_eq!(completed.size_bytes, Some(11));
@@ -1519,8 +1583,8 @@ mod tests {
         assert_eq!(completed.tab_label.as_deref(), Some("Tab 1"));
 
         // Duplicate finish: ignored, no second event, state unchanged.
-        assert!(store.finish(&target, None, true).is_none());
-        assert!(store.finish(&target, None, false).is_none());
+        assert!(store.finish_in("tab_1", &target, None, true).is_empty());
+        assert!(store.finish_in("tab_1", &target, None, false).is_empty());
         let entry = store.entry(&requested.id).expect("entry");
         assert_eq!(entry.status, DownloadStatus::Completed);
         assert_eq!(entry.size_bytes, Some(11));
@@ -2013,7 +2077,10 @@ mod tests {
             .request(Some("tab_1"), Some("Tab 1"), &target, Some("demo.txt"))
             .expect("request");
         write_file(&path, b"12345");
-        let entry = store.finish(&target, None, true).expect("finish");
+        let entry = store
+            .finish_in("tab_1", &target, None, true)
+            .pop()
+            .expect("finish");
         let json = serde_json::to_value(&entry).expect("serialize entry");
         assert_eq!(json["status"], "completed");
         assert_eq!(json["filename"], "demo.txt");

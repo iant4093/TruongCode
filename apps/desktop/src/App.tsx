@@ -344,6 +344,7 @@ import { PinFolderDialog, type PinControls, type PinDialog } from './components/
 import { movePin, type PinDestination, type PinGesture, type PinTarget } from './lib/pinOrder';
 import { editPinFolders, samePin, type PinEdit, type PinFolder, type PinOwner } from './lib/pinFolders';
 import { SearchView } from './components/SearchView';
+import { matchesSearchMessage, type SearchTarget } from './lib/search';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
 import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
 import { TabSnoozeDialog, returnTime, type SnoozeChoice } from './components/TabMenu';
@@ -1202,6 +1203,8 @@ interface AppState {
   /** T17 in-session find (⌘F): query, active match, total + overlay rectangles. */
   findOpen: boolean;
   findQuery: string;
+  /** One-shot address from a verified full-text search result. */
+  findMessage?: string;
   findIndex: number;
   findTotal: number;
   findRects: FindOverlayRect[];
@@ -2255,7 +2258,7 @@ export function App() {
         next.setupReconfigure || next.questions.pending.length || next.secretRequests.pending.length ||
         currentPermission(next.board.permissions))) {
       next = {
-        ...next, findOpen: false, findQuery: '', findIndex: 0, findTotal: 0, findRects: [], findPreviewRows: [],
+        ...next, findOpen: false, findQuery: '', findMessage: undefined, findIndex: 0, findTotal: 0, findRects: [], findPreviewRows: [],
       };
     }
     // A display switch can finish while a permission is under review. The
@@ -4182,6 +4185,22 @@ export function App() {
   const [checkoutSaving, setCheckoutSaving] = useState(false);
   const checkoutWrite = useRef(0);
   const checkoutReading = useRef(0);
+  // A browser frame may run before React commits the new project. Read the
+  // button after the requested commit, keeping cancellation armed throughout.
+  const [checkoutCommit, setCheckoutCommit] = useState(0);
+  const checkoutAnchor = useRef<{
+    request: number;
+    finish: (anchor: HTMLButtonElement | null) => void;
+  } | null>(null);
+  useLayoutEffect(() => {
+    const pending = checkoutAnchor.current;
+    if (!pending || pending.request !== checkoutCommit) return;
+    checkoutAnchor.current = null;
+    const live = ref.current;
+    const current = state.composerOwner === live.composerOwner &&
+      state.board.workspacePath === live.board.workspacePath && !state.workspaceBusy;
+    pending.finish(current ? worktreeTriggerRef.current : null);
+  }, [checkoutCommit, state.composerOwner, state.board.workspacePath, state.workspaceBusy]);
   const checkoutSavingRef = useRef(false);
   useEffect(() => {
     const changed = (event: StorageEvent) => {
@@ -4197,6 +4216,8 @@ export function App() {
     return () => {
       checkoutReading.current++;
       checkoutWrite.current++;
+      checkoutAnchor.current?.finish(null);
+      checkoutAnchor.current = null;
       window.removeEventListener('storage', changed);
     };
   }, []);
@@ -4316,8 +4337,11 @@ export function App() {
         if (!ready() || !validCheckout(source, root, workspace) || source.project_id !== target.project_id) return;
         // A project switch or a new ephemeral chat can replace the composer
         // anchor. Never let a delayed response open over an edited draft.
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-        const anchor = worktreeTriggerRef.current;
+        const anchor = await new Promise<HTMLButtonElement | null>((finish) => {
+          checkoutAnchor.current?.finish(null);
+          checkoutAnchor.current = { request, finish };
+          setCheckoutCommit(request);
+        });
         const latest = ref.current;
         if (!ready() || !anchor?.isConnected || anchor.disabled || latest.worktreeMenuAnchor ||
             latest.projectMenuAnchor || latest.paletteOpen || latest.worktreeBusy ||
@@ -9951,6 +9975,7 @@ export function App() {
       restoredTab?: ClosedTab;
       backgroundTab?: BackgroundTab;
       homeResult?: HomeSession;
+      searchMatch?: { target: SearchTarget; current: () => boolean };
       projectResult?: { row: HomeSession; source: HomeOverview };
     } = {},
   ) {
@@ -9985,10 +10010,13 @@ export function App() {
     }
     const background = options.backgroundTab;
     const quick = options.homeResult;
+    const search = options.searchMatch;
+    if (search && (search.target.sessionId !== sessionId || !search.current())) return;
     const project = options.projectResult;
     const candidate = project?.row ?? quick;
     const restoring = !!project && options.restoreArchived === true;
-    const expected = restoring ? archivedOwner(cur, project.row) : candidate ? backgroundOwner(cur, candidate)
+    const expected = search ? search.target : restoring ? archivedOwner(cur, project.row)
+      : candidate ? backgroundOwner(cur, candidate)
       : background ? backgroundOwner(cur, background) : restored && restoredOwner(cur, restored);
     const stored = project && readSessionState();
     if (project && (!expected || !stored || stored.archived.includes(sessionId) !== restoring || stored.hidden.includes(sessionId) ||
@@ -10033,7 +10061,7 @@ export function App() {
       const snapshot = await openSessionAnywhere(sessionId, expected && {
         expectedWorkspace: expected.workspace, expectedCreatedAt: expected.createdAt,
       });
-      if ((background || candidate) && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) {
+      if ((background || candidate || search) && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) {
         throw new Error('This chat has moved or changed.');
       }
       if (restored && expected) {
@@ -10066,6 +10094,11 @@ export function App() {
         snapshot.busy,
         snapshot.running_session_id ?? null,
       );
+      // The native open has already switched workspaces. Keep its session
+      // but discard the jump if the user changed the query while it loaded.
+      const jump = search && ref.current.pendingSessionId === sessionId && search.current() &&
+        snapshot.sessions.filter((row) => row.id === sessionId).length === 1 &&
+        matchesSearchMessage(search.target, snapshot.messages) ? search.target : undefined;
       update((s) => ({
         ...s,
         board: nextBoard,
@@ -10083,6 +10116,7 @@ export function App() {
         sessionMenu: null,
         worktreeMenuAnchor: null,
       }));
+      if (jump && ref.current.board === nextBoard && !ref.current.workspaceDock.expanded) openFind(jump);
       // Do not unarchive a missing session or a failed workspace switch.
       if (options.restoreArchived && snapshot.session?.id === sessionId) {
         handleUnarchiveSession(sessionId, restoring);
@@ -12232,7 +12266,7 @@ export function App() {
   }
 
   /** Open the in-session find bar (⌘F / palette). */
-  function openFind() {
+  function openFind(target?: SearchTarget) {
     const cur = ref.current;
     if (cur.findOpen) {
       focusFindInput();
@@ -12241,11 +12275,13 @@ export function App() {
     if (!canUseWorkbenchOverlay() || cur.quickOpenOpen || cur.fileViewerOpen) return;
     const active = document.activeElement;
     findReturnFocusRef.current =
-      active instanceof HTMLElement && active !== document.body ? active : null;
+      !target && active instanceof HTMLElement && active !== document.body ? active : null;
     update((s) => ({
       ...s,
       findOpen: true,
-      findQuery: '',
+      findQuery: target?.query ?? '',
+      findMessage: target?.messageId,
+      followLatest: target ? false : s.followLatest,
       findIndex: 0,
       findTotal: 0,
       findRects: [],
@@ -12268,6 +12304,7 @@ export function App() {
       ...s,
       findOpen: false,
       findQuery: '',
+      findMessage: undefined,
       findIndex: 0,
       findTotal: 0,
       findRects: [],
@@ -12278,7 +12315,7 @@ export function App() {
 
   function handleFindQuery(query: string) {
     update((s) => !s.findOpen || s.findQuery === query ? s : {
-      ...s, findQuery: query, findIndex: 0, findTotal: 0, findRects: [], findPreviewRows: [],
+      ...s, findQuery: query, findMessage: undefined, findIndex: 0, findTotal: 0, findRects: [], findPreviewRows: [],
     });
   }
 
@@ -17077,7 +17114,14 @@ export function App() {
   // T17: when find opens, focus (and select on mod+f) the compact input.
   useEffect(() => {
     if (state.findOpen) {
-      findInputRef.current?.focus();
+      const input = findInputRef.current;
+      input?.focus();
+      // Opening a search result also mounts Composer, which focuses its
+      // input in a microtask. Only reclaim that initial automatic focus.
+      if (state.findMessage && input) queueMicrotask(() => {
+        if (input === findInputRef.current && ref.current.findOpen && input.isConnected &&
+            document.activeElement?.matches('.composer-input')) input.focus();
+      });
     } else {
       findReturnFocusRef.current = null;
     }
@@ -17091,6 +17135,9 @@ export function App() {
     () => state.findOpen && state.findQuery.trim() ? createTranscriptScanner(state.findQuery) : null,
     [state.findOpen, state.findQuery, state.composerOwner],
   );
+  // A result can be hundreds of screens away. Land on its first
+  // highlight directly, then keep normal Find navigation and motion.
+  const searchArrival = useRef<FindOverlayRect[] | null>(null);
   const navigateFind = useRef<(() => void) | null>(null);
   const hasTranscript = turns.length > 0 || workerParent !== null;
   useLayoutEffect(() => {
@@ -17117,10 +17164,17 @@ export function App() {
         frame = 0;
       }
       const scan = findScan(content, scroller, cur.findIndex, cur.preferences.findPreviews,
-        reuse ? 'navigate' : 'refresh');
-      measured = Math.max(0, Math.min(scan.total - 1, cur.findIndex));
+        reuse ? 'navigate' : 'refresh', cur.findMessage);
+      if (cur.findMessage && scan.targetIndex === undefined) {
+        // The stored text can be a hidden Markdown URL or no longer
+        // rendered. Never substitute another message matching the query.
+        update((s) => ({ ...s, findOpen: false, findMessage: undefined, findQuery: '', followLatest: true }));
+        return;
+      }
+      searchArrival.current = cur.findMessage ? scan.rects : null;
+      measured = scan.targetIndex ?? Math.max(0, Math.min(scan.total - 1, cur.findIndex));
       update((s) => ({
-        ...s, findTotal: scan.total, findRects: scan.rects, findPreviewRows: scan.previews,
+        ...s, findMessage: undefined, findTotal: scan.total, findRects: scan.rects, findPreviewRows: scan.previews,
         findIndex: measured,
       }));
     };
@@ -17166,6 +17220,8 @@ export function App() {
     const targetKey = JSON.stringify([state.findQuery, state.findIndex, current.top, current.height, scroller.clientHeight]);
     if (centeredFind.current === targetKey) return;
     centeredFind.current = targetKey;
+    const arriving = searchArrival.current === state.findRects;
+    searchArrival.current = null;
     const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
     const target = Math.min(
       max,
@@ -17177,7 +17233,7 @@ export function App() {
         typeof window.matchMedia === 'function' &&
         window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     try {
-      scroller.scrollTo({ top: target, behavior: reduce ? 'auto' : 'smooth' });
+      scroller.scrollTo({ top: target, behavior: arriving || reduce ? 'auto' : 'smooth' });
     } catch {
       scroller.scrollTop = target;
     }
@@ -17287,6 +17343,7 @@ export function App() {
     lastSessionKeyRef.current = sessionKey;
     lastTurnCountRef.current = turnCount;
     let follow = current.followLatest;
+    if (switched && !follow && current.findOpen && current.findQuery) return;
     if (switched || (added && current.preferences.scrollToBottomOnSubmit)) {
       promptCursor.current = null;
       if (current.messageNavAnnouncement) update((s) => ({ ...s, messageNavAnnouncement: null }));
@@ -18801,6 +18858,19 @@ export function App() {
       projects={visibleOverview?.workspace_path === board.workspacePath ? visibleOverview.projects : undefined}
       historyOverview={state.overview?.workspace_path === board.workspacePath ? state.overview : undefined}
       historyBoard={board}
+      onOpenMatch={(target, validQuery) => {
+        const current = () => {
+          const cur = ref.current;
+          const stored = readSessionState();
+          return cur.view === 'search' && cur.searchFocusSignal === state.searchFocusSignal &&
+            cur.composerOwner === state.composerOwner && cur.preferences.activeTabId === state.preferences.activeTabId &&
+            !cur.questions.pending.length && !cur.secretRequests.pending.length && !currentPermission(cur.board.permissions) &&
+            !cur.sessionUi.hidden.includes(target.sessionId) && !cur.sessionUi.archived.includes(target.sessionId) &&
+            !cur.pendingDelete?.hiddenIds.includes(target.sessionId) && !previousHidden.current.includes(target.sessionId) &&
+            !!stored && !stored.hidden.includes(target.sessionId) && !stored.archived.includes(target.sessionId) && validQuery();
+        };
+        void handleOpenSession(target.sessionId, { searchMatch: { target, current } });
+      }}
       onPickReference={(row, source) => {
         const cur = ref.current;
         if (cur.view !== 'search' || cur.searchFocusSignal !== state.searchFocusSignal ||
