@@ -1,0 +1,204 @@
+// @vitest-environment jsdom
+import { act, createElement, type ComponentProps } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { App } from '../App';
+import type { AgentEvent } from '../contract';
+import { setFieldValue } from '../lib/fieldEdit';
+import { buildInboxModel } from '../lib/inbox';
+import { defaultPreferences, savePreferences } from '../lib/preferences';
+import { saveWorkspaceDrafts } from '../lib/workspaceDrafts';
+import { CHILD_SESSION_ID, MESSAGE_ID, MESSAGE_ID_2, NOW, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
+
+const host = vi.hoisted(() => ({
+  invoke: vi.fn(), sidebar: vi.fn(),
+  receive: null as ((event: { payload: AgentEvent }) => void) | null,
+}));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: host.invoke }));
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, receive: typeof host.receive) => {
+    if (name === 'agent-event') host.receive = receive;
+    return () => { if (host.receive === receive) host.receive = null; };
+  },
+}));
+vi.mock('../lib/inbox', async (original) => {
+  const actual = await original<typeof import('../lib/inbox')>();
+  return { ...actual, buildInboxModel: vi.fn(actual.buildInboxModel) };
+});
+// Count real changes at the existing memoized Sidebar boundary. JSX still
+// renders the actual component and its project, Inbox and draft controls.
+vi.mock('../components/Sidebar', async (original) => {
+  const actual = await original<typeof import('../components/Sidebar')>();
+  const react = await import('react');
+  return {
+    ...actual,
+    Sidebar: react.memo((props: ComponentProps<typeof actual.Sidebar>) => {
+      host.sidebar();
+      return react.createElement(actual.Sidebar, props);
+    }),
+  };
+});
+
+let hidden: string[];
+let root: Root;
+let container: HTMLDivElement;
+const scroll = Element.prototype.scrollIntoView;
+const one = (selector: string) => document.querySelector<HTMLElement>(selector)!;
+const field = () => one('.composer-input') as HTMLTextAreaElement;
+const edit = (value: string) => act(async () => setFieldValue(field(), value, value.length));
+const publish = (payload: AgentEvent) => act(async () => {
+  host.receive!({ payload });
+  await vi.advanceTimersByTimeAsync(60);
+});
+const delta = (text: string) => publish({
+  type: 'text_delta', message_id: MESSAGE_ID_2, session_id: SESSION_ID, delta: text,
+});
+const palette = () => act(async () => {
+  window.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'k', code: 'KeyK', bubbles: true, cancelable: true, ctrlKey: true, shiftKey: true,
+  }));
+});
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame'] });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  Element.prototype.scrollIntoView = vi.fn();
+  localStorage.clear();
+  hidden = [];
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  vi.useRealTimers();
+  container.remove();
+  localStorage.clear();
+  Element.prototype.scrollIntoView = scroll;
+  vi.unstubAllGlobals();
+  expect(host.invoke.mock.calls.filter(([name]) => ['send_prompt', 'new_session', 'cancel_turn'].includes(name))).toEqual([]);
+});
+
+async function mount(layout: 'side' | 'inbox' = 'side', newChat = false) {
+  const primary = session({ title: 'Visible chat' });
+  const other = session({ id: SESSION_ID_2, title: 'Background chat' });
+  const third = session({ id: CHILD_SESSION_ID, title: 'Third chat', parent_id: null });
+  savePreferences({ ...defaultPreferences(), interfaceLayout: layout });
+  host.invoke.mockReset().mockImplementation(async (name) => {
+    switch (name) {
+      case 'bootstrap': return snapshot({
+        session: newChat ? null : primary, sessions: [primary, other, third], busy: !newChat,
+        running_session_id: newChat ? null : SESSION_ID, running_session_ids: newChat ? [] : [SESSION_ID],
+        messages: newChat ? [] : [userMessage(MESSAGE_ID, 'Original text', NOW, primary.id)],
+      });
+      case 'get_home_overview': return { workspace_path: '/work/demo', projects: [], sessions: [] };
+      case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+      case 'list_empty_sessions': return [...hidden];
+      case 'prune_empty_sessions': return [];
+      case 'list_projects': case 'pending_questions': case 'pending_secret_requests': return [];
+      default: throw new Error('Unexpected native request ' + name);
+    }
+  });
+  await act(async () => root.render(createElement(App)));
+  await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+  expect(host.sidebar).toHaveBeenCalled();
+  host.sidebar.mockClear();
+  vi.mocked(buildInboxModel).mockClear();
+}
+
+it('skips unrelated rail work on deltas and existing-chat typing, with an on-demand live unseen list', async () => {
+  await mount();
+  const input = field();
+  await delta('Streaming ');
+  await edit('Hold this');
+  input.setSelectionRange(1, 4);
+  await delta('reply');
+  expect(one('.workbench-scroll').textContent).toContain('Streaming reply');
+  expect(input.value).toBe('Hold this');
+  expect([input.selectionStart, input.selectionEnd]).toEqual([1, 4]);
+  expect(host.sidebar).not.toHaveBeenCalled();
+  expect(buildInboxModel).not.toHaveBeenCalled();
+  await publish({ type: 'session_updated', session_id: SESSION_ID, title: 'Fresh title', updated_at: NOW + 500 });
+  expect(host.sidebar).toHaveBeenCalled();
+  expect(one('.session-row[data-session-id="' + SESSION_ID + '"]').textContent).toContain('Fresh title');
+  expect(buildInboxModel).not.toHaveBeenCalled();
+  await palette();
+  expect(one('.palette-panel')).not.toBeNull();
+  expect(buildInboxModel).toHaveBeenCalled();
+  expect(vi.mocked(buildInboxModel).mock.lastCall![0].drafts?.['session:' + SESSION_ID]).toBe('Hold this');
+});
+
+it('preserves parked drafts and hidden rows across edits, then honors a different same-length hidden list', async () => {
+  hidden = [SESSION_ID_2];
+  expect(saveWorkspaceDrafts({ entries: [{ workspace: '/work/demo', text: 'Parked draft' }] })).toBe(true);
+  await mount();
+  const draft = '[data-testid="sidebar-new-thread-draft-row"]';
+  const second = '.session-row[data-session-id="' + SESSION_ID_2 + '"]';
+  const third = '.session-row[data-session-id="' + CHILD_SESSION_ID + '"]';
+  expect(one(draft).textContent).toContain('Parked draft');
+  expect(one(second)).toBeNull();
+  expect(one(third).textContent).toContain('Third chat');
+  await edit('Unrelated text');
+  await delta('Keep working');
+  await edit('Edited separately');
+  expect(host.sidebar).not.toHaveBeenCalled();
+  expect(one(draft).textContent).toContain('Parked draft');
+  hidden = [CHILD_SESSION_ID];
+  await act(async () => one('.sidebar-nav-item[title^="Home"]').click());
+  expect(one(second).textContent).toContain('Background chat');
+  expect(one(third)).toBeNull();
+});
+
+it('keeps draft previews live in Inbox while ignoring unrelated streaming text', async () => {
+  await mount('inbox');
+  const row = '[data-testid="inbox-draft-row-' + SESSION_ID + '"]';
+  await edit('A draft');
+  expect(one(row).textContent).toContain('A draft');
+  await edit('A revised draft');
+  expect(one(row).textContent).toContain('A revised draft');
+  host.sidebar.mockClear();
+  vi.mocked(buildInboxModel).mockClear();
+  await delta('Do not redraw Inbox');
+  expect(one('.workbench-scroll').textContent).toContain('Do not redraw Inbox');
+  expect(host.sidebar).not.toHaveBeenCalled();
+  expect(buildInboxModel).not.toHaveBeenCalled();
+  await edit('');
+  expect(one(row)).toBeNull();
+});
+
+it('keeps a new-thread row live on the side rail and routes Home and Search through current actions', async () => {
+  await mount('side', true);
+  const row = '[data-testid="sidebar-new-thread-draft-row"]';
+  expect(one(row)).toBeNull();
+  await edit('Local-only draft');
+  expect(one(row).textContent).toContain('Local-only draft');
+  await edit('Retain the latest text');
+  expect(one(row).textContent).toContain('Retain the latest text');
+  await act(async () => one('.sidebar-nav-item[title^="Home"]').click());
+  expect(one('.sidebar-nav-item[title^="Home"]').getAttribute('aria-current')).toBe('page');
+  await act(async () => one('.sidebar-nav-item[title^="Search sessions"]').click());
+  expect(one('.sidebar-nav-item[title^="Search sessions"]').getAttribute('aria-current')).toBe('page');
+  expect(one(row).textContent).toContain('Retain the latest text');
+});
+
+it('measures one scroll height per edit, including wrapping, overflow and shrinking back to one line', async () => {
+  await mount();
+  const input = field();
+  const height = vi.fn(() => 35);
+  Object.defineProperty(input, 'scrollHeight', { configurable: true, get: height });
+  for (const [measured, expected, overflow] of [[35, 46, 'hidden'], [77, 77, 'hidden'], [240, 192, 'auto'],
+    [192, 192, 'hidden'], [95, 95, 'hidden'], [35, 46, 'hidden']] as const) {
+    height.mockClear().mockReturnValue(measured);
+    await edit('text '.repeat(measured));
+    expect(height).toHaveBeenCalledOnce();
+    expect(input.style.height).toBe(expected + 'px');
+    expect(input.style.overflowY).toBe(overflow);
+  }
+  height.mockClear();
+  await delta('No editor measurement');
+  expect(height).not.toHaveBeenCalled();
+});

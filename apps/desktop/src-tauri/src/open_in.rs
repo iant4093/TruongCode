@@ -33,6 +33,18 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(windows, test))]
+mod selection;
+
+/// An optional status for launches whose last step could not be confirmed.
+/// Ordinary launches retain the existing null wire response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchNotice {
+    /// A third-party file manager may have opened a folder without selecting the item.
+    SelectionUnconfirmed,
+}
+
 /// One selectable open-in target reported to the frontend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenInEditor {
@@ -667,11 +679,15 @@ fn windows_select_item(target: &WorkspaceTarget, reveal: bool) -> bool {
 }
 
 #[cfg(windows)]
-fn windows_explorer(root: &Path, target: &WorkspaceTarget, reveal: bool) -> Result<(), String> {
+fn windows_explorer(
+    root: &Path,
+    target: &WorkspaceTarget,
+    reveal: bool,
+) -> Result<Option<LaunchNotice>, String> {
     if windows_select_item(target, reveal) {
-        return select_windows_item(&target.absolute);
+        return select_windows_item(root, &target.absolute);
     }
-    open_windows_item(root, &target.absolute)
+    open_windows_item(root, &target.absolute).map(|()| None)
 }
 
 /// Hand an already verified folder or previewable download to the trusted
@@ -687,7 +703,10 @@ pub(crate) fn open_windows_item(root: &Path, path: &Path) -> Result<(), String> 
 /// Select an item by its binary shell ID. No command-line parsing, shortcut
 /// resolution or file association is involved, even for paths with commas.
 #[cfg(windows)]
-pub(crate) fn select_windows_item(path: &Path) -> Result<(), String> {
+pub(crate) fn select_windows_item(
+    root: &Path,
+    path: &Path,
+) -> Result<Option<LaunchNotice>, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows_sys::Win32::System::Com::{
@@ -703,20 +722,21 @@ pub(crate) fn select_windows_item(path: &Path) -> Result<(), String> {
     // SAFETY: The path is NUL-terminated. Parent and full ID lists are
     // independently allocated. The last item borrows full until selection
     // returns. Free each list once and balance successful COM initialization.
-    unsafe {
+    let status = unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         if hr < 0 && hr != RPC_E_CHANGED_MODE {
             return Err(error());
         }
         let full = ILCreateFromPathW(wide.as_ptr());
-        let mut selected = false;
+        let mut status = None;
         if !full.is_null() {
             let parent = ILClone(full);
             if !parent.is_null() {
                 if ILRemoveLastID(parent) != 0 {
                     let item = ILFindLastID(full).cast_const();
-                    selected =
-                        !item.is_null() && SHOpenFolderAndSelectItems(parent, 1, &item, 0) >= 0;
+                    if !item.is_null() {
+                        status = Some(SHOpenFolderAndSelectItems(parent, 1, &item, 0));
+                    }
                 }
                 ILFree(parent);
             }
@@ -725,26 +745,34 @@ pub(crate) fn select_windows_item(path: &Path) -> Result<(), String> {
         if hr >= 0 {
             CoUninitialize();
         }
-        selected.then_some(()).ok_or_else(error)
-    }
+        status
+    };
+    selection::outcome(status, || selection::alternative(root, path))
 }
 
 /// Resolve, plan and spawn a reveal for `raw` inside `root` (or the root when
 /// omitted). Blocks while spawning; callers run this on a worker thread.
-pub fn reveal_in_file_manager(root: &Path, raw: Option<&str>) -> Result<(), String> {
+pub fn reveal_in_file_manager(
+    root: &Path,
+    raw: Option<&str>,
+) -> Result<Option<LaunchNotice>, String> {
     let target = resolve_workspace_target(root, raw)?;
     #[cfg(windows)]
     {
         windows_explorer(root, &windows_target(&target)?, true)
     }
     #[cfg(not(windows))]
-    spawn_plan(&reveal_plan(current_platform(), &target))
+    spawn_plan(&reveal_plan(current_platform(), &target)).map(|()| None)
 }
 
 /// Validate the editor id (when given), resolve the workspace target, detect
 /// installed editors, build the argv and spawn it. Blocks while spawning;
 /// callers run this on a worker thread.
-pub fn open_in_editor(root: &Path, raw: Option<&str>, editor: Option<&str>) -> Result<(), String> {
+pub fn open_in_editor(
+    root: &Path,
+    raw: Option<&str>,
+    editor: Option<&str>,
+) -> Result<Option<LaunchNotice>, String> {
     let platform = current_platform();
     let requested = editor.map(str::trim).filter(|id| !id.is_empty());
     if requested.is_some_and(|id| !is_known_editor(id)) {
@@ -765,7 +793,7 @@ pub fn open_in_editor(root: &Path, raw: Option<&str>, editor: Option<&str>) -> R
         verified_windows_program(Path::new(&plan.program), root)?,
         plan.args,
     );
-    spawn_plan(&plan)
+    spawn_plan(&plan).map(|()| None)
 }
 
 /// Resolve a workspace target and return a small map of the installed editors

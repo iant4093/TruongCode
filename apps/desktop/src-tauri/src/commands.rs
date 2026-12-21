@@ -1414,7 +1414,7 @@ pub async fn open_in_editors(
 pub async fn reveal_in_file_manager(
     state: State<'_, Arc<AppRuntime>>,
     path: Option<String>,
-) -> Result<(), String> {
+) -> Result<Option<crate::open_in::LaunchNotice>, String> {
     state.inner().reveal_in_file_manager(path.as_deref()).await
 }
 
@@ -1426,7 +1426,7 @@ pub async fn open_in_editor(
     state: State<'_, Arc<AppRuntime>>,
     path: Option<String>,
     editor: Option<String>,
-) -> Result<(), String> {
+) -> Result<Option<crate::open_in::LaunchNotice>, String> {
     state
         .inner()
         .open_in_editor(path.as_deref(), editor.as_deref())

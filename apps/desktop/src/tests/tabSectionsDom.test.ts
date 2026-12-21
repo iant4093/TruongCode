@@ -6,6 +6,7 @@ import { App } from '../App';
 import { hideContextMenu } from '../components/ContextMenu';
 import { draftStorageKey, saveDrafts } from '../lib/drafts';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { TAB_SECTIONS_KEY, loadTabSections, type TabSection } from '../lib/tabSections';
 import { MESSAGE_ID, NOW, session, snapshot, userMessage } from './fixtures';
 
@@ -273,5 +274,193 @@ describe('desktop section controls', () => {
     expect(tab('Alpha').dataset.sectionMember).toBe('first');
     expect(draft()).toBe('Keep my draft');
     expect(forbidden()).toEqual([]);
+  });
+});
+
+// Give jsdom deterministic geometry that follows the actual rendered order.
+function placeTabs() {
+  const strip = tab('Alpha').parentElement!;
+  const width = strip.children.length * 100;
+  strip.getBoundingClientRect = () => new DOMRect(0, 0, width, 28);
+  for (const child of Array.from(strip.children)) {
+    child.getBoundingClientRect = () => new DOMRect(Array.from(strip.children).indexOf(child) * 100, 0, 100, 28);
+  }
+  return strip;
+}
+
+function pointer(target: EventTarget, type: string, x: number, y = 12, options: PointerEventInit = {}) {
+  return act(async () => {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y,
+      buttons: type === 'pointerup' ? 0 : 1, ...options });
+    Object.assign(event, { pointerId: options.pointerId ?? 1, isPrimary: true, pointerType: options.pointerType ?? 'mouse' });
+    target.dispatchEvent(event);
+  });
+}
+
+const marker = () => document.querySelector<HTMLElement>('[data-tab-drop]');
+const storedTabs = () => JSON.parse(localStorage.getItem(PREFS_STORAGE_KEY)!).openTabs.map((t: { id: string }) => t.id);
+function stableChat() {
+  expect(tab('Alpha').getAttribute('aria-selected')).toBe('true');
+  expect(draft()).toBe('Keep my draft');
+  expect(forbidden()).toEqual([]);
+  expect(invoke.mock.calls.filter(([command]) => ['load_session', 'open_session_anywhere'].includes(command))).toEqual([]);
+}
+
+describe('tab movement in the workbench', () => {
+  it.each([false, true])('moves only the grabbed running duplicate without a click or focus change (top=%s)', async (top) => {
+    await mount({ top, duplicate: true, running: 1 });
+    const strip = placeTabs();
+    const input = node<HTMLTextAreaElement>('textarea');
+    await act(async () => { input.focus(); input.setSelectionRange(2, 5); });
+    const original = names();
+    await pointer(tab('Beta2'), 'pointerdown', 435);
+    await pointer(strip, 'pointermove', 437);
+    expect(strip.hasAttribute('data-tab-dragging')).toBe(false);
+    await pointer(strip, 'pointermove', 215);
+    expect(marker()).toBe(tab('Gamma'));
+    expect(marker()?.dataset.tabDrop).toBe('before');
+    expect(names()).toEqual(original);
+    expect(storedTabs()).toEqual(original);
+    expect(document.querySelector('[role=tooltip]')).toBeNull();
+    await pointer(strip, 'pointerup', 215);
+    await click(tab('Beta2'), { detail: 1 });
+    expect(marker()).toBeNull();
+    expect(names()).toEqual(['Alpha', 'Beta', 'Beta2', 'Gamma', 'Delta']);
+    expect(storedTabs()).toEqual(names());
+    expect(tab('Beta2').dataset.busy).toBe('true');
+    expect(document.activeElement).toBe(input);
+    expect([input.selectionStart, input.selectionEnd]).toEqual([2, 5]);
+    stableChat();
+  });
+
+  it('moves a noncontiguous selection together and supports the keyboard menu in both directions', async () => {
+    await mount();
+    const strip = placeTabs();
+    await click(tab('Delta'), { ctrlKey: true });
+    await click(tab('Beta'), { ctrlKey: true });
+    await pointer(tab('Delta'), 'pointerdown', 325);
+    await pointer(strip, 'pointermove', 10);
+    expect(document.querySelectorAll('[data-tab-moving]').length).toBe(2);
+    await pointer(strip, 'pointerup', 10);
+    expect(names()).toEqual(['Beta', 'Delta', 'Alpha', 'Gamma']);
+    expect(picked()).toBe(2);
+    await key(tab('Delta'), 'F10', { shiftKey: true });
+    expect(item('move-tab-left').matches(':disabled')).toBe(true);
+    expect(item('move-tab-right').textContent).toContain('Move selected tabs right');
+    await click(item('move-tab-right'));
+    expect(names()).toEqual(['Alpha', 'Beta', 'Delta', 'Gamma']);
+    await key(tab('Delta'), 'Escape');
+    await key(tab('Gamma'), 'ContextMenu');
+    await click(item('move-tab-left'));
+    expect(names()).toEqual(['Alpha', 'Beta', 'Gamma', 'Delta']);
+    expect(storedTabs()).toEqual(names());
+    stableChat();
+  });
+
+  it.each(['escape', 'blur', 'outside', 'pointercancel', 'lostpointercapture', 'sections'])(
+    'cancels on %s without leaking the trailing click or stealing Escape from the next action', async (kind) => {
+      await mount({ running: 0 });
+      const strip = placeTabs();
+      const before = names();
+      await pointer(tab('Beta'), 'pointerdown', 135);
+      await pointer(strip, 'pointermove', 370);
+      expect(marker()).toBe(tab('Delta'));
+      await pointer(strip, 'pointerup', 370, 12, { pointerId: 99 });
+      expect(marker()).toBe(tab('Delta'));
+      if (kind === 'escape') await key(window, 'Escape');
+      else if (kind === 'blur') await act(async () => { window.dispatchEvent(new Event('blur')); });
+      else if (kind === 'sections') {
+        await act(async () => {
+          localStorage.setItem(TAB_SECTIONS_KEY, JSON.stringify([group]));
+          window.dispatchEvent(new StorageEvent('storage', { key: TAB_SECTIONS_KEY }));
+        });
+      } else if (kind === 'outside') await pointer(strip, 'pointerup', 370, 120);
+      else await pointer(strip, kind, 370);
+      expect(marker()).toBeNull();
+      await pointer(strip, 'pointerup', 370);
+      await click(tab('Beta'), { detail: 1 });
+      expect(names()).toEqual(before);
+      stableChat();
+    });
+
+  it('leaves named section order to the section menu', async () => {
+    await mount({ grouped: true });
+    const strip = placeTabs();
+    const before = names();
+    await pointer(tab('Beta'), 'pointerdown', 220);
+    await pointer(strip, 'pointermove', 430);
+    expect(marker()).toBeNull();
+    await pointer(strip, 'pointerup', 430);
+    await click(tab('Beta'), { detail: 1 });
+    expect(names()).toEqual(before);
+    await context(tab('Beta'));
+    expect(document.querySelector('[data-menu-item=move-tab-left]')).toBeNull();
+    expect(item('later').textContent).toContain('Move later in section');
+    stableChat();
+  });
+
+  it('leaves pin boundaries, touch scroll, modified clicks and close controls intact', async () => {
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ pinned: [sessions[2]!.id] }));
+    await mount();
+    const strip = placeTabs();
+    expect(tab('Gamma').dataset.pinned).toBe('true');
+    for (const source of ['Alpha', 'Gamma']) {
+      await pointer(tab(source), 'pointerdown', source === 'Alpha' ? 20 : 220);
+      await pointer(strip, 'pointermove', 380);
+      expect(marker()).toBeNull();
+      await pointer(strip, 'pointerup', 380);
+    }
+    await context(tab('Gamma'));
+    expect(document.querySelector('[data-menu-item=move-tab-left]')).toBeNull();
+    await key(item('tab-duplicate'), 'Escape');
+    for (const options of [{ ctrlKey: true }, { shiftKey: true }, { pointerType: 'touch' }, { button: 1 }]) {
+      await pointer(tab('Alpha'), 'pointerdown', 20, 12, options);
+      await pointer(strip, 'pointermove', 180);
+      expect(strip.hasAttribute('data-tab-dragging')).toBe(false);
+      await pointer(strip, 'pointerup', 180);
+    }
+    const close = tab('Beta').querySelector('button')!;
+    await pointer(close, 'pointerdown', 192);
+    await pointer(strip, 'pointermove', 20);
+    expect(strip.hasAttribute('data-tab-dragging')).toBe(false);
+    await pointer(close, 'pointerup', 192);
+    await click(close, { detail: 1 });
+    expect(names()).toEqual(['Alpha', 'Gamma', 'Delta']);
+    stableChat();
+  });
+
+  it('releases capture on unmount and ignores a late release', async () => {
+    await mount();
+    const strip = placeTabs();
+    const before = names();
+    const capture = vi.fn();
+    const release = vi.fn();
+    strip.setPointerCapture = capture;
+    strip.hasPointerCapture = () => true;
+    strip.releasePointerCapture = release;
+    await pointer(tab('Beta'), 'pointerdown', 135);
+    await pointer(strip, 'pointermove', 370);
+    expect(capture).toHaveBeenCalledWith(1);
+    await act(async () => root.render(null));
+    expect(release).toHaveBeenCalledWith(1);
+    await pointer(window, 'pointerup', 370);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(storedTabs()).toEqual(before);
+  });
+
+  it('keeps the original order and warns if persistence fails', async () => {
+    await mount();
+    const strip = placeTabs();
+    const before = names();
+    const save = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Unavailable'); });
+    try {
+      await pointer(tab('Beta'), 'pointerdown', 135);
+      await pointer(strip, 'pointermove', 370);
+      await pointer(strip, 'pointerup', 370);
+    } finally { save.mockRestore(); }
+    expect(names()).toEqual(before);
+    expect(storedTabs()).toEqual(before);
+    expect(document.body.textContent).toContain('Could not save the tab order');
+    stableChat();
   });
 });

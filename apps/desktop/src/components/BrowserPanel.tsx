@@ -91,6 +91,7 @@ import {
   downloadCounts,
   downloadToggleLabel,
 } from '../lib/browserDownloads';
+import { selectionNotice } from '../lib/openIn';
 import {
   BROWSER_EMPTY_SELECTION_NOTICE,
   browserFindCountLabel,
@@ -621,7 +622,13 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
     setDownloadsNotice('');
     try {
       if (action === 'open') await openBrowserDownload(id);
-      else await revealBrowserDownload(id);
+      else {
+        const notice = selectionNotice(await revealBrowserDownload(id));
+        if (notice) {
+          setDownloadsNotice(notice);
+          setDownloadsNoticeError(false);
+        }
+      }
     } catch (reason: unknown) {
       setDownloadsNotice(`Could not ${action} the download: ${describeBrowserError(reason)}`);
       setDownloadsNoticeError(true);

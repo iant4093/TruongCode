@@ -1097,7 +1097,10 @@ impl BrowserManager {
 
     /// T95: reveal a completed managed download in the system file manager
     /// (same id-only containment guard as [`Self::open_download`]).
-    pub fn reveal_download(&self, id: &str) -> Result<(), String> {
+    pub fn reveal_download(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::open_in::LaunchNotice>, String> {
         let path = lock_downloads(&self.downloads).openable_path(id)?;
         crate::browser_downloads::reveal_download_path(&path)
     }
@@ -2454,14 +2457,17 @@ pub async fn open_browser_download(
 }
 
 /// T95: reveal a completed managed download in the system file manager (Finder
-/// `open -R` / Explorer `/select,` / `xdg-open` the containing folder). Same
+/// `open -R` / Windows Shell item ID / `xdg-open` the containing folder). Same
 /// id-only containment guard as [`open_browser_download`].
 #[tauri::command]
 pub async fn reveal_browser_download(
     manager: State<'_, Arc<BrowserManager>>,
     id: String,
-) -> Result<(), String> {
-    manager.reveal_download(&id)
+) -> Result<Option<crate::open_in::LaunchNotice>, String> {
+    let manager = Arc::clone(&manager);
+    tokio::task::spawn_blocking(move || manager.reveal_download(&id))
+        .await
+        .map_err(|_| "Could not reveal the download.".to_owned())?
 }
 
 /// T76: command-facing diagnostics error text. No page is a calm "open a page

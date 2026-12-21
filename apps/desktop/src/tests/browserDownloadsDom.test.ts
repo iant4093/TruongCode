@@ -866,6 +866,22 @@ describe('T95 BrowserPanel — Open, Reveal and Clear history wiring', () => {
     expect(sheet()).not.toBeNull();
   });
 
+  it('reports a selection the file manager could not confirm without opening the download or retrying', async () => {
+    await renderPanel();
+    click(toggle());
+    await settle(10);
+    vi.mocked(revealBrowserDownload).mockResolvedValueOnce('selection_unconfirmed');
+    click(q('[data-browser-dl-reveal="dl_default"]') as HTMLElement);
+    await settle(8);
+    const notice = q('[data-browser-dl-notice]');
+    expect(notice?.textContent).toContain('without highlighting');
+    expect(notice?.getAttribute('role')).toBe('status');
+    expect(notice?.classList.contains('is-error')).toBe(false);
+    expect(openBrowserDownload).not.toHaveBeenCalled();
+    expect(revealBrowserDownload).toHaveBeenCalledExactlyOnceWith('dl_default');
+    expect((q('[data-browser-dl-reveal="dl_default"]') as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it('clears finished history with busy state, keeps files announced, and surfaces errors with Retry', async () => {
     await renderPanel();
     click(toggle());

@@ -3656,13 +3656,17 @@ export function listOpenInEditors(): Promise<OpenInEditor[]> {
   return invoke<OpenInEditor[]>('open_in_editors');
 }
 
+/** A file manager might open a folder without supporting item selection.
+ * Existing hosts resolve a successful launch with no result. */
+export type FileLaunchNotice = 'selection_unconfirmed' | null | void;
+
 /**
  * Reveal a workspace-relative file/folder (or the workspace root when `path`
  * is null) in Finder / File Explorer / the Linux file manager. Path-guarded
  * and argv-only in Rust; never accepts an absolute path from here.
  */
-export function revealInFileManager(path: string | null = null): Promise<void> {
-  return invoke<void>('reveal_in_file_manager', { path });
+export function revealInFileManager(path: string | null = null): Promise<FileLaunchNotice> {
+  return invoke<FileLaunchNotice>('reveal_in_file_manager', { path });
 }
 
 /**
@@ -3673,8 +3677,8 @@ export function revealInFileManager(path: string | null = null): Promise<void> {
 export function openInEditor(
   path: string | null = null,
   editor: string | null = null,
-): Promise<void> {
-  return invoke<void>('open_in_editor', { path, editor });
+): Promise<FileLaunchNotice> {
+  return invoke<FileLaunchNotice>('open_in_editor', { path, editor });
 }
 
 // ---------------------------------------------------------------------------
@@ -4350,8 +4354,8 @@ export function openBrowserDownload(id: string): Promise<void> {
 
 /** Reveal a completed managed download in the system file manager (same id-only
  * containment guard as `openBrowserDownload`). */
-export function revealBrowserDownload(id: string): Promise<void> {
-  return invoke<void>('reveal_browser_download', { id });
+export function revealBrowserDownload(id: string): Promise<FileLaunchNotice> {
+  return invoke<FileLaunchNotice>('reveal_browser_download', { id });
 }
 
 /** Subscribe to `browser-download` (one entry per requested/finished event). */

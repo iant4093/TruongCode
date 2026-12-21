@@ -843,10 +843,13 @@ function ComposerImpl({
   const resize = useCallback(() => {
     const textarea = textareaRef.current;
     if (!textarea) return;
-    textarea.style.height = 'auto';
-    const next = Math.min(Math.max(textarea.scrollHeight, MIN_HEIGHT), MAX_HEIGHT);
-    textarea.style.height = `${next}px`;
-    textarea.style.overflowY = textarea.scrollHeight > MAX_HEIGHT ? 'auto' : 'hidden';
+    // At minimum height the current scrollHeight is already sufficient to
+    // detect wrapping. Taller fields must shrink before measuring deletions.
+    if (textarea.style.height !== MIN_HEIGHT + 'px') textarea.style.height = 'auto';
+    const content = textarea.scrollHeight;
+    const next = Math.min(Math.max(content, MIN_HEIGHT), MAX_HEIGHT);
+    textarea.style.height = next + 'px';
+    textarea.style.overflowY = content > MAX_HEIGHT ? 'auto' : 'hidden';
   }, []);
 
   useLayoutEffect(() => {

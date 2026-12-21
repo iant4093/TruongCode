@@ -198,3 +198,10 @@ export function quickOpenMenuSections(options: QuickOpenMenuOptions): MenuSectio
     },
   ];
 }
+
+/** Never display raw shell results, file names or executable paths. */
+export function selectionNotice(value: unknown): string | undefined {
+  if (value === 'selection_unconfirmed') {
+    return 'Your file manager may have opened the folder without highlighting the item.';
+  }
+}

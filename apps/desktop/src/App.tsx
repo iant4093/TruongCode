@@ -310,6 +310,7 @@ import { SearchView } from './components/SearchView';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
 import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
 import type { TabSectionControls } from './components/TabSections';
+import { adjacentTabDrop, applyTabMove, planTabMove, type TabGesture } from './lib/tabDrag';
 import {
   TAB_SECTIONS_KEY, editTabSections, loadTabSections, orderedSectionTabs, saveTabSections,
   sectionFor, sectionOwners, selectForSection, ungroupSessions,
@@ -681,6 +682,7 @@ import {
   openInFailureToast,
   platformKind,
   revealFailureToast,
+  selectionNotice,
   revealLabel,
 } from './lib/openIn';
 import {
@@ -2249,6 +2251,10 @@ export function App() {
   const actionsRef = useRef({
     loadInitial,
     refreshAppVersion,
+    handleOpenHome,
+    handleOpenSearch,
+    refreshHomeOverview,
+    openProjectSwitcherContextMenu,
     handleAgentEvent,
     handleQuestionAsked,
     handleQuestionResolved,
@@ -9002,6 +9008,54 @@ export function App() {
     rememberClosed(active ? [...closing.filter((tab) => tab !== active), active] : closing, cur);
   }
 
+  function prepareTabMove(tabId: string): TabGesture | null {
+    const before = ref.current;
+    const { openTabs, activeTabId, interfaceLayout } = before.preferences;
+    if (before.tabSectionDialog || sectionActionBlocked(before) || interfaceLayout === 'inbox') return null;
+    const owners = before === state ? tabOwners : sectionOwnersFor(before);
+    if (orderedSectionTabs(openTabs, before.tabSections, owners) !== openTabs) return null;
+    const move = planTabMove(openTabs, owners, before.tabSections, before.tabSelection, tabId);
+    if (!move) return null;
+    // The strip can outlive a project transition or a disappearing chat.
+    // Reject stale gestures and context menus before touching preferences.
+    const current = () => {
+      const s = ref.current;
+      return !sectionActionBlocked(s) && !s.tabSectionDialog &&
+        s.composerOwner === before.composerOwner && s.view === before.view &&
+        s.preferences.openTabs === openTabs && s.preferences.activeTabId === activeTabId &&
+        s.preferences.interfaceLayout === interfaceLayout && s.tabSelection === before.tabSelection &&
+        s.tabSections === before.tabSections && s.sessionUi.pinned === before.sessionUi.pinned &&
+        s.pendingDelete === before.pendingDelete && s.board.workspacePath === before.board.workspacePath &&
+        s.board.sessions === before.board.sessions && s.overview?.sessions === before.overview?.sessions &&
+        s.board.activeSession?.parent_id === before.board.activeSession?.parent_id;
+    };
+    return {
+      move, current,
+      commit(drop) {
+        if (!current()) return;
+        const ordered = applyTabMove(openTabs, move, drop);
+        if (ordered !== openTabs && !updatePreferences({ openTabs: ordered }, true)) {
+          pushToast('warning', 'Could not save the tab order. Try again.');
+        }
+      },
+    };
+  }
+
+  function moveTabMenuItems(tabId: string, anchor: HTMLElement): ContextMenuItem[] {
+    const gesture = prepareTabMove(tabId);
+    if (!gesture) return [];
+    const subject = gesture.move.moving.length > 1 ? 'selected tabs' : 'tab';
+    return ([-1, 1] as const).map((delta) => {
+      const drop = adjacentTabDrop(gesture.move, delta);
+      const direction = delta < 0 ? 'left' : 'right';
+      return {
+        id: 'move-tab-' + direction, label: 'Move ' + subject + ' ' + direction,
+        icon: delta < 0 ? ArrowLeft : ArrowRight, enabled: !!drop, restoreFocusOnSelect: true,
+        onSelect: () => { if (drop && anchor.isConnected) gesture.commit(drop); },
+      };
+    });
+  }
+
   function sectionMenuItems(cur: AppState, tab: OpenTab, anchor: HTMLElement): ContextMenuItem[] {
     const sessionId = tab.sessionId;
     const owner = sectionOwnersFor(cur).get(sessionId);
@@ -9605,7 +9659,7 @@ export function App() {
         },
       },
     });
-    const organization = sectionMenuItems(cur, tab, anchor);
+    const organization = [...sectionMenuItems(cur, tab, anchor), ...moveTabMenuItems(tab.id, anchor)];
     if (organization.length) {
       const multi = cur.tabSelection?.surface === 'tabs' && cur.tabSelection.ids.length > 1 &&
         cur.tabSelection.ids.includes(tab.sessionId);
@@ -12352,7 +12406,8 @@ export function App() {
   /** T32: Open in editor with a short error toast; never throws. */
   async function handleOpenInEditor(path: string | null, editorId: string | null) {
     try {
-      await openInEditor(path, editorId);
+      const notice = selectionNotice(await openInEditor(path, editorId));
+      if (notice) pushToast('info', notice);
     } catch (reason: unknown) {
       const message = describeError(reason);
       if (message.includes('Unknown editor')) {
@@ -12370,7 +12425,8 @@ export function App() {
   /** T32: reveal a workspace file/folder (or the root when path is null). */
   async function handleRevealInFiles(path: string | null) {
     try {
-      await revealInFileManager(path);
+      const notice = selectionNotice(await revealInFileManager(path));
+      if (notice) pushToast('info', notice);
     } catch (reason: unknown) {
       pushToast('error', `${revealFailureToast(PLATFORM)} ${describeError(reason)}`.trim());
     }
@@ -13097,6 +13153,12 @@ export function App() {
   // Inspector). Each wrapper forwards to the handler defined above, which
   // reads live state through `ref.current`; a new closure per App render would
   // defeat React.memo on every streaming flush.
+  const onOpenHomeStable = useCallback(() => actionsRef.current.handleOpenHome(), []);
+  const onOpenSearchStable = useCallback(() => actionsRef.current.handleOpenSearch(''), []);
+  const onRetryOverviewStable = useCallback(() => void actionsRef.current.refreshHomeOverview(true), []);
+  const onProjectContextMenuStable = useCallback((anchor: HTMLElement, point?: ContextMenuPoint) => {
+    actionsRef.current.openProjectSwitcherContextMenu(anchor, point);
+  }, []);
   const onNewSessionStable = useCallback(() => {
     void handleNewSession();
   }, []);
@@ -13636,9 +13698,17 @@ export function App() {
   // (`list_empty_sessions`); active/running/pinned/overlay-held/draft-bearing
   // ids stay visible. `sidebarHiddenIds` merges them into the existing
   // T20/T31 hidden overlay the Sidebar/Inbox already filter on.
+  // Draft changes can add or remove a keep exemption. Preserve the previous
+  // array only when every resulting hidden ID is unchanged and in order.
+  const previousHidden = useRef(NO_SESSION_IDS);
   const hiddenEmptyIds = useMemo(
-    () =>
-      hiddenEmptySessionIds(state.emptySessionIds, emptyKeepStateFor(state, draftsRef.current)),
+    () => {
+      if (!state.emptySessionIds.length) return NO_SESSION_IDS;
+      const hidden = hiddenEmptySessionIds(state.emptySessionIds, emptyKeepStateFor(state, draftsRef.current));
+      if (!hidden.length) return NO_SESSION_IDS;
+      const last = previousHidden.current;
+      return hidden.length === last.length && hidden.every((id, index) => last[index] === id) ? last : hidden;
+    },
     [
       state.emptySessionIds,
       state.board.activeSessionId,
@@ -13647,6 +13717,7 @@ export function App() {
       draftsRevision,
     ],
   );
+  useLayoutEffect(() => { previousHidden.current = hiddenEmptyIds; }, [hiddenEmptyIds]);
   const sidebarHiddenIds = useMemo(
     () => [...state.sessionUi.hidden, ...hiddenEmptyIds],
     [state.sessionUi.hidden, hiddenEmptyIds],
@@ -13668,6 +13739,10 @@ export function App() {
   const fallbackAutoAccept = workspaceFallback(
     state.workspaceAccess, board.workspacePath, state.preferences.autoAcceptPermissions,
   );
+  // An open chat edits its own draft. A parked new-thread row depends on
+  // the saved text for the displayed workspace, never that chat's input.
+  const newThreadText = board.activeSessionId === null && !isSetupCommand(state.draft)
+    ? state.draft : draftsRef.current.new ?? '';
   const newThreadDraftRow = useMemo(() => {
     const active = board.activeSessionId === null;
     const defaultAccess = defaultAccessMode(fallbackAutoAccept);
@@ -13677,10 +13752,8 @@ export function App() {
       state.newThreadBaselineModelId,
       baseModel(board),
     );
-    const savedText = draftsRef.current.new ?? '';
-    const text = active && !isSetupCommand(state.draft) ? state.draft : savedText;
     const input: NewThreadDraftInput = {
-      text,
+      text: newThreadText,
       imageCount: state.pendingAttachments.length,
       quoteCount: state.quotes.length,
       agent: board.agent,
@@ -13695,7 +13768,7 @@ export function App() {
     const queued = queues.new?.length ?? 0;
     const started = queued > 0 || effort !== undefined || (active
       ? isNewThreadStarted(input)
-      : savedText.trim().length > 0 || newThreadMeta !== null || savedAccessChanged);
+      : newThreadText.trim().length > 0 || newThreadMeta !== null || savedAccessChanged);
     if (!started) return null;
     const flags: string[] = [];
     if (active) {
@@ -13721,7 +13794,7 @@ export function App() {
     if (queued) flags.push(`${queued} queued`);
     if (effort !== undefined) flags.push(`Effort: ${effort}`);
     return {
-      text,
+      text: newThreadText,
       imageCount: active ? state.pendingAttachments.length : 0,
       quoteCount: active ? state.quotes.length : 0,
       flags: [...new Set(flags)],
@@ -13736,7 +13809,7 @@ export function App() {
     board.modelId,
     board.draftModelId,
     board.workspacePath,
-    state.draft,
+    newThreadText,
     state.pendingAttachments.length,
     state.quotes.length,
     state.view,
@@ -13744,7 +13817,6 @@ export function App() {
     fallbackAutoAccept,
     state.newThreadBaselineModelId,
     newThreadMeta,
-    draftsRevision,
   ]);
   // Sidebar-visible sessions (T20 + T31): archived/hidden threads (and children
   // of archived/hidden parents) are hidden, except the active one which stays
@@ -13752,14 +13824,12 @@ export function App() {
   // kept. Pinned threads sort first in the rail navigation too.
   // T71: abandoned empty sessions are filtered out unless held (active,
   // running, pinned, drafted, overlay-held) — see `hiddenEmptyIds`.
-  const visibleSessions = filterHiddenEmptySessions(
-    filterVisibleSessions(
-      board.sessions,
-      state.sessionUi,
-      board.activeSessionId,
-      pendingDeletedIds,
+  const visibleSessions = useMemo(
+    () => filterHiddenEmptySessions(
+      filterVisibleSessions(board.sessions, state.sessionUi, board.activeSessionId, pendingDeletedIds),
+      hiddenEmptyIds,
     ),
-    hiddenEmptyIds,
+    [board.sessions, state.sessionUi, board.activeSessionId, pendingDeletedIds, hiddenEmptyIds],
   );
   // T62: hybrid project/session scope. `auto` shows All projects when more than
   // one project is known (a single project keeps the familiar flat list); an
@@ -13782,16 +13852,10 @@ export function App() {
       state.questions.pending,
       state.secretRequests.pending,
       state.board.busy,
+      state.board.runningSessionIds,
       state.board.runningSessionId,
       state.board.activeSessionId,
     ],
-  );
-  // T66: unseen targets mirror the sidebar's Inbox partition (drafts → needs →
-  // working → pinned → recent → archived) for the palette's enabled state.
-  const unseenIds = useMemo(
-    () =>
-      unseenIdsOf(buildInboxModel(inboxInputForState(state, draftsRef.current, hiddenEmptyIds))),
-    [state, draftsRevision, hiddenEmptyIds],
   );
   const closedHistory = state.paletteOpen && state.paletteMode === 'closed' ? closedSearchFor(state) : null;
   // Include local threads outside the bounded cross-project overview.
@@ -13932,9 +13996,9 @@ export function App() {
   const runningSessionId = runningSessionIdFor(board);
   const runningSessionIds = runningSessionIdsOf(board);
   // T78: only sessions still reported running keep a "Stopping…" marker.
-  const stoppingSessionIds = reconcileStoppingSessions(
-    state.stoppingSessionIds,
-    runningSessionIds,
+  const stoppingSessionIds = useMemo(
+    () => reconcileStoppingSessions(state.stoppingSessionIds, runningSessionIds),
+    [state.stoppingSessionIds, runningSessionIds],
   );
   // T73: resolved tab views for the compact Side tab strip and the Top tabs
   // strip. T56/T64/T70: any running session's tab shows the busy spinner even
@@ -14253,7 +14317,9 @@ export function App() {
     canNext:
       adjacentSessionId(visibleSessions, family.rows[0]?.rootId ?? board.activeSessionId, 'next', state.sessionUi.pinned) !==
       null,
-    canUnseen: unseenIds.length > 0,
+    // Only the open palette needs this partition. The keyboard handler reads
+    // the current inbox independently at invocation time.
+    canUnseen: unseenIdsOf(buildInboxModel(inboxInputForState(state, draftsRef.current, hiddenEmptyIds))).length > 0,
     canCycleVariant: board.reasoningVariants.length > 1,
     variantBlocked: reasoningBlocked,
     agentBlocked: selectionBlocked,
@@ -14685,6 +14751,10 @@ export function App() {
   actionsRef.current = {
     loadInitial,
     refreshAppVersion,
+    handleOpenHome,
+    handleOpenSearch,
+    refreshHomeOverview,
+    openProjectSwitcherContextMenu,
     handleAgentEvent,
     handleQuestionAsked,
     handleQuestionResolved,
@@ -15665,6 +15735,7 @@ export function App() {
       <div className="content-viewport workbench-viewport">
         {sideTabStripVisible && (
           <SessionTabsStrip
+            onPrepareTabMove={prepareTabMove}
             tabSections={tabSectionControls}
             onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}
@@ -15989,6 +16060,7 @@ export function App() {
         )}
         {topLayoutActive && (
           <TopTabsBar
+            onPrepareTabMove={prepareTabMove}
             tabSections={tabSectionControls}
             onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}
@@ -16030,7 +16102,9 @@ export function App() {
             overviewError={state.overviewError}
             scope={inboxLayoutActive ? 'current' : sessionScope}
             projects={state.projects}
-            drafts={draftsRef.current}
+            // Existing-chat draft text is shown in Inbox only. The side
+            // rail keeps its separate new-thread row and empty-session filter.
+            drafts={inboxLayoutActive || board.activeSessionId === null ? draftsRef.current : undefined}
             newThreadDraft={newThreadDraftRow}
             waitingSignals={inboxWaitingSignals}
             allSessions={board.sessions}
@@ -16051,8 +16125,8 @@ export function App() {
             appVersion={state.appVersion}
             projectMenuOpen={projectMenuOpen}
             projectDisabled={projectSwitchLocked}
-            onOpenHome={handleOpenHome}
-            onOpenSearch={() => handleOpenSearch('')}
+            onOpenHome={onOpenHomeStable}
+            onOpenSearch={onOpenSearchStable}
             onNewSession={onNewSessionStable}
             onOpenNewThreadDraft={onOpenNewThreadDraftStable}
             onSelectSession={onSelectSessionStable}
@@ -16060,8 +16134,8 @@ export function App() {
             onOpenSettings={onOpenSettingsStable}
             sessionMenuId={state.sessionMenu?.sessionId ?? null}
             onOpenSessionMenu={onOpenSessionMenuStable}
-            onRetryOverview={() => void refreshHomeOverview(true)}
-            onProjectContextMenu={openProjectSwitcherContextMenu}
+            onRetryOverview={onRetryOverviewStable}
+            onProjectContextMenu={onProjectContextMenuStable}
             reveal={state.sidebarReveal}
           />
         )}
@@ -16073,8 +16147,8 @@ export function App() {
             view={state.view}
             phase={state.phase}
             locked={updateBusy || state.setupReconfigure}
-            onOpenHome={handleOpenHome}
-            onOpenSearch={() => handleOpenSearch('')}
+            onOpenHome={onOpenHomeStable}
+            onOpenSearch={onOpenSearchStable}
             onNewSession={onNewSessionStable}
             onOpenSettings={handleOpenSettings}
             onShowSidebar={() => updatePreferences({ sidebarVisible: true })}

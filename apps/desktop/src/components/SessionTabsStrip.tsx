@@ -28,6 +28,8 @@ import {
   X,
 } from 'lucide-react';
 import { MAX_OPEN_TABS } from '../lib/tabs';
+import type { PrepareTabMove } from '../lib/tabDrag';
+import { TAB_MOVE_HINT, useTabDrag } from './TabDrag';
 import { GroupSelected, sectionTabs, type TabSectionControls } from './TabSections';
 import { useSessionTabPreview, type SessionPreviewTab } from './SessionTabPreview';
 import {
@@ -50,6 +52,7 @@ export function SessionTabsStrip({
   onNewTab,
   onSearchClosedTabs,
   onSelectTab,
+  onPrepareTabMove,
   onCloseTab,
   onDuplicateTab,
   onReopenTab,
@@ -67,6 +70,7 @@ export function SessionTabsStrip({
   onNewTab: () => void;
   onSearchClosedTabs?: ShowClosedSearch;
   onSelectTab: (tabId: string) => void;
+  onPrepareTabMove?: PrepareTabMove;
   onCloseTab: (tabId: string) => void;
   onDuplicateTab: () => void;
   onReopenTab: () => void;
@@ -81,7 +85,8 @@ export function SessionTabsStrip({
   const menuWrapRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const activeTab = tabs.find((tab) => tab.active) ?? null;
-  const preview = useSessionTabPreview(tabs, disabled || menuOpen);
+  const drag = useTabDrag(onPrepareTabMove, disabled || menuOpen || !!tabSections?.blocked);
+  const preview = useSessionTabPreview(tabs, disabled || menuOpen || drag.active);
 
   // Keep the active tab visible when the strip overflows (e.g. 940×640).
   useEffect(() => {
@@ -141,6 +146,8 @@ export function SessionTabsStrip({
         role="tablist"
         aria-label="Open tabs"
         ref={scrollRef}
+        aria-description={onPrepareTabMove && TAB_MOVE_HINT}
+        {...drag.stripProps}
       >
         {sectionTabs(tabs, tabSections, (tab, pick) => (
           <div
@@ -149,6 +156,7 @@ export function SessionTabsStrip({
             aria-selected={tab.active}
             tabIndex={tab.active ? 0 : -1}
             {...preview.tabProps(tab)}
+            {...drag.tabProps(tab.id)}
             {...pick.attributes}
             aria-description={[tab.workspacePath, pick.attributes['aria-description']].filter(Boolean).join(' · ') || undefined}
             data-tab-id={tab.id}
@@ -331,7 +339,7 @@ export function SessionTabsStrip({
             >
               Close all tabs
             </button>
-            <div className="tabs-menu-note">{STRIP_NOTE}</div>
+            <div className="tabs-menu-note">{STRIP_NOTE} {onPrepareTabMove && TAB_MOVE_HINT}</div>
           </div>
         )}
       </div>

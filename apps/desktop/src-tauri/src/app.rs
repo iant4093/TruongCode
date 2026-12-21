@@ -5263,7 +5263,10 @@ impl AppRuntime {
     /// T32 open-in: reveal a workspace-relative file/folder (or the workspace
     /// root when `path` is omitted) in the system file manager. Path-guarded,
     /// argv-only and spawned on a blocking worker.
-    pub async fn reveal_in_file_manager(&self, path: Option<&str>) -> Result<(), String> {
+    pub async fn reveal_in_file_manager(
+        &self,
+        path: Option<&str>,
+    ) -> Result<Option<crate::open_in::LaunchNotice>, String> {
         let runtime = self.require_runtime().await?;
         let root = runtime.workspace_root.clone();
         let path = path.map(str::to_owned);
@@ -5282,7 +5285,7 @@ impl AppRuntime {
         &self,
         path: Option<&str>,
         editor: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<crate::open_in::LaunchNotice>, String> {
         let runtime = self.require_runtime().await?;
         let root = runtime.workspace_root.clone();
         let path = path.map(str::to_owned);

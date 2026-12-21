@@ -14577,6 +14577,47 @@ html[data-resolved-scheme='light'] .session-result-source {
   padding: 2px 1px;
 }
 
+/* Keep row widths and hit targets stable throughout a tab drag. */
+:is(.top-tabs-scroll, .session-tabs-scroll) {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+:is(.top-tabs-scroll, .session-tabs-scroll)[data-tab-dragging="move"],
+:is(.top-tabs-scroll, .session-tabs-scroll)[data-tab-dragging="move"] * {
+  cursor: grabbing;
+}
+
+:is(.top-tabs-scroll, .session-tabs-scroll)[data-tab-dragging="none"],
+:is(.top-tabs-scroll, .session-tabs-scroll)[data-tab-dragging="none"] * {
+  cursor: not-allowed;
+}
+
+:is(.top-tab, .session-tab)[data-tab-moving] {
+  opacity: 0.55;
+}
+
+:is(.top-tab, .session-tab)[data-tab-drop] {
+  position: relative;
+}
+
+:is(.top-tab, .session-tab)[data-tab-drop]::before {
+  position: absolute;
+  content: '';
+  pointer-events: none;
+  width: 3px;
+  top: 2px;
+  bottom: 2px;
+  left: 0;
+  border-radius: 2px;
+  background: var(--text-primary);
+}
+
+:is(.top-tab, .session-tab)[data-tab-drop="after"]::before {
+  left: auto;
+  right: 0;
+}
+
 .top-tabs-scroll::-webkit-scrollbar {
   display: none;
 }

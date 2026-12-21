@@ -923,14 +923,11 @@ fn windows_previewable_download(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn windows_download_item(path: &Path, reveal: bool) -> Result<(), String> {
+fn open_windows_download(path: &Path) -> Result<(), String> {
     let path = crate::open_in::verified_windows_path(path)?;
     let dir = path
         .parent()
         .ok_or_else(|| "Invalid download folder.".to_owned())?;
-    if reveal {
-        return crate::open_in::select_windows_item(&path);
-    }
     if !windows_previewable_download(&path) {
         return Err("Use Reveal to inspect this file type in Windows Explorer.".to_owned());
     }
@@ -941,7 +938,7 @@ fn windows_download_item(path: &Path, reveal: bool) -> Result<(), String> {
 pub fn open_download_path(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        windows_download_item(path, false)
+        open_windows_download(path)
     }
     #[cfg(not(windows))]
     {
@@ -951,15 +948,19 @@ pub fn open_download_path(path: &Path) -> Result<(), String> {
 }
 
 /// Reveal a verified download in the system file manager (user click only).
-pub fn reveal_download_path(path: &Path) -> Result<(), String> {
+pub fn reveal_download_path(path: &Path) -> Result<Option<crate::open_in::LaunchNotice>, String> {
     #[cfg(windows)]
     {
-        windows_download_item(path, true)
+        let path = crate::open_in::verified_windows_path(path)?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| "Invalid download folder.".to_owned())?;
+        crate::open_in::select_windows_item(dir, &path)
     }
     #[cfg(not(windows))]
     {
         let (program, args) = download_reveal_plan(path, cfg!(target_os = "linux"), false);
-        spawn_launcher(&program, &args, "Could not reveal the download")
+        spawn_launcher(&program, &args, "Could not reveal the download").map(|()| None)
     }
 }
 

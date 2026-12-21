@@ -18,6 +18,7 @@ import {
   quickOpenEditorLabel,
   quickOpenMenuSections,
   revealFailureToast,
+  selectionNotice,
   revealLabel,
 } from '../lib/openIn';
 
@@ -147,4 +148,11 @@ describe('platform labels and status copy', () => {
     expect(openInFailureToast('')).toBe('Could not open in the selected editor.');
     expect(OPEN_IN_INVALID_EDITOR_TOAST).toBe('That editor is no longer available.');
   });
+});
+
+it('reports only an explicit partial selection without echoing native paths', () => {
+  expect(selectionNotice('selection_unconfirmed')).toContain('without highlighting');
+  for (const raw of [null, undefined, false, 'explorer.exe', 'selection_unconfirmed ', { path: '/private' }]) {
+    expect(selectionNotice(raw)).toBeUndefined();
+  }
 });
