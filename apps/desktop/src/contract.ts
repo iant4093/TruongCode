@@ -616,7 +616,15 @@ export interface ModelDto {
 }
 
 /** Full workspace state returned by `bootstrap`, `set_model` and `open_workspace`. */
+export interface ProposedMove {
+  request_id: string;
+  session_id: string;
+  destination: string;
+}
+
 export interface WorkspaceSnapshot {
+  /** Present on desktop refresh only for a completed, reviewed proposal. */
+  proposed_move?: ProposedMove;
   context_policy?: ContextPolicy;
   /** Normalized (`/`) canonical workspace path used as the session/approval key. */
   workspace_path: string;
@@ -3047,8 +3055,12 @@ export interface SessionMovePreview {
   snapshots: number;
 }
 
-export function prepareSessionMove(sessionId: string, workspacePath: string): Promise<SessionMovePreview> {
-  return invoke<SessionMovePreview>('prepare_session_move', { sessionId, workspacePath });
+export function prepareSessionMove(
+  sessionId: string, workspacePath: string, proposalId?: string,
+): Promise<SessionMovePreview> {
+  return invoke<SessionMovePreview>('prepare_session_move', {
+    sessionId, workspacePath, ...(proposalId ? { proposalId } : {}),
+  });
 }
 
 export function discardSessionMove(reviewId: string): Promise<void> {

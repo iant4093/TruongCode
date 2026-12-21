@@ -257,6 +257,30 @@ impl fmt::Display for BrowserUrlError {
 
 impl std::error::Error for BrowserUrlError {}
 
+/// Accept a local development port only from explicit address input or
+/// reviewed navigation tools. Links, external launches and page navigation
+/// must continue to use the ordinary absolute-URL policy.
+pub(crate) fn browser_address(raw: &str) -> Result<Url, BrowserUrlError> {
+    let value = raw.trim();
+    let Some(rest) = value.strip_prefix(':') else {
+        return validate_browser_url(raw);
+    };
+    if value.chars().count() > MAX_URL_LENGTH {
+        return Err(BrowserUrlError::TooLong);
+    }
+    let port = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if port.len() > 5
+        || !port.bytes().all(|byte| byte.is_ascii_digit())
+        || !port.parse::<u16>().is_ok_and(|number| number > 0)
+        || value.contains('\\')
+    {
+        return Err(BrowserUrlError::Invalid(
+            "Use :port with a local port from 1 to 65535.".to_owned(),
+        ));
+    }
+    validate_browser_url(&format!("http://localhost{value}"))
+}
+
 /// Validate and normalize one URL for the in-app browser.
 ///
 /// Rules (all enforced in unit tests):
@@ -3620,6 +3644,51 @@ pub(crate) fn probe_view_height_css(probe: &Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_port_shorthand_only_expands_an_explicit_address() {
+        for (raw, expected) in [
+            (":1", "http://localhost:1/"),
+            (
+                " :5173/app?v=1#example ",
+                "http://localhost:5173/app?v=1#example",
+            ),
+            (":80?lang=en", "http://localhost/?lang=en"),
+            (":65535#top", "http://localhost:65535/#top"),
+            (":3000/a b", "http://localhost:3000/a%20b"),
+            (":3000//example.com", "http://localhost:3000//example.com"),
+        ] {
+            assert_eq!(browser_address(raw).unwrap().as_str(), expected);
+            assert!(validate_browser_url(raw).is_err());
+            assert!(validate_external_browser_url(raw).is_err());
+        }
+        assert!(matches!(
+            browser_address(&format!(":8080/{}", " ".repeat(MAX_URL_LENGTH / 2) + "x")),
+            Err(BrowserUrlError::TooLong)
+        ));
+        for blocked in [
+            ":",
+            ":0",
+            ":65536",
+            ":000001",
+            ":+80",
+            ":-1",
+            ":1.5",
+            ":１２",
+            ":8080@example.com",
+            ":8080\\@example.com",
+            ":123:456",
+            ":123#x\ny",
+            "::1",
+            ":8080 /",
+            "javascript:alert(1)",
+            "http://example.com/",
+            "file:///tmp",
+            "https://user:password@example.com/",
+        ] {
+            assert!(browser_address(blocked).is_err(), "{blocked}");
+        }
+    }
 
     #[test]
     fn allows_https_anywhere_and_local_http_only() {

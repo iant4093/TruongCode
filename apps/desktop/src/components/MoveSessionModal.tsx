@@ -9,7 +9,7 @@
 // and the first selectable radio receives focus for keyboard picking.
 import { useEffect, useRef, useState } from 'react';
 import { GitBranch, Folder, FolderInput, Info, RefreshCw } from 'lucide-react';
-import type { MoveTargets, SessionMovePreview } from '../contract';
+import type { MoveTargets, ProposedMove, SessionMovePreview } from '../contract';
 import { describeError } from '../lib/format';
 import {
   MOVE_BUSY_HINT,
@@ -30,6 +30,7 @@ import { Spinner } from './ui';
 export function MoveSessionModal({
   sessionTitle,
   sessionId,
+  proposal,
   prepare,
   discard,
   workspacePath,
@@ -43,7 +44,8 @@ export function MoveSessionModal({
   /** Display title of the session being moved. */
   sessionTitle: string;
   sessionId: string;
-  prepare: (sessionId: string, path: string) => Promise<SessionMovePreview>;
+  proposal?: ProposedMove;
+  prepare: (sessionId: string, path: string, proposalId?: string) => Promise<SessionMovePreview>;
   discard: (reviewId: string) => Promise<void>;
   /** The session's current workspace (fallback copy while loading). */
   workspacePath: string;
@@ -89,6 +91,22 @@ export function MoveSessionModal({
       .current()
       .then((result) => {
         if (cancelled || sequence !== loadSequenceRef.current) return;
+        if (proposal) {
+          // Never preselect a neighboring checkout if the proposed one disappeared.
+          const groups = result.groups.map((group) => ({
+            ...group,
+            locations: group.locations.filter((row) =>
+              !row.is_current && row.kind === 'worktree' && row.path === proposal.destination),
+          })).filter((group) => group.locations.length);
+          if (result.session_id !== proposal.session_id || result.session_id !== sessionId ||
+              result.workspace_path !== workspacePath || groups.length !== 1 || groups[0].locations.length !== 1) {
+            throw new Error('The suggested checkout changed. Close this dialog and choose a destination manually.');
+          }
+          setTargets({ ...result, groups });
+          setSelectedPath(proposal.destination);
+          setLoading(false);
+          return;
+        }
         setTargets(result);
         setSelectedPath((previous) => {
           if (
@@ -109,7 +127,7 @@ export function MoveSessionModal({
     return () => {
       cancelled = true;
     };
-  }, [reloadNonce]);
+  }, [reloadNonce, proposal, sessionId, workspacePath]);
 
   function retry() {
     if (loading) return;
@@ -175,7 +193,7 @@ export function MoveSessionModal({
         retryRef.current?.focus();
         return;
       }
-      if (!running) {
+      if (!running && !proposal) {
         const checked = panelRef.current?.querySelector<HTMLInputElement>(
           'input[type="radio"]:checked:not([disabled])',
         );
@@ -186,7 +204,7 @@ export function MoveSessionModal({
       }
       cancelRef.current?.focus();
     });
-  }, [loading, loadError, running]);
+  }, [loading, loadError, running, proposal]);
 
   // If the session starts running while the dialog is open, keep focus on a
   // usable control (Cancel) instead of a newly disabled radio.
@@ -213,7 +231,10 @@ export function MoveSessionModal({
     let stale = false;
     let token: string | null = null;
     const release = (id: string) => { void discard(id).catch(() => undefined); };
-    void prepare(sessionId, selectedPath).then((value) => {
+    const pending = proposal
+      ? prepare(sessionId, selectedPath, proposal.request_id)
+      : prepare(sessionId, selectedPath);
+    void pending.then((value) => {
       token = value.review_id;
       if (stale) {
         if (token) release(token);
@@ -234,7 +255,7 @@ export function MoveSessionModal({
       stale = true;
       if (token && token !== submitted.current) release(token);
     };
-  }, [prepare, discard, targets, sessionId, selectedPath, branch, selectionError, loadError,
+  }, [prepare, discard, targets, sessionId, proposal, selectedPath, branch, selectionError, loadError,
       loading, busy, running, reviewNonce]);
 
   const review = prepared?.session_id === sessionId && prepared.destination === selectedPath &&
@@ -297,7 +318,9 @@ export function MoveSessionModal({
           <div className="move-session-heading-copy">
             <h3 id="move-session-title">Move session</h3>
             <p id="move-session-desc">
-              Move <strong>“{title}”</strong> to another project workspace or Git worktree.
+              {proposal
+                ? <>Your agent suggested moving <strong>“{title}”</strong> to this worktree. Review the changes before moving.</>
+                : <>Move <strong>“{title}”</strong> to another project workspace or Git worktree.</>}
             </p>
           </div>
         </div>

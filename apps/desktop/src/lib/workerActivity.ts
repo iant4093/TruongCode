@@ -11,8 +11,19 @@ export interface WorkerOwner {
 }
 
 export function workerOwner(board: WorkbenchState, generation: number, tab: string | null): WorkerOwner | null {
+  return displayedWorkerOwner(board, generation, tab, workerParentId(board));
+}
+
+/** Project the workbench header from a single render. Always use workerOwner
+ * for the live decision before opening or updating the worker panel. */
+export function displayedWorkerOwner(
+  board: WorkbenchState,
+  generation: number,
+  tab: string | null,
+  parent: string | null,
+): WorkerOwner | null {
   const { activeSession: chat, workspacePath: workspace, agent, modelId: model, mode } = board;
-  if (!chat?.id || chat.id !== board.activeSessionId || chat.parent_id !== null || workerParentId(board) ||
+  if (!chat?.id || chat.id !== board.activeSessionId || chat.parent_id !== null || parent !== null ||
       !board.busy || board.cancelling || chat.mode !== mode || !agent || !model ||
       !validAccessWorkspace(workspace) || !Number.isSafeInteger(chat.created_at) ||
       (board.runningSessionIds.length && !board.runningSessionIds.includes(chat.id)) ||

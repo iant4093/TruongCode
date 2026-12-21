@@ -3,7 +3,7 @@
 use super::{AppState, KeyCode, KeyEvent, KeyModifiers};
 
 impl AppState {
-    pub(super) fn edit_draft(&mut self, key: KeyEvent) -> bool {
+    pub(super) fn edit_draft(&mut self, key: KeyEvent, windows: bool) -> bool {
         use KeyCode::*;
         let extend = key.modifiers.contains(KeyModifiers::SHIFT);
         let mods = key.modifiers - KeyModifiers::SHIFT;
@@ -12,7 +12,16 @@ impl AppState {
         let command = mods == KeyModifiers::SUPER;
         match key.code {
             Char('a' | 'A') if command && !extend => self.composer.select_all(),
-            Char('z' | 'Z') if command => self.composer.undo_edit(extend),
+            _ if super::draft_undo_key(key, windows) => {
+                if ctrl
+                    && (key.kind != super::KeyEventKind::Press
+                        || self.worker_parent.is_some()
+                        || !self.prompt_available())
+                {
+                    return true;
+                }
+                self.composer.undo_edit(extend);
+            }
             Char('-' | '_') if ctrl || alt => self.composer.undo_edit(false),
             Char('.') if (ctrl || alt) && !extend => self.composer.undo_edit(true),
             Char('a' | 'A' | 'e' | 'E') if ctrl || alt => {

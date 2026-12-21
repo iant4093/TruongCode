@@ -15,6 +15,7 @@ pub(super) struct MoveSlot {
 }
 
 pub(super) struct Prepared {
+    pub(super) request: Option<Uuid>,
     display: Option<Uuid>,
     runtime: Weak<Runtime>,
     family: SessionMoveReview,
@@ -82,8 +83,27 @@ impl AppRuntime {
         session_id: &str,
         workspace_path: &str,
     ) -> Result<SessionMovePreview, String> {
+        self.prepare_move(session_id, workspace_path, None).await
+    }
+
+    pub(crate) async fn prepare_proposed_move(
+        &self,
+        session_id: &str,
+        workspace_path: &str,
+        request: Uuid,
+    ) -> Result<SessionMovePreview, String> {
+        self.prepare_move(session_id, workspace_path, Some(request))
+            .await
+    }
+
+    async fn prepare_move(
+        &self,
+        session_id: &str,
+        workspace_path: &str,
+        request: Option<Uuid>,
+    ) -> Result<SessionMovePreview, String> {
         let id = parse_session_id(session_id)?;
-        let (token, runtime, display) = {
+        let (token, runtime, display, proposal) = {
             let mut state = self.inner.lock().await;
             let runtime = state
                 .runtime
@@ -93,10 +113,21 @@ impl AppRuntime {
                 return Err(CHANGED.to_owned());
             }
             state.check_worktree_removal()?;
+            let proposal = if let Some(ticket) = request {
+                let offer = state
+                    .proposed_move
+                    .as_ref()
+                    .filter(|p| p.id == ticket && p.ready_for(&state, id, workspace_path))
+                    .ok_or_else(|| CHANGED.to_owned())?;
+                Some(Arc::clone(&offer.target))
+            } else {
+                None
+            };
             (
                 state.move_slot.begin(),
                 runtime,
                 state.session.as_ref().map(|s| s.id),
+                proposal,
             )
         };
         let data = self.paths_for(&runtime.workspace_root)?.data_dir;
@@ -108,6 +139,11 @@ impl AppRuntime {
                 .review_session_move(id)
                 .map_err(|_| "Could not review the chat and its history.".to_owned())?;
             require_primary(Some(family.root()))?;
+            if let Some(target) = proposal {
+                if !family.is_independent() || target.recheck().is_err() {
+                    return Err(CHANGED.to_owned());
+                }
+            }
             let source = &family.root().workspace_path;
             let sessions = owner
                 .repository
@@ -133,7 +169,12 @@ impl AppRuntime {
         .map_err(|_| CHANGED.to_owned())??;
 
         let mut state = self.inner.lock().await;
-        if state.move_slot.latest != Some(token)
+        if request.is_some_and(|ticket| {
+            !state
+                .proposed_move
+                .as_ref()
+                .is_some_and(|p| p.id == ticket && p.ready_for(&state, id, workspace_path))
+        }) || state.move_slot.latest != Some(token)
             || state.retired
             || state.transitioning
             || state.display_switching
@@ -165,6 +206,7 @@ impl AppRuntime {
             snapshots: family.snapshot_count(),
         };
         state.move_slot.prepared = Some(Prepared {
+            request,
             display,
             runtime: Arc::downgrade(&runtime),
             family,
@@ -175,6 +217,14 @@ impl AppRuntime {
     }
 
     pub(crate) async fn discard_session_move(&self, review_id: Uuid) {
-        let _ = self.inner.lock().await.move_slot.take(review_id);
+        let mut state = self.inner.lock().await;
+        if state
+            .proposed_move
+            .as_ref()
+            .is_some_and(|p| p.id == review_id)
+        {
+            state.proposed_move = None;
+        }
+        let _ = state.move_slot.take(review_id);
     }
 }

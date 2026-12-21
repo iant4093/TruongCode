@@ -388,6 +388,11 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
     }
     if let Some(viewport) = viewport {
         state.transcript_width = viewport.width;
+        // A live Find preview owns no scroll position. Closing it leaves
+        // the original anchor, tool selection and follow mode intact.
+        if super::find::active(state) {
+            return;
+        }
         state.viewport_rows = viewport.height;
         state.viewport_entry = viewport.entry;
         state.viewport_line = viewport.line;
@@ -457,9 +462,12 @@ fn draw_frame(
         let columns = file_columns(usize::from(area.width.saturating_sub(2)));
         images.row_count(columns) * PREVIEW_HEIGHT
     });
-    let composer_height = composer_height(state, area.width)
-        .saturating_add(extra)
-        .min(remaining);
+    let composer_height = if super::find::active(state) {
+        remaining.saturating_sub(1).clamp(1, 2)
+    } else {
+        composer_height(state, area.width).saturating_add(extra)
+    }
+    .min(remaining);
     let transcript_height = remaining.saturating_sub(composer_height);
 
     let status_area = Rect::new(area.x, area.y, area.width, status_height);
@@ -490,12 +498,21 @@ fn draw_frame(
         None
     };
     let transcript_area = sidebar::draw(frame, transcript_area, state, &theme);
-    let offset = render_transcript(frame, transcript_area, state, &theme);
-    render_composer(frame, composer_area, state, &theme, images);
+    let content = transcript_content(transcript_area, state);
+    let width = usize::from(content.width).max(1);
+    let preview = super::find::Preview::new(state, width);
+    let offset = render_transcript(frame, transcript_area, state, &theme, preview.as_ref());
+    if let Some(find) = preview.as_ref() {
+        render_find(frame, composer_area, find, &theme);
+    } else {
+        render_composer(frame, composer_area, state, &theme, images);
+    }
     render_footer(frame, footer_area, state, &theme);
     render_completion_popups(frame, area, composer_area, state, &theme);
-    let width = offset.as_ref().map_or(1, |view| view.width);
     let mut modals = render_modal_overlays(frame, area, state, &theme, width);
+    if let Some(find) = preview {
+        modals.navigation = Some(find.selection);
+    }
     modals.tabs = tabs;
     (offset, modals)
 }
@@ -770,26 +787,44 @@ fn status_glyph(state: &AppState, theme: &Theme) -> (String, String, Style) {
 // Transcript
 // ---------------------------------------------------------------------------
 
+fn transcript_content(area: Rect, state: &AppState) -> Rect {
+    let scrollbar = state.view.scrollbar && area.width >= 6 && area.height > 1;
+    Rect {
+        width: area.width - u16::from(scrollbar),
+        ..area
+    }
+}
+
 fn render_transcript(
     frame: &mut Frame,
     area: Rect,
     state: &AppState,
     theme: &Theme,
+    preview: Option<&super::find::Preview<'_>>,
 ) -> Option<Viewport> {
     use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
     if area.width == 0 || area.height == 0 {
         return None;
     }
-    let scrollbar = state.view.scrollbar && area.width >= 6 && area.height > 1;
-    let content = Rect {
-        width: area.width - u16::from(scrollbar),
-        ..area
-    };
+    let content = transcript_content(area, state);
+    let scrollbar = content.width != area.width;
     let width = usize::from(content.width);
     let height = usize::from(area.height);
     let mut starts = Vec::with_capacity(state.transcript.len());
-    let (lines, card_ranges) = transcript_layout(state, width, theme, &mut starts);
+    let (mut lines, card_ranges) = transcript_layout(state, width, theme, &mut starts);
     let total = lines.len();
+    let focused = if preview.is_none() {
+        state
+            .find_focus
+            .as_ref()
+            .and_then(|focus| focus.resolve(state, width))
+    } else {
+        None
+    };
+    let hit = preview
+        .and_then(|find| find.current.as_ref())
+        .or(focused.as_ref());
+    let found = hit.and_then(|selected| selected.paint(state, &starts, &mut lines, theme));
     let jump = state
         .pending_jump
         .and_then(|index| starts.get(index).copied())
@@ -799,14 +834,17 @@ fn render_transcript(
             let end = starts.get(index + 1).copied().unwrap_or(total);
             Some(first + state.viewport_line.min(end.saturating_sub(first + 1)))
         });
-    let mut top = if state.follow_latest {
+    let mut top = if let Some(line) = found {
+        line.saturating_sub(height / 2)
+            .min(total.saturating_sub(height))
+    } else if state.follow_latest {
         total.saturating_sub(height)
     } else if let Some(line) = jump {
         line.min(total.saturating_sub(height))
     } else {
         total.saturating_sub(height.saturating_add(state.scroll_back))
     };
-    if let Some(selected) = state.selected_tool {
+    if let Some(selected) = state.selected_tool.filter(|_| found.is_none()) {
         if let Some((start, end)) = card_ranges.get(selected) {
             let end = (*end).min(total);
             if *start < top {
@@ -886,7 +924,7 @@ pub(super) fn search_body<'a>(
         && state.view.diff_wrap == super::display::DiffWrap::Off
         && (text.contains("```") || text.contains("~~~"));
     if !preview && !clipped_diff {
-        return text.into();
+        return markdown::search_text(text, state.view.markdown_source);
     }
     let width = if summary.is_none() && state.mini_replay.is_some() {
         width.saturating_sub(2).max(1)
@@ -895,7 +933,7 @@ pub(super) fn search_body<'a>(
     };
     let body = message_body(state, text, width, &Theme::default());
     if !clipped_diff && body.len() <= MAX_COMPACTION_LINES {
-        return text.into();
+        return markdown::search_text(text, state.view.markdown_source);
     }
     let limit = if preview {
         MAX_COMPACTION_LINES
@@ -2207,6 +2245,13 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
+        Overlay::Navigation { .. } if super::find::active(state) => {
+            add_key_hint(&mut spans, "↑↓", "match", theme);
+            add_key_hint(&mut spans, "Enter", "jump", theme);
+            add_key_hint(&mut spans, "Esc", "cancel", theme);
+            add_key_hint(&mut spans, "F3 / Shift+F3", "next / previous", theme);
+            add_key_hint(&mut spans, "Shift+Enter", "previous", theme);
+        }
         Overlay::Navigation { .. } | Overlay::Skills { .. } => {
             let action = if matches!(state.overlay, Overlay::Skills { .. }) {
                 "insert"
@@ -2781,6 +2826,7 @@ fn render_modal_overlays(
         Overlay::Fork(menu) => fork::draw(frame, area, menu, theme),
         Overlay::Fast(review) => render_fast_review(frame, area, review, theme),
         Overlay::Agent { selected } => render_agent_picker(frame, area, state, *selected, theme),
+        Overlay::Navigation { .. } if super::find::active(state) => {}
         Overlay::Skills { .. } | Overlay::Navigation { .. } => {
             navigation = render_navigation(frame, area, state, theme, width)
         }
@@ -4154,6 +4200,24 @@ fn render_workspaces(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn render_find(frame: &mut Frame, area: Rect, find: &super::find::Preview<'_>, theme: &Theme) {
+    let width = usize::from(area.width);
+    let label = format!(" Find  {}/{}   ", find.position, find.total);
+    let query = tail_display(find.query, width.saturating_sub(label.len() + 1));
+    let header = Line::from(vec![
+        Span::styled(label, theme.keycap()),
+        Span::styled(format!("{query}▌"), Style::new().fg(theme.accent)),
+    ]);
+    let context = find.current.as_ref().map_or_else(
+        || Line::styled(" No matching messages", theme.muted_style()),
+        |hit| hit.line(true, width, theme),
+    );
+    frame.render_widget(
+        Paragraph::new(vec![header, context]).style(Style::new().bg(theme.surface)),
+        area,
+    );
+}
+
 fn render_navigation(
     frame: &mut Frame,
     area: Rect,
@@ -4170,6 +4234,7 @@ fn render_navigation(
             query,
             matches,
             selected,
+            ..
         } => {
             if *owner != (state.session_id, state.transcript_epoch) || !state.prompt_available() {
                 return None;

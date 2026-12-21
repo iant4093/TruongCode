@@ -107,7 +107,8 @@ function renderModal(
     error?: string | null;
     workspacePath?: string;
     loadTargets?: () => Promise<MoveTargets>;
-    prepare?: (id: string, path: string) => Promise<SessionMovePreview>;
+    proposal?: { session_id: string; request_id: string; destination: string };
+    prepare?: (id: string, path: string, proposalId?: string) => Promise<SessionMovePreview>;
     discard?: (token: string) => Promise<void>;
   } = {},
 ): Harness {
@@ -131,6 +132,7 @@ function renderModal(
       root.render(
         createElement(MoveSessionModal, {
           sessionId: TARGETS.session_id,
+          proposal: options.proposal,
           sessionTitle: 'Harden the runner',
           prepare,
           discard,
@@ -521,6 +523,43 @@ describe('MoveSessionModal — keyboard and focus trap', () => {
 });
 
 describe('Move session review ownership', () => {
+  const proposal = { session_id: TARGETS.session_id, request_id: 'proposed', destination: B_WT };
+
+  it('limits an agent proposal to the reviewed worktree and starts focus on Cancel', async () => {
+    const prepare = vi.fn(async (_: string, path: string) => preview(path));
+    const harness = renderModal({ proposal, prepare });
+    await flush();
+    expect(rows().map((item) => item.dataset.locationPath)).toEqual([B_WT]);
+    expect(dialog().textContent).toContain('Your agent suggested moving');
+    expect(document.activeElement).toBe(cancelButton());
+    expect(prepare).toHaveBeenCalledWith(TARGETS.session_id, B_WT, 'proposed');
+    expect(confirmButton().disabled).toBe(false);
+    expect(harness.onConfirm).not.toHaveBeenCalled();
+    click(confirmButton());
+    expect(harness.onConfirm).toHaveBeenCalledWith(B_WT, 'review-' + B_WT);
+  });
+
+  it.each(['other owner', 'missing', 'root', 'wrong workspace', 'ambiguous'] as const)(
+    'never chooses a fallback checkout for a proposal with %s', async (reason) => {
+      const prepare = vi.fn(async (_: string, path: string) => preview(path));
+      const offer = { ...proposal };
+      if (reason === 'other owner') offer.session_id = 'someone else';
+      if (reason === 'missing') offer.destination = '/forgotten';
+      if (reason === 'root') offer.destination = B;
+      const harness = renderModal({
+        proposal: offer, prepare,
+        workspacePath: reason === 'wrong workspace' ? B : A,
+        loadTargets: async () => reason === 'ambiguous'
+          ? { ...TARGETS, groups: [...TARGETS.groups, ...TARGETS.groups] }
+          : TARGETS,
+      });
+      await flush();
+      expect(dialog().textContent).toContain('suggested checkout changed');
+      expect(prepare).not.toHaveBeenCalled();
+      expect(confirmButton().disabled).toBe(true);
+      expect(harness.onConfirm).not.toHaveBeenCalled();
+    });
+
   it('drops a late directory review and confirms only the visible revision and counts', async () => {
     const discard = vi.fn(async (_token: string) => {});
     let finish!: (value: SessionMovePreview) => void;

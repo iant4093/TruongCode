@@ -1556,3 +1556,33 @@ async fn mini_pty_leader_enter_never_sends_an_idle_draft() {
     assert!(!public.contains("PRIVATE_KEEP_DRAFT"));
     server.shutdown().await;
 }
+
+#[test]
+fn mini_pty_find_occurrences_preview_privately_and_cancel_back_to_scrollback() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--replay-limit", "2"]);
+    term.wait("RECENT_REPLY");
+    term.wait("Scrollback on");
+    term.send(b"\x06");
+    term.wait(ENTER);
+    term.wait("Find");
+    // One P in the reply, two in the previous user prompt.
+    term.send(b"p");
+    term.wait("1/3");
+    term.send(b"\x1b[B");
+    term.wait("You");
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    term.send(b"\x06");
+    term.wait(ENTER);
+    term.wait("Find");
+    term.send(b"\x1b[200~recent_reply\x1b[201~");
+    term.wait("1/1");
+    term.send(b"\r");
+    term.wait("Ctrl+P");
+    term.send(b"\x1b[1;5F");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert_eq!(public.matches("RECENT_REPLY").count(), 1);
+    assert!(!public.contains("recent_reply") && !public.contains("1/3"));
+}

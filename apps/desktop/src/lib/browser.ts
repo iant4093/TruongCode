@@ -165,6 +165,29 @@ export function normalizeBrowserUrl(raw: string): BrowserUrlResult {
   return { ok: false, error: unsupportedScheme(protocol.replace(/:$/, '')) };
 }
 
+// The :port shortcut is address-bar input, never a rule for page links,
+// citations, copied URLs or opening an external browser.
+export function normalizeBrowserAddress(raw: string): BrowserUrlResult {
+  const value = raw.trim();
+  if (!value.startsWith(':')) return normalizeBrowserUrl(raw);
+  const port = /^:([0-9]{1,5})(?=[/?#]|$)/.exec(value)?.[1];
+  if (!port || Number(port) < 1 || Number(port) > 65535 || value.includes('\\')) {
+    return { ok: false, error: 'Use :port with a local port from 1 to 65535.' };
+  }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) {
+    return { ok: false, error: 'That URL contains control characters.' };
+  }
+  const result = normalizeBrowserUrl('http://localhost' + value);
+  // Percent encoding can exceed the native limit even if the input fit.
+  if (result.ok && result.url.length > BROWSER_MAX_URL_LENGTH) {
+    return {
+      ok: false,
+      error: `That URL is too long (limit ${BROWSER_MAX_URL_LENGTH} characters).`,
+    };
+  }
+  return result;
+}
+
 /** The URL that should be opened externally for the current page (only real
  * http/https pages; about:blank and an empty browser are not external links). */
 export function externalBrowserUrl(pageUrl: string): string | null {

@@ -20,6 +20,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod current_move;
+pub(super) use current_move::CurrentMove;
 mod move_chat;
 mod worktrees;
 
@@ -55,7 +57,9 @@ enum Action {
         name: String,
     },
     Move {
-        session_id: Uuid,
+        session_id: Option<Uuid>,
+        #[serde(default)]
+        current: bool,
         name: String,
     },
     Rename {
@@ -443,10 +447,11 @@ impl Tool for SessionTool {
     }
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(self.name(),
-            "Only at the user's explicit request, manage primary chats and managed Git worktrees here. worktree_list takes no parameters and returns approved names, branch, commit and status. worktree_create takes a short name and creates a checkout from the committed HEAD, without switching chats or running startup scripts. worktree_remove takes only a managed name. It removes a clean unused checkout and keeps its branch and commits. Move takes session_id of another idle, non-displayed primary chat here and name of an existing managed worktree. Its child chats move too. Old undo points, directories, effort overrides, worker names and completed shell logs are cleared. No files move and the open chat stays here. Each action needs individual approval. Rename requires a short title and an optional session_id (omit for the current chat). Only prompt, interrupt or move other independent chats. Use subagent for ordinary delegation. Create accepts optional title, existing directory, agent, catalog model (ID or provider/ID with optional #variant or #default) and prompt. Prompt requires session_id and text, steers a running turn unless queue is true (wait up to 90 seconds). Interrupt stops the reviewed turn and its running jobs. Never forward credentials. No response is sent back automatically.",
+            "Only at the user's explicit request, manage primary chats and managed Git worktrees here. worktree_list takes no parameters and returns approved names, branch, commit and status. worktree_create takes a short name and creates a checkout from the committed HEAD, without switching chats or running startup scripts. worktree_remove takes only a managed name. It removes a clean unused checkout and keeps its branch and commits. Move takes a managed worktree name and either session_id of another idle, non-displayed primary chat here or current true without session_id to request a move review for this chat after this turn. Its child chats move too. Old undo points, directories, effort overrides, worker names and completed shell logs are cleared. No files move. For current, finish this turn and wait for the user to confirm before doing destination work. Each action needs individual approval. Rename requires a short title and an optional session_id (omit for the current chat). Only prompt or interrupt other independent chats. Use subagent for ordinary delegation. Create accepts optional title, existing directory, agent, catalog model (ID or provider/ID with optional #variant or #default) and prompt. Prompt requires session_id and text, steers a running turn unless queue is true (wait up to 90 seconds). Interrupt stops the reviewed turn and its running jobs. Never forward credentials. No response is sent back automatically.",
             json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
                 "action":{"type":"string","enum":["create","rename","move","prompt","interrupt","worktree_list","worktree_create","worktree_remove"]},
                 "session_id":{"type":"string","format":"uuid"},
+                "current":{"type":"boolean","description":"Move only. True to request a review for this chat after the turn. Omit session_id."},
                 "title":{"type":"string","maxLength":super::SESSION_TITLE_MAX_CHARS},
                 "name":{"type":"string","maxLength":crate::worktrees::WORKTREE_NAME_MAX_CHARS},
                 "directory":{"type":"string","maxLength":1024},
@@ -520,9 +525,18 @@ impl Tool for SessionTool {
             Action::WorktreeList {} => worktrees::list(&app, &origin, ctx).await,
             Action::WorktreeCreate { name } => worktrees::create(&app, origin, ctx, name).await,
             Action::WorktreeRemove { name } => worktrees::remove(&app, origin, ctx, name).await,
-            Action::Move { session_id, name } => {
-                move_chat::execute(&app, origin, ctx, session_id, name).await
-            }
+            Action::Move {
+                session_id,
+                current,
+                name,
+            } => match (session_id, current) {
+                (None, true) => current_move::execute(&app, origin, ctx, name).await,
+                (Some(id), false) => move_chat::execute(&app, origin, ctx, id, name).await,
+                _ => Err(ToolError::InvalidArguments(
+                    "Invalid arguments: move requires exactly one of session_id or current=true."
+                        .into(),
+                )),
+            },
             Action::Rename { session_id, title } => {
                 rename(&app, &origin, ctx, session_id.unwrap_or(origin.id), title).await
             }

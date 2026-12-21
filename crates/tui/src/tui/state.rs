@@ -1355,6 +1355,10 @@ pub enum Overlay {
         query: String,
         /// Entry offsets in the transcript.
         matches: Vec<usize>,
+        /// Number of literal occurrences per message. Timeline uses one.
+        counts: Vec<usize>,
+        /// Selected zero-based occurrence within this message.
+        occurrence: usize,
         /// Current result in the filtered list.
         selected: usize,
     },
@@ -1542,6 +1546,7 @@ pub struct AppState {
     /// Whether the transcript sticks to the latest line.
     pub follow_latest: bool,
     /// Resolve a logical message against the next frame's wrapped lines.
+    pub(super) find_focus: Option<super::find::Focus>,
     pub(super) transcript_width: usize,
     pub(super) pending_jump: Option<usize>,
     pub(super) navigation_cursor: Option<usize>,
@@ -1719,6 +1724,7 @@ impl AppState {
             transcript: Vec::new(),
             restored_rows: HashSet::new(),
             follow_latest: true,
+            find_focus: None,
             transcript_width: 1,
             pending_jump: None,
             navigation_cursor: None,
@@ -1972,6 +1978,7 @@ impl AppState {
         self.turn_finished_seen = true;
         self.pending_jump = None;
         self.navigation_cursor = None;
+        self.find_focus = None;
         self.viewport_entry = None;
         self.follow_latest = true;
         self.scroll_back = 0;
@@ -2175,6 +2182,7 @@ impl AppState {
         self.selected_tool = None;
         self.pending_jump = None;
         self.navigation_cursor = None;
+        self.find_focus = None;
         self.follow_latest = true;
         self.scroll_back = 0;
     }
@@ -2766,6 +2774,7 @@ impl AppState {
     pub fn scroll_up(&mut self, lines: usize) {
         self.pending_jump = None;
         self.navigation_cursor = None;
+        self.find_focus = None;
         self.viewport_entry = None;
         self.follow_latest = false;
         self.scroll_back = self.scroll_back.saturating_add(lines);
@@ -2776,6 +2785,7 @@ impl AppState {
     pub fn scroll_down(&mut self, lines: usize) {
         self.pending_jump = None;
         self.navigation_cursor = None;
+        self.find_focus = None;
         self.viewport_entry = None;
         self.scroll_back = self.scroll_back.saturating_sub(lines);
         self.selected_tool = None;
@@ -2798,6 +2808,7 @@ impl AppState {
     pub fn follow_latest(&mut self) {
         self.pending_jump = None;
         self.navigation_cursor = None;
+        self.find_focus = None;
         self.viewport_entry = None;
         self.follow_latest = true;
         self.scroll_back = 0;
@@ -4018,11 +4029,26 @@ impl AppState {
             }
             Overlay::Skills {
                 selected, matches, ..
-            }
-            | Overlay::Navigation {
-                selected, matches, ..
             } => {
                 *selected = wrap_index(*selected, matches.len(), delta);
+            }
+            Overlay::Navigation {
+                selected,
+                counts,
+                occurrence,
+                ..
+            } => {
+                // Flatten just the cursor arithmetic, not all matching text.
+                let current = counts.iter().take(*selected).sum::<usize>() + *occurrence;
+                let mut next = wrap_index(current, counts.iter().sum(), delta);
+                for (row, &count) in counts.iter().enumerate() {
+                    if next < count {
+                        *selected = row;
+                        *occurrence = next;
+                        break;
+                    }
+                    next -= count;
+                }
             }
             Overlay::Variants {
                 choices, selected, ..
@@ -4171,6 +4197,8 @@ impl AppState {
                 query,
                 selected,
                 matches,
+                occurrence,
+                ..
             } => {
                 if owner != (self.session_id, self.transcript_epoch) {
                     self.close_overlay();
@@ -4179,8 +4207,15 @@ impl AppState {
                     // between the last frame and the key event.
                     let hits =
                         super::find::search(self, prompts_only, &query, self.transcript_width);
-                    if hits.iter().any(|hit| hit.index == index) {
+                    if hits
+                        .iter()
+                        .any(|hit| hit.index == index && occurrence < hit.count)
+                    {
                         self.jump_to_entry(index);
+                        if !prompts_only && !query.trim().is_empty() {
+                            self.find_focus =
+                                super::find::Focus::capture(self, index, &query, occurrence);
+                        }
                     } else {
                         super::find::Selection::new(&hits, None).apply(self);
                     }

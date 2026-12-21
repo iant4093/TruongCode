@@ -10,6 +10,7 @@ import {
   runningElsewhereNotice,
   runningSessionIdFor,
   runningSessionLabel,
+  sameWorkspaceRunningIdsFor,
   sessionWorkspaceDiffersFrom,
 } from '../lib/backgroundSessions';
 import {
@@ -24,6 +25,8 @@ import {
   stateFromSnapshot,
   type WorkbenchState,
 } from '../lib/workbench';
+import { displayedWorkerOwner, sameWorkerOwner, workerOwner } from '../lib/workerActivity';
+import { workerParentId } from '../lib/workerTranscript';
 import { buildInboxModel, resolveInboxWaitingSignals } from '../lib/inbox';
 import {
   CHILD_SESSION_ID,
@@ -1109,4 +1112,52 @@ describe('concurrent turns (T70)', () => {
       expect(row.running).toBe(true);
     }
   });
+});
+
+it('rechecks running ownership against live hidden and overview locations with a stable workspace index', () => {
+  const boardSessionIds = new Set([SESSION_ID, SESSION_ID, CHILD_SESSION_ID]);
+  const hidden = new Map([[SESSION_ID_2, { workspacePath: '/work/other' }]]);
+  const options = {
+    boardSessionIds, hidden, workspacePath: '/work/demo', activeSessionId: SESSION_ID,
+    runningSessionIds: [SESSION_ID_2],
+  };
+  const resolve = (changes: Partial<typeof options> = {}) => sameWorkspaceRunningIdsFor({ ...options, ...changes });
+  expect(resolve()).toEqual([]);
+  expect(resolve({ activeSessionId: SESSION_ID_2 })).toEqual([SESSION_ID_2]);
+  expect(resolve({ runningSessionIds: [CHILD_SESSION_ID, SESSION_ID_2] })).toEqual([CHILD_SESSION_ID]);
+  expect(resolve({ runningSessionIds: [] })).toEqual([]);
+  hidden.set(SESSION_ID_2, { workspacePath: '/work/demo/' });
+  expect(resolve()).toEqual([SESSION_ID_2]);
+  expect(sameWorkspaceRunningIdsFor({
+    ...options, overviewSessions: [{ id: SESSION_ID_2, workspace_path: '/work/other' }],
+  })).toEqual([]);
+  hidden.set(SESSION_ID_2, { workspacePath: '/work/other' });
+  expect(resolve()).toEqual([]);
+  hidden.delete(SESSION_ID_2);
+  expect(resolve()).toEqual([SESSION_ID_2]);
+  expect(boardSessionIds).toEqual(new Set([SESSION_ID, CHILD_SESSION_ID]));
+});
+
+it('shows the live worker owner and invalidates stale parent, running, tab and turn identities', () => {
+  const board = stateFromSnapshot(snapshot({
+    busy: true, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID],
+  }));
+  const display = (current: WorkbenchState) => displayedWorkerOwner(current, 1, 'tab', workerParentId(current));
+  const original = display(board)!;
+  expect(original.target.chat.session_id).toBe(SESSION_ID);
+  expect(original).toEqual(workerOwner(board, 1, 'tab'));
+  expect(sameWorkerOwner(original, workerOwner(board, 1, 'next'))).toBe(false);
+  expect(sameWorkerOwner(original, workerOwner(board, 2, 'tab'))).toBe(false);
+  for (const change of [
+    { sessions: [...board.sessions, session({ parent_id: SESSION_ID_2 })] },
+    { sessions: [...board.sessions, session({ parent_id: '' })] },
+    { activeSession: session({ parent_id: SESSION_ID_2 }) },
+    { runningSessionIds: [SESSION_ID_2] }, { runningSessionId: SESSION_ID_2 },
+    { busy: false }, { cancelling: true }, { streamingTurnId: 'new-turn' },
+  ]) {
+    const current = { ...board, ...change };
+    const live = workerOwner(current, 1, 'tab');
+    expect(display(current)).toEqual(live);
+    expect(sameWorkerOwner(original, live)).toBe(false);
+  }
 });

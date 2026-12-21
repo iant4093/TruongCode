@@ -68,31 +68,65 @@ impl Pattern {
         if self.query.is_empty() {
             return Some(0..0);
         }
+        self.ranges(text).next()
+    }
+
+    // Reset after a complete hit so repeated text produces disjoint
+    // occurrences. Retain counts, not an allocation per occurrence.
+    fn ranges<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
         let mut len = 0;
-        for (byte, ch) in text.char_indices() {
+        text.char_indices().filter_map(move |(byte, ch)| {
+            if self.query.is_empty() {
+                return None;
+            }
             let c = fold(ch);
             while len != 0 && self.query[len] != c {
                 len = self.fallback[len - 1];
             }
             if self.query[len] != c {
-                continue;
+                return None;
             }
             len += 1;
             if len == self.query.len() {
                 let end = byte + ch.len_utf8();
                 let start = text[..end].char_indices().rev().nth(len - 1)?.0;
+                len = 0;
                 return Some(start..end);
             }
-        }
-        None
+            None
+        })
     }
 }
 
 pub(super) struct Hit<'a> {
     pub index: usize,
+    pub count: usize,
     role: &'static str,
     text: Cow<'a, str>,
     range: Range<usize>,
+}
+
+fn entry_text<'a>(
+    state: &'a AppState,
+    index: usize,
+    prompts_only: bool,
+    width: usize,
+    hidden: Option<&std::collections::HashSet<uuid::Uuid>>,
+) -> Option<(&'static str, Cow<'a, str>)> {
+    Some(match state.transcript.get(index)? {
+        TranscriptEntry::User { text } => ("You", markdown::search_text(text, true)),
+        _ if prompts_only => return None,
+        TranscriptEntry::Assistant { message_id, text }
+            if !hidden.is_some_and(|set| set.contains(message_id)) =>
+        {
+            ("Reply", render::search_body(state, text, width, None))
+        }
+        TranscriptEntry::Compaction { summary } if !state.summary_folded(index) => {
+            let shown = render::search_body(state, summary, width, Some(index));
+            ("Summary", shown)
+        }
+        _ => return None,
+    })
 }
 
 pub(super) fn search<'a>(
@@ -109,26 +143,19 @@ pub(super) fn search<'a>(
         .iter()
         .enumerate()
         .rev()
-        .filter_map(|(index, entry)| {
-            let (role, text) = match entry {
-                TranscriptEntry::User { text } => ("You", Cow::Borrowed(text.as_str())),
-                _ if prompts_only => return None,
-                TranscriptEntry::Assistant { message_id, text }
-                    if !hidden.as_ref().is_some_and(|set| set.contains(message_id)) =>
-                {
-                    ("Reply", render::search_body(state, text, width, None))
-                }
-                TranscriptEntry::Compaction { summary } if !state.summary_folded(index) => {
-                    let shown = render::search_body(state, summary, width, Some(index));
-                    ("Summary", shown)
-                }
-                _ => return None,
-            };
+        .filter_map(|(index, _)| {
+            let (role, text) = entry_text(state, index, prompts_only, width, hidden.as_ref())?;
             if text.trim().is_empty() {
                 return None;
             }
             let range = pattern.first(&text)?;
+            let count = if prompts_only || range.is_empty() {
+                1
+            } else {
+                1 + pattern.ranges(&text[range.end..]).count()
+            };
             Some(Hit {
+                count,
                 index,
                 role,
                 text,
@@ -141,27 +168,114 @@ pub(super) fn search<'a>(
 pub(super) struct Selection {
     pub matches: Vec<usize>,
     pub selected: usize,
+    pub counts: Vec<usize>,
+    pub occurrence: usize,
 }
 
 impl Selection {
     pub(super) fn new(hits: &[Hit<'_>], previous: Option<usize>) -> Self {
-        let matches: Vec<_> = hits.iter().map(|hit| hit.index).collect();
+        let (matches, counts): (Vec<_>, Vec<_>) =
+            hits.iter().map(|hit| (hit.index, hit.count)).unzip();
         let selected = previous
             .and_then(|index| matches.iter().position(|&i| i == index))
             .unwrap_or(0);
-        Self { matches, selected }
+        Self {
+            matches,
+            counts,
+            selected,
+            occurrence: 0,
+        }
     }
 
     pub(super) fn apply(self, state: &mut AppState) {
         if let Overlay::Navigation {
-            matches, selected, ..
+            matches,
+            selected,
+            counts,
+            occurrence,
+            ..
         } = &mut state.overlay
         {
             *matches = self.matches;
             *selected = self.selected;
+            *counts = self.counts;
+            *occurrence = self.occurrence;
         }
     }
 }
+
+impl Hit<'_> {
+    fn choose(&mut self, query: &str, ordinal: usize) -> Option<()> {
+        if ordinal != 0 {
+            self.range = Pattern::new(query).ranges(&self.text).nth(ordinal)?;
+        }
+        Some(())
+    }
+}
+
+pub(super) fn active(state: &AppState) -> bool {
+    matches!(&state.overlay, Overlay::Navigation{owner,prompts_only:false,query,..}
+        if *owner==(state.session_id,state.transcript_epoch)
+        && !query.trim().is_empty() && state.prompt_available())
+}
+
+pub(super) struct Preview<'a> {
+    pub selection: Selection,
+    pub current: Option<Hit<'a>>,
+    pub position: usize,
+    pub total: usize,
+    pub query: &'a str,
+}
+
+impl<'a> Preview<'a> {
+    pub(super) fn new(state: &'a AppState, width: usize) -> Option<Self> {
+        let Overlay::Navigation {
+            query,
+            selected,
+            matches,
+            occurrence,
+            ..
+        } = &state.overlay
+        else {
+            return None;
+        };
+        if !active(state) {
+            return None;
+        }
+        let mut hits = search(state, false, query, width);
+        let previous = matches.get(*selected).copied();
+        let mut selection = Selection::new(&hits, previous);
+        if previous.is_some_and(|index| {
+            hits.get(selection.selected)
+                .is_some_and(|hit| hit.index == index && hit.count > *occurrence)
+        }) {
+            selection.occurrence = *occurrence;
+        }
+        let total = selection.counts.iter().sum::<usize>();
+        let position = if total == 0 {
+            0
+        } else {
+            1 + selection.occurrence + selection.counts[..selection.selected].iter().sum::<usize>()
+        };
+        let current = if hits.is_empty() {
+            None
+        } else {
+            let mut hit = hits.swap_remove(selection.selected);
+            hit.choose(query, selection.occurrence)?;
+            Some(hit)
+        };
+        Some(Self {
+            selection,
+            current,
+            total,
+            position,
+            query,
+        })
+    }
+}
+
+mod paint;
+pub(super) use paint::Focus;
 
 /// Take a bounded slice of context in either direction. Avoid scanning an
 /// entire line, including an arbitrarily long run of zero-width characters.

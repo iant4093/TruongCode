@@ -595,6 +595,7 @@ struct Inner {
     stats: Option<Box<stats::View>>,
     worker_review: Option<workers::Review>,
     move_slot: move_review::MoveSlot,
+    proposed_move: Option<session_control::CurrentMove>,
     draft_effort: Option<draft_picks::DraftEffort>,
     runtime: Option<Arc<Runtime>>,
     /// Displayed session (may differ from the running turn's session, T56).
@@ -686,6 +687,7 @@ impl Inner {
             stats: None,
             worker_review: None,
             move_slot: move_review::MoveSlot::default(),
+            proposed_move: None,
             draft_effort: None,
             runtime: None,
             session: None,
@@ -727,6 +729,13 @@ impl Inner {
             .is_some_and(|ticket| !ticket.current(self))
         {
             self.goal_review = None;
+        }
+        if self
+            .proposed_move
+            .as_ref()
+            .is_some_and(|proposal| !proposal.owns(self))
+        {
+            self.proposed_move = None;
         }
         if self.aside.as_ref().is_some_and(|slot| !slot.owns(self)) {
             self.aside = None;
@@ -2963,7 +2972,7 @@ impl AppRuntime {
                         is_error,
                     },
                 );
-                finish_running_turn(&inner, child_id, &task_runner).await;
+                finish_running_turn(&inner, child_id, &task_runner, false).await;
                 drop(finish);
             });
             state.turn_tasks.insert(child_session.id, handle);
@@ -3256,6 +3265,9 @@ impl AppRuntime {
                     (None, _) => turn_runner.run_background_resume_turn().await,
                 }
             };
+            let completed = result.as_ref().is_ok_and(|outcome| {
+                outcome.reason == TurnStopReason::Completed && outcome.session_id == turn_session_id
+            });
             if let Err(error) = result {
                 if approved_goal.is_some() {
                     tracing::warn!("desktop goal turn did not complete");
@@ -3263,7 +3275,7 @@ impl AppRuntime {
                     tracing::warn!(%error, "desktop agent turn failed");
                 }
             }
-            finish_running_turn(&inner, turn_session_id, &turn_runner).await;
+            finish_running_turn(&inner, turn_session_id, &turn_runner, completed).await;
             drop(finish);
         });
         state.turn_tasks.insert(turn_session_id, handle);
@@ -4639,7 +4651,7 @@ impl AppRuntime {
         }
         // Phase 1: validate the moved subtree is idle and claim the lifecycle
         // lock WITHOUT cancelling any turn (unrelated turns keep running).
-        let (runtime, review, prepared) = {
+        let (runtime, review, prepared, proposal) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -4681,8 +4693,18 @@ impl AppRuntime {
             if let Some(guard) = &prepared {
                 guard.check(&runtime, state.session.as_ref(), &review)?;
             }
+            let proposal = if let Some(ticket) = prepared.as_ref().and_then(|p| p.request) {
+                if !state.proposed_move.as_ref().is_some_and(|p| {
+                    p.id == ticket && p.ready_for(&state, target_id, workspace_path)
+                }) {
+                    return Err(move_review::CHANGED.to_owned());
+                }
+                state.proposed_move.take()
+            } else {
+                None
+            };
             state.transitioning = true;
-            (runtime, review, prepared)
+            (runtime, review, prepared, proposal)
         };
         let session = review.root();
         let result: Result<(), String> = async {
@@ -4696,7 +4718,11 @@ impl AppRuntime {
             let active_key = runtime.workspace_key.clone();
             let session_workspace = session.workspace_path.clone();
             let requested = workspace_path.to_owned();
+            let pinned=proposal.as_ref().map(|p|Arc::clone(&p.target));
             let validated = tokio::task::spawn_blocking(move || {
+                if pinned.is_some_and(|p|p.recheck().is_err()) {
+                    return Err(move_review::CHANGED.to_owned());
+                }
                 let catalog = build_move_target_catalog(
                     &sessions,
                     &active_key,
@@ -4748,11 +4774,14 @@ impl AppRuntime {
                 if state.retired
                     || state.runtime.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &runtime))
                     || !validated.directory.is_current()
+                    || proposal.as_ref().is_some_and(|p| !p.authorized(&runtime))
                     || built_runtime.as_ref().is_some_and(|built| built.workspace_key != target_key)
                 {
                     Err("The destination or workspace changed. Review the move again.".to_owned())
                 } else {
-                    runtime.repository.move_session_if_current_and(&review, &target_key, || validated.directory.is_current()).map_err(|error| {
+                    runtime.repository.move_session_if_current_and(&review, &target_key, || {
+                        validated.directory.is_current() && proposal.as_ref().is_none_or(|p|p.target.is_current())
+                    }).map_err(|error| {
                         match error {
                             opencode_storage::repository::StorageError::SessionMoveChanged(_) =>
                                 "The chat, its workers or its undo history changed. Review the move again.".to_owned(),
@@ -9129,6 +9158,7 @@ impl AppRuntime {
             None => Vec::new(),
         };
         let snapshot = WorkspaceSnapshot {
+            proposed_move: None,
             context_policy: policy,
             workspace_path: runtime.workspace_key.clone(),
             base_model_id: runtime.model.id.clone(),
@@ -10901,6 +10931,7 @@ async fn finish_running_turn(
     inner: &Arc<Mutex<Inner>>,
     session_id: Uuid,
     turn_runner: &Arc<AgentRunner>,
+    completed: bool,
 ) {
     let mut state = inner.lock().await;
     let is_current = state
@@ -10914,6 +10945,9 @@ async fn finish_running_turn(
     if let Some(turn) = turn.as_ref() {
         if let Some(slot) = state.aside.as_mut() {
             slot.finish(turn);
+        }
+        if let Some(proposal) = state.proposed_move.as_mut() {
+            proposal.finish(turn, completed);
         }
         session_control::finish_queued_review(turn);
     }

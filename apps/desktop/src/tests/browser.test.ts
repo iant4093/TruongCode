@@ -31,8 +31,34 @@ import {
   hiddenBrowserFrame,
   isLocalHttpHost,
   normalizeBrowserUrl,
+  normalizeBrowserAddress,
   type BrowserFrame,
 } from '../lib/browser';
+
+describe('explicit local address input', () => {
+  it.each([
+    [':1', 'http://localhost:1/'],
+    [' :5173/app?v=1#example ', 'http://localhost:5173/app?v=1#example'],
+    [':80?lang=en', 'http://localhost/?lang=en'],
+    [':65535#top', 'http://localhost:65535/#top'],
+    [':3000/a b', 'http://localhost:3000/a%20b'],
+    [':3000//example.com', 'http://localhost:3000//example.com'],
+  ])('expands %j only for typed input', (input, expected) => {
+    expect(normalizeBrowserAddress(input)).toEqual({ ok: true, url: expected });
+    expect(normalizeBrowserUrl(input).ok).toBe(false);
+    expect(externalBrowserUrl(input)).toBeNull();
+  });
+
+  it('rejects malformed ports, authority changes and oversized encoded paths', () => {
+    for (const input of [':', ':0', ':65536', ':000001', ':+80', ':-1', ':1.5', ':１２',
+      ':8080@example.com', ':8080\\@example.com', ':123:456', ':123#x\ny', '::1', ':8080 /',
+      ':8080/' + ' '.repeat(4096) + 'x', 'javascript:alert(1)', 'http://example.com/', 'file:///tmp',
+      'https://user:password@example.com/']) {
+      expect(normalizeBrowserAddress(input).ok, input).toBe(false);
+    }
+    expect(normalizeBrowserAddress('localhost:3000')).toEqual(normalizeBrowserUrl('localhost:3000'));
+  });
+});
 
 describe('normalizeBrowserUrl — allowed URLs (mirrors Rust policy)', () => {
   it.each([

@@ -137,6 +137,76 @@ function expectNoSideEffects() {
       .includes(cmd))).toEqual([]);
 }
 
+describe('completed move proposals in an active chat', () => {
+  const offer = { request_id: 'proposal-1', session_id: SESSION_ID, destination: bravo };
+  const finish = () => act(async () => {
+    bridge.agent!({ payload: { type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 } });
+  });
+  const dialog = () => document.querySelector<HTMLElement>('[data-testid="move-session-dialog"]');
+
+  async function start() {
+    const base = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (cmd: string, args) => {
+      if (cmd === 'move_session_targets') return {
+        session_id: SESSION_ID, workspace_path: alpha,
+        groups: [{ project_path: alpha, project_name: 'alpha', is_active: true, is_current: true,
+          locations: [{ path: bravo, name: 'bravo', kind: 'worktree', is_current: false, is_active: false, branch: 'review' }],
+        }], warnings: [],
+      };
+      if (cmd === 'prepare_session_move') return {
+        session_id: SESSION_ID, source: alpha, destination: bravo, review_id: 'confirmed',
+        title: 'Active chat', branch: 'review', workers: 2, snapshots: 1,
+      };
+      if (cmd === 'discard_session_move') return;
+      return base(cmd, args);
+    });
+    displayed = pending(alpha, { session: session(), sessions: [session()], busy: true,
+      running_session_id: SESSION_ID, running_session_ids: [SESSION_ID] });
+    await mount();
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    displayed = pending(alpha, { session: session(), sessions: [session()], proposed_move: offer });
+  }
+
+  it('opens exactly one post-turn move dialog and discards both tokens after cancellation', async () => {
+    await start();
+    expect(dialog()).toBeNull();
+    await finish();
+    expect(dialog()?.textContent).toContain('Your agent suggested moving');
+    expect(bridge.invoke).toHaveBeenCalledWith('prepare_session_move', {
+      sessionId: SESSION_ID, workspacePath: bravo, proposalId: offer.request_id,
+    });
+    await act(async () => dialog()!.querySelector<HTMLButtonElement>('[data-testid="move-session-cancel"]')!.click());
+    expect(dialog()).toBeNull();
+    for (const reviewId of ['confirmed', offer.request_id]) {
+      expect(bridge.invoke).toHaveBeenCalledWith('discard_session_move', { reviewId });
+    }
+    await finish();
+    expect(dialog()).toBeNull();
+    expect(calls('prepare_session_move')).toHaveLength(1);
+    expect(calls('move_session')).toEqual([]);
+    expectNoSideEffects();
+  });
+
+  it.each(['draft', 'blur', 'wrong owner', 'untrusted text', 'switch'] as const)(
+    'does not replace the composer for %s', async (reason) => {
+      await start();
+      if (reason === 'draft') await type('Keep writing here');
+      if (reason === 'blur') await act(async () => { window.dispatchEvent(new Event('blur')); });
+      if (reason === 'wrong owner') displayed.proposed_move = { ...offer, session_id: SESSION_ID_2 };
+      if (reason === 'switch') displayed.workspace_path = '/different';
+      if (reason === 'untrusted text') {
+        delete displayed.proposed_move;
+        displayed.warnings = [JSON.stringify(offer)];
+      }
+      await finish();
+      expect(dialog()).toBeNull();
+      if (reason === 'draft') expect(input().value).toBe('Keep writing here');
+      expect(calls('move_session_targets')).toEqual([]);
+      expect(calls('move_session')).toEqual([]);
+      expectNoSideEffects();
+    });
+});
+
 describe('pending project drafts', () => {
   it('swaps text, queue, access and effort before painting another blank project', async () => {
     saveWorkspaceDrafts({ entries: [

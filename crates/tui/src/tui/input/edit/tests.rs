@@ -155,6 +155,8 @@ fn masked_prompts_and_shell_edits_never_enter_the_draft_journal() {
         description: None,
     });
     key(&mut state, Char('-'), CTRL);
+    key(&mut state, Char('z'), CTRL);
+    key(&mut state, Char('Z'), CTRL | SHIFT);
     key(&mut state, Right, SHIFT);
     assert_eq!(state.composer.selection(), Some(0..4));
     state.pending_permission = None;
@@ -170,6 +172,8 @@ fn masked_prompts_and_shell_edits_never_enter_the_draft_journal() {
     state.handle_paste("masked_value");
     key(&mut state, Char('a'), SUPER);
     key(&mut state, Char('z'), SUPER);
+    key(&mut state, Char('z'), CTRL);
+    key(&mut state, Char('Z'), CTRL | SHIFT);
     assert_eq!(state.pending_secret.as_ref().unwrap().value, "masked_value");
     key(&mut state, Char('-'), CTRL);
     key(&mut state, Right, SHIFT);
@@ -182,6 +186,9 @@ fn masked_prompts_and_shell_edits_never_enter_the_draft_journal() {
     state.composer.clear();
     key(&mut state, Char('!'), NONE);
     state.handle_paste("sensitive shell input");
+    key(&mut state, Char('z'), CTRL);
+    key(&mut state, Char('Z'), CTRL | SHIFT);
+    assert_eq!(state.composer.text(), "sensitive shell input");
     key(&mut state, Backspace, NONE);
     assert!(!state.composer.has_draft_edits());
     key(&mut state, Esc, NONE);
@@ -189,6 +196,8 @@ fn masked_prompts_and_shell_edits_never_enter_the_draft_journal() {
     key(&mut state, Char('-'), CTRL);
     assert!(state.composer.is_empty());
     state.handle_paste("/secret PRIVATE_KEY prohibited_value");
+    assert!(state.composer.rejected_setup);
+    key(&mut state, Char('z'), CTRL);
     assert!(state.composer.rejected_setup);
     key(&mut state, Esc, NONE);
     key(&mut state, Char('-'), CTRL);
@@ -339,4 +348,78 @@ fn help_lists_draft_shortcuts_and_scrolling_it_preserves_the_active_selection() 
         assert!(visible.contains(expected), "{expected}");
     }
     assert_eq!(state.composer.selection(), Some(0..14));
+}
+
+#[test]
+fn windows_undo_redo_respects_the_selection_and_committed_unicode() {
+    use KeyCode::*;
+    let mut state = AppState::new(".");
+    let undo = KeyEvent::new(Char('z'), CTRL);
+    let redo = KeyEvent::new(Char('Z'), CTRL | SHIFT);
+    // Empty history stays empty, including after a platform redo.
+    assert!(state.edit_draft(undo, true));
+    assert!(state.edit_draft(redo, true));
+    assert!(!state.composer.has_draft_edits());
+    state.composer.set_text("猫と犬");
+    key(&mut state, Left, SHIFT);
+    state.handle_paste("いぬ\nいぬ");
+    assert_eq!(state.composer.text(), "猫といぬ\nいぬ");
+    assert!(!state.edit_draft(undo, false));
+    assert!(!state.edit_draft(redo, false));
+    assert!(!state.edit_draft(KeyEvent::new(Char('z'), CTRL | ALT), true));
+    assert!(!state.edit_draft(KeyEvent::new(Char('Z'), CTRL | ALT | SHIFT), true));
+    assert!(!state.edit_draft(KeyEvent::new(Char('z'), NONE), true));
+    assert_eq!(state.composer.text(), "猫といぬ\nいぬ");
+    assert!(state.edit_draft(undo, true));
+    assert_eq!(state.composer.text(), "猫と犬");
+    assert_eq!(state.composer.selection(), Some(2..3));
+    assert!(state.edit_draft(redo, true));
+    assert_eq!(state.composer.text(), "猫といぬ\nいぬ");
+    assert_eq!(state.composer.selection(), None);
+    assert!(state.edit_draft(KeyEvent::new(Char('Z'), CTRL), true));
+    assert_eq!(state.composer.text(), "猫と犬");
+    assert!(state.edit_draft(KeyEvent::new(Char('z'), CTRL | SHIFT), true));
+    assert_eq!(state.composer.text(), "猫といぬ\nいぬ");
+}
+
+#[test]
+fn windows_undo_does_not_edit_a_worker_cancelling_prompt_or_held_key() {
+    use crossterm::event::KeyEventKind;
+    let mut state = AppState::new(".");
+    state.composer.insert_str("keep");
+    let undo = KeyEvent::new(KeyCode::Char('z'), CTRL);
+    state.worker_parent = Some(Uuid::new_v4());
+    assert!(state.edit_draft(undo, true));
+    state.worker_parent = None;
+    state.cancelling = true;
+    assert!(state.edit_draft(undo, true));
+    state.cancelling = false;
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        assert!(state.edit_draft(KeyEvent { kind, ..undo }, true));
+    }
+    assert_eq!(state.composer.text(), "keep");
+    state.busy = true;
+    assert!(state.edit_draft(undo, true));
+    assert!(state.composer.is_empty());
+}
+
+#[test]
+fn draft_help_identifies_this_platform_and_keeps_portable_bindings() {
+    use crate::tui::input::{EDIT_BINDINGS, KEY_BINDINGS};
+    assert_eq!(
+        EDIT_BINDINGS
+            .iter()
+            .any(|(keys, _)| *keys == "Ctrl+Z / Ctrl+Shift+Z"),
+        cfg!(windows)
+    );
+    assert_eq!(
+        KEY_BINDINGS.iter().any(|(keys, _)| *keys == "Ctrl+Z"),
+        cfg!(unix)
+    );
+    assert!(EDIT_BINDINGS
+        .iter()
+        .any(|(keys, _)| *keys == "Super+Z / Super+Shift+Z"));
+    assert!(EDIT_BINDINGS
+        .iter()
+        .any(|(keys, _)| *keys == "Ctrl+- / Ctrl+."));
 }

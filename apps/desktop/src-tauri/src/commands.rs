@@ -45,7 +45,7 @@ use crate::worktrees::{WorktreeCreateResult, WorktreeList, WorktreeSettings};
 /// Runtime snapshot for initial load and for recovering from a startup error.
 #[tauri::command]
 pub async fn bootstrap(state: State<'_, Arc<AppRuntime>>) -> Result<WorkspaceSnapshot, String> {
-    state.inner().bootstrap().await
+    state.inner().desktop_bootstrap().await
 }
 
 /// Reload configuration for the reviewed display without disturbing other chats.
@@ -1119,11 +1119,22 @@ pub async fn prepare_session_move(
     state: State<'_, Arc<AppRuntime>>,
     session_id: String,
     workspace_path: String,
+    proposal_id: Option<uuid::Uuid>,
 ) -> Result<crate::dto::SessionMovePreview, String> {
-    state
-        .inner()
-        .prepare_session_move(&session_id, &workspace_path)
-        .await
+    match proposal_id {
+        Some(id) => {
+            state
+                .inner()
+                .prepare_proposed_move(&session_id, &workspace_path, id)
+                .await
+        }
+        None => {
+            state
+                .inner()
+                .prepare_session_move(&session_id, &workspace_path)
+                .await
+        }
+    }
 }
 
 #[tauri::command]

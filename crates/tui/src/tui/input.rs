@@ -93,6 +93,8 @@ pub(super) const EDIT_BINDINGS: &[(&str, &str)] = &[
         "Ctrl+- / Ctrl+.",
         "Undo / redo draft edit · Alt+- / Alt+. also work",
     ),
+    #[cfg(windows)]
+    ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo draft edit"),
     ("Super+Z / Super+Shift+Z", "Undo / redo draft edit"),
 ];
 
@@ -236,6 +238,14 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
         "Skip the request / cancel the turn",
     ),
 ];
+
+// Mini and the full-screen composer must agree on which key can
+// remove the final character. Ctrl+Alt (AltGr) is never an undo.
+pub(super) fn draft_undo_key(key: KeyEvent, windows: bool) -> bool {
+    let mods = key.modifiers - KeyModifiers::SHIFT;
+    matches!(key.code, KeyCode::Char('z' | 'Z'))
+        && (mods == KeyModifiers::SUPER || windows && mods == KeyModifiers::CONTROL)
+}
 
 fn pin_shortcut(key: KeyEvent) -> Option<usize> {
     match key.code {
@@ -606,7 +616,7 @@ impl AppState {
             }
             return Vec::new();
         }
-        if self.edit_draft(key) {
+        if self.edit_draft(key, cfg!(windows)) {
             return Vec::new();
         }
 
@@ -1248,6 +1258,7 @@ impl AppState {
                 | Overlay::McpPrompt(_)
                 | Overlay::Workspaces(_)
                 | Overlay::Tabs { .. }
+                | Overlay::Navigation { .. }
                 | Overlay::Queue(_)
                 | Overlay::Media(_)
                 | Overlay::Export(_)
@@ -1631,6 +1642,18 @@ impl AppState {
         {
             return self.switch_activity();
         }
+        if super::find::active(self)
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && (key.code == KeyCode::F(3)
+                || (key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT))
+        {
+            self.move_overlay_selection(if key.modifiers == KeyModifiers::SHIFT {
+                -1
+            } else {
+                1
+            });
+            return Vec::new();
+        }
         if matches!(self.overlay, Overlay::Goal(_)) {
             return self.goal_key(key);
         }
@@ -1746,11 +1769,15 @@ impl AppState {
             }
             Overlay::Skills { .. } | Overlay::Navigation { .. } if !ctrl && !alt => {
                 match key.code {
-                    KeyCode::Esc => self.overlay = Overlay::None,
+                    KeyCode::Esc => {
+                        self.suppress_repeat = true;
+                        self.overlay = Overlay::None;
+                    }
                     KeyCode::Up => self.move_overlay_selection(-1),
                     KeyCode::Down => self.move_overlay_selection(1),
                     KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                        return self.accept_overlay_selection()
+                        self.suppress_repeat = true;
+                        return self.accept_overlay_selection();
                     }
                     KeyCode::Backspace => self.edit_navigation(None),
                     KeyCode::Char(ch) if !ch.is_control() => {

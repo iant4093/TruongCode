@@ -104,7 +104,7 @@ import {
   domOverlayOpen,
   externalBrowserUrl,
   formatBrowserZoom,
-  normalizeBrowserUrl,
+  normalizeBrowserAddress,
 } from '../lib/browser';
 import { watchBrowserFrame } from '../lib/browserFrame';
 import type { QuoteDraft } from '../lib/messageQuotes';
@@ -150,6 +150,7 @@ export const BrowserPanel = memo(function BrowserPanel({
 }: BrowserPanelProps & { session: BrowserSession; interrupted: RefObject<boolean> }) {
   const {
     frames, browser, browserRef, commit, tabsLoaded, draft, setDraft, error, setError, selectionTicket, editingRef,
+    addressOwner, addressReview, setAddressReview,
     downloadList, setDownloadList, downloadsOpenRef, downloadsSeqRef, downloadsNotice, setDownloadsNotice,
     downloadsNoticeError, setDownloadsNoticeError,
   } = session;
@@ -616,13 +617,26 @@ export const BrowserPanel = memo(function BrowserPanel({
     };
   }, [browser]);
 
+  const finishAddressEdit = useCallback(() => {
+    editingRef.current = false;
+    addressOwner.current = undefined;
+    setAddressReview(null);
+    setEditing(false);
+  }, []);
+
   const submitUrl = useCallback(
-    async (event?: FormEvent) => {
-      event?.preventDefault();
-      if (composing.current) return;
+    async (event: FormEvent) => {
+      event.preventDefault();
+      if (composing.current || addressReview) return;
       const control = beginControl();
       if (!control) return;
-      const result = normalizeBrowserUrl(draft);
+      const owner = addressOwner.current === undefined ? control.owner : addressOwner.current;
+      if (!owner || owner.tab_id !== control.owner.tab_id || owner.navigation !== control.owner.navigation ||
+          owner.url !== control.owner.url || owner.page_open !== control.owner.page_open) {
+        setAddressReview('changed');
+        return;
+      }
+      const result = normalizeBrowserAddress(draft);
       if (!result.ok) {
         setError(result.error);
         inputRef.current?.focus();
@@ -630,23 +644,27 @@ export const BrowserPanel = memo(function BrowserPanel({
       }
       setError('');
       setDismissedError(null);
-      editingRef.current = false;
-      setEditing(false);
+      finishAddressEdit();
       try {
-        const next = await navigateBrowser(result.url, control.owner);
+        // A title or loading indicator may have changed since editing began.
+        // Keep the original sequence so native can detect a missed round trip.
+        const next = await navigateBrowser(result.url, { ...control.owner, sequence: owner.sequence });
         if (!commit(next) || !control.active() || next.active_tab_id !== control.before.active_tab_id) return;
         setDraft(next.url.length > 0 ? next.url : result.url);
         focusPage(next);
       } catch (reason: unknown) {
-        if (!control.samePage()) return;
-        setError(describeBrowserError(reason));
+        if (!control.active()) return;
+        const changed = !control.samePage() || browserRef.current.url !== owner.url;
+        if (!changed) setError(describeBrowserError(reason));
         setDraft(draft);
+        addressOwner.current = owner;
         editingRef.current = true;
         setEditing(true);
+        setAddressReview(changed ? 'changed' : 'retry');
         inputRef.current?.focus();
       }
     },
-    [beginControl, commit, draft, focusPage],
+    [addressReview, beginControl, commit, draft, finishAddressEdit, focusPage],
   );
 
   const runControl = useCallback(
@@ -689,13 +707,12 @@ export const BrowserPanel = memo(function BrowserPanel({
   // the old webview and shows the active one); closing the active tab makes
   // its neighbour active; closing the last tab leaves a fresh blank tab.
   const focusTab = useCallback((next: BrowserState, stayInStrip: boolean) => {
-    editingRef.current = false;
-    setEditing(false);
+    finishAddressEdit();
     setDraft(next.url);
     if (stayInStrip && next.page_open) revealBrowserTab(strip.current, next.active_tab_id, true);
     else if (next.page_open) focusPage(next);
     else inputRef.current?.focus();
-  }, [focusPage]);
+  }, [finishAddressEdit, focusPage]);
 
   const selectTab = useCallback(
     async (tabId: string, stayInStrip = false) => {
@@ -815,23 +832,44 @@ export const BrowserPanel = memo(function BrowserPanel({
     }
   }, [onQuote]);
 
+  const claimAddress = useCallback(() => {
+    if (addressOwner.current !== undefined) return;
+    addressOwner.current = browserControl(browser);
+    if (browserRef.current !== browser) setAddressReview('changed');
+  }, [browser]);
+
   const editAddress = useCallback((value?: string) => {
     controlTicket.current += 1;
-    editingRef.current = true;
-    setEditing(true);
+    if (!editingRef.current) {
+      editingRef.current = true;
+      setEditing(true);
+    }
     if (value !== undefined) {
+      claimAddress();
       setDraft(value);
       setError('');
     }
-  }, []);
+  }, [claimAddress]);
+
+  const keepAddress = useCallback(() => {
+    if (!addressReview || composing.current) return;
+    const control = beginControl();
+    if (!control) return;
+    // Explicitly adopt the new page for this draft. Only a later Enter or
+    // Go can navigate. Keep typing or a composition from silently adopting it.
+    addressOwner.current = control.owner;
+    setAddressReview(null);
+    setError('');
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, [addressReview, beginControl]);
 
   const revertAddress = useCallback(() => {
     if (!editingRef.current) return;
-    editingRef.current = false;
-    setEditing(false);
+    finishAddressEdit();
     setDraft(browserRef.current.url);
     setError('');
-  }, []);
+  }, [finishAddressEdit]);
 
   function onPanelKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
     const target = event.target;
@@ -951,7 +989,10 @@ export const BrowserPanel = memo(function BrowserPanel({
       aria-labelledby="dock-tab-browser"
       hidden={!open}
       inert={!open}
-      onCompositionStartCapture={(event) => { composing.current = event.target; }}
+      onCompositionStartCapture={(event) => {
+        composing.current = event.target;
+        if (event.target === inputRef.current) claimAddress();
+      }}
       onCompositionEndCapture={() => { composing.current = null; }}
       onBlurCapture={() => { composing.current = null; }}
       onKeyDownCapture={(event) => {
@@ -1091,6 +1132,8 @@ export const BrowserPanel = memo(function BrowserPanel({
             value={draft}
             invalid={error.length > 0}
             editing={editing}
+            review={addressReview}
+            keep={keepAddress}
             edit={editAddress}
             revert={revertAddress}
             notice={setNotice}

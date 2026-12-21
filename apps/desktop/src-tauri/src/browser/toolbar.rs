@@ -1,8 +1,8 @@
 //! Browser chrome sends the exact visible tab and document with each action.
 //! Agent requests have their own explicit/implicit targets and consent rules.
 use super::{
-    frame, resolve_page_index, validate_browser_url, BrowserInner, BrowserManager,
-    BrowserPanelState, BrowserTarget, NO_WINDOW_ERROR,
+    browser_address, frame, resolve_page_index, BrowserInner, BrowserManager, BrowserPanelState,
+    BrowserTarget, NO_WINDOW_ERROR,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -123,10 +123,9 @@ impl BrowserManager {
         owner: Option<&BrowserControl>,
         url: &str,
     ) -> Result<(), String> {
+        let url = browser_address(url).map_err(|error| error.to_string())?;
         let Some(owner) = owner else {
-            // Preserve useful policy and detached-host diagnostics even when
-            // an old client sends no identity. Never navigate an implicit tab.
-            validate_browser_url(url).map_err(|error| error.to_string())?;
+            // Never navigate an implicit tab, even if the input was valid.
             return Err(if self.app.is_none() {
                 NO_WINDOW_ERROR
             } else {
@@ -134,7 +133,11 @@ impl BrowserManager {
             }
             .to_owned());
         };
-        self.navigate_bound(Some(&owner.tab_id), url, Some(Navigation::Toolbar(owner)))?;
+        self.navigate_bound(
+            Some(&owner.tab_id),
+            url.as_str(),
+            Some(Navigation::Toolbar(owner)),
+        )?;
         Ok(())
     }
 }
@@ -224,10 +227,20 @@ mod tests {
             manager.toolbar_navigate(Some(&old), url).unwrap_err(),
             CHANGED
         );
+        assert_eq!(
+            manager.toolbar_navigate(Some(&old), ":5173").unwrap_err(),
+            CHANGED
+        );
         assert_eq!(state.state, manager.state());
         let current = owner(&lock_inner(&manager.inner));
         assert_eq!(
             manager.toolbar_navigate(Some(&current), url).unwrap_err(),
+            NO_WINDOW_ERROR
+        );
+        assert_eq!(
+            manager
+                .toolbar_navigate(Some(&current), ":5173")
+                .unwrap_err(),
             NO_WINDOW_ERROR
         );
         manager.close_tab_guarded(&first, Some(&current)).unwrap();

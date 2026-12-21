@@ -454,3 +454,226 @@ async fn largest_supported_family_keeps_each_child_snapshot_count_and_warning_vi
     app.shutdown().await;
     provider.shutdown().await;
 }
+
+async fn begin_current(
+    response: ScriptedTurn,
+) -> (
+    MockProvider,
+    WorkspaceFixture,
+    Arc<AppRuntime>,
+    Arc<RecordingSink>,
+    PermissionRequest,
+    String,
+) {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = enabled(&provider);
+    init_git_workspace(&fixture.workspace);
+    let (app, sink) = start_runtime(&fixture).await;
+    let tree = app.create_worktree("review", None).await.unwrap().worktree;
+    let source = app.new_session().await.unwrap().session.id;
+    app.rename_session("Review this chat").await.unwrap();
+    script(
+        &provider,
+        vec![
+            tool(json!({"action":"move","name":"review","current":true})),
+            response,
+        ],
+    );
+    app.send_prompt("Move this chat when done").await.unwrap();
+    let request = approval(&sink, source).await;
+    assert_eq!(request.target, format!("session://move/{source}/review"));
+    assert!(request
+        .description
+        .as_deref()
+        .is_some_and(|details| details.contains("Review moving this chat")
+            && details.contains("Nothing moves")
+            && details.contains(&tree.path)));
+    assert!(app
+        .desktop_bootstrap()
+        .await
+        .unwrap()
+        .proposed_move
+        .is_none());
+    (provider, fixture, app, sink, request, tree.path)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_current_move_offers_exact_location_only_on_clean_finish_and_requires_visible_review(
+) {
+    let (last, release) = ScriptedTurn::gated(text_turn("Please review the move."));
+    let (provider, f, app, sink, request, dest) = begin_current(last).await;
+    let id = request.session_id;
+    let owner = id.to_string();
+    let key = workspace_key(&f.workspace);
+    let child = create_history_child(&f, &key, "Worker", id);
+    add_snapshot_row(&f, child, "one", 1);
+    allow(&app, &request).await;
+    wait_for_turn_requests(&provider, 2, EVENT_TIMEOUT).await;
+    let view = app.desktop_bootstrap().await.unwrap();
+    assert!(view.busy && view.proposed_move.is_none());
+    assert_eq!(view.workspace_path, key);
+    release.send(()).unwrap();
+    wait_for_turn_finished(&sink, id, EVENT_TIMEOUT).await;
+    let ordinary = wait_until_idle(&app, EVENT_TIMEOUT).await;
+    assert!(ordinary.proposed_move.is_none());
+    assert!(serde_json::to_value(&ordinary)
+        .unwrap()
+        .get("proposed_move")
+        .is_none());
+    let offer = app
+        .desktop_bootstrap()
+        .await
+        .unwrap()
+        .proposed_move
+        .unwrap();
+    assert_eq!(offer.destination, dest);
+    assert_eq!(offer.session_id, id);
+    assert_eq!(session_row_workspace(&f, id), Some(key.clone()));
+    assert!(app
+        .move_checked(&owner, &dest, Some(offer.request_id))
+        .await
+        .is_err());
+    assert!(app
+        .prepare_proposed_move(&owner, &key, offer.request_id)
+        .await
+        .is_err());
+    assert!(app
+        .prepare_proposed_move(&owner, &dest, Uuid::new_v4())
+        .await
+        .is_err());
+    let preview = app
+        .prepare_proposed_move(&owner, &dest, offer.request_id)
+        .await
+        .unwrap();
+    assert_eq!(preview.source, key);
+    assert_eq!(preview.destination, dest);
+    assert_eq!(preview.workers, 1);
+    assert_eq!(preview.snapshots, 1);
+    assert_ne!(preview.review_id, offer.request_id);
+    assert_eq!(session_row_workspace(&f, id), Some(key));
+    let db = repo(&f);
+    let history = db.load_messages(id).unwrap();
+    let after = app
+        .move_checked(&owner, &dest, Some(preview.review_id))
+        .await
+        .unwrap();
+    assert_eq!(after.workspace_path, dest);
+    assert_eq!(after.session.unwrap().id, id);
+    assert_eq!(session_row_workspace(&f, child), Some(dest.clone()));
+    assert_eq!(db.load_messages(id).unwrap(), history);
+    assert_eq!(snapshot_rows(&f, child), 0);
+    assert!(app
+        .desktop_bootstrap()
+        .await
+        .unwrap()
+        .proposed_move
+        .is_none());
+    assert!(app
+        .move_checked(&owner, &dest, Some(preview.review_id))
+        .await
+        .is_err());
+    assert_eq!(
+        provider
+            .requests()
+            .iter()
+            .filter(|s| !s.contains("You create short titles"))
+            .count(),
+        2
+    );
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_current_move_loses_approval_on_denial_cancellation_or_lost_display() {
+    for reason in ["deny", "cancel", "switch"] {
+        let (last, release) = ScriptedTurn::gated(text_turn("Done."));
+        let (provider, f, app, sink, request, _) = begin_current(last).await;
+        let source = request.session_id;
+        let key = workspace_key(&f.workspace);
+        if reason == "deny" {
+            assert!(app
+                .reply_permission(&request.id.to_string(), PermissionDecision::Deny)
+                .await
+                .unwrap());
+        } else {
+            allow(&app, &request).await;
+        }
+        wait_for_turn_requests(&provider, 2, EVENT_TIMEOUT).await;
+        if reason == "cancel" {
+            assert!(app.cancel_turn().await.unwrap());
+        }
+        if reason == "switch" {
+            app.new_session().await.unwrap();
+        }
+        let _ = release.send(());
+        wait_for_turn_finished(&sink, source, EVENT_TIMEOUT).await;
+        if reason == "switch" {
+            app.load_session(&source.to_string()).await.unwrap();
+        }
+        wait_until_idle(&app, EVENT_TIMEOUT).await;
+        assert!(
+            app.desktop_bootstrap()
+                .await
+                .unwrap()
+                .proposed_move
+                .is_none(),
+            "{reason}"
+        );
+        assert_eq!(session_row_workspace(&f, source), Some(key));
+        app.shutdown().await;
+        provider.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_current_move_rechecks_policy_git_history_and_discarded_tickets_before_commit() {
+    for reason in ["history", "git", "policy", "dismiss", "later"] {
+        let (provider, f, app, sink, request, dest) = begin_current(answer()).await;
+        let source = request.session_id;
+        let key = workspace_key(&f.workspace);
+        let owner = source.to_string();
+        allow(&app, &request).await;
+        wait_for_turn_finished(&sink, source, EVENT_TIMEOUT).await;
+        wait_until_idle(&app, EVENT_TIMEOUT).await;
+        let offer = app
+            .desktop_bootstrap()
+            .await
+            .unwrap()
+            .proposed_move
+            .unwrap();
+        let review = app
+            .prepare_proposed_move(&owner, &dest, offer.request_id)
+            .await
+            .unwrap();
+        match reason {
+            "history" => add_snapshot_row(&f, source, "arrived", 1),
+            "git" => {
+                let locked = std::process::Command::new("git")
+                    .current_dir(&f.workspace)
+                    .args(["worktree", "lock", "--", &dest])
+                    .output()
+                    .unwrap();
+                assert!(locked.status.success());
+            }
+            "policy" => std::fs::write(&f.paths.global_config, "session_control=false\n").unwrap(),
+            "dismiss" => app.discard_session_move(offer.request_id).await,
+            "later" => {
+                script(&provider, vec![answer()]);
+                app.send_prompt("Another turn").await.unwrap();
+                wait_for_turn_requests(&provider, 3, EVENT_TIMEOUT).await;
+                wait_until_idle(&app, EVENT_TIMEOUT).await;
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            app.move_checked(&owner, &dest, Some(review.review_id))
+                .await
+                .is_err(),
+            "{reason}"
+        );
+        assert_eq!(session_row_workspace(&f, source), Some(key));
+        app.shutdown().await;
+        provider.shutdown().await;
+    }
+}

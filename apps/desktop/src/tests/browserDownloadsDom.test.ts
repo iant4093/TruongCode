@@ -1376,6 +1376,148 @@ describe('browser address and focus', () => {
     expect(focusBrowser).toHaveBeenCalledExactlyOnceWith({ tab_id: TAB_ONE, navigation: 8, url: draft });
   });
 
+  it('retains the draft across a tab switch but requires a separate review and submission', async () => {
+    await renderPanel(initial);
+    edit();
+    act(() => lastStateHandler?.(second));
+    expect(field().value).toBe(draft);
+    expect([field().selectionStart, field().selectionEnd]).toEqual([8, 15]);
+    expect(go().getAttribute('aria-disabled')).toBe('true');
+    expect(q('[data-browser-address-review]')?.textContent).toContain('page changed');
+    click(go());
+    expect(navigateBrowser).not.toHaveBeenCalled();
+    const keep = q('[data-browser-keep-address]') as HTMLButtonElement;
+    press(field(), 'Tab');
+    expect(document.activeElement).toBe(keep);
+    expect(field().value).toBe(draft);
+    click(keep);
+    expect(navigateBrowser).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(field());
+    expect([field().selectionStart, field().selectionEnd]).toEqual([0, draft.length]);
+    expect(q('[data-browser-address-review]')).toBeNull();
+    vi.mocked(navigateBrowser).mockResolvedValueOnce({ ...second, url: draft, sequence: 12, navigation: 9 });
+    click(go());
+    await settle();
+    expect(navigateBrowser).toHaveBeenCalledExactlyOnceWith(draft, {
+      tab_id: TAB_TWO, navigation: 8, sequence: 11, url: second.url, page_open: true, loading: false,
+    });
+  });
+
+  it('cannot submit after same-URL reload, a batched round trip or a continued IME composition', async () => {
+    await renderPanel(two);
+    edit();
+    act(() => {
+      lastStateHandler?.({ ...two, active_tab_id: TAB_TWO, sequence: 11 });
+      lastStateHandler?.({ ...two, sequence: 12 });
+    });
+    click(go());
+    expect(navigateBrowser).not.toHaveBeenCalled();
+    expect(q('[data-browser-address-review]')).not.toBeNull();
+    click(q('[data-browser-keep-address]')!);
+    act(() => {
+      field().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      lastStateHandler?.({ ...two, sequence: 13, navigation: 8 });
+    });
+    click(q('[data-browser-keep-address]')!);
+    click(go());
+    act(() => {
+      field().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field(), draft + '/more');
+      field().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    click(go());
+    expect(navigateBrowser).not.toHaveBeenCalled();
+    expect(field().value).toBe(draft + '/more');
+    press(field(), 'Escape');
+    expect(field().value).toBe(two.url);
+    expect(q('[data-browser-address-review]')).toBeNull();
+  });
+
+  it('follows a changed page in a focused pristine field and protects an IME draft before the first input', async () => {
+    await renderPanel(initial);
+    act(() => field().focus());
+    act(() => lastStateHandler?.(second));
+    expect(field().value).toBe(second.url);
+    expect(q('[data-browser-address-review]')).toBeNull();
+    act(() => {
+      field().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      lastStateHandler?.({ ...initial, sequence: 12 });
+    });
+    expect(field().value).toBe(second.url);
+    expect(q('[data-browser-address-review]')).not.toBeNull();
+    act(() => { field().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    click(go());
+    expect(navigateBrowser).not.toHaveBeenCalled();
+  });
+
+  it('accepts local :port input with the original sequence across loading and title changes', async () => {
+    await renderPanel({ ...initial, loading: true });
+    function type(value: string) {
+      act(() => {
+        field().focus();
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field(), value);
+        field().dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+    type(':8080@example.com');
+    click(go());
+    await settle();
+    expect(navigateBrowser).not.toHaveBeenCalled();
+    type(':5173/app#top');
+    act(() => lastStateHandler?.({ ...initial, title: 'Ready', sequence: 11 }));
+    expect(q('[data-browser-address-review]')).toBeNull();
+    const url = 'http://localhost:5173/app#top';
+    vi.mocked(navigateBrowser).mockResolvedValueOnce({ ...initial, url, sequence: 12, navigation: 8 });
+    click(go());
+    await settle();
+    expect(navigateBrowser).toHaveBeenCalledExactlyOnceWith(url, {
+      tab_id: TAB_ONE, navigation: 7, sequence: 10, url: initial.url, page_open: true, loading: false,
+    });
+    expect(field().value).toBe(url);
+  });
+
+  it('protects a rejected address from automatic retry after an intervening native event', async () => {
+    await renderPanel(initial);
+    edit();
+    let fail!: (reason: unknown) => void;
+    vi.mocked(navigateBrowser).mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    click(go());
+    act(() => lastStateHandler?.(second));
+    await act(async () => fail(new Error('Request for a different tab')));
+    expect(field().value).toBe(draft);
+    expect(container.textContent).not.toContain('Request for a different tab');
+    expect(q('[data-browser-address-review]')).not.toBeNull();
+    click(go());
+    expect(navigateBrowser).toHaveBeenCalledTimes(1);
+    expect(focusBrowser).not.toHaveBeenCalled();
+    act(() => toggle().focus());
+    expect(field().value).toBe(second.url);
+  });
+
+  it('requires review on a rejected owner and leaves newer input untouched', async () => {
+    await renderPanel(initial);
+    edit();
+    vi.mocked(navigateBrowser).mockRejectedValueOnce(new Error('Page changed'));
+    click(go());
+    await settle();
+    expect(field().value).toBe(draft);
+    expect(q('[data-browser-address-review]')?.textContent).toContain('Review');
+    click(go());
+    expect(navigateBrowser).toHaveBeenCalledTimes(1);
+    click(q('[data-browser-keep-address]')!);
+    let fail!: (reason: unknown) => void;
+    vi.mocked(navigateBrowser).mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    click(go());
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field(), ':4000');
+      field().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => fail(new Error('Old operation failed')));
+    expect(field().value).toBe(':4000');
+    expect(q('[data-browser-address-review]')).toBeNull();
+    expect(container.textContent).not.toContain('Old operation failed');
+  });
+
   it('preserves the draft and selection through edit-menu blur and native horizontal scroll', async () => {
     await renderPanel(initial);
     edit();

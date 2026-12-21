@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   EMPTY_BROWSER_DOWNLOADS, EMPTY_BROWSER_STATE, getBrowserState, listenBrowserDownload,
-  listenBrowserState, setBrowserBounds, type BrowserDownload, type BrowserDownloadsSnapshot, type BrowserState,
+  listenBrowserState, setBrowserBounds, type BrowserControl, type BrowserDownload, type BrowserDownloadsSnapshot, type BrowserState,
 } from '../contract';
 import { describeBrowserError, domOverlayOpen } from '../lib/browser';
 import { applyDownloadEvent } from '../lib/browserDownloads';
@@ -21,10 +21,14 @@ function useBrowserSession() {
   const [browser, setBrowser] = useState<BrowserState>(EMPTY_BROWSER_STATE);
   const [tabsLoaded, setTabsLoaded] = useState(false);
   const [draft, setDraft] = useState('');
+  const [addressReview, setAddressReview] = useState<'changed' | 'retry' | null>(null);
   const [error, setError] = useState('');
   const browserRef = useRef<BrowserState>(EMPTY_BROWSER_STATE);
   const selectionTicket = useRef(0);
   const editingRef = useRef(false);
+  // A focused field follows navigation until actual input. Null owns a
+  // draft started before a tab existed, undefined means no draft at all.
+  const addressOwner = useRef<BrowserControl | null | undefined>(undefined);
   const [downloadList, setDownloadList] = useState<BrowserDownloadsSnapshot>(EMPTY_BROWSER_DOWNLOADS);
   const [downloadsNotice, setDownloadsNotice] = useState('');
   const [downloadsNoticeError, setDownloadsNoticeError] = useState(false);
@@ -35,13 +39,15 @@ function useBrowserSession() {
     const current = browserRef.current;
     if (current.sequence !== undefined &&
         (next.sequence === undefined || next.sequence <= current.sequence)) return false;
-    if (next.active_tab_id !== current.active_tab_id || next.navigation !== current.navigation ||
-        next.page_open !== current.page_open || next.loading !== current.loading || next.url !== current.url) {
-      selectionTicket.current += 1;
-    }
+    const changed = next.active_tab_id !== current.active_tab_id || next.navigation !== current.navigation ||
+      next.page_open !== current.page_open || next.url !== current.url;
+    if (changed || next.loading !== current.loading) selectionTicket.current += 1;
+    // Mark the draft at event time. React may batch A → B → A into one
+    // render, even when both tabs show the same URL.
+    if (changed && addressOwner.current !== undefined) setAddressReview('changed');
     browserRef.current = next;
     setBrowser(next);
-    if (!editingRef.current) setDraft(next.url);
+    if (addressOwner.current === undefined) setDraft(next.url);
     return true;
   }, []);
 
@@ -119,6 +125,7 @@ function useBrowserSession() {
 
   return {
     frames, browser, browserRef, commit, tabsLoaded, draft, setDraft, error, setError, selectionTicket, editingRef,
+    addressOwner, addressReview, setAddressReview,
     downloadList, setDownloadList, downloadsOpenRef, downloadsSeqRef, downloadsNotice, setDownloadsNotice,
     downloadsNoticeError, setDownloadsNoticeError,
   };

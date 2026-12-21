@@ -3,7 +3,10 @@ import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import type { AgentEvent } from '../contract';
+import type { AgentEvent, WorkspaceSnapshot } from '../contract';
+import * as access from '../lib/accessMode';
+import * as background from '../lib/backgroundSessions';
+import * as workers from '../lib/workerTranscript';
 import { setFieldValue } from '../lib/fieldEdit';
 import { buildInboxModel } from '../lib/inbox';
 import { defaultPreferences, savePreferences } from '../lib/preferences';
@@ -75,6 +78,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  vi.restoreAllMocks();
   vi.useRealTimers();
   container.remove();
   localStorage.clear();
@@ -83,7 +87,7 @@ afterEach(() => {
   expect(host.invoke.mock.calls.filter(([name]) => ['send_prompt', 'new_session', 'cancel_turn'].includes(name))).toEqual([]);
 });
 
-async function mount(layout: 'side' | 'inbox' = 'side', newChat = false) {
+async function mount(layout: 'side' | 'inbox' = 'side', newChat = false, changes: Partial<WorkspaceSnapshot> = {}) {
   const primary = session({ title: 'Visible chat' });
   const other = session({ id: SESSION_ID_2, title: 'Background chat' });
   const third = session({ id: CHILD_SESSION_ID, title: 'Third chat', parent_id: null });
@@ -94,6 +98,7 @@ async function mount(layout: 'side' | 'inbox' = 'side', newChat = false) {
         session: newChat ? null : primary, sessions: [primary, other, third], busy: !newChat,
         running_session_id: newChat ? null : SESSION_ID, running_session_ids: newChat ? [] : [SESSION_ID],
         messages: newChat ? [] : [userMessage(MESSAGE_ID, 'Original text', NOW, primary.id)],
+        ...changes,
       });
       case 'get_home_overview': return { workspace_path: '/work/demo', projects: [], sessions: [] };
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
@@ -222,4 +227,57 @@ it('measures one scroll height per edit, including wrapping, overflow and shrink
   height.mockClear();
   await delta('No editor measurement');
   expect(height).not.toHaveBeenCalled();
+});
+
+it('reuses parent, root and workspace membership between edits but still resolves each running owner', async () => {
+  const resolve = vi.spyOn(access, 'rootSessionIdFor');
+  const parent = vi.spyOn(workers, 'workerParentId');
+  const running = vi.spyOn(background, 'sameWorkspaceRunningIdsFor');
+  await mount();
+  const initial = running.mock.calls.at(-1)![0].boardSessionIds;
+  expect(initial).toEqual(new Set([SESSION_ID, SESSION_ID_2, CHILD_SESSION_ID]));
+  expect(resolve).toHaveReturnedWith(SESSION_ID);
+  expect(parent).toHaveReturnedWith(null);
+  resolve.mockClear();
+  parent.mockClear();
+  running.mockClear();
+  for (let i = 1; i <= 12; i++) await edit('e'.repeat(i));
+  expect(resolve).not.toHaveBeenCalled();
+  expect(parent).not.toHaveBeenCalled();
+  expect(running.mock.calls.length).toBeGreaterThanOrEqual(12);
+  expect(running.mock.calls.every(([args]) => args.boardSessionIds === initial)).toBe(true);
+  await delta('Partial output');
+  expect(one('.workbench-scroll').textContent).toContain('Partial output');
+  expect(field().value).toBe('e'.repeat(12));
+  expect(resolve).not.toHaveBeenCalled();
+  expect(running.mock.calls.at(-1)![0].boardSessionIds).toBe(initial);
+  await publish({ type: 'session_created', session_id: SESSION_ID, parent_id: SESSION_ID_2,
+    workspace_path: '/work/demo', mode: 'build', model_id: 'test', title: 'Reclassified', created_at: NOW + 10 });
+  expect(field()).toBeNull();
+  expect(one('.worker-transcript').textContent).toContain('View only');
+  expect(parent).toHaveReturnedWith(SESSION_ID_2);
+  expect(resolve).toHaveReturnedWith(SESSION_ID_2);
+  expect(running.mock.calls.at(-1)![0].boardSessionIds).not.toBe(initial);
+  await publish({ type: 'session_created', session_id: SESSION_ID, parent_id: null,
+    workspace_path: '/work/demo', mode: 'build', model_id: 'test', title: 'Primary', created_at: NOW + 20 });
+  expect(field()).not.toBeNull();
+  expect(one('.worker-transcript')).toBeNull();
+  expect(resolve).toHaveLastReturnedWith(SESSION_ID);
+});
+
+it.each(['missing', 'contradictory'])('keeps %s worker ancestry read-only with no inherited authorization', async (scenario) => {
+  const worker = session({ parent_id: SESSION_ID_2, title: 'Investigate', updated_at: NOW });
+  const sessions = scenario === 'missing' ? [worker] : [
+    session({ parent_id: null, updated_at: NOW + 10 }), worker, session({ id: SESSION_ID_2 }),
+  ];
+  access.saveAccessModes({ [SESSION_ID]: 'acceptAll', [SESSION_ID_2]: 'acceptAll' });
+  await mount('side', false, { session: session(), sessions });
+  expect(one('.worker-transcript').textContent).toContain('View only');
+  expect(field()).toBeNull();
+  await publish({ type: 'permission_requested', request: {
+    id: 'review-first', session_id: SESSION_ID, action: 'edit', target: 'src/main.rs',
+  } });
+  expect(one('.permission-dialog').textContent).toContain('src/main.rs');
+  expect(one('.permission-dialog').textContent).not.toMatch(/Accept all in this chat|Always allow/i);
+  expect(host.invoke.mock.calls.some(([name]) => name === 'reply_permission')).toBe(false);
 });

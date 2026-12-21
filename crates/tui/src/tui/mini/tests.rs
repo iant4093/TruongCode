@@ -896,3 +896,32 @@ fn leader_hints_are_static_even_when_a_busy_preview_would_read_protection() {
     assert!(!state.toggle_quiet_review(&key));
     assert!(!state.mini_inspect);
 }
+
+#[test]
+fn z_shortcuts_preserve_the_private_editor_after_undo_and_redo() {
+    let mut state = demo();
+    let mut view = Surface::new(&state, true).unwrap();
+    let size = Size::new(80, 25);
+    let now = std::time::Instant::now();
+    let modifier = if cfg!(windows) {
+        KeyModifiers::CONTROL
+    } else {
+        KeyModifiers::SUPER
+    };
+    let undo = KeyEvent::new(KeyCode::Char('z'), modifier);
+    let redo = KeyEvent::new(KeyCode::Char('Z'), modifier | KeyModifiers::SHIFT);
+    assert!(!view.toggle(&mut state, &Event::Key(undo)));
+    assert!(state.handle_key(undo, now).is_empty());
+    assert!(view.eligible(&state, size));
+    state.composer.insert_str("private draft");
+    for (event, text) in [(undo, ""), (redo, "private draft"), (undo, "")] {
+        assert!(!view.toggle(&mut state, &Event::Key(event)));
+        assert!(state.handle_key(event, now).is_empty());
+        assert_eq!(state.composer.text(), text);
+        assert!(!view.eligible(&state, size));
+    }
+    let close = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!view.toggle(&mut state, &Event::Key(close)));
+    assert!(state.handle_key(close, now).is_empty());
+    assert!(view.eligible(&state, size));
+}

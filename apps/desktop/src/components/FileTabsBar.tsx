@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef } from 'react';
 import { ArrowLeft, ArrowRight, Plus, RotateCcw, Search, X } from 'lucide-react';
 import type { FileTabAction, FileTabs } from '../lib/fileTabs';
 import {
-  chordFromEvent, effectiveKeymap, formatChord, resolveKeymapAction, type KeymapOverrides,
+  chordFromEvent, effectiveKeymap, formatChord, resolveKeymapAction, type EffectiveKeymap, type KeymapOverrides,
 } from '../lib/keymap';
 import { pointFromElement } from '../lib/fieldEdit';
 import type { TabScope } from '../lib/quickOpen';
@@ -12,6 +12,9 @@ export interface FileTabControls {
   tabs: FileTabs;
   isMac: boolean;
   overrides: KeymapOverrides;
+  keymap?: EffectiveKeymap;
+  /** Refuse actions from a superseded file, owner or shortcut configuration. */
+  shortcutsCurrent?: () => boolean;
   onAction: (action: FileTabAction) => void;
   onNew: () => void;
   onTabSearch?: (scope: TabScope, anchor: HTMLElement) => void;
@@ -27,7 +30,8 @@ export function handleFileTabKey(event: KeyboardEvent, controls: FileTabControls
   const chord = chordFromEvent(event, isMac);
   if (!chord || event.defaultPrevented || !tabs.active || event.getModifierState?.('AltGraph') ||
       /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return false;
-  const action = resolveKeymapAction(event, effectiveKeymap(overrides, isMac), isMac);
+  const keymap = controls.keymap?.isMac === isMac ? controls.keymap : effectiveKeymap(overrides, isMac);
+  const action = resolveKeymapAction(event, keymap, isMac);
   if (action === 'addFileSelection') return false;
   const closeFile = controls.onCloseFileKey ?? ((path: string) => onAction({ type: 'close', path }));
   const run = action === 'closeTab' ? () => closeFile(tabs.active!)
@@ -37,17 +41,18 @@ export function handleFileTabKey(event: KeyboardEvent, controls: FileTabControls
     : action === 'prevTab' || chord === 'Mod+Shift+[' ? () => onAction({ type: 'step', delta: -1 })
     : action === 'nextTab' || chord === 'Mod+Shift+]' ? () => onAction({ type: 'step', delta: 1 })
     : null;
-  if (!run) return false;
+  if (!run || controls.shortcutsCurrent?.() === false) return false;
   event.preventDefault();
   event.stopPropagation();
   if (!event.repeat) run();
   return true;
 }
 
-export function FileTabsBar({ tabs, isMac, overrides, onAction, onNew, onTabSearch }: FileTabControls) {
+export function FileTabsBar({ tabs, isMac, overrides, keymap, onAction, onNew, onTabSearch }: FileTabControls) {
   const strip = useRef<HTMLDivElement>(null);
   const { paths, active, closed } = tabs;
-  const keys = useMemo(() => effectiveKeymap(overrides, isMac).bindings, [overrides, isMac]);
+  const keys = useMemo(() => keymap?.isMac === isMac ? keymap.bindings : effectiveKeymap(overrides, isMac).bindings,
+    [keymap, overrides, isMac]);
   const closeHint = keys.closeTab[0] ? formatChord(keys.closeTab[0], isMac) : '';
   const reopenHint = keys.reopenClosedTab[0] ? formatChord(keys.reopenClosedTab[0], isMac) : '';
   const newHint = formatChord('Mod+T', isMac);

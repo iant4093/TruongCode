@@ -1051,11 +1051,22 @@ pub struct ContextPolicyDto {
     pub trigger_tokens: Option<u32>,
 }
 
+/// A short-lived, desktop-only suggestion for the normal Move dialog.
+/// No approval or capability to change a workspace is conveyed here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedMove {
+    pub request_id: Uuid,
+    pub session_id: Uuid,
+    pub destination: String,
+}
+
 /// Complete state of the active workspace.
 ///
 /// Returned by `bootstrap`, `set_model` and `open_workspace`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_move: Option<ProposedMove>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_policy: Option<ContextPolicyDto>,
     /// Normalized (`/`) canonical workspace path (also the session workspace key).
@@ -1530,6 +1541,7 @@ mod tests {
             output_cost_per_mtok: 15.0,
         });
         let snapshot = WorkspaceSnapshot {
+            proposed_move: None,
             context_policy: None,
             base_model_id: "claude-sonnet-4-5".to_owned(),
             workspace_path: "/work/demo".to_owned(),

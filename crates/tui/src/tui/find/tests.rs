@@ -214,3 +214,188 @@ fn clipped_diff_fences_never_match_the_unpainted_tail() {
     state.open_navigation(false, "private");
     assert_eq!(entries(&state), [0]);
 }
+
+fn press(state: &mut AppState, code: KeyCode, modifiers: KeyModifiers) {
+    let effects =
+        state.handle_key_with_recall(KeyEvent::new(code, modifiers), Instant::now(), || {
+            panic!("unexpected credential lookup")
+        });
+    assert!(effects.is_empty());
+}
+
+fn marked(buffer: &Buffer, skip_footer: usize) -> String {
+    buffer
+        .content()
+        .chunks(usize::from(buffer.area.width))
+        .take(usize::from(buffer.area.height).saturating_sub(skip_footer))
+        .flatten()
+        .filter(|cell| {
+            cell.modifier.contains(Modifier::UNDERLINED) && cell.bg == Theme::default().accent
+        })
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+#[test]
+fn repeated_hits_cycle_in_the_same_reply_and_cancel_restores_the_old_anchor() {
+    use crossterm::event::MouseEventKind;
+    let mut state = state();
+    state.view.mouse_capture = true;
+    let lines = "ordinary paragraph\n".repeat(30);
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text: format!("{lines}first **κΣ** marker\n{lines}second **κς** marker\n{lines}"),
+    });
+    state.composer.set_text("keep my draft");
+    draw(&mut state, 58, 16);
+    state.scroll_up(10);
+    draw(&mut state, 58, 16);
+    let anchor = (state.viewport_entry, state.viewport_line, state.scroll_back);
+    state.open_navigation(false, "κσ");
+    let first = draw(&mut state, 58, 16);
+    assert!(screen(&first).contains("1/2"));
+    assert_eq!(marked(&first, 3), "κΣ");
+    press(&mut state, KeyCode::Down, KeyModifiers::NONE);
+    let second = draw(&mut state, 50, 15);
+    assert!(screen(&second).contains("2/2"));
+    assert_eq!(marked(&second, 3), "κς");
+    state.handle_paste(" ");
+    assert!(screen(&draw(&mut state, 58, 16)).contains("2/2"));
+    // A newer reply changes the ordinal, but not the chosen occurrence.
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text: "new κσ".into(),
+    });
+    let update = draw(&mut state, 58, 16);
+    assert!(screen(&update).contains("3/3"));
+    assert_eq!(marked(&update, 3), "κς");
+    press(&mut state, KeyCode::Enter, KeyModifiers::SHIFT);
+    assert_eq!(marked(&draw(&mut state, 58, 16), 3), "κΣ");
+    press(&mut state, KeyCode::F(3), KeyModifiers::SHIFT);
+    assert_eq!(marked(&draw(&mut state, 58, 16), 3), "κσ");
+    state.handle_mouse(MouseEventKind::ScrollDown);
+    assert_eq!(marked(&draw(&mut state, 58, 16), 3), "κΣ");
+    press(&mut state, KeyCode::F(3), KeyModifiers::NONE);
+    assert_eq!(marked(&draw(&mut state, 58, 16), 3), "κς");
+    press(&mut state, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!state.follow_latest && state.overlay.is_none());
+    assert_eq!(
+        anchor,
+        (state.viewport_entry, state.viewport_line, state.scroll_back)
+    );
+    let restored = draw(&mut state, 58, 16);
+    assert!(marked(&restored, 0).is_empty());
+    assert_eq!(
+        (state.viewport_entry, state.viewport_line),
+        (anchor.0, anchor.1)
+    );
+    assert_eq!(state.composer.text(), "keep my draft");
+}
+
+#[test]
+fn enter_keeps_exact_utf8_hit_across_reflow_and_manual_scrolling_releases_it() {
+    for mini in [false, true] {
+        let mut state = state();
+        state.mini_replay = mini.then_some(20);
+        let long = "x".repeat(981);
+        let query = "RéSuMé界q12345678901234567890";
+        state.transcript.push(TranscriptEntry::User {
+            text: format!("first {query}\n{long}{query}{long}"),
+        });
+        state.open_navigation(false, &query.to_lowercase());
+        press(&mut state, KeyCode::Up, KeyModifiers::NONE);
+        let narrow = draw(&mut state, 24, 14);
+        assert!(screen(&narrow).contains("2/2"));
+        assert_eq!(marked(&narrow, 3), query);
+        press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(state.overlay.is_none() && !state.follow_latest);
+        for width in [24, 88, 35, 51] {
+            let screen = draw(&mut state, width, 14);
+            assert_eq!(marked(&screen, 0), query, "{width}");
+            assert!(state.viewport_line > 0, "{width}");
+        }
+        state.scroll_down(1);
+        assert!(marked(&draw(&mut state, 51, 14), 0).is_empty());
+    }
+}
+
+#[test]
+fn committed_anchor_never_highlights_a_new_owner_or_hidden_mini_tool_turn() {
+    let mut state = state();
+    state.mini_quiet = true;
+    state.mini_replay = Some(100);
+    let id = Uuid::new_v4();
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: id,
+        text: "candidate hit".into(),
+    });
+    state.open_navigation(false, "hit");
+    press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(marked(&draw(&mut state, 70, 18), 0), "hit");
+    let session = state.session_id;
+    state.session_id = Some(Uuid::new_v4());
+    assert!(marked(&draw(&mut state, 70, 18), 0).is_empty());
+    state.session_id = session;
+    let mut tool = ToolCard::new("id", "read", serde_json::json!({}));
+    tool.message_id = Some(id);
+    state.transcript.push(TranscriptEntry::Tool(Box::new(tool)));
+    let hidden = draw(&mut state, 70, 18);
+    assert!(!screen(&hidden).contains("candidate") && marked(&hidden, 0).is_empty());
+    state.transcript.pop();
+    state.transcript_epoch += 1;
+    assert!(marked(&draw(&mut state, 70, 18), 0).is_empty());
+}
+
+#[test]
+fn count_occurrences_without_a_hit_allocation_per_character_or_timeline_duplicates() {
+    let mut state = state();
+    state.transcript.push(TranscriptEntry::User {
+        text: "a".repeat(250_001),
+    });
+    let results = search(&state, false, "aa", 60);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].count, 125_000);
+    assert_eq!(search(&state, true, "aa", 60)[0].count, 1);
+}
+
+#[test]
+fn styled_phrases_span_inline_styles_but_hidden_fence_metadata_stays_out_of_find() {
+    let mut state = state();
+    let filler = "prefix text\n".repeat(30);
+    let text=format!("{filler}### Hello **βeta** feature\n{filler}\u{60}\u{60}\u{60}RUST private.invalid/unshown\nlet literal = \"**raw**\";\n\u{60}\u{60}\u{60}\n{filler}");
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text,
+    });
+    state.open_navigation(false, "HELLO ΒETA FEATURE");
+    let preview = draw(&mut state, 60, 16);
+    assert!(screen(&preview).contains("1/1"));
+    assert_eq!(marked(&preview, 3).replace(' ', ""), "Helloβetafeature");
+    state.open_navigation(false, "private.invalid");
+    assert!(entries(&state).is_empty());
+    let empty = screen(&draw(&mut state, 60, 16));
+    assert!(empty.contains("No matching messages") && !empty.contains("/unshown"));
+    state.open_navigation(false, "**raw**");
+    assert_eq!(marked(&draw(&mut state, 60, 16), 3), "**raw**");
+    state.view.markdown_source = true;
+    state.open_navigation(false, "private.invalid");
+    assert_eq!(entries(&state), [0]);
+}
+
+#[test]
+fn source_and_rendered_links_search_only_their_own_displayed_text() {
+    let mut state = state();
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text: "See [the **green** line](https://example.invalid/visible) to continue".into(),
+    });
+    state.open_navigation(false, "the green line");
+    assert_eq!(entries(&state), [0]);
+    let visible = draw(&mut state, 46, 13);
+    assert_eq!(marked(&visible, 3).replace(' ', ""), "thegreenline");
+    state.open_navigation(false, "](");
+    assert!(entries(&state).is_empty());
+    state.view.markdown_source = true;
+    state.open_navigation(false, "](");
+    assert_eq!(entries(&state), [0]);
+}

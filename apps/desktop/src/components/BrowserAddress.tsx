@@ -16,18 +16,21 @@ interface BrowserAddressProps {
   value: string;
   invalid: boolean;
   editing: boolean;
+  review: 'changed' | 'retry' | null;
+  keep: () => void;
   edit: (value?: string) => void;
   revert: () => void;
   notice: (message: string) => void;
 }
 
 export function BrowserAddress({
-  input, current, page, enabled, scope, shortcut, value, invalid, editing, edit, revert, notice,
+  input, current, page, enabled, scope, shortcut, value, invalid, editing, review, keep, edit, revert, notice,
 }: BrowserAddressProps) {
   const go = useRef<HTMLButtonElement>(null);
+  const keepButton = useRef<HTMLButtonElement>(null);
   const lease = useRef(0);
   const editingInMenu = useRef(false);
-  const security = browserSecurity(page.url);
+  const security = review || (editing && value !== page.url) ? 'none' : browserSecurity(page.url);
   const url = enabled && !editing && page.page_open && page.active_tab_id && page.navigation != null
     ? externalBrowserUrl(page.url) : null;
 
@@ -65,7 +68,8 @@ export function BrowserAddress({
   }
 
   function blur(event: FocusEvent) {
-    if (event.relatedTarget === input.current || event.relatedTarget === go.current) return;
+    if (event.relatedTarget === input.current || event.relatedTarget === go.current ||
+        (keepButton.current && event.relatedTarget === keepButton.current)) return;
     const request = getContextMenuRequest();
     if (request?.anchor === input.current && request.testId === 'context-menu-edit') {
       editingInMenu.current = true;
@@ -82,7 +86,7 @@ export function BrowserAddress({
       if (!editingInMenu.current) return;
       const target = event.target;
       if (target instanceof Element && target.closest('#edit-context-menu')) return;
-      if (target === input.current || target === go.current) {
+      if (target === input.current || target === go.current || target === keepButton.current) {
         editingInMenu.current = false;
         return;
       }
@@ -133,16 +137,27 @@ export function BrowserAddress({
           onFocus={() => edit()}
           onBlur={blur}
           onKeyDown={(event) => {
-            if (event.key !== 'Escape' || event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            // With macOS keyboard navigation off, WebKit skips buttons on
+            // Tab. Keep review reachable without leaving and losing the draft.
+            if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
+                keepButton.current && !keepButton.current.disabled) {
+              event.preventDefault();
+              event.stopPropagation();
+              keepButton.current.focus();
+              return;
+            }
+            if (event.key !== 'Escape') return;
             event.preventDefault();
             event.stopPropagation();
             revert();
             input.current?.blur();
           }}
-          placeholder="https://example.com or localhost:3000"
+          placeholder="https://example.com or :3000"
           aria-label="Browser URL"
           aria-keyshortcuts={shortcut}
           aria-invalid={invalid}
+          aria-describedby={review ? 'browser-address-review' : undefined}
           spellCheck={false}
           autoComplete="off"
           autoCapitalize="off"
@@ -155,7 +170,9 @@ export function BrowserAddress({
         type="submit"
         className="icon-button browser-action"
         aria-label="Go to URL"
-        title="Go to URL (Enter)"
+        title={review ? 'Review the address first' : 'Go to URL (Enter)'}
+        aria-disabled={review ? true : undefined}
+        tabIndex={review ? -1 : undefined}
         onBlur={blur}
         onMouseDown={(event) => {
           // WebKit does not focus buttons on click. Keep the input focused
@@ -166,6 +183,35 @@ export function BrowserAddress({
       >
         <ArrowRight size={14} aria-hidden="true" />
       </button>
+      {review && (
+        <div className="browser-notice browser-address-review" data-browser-address-review>
+          <span id="browser-address-review" role="status">
+            {review === 'changed' ? 'The page changed while you typed.' : 'Review the address before retrying.'}
+          </span>
+          <button
+            ref={keepButton}
+            type="button"
+            className="browser-tool-button"
+            aria-describedby="browser-address-review"
+            title="Keep this address for the current tab without navigating"
+            disabled={!enabled || !page.active_tab_id || page.navigation == null}
+            onMouseDown={(event) => { if (event.button === 0) event.preventDefault(); }}
+            onClick={keep}
+            onBlur={blur}
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape' || event.nativeEvent.isComposing || event.keyCode === 229) return;
+              event.preventDefault();
+              event.stopPropagation();
+              revert();
+              input.current?.focus();
+              input.current?.select();
+            }}
+            data-browser-keep-address
+          >
+            Keep address
+          </button>
+        </div>
+      )}
     </>
   );
 }

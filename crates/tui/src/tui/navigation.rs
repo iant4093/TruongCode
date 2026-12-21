@@ -280,12 +280,14 @@ impl AppState {
             .take(QUERY_LIMIT)
             .collect();
         let hits = super::find::search(self, prompts_only, &query, self.transcript_width);
-        let matches = hits.into_iter().map(|hit| hit.index).collect();
+        let (matches, counts) = hits.into_iter().map(|hit| (hit.index, hit.count)).unzip();
         self.overlay = Overlay::Navigation {
             owner: (self.session_id, self.transcript_epoch),
             prompts_only,
             query,
             matches,
+            counts,
+            occurrence: 0,
             selected: 0,
         };
     }
@@ -300,6 +302,7 @@ impl AppState {
             Overlay::Navigation { query, .. } | Overlay::Skills { query, .. } => query,
             _ => return,
         };
+        let before = query.trim().to_owned();
         if let Some(text) = input {
             let remaining = QUERY_LIMIT.saturating_sub(query.chars().count());
             query.extend(text.chars().filter(|ch| !ch.is_control()).take(remaining));
@@ -312,6 +315,9 @@ impl AppState {
                 query,
                 ..
             } => {
+                if !*prompts_only && query.trim() == before {
+                    return;
+                }
                 let args = (*prompts_only, query.clone());
                 self.open_navigation(args.0, &args.1);
             }
@@ -387,6 +393,7 @@ impl AppState {
                     .count()
             });
         self.follow_latest = false;
+        self.find_focus = None;
         self.navigation_cursor = Some(index);
         self.pending_jump = Some(index);
         self.scroll_back = 0;

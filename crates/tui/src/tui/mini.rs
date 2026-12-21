@@ -123,8 +123,7 @@ impl Surface {
                     key.code,
                     KeyCode::Char('w' | 'W' | 'd' | 'D' | '-' | '_' | '.')
                 ))
-            || (key.modifiers.contains(KeyModifiers::SUPER)
-                && matches!(key.code, KeyCode::Char('z' | 'Z')))
+            || super::input::draft_undo_key(*key, cfg!(windows))
             || (key.modifiers == KeyModifiers::ALT
                 && matches!(
                     key.code,

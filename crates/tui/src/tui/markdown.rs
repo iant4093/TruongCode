@@ -733,6 +733,80 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     count >= 3
 }
 
+/// Plain text visible in normal Markdown mode. Reuse the renderer's
+/// parsing for inline styles, link labels and fenced blocks. Fence
+/// metadata is never rendered except for the displayed language.
+pub(super) fn search_text(text: &str, source: bool) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let clean = if text.chars().any(|ch| ch.is_control() && ch != '\n') {
+        Cow::Owned(sanitize(text))
+    } else {
+        Cow::Borrowed(text)
+    };
+    let inline =
+        |text: &str| text.contains(['*', '`']) || text.contains("~~") || text.contains("](");
+    if source
+        || !clean.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with(['#', '>', '-', '+', '_'])
+                || inline(trimmed)
+                || trimmed.starts_with(|ch: char| ch.is_ascii_digit())
+                    && list_item(trimmed).is_some()
+        })
+    {
+        return clean;
+    }
+    let theme = Theme::default();
+    let mut shown = String::new();
+    let mut fence: Option<String> = None;
+    for raw in clean.split('\n') {
+        if !shown.is_empty() {
+            shown.push('\n');
+        }
+        let trimmed = raw.trim_start();
+        if let Some(marker) = &fence {
+            if fence_closing(trimmed, marker) {
+                fence = None;
+            } else {
+                shown.push_str(raw);
+            }
+            continue;
+        }
+        if let Some((marker, language)) = fence_open(trimmed) {
+            fence = Some(marker);
+            if let Some(lang) = language.filter(|lang| !matches!(lang.as_str(), "diff" | "patch")) {
+                shown.push_str(&lang);
+            }
+            continue;
+        }
+        if is_horizontal_rule(trimmed) {
+            continue;
+        }
+        let body = if let Some((_, heading)) = heading_parts(trimmed) {
+            heading
+        } else if let Some(quote) = trimmed.strip_prefix('>') {
+            quote.trim_start()
+        } else if let Some(item) = list_item(trimmed) {
+            shown.push_str(&item.marker);
+            item.content
+        } else {
+            trimmed
+        };
+        if inline(body) {
+            for span in inline_spans(body, Style::default(), &theme) {
+                shown.push_str(&span.content);
+            }
+        } else {
+            shown.push_str(body);
+        }
+    }
+    if shown == clean {
+        clean
+    } else {
+        Cow::Owned(shown)
+    }
+}
+
 /// Render a Markdown document to wrapped terminal lines.
 pub fn render_markdown(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     render_markdown_with(text, width, theme, DiffWrap::Column)

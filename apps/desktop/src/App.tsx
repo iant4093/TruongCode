@@ -200,6 +200,7 @@ import {
   type ReasoningEffort,
   type ReasoningVariantId,
   type SessionDto,
+  type ProposedMove,
   type SettingsOverview,
   type SetupInfo,
   type SteerPromptResult,
@@ -294,7 +295,7 @@ import { ShellComposer } from './components/ShellComposer';
 import { ForkOrigin } from './components/ForkOrigin';
 import { canOpenFork, FORK_DISCONNECTED, forgetFork, forkLinks, type ForkScope } from './lib/forkOrigin';
 import { WorkerActivityDialog } from './components/WorkerActivityDialog';
-import { sameWorkerOwner, workerOwner, type WorkerOwner } from './lib/workerActivity';
+import { displayedWorkerOwner, sameWorkerOwner, workerOwner, type WorkerOwner } from './lib/workerActivity';
 import { WorkerTranscript } from './components/WorkerTranscript';
 import {
   sameWorkerChoice, workerFamily, workerParentId, type WorkerChoice,
@@ -1159,7 +1160,7 @@ interface AppState {
   rewinding: boolean;
   rewindError: string | null;
   /** T89: session whose Move to workspace… dialog is open (null when closed). */
-  moveTarget: { sessionId: string; title: string } | null;
+  moveTarget: { sessionId: string; title: string; proposal?: ProposedMove } | null;
   /** T89: move_session IPC in flight. */
   moving: boolean;
   /** T89: last move host failure, shown inline in the dialog. */
@@ -1505,10 +1506,10 @@ function selectionTransition(cur: AppState, restoring = false): boolean {
     (cur.board.activeSessionId !== null && !!cur.pendingDelete?.hiddenIds.includes(cur.board.activeSessionId));
 }
 
-function workspaceAccessBlocked(state: AppState): string | undefined {
+function workspaceAccessBlocked(state: AppState, parent = workerParentId(state.board)): string | undefined {
   const { board } = state;
   if (!validAccessWorkspace(board.workspacePath)) return 'Open a workspace with a verified path';
-  if (state.view !== 'workbench' || state.shellMode || workerParentId(board) !== null ||
+  if (state.view !== 'workbench' || state.shellMode || parent !== null ||
       (board.activeSession?.id ?? null) !== board.activeSessionId) return 'Open a primary chat';
   if (board.busy || board.cancelling || runningSessionIdsOf(board).length || state.sendingTurnId) {
     return 'Wait for all running chats to finish';
@@ -1623,8 +1624,12 @@ function browserQuoteOwner(s: AppState) {
     s.board.activeSessionId, s.board.activeSession?.created_at, s.pendingSessionId, s.view]);
 }
 
+function showWorkerActivity(s: AppState) {
+  return s.view === 'workbench' && !s.shellMode && s.board.busy;
+}
+
 function activeWorkerOwner(s: AppState) {
-  if (s.view !== 'workbench' || s.shellMode || !s.board.busy) return null;
+  if (!showWorkerActivity(s)) return null;
   return workerOwner(s.board, s.composerOwner, s.preferences.activeTabId);
 }
 
@@ -2199,7 +2204,8 @@ export function App() {
       };
     }
     const changedOwner = !sameComposerOrigin(previous.board, next.board) ||
-      workerParentId(previous.board) !== workerParentId(next.board) ||
+      ((previous.board.sessions !== next.board.sessions || previous.board.activeSession !== next.board.activeSession) &&
+        workerParentId(previous.board) !== workerParentId(next.board)) ||
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
     const goal = next.goalSession;
     if (goal && (changedOwner || next.paletteOpen || goalBlocked(next, true) || next.sideQuestion ||
@@ -2447,14 +2453,26 @@ export function App() {
     () => shortcutAria(IS_MAC_PLATFORM, state.preferences.keymapOverrides),
     [state.preferences.keymapOverrides],
   );
+  const currentKeymap = useMemo(
+    () => effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM),
+    [state.preferences.keymapOverrides],
+  );
+  // App updates the live snapshot before React commits. A shortcut in that
+  // gap must follow the new bindings, including explicit unbinds.
+  function keymapFor(cur: AppState) {
+    const overrides = cur.preferences.keymapOverrides;
+    return overrides === state.preferences.keymapOverrides
+      ? currentKeymap : effectiveKeymap(overrides, IS_MAC_PLATFORM);
+  }
+
   // xterm yields only the configured terminal panel shortcuts to the app.
   const createTerminalRef = useRef<((workspace: string) => void) | null>(null);
   const terminalPanelChords = useMemo(
     () => {
-      const { bindings } = effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM);
+      const { bindings } = currentKeymap;
       return [...bindings.toggleTerminal, ...bindings.newTerminal];
     },
-    [state.preferences.keymapOverrides],
+    [currentKeymap],
   );
 
   // T34: staged attachments belong to the thread they were attached to and live in
@@ -2824,6 +2842,7 @@ export function App() {
     return s.preferences.scrollToBottomOnSubmit ? { followLatest: true, showJump: false } : {};
   }
   const lastResyncAtRef = useRef(0);
+  const lastMoveRequest = useRef<string | null>(null);
   const handoffRevision = useRef(0);
   const resyncInFlightRef = useRef(false);
   const resyncQueuedRef = useRef(false);
@@ -3046,7 +3065,8 @@ export function App() {
     }
     resyncInFlightRef.current = true;
     const beforeHandoff = handoffRevision.current;
-    const origin = ref.current.board;
+    const beforeRefresh = ref.current;
+    const origin = beforeRefresh.board;
     const keepPromptFocus = document.activeElement?.matches('textarea.composer-input') === true;
     let resyncOk = true;
     let applied = false;
@@ -3083,6 +3103,9 @@ export function App() {
             : null),
         };
       });
+      if (applied && snapshot.proposed_move) {
+        showMoveProposal(snapshot.proposed_move, beforeRefresh);
+      }
       lastResyncAtRef.current = Date.now();
       void refreshProjects(true);
       void refreshHomeOverview(true);
@@ -6976,7 +6999,23 @@ export function App() {
         }
         void resyncAfterBackgroundFinish(event.session_id);
       } else {
-        void resync(cur.board.streamingTurnId?.startsWith('handoff-'));
+        const settled = resync(cur.board.streamingTurnId?.startsWith('handoff-'));
+        if (finishedOwnsBoard && event.reason === 'completed') {
+          // The turn receipt can trail the event by one refresh. Never
+          // refresh a new turn, a different display or a queued send here.
+          void settled.then(() => {
+            const after = ref.current;
+            if (!after.board.busy || after.board.activeSessionId !== event.session_id ||
+                after.board.streamingTurnId || pendingDrainRef.current) return;
+            window.setTimeout(() => {
+              const latest = ref.current;
+              if (latest.board.busy && !latest.board.streamingTurnId && !pendingDrainRef.current &&
+                  latest.board.activeSessionId === event.session_id && latest.composerOwner === after.composerOwner) {
+                void resync(true);
+              }
+            }, 180);
+          });
+        }
       }
       // T91: a `subtask: true` command's child session finishes just before
       // its result is appended to the parent transcript as a `subtask` tool
@@ -7620,15 +7659,15 @@ export function App() {
 
   // Plan is a persisted safety boundary. Only an explicit user action may
   // change it, and queued prompts must retain the mode they were queued in.
-  function showEnableEditing(board: WorkbenchState): boolean {
-    return workerParentId(board) === null &&
+  function showEnableEditing(board: WorkbenchState, parent = workerParentId(board)): boolean {
+    return parent === null &&
       (board.mode === 'plan' || (board.mode === 'explore' && board.activeSessionId === null));
   }
 
-  function canEnableEditing(cur: AppState): boolean {
+  function canEnableEditing(cur: AppState, parent = workerParentId(cur.board)): boolean {
     return (
       cur.phase === 'ready' &&
-      showEnableEditing(cur.board) &&
+      showEnableEditing(cur.board, parent) &&
       !cur.board.busy &&
       !cur.board.cancelling &&
       !cur.enablingEditing &&
@@ -8283,7 +8322,7 @@ export function App() {
    * cross-project rows too (no project switch first). A running/starting
    * target is refused with the same hint the disabled menu item shows.
    */
-  function openMoveDialog(sessionId: string, title: string) {
+  function openMoveDialog(sessionId: string, title: string, proposal?: ProposedMove) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
       return;
@@ -8297,7 +8336,7 @@ export function App() {
     }
     update((s) => ({
       ...s,
-      moveTarget: { sessionId, title },
+      moveTarget: { sessionId, title, proposal },
       moving: false,
       moveError: null,
       sessionMenu: null,
@@ -8306,9 +8345,31 @@ export function App() {
     }));
   }
 
+  // Only a native, completed request can open this review. Tool result text,
+  // replayed history and arbitrary agent events are never treated as requests.
+  function showMoveProposal(proposal: ProposedMove, before: AppState) {
+    if (!proposal.request_id || lastMoveRequest.current === proposal.request_id) return;
+    lastMoveRequest.current = proposal.request_id;
+    const cur = ref.current;
+    const chat = cur.board.activeSession;
+    if (!chat || !windowFocusedRef.current || document.hidden || !primaryComposerAvailable(cur) ||
+        cur.board.busy || cur.board.cancelling || !sameComposerOrigin(before.board, cur.board) ||
+        before.composerOwner !== cur.composerOwner || before.composerRevision !== cur.composerRevision ||
+        chat.id !== proposal.session_id || !proposal.destination || cur.board.workspacePath === proposal.destination ||
+        cur.draft || cur.pendingAttachments.length || cur.quotes.length || cur.terminalOpen || cur.shellMode ||
+        cur.sideQuestion || cur.goalSession || cur.stoppingSessionIds.includes(chat.id) ||
+        queueForSession(queuesRef.current, chat.id).length || queueForSession(queuesRef.current, null).length) {
+      void discardSessionMove(proposal.request_id).catch(() => undefined);
+      return;
+    }
+    openMoveDialog(chat.id, sessionTitle(chat), proposal);
+  }
+
   /** Close the Move session dialog unless a move is already in flight. */
   function closeMoveDialog() {
     if (ref.current.moving) return;
+    const proposal = ref.current.moveTarget?.proposal;
+    if (proposal) void discardSessionMove(proposal.request_id).catch(() => undefined);
     update((s) =>
       s.moveTarget === null && s.moveError === null && !s.moving
         ? s
@@ -11024,9 +11085,9 @@ export function App() {
       s.fast?.status !== 'confirming';
   }
 
-  function primaryComposerAvailable(s: AppState): boolean {
+  function primaryComposerAvailable(s: AppState, parent = workerParentId(s.board)): boolean {
     return workbenchInputAvailable(s) && !selectionTransition(s) && !s.attachmentRead &&
-      !s.board.cancelling && !s.workspaceDock.expanded && workerParentId(s.board) === null &&
+      !s.board.cancelling && !s.workspaceDock.expanded && parent === null &&
       (s.board.activeSession?.id ?? null) === s.board.activeSessionId;
   }
 
@@ -12331,11 +12392,14 @@ export function App() {
     }
   }
 
+  function fileTabsCurrent(cur: AppState) {
+    return cur.fileViewerOpen && !cur.quickOpenOpen && !cur.workspaceBusy && cur.pendingSessionId === null &&
+      state.fileViewerPath === cur.fileViewerPath && state.fileTabs === cur.fileTabs && sameFileOwner(state, cur);
+  }
+
   function handleFileTabAction(action: FileTabAction) {
     const cur = ref.current;
-    if (!cur.fileViewerOpen || cur.quickOpenOpen || cur.workspaceBusy || cur.pendingSessionId !== null ||
-        !sameFileOwner(state, cur) || state.fileViewerPath !== cur.fileViewerPath ||
-        state.fileTabs !== cur.fileTabs) return;
+    if (!fileTabsCurrent(cur)) return;
     const before = filesForBoard(cur.fileTabs, cur.board);
     const after = changeFileTabs(before, action);
     if (before === after || (after.active !== before.active && editingSourceComment())) return;
@@ -13928,9 +13992,9 @@ export function App() {
     return true;
   }, [update]);
 
-  function quoteCommentLocked(s: AppState): boolean {
+  function quoteCommentLocked(s: AppState, parent = workerParentId(s.board)): boolean {
     return s.view !== 'workbench' || s.shellMode || displayTransitionLocked(s) ||
-      workerParentId(s.board) !== null || !!s.questions.pending.length || !!s.secretRequests.pending.length;
+      parent !== null || !!s.questions.pending.length || !!s.secretRequests.pending.length;
   }
 
   const handleQuoteComment = useCallback((target: MessageQuote, action: QuoteCommentAction) => {
@@ -14722,7 +14786,7 @@ export function App() {
         /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
-    const keymap = effectiveKeymap(cur.preferences.keymapOverrides, IS_MAC_PLATFORM);
+    const keymap = keymapFor(cur);
     const action = resolveKeymapAction(event, keymap, IS_MAC_PLATFORM);
     if (action !== 'closeTab' && !['Control', 'Meta', 'Alt', 'Shift'].includes(event.key)) {
       panelClosedAt.current = null;
@@ -16062,19 +16126,24 @@ export function App() {
     update((s) => ({ ...s, sourceComments }));
     return null;
   }
-  // T23: queued follow-ups for the active session (the `new` bucket before any
-  // session exists). The strip renders only while non-empty.
-  const workerParent = workerParentId(board);
+  // Share the displayed parent across controls while the session snapshot
+  // is stable. Action handlers still resolve it against their live board.
+  const workerParent = useMemo(() => workerParentId(board),
+    [board.workspacePath, board.activeSessionId, board.activeSession, board.sessions]);
+  const primaryAvailable = primaryComposerAvailable(state, workerParent);
   const family = useMemo(() => workerFamilyFor(state), [
     board.workspacePath, board.activeSessionId, board.activeSession, board.sessions, board.runningSessionIds,
     board.runningSessionId, board.busy, state.sessionUi, state.pendingDelete,
   ]);
-  const activeWorkers = activeWorkerOwner(state);
+  const activeWorkers = showWorkerActivity(state)
+    ? displayedWorkerOwner(board, state.composerOwner, state.preferences.activeTabId, workerParent) : null;
   const workersUnavailable = !activeWorkers || workerReviewBlocked(state);
   const workerBlocked = family.rows.length ? workerNavigationBlocked(state) : undefined;
   const onEnableEditing = useCallback(() => {
     void handleEnableEditing(board.activeSessionId, board.workspacePath);
   }, [board.activeSessionId, board.workspacePath]);
+  // T23: queued follow-ups for the active session (the `new` bucket before any
+  // session exists). The strip renders only while non-empty.
   const activeQueue = queueForSession(queues, board.activeSessionId);
   const queueLocked = state.resyncing || state.pendingSessionId !== null || !!state.selection || !!state.switchingEffort;
   // T36: a rewind is refused while a turn is running or cancelling, while a
@@ -16083,14 +16152,20 @@ export function App() {
   // blocked while any running turn shares that workspace — other workspaces'
   // turns keep running and do not block it. Unknown running ids are treated
   // conservatively as same-workspace (the host is authoritative).
-  const sameWorkspaceRunningIds = sameWorkspaceRunningIdsFor({
-    runningSessionIds: runningSessionIdsOf(board),
+  const runningSessionIds = runningSessionIdsOf(board);
+  const hasRunning = runningSessionIds.length > 0;
+  // Index only the immutable local list. Running ownership and the mutable
+  // hidden-workspace map must be rechecked on every render.
+  const boardSessionIds = useMemo(() => hasRunning ? new Set(board.sessions.map((row) => row.id)) : null,
+    [hasRunning, board.sessions]);
+  const sameWorkspaceRunningIds = boardSessionIds ? sameWorkspaceRunningIdsFor({
+    runningSessionIds,
     workspacePath: board.workspacePath,
-    boardSessionIds: board.sessions.map((session) => session.id),
+    boardSessionIds,
     activeSessionId: board.activeSessionId,
     overviewSessions: state.overview?.sessions,
     hidden: hiddenRunningRef.current,
-  });
+  }) : NO_SESSION_IDS;
   const rewindBlockedNow =
     board.busy ||
     board.cancelling ||
@@ -16425,10 +16500,10 @@ export function App() {
   const permissionId = permissionRequest?.id ?? null;
   // T60: access mode for the displayed chat (root session; the new-thread
   // bucket when no session exists yet) and for the permission modal's chat.
-  const activeAccessRootId =
-    board.activeSessionId === null
-      ? null
-      : rootSessionIdFor(board.sessions, board.activeSessionId);
+  const activeAccessRootId = useMemo(
+    () => board.activeSessionId === null ? null : rootSessionIdFor(board.sessions, board.activeSessionId),
+    [board.workspacePath, board.sessions, board.activeSessionId],
+  );
   const activeAccessMode = effectiveAccessMode(
     state.accessModes,
     activeAccessRootId,
@@ -16452,7 +16527,6 @@ export function App() {
   // `runningSessionIds` drives every per-session indicator; `runningSessionId`
   // stays as the legacy displayed/first id for older call sites.
   const runningSessionId = runningSessionIdFor(board);
-  const runningSessionIds = runningSessionIdsOf(board);
   // T78: only sessions still reported running keep a "Stopping…" marker.
   const stoppingSessionIds = useMemo(
     () => reconcileStoppingSessions(state.stoppingSessionIds, runningSessionIds),
@@ -16749,10 +16823,6 @@ export function App() {
     : 0;
   const canGoBack = historyTarget(state, 'back') !== null;
   const canGoForward = historyTarget(state, 'forward') !== null;
-  const currentKeymap = useMemo(
-    () => effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM),
-    [state.preferences.keymapOverrides],
-  );
   const leaderEnabled = !!currentKeymap.bindings.terminalLeader.length && terminalLeaderAvailable(state);
   const terminalOwner = useMemo(() => terminalChat(board.activeSession), [board.activeSession]);
   const terminalLeader = useMemo<TerminalLeaderConfig | undefined>(() => {
@@ -16806,7 +16876,7 @@ export function App() {
   const selectionBlocked = pickerBlocked(state);
   const reasoningBlocked = effortBlocked(state);
   const speedBlocked = offersFast ? fastBlocked(state) : undefined;
-  const accessBlocked = workspaceAccessBlocked(state);
+  const accessBlocked = workspaceAccessBlocked(state, workerParent);
   const workspaceChoiceLabel = workspaceAccessLabel(state.workspaceAccess?.enabled ?? null, state.preferences.autoAcceptPermissions);
   const draftBlocked = draftWorktreeBlocked(state);
   const draftShortcut = (id: 'selectDraftWorkspace' | 'chooseDraftBranch') => {
@@ -18321,8 +18391,8 @@ export function App() {
               attachFileRef={attachFileRef}
               goalIndicator={goalIndicator}
               composeTarget={composeInput.target}
-              ownsDictation={primaryComposerAvailable(state) ? ownsPrimaryPrompt : undefined}
-              promptHistory={primaryComposerAvailable(state) ? promptHistory : undefined}
+              ownsDictation={primaryAvailable ? ownsPrimaryPrompt : undefined}
+              promptHistory={primaryAvailable ? promptHistory : undefined}
               sessionId={board.activeSessionId}
               onShell={enterShell}
               value={state.draft}
@@ -18343,8 +18413,8 @@ export function App() {
               selectionBusy={selectionBusy(board)}
               selectionRevision={state.selectionRevision}
               modePending={state.enablingEditing}
-              onEnableEditing={showEnableEditing(board) ? onEnableEditing : undefined}
-              enableEditingDisabled={!canEnableEditing(state)}
+              onEnableEditing={showEnableEditing(board, workerParent) ? onEnableEditing : undefined}
+              enableEditingDisabled={!canEnableEditing(state, workerParent)}
               cycleAgentHint={shortcuts.cycleAgent}
               accessMode={activeAccessMode}
               onAccessMode={onAccessModeStable}
@@ -18376,7 +18446,7 @@ export function App() {
               media={media}
               quotes={state.quotes}
               onQuoteComment={handleQuoteComment}
-              quoteCommentLocked={quoteCommentLocked(state)}
+              quoteCommentLocked={quoteCommentLocked(state, workerParent)}
               onRemoveQuote={handleRemoveQuote}
               onClearQuotes={handleClearQuotes}
               mcpPromptHint={mcpPromptHint}
@@ -18942,6 +19012,9 @@ export function App() {
                 tabs: openFiles,
                 isMac: IS_MAC_PLATFORM,
                 overrides: state.preferences.keymapOverrides,
+                keymap: currentKeymap,
+                shortcutsCurrent: () => ref.current.preferences.keymapOverrides === state.preferences.keymapOverrides &&
+                  fileTabsCurrent(ref.current),
                 onAction: handleFileTabAction,
                 onNew: () => openQuickOpen(),
                 onTabSearch: (scope, anchor) => {
@@ -18975,9 +19048,7 @@ export function App() {
               fileContext={workerParent !== null || state.shellMode || settingsActionLocked(state) ? undefined : {
                   shortcut: shortcuts.addFileSelection,
                   ariaShortcut: shortcutAriaMap.addFileSelection,
-                  matches: (event) => resolveKeymapAction(event,
-                    effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM),
-                    IS_MAC_PLATFORM) === 'addFileSelection',
+                  matches: (event) => resolveKeymapAction(event, keymapFor(ref.current)) === 'addFileSelection',
                   comments: {
                     items: fileComments,
                     draft: sourceOwner.session === null,
@@ -19201,6 +19272,7 @@ export function App() {
         <MoveSessionModal
           key={state.moveTarget.sessionId}
           sessionTitle={state.moveTarget.title}
+          proposal={state.moveTarget.proposal}
           workspacePath={moveSessionWorkspacePath}
           running={moveTargetRunning}
           busy={state.moving}
@@ -19232,9 +19304,7 @@ export function App() {
           tabs={openFiles}
           initialScope={state.quickOpenScope}
           recentFiles={recentFiles}
-          matchesReopen={(event) => resolveKeymapAction(event,
-            effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM),
-            IS_MAC_PLATFORM) === 'reopenClosedTab'}
+          matchesReopen={(event) => resolveKeymapAction(event, keymapFor(ref.current)) === 'reopenClosedTab'}
           reopenPath={openFiles.closed[0]}
           onReopen={() => {
             if (openFiles.closed[0]) handleQuickOpenChoose({ path: openFiles.closed[0] }, undefined, 'closed');

@@ -5,6 +5,7 @@ import {
   loadFileTabs, putFileTabs, recentFileMatches, saveFileTabs, type FileTabs,
 } from '../lib/fileTabs';
 import { fileQueryTarget } from '../lib/files';
+import * as keymaps from '../lib/keymap';
 import { handleFileTabKey } from '../components/FileTabsBar';
 import { session } from './fixtures';
 
@@ -101,6 +102,43 @@ describe('Workspace file tabs', () => {
     for (const query of ['C:\\src\\app.ts', 'README.md#Label', '#L5', ':5', 'name:4x', 'a:4294967296']) {
       expect(fileQueryTarget(query)).toEqual({ query });
     }
+  });
+
+  it('reuses the active shortcut map and retires input from a superseded viewer', () => {
+    const onAction = vi.fn();
+    const onNew = vi.fn();
+    const onCloseSessionTab = vi.fn();
+    const overrides = { closeTab: ['Mod+Y'], closeSessionTab: ['Mod+Shift+Y'] };
+    const keymap = keymaps.effectiveKeymap(overrides, true);
+    const build = vi.spyOn(keymaps, 'effectiveKeymap');
+    let current = true;
+    const controls = {
+      isMac: true, tabs: open(empty, 'a'), overrides, keymap, shortcutsCurrent: () => current,
+      onAction, onNew, onCloseSessionTab,
+    };
+    const press = (key: string, init: KeyboardEventInit = {}) => handleFileTabKey(
+      new KeyboardEvent('keydown', { key, metaKey: true, cancelable: true, ...init }), controls,
+    );
+    expect(press('w')).toBe(false);
+    expect(press('y', { isComposing: true })).toBe(false);
+    expect(press('y', { keyCode: 229 })).toBe(false);
+    expect(press('Dead', { code: 'KeyY' })).toBe(false);
+    expect(press('y')).toBe(true);
+    expect(onAction).toHaveBeenCalledExactlyOnceWith({ type: 'close', path: 'a' });
+    expect(press('Y', { shiftKey: true })).toBe(true);
+    expect(onCloseSessionTab).toHaveBeenCalledOnce();
+    current = false;
+    expect(press('y')).toBe(false);
+    expect(press('Y', { shiftKey: true })).toBe(false);
+    expect(press('t')).toBe(false);
+    expect(onAction).toHaveBeenCalledOnce();
+    expect(onCloseSessionTab).toHaveBeenCalledOnce();
+    expect(onNew).not.toHaveBeenCalled();
+    expect(build).not.toHaveBeenCalled();
+    current = true;
+    controls.isMac = false;
+    expect(press('y', { metaKey: false, ctrlKey: true })).toBe(true);
+    expect(build).toHaveBeenCalledExactlyOnceWith(overrides, false);
   });
 
   it('respects Mac and Windows modifiers, rebinds, IME and repeated close', () => {

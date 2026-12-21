@@ -142,12 +142,12 @@ export function sessionWorkspaceDiffersFrom(
 export function sameWorkspaceRunningIdsFor(options: {
   runningSessionIds: readonly string[];
   workspacePath: string;
-  boardSessionIds: readonly string[];
+  boardSessionIds: readonly string[] | ReadonlySet<string>;
   activeSessionId: string | null;
   overviewSessions?: readonly { id: string; workspace_path: string }[];
   hidden?: ReadonlyMap<string, { workspacePath: string }>;
 }): string[] {
-  const boardIds = new Set(options.boardSessionIds);
+  const boardIds = 'has' in options.boardSessionIds ? options.boardSessionIds : new Set(options.boardSessionIds);
   return options.runningSessionIds.filter((id) => {
     if (id === options.activeSessionId || boardIds.has(id)) return true;
     const meta = options.overviewSessions?.find((session) => session.id === id);
