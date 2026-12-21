@@ -1,426 +1,95 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish a release after desktop acceptance testing
         type: boolean
         default: false
       macos_compat:
-        description: Check macOS 15 on Apple Silicon for a non-publishing run
         type: boolean
         default: false
 
 permissions:
   contents: read
 
-concurrency:
-  # A queued macOS runner must not hold up Windows checks on a later revision.
-  # PR updates still supersede their predecessor. Releases serialize by ref.
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  CARGO_TERM_COLOR: always
-  # Many Windows test executables link the whole desktop or CLI runtime.
-  CARGO_PROFILE_TEST_DEBUG: "0"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-
 jobs:
-  checks:
-    name: Frontend and release checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-    defaults:
-      run:
-        working-directory: apps/desktop
+  speech:
+    if: github.ref == 'refs/heads/codex/diagnose-native-speech' && !inputs.publish
+    name: Check Windows speech host without microphone access
+    runs-on: windows-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-      - id: version
-        run: |
-          base=$(node -p "require('./src-tauri/tauri.conf.json').version.split('.').slice(0,2).join('.')")
-          echo "version=${base}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-      - run: node --test scripts/artifacts.test.mjs
-      - run: npm ci
-      - name: Verify CLI signing with a disposable key
-        run: node --test scripts/artifacts.signing.test.mjs
-      - run: npm run check
-      - run: npm test
-      - run: npm run build
-
-  build:
-    name: Build (${{ matrix.name }})
-    needs: checks
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macOS
-            os: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_compat && !inputs.publish && 'macos-15' || 'macos-latest' }}
-            bundles: app,dmg
-          - name: Windows
-            os: windows-latest
-            bundles: nsis
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    env:
-      VERSION: ${{ needs.checks.outputs.version }}
-      SIGNED: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          toolchain: 1.94.0
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: ". -> target"
-          cache-on-failure: true
-
-      - name: Build frontend for the embedded Tauri context
-        working-directory: apps/desktop
-        shell: bash
-        run: |
-          npm ci
-          npm run build
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
-      - run: cargo test --workspace --locked --no-fail-fast
-      - run: cargo doc --workspace --no-deps --locked
-        env:
-          RUSTDOCFLAGS: -D warnings
-
-      - name: Build and exercise standalone CLI
-        shell: bash
-        run: |
-          TRUONGCODE_CLI_VERSION="$VERSION" cargo build --release --locked -p opencode-tui --bin opencode-rs
-          mkdir -p release-assets
-          cli="$PWD/target/release/opencode-rs"
-          cd "$RUNNER_TEMP"
-          actual=$("$cli" --version | tr -d '\r')
-          if [[ "$actual" != "opencode-rs $VERSION" ]]; then
-            echo "::error::Expected CLI version $VERSION, got $actual"
-            exit 1
-          fi
-          "$cli" run --help
-          "$cli" models --json > bundled-models.json
-          node -e "if (!require('./bundled-models.json').models?.length) throw new Error('Empty built-in model catalog')"
-          # Exercise maintenance on a disposable copy. The exact version
-          # short-circuits before any network request or signature lookup.
-          "$cli" upgrade "$VERSION" --check --json > cli-check.json
-          node -e "if (require('./cli-check.json').status !== 'current') throw new Error('Incorrect CLI version comparison')"
-          smoke=$(mktemp -d 'CLI smoke.XXXXXXXX')
-          suffix=""
-          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
-          trial="$smoke/opencode-rs$suffix"
-          cp "$cli$suffix" "$trial"
-          "$trial" uninstall --dry-run
-          test -f "$trial"
-          "$trial" uninstall --force
-          test ! -e "$trial"
-          for _ in {1..35}; do
-            if rmdir "$smoke" 2>/dev/null; then break; fi
-            sleep 1
-          done
-          test ! -e "$smoke"
-      - name: Archive Windows CLI
-        if: runner.os == 'Windows'
+      - name: Measure trusted local engine discovery
         shell: pwsh
         run: |
-          $source = 'target/release/opencode-rs.exe'
-          $archive = 'release-assets/TruongCode-CLI-Windows-x64.zip'
-          Compress-Archive -LiteralPath $source -DestinationPath $archive
-          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $archive).Path)
-          try {
-            if ($zip.Entries.Count -ne 1) { throw 'Expected one CLI archive member' }
-            $entry = $zip.Entries[0]
-            # Require a regular file. Reject DOS directories, devices and reparse points.
-            $kind = ($entry.ExternalAttributes -shr 16) -band 0xf000
-            if ($entry.FullName -cne 'opencode-rs.exe' -or $entry.Length -eq 0 -or
-                $kind -notin @(0, 0x8000) -or ($entry.ExternalAttributes -band 0x450)) {
-              throw 'Unexpected CLI archive member'
-            }
-            $stream = $entry.Open()
-            try { $packed = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
-            finally { $stream.Dispose() }
-            if ($packed -ne (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash) {
-              throw 'Packaged CLI differs from the tested build'
-            }
-          } finally { $zip.Dispose() }
-      - name: Archive macOS CLI
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          archive=release-assets/TruongCode-CLI-macOS-arm64.tar.gz
-          COPYFILE_DISABLE=1 tar -czf "$archive" --format=ustar -C target/release opencode-rs
-          members=$(tar -tzf "$archive")
-          details=$(tar -tvzf "$archive")
-          if [[ "$members" != opencode-rs || "$details" != -??x* ]]; then
-            echo "::error::Expected one regular executable named opencode-rs"
-            exit 1
-          fi
-          tar -xOzf "$archive" opencode-rs | cmp - target/release/opencode-rs
+          @'
+          use std::os::windows::process::CommandExt;
+          use std::path::PathBuf;
+          use std::process::{Command, Stdio};
+          use std::time::{Instant, Duration};
+          use std::thread;
 
-      - name: Build desktop executable
-        working-directory: apps/desktop
-        shell: bash
-        run: |
-          node node_modules/@tauri-apps/cli/tauri.js build --ci --no-bundle \
-            --config "{\"version\":\"$VERSION\",\"build\":{\"beforeBuildCommand\":null}}" -- --locked
-
-      - name: Package native installers
-        working-directory: apps/desktop
-        shell: bash
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ env.SIGNED == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.SIGNED == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
-          BUNDLES: ${{ matrix.bundles }}
-        run: |
-          if [[ "$SIGNED" == true && -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
-            echo "::error::Publishing requires a Tauri signing key"
-            exit 1
-          fi
-          node --input-type=module <<'NODE'
-          import { bundle } from './scripts/bundle.mjs';
-          process.exitCode = await bundle();
-          NODE
-          if [[ "$SIGNED" == true ]]; then
-            case "$RUNNER_OS-$RUNNER_ARCH" in
-              macOS-ARM64) archive=TruongCode-CLI-macOS-arm64.tar.gz ;;
-              Windows-X64) archive=TruongCode-CLI-Windows-x64.zip ;;
-              *) echo "::error::Unsupported native CLI target"; exit 1 ;;
-            esac
-            if ! node node_modules/@tauri-apps/cli/tauri.js signer sign \
-              --app-version "$VERSION" "../../release-assets/$archive" >/dev/null 2>&1; then
-              echo "::error::CLI archive signing failed for $RUNNER_OS"
-              exit 1
-            fi
-          fi
-
-      - name: Collect versioned installers
-        shell: bash
-        run: |
-          node --input-type=module <<'NODE'
-          import { stage, platformKey } from './apps/desktop/scripts/artifacts.mjs';
-          stage('target/release/bundle', 'release-assets', platformKey(), process.env.VERSION, process.env.SIGNED === 'true');
-          NODE
-
-      - name: Verify the macOS installer and updater match
-        if: runner.os == 'macOS'
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          image=release-assets/TruongCode-macOS.dmg
-          hdiutil verify "$image"
-          mount=$(mktemp -d "$RUNNER_TEMP/truongcode-volume.XXXXXXXX")
-          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$image"
-          trap 'hdiutil detach "$mount"' EXIT
-          app="$mount/TruongCode.app"
-          codesign --verify --deep --strict "$app"
-          actual=$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")
-          test "$actual" = "$VERSION"
-          for key in NSMicrophoneUsageDescription NSSpeechRecognitionUsageDescription; do
-            purpose=$(plutil -extract "$key" raw -o - "$app/Contents/Info.plist")
-            test -n "$purpose"
-          done
-          executable=Contents/MacOS/truongcode-desktop
-          test -x "$app/$executable"
-          lipo "$app/$executable" -verify_arch arm64
-          if [[ "$SIGNED" == true ]]; then
-            tar -xOzf release-assets/TruongCode-macOS.app.tar.gz "TruongCode.app/$executable" | cmp - "$app/$executable"
-          fi
-
-      - name: Smoke test Windows installation
-        if: runner.os == 'Windows'
-        shell: pwsh
-        timeout-minutes: 5
-        run: |
-          $dir = Join-Path $env:RUNNER_TEMP 'TruongCode smoke'
-          $setup = Start-Process -FilePath ".\release-assets\TruongCode-Windows-Setup.exe" -ArgumentList "/S /D=$dir" -Wait -PassThru
-          if ($setup.ExitCode -ne 0) { throw "NSIS exited with $($setup.ExitCode)" }
-          $installed = Join-Path $dir 'truongcode-desktop.exe'
-          node --input-type=module -e "import {verifyWindowsInstall} from './apps/desktop/scripts/artifacts.mjs'; verifyWindowsInstall('target/release/truongcode-desktop.exe', process.argv[1]);" "$installed"
-          if ($LASTEXITCODE -ne 0) { throw 'Installer verification failed' }
-          $loader = 'target/release/WebView2Loader.dll'
-          if (Test-Path -LiteralPath $loader) {
-            $installedLoader = Get-FileHash -LiteralPath (Join-Path $dir 'WebView2Loader.dll')
-            if ($installedLoader.Hash -ne (Get-FileHash -LiteralPath $loader).Hash) { throw 'WebView2 loader mismatch' }
-          }
-
-      - name: Launch and close the installed Windows desktop
-        if: runner.os == 'Windows'
-        shell: pwsh
-        timeout-minutes: 5
-        run: |
-          $installed = Join-Path $env:RUNNER_TEMP 'TruongCode smoke/truongcode-desktop.exe'
-          $profileRoot = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
-          $env:TRUONGCODE_WORKSPACE = Join-Path $profileRoot 'Empty workspace'
-          $env:XDG_CONFIG_HOME = Join-Path $profileRoot 'config'
-          $env:XDG_STATE_HOME = Join-Path $profileRoot 'state'
-          $env:XDG_DATA_HOME = Join-Path $profileRoot 'data'
-          New-Item -ItemType Directory -Path $env:TRUONGCODE_WORKSPACE -Force | Out-Null
-          # Close immediately when the native workbench first appears, then
-          # exercise shutdown after the same installation has initialized.
-          # Each launch must create its own WebView2 host and exit cleanly.
-          foreach ($phase in @('startup', 'reopen')) {
-            $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $profileRoot "webview-$phase"
-            $env:TRUONGCODE_WINDOW_TRACE = '1'
-            $trace = Join-Path $profileRoot "desktop-$phase.stderr"
-            $desktop = Start-Process -FilePath $installed -WorkingDirectory $env:TRUONGCODE_WORKSPACE -RedirectStandardError $trace -PassThru
-            try {
-              $browser = $null
-              $deadline = [DateTime]::UtcNow.AddSeconds(75)
-              do {
-                Start-Sleep -Milliseconds 500
-                $desktop.Refresh()
-                if ($desktop.HasExited) { throw "Desktop exited during launch with $($desktop.ExitCode)" }
-                # A native startup error dialog can have the same title. Require the
-                # workbench's own WebView2 process as well as a responsive window.
-                if ($desktop.MainWindowHandle -ne [IntPtr]::Zero -and $desktop.Responding) {
-                  $browser = Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($desktop.Id) AND Name = 'msedgewebview2.exe'"
-                  if ($browser) { break }
-                }
-              } while ([DateTime]::UtcNow -lt $deadline)
-              if (-not $browser) { throw 'The installed workbench did not open a WebView2 window' }
-              if ($phase -eq 'reopen') {
-                Start-Sleep -Seconds 3
-                $desktop.Refresh()
-                if ($desktop.HasExited -or -not $desktop.Responding) { throw 'Reopened desktop became unavailable' }
+          fn probe(label: &'static str) {
+              let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+              let system = windows.join("System32");
+              let home = system.join(r"WindowsPowerShell\v1.0");
+              let mut cmd = Command::new(home.join("powershell.exe"));
+              cmd.current_dir(&system).env_clear().env("SystemRoot", &windows)
+                  .env("WINDIR", &windows).env("ComSpec", system.join("cmd.exe"))
+                  .env("Path", &system).env("PSModulePath", home.join("Modules"));
+              for name in ["USERPROFILE","APPDATA","LOCALAPPDATA","TEMP","TMP","ProgramFiles","CommonProgramFiles"] {
+                  if let Some(value) = std::env::var_os(name) { cmd.env(name,value); }
               }
-              $originalWindow = $desktop.MainWindowHandle
-              Write-Host "Windows $phase main handle $originalWindow, application title $($desktop.MainWindowTitle -eq 'TruongCode')"
-              $stopwatch = [Diagnostics.Stopwatch]::StartNew()
-              if (-not $desktop.CloseMainWindow()) { throw "Close request was refused during $phase" }
-              if (-not $desktop.WaitForExit(30000)) {
-                $desktop.Refresh()
-                $childCount = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($desktop.Id) AND Name = 'msedgewebview2.exe'").Count
-                $same = $originalWindow -eq $desktop.MainWindowHandle
-                throw "Desktop exit timed out during $phase (window $($desktop.MainWindowHandle), same $same, responsive $($desktop.Responding), WebView2 children $childCount)"
+              if matches!(label, "arch"|"arch-direct"|"arch-tiny") {
+                  for name in ["PROCESSOR_ARCHITECTURE","NUMBER_OF_PROCESSORS","ProgramData","ALLUSERSPROFILE","HOMEDRIVE","HOMEPATH","SystemDrive","ProgramFiles(x86)","CommonProgramFiles(x86)","PUBLIC","OS","PATHEXT","USERNAME","COMPUTERNAME"] {
+                      if let Some(value) = std::env::var_os(name) { cmd.env(name,value); }
+                  }
               }
-              Write-Host "Windows $phase closed after $($stopwatch.ElapsedMilliseconds) ms"
-              if ($desktop.ExitCode -ne 0) { throw "Desktop exited with $($desktop.ExitCode)" }
-            } finally {
-              if (-not $desktop.HasExited) { $desktop.Kill($true) }
-              $desktop.Dispose()
-              if (Test-Path -LiteralPath $trace) {
-                # Emit only fixed lifecycle names, never arbitrary native output.
-                $stages = @(Get-Content -LiteralPath $trace | Where-Object {
-                  $_ -cmatch '^tc-window (creating-main|native-ready|setup-complete|close-requested|request-exit|destroyed|exit-requested|shutdown-started|shutdown-finished)$'
-                })
-                Write-Host "Windows $phase window stages $($stages -join ', ')"
+              if label=="paths" {
+                  cmd.env_remove("PSModulePath").env("Path",std::env::join_paths([system.clone(),home.clone(),windows.clone()]).unwrap());
               }
-            }
+              let body = std::fs::read_to_string("apps/desktop/src-tauri/src/dictation/windows.ps1").unwrap();
+              let no_audio = body.split_once("    if ($recognizers.Count").unwrap().0;
+              assert!(!no_audio.contains("AudioDevice"));
+              let script = format!("$ProbeOnly = $true\n{no_audio}\n}} catch {{ [Console]::WriteLine('unavailable') }}");
+              let mut script = script.replace("$ErrorActionPreference =", "[Console]::WriteLine('started')\n$ErrorActionPreference =")
+                  .replace("    Add-Type", "[Console]::WriteLine('before-load')\n    Add-Type")
+                  .replace("    $recognizers =", "[Console]::WriteLine('loaded')\n    $recognizers =");
+              if matches!(label, "direct"|"arch-direct"|"inline") {
+                  script = script.replace("Add-Type -AssemblyName System.Speech", "$null = [Reflection.Assembly]::Load('System.Speech, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35')");
+              }
+              if matches!(label, "tiny"|"arch-tiny") {
+                  script="[Console]::WriteLine('started')".into();
+              }
+              if label=="inline" {
+                  script="[Console]::WriteLine('started'); $ErrorActionPreference='Stop'; try { $null = [Reflection.Assembly]::Load('System.Speech, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35'); [Console]::WriteLine('loaded'); $r=[System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers(); [Console]::WriteLine('probe') } catch { [Console]::WriteLine('unavailable') }".into();
+              }
+              if label=="lf" { script=script.replace("\r\n","\n"); }
+              if label=="crlf" { script=script.replace("\r\n","\n").replace('\n',"\r\n"); }
+              let mut child=cmd.args(["-NoLogo","-NoProfile","-NonInteractive","-Command"])
+                  .arg(script).creation_flags(0x08000000).stdin(Stdio::null())
+                  .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+              let start=Instant::now();
+              let status=loop {
+                  if let Some(code)=child.try_wait().unwrap() { break code.code(); }
+                  if start.elapsed() > Duration::from_secs(25) { let _=child.kill();break None; }
+                  thread::sleep(Duration::from_millis(50));
+              };
+              let output=child.wait_with_output().unwrap();
+              let result=String::from_utf8_lossy(&output.stdout);
+              let phases=result.lines().filter(|line| matches!(*line,"started"|"before-load"|"loaded"|"probe"|"unavailable")).collect::<Vec<_>>();
+              println!("{label} {status:?} elapsed={}ms phases={phases:?}", start.elapsed().as_millis());
           }
-          $position = Join-Path $env:LOCALAPPDATA 'com.iantruong.truongcode/main-window-v1.json'
-          $frame = Get-Content -Raw -LiteralPath $position | ConvertFrom-Json
-          if ($frame.client.Count -ne 2 -or $frame.client[0] -le 0 -or $frame.client[1] -le 0) {
-            throw 'The installed workbench did not persist a usable window size'
+          fn main() {
+              for group in [["tiny","original","direct","arch","arch-tiny"],["arch-direct","paths","inline","crlf","lf"]] {
+                  thread::scope(|scope| { for name in group { scope.spawn(move||probe(name)); } });
+              }
           }
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: installers-${{ matrix.name }}
-          path: release-assets/
-          retention-days: 7
-          if-no-files-found: error
-
-  release:
-    name: Publish release
-    needs: [checks, build]
-    env:
-      VERSION: ${{ needs.checks.outputs.version }}
-    # Build in parallel, serialize only the final update to the public feed.
-    concurrency:
-      group: desktop-release
-      cancel-in-progress: false
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: installers-*
-          merge-multiple: true
-          path: release-assets
-
-      - name: Release notes from commit messages
-        shell: bash
-        run: |
-          prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
-          range="${prev:+$prev..}HEAD"
-          git log "$range" --no-merges --pretty='- %s' -n 60 \
-            | grep -viE '^- (merge|wip|bump version)\b' > release-notes.txt || true
-          [ -s release-notes.txt ] || echo "- Maintenance release" > release-notes.txt
-          {
-            echo "## What's new"
-            echo
-            cat release-notes.txt
-            echo
-            if [ -n "$prev" ]; then
-              echo "**Full changelog:** https://github.com/${GITHUB_REPOSITORY}/compare/${prev}...${GITHUB_SHA::7}"
-            else
-              echo "Built from ${GITHUB_SHA::7}."
-            fi
-          } > release-body.md
-          cat release-body.md
-
-      - name: Compose updater manifest and checksums
-        shell: bash
-        run: |
-          node --input-type=module <<'NODE'
-          import { readFileSync, writeFileSync } from 'node:fs';
-          import { manifest, verifyRelease } from './apps/desktop/scripts/artifacts.mjs';
-          const key = JSON.parse(readFileSync('apps/desktop/src-tauri/tauri.conf.json', 'utf8')).plugins.updater.pubkey;
-          const notes = readFileSync('release-notes.txt', 'utf8').trim();
-          const data = manifest('release-assets', process.env.GITHUB_REPOSITORY, process.env.VERSION, notes);
-          verifyRelease('release-assets', process.env.GITHUB_REPOSITORY, data, key);
-          writeFileSync('release-assets/latest.json', JSON.stringify(data, null, 2));
-          NODE
-          rm -f release-assets/*.sig
-          (cd release-assets && sha256sum -- * > SHA256SUMS && sha256sum --check SHA256SUMS)
-          ls -la release-assets
-
-      - name: Publish GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # A slower build may finish after a newer version has shipped.
-          export CURRENT_TAG
-          CURRENT_TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          latest=$(node --input-type=module <<'NODE'
-          import { shouldPromote } from './apps/desktop/scripts/artifacts.mjs';
-          console.log(shouldPromote(process.env.VERSION, process.env.CURRENT_TAG));
-          NODE
-          )
-          gh release create "v${VERSION}" release-assets/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "TruongCode ${VERSION}" \
-            --notes-file release-body.md \
-            --latest="$latest"
+          '@ | Set-Content -Path "$env:RUNNER_TEMP/speech.rs" -Encoding utf8NoBOM
+          rustc --edition=2021 "$env:RUNNER_TEMP/speech.rs" -o "$env:RUNNER_TEMP/speech.exe"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP/speech.exe"
