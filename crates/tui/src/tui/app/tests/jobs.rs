@@ -1,0 +1,511 @@
+use super::*;
+
+use crate::tui::state::jobs::Menu;
+use opencode_core::background_shells::KillReason;
+
+fn panel(host: &Host) -> &Menu {
+    let Overlay::Jobs(menu) = &host.state.overlay else {
+        panic!("expected the background jobs panel")
+    };
+    menu
+}
+
+fn screen(host: &mut Host) -> String {
+    fork_picker::draw(host, 104, 26)
+}
+
+async fn key(host: &mut Host, code: KeyCode) {
+    host.handle_terminal_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+        .await;
+}
+
+async fn ctrl(host: &mut Host, ch: char) {
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Char(ch),
+        KeyModifiers::CONTROL,
+    )))
+    .await;
+}
+
+async fn settle(host: &mut Host) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.job_review.is_some() {
+            let message = host.bg_rx.recv().await.unwrap();
+            host.handle_background(message).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn register(session: Uuid, workspace: PathBuf) -> Arc<ShellEntry> {
+    let entry = Arc::new(ShellEntry::new(
+        session,
+        workspace,
+        "demo --argument sensitiveFlag",
+        None,
+    ));
+    BackgroundShells::global()
+        .register(Arc::clone(&entry))
+        .unwrap();
+    entry
+}
+
+fn finish(entry: &ShellEntry) {
+    entry.finish(ShellCompletion {
+        status: ShellStatus::Exited,
+        exit_code: Some(0),
+        signal: None,
+        completed_at: opencode_core::now_millis(),
+    });
+    BackgroundShells::global().remove_finished(entry.session_id());
+}
+
+const ALLOW: &str = "auto_resume = false\n[permissions]\nshell=\"allow\"\n";
+
+#[tokio::test]
+async fn jobs_visits_only_this_project_and_chat_and_shows_filtered_output_on_request() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let root = &host.runtime.workspace_root;
+    let entry = register(host.session_id, root.clone());
+    let other = register(Uuid::new_v4(), root.clone());
+    let nested = register(host.session_id, root.join("nested"));
+    let claimed = register(host.session_id, root.clone());
+    assert!(claimed.claim_notice());
+    entry.set_redaction_values(vec!["launch-key".into()]);
+    entry.append_output(
+        "step 1\n安全\nsensitiveFlag\nlaunch-key\ntui-test-key\n\u{1b}[33mxmark\n\u{202e}bidi\n"
+            .as_bytes(),
+    );
+    submit_draft(&mut host, "/jobs").await;
+    settle(&mut host).await;
+    let before = screen(&mut host);
+    assert!(before.contains(entry.id()), "{before}");
+    assert!(!before.contains("step 1"));
+    assert_eq!(panel(&host).rows.len(), 1);
+    assert!(panel(&host).output.is_none());
+    key(&mut host, KeyCode::Enter).await;
+    settle(&mut host).await;
+    let after = screen(&mut host);
+    assert!(
+        after.contains("step 1") && after.contains("安 全"),
+        "{after}"
+    );
+    // Wide characters occupy two cells each on the test terminal.
+    assert!(panel(&host)
+        .output
+        .as_ref()
+        .unwrap()
+        .lines
+        .iter()
+        .any(|line| line == "安全"));
+    assert!(after.contains("[line hidden]"));
+    for hidden in [
+        other.id(),
+        nested.id(),
+        claimed.id(),
+        "demo",
+        "--argument",
+        "sensitiveFlag",
+        "launch-key",
+        "tui-test-key",
+        "xmark",
+        "bidi",
+    ] {
+        assert!(
+            !before.contains(hidden) && !after.contains(hidden),
+            "{hidden}"
+        );
+    }
+    assert!(!format!("{:?}", host.state.overlay).contains("step 1"));
+    assert!(!entry.notice_claimed());
+    key(&mut host, KeyCode::Esc).await;
+    assert!(panel(&host).output.is_none());
+    key(&mut host, KeyCode::Esc).await;
+    assert!(host.state.overlay.is_none());
+    assert!(!screen(&mut host).contains("step 1"));
+    assert!(provider.turn_requests().is_empty());
+    for entry in [entry, other, nested, claimed] {
+        finish(&entry);
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_stop_requires_a_visible_exact_confirmation_and_preserves_model_notice() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let first = register(host.session_id, host.runtime.workspace_root.clone());
+    let second = register(host.session_id, host.runtime.workspace_root.clone());
+    submit_draft(&mut host, "/jobs").await;
+    settle(&mut host).await;
+    assert_eq!(panel(&host).rows.len(), 2);
+    key(&mut host, KeyCode::Down).await;
+    let (selected, untouched) = if panel(&host).row().unwrap().key.id == first.id() {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    for mode in 0..4 {
+        screen(&mut host);
+        ctrl(&mut host, 'd').await;
+        match mode {
+            0 => {}
+            1 => {
+                fork_picker::draw(&mut host, 48, 8);
+            }
+            2 => {
+                screen(&mut host);
+                host.handle_terminal_event(Event::Paste("y".into())).await;
+            }
+            _ => {
+                screen(&mut host);
+                key(&mut host, KeyCode::Esc).await;
+            }
+        }
+        ctrl(&mut host, 'y').await;
+        assert!(selected.kill_reason().is_none() && host.job_review.is_none());
+    }
+    screen(&mut host);
+    ctrl(&mut host, 'd').await;
+    assert!(screen(&mut host).contains(&format!("Stop {}?", selected.id())));
+    ctrl(&mut host, 'y').await;
+    settle(&mut host).await;
+    assert_eq!(selected.kill_reason(), Some(KillReason::Killed));
+    assert!(untouched.kill_reason().is_none());
+    assert!(!selected.notice_claimed());
+    assert!(screen(&mut host).contains("stopping"));
+    ctrl(&mut host, 'd').await;
+    assert!(panel(&host).confirm.is_none());
+    assert!(provider.turn_requests().is_empty());
+    finish(&first);
+    finish(&second);
+    provider.shutdown();
+}
+
+async fn consent(host: &mut Host, target: &str, answer: char) {
+    excerpt::approval(host).await;
+    let request = &host.state.pending_permission.as_ref().unwrap().request;
+    assert_eq!(request.target, target);
+    assert_eq!(request.session_id, host.session_id);
+    assert!(panel(host).owns(request));
+    let narrow = fork_picker::draw(host, 21, 6);
+    assert!(narrow.contains("Enlarge") && !narrow.contains("allow once"));
+    key(host, KeyCode::Char('y')).await;
+    assert!(host
+        .state
+        .pending_permission
+        .as_ref()
+        .unwrap()
+        .answered
+        .is_none());
+    let review = screen(host);
+    assert!(
+        review.contains(target)
+            && review.contains("permission required")
+            && review.contains("allow once")
+            && !review.contains("allow always")
+            && !review.contains("enlarge to review"),
+        "{review}"
+    );
+    key(host, KeyCode::Char('a')).await;
+    assert!(host
+        .state
+        .pending_permission
+        .as_ref()
+        .unwrap()
+        .answered
+        .is_none());
+    // Production drains the bus between frames. The prior answered modal
+    // may still be visible until the engine finishes its request.
+    let id = host.state.pending_permission.as_ref().unwrap().request.id;
+    key(host, KeyCode::Char(answer)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host
+            .state
+            .pending_permission
+            .as_ref()
+            .is_some_and(|modal| modal.request.id == id)
+        {
+            let event = host.events.recv().await.unwrap();
+            host.handle_agent_event(event);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn jobs_separate_list_output_and_stop_permissions_are_once_only_and_fail_closed() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config("auto_resume = false\n[permissions]\nshell=\"ask\"\n");
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    let read = format!("bash_output {}", entry.id());
+    let stop = format!("bash_kill {}", entry.id());
+    entry.append_output(b"ONLY_ON_REQUEST\n");
+    submit_draft(&mut host, "/jobs").await;
+    consent(&mut host, "bash_output list", 'y').await;
+    consent(&mut host, &read, 'y').await;
+    settle(&mut host).await;
+    assert!(screen(&mut host).contains(entry.id()));
+    key(&mut host, KeyCode::Enter).await;
+    consent(&mut host, &read, 'y').await;
+    settle(&mut host).await;
+    assert!(screen(&mut host).contains("ONLY_ON_REQUEST"));
+    ctrl(&mut host, 'd').await;
+    assert!(screen(&mut host).contains(&format!("Stop {}?", entry.id())));
+    ctrl(&mut host, 'y').await;
+    consent(&mut host, &stop, 'n').await;
+    settle(&mut host).await;
+    let after = screen(&mut host);
+    assert!(after.contains("Shell access was denied.") && !after.contains("ONLY_ON_REQUEST"));
+    assert!(entry.kill_reason().is_none() && !entry.notice_claimed());
+    key(&mut host, KeyCode::F(5)).await;
+    consent(&mut host, "bash_output list", 'y').await;
+    consent(&mut host, &read, 'n').await;
+    settle(&mut host).await;
+    assert!(panel(&host).rows.is_empty());
+    assert!(!screen(&mut host).contains(entry.id()));
+    assert!(provider.turn_requests().is_empty());
+    finish(&entry);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_rechecks_chat_workspace_mode_selected_identity_and_claim_after_authorization() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    for stale in 0..6 {
+        let mut host = test_host(&fixture).await;
+        let entry = register(host.session_id, host.runtime.workspace_root.clone());
+        submit_draft(&mut host, "/jobs").await;
+        settle(&mut host).await;
+        assert!(screen(&mut host).contains(entry.id()));
+        ctrl(&mut host, 'd').await;
+        assert!(screen(&mut host).contains(&format!("Stop {}?", entry.id())));
+        ctrl(&mut host, 'y').await;
+        assert!(host.job_review.is_some());
+        let response = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(response, Background::Jobs { allowed: true, .. }));
+        match stale {
+            0 => host.state.session_id = Some(Uuid::new_v4()),
+            1 => host.state.workspace_root.push("another"),
+            2 => host.state.mode = AgentMode::Plan,
+            3 => {
+                let Overlay::Jobs(menu) = &mut host.state.overlay else {
+                    panic!()
+                };
+                menu.rows[0].key.notification = Uuid::new_v4();
+            }
+            4 => {
+                assert!(entry.claim_notice());
+            }
+            _ => {
+                key(&mut host, KeyCode::Esc).await;
+                assert!(host.job_review.is_none());
+            }
+        }
+        host.handle_background(response).await;
+        assert!(entry.kill_reason().is_none());
+        assert!(host.job_review.is_none());
+        if stale != 5 {
+            assert!(screen(&mut host).contains("Job changed."));
+        }
+        finish(&entry);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_palette_keeps_drafts_and_permission_or_secret_interrupts_review() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let session_id = host.session_id;
+    let entry = register(session_id, host.runtime.workspace_root.clone());
+    type_into(&mut host.state, "original draft");
+    key(&mut host, KeyCode::Left).await;
+    let caret = host.state.composer.cursor();
+    for secret in [false, true] {
+        ctrl(&mut host, 'p').await;
+        host.handle_terminal_event(Event::Paste("jobs".into()))
+            .await;
+        key(&mut host, KeyCode::Enter).await;
+        settle(&mut host).await;
+        assert!(screen(&mut host).contains(entry.id()));
+        ctrl(&mut host, 'd').await;
+        assert!(screen(&mut host).contains("Ctrl+Y"));
+        if secret {
+            host.state.present_secret_request(PendingSecretRequest {
+                id: Uuid::new_v4(),
+                session_id,
+                call_id: "env".into(),
+                created_at: 1,
+                name: "TEST_KEY".into(),
+                reason: None,
+                scope: EnvSecretScope::Project,
+            });
+        } else {
+            host.state
+                .present_permission(opencode_core::PermissionRequest {
+                    id: Uuid::new_v4(),
+                    session_id,
+                    action: opencode_core::PermissionAction::Shell,
+                    target: format!("bash_kill {}", entry.id()),
+                    description: None,
+                });
+        }
+        assert!(host.state.overlay.is_none());
+        ctrl(&mut host, 'y').await;
+        assert!(host.job_review.is_none() && entry.kill_reason().is_none());
+        host.state.clear_secret_requests();
+        host.state.pending_permission = None;
+        assert_eq!(host.state.composer.text(), "original draft");
+        assert_eq!(host.state.composer.cursor(), caret);
+    }
+    finish(&entry);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_project_deny_cannot_be_bypassed_by_a_list_grant_or_stale_stop() {
+    use opencode_core::{PermissionAction, PermissionEffect, PermissionRule, PermissionScope};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(ALLOW);
+    let mut host = test_host(&fixture).await;
+    let entry = register(host.session_id, host.runtime.workspace_root.clone());
+    submit_draft(&mut host, "/jobs").await;
+    settle(&mut host).await;
+    screen(&mut host);
+    ctrl(&mut host, 'd').await;
+    screen(&mut host);
+    ctrl(&mut host, 'y').await;
+    let response = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(response, Background::Jobs { allowed: true, .. }));
+    for tool in ["bash_kill", "bash_output"] {
+        host.runtime
+            .permission_engine
+            .add_rule(PermissionRule {
+                action: PermissionAction::Shell,
+                pattern: format!("{tool} {}", entry.id()),
+                effect: PermissionEffect::Deny,
+                scope: PermissionScope::Project,
+            })
+            .unwrap();
+    }
+    host.handle_background(response).await;
+    assert!(entry.kill_reason().is_none());
+    assert!(screen(&mut host).contains("Job changed."));
+    key(&mut host, KeyCode::F(5)).await;
+    settle(&mut host).await;
+    assert!(panel(&host).rows.is_empty());
+    assert!(screen(&mut host).contains("Shell access was denied."));
+    assert!(provider.turn_requests().is_empty());
+    finish(&entry);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn jobs_rejects_arguments_and_read_only_or_busy_reviews_without_sending() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    for mode in [AgentMode::Build, AgentMode::Plan, AgentMode::Explore] {
+        host.state.mode = mode;
+        host.state.busy = mode == AgentMode::Build;
+        host.state.composer.clear();
+        submit_draft(&mut host, "/jobs").await;
+        assert!(!matches!(host.state.overlay, Overlay::Jobs(_)));
+        assert!(host.job_review.is_none());
+        assert_eq!(host.state.composer.text(), "/jobs");
+    }
+    host.state.mode = AgentMode::Build;
+    host.state.busy = false;
+    host.state.composer.clear();
+    host.handle_terminal_event(Event::Paste("/jobs stop all".into()))
+        .await;
+    key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "/jobs stop all");
+    assert!(host.active_job.is_none() && host.job_review.is_none());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobs_defers_completions_until_close_and_honors_an_inline_claim() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config("auto_resume=true\n[permissions]\nshell=\"allow\"\n");
+    for claimed in [true, false] {
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "/jobs").await;
+        settle(&mut host).await;
+        assert!(screen(&mut host).contains("No active or unreported background shells."));
+        let entry = finish_shell(&host, "NORMAL_COMPLETION\n", false);
+        let wake = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(wake,Background::ShellCompleted{session_id} if session_id==host.session_id)
+        );
+        host.handle_background(wake).await;
+        assert_eq!(host.deferred_shell, Some(host.session_id));
+        assert!(host.active_job.is_none() && !host.state.busy);
+        key(&mut host, KeyCode::F(5)).await;
+        settle(&mut host).await;
+        assert_eq!(panel(&host).row().unwrap().status, ShellStatus::Exited);
+        assert!(!entry.notice_claimed());
+        assert!(screen(&mut host).contains(entry.id()));
+        key(&mut host, KeyCode::Enter).await;
+        settle(&mut host).await;
+        assert!(screen(&mut host).contains("NORMAL_COMPLETION"));
+        key(&mut host, KeyCode::Esc).await;
+        assert!(host.active_job.is_none() && !entry.notice_claimed());
+        if claimed {
+            assert!(entry.claim_notice());
+        } else {
+            // Closing a palette review restores any existing slash or file
+            // popup. Ordinary suggestions must not indefinitely block delivery.
+            host.state.composer.set_text("/he");
+        }
+        key(&mut host, KeyCode::Esc).await;
+        if !claimed {
+            assert!(matches!(host.state.overlay, Overlay::Slash { .. }));
+            assert_eq!(host.state.composer.text(), "/he");
+        }
+        assert!(host.deferred_shell.is_none());
+        assert_eq!(host.state.busy, !claimed);
+        if !claimed {
+            let result = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(result, Background::Turn { result: Ok(_), .. }));
+            host.handle_background(result).await;
+            assert!(entry.notice_claimed());
+        }
+        assert!(host.active_job.is_none() && !host.state.busy);
+        BackgroundShells::global().remove_finished(host.session_id);
+    }
+    assert_eq!(provider.turn_requests().len(), 1);
+    provider.shutdown();
+}

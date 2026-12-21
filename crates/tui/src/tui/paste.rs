@@ -115,6 +115,10 @@ impl AppState {
             }
             return;
         }
+        if let super::state::Overlay::Jobs(menu) = &mut self.overlay {
+            menu.disarm();
+            return;
+        }
         if let super::state::Overlay::Media(menu) = &mut self.overlay {
             menu.cancel_remove();
             return;

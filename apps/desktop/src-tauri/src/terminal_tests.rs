@@ -1092,6 +1092,9 @@ async fn terminal_ipc_commands_and_events_work_end_to_end() {
 
     let provider = MockProvider::start(Vec::new()).await;
     let fixture = WorkspaceFixture::new(&provider.base_url);
+    let expected_workspace = opencode_core::normalize_path(
+        &std::fs::canonicalize(fixture.options().workspace_root.unwrap()).unwrap(),
+    );
 
     let app = crate::with_commands(mock_builder())
         .build(mock_context_with_updater_plugin())
@@ -1142,11 +1145,27 @@ async fn terminal_ipc_commands_and_events_work_end_to_end() {
             .build()
             .expect("create mock webview");
 
+    let stale = invoke_ipc(
+        &webview,
+        "terminal_open",
+        json!({"expectedWorkspace": "stale-project","cwd": null,"cols":80,"rows":24}),
+    )
+    .expect_err("refuse a stale workspace before creating the first shell");
+    assert!(stale.to_string().contains("active project changed"));
+    assert!(terminals.list().is_empty());
+    invoke_ipc(
+        &webview,
+        "terminal_open",
+        json!({"cwd": null, "cols":80, "rows":24}),
+    )
+    .expect_err("workspace owner is required");
+    assert!(terminals.list().is_empty());
+
     // `terminal_open` (with explicit null cwd → active workspace root).
     let opened = invoke_ipc(
         &webview,
         "terminal_open",
-        json!({"cwd": null, "cols": 80, "rows": 24}),
+        json!({"expectedWorkspace":expected_workspace,"cwd": null, "cols": 80, "rows": 24}),
     )
     .expect("terminal_open IPC ok");
     let id = opened["id"].as_str().expect("terminal id").to_owned();
@@ -1160,7 +1179,7 @@ async fn terminal_ipc_commands_and_events_work_end_to_end() {
     let outside = invoke_ipc(
         &webview,
         "terminal_open",
-        json!({"cwd": "/", "cols": 80, "rows": 24}),
+        json!({"expectedWorkspace":expected_workspace,"cwd": "/", "cols": 80, "rows": 24}),
     )
     .expect_err("outside cwd must be rejected");
     let outside_message = outside.to_string();
@@ -1230,7 +1249,7 @@ async fn terminal_ipc_commands_and_events_work_end_to_end() {
     invoke_ipc(
         &webview,
         "terminal_open",
-        json!({"cwd": null, "cols": 80, "rows": 24}),
+        json!({"expectedWorkspace":expected_workspace,"cwd": null, "cols": 80, "rows": 24}),
     )
     .expect("second terminal_open IPC ok");
     let closed_all =
@@ -1261,6 +1280,9 @@ async fn terminal_shell_ipc_lists_selects_and_validates_curated_shells() {
 
     let provider = MockProvider::start(Vec::new()).await;
     let fixture = WorkspaceFixture::new(&provider.base_url);
+    let expected_workspace = opencode_core::normalize_path(
+        &std::fs::canonicalize(fixture.options().workspace_root.unwrap()).unwrap(),
+    );
 
     let app = crate::with_commands(mock_builder())
         .build(mock_context_with_updater_plugin())
@@ -1339,7 +1361,7 @@ async fn terminal_shell_ipc_lists_selects_and_validates_curated_shells() {
     let invalid = invoke_ipc(
         &webview,
         "terminal_open",
-        json!({"cwd": null, "cols": 80, "rows": 24, "shell": "sh -c evil"}),
+        json!({"expectedWorkspace":expected_workspace,"cwd": null, "cols": 80, "rows": 24, "shell": "sh -c evil"}),
     )
     .expect_err("shell command strings must be rejected");
     let invalid_message = invalid.to_string();
@@ -1355,7 +1377,7 @@ async fn terminal_shell_ipc_lists_selects_and_validates_curated_shells() {
     let legacy = invoke_ipc(
         &webview,
         "terminal_open",
-        json!({"cwd": null, "cols": 80, "rows": 24}),
+        json!({"expectedWorkspace":expected_workspace,"cwd": null, "cols": 80, "rows": 24}),
     )
     .expect("legacy terminal_open without shell");
     assert_eq!(legacy["shell"], "sh");
@@ -1368,7 +1390,7 @@ async fn terminal_shell_ipc_lists_selects_and_validates_curated_shells() {
     let chosen = invoke_ipc(
         &webview,
         "terminal_open",
-        json!({"cwd": null, "cols": 100, "rows": 34, "shell": "sh"}),
+        json!({"expectedWorkspace":expected_workspace,"cwd": null, "cols": 100, "rows": 34, "shell": "sh"}),
     )
     .expect("terminal_open with sh");
     assert_eq!(chosen["shell"], "sh");
@@ -1422,7 +1444,7 @@ async fn terminal_shell_ipc_lists_selects_and_validates_curated_shells() {
         let bash = invoke_ipc(
             &webview,
             "terminal_open",
-            json!({"cwd": null, "cols": 100, "rows": 34, "shell": "bash"}),
+            json!({"expectedWorkspace":expected_workspace,"cwd": null, "cols": 100, "rows": 34, "shell": "bash"}),
         )
         .expect("terminal_open with bash");
         assert_eq!(bash["shell"], "bash");
@@ -1478,4 +1500,20 @@ async fn terminal_shell_ipc_lists_selects_and_validates_curated_shells() {
 
     runtime.shutdown().await;
     provider.shutdown().await;
+}
+
+#[test]
+fn terminal_requires_the_exact_active_workspace_even_for_a_nested_checkout() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let child = root.join("child");
+    std::fs::create_dir(&child).unwrap();
+    let key = opencode_core::normalize_path(&root);
+    let child_key = opencode_core::normalize_path(&child);
+    assert!(crate::terminal::checked_terminal_cwd(&root, &child_key, Some("child")).is_err());
+    assert!(crate::terminal::checked_terminal_cwd(&root, "", None).is_err());
+    assert_eq!(
+        crate::terminal::checked_terminal_cwd(&root, &key, Some("child")).unwrap(),
+        child.canonicalize().unwrap()
+    );
 }

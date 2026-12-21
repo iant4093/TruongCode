@@ -3749,10 +3749,11 @@ export function listTerminalShells(): Promise<TerminalShellInfo[]> {
 export function openTerminal(
   cols: number,
   rows: number,
-  cwd: string | null = null,
-  shell: string | null = null,
+  cwd: string | null,
+  shell: string | null,
+  expectedWorkspace: string,
 ): Promise<TerminalInfo> {
-  return invoke<TerminalInfo>('terminal_open', { cwd, cols, rows, shell });
+  return invoke<TerminalInfo>('terminal_open', { cwd, cols, rows, shell, expectedWorkspace });
 }
 
 /** Send raw input (keystrokes, paste data) to a terminal's PTY. */
@@ -3775,9 +3776,12 @@ export function closeTerminal(id: string): Promise<boolean> {
   return invoke<boolean>('terminal_close', { id });
 }
 
-/** Close every live terminal (workspace switch / teardown). */
-export function closeAllTerminals(): Promise<number> {
-  return invoke<number>('terminal_close_all');
+/** Close exactly the old panel's terminals on a workspace switch. A delayed
+ * global close could otherwise kill a shell just opened in the new project. */
+export async function closeAllTerminals(ids?: readonly string[]): Promise<number> {
+  if (!ids) return invoke<number>('terminal_close_all');
+  const closed = await Promise.all(ids.map((id) => closeTerminal(id).catch(() => false)));
+  return closed.filter(Boolean).length;
 }
 
 /** Subscribe to `tc://terminal-output`; resolves to the unlisten function. */

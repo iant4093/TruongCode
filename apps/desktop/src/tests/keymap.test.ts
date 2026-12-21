@@ -183,6 +183,7 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   modelPreset8: ['⌥8'],
   modelPreset9: ['⌥9'],
   toggleTerminal: ['⌘J', '⌃`'],
+  newTerminal: ['⌃⌥T'],
 };
 
 const OTHER_KEYS: Record<KeymapActionId, string[]> = {
@@ -248,6 +249,7 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   modelPreset8: ['Alt+8'],
   modelPreset9: ['Alt+9'],
   toggleTerminal: ['Ctrl+J', 'Ctrl+`'],
+  newTerminal: ['Ctrl+Alt+T'],
 };
 
 describe('action registry', () => {
@@ -283,6 +285,7 @@ describe('action registry', () => {
       'toggleFiles',
       'toggleReview',
       'toggleTerminal',
+      'newTerminal',
       'terminalLeader',
       'toggleSidebar',
       'nextTab',
@@ -316,7 +319,7 @@ describe('action registry', () => {
     // T278: Back, Forward, MCP servers and Providers.
     // T285: nine independently rebindable model presets.
     // T516 adds two worker navigation shortcuts.
-    expect(ACTION_IDS).toHaveLength(62);
+    expect(ACTION_IDS).toHaveLength(63);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -1460,7 +1463,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 62, fixed: 10 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 63, fixed: 10 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1475,7 +1478,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 62, fixed: 11 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 63, fixed: 11 });
     expect(other.flatMap((group) => group.rows).find((row) =>
       row.kind === 'fixed' && row.id === 'searchClosedTabs')?.keys).toEqual(['Ctrl+H']);
     for (const group of other) {
@@ -1899,4 +1902,20 @@ describe('Quick switcher shortcuts', () => {
       expect(sanitizeKeymapOverrides(migrated, mac)).toEqual(migrated);
     }
   });
+});
+
+it('creates terminal tabs via the physical Ctrl+Alt chord and protects terminal-native keys', () => {
+  for (const mac of [true, false]) {
+    const initial = effectiveKeymap({}, mac);
+    const ctrlAltT = eventFor('Ctrl+Alt+T', mac);
+    expect(resolveKeymapAction(ctrlAltT, initial, mac)).toBe('newTerminal');
+    expect(resolveKeymapAction(eventFor('Mod+J', mac), initial, mac)).toBe('toggleTerminal');
+    const rebound = effectiveKeymap({ newTerminal: ['F8'] }, mac);
+    expect(resolveKeymapAction(ctrlAltT, rebound, mac)).toBeNull();
+    expect(resolveKeymapAction(eventFor('F8', mac), rebound, mac)).toBe('newTerminal');
+    expect(effectiveKeymap({ newTerminal: [] }, mac).bindings.newTerminal).toEqual([]);
+    for (const key of ['Ctrl+C', 'Ctrl+D', 'Ctrl+V', 'Ctrl+F', 'Ctrl+Shift+C', 'Ctrl+Shift+V']) {
+      expect(validateChordForBinding(key, mac, 'newTerminal')).not.toBeNull();
+    }
+  }
 });

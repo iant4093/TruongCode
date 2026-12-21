@@ -69,6 +69,7 @@ export type PaletteCommandId =
   | 'review'
   | 'browser'
   | 'toggle-terminal'
+  | 'new-terminal'
   | 'compact'
   | 'open-model'
   | 'cycle-variant'
@@ -459,6 +460,13 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       description: 'Show or hide the integrated terminal',
       keywords: ['terminal', 'shell', 'pty', 'console', 'bash', 'zsh', 'panel', 'bottom', '⌘j', 'ctrl+j'],
       shortcut: hints.terminal,
+    },
+    {
+      id: 'new-terminal',
+      label: 'New terminal',
+      description: 'Open a fresh shell in this workspace',
+      keywords: ['shell', 'pty', 'console', 'bash', 'zsh', 'powershell', 'terminal tab'],
+      shortcut: hints.newTerminal,
     },
     {
       id: 'compact',

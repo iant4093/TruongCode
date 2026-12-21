@@ -198,6 +198,8 @@ pub enum Effect {
     },
     /// Revalidate the displayed session and pending prompts before editing.
     Queue(super::queue::QueueRequest),
+    /// Authorize one current background-shell review or stop request.
+    Jobs(Uuid),
     /// Browse already visible attachments or confirm removal of a staged file.
     Media {
         session: Uuid,
@@ -611,6 +613,8 @@ pub fn format_tokens(tokens: u64) -> String {
 }
 
 mod edit;
+#[path = "jobs.rs"]
+pub(super) mod jobs;
 mod marks;
 mod recall;
 
@@ -1059,6 +1063,8 @@ pub enum Overlay {
     Fast(Box<FastReview>),
     /// Local, paused prompt queue. Never holds the queued prompts themselves.
     Queue(super::queue::QueueMenu),
+    /// Local background shells for the displayed primary chat.
+    Jobs(Box<jobs::Menu>),
     /// Visible attachments only, with a local first-frame thumbnail.
     Media(super::media::MediaViewer),
     /// Search current-session diagnostics without changing the draft.
@@ -1194,6 +1200,7 @@ impl Overlay {
                 | Overlay::Tabs { .. }
                 | Overlay::Queue(_)
                 | Overlay::Media(_)
+                | Overlay::Jobs(_)
                 | Overlay::Diagnostics(_)
                 | Overlay::Stats(_)
                 | Overlay::Lineage(_)
@@ -3302,6 +3309,7 @@ impl AppState {
         if matches!(
             self.overlay,
             Overlay::Diagnostics(_)
+                | Overlay::Jobs(_)
                 | Overlay::Settings(_)
                 | Overlay::Export(_)
                 | Overlay::Fork(_)
@@ -3324,7 +3332,9 @@ impl AppState {
     /// session filter; `PermissionResolved` clears it through the normal
     /// reducer because that event carries no session id.
     pub fn present_permission(&mut self, request: PermissionRequest) {
-        self.interrupt_review();
+        if !matches!(&self.overlay, Overlay::Jobs(menu) if menu.owns(&request)) {
+            self.interrupt_review();
+        }
         if self.pending_permission.is_none() {
             self.pending_permission = Some(PermissionModal {
                 request,
@@ -3543,6 +3553,7 @@ impl AppState {
                 menu.selected = wrap_index(menu.selected, menu.matches.len(), delta);
                 menu.reset_selection();
             }
+            Overlay::Jobs(menu) => menu.step(delta > 0, false),
             Overlay::Media(menu) => {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
@@ -3682,6 +3693,7 @@ impl AppState {
             | Overlay::Workspaces(_)
             | Overlay::Queue(_)
             | Overlay::Media(_)
+            | Overlay::Jobs(_)
             | Overlay::Diagnostics(_)
             | Overlay::Stats(_)
             | Overlay::Lineage(_)
@@ -3837,6 +3849,7 @@ impl AppState {
                         | BuiltinCommand::Fast
                         | BuiltinCommand::Tabs
                         | BuiltinCommand::Queue
+                        | BuiltinCommand::Jobs
                         | BuiltinCommand::Media
                         | BuiltinCommand::Diagnostics
                         | BuiltinCommand::Stats
@@ -3897,6 +3910,7 @@ impl AppState {
                         self.queue_request(super::queue::QueueAction::Inspect { slash: true })
                     }
                     BuiltinCommand::Media => self.request_media(true),
+                    BuiltinCommand::Jobs => self.request_jobs(true),
                     BuiltinCommand::Export => self.request_export(true),
                     BuiltinCommand::Diagnostics => {
                         self.open_diagnostics("", true);

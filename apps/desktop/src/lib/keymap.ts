@@ -108,6 +108,7 @@ export type KeymapActionId =
   | 'reverseCycleAgent'
   | PresetAction
   | 'toggleTerminal'
+  | 'newTerminal'
   | 'terminalLeader'
   | 'togglePromptMode'
   | 'focusComposer';
@@ -536,6 +537,13 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     description: 'Show or hide the integrated terminal',
     // OpenCode terminal plugin `terminal.toggle`: ctrl+` (kept alongside ⌘J).
     defaults: { mac: ['Mod+J', 'Ctrl+`'], other: ['Mod+J', 'Ctrl+`'] },
+  },
+  {
+    id: 'newTerminal',
+    group: 'terminal',
+    label: 'New terminal',
+    description: 'Open another terminal tab in this workspace',
+    defaults: { mac: ['Ctrl+Alt+T'], other: ['Ctrl+Alt+T'] },
   },
   {
     id: 'terminalLeader',
@@ -1239,6 +1247,13 @@ export function validateChordForBinding(raw: string, isMac: boolean, actionId?: 
     } else if (!/^[a-z0-9]$/.test(key) || alt || (isMac && ctrl) ||
                'acvxyz'.includes(key) || (!isMac && shift && key === 'u')) {
       return EDITING_RESERVED;
+    }
+  }
+  if (actionId === 'newTerminal') {
+    const { key, ctrl, meta, alt, shift } = physical;
+    if (!alt && ((ctrl && !meta && (!shift || 'cv'.includes(key))) ||
+        (isMac && meta && !ctrl && !shift && 'cvf'.includes(key)))) {
+      return 'Choose a shortcut that leaves shell input, clipboard and search available.';
     }
   }
   if (actionId === 'terminalLeader') {

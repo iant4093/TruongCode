@@ -1,0 +1,285 @@
+//! Session-scoped shell review. This state contains only opaque identities,
+//! timings and an explicitly requested, filtered snapshot. It never holds
+//! command arguments, environment values, process handles or paths to logs.
+use super::{AppState, Effect, NoticeKind, Overlay};
+use crate::tui::completions::{BuiltinCommand, SlashCommandKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use opencode_core::{background_shells::ShellStatus, PermissionAction, PermissionRequest};
+use std::{fmt, sync::Arc};
+use uuid::Uuid;
+
+pub(in crate::tui) const STALE: &str = "Job changed. Press F5 to refresh before trying again.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct Key {
+    pub(in crate::tui) id: String,
+    pub(in crate::tui) notification: Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct Row {
+    pub(in crate::tui) key: Key,
+    pub(in crate::tui) status: ShellStatus,
+    pub(in crate::tui) stopping: bool,
+    pub(in crate::tui) elapsed_ms: i64,
+}
+
+impl Row {
+    pub(in crate::tui) fn can_stop(&self) -> bool {
+        self.status.is_running() && !self.stopping
+    }
+    pub(in crate::tui) fn label(&self) -> &'static str {
+        if self.stopping && self.status.is_running() {
+            "stopping"
+        } else {
+            self.status.as_str()
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum Action {
+    List,
+    Output(Key),
+    Stop(Key),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::tui) struct Pending {
+    pub(in crate::tui) id: Uuid,
+    pub(in crate::tui) action: Action,
+    pub(in crate::tui) checks: Vec<(Uuid, String)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::tui) struct Tail {
+    pub(in crate::tui) lines: Arc<[String]>,
+    pub(in crate::tui) clipped: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Menu {
+    pub(in crate::tui) session: Uuid,
+    pub(in crate::tui) rows: Vec<Row>,
+    pub(in crate::tui) selected: usize,
+    pub(in crate::tui) pending: Option<Pending>,
+    pub(in crate::tui) confirm: Option<Key>,
+    pub(in crate::tui) output: Option<Tail>,
+    pub(in crate::tui) visible: bool,
+    pub(in crate::tui) notice: Option<&'static str>,
+    pub(in crate::tui) offset: usize,
+    pub(in crate::tui) page: usize,
+    pub(in crate::tui) limit: usize,
+}
+
+impl fmt::Debug for Menu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Jobs")
+            .field("rows", &self.rows.len())
+            .field("selected", &self.selected)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Menu {
+    fn new(session: Uuid) -> Self {
+        Self {
+            session,
+            rows: Vec::new(),
+            selected: 0,
+            pending: None,
+            confirm: None,
+            output: None,
+            visible: false,
+            notice: None,
+            offset: 0,
+            page: 1,
+            limit: 0,
+        }
+    }
+
+    pub(in crate::tui) fn owns(&self, request: &PermissionRequest) -> bool {
+        request.session_id == self.session
+            && request.action == PermissionAction::Shell
+            && self.pending.as_ref().is_some_and(|op| {
+                op.checks
+                    .iter()
+                    .any(|(id, target)| *id == request.id && *target == request.target)
+            })
+    }
+
+    pub(in crate::tui) fn row(&self) -> Option<&Row> {
+        self.rows.get(self.selected)
+    }
+
+    pub(in crate::tui) fn disarm(&mut self) {
+        self.confirm = None;
+        self.visible = false;
+    }
+
+    fn begin(&mut self, action: Action) -> Vec<Effect> {
+        self.disarm();
+        self.notice = None;
+        self.output = None;
+        self.offset = 0;
+        let id = Uuid::new_v4();
+        self.pending = Some(Pending {
+            id,
+            action,
+            checks: Vec::new(),
+        });
+        vec![Effect::Jobs(id)]
+    }
+
+    pub(in crate::tui) fn step(&mut self, down: bool, page: bool) {
+        self.disarm();
+        if self.pending.is_some() {
+            return;
+        }
+        let delta = if page { self.page.max(1) } else { 1 };
+        let (index, max) = if self.output.is_some() {
+            (&mut self.offset, self.limit)
+        } else {
+            (&mut self.selected, self.rows.len().saturating_sub(1))
+        };
+        *index = if down {
+            index.saturating_add(delta).min(max)
+        } else {
+            index.saturating_sub(delta)
+        };
+    }
+}
+
+impl AppState {
+    pub(in crate::tui) fn typed_jobs(&mut self) -> Option<Vec<Effect>> {
+        let draft = self.composer.text();
+        if !draft
+            .split_whitespace()
+            .next()?
+            .eq_ignore_ascii_case("/jobs")
+            || !self
+                .commands
+                .iter()
+                .any(|row| row.kind == SlashCommandKind::Builtin(BuiltinCommand::Jobs))
+        {
+            return None;
+        }
+        if !draft.trim().eq_ignore_ascii_case("/jobs") {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Use /jobs without arguments. Your draft was kept.",
+            );
+            return Some(Vec::new());
+        }
+        Some(self.request_jobs(true))
+    }
+
+    pub(in crate::tui) fn request_jobs(&mut self, slash: bool) -> Vec<Effect> {
+        let Some(session) = self.session_id else {
+            return Vec::new();
+        };
+        self.suppress_repeat = true;
+        if !self.tab_idle()
+            || self.worker_parent.is_some()
+            || self.mode.is_read_only()
+            || self.overlay.is_modal()
+        {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Review background jobs while the primary chat is idle in Build mode.",
+            );
+            return Vec::new();
+        }
+        if slash {
+            if self.composer.has_recall_draft()
+                || self.composer.cursor() != self.composer.chars().len()
+                || self.composer.selection().is_some()
+                || self.composer.chars().iter().any(|ch| ch.is_control())
+            {
+                self.push_notice(
+                    NoticeKind::Warning,
+                    "Use Ctrl+P to review jobs without changing this draft.",
+                );
+                return Vec::new();
+            }
+            self.composer.clear();
+        }
+        let mut menu = Box::new(Menu::new(session));
+        let effects = menu.begin(Action::List);
+        self.overlay = Overlay::Jobs(menu);
+        effects
+    }
+
+    pub(in crate::tui) fn handle_jobs_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Overlay::Jobs(menu) = &mut self.overlay else {
+            return Vec::new();
+        };
+        let plain = key.modifiers.is_empty();
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let press = key.kind == KeyEventKind::Press;
+        let close = plain && key.code == KeyCode::Esc;
+        let cancel = ctrl && matches!(key.code, KeyCode::Char('c' | 'C'));
+        if let Some(target) = menu.confirm.clone() {
+            if press
+                && ctrl
+                && matches!(key.code, KeyCode::Char('y' | 'Y'))
+                && menu.visible
+                && menu.row().is_some_and(|r| r.key == target && r.can_stop())
+            {
+                self.suppress_repeat = true;
+                return menu.begin(Action::Stop(target));
+            }
+            menu.disarm();
+            self.suppress_repeat = true;
+            return Vec::new();
+        }
+        if press && (close || cancel) {
+            if close && menu.output.take().is_some() {
+                menu.offset = 0;
+                menu.visible = false;
+            } else {
+                self.close_overlay();
+                self.refresh_completion_overlay();
+            }
+            self.suppress_repeat = true;
+            return Vec::new();
+        }
+        if menu.pending.is_some() {
+            return Vec::new();
+        }
+        if plain
+            && matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+            )
+        {
+            menu.step(
+                matches!(key.code, KeyCode::Down | KeyCode::PageDown),
+                matches!(key.code, KeyCode::PageUp | KeyCode::PageDown),
+            );
+            return Vec::new();
+        }
+        if !press || !menu.visible {
+            return Vec::new();
+        }
+        if plain && key.code == KeyCode::F(5) && menu.output.is_none() {
+            self.suppress_repeat = true;
+            return menu.begin(Action::List);
+        }
+        let Some(row) = menu.row() else {
+            return Vec::new();
+        };
+        if plain
+            && (key.code == KeyCode::Enter && menu.output.is_none() || key.code == KeyCode::F(5))
+        {
+            self.suppress_repeat = true;
+            return menu.begin(Action::Output(row.key.clone()));
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('d' | 'D')) && row.can_stop() {
+            menu.confirm = Some(row.key.clone());
+            menu.visible = false;
+            self.suppress_repeat = true;
+        }
+        Vec::new()
+    }
+}

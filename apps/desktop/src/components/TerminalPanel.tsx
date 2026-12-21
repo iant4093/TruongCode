@@ -54,6 +54,8 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useImperativeHandle,
+  type Ref,
   useRef,
   useState,
   type CSSProperties,
@@ -181,11 +183,15 @@ export interface TerminalPanelProps {
   /** Platform shortcut hint for tooltips (`⌘J` / `Ctrl+J`), '' when unbound. */
   shortcut: string;
   /**
-   * T39 effective canonical chords for the editable terminal-toggle action.
+   * Canonical chords for toggling the terminal and creating a terminal.
    * xterm must let these reach App's global keydown handler instead of typing
    * them into the shell; defaults to the historical Mod+J when omitted.
    */
   toggleChords?: readonly string[];
+  /** Only mounted panels with existing tabs handle extra tab requests. */
+  newTabRef?: Ref<(workspace: string) => void>;
+  newTabShortcut?: string;
+  newTabAria?: string;
   /** Only provided for a configured, available workbench shortcut. */
   leader?: TerminalLeaderConfig;
   /** Hide the panel without closing its shells (X / Hide button). */
@@ -224,6 +230,8 @@ interface TerminalRuntime {
   container: HTMLDivElement;
   /** Input typed before `terminal_open` resolved, flushed once the id exists. */
   pendingInput: string[];
+  nativePasteFallback: boolean;
+  launch: number;
 }
 
 interface TerminalMenuState {
@@ -329,6 +337,9 @@ function TerminalPanelImpl({
   workspacePath,
   shortcut,
   toggleChords = DEFAULT_TOGGLE_CHORDS,
+  newTabRef,
+  newTabShortcut,
+  newTabAria,
   leader,
   onClosePanel,
   onConnected,
@@ -409,9 +420,8 @@ function TerminalPanelImpl({
   const toggleChordsRef = useRef<readonly string[]>(toggleChords);
   toggleChordsRef.current = toggleChords;
   const mountedRef = useRef(true);
-  const startingRef = useRef<Set<number>>(new Set());
+  const startingRef = useRef(new WeakSet<TerminalRuntime>());
   const suppressCreateRef = useRef(false);
-  const nativePasteFallbackRef = useRef(false);
   const menuValueRef = useRef<TerminalMenuState | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestHeightRef = useRef(height);
@@ -621,16 +631,20 @@ function TerminalPanelImpl({
     async (key: number) => {
       const runtime = runtimesRef.current.get(key);
       if (!runtime) return;
+      const launch = runtime.launch;
+      const current = () => runtimesRef.current.get(key) === runtime && runtime.launch === launch &&
+        openRef.current && visibleRef.current && activeKeyRef.current === key;
       focusRuntime(key);
       try {
         const text = await readClipboardText();
         if (text === null) throw new Error('Clipboard read is unavailable');
-        if (text.length > 0 && runtimesRef.current.has(key)) runtime.term.paste(text);
+        if (text.length > 0 && current()) runtime.term.paste(text);
       } catch {
+        if (!current()) return;
         // Async clipboard read was denied/unavailable. The next paste chord is
         // passed through to the WebView's native paste event (xterm handles
         // `paste`), which is the fallback in a restricted WKWebView.
-        nativePasteFallbackRef.current = true;
+        runtime.nativePasteFallback = true;
         setNotice(
           `Clipboard access is blocked here — press ${pasteShortcutLabel(isMacPlatform())} again to paste.`,
         );
@@ -665,6 +679,8 @@ function TerminalPanelImpl({
         searchResults: { dispose: () => undefined },
         container,
         pendingInput: [],
+        launch: 0,
+        nativePasteFallback: false,
       };
       runtime.searchResults = search.onDidChangeResults((event) => {
         // Only the active tab's count is displayed; a background tab re-runs
@@ -675,9 +691,10 @@ function TerminalPanelImpl({
       runtimesRef.current.set(key, runtime);
 
       term.onData((data) => {
-        handleTerminalData(key, data);
+        if (runtimesRef.current.get(key) === runtime) handleTerminalData(key, data);
       });
       term.onResize(({ cols, rows }) => {
+        if (runtimesRef.current.get(key) !== runtime) return;
         const tab = tabsRef.current.find((candidate) => candidate.key === key);
         if (tab?.id && tab.status === 'running') {
           void resizeTerminal(tab.id, cols, rows).catch(() => undefined);
@@ -685,7 +702,10 @@ function TerminalPanelImpl({
       });
       term.attachCustomKeyEventHandler((event) => {
         if (event.type !== 'keydown') return true;
-        // The effective panel toggle (T39 editable; default Mod+J) must reach
+        if (runtimesRef.current.get(key) !== runtime) return false;
+        if (event.getModifierState?.('AltGraph') || event.isComposing || event.keyCode === 229 ||
+            /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return true;
+        // The effective panel chords (toggle and new terminal) must reach
         // the app-level keydown handler and must not be typed into the shell.
         const mac = isMacPlatform();
         if (eventMatchesChords(event, toggleChordsRef.current, mac)) return false;
@@ -708,8 +728,8 @@ function TerminalPanelImpl({
           return false;
         }
         if (isTerminalPasteShortcut(event, mac)) {
-          if (nativePasteFallbackRef.current) {
-            nativePasteFallbackRef.current = false;
+          if (runtime.nativePasteFallback) {
+            runtime.nativePasteFallback = false;
             return true; // let the native paste event reach xterm
           }
           event.preventDefault();
@@ -726,10 +746,14 @@ function TerminalPanelImpl({
 
   const startTab = useCallback(
     async (key: number) => {
-      if (startingRef.current.has(key)) return;
       const runtime = runtimesRef.current.get(key);
-      if (!runtime) return;
-      startingRef.current.add(key);
+      if (!runtime || startingRef.current.has(runtime)) return;
+      const workspace = workspaceRef.current;
+      const ownsLaunch = () => mountedRef.current && workspaceRef.current === workspace &&
+        runtimesRef.current.get(key) === runtime;
+      startingRef.current.add(runtime);
+      runtime.launch += 1;
+      runtime.nativePasteFallback = false;
       try {
         fitRuntime(key);
         const cols = Math.max(2, Math.min(500, runtime.term.cols || 80));
@@ -750,16 +774,16 @@ function TerminalPanelImpl({
         );
         let info: TerminalInfo;
         try {
-          info = await openTerminal(cols, rows, null, effectiveShellRef.current);
+          info = await openTerminal(cols, rows, null, effectiveShellRef.current, workspace);
         } catch (reason) {
-          if (mountedRef.current && runtimesRef.current.has(key)) {
+          if (ownsLaunch()) {
             updateTabs((current) =>
               applyTerminalFailure(current, key, terminalErrorMessage(reason)),
             );
           }
           return;
         }
-        if (!mountedRef.current || !runtimesRef.current.has(key)) {
+        if (!ownsLaunch()) {
           // Tab closed while the shell was starting: never leave an orphan.
           void closeTerminal(info.id).catch(() => undefined);
           return;
@@ -773,6 +797,7 @@ function TerminalPanelImpl({
         }
         if (activeKeyRef.current === key && openRef.current && visibleRef.current) {
           requestAnimationFrame(() => {
+            if (!ownsLaunch() || activeKeyRef.current !== key || !openRef.current || !visibleRef.current) return;
             fitRuntime(key);
             // T103: a shell starting/restarting while the search bar is open
             // must not steal focus away from the query field.
@@ -781,7 +806,7 @@ function TerminalPanelImpl({
           });
         }
       } finally {
-        startingRef.current.delete(key);
+        startingRef.current.delete(runtime);
       }
     },
     [fitRuntime, focusRuntime, updateTabs],
@@ -1132,6 +1157,12 @@ function TerminalPanelImpl({
     if (!connecting && open && visible) onConnected?.();
   }, [connecting, open, visible, onConnected]);
 
+  useImperativeHandle(newTabRef, () => (workspace: string) => {
+    if (connecting || workspace !== workspacePath || workspaceRef.current !== workspace ||
+        tabsRef.current.length === 0 || suppressCreateRef.current) return;
+    createTab();
+  }, [workspacePath, connecting, createTab]);
+
   // Mount xterm.js instances for new tabs and start their PTYs.
   useEffect(() => {
     if (!visible) return;
@@ -1191,16 +1222,16 @@ function TerminalPanelImpl({
     }
     runtimesRef.current.clear();
     containersRef.current.clear();
-    startingRef.current.clear();
     // T103: a workspace switch starts fresh terminals — drop the search UI
     // state (query, toggles, highlights) along with them.
     setSearchState(DEFAULT_SEARCH_UI_STATE);
     setSearchResult(EMPTY_TERMINAL_SEARCH_RESULT);
     setSearchError(null);
+    const oldIds = tabsRef.current.flatMap((tab) => tab.id === null ? [] : [tab.id]);
     updateTabs(() => []);
     setActiveKey(null);
     setMenu(null);
-    void closeAllTerminals().catch(() => undefined);
+    void closeAllTerminals(oldIds).catch(() => undefined);
   }, [workspacePath, disposeRuntime, setActiveKey, setMenu, updateTabs]);
 
   // Fit + focus when the panel opens, becomes visible, or switches tabs.
@@ -1483,9 +1514,9 @@ function TerminalPanelImpl({
       }
       runtimesRef.current.clear();
       containersRef.current.clear();
-      const hadTerminals = tabsRef.current.length > 0;
+      const oldIds = tabsRef.current.flatMap((tab) => tab.id === null ? [] : [tab.id]);
       tabsRef.current = [];
-      if (hadTerminals) void closeAllTerminals().catch(() => undefined);
+      if (oldIds.length) void closeAllTerminals(oldIds).catch(() => undefined);
     };
   }, [disposeRuntime]);
 
@@ -1777,7 +1808,8 @@ function TerminalPanelImpl({
             type="button"
             className="terminal-new-tab"
             aria-label="New terminal"
-            title="New terminal"
+            title={newTabShortcut ? 'New terminal (' + newTabShortcut + ')' : 'New terminal'}
+            aria-keyshortcuts={newTabAria}
             disabled={tabs.length >= TERMINAL_MAX_TABS}
             data-testid="terminal-new-tab"
             onClick={() => createTab()}
@@ -2138,6 +2170,7 @@ function TerminalPanelImpl({
           >
             <Plus size={13} strokeWidth={1.9} aria-hidden="true" />
             <span className="terminal-menu-label">New terminal</span>
+            {newTabShortcut && <kbd className="terminal-menu-shortcut">{newTabShortcut}</kbd>}
           </button>
           <button
             type="button"

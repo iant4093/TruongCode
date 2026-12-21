@@ -1354,3 +1354,119 @@ describe('TerminalPanel — T103 terminal search', () => {
     root = createRoot(container);
   });
 });
+
+describe('terminal ownership and delayed launch', () => {
+  it('opens one tab per warm request with matching workspace, active shell, hints and tab limit', async () => {
+    const newTabRef = { current: null as ((workspace: string) => void) | null };
+    const opts = { newTabRef, newTabShortcut: 'Ctrl+Alt+T', newTabAria: 'Control+Alt+T',
+      toggleChords: ['Mod+J', 'Mod+Alt+T'], terminalShell: 'sh' as const };
+    render(opts);
+    act(() => newTabRef.current?.('/work/project'));
+    await flush();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+    expect(contractMock.openTerminal.mock.calls[0].slice(2)).toEqual([null, 'sh', '/work/project']);
+    expect(byTestId('terminal-new-tab')?.getAttribute('aria-keyshortcuts')).toBe('Control+Alt+T');
+    const key = { key: 't', code: 'KeyT', ctrlKey: true, altKey: true };
+    expect(terminal().keyHandler?.(new KeyboardEvent('keydown', key))).toBe(false);
+    const altGr = new KeyboardEvent('keydown', key);
+    Object.defineProperty(altGr, 'getModifierState', { value: (name: string) => name === 'AltGraph' });
+    expect(terminal().keyHandler?.(altGr)).toBe(true);
+    expect(terminal().keyHandler?.(new KeyboardEvent('keydown', { ...key, isComposing: true }))).toBe(true);
+    act(() => newTabRef.current?.('/another'));
+    await flush();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+    render({ ...opts, open: false });
+    act(() => newTabRef.current?.('/work/project'));
+    render(opts);
+    await flush();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+    act(() => {
+      for (let i = 0; i < 20; i++) newTabRef.current?.('/work/project');
+    });
+    await flush();
+    expect(tabButtons()).toHaveLength(8);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(8);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+  });
+
+  it.each(['resolve', 'reject'])('reuses a tab number safely after closing a loading tab (%s)', async (outcome) => {
+    render();
+    await flush();
+    let finish!: () => void;
+    contractMock.openTerminal.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === 'resolve'
+        ? resolve({ id: 'old', cwd: '/work/project', shell: 'sh', title: 'OLD TAB' })
+        : reject(new Error('old tab error'));
+    }));
+    clickTestId('terminal-new-tab');
+    await flush();
+    const old = terminal(1);
+    old.dataCb?.('old input');
+    const close = container.querySelectorAll<HTMLButtonElement>('[data-testid="terminal-tab-close"]')[1];
+    act(() => close.click());
+    await flush();
+    clickTestId('terminal-new-tab');
+    await flush();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(3);
+    expect(old.disposed).toBe(true);
+    contractMock.resizeTerminal.mockClear();
+    old.dataCb?.('late input');
+    old.resizeCb?.({ rows: 40, cols: 81 });
+    finish();
+    await flush();
+    expect(container.textContent).not.toContain('OLD TAB');
+    expect(container.textContent).not.toContain('old tab error');
+    if (outcome === 'resolve') expect(contractMock.closeTerminal).toHaveBeenCalledWith('old');
+    expect(contractMock.resizeTerminal).not.toHaveBeenCalledWith('term-3', 81, 40);
+    terminal(2).dataCb?.('fresh');
+    await flush();
+    expect(contractMock.writeTerminal.mock.calls).toEqual([['term-3', 'fresh']]);
+  });
+
+  it('closes only the abandoned launch when the workspace changes mid-start', async () => {
+    let finish!: () => void;
+    contractMock.openTerminal.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ id: 'previous-project', cwd: '/work/project', shell: 'sh', title: 'OLD' });
+    }));
+    render();
+    await flush();
+    terminal().dataCb?.('old draft');
+    render({ workspacePath: '/other' });
+    await flush();
+    expect(contractMock.openTerminal.mock.calls.map((args) => args[4])).toEqual(['/work/project', '/other']);
+    expect(contractMock.closeAllTerminals).toHaveBeenCalledWith([]);
+    finish();
+    await flush();
+    expect(contractMock.closeTerminal.mock.calls).toEqual([['previous-project']]);
+    terminal(1).dataCb?.('current');
+    expect(contractMock.writeTerminal.mock.calls).toEqual([['term-2', 'current']]);
+  });
+});
+
+it('drops async clipboard content when a tab number is recycled', async () => {
+  const clipboard = await import('../lib/clipboard');
+  let finish!: () => void;
+  vi.spyOn(clipboard, 'readClipboardText').mockImplementation(() => new Promise((resolve) => {
+    finish = () => resolve('stale clipboard data');
+  }));
+  render();
+  await flush();
+  clickTestId('terminal-new-tab');
+  await flush();
+  const original = terminal(1);
+  const paste = vi.spyOn(original, 'paste');
+  const event = new KeyboardEvent('keydown', { key: 'v', code: 'KeyV', ctrlKey: true, shiftKey: true });
+  act(() => { expect(original.keyHandler?.(event)).toBe(false); });
+  expect(clipboard.readClipboardText).toHaveBeenCalledOnce();
+  act(() => container.querySelectorAll<HTMLButtonElement>('[data-testid="terminal-tab-close"]')[1].click());
+  await flush();
+  clickTestId('terminal-new-tab');
+  await flush();
+  const current = vi.spyOn(terminal(2), 'paste');
+  finish();
+  await flush();
+  expect(paste).not.toHaveBeenCalled();
+  expect(current).not.toHaveBeenCalled();
+  expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+});

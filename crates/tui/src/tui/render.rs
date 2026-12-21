@@ -52,6 +52,7 @@ mod diagnostics;
 mod excerpt;
 mod export;
 mod fork;
+mod jobs;
 mod mcp;
 mod media;
 mod models;
@@ -210,6 +211,15 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
         let (rect, page) = diagnostics::layout(frame.area(), menu.expanded);
         menu.width = usize::from(rect.width.saturating_sub(2));
         menu.page = page;
+    }
+    if let Overlay::Jobs(menu) = &mut state.overlay {
+        jobs::prepare(
+            frame.area(),
+            menu,
+            state.pending_permission.is_none()
+                && state.pending_question.is_none()
+                && state.pending_secret.is_none(),
+        );
     }
     if let Overlay::Media(menu) = &mut state.overlay {
         menu.confirmation_visible = menu.removing()
@@ -1450,6 +1460,12 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         return Line::from(spans);
     }
     if let Some(modal) = &state.pending_permission {
+        if matches!(state.overlay, Overlay::Jobs(_)) {
+            // The footer is drawn before the modal. Keep the approval hint
+            // with the current frame's full target, never a prior viewport.
+            add_key_hint(&mut spans, "Esc", "deny shell permission", theme);
+            return Line::from(spans);
+        }
         if matches!(&state.overlay,Overlay::Excerpt(review) if review.grant_visible.is_none()) {
             add_key_hint(&mut spans, "Esc", "deny · enlarge to review", theme);
             return Line::from(spans);
@@ -1639,6 +1655,33 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 add_key_hint(&mut spans, "Esc", "close", theme);
             }
             add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
+        }
+        Overlay::Jobs(menu) => {
+            if menu.confirm.is_some() {
+                add_key_hint(&mut spans, "Ctrl+Y", "stop shell", theme);
+                add_key_hint(&mut spans, "Esc", "back", theme);
+            } else {
+                if menu.pending.is_none() {
+                    add_key_hint(
+                        &mut spans,
+                        "↑↓",
+                        if menu.output.is_some() {
+                            "scroll"
+                        } else {
+                            "select"
+                        },
+                        theme,
+                    );
+                    if menu.output.is_none() {
+                        add_key_hint(&mut spans, "Enter", "output", theme);
+                    }
+                    add_key_hint(&mut spans, "F5", "refresh", theme);
+                    if menu.row().is_some_and(|row| row.can_stop()) {
+                        add_key_hint(&mut spans, "Ctrl+D", "stop", theme);
+                    }
+                }
+                add_key_hint(&mut spans, "Esc", "back", theme);
+            }
         }
         Overlay::Media(menu) => {
             if menu.removing() {
@@ -2249,6 +2292,7 @@ fn render_modal_overlays(
         Overlay::Lineage(menu) => render_lineage(frame, area, menu, theme),
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
         Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),
+        Overlay::Jobs(menu) => jobs::draw(frame, area, menu, theme),
         Overlay::Stats(menu) => {
             stats::draw(frame, menu, theme);
         }
@@ -3702,12 +3746,14 @@ fn render_permission_modal(
     state: &AppState,
     theme: &Theme,
 ) -> Option<PermissionViewport> {
-    if area.width < 26 || area.height < 8 {
+    let jobs = matches!(state.overlay, Overlay::Jobs(_));
+    let too_small = area.width < 26 || area.height < 8;
+    if too_small && !jobs {
         return None;
     }
     let delegated = state.session_id != Some(modal.request.session_id);
-    let allow_always =
-        state.user_shell != UserShell::Running && !matches!(state.overlay, Overlay::Excerpt(_));
+    let allow_always = state.user_shell != UserShell::Running
+        && !matches!(state.overlay, Overlay::Excerpt(_) | Overlay::Jobs(_));
     let width = area.width.saturating_sub(6).clamp(40, 82).min(area.width);
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
     let content = permission_content(
@@ -3717,6 +3763,14 @@ fn render_permission_modal(
         allow_always,
         theme,
     );
+    if jobs && (too_small || content.len() > usize::from(area.height.saturating_sub(4))) {
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new("Enlarge to review shell permission. Esc denies.").style(theme.base()),
+            area,
+        );
+        return None;
+    }
     let max_height = area.height.saturating_sub(2).max(5);
     let desired = u16::try_from(content.len() + 2).unwrap_or(u16::MAX);
     let height = desired.min(max_height).max(5);

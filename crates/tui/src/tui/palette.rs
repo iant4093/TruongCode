@@ -90,6 +90,7 @@ impl Row {
             PasteImage => ("Paste image from clipboard", "Prompt", "Ctrl+X Y"),
             Detach => ("Remove an attachment", "Prompt", ""),
             Media => ("Browse images and PDFs", "Prompt", "Ctrl+X I"),
+            Jobs => ("Inspect background shell jobs", "Session", ""),
             Editor => ("Edit in external editor", "Prompt", "Ctrl+X E"),
             Fast => ("Review one Fast turn · est. 2×", "Prompt", "Ctrl+X F"),
             Copy => ("Copy reply or chat", "Session", ""),
@@ -241,6 +242,9 @@ impl Row {
             return Some("Available in a primary chat.");
         }
         match self.action {
+            Action::Native(Jobs) if state.mode.is_read_only() => {
+                return Some("Switch to Build mode to review jobs.")
+            }
             Action::Custom(index)
                 if state.commands.get(index).is_none_or(|entry| {
                     entry.name != self.command || entry.kind != SlashCommandKind::Custom
@@ -283,6 +287,9 @@ impl Row {
                 "Review price and eligibility. A separate confirmation is required."
             }
             Action::Native(Builtin::Queue) => "Opening the queue pauses waiting prompts.",
+            Action::Native(Builtin::Jobs) => {
+                "Review this chat's background shells without sending the draft."
+            }
             Action::Native(Builtin::Export) => {
                 "Choose a format and review the full path before saving."
             }
@@ -615,6 +622,7 @@ impl AppState {
                 Skills => return vec![Effect::OpenSkills(String::new())],
                 Variants => return vec![Effect::OpenVariants],
                 Media => return self.request_media(false),
+                Jobs => return self.request_jobs(false),
                 Export => return self.request_export(false),
                 Queue => return self.queue_request(QueueAction::Inspect { slash: false }),
                 Tabs => {

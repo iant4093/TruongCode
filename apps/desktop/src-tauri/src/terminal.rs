@@ -19,7 +19,7 @@
 //!
 //! Commands (all async, so the webview never blocks on a slow PTY write):
 //!
-//! * `terminal_open(cwd?, cols, rows, shell?) -> TerminalInfo`
+//! * `terminal_open(cwd?, cols, rows, shell?, expectedWorkspace) -> TerminalInfo`
 //! * `terminal_write(id, data)`
 //! * `terminal_resize(id, cols, rows)`
 //! * `terminal_list() -> TerminalInfo[]`
@@ -1545,6 +1545,24 @@ fn kill_group(_process_group: Option<ProcessGroup>) {}
 // Tauri commands
 // ---------------------------------------------------------------------------
 
+/// Check the exact workspace key used in the snapshot before accepting a new
+/// shell. An absolute child of a newly selected parent workspace is not the
+/// same target, even when both paths would pass the ordinary cwd check.
+pub(crate) fn checked_terminal_cwd(
+    workspace: &Path,
+    expected_workspace: &str,
+    cwd: Option<&str>,
+) -> Result<PathBuf, String> {
+    if expected_workspace.is_empty()
+        || opencode_core::normalize_path(workspace) != expected_workspace
+    {
+        return Err(
+            "The active project changed. Open a terminal in the current project.".to_owned(),
+        );
+    }
+    resolve_terminal_cwd(workspace, cwd)
+}
+
 /// Open a new terminal in the active workspace (`cwd` must stay inside it).
 ///
 /// `shell` is optional and backward compatible: omitted/`null`/`"default"`
@@ -1560,9 +1578,10 @@ pub async fn terminal_open(
     cols: u16,
     rows: u16,
     shell: Option<String>,
+    expected_workspace: String,
 ) -> Result<TerminalInfo, String> {
     let workspace = runtime.workspace_root().await?;
-    let target = resolve_terminal_cwd(&workspace, cwd.as_deref())?;
+    let target = checked_terminal_cwd(&workspace, &expected_workspace, cwd.as_deref())?;
     let manager = Arc::clone(terminals.inner());
     manager.open_with_shell(&target, cols, rows, shell.as_deref())
 }

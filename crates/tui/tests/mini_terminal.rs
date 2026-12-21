@@ -660,3 +660,28 @@ async fn mini_pty_recalls_only_the_current_interactive_prompt_without_resending_
     assert_eq!(public.matches("All done").count(), 1);
     server.shutdown().await;
 }
+
+#[test]
+fn mini_pty_keeps_jobs_and_shell_permissions_off_the_primary_screen() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"/jobs\r");
+    term.wait("permission required");
+    term.wait("bash_output list");
+    term.send(b"y");
+    // The diff renderer can skip unchanged spaces in the sentence.
+    term.wait("unreported");
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    for private in [
+        "/jobs",
+        "Background jobs",
+        "permission required",
+        "bash_output list",
+        "unreported",
+    ] {
+        assert!(!public.contains(private));
+    }
+}

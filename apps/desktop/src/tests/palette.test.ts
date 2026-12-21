@@ -105,6 +105,7 @@ describe('paletteCommands', () => {
       'review',
       'browser',
       'toggle-terminal',
+      'new-terminal',
       'compact',
       'open-model',
       'cycle-variant',
@@ -146,7 +147,7 @@ describe('paletteCommands', () => {
       'manage-secrets',
       'toggle-auto-accept',
     ]);
-    expect(commands).toHaveLength(69);
+    expect(commands).toHaveLength(70);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -177,6 +178,8 @@ describe('paletteCommands', () => {
     expect(byId.review?.shortcut).toBe('⌥⌘B');
     expect(byId.review?.disabled).toBeFalsy();
     expect(byId['toggle-terminal']?.label).toBe('Toggle terminal');
+    expect(byId['new-terminal']?.shortcut).toBe('⌃⌥T');
+    expect(byId['new-terminal']?.disabled).toBeFalsy();
     expect(byId['toggle-terminal']?.shortcut).toBe('⌘J');
     expect(byId['toggle-terminal']?.disabled).toBeFalsy();
     expect(byId['export-session']?.shortcut).toBeUndefined();
@@ -247,6 +250,7 @@ describe('paletteCommands', () => {
       'cycle-variant',
       'focus-composer',
       'toggle-terminal',
+      'new-terminal',
       'toggle-files',
       'import-session',
       'import-opencode',
@@ -462,9 +466,9 @@ describe('filterPaletteCommands', () => {
     ]);
     expect(filterPaletteCommands(commands, 'quick').map((c) => c.id)).toEqual(['open-file', 'open-project']);
     expect(filterPaletteCommands(commands, 'transcript').map((c) => c.id)).toEqual(['find-in-session']);
-    expect(filterPaletteCommands(commands, 'terminal').map((c) => c.id)).toEqual(['toggle-terminal']);
+    expect(filterPaletteCommands(commands, 'terminal').map((c) => c.id)).toEqual(['toggle-terminal', 'new-terminal']);
     expect(filterPaletteCommands(commands, 'shell').map((c) => c.id)).toEqual([
-      'toggle-terminal', 'prompt-mode-toggle', 'prompt-mode-shell',
+      'toggle-terminal', 'new-terminal', 'prompt-mode-toggle', 'prompt-mode-shell',
     ]);
     expect(filterPaletteCommands(commands, 'mode').map((c) => c.id)).toEqual([
       'settings',
@@ -576,13 +580,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(69);
+    expect(all.commands).toHaveLength(70);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(71);
+    expect(all.entries).toHaveLength(72);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[69]?.kind).toBe('session');
+    expect(all.entries[70]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[69] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[70] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([

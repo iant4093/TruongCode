@@ -104,6 +104,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Shift+Tab / F4", "Next / previous primary agent"),
     ("Ctrl+T", "Cycle reasoning effort, including Default"),
     ("Ctrl+B", "Move running bash commands to the background"),
+    ("/jobs", "Review shells in this chat · Ctrl+D to review stop"),
     (
         "Enter",
         "Send prompt or toggle selected tool in an empty prompt",
@@ -762,6 +763,9 @@ impl AppState {
         }
 
         if !alt && !shift && key.code == KeyCode::Enter {
+            if let Some(effects) = self.typed_jobs() {
+                return effects;
+            }
             if let Some(effects) = self.typed_navigation() {
                 return effects;
             }
@@ -1005,6 +1009,14 @@ impl AppState {
         if matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
             self.leader_at = None;
         }
+        if let Overlay::Jobs(menu) = &mut self.overlay {
+            match kind {
+                MouseEventKind::ScrollUp => menu.step(false, false),
+                MouseEventKind::ScrollDown => menu.step(true, false),
+                _ => menu.disarm(),
+            }
+            return;
+        }
         if matches!(
             self.overlay,
             Overlay::Diagnostics(_) | Overlay::Excerpt(_) | Overlay::Fork(_)
@@ -1160,7 +1172,8 @@ impl AppState {
         let excerpt = matches!(self.overlay, Overlay::Excerpt(_));
         let hidden = matches!(&self.overlay,Overlay::Excerpt(review)
             if review.grant_visible != self.pending_permission.as_ref().map(|modal| modal.request.id));
-        let cancel = excerpt
+        let jobs = matches!(self.overlay, Overlay::Jobs(_));
+        let cancel = (excerpt || jobs)
             && key.modifiers == KeyModifiers::CONTROL
             && matches!(key.code, KeyCode::Char('c' | 'C'));
         let modifier = key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1179,7 +1192,9 @@ impl AppState {
             .permission_view
             .as_mut()
             .filter(|v| v.id == modal.request.id);
-        let hidden = hidden || (super::render::file_proposal(&modal.request) && visible.is_none());
+        let hidden = hidden
+            || (super::render::file_proposal(&modal.request) && visible.is_none())
+            || (jobs && visible.as_ref().is_none_or(|view| view.max != 0));
         if let Some(view) = visible {
             view.offset = match key.code {
                 KeyCode::Up => view.offset.saturating_sub(1),
@@ -1200,7 +1215,11 @@ impl AppState {
                 Some(opencode_core::permission::PermissionDecision::Allow)
             }
             KeyCode::Char('a' | 'A')
-                if self.user_shell != UserShell::Running && !hidden && !excerpt && !once_only =>
+                if self.user_shell != UserShell::Running
+                    && !hidden
+                    && !excerpt
+                    && !jobs
+                    && !once_only =>
             {
                 Some(opencode_core::permission::PermissionDecision::AllowAlways)
             }
@@ -1382,6 +1401,9 @@ impl AppState {
         if matches!(self.overlay, Overlay::Diagnostics(_)) {
             self.handle_diagnostic_key(key);
             return Vec::new();
+        }
+        if matches!(self.overlay, Overlay::Jobs(_)) {
+            return self.handle_jobs_key(key);
         }
         if matches!(self.overlay, Overlay::Media(_)) {
             return self.handle_media_key(key);

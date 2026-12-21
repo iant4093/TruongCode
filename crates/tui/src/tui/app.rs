@@ -76,6 +76,8 @@ mod export_host;
 mod fast;
 #[path = "fork_host.rs"]
 mod fork_host;
+#[path = "jobs_host.rs"]
+mod jobs_host;
 #[path = "local_commands.rs"]
 mod local_commands;
 #[path = "mcp_host.rs"]
@@ -147,6 +149,10 @@ enum Background {
         id: Uuid,
         result: Option<(Vec<String>, bool)>,
     },
+    Jobs {
+        id: Uuid,
+        allowed: bool,
+    },
     Excerpt {
         id: Uuid,
         update: Result<excerpt_host::Update, &'static str>,
@@ -174,7 +180,9 @@ enum Background {
     /// filtered to this host's workspace by the listener). The handler checks
     /// the displayed session, idleness and pending notices before starting an
     /// auto-resume turn.
-    ShellCompleted { session_id: Uuid },
+    ShellCompleted {
+        session_id: Uuid,
+    },
     /// T98: a `subtask: true` custom command's child turn finished.
     Subtask(Box<SubtaskOutcome>),
 }
@@ -194,6 +202,8 @@ pub(crate) struct Host {
     active_preview: Option<Uuid>,
     active_clipboard: Option<clipboard::Active>,
     active_excerpt: Option<excerpt_host::Active>,
+    job_review: Option<Box<jobs_host::Active>>,
+    deferred_shell: Option<Uuid>,
     file_index: search_host::Index,
     job_seq: u64,
     active_job: Option<u64>,
@@ -512,6 +522,8 @@ impl Host {
             active_preview: None,
             active_clipboard: None,
             active_excerpt: None,
+            job_review: None,
+            deferred_shell: None,
             file_index,
             job_seq: 0,
             active_job: None,
@@ -676,6 +688,7 @@ impl Host {
             self.options.mini_scrollback && super::terminal::inline::supported(),
         );
         loop {
+            self.sync_jobs();
             if self.state.view.file_context && self.runtime.workspace_root == start_root {
                 if client.is_none() {
                     client = port.map(Client::start);
@@ -869,11 +882,16 @@ impl Host {
                 self.start_preview();
             }
             Event::Resize(_, _) => {
-                // Ratatui autoresizes on the next draw; nothing else to do.
+                // No prior frame is a valid confirmation of a resized job panel.
+                if let Overlay::Jobs(menu) = &mut self.state.overlay {
+                    menu.disarm();
+                    self.state.permission_view = None;
+                }
             }
             _ => {}
         }
         self.sync_file_search();
+        self.sync_jobs();
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
@@ -940,6 +958,14 @@ impl Host {
             self.state.overlay,
             Overlay::Diagnostics(_) | Overlay::Palette(_)
         ) && !matches!(effect, Effect::Quit | Effect::CancelTurn)
+        {
+            return;
+        }
+        if matches!(self.state.overlay, Overlay::Jobs(_))
+            && !matches!(
+                effect,
+                Effect::Jobs(_) | Effect::Quit | Effect::AnswerPermission { .. }
+            )
         {
             return;
         }
@@ -1097,6 +1123,7 @@ impl Host {
             Effect::CopyDebug(ticket) => self.state.copy_debug(ticket).await,
             Effect::Copy(target) => super::clipboard::copy(&mut self.state, target).await,
             Effect::Media { session, action } => self.media_action(session, action),
+            Effect::Jobs(id) => self.authorize_jobs(id),
             Effect::Queue(request) => {
                 if self.prompt_owner(request.session).is_some() {
                     self.state.apply_queue_request(request, self.active_job);
@@ -1316,6 +1343,22 @@ impl Host {
                 // A delayed approval may belong to a previous modal. Never
                 // apply it to an unread or obscured file selection.
                 let decision = match &self.state.overlay {
+                    Overlay::Jobs(menu)
+                        if decision != PermissionDecision::Deny
+                            && (decision != PermissionDecision::Allow
+                                || !self.state.permission_view.is_some_and(|view| {
+                                    view.id == request_id && view.max == 0
+                                })
+                                || !self.state.pending_permission.as_ref().is_some_and(
+                                    |modal| {
+                                        modal.request.id == request_id
+                                            && menu.owns(&modal.request)
+                                            && modal.answered == Some(decision)
+                                    },
+                                )) =>
+                    {
+                        PermissionDecision::Deny
+                    }
                     Overlay::Excerpt(review)
                         if decision == PermissionDecision::Allow
                             && (review.grant_visible != Some(request_id)
@@ -1568,6 +1611,7 @@ impl Host {
                 Overlay::Queue(_)
                     | Overlay::Credentials(_)
                     | Overlay::Media(_)
+                    | Overlay::Jobs(_)
                     | Overlay::Diagnostics(_)
                     | Overlay::Stats(_)
                     | Overlay::Debug(_)
@@ -2855,6 +2899,7 @@ impl Host {
                     .stats_loaded(&self.runtime, self.session_id, id, report);
             }
             Background::Excerpt { id, update } => self.excerpt_update(id, update),
+            Background::Jobs { id, allowed } => self.jobs_update(id, allowed),
             Background::Media {
                 session,
                 selection,
@@ -2896,6 +2941,10 @@ impl Host {
                     return;
                 }
                 if BackgroundShells::global().pending_notice_count(session_id) == 0 {
+                    return;
+                }
+                if matches!(self.state.overlay, Overlay::Jobs(_)) {
+                    self.deferred_shell = Some(session_id);
                     return;
                 }
                 self.start_auto_resume_turn();
@@ -3145,6 +3194,7 @@ mod tests {
     mod favorites;
     mod file_search;
     mod fork_picker;
+    mod jobs;
     mod lineage;
     mod mcp;
     mod media;
@@ -5423,6 +5473,7 @@ mod tests {
             }
             Background::Media { .. } => panic!("expected a turn result, got a preview"),
             Background::Excerpt { .. } => panic!("expected a turn result, got file lines"),
+            Background::Jobs { .. } => panic!("expected a turn result, got job review"),
             Background::Mcp { .. } => panic!("expected a turn result, got MCP"),
             Background::Stats { .. } => panic!("expected a turn result, got statistics"),
             Background::Files { .. } => panic!("expected a turn result, got file names"),
@@ -5452,6 +5503,7 @@ mod tests {
             }
             Background::Media { .. } => panic!("expected a subtask result, got a preview"),
             Background::Excerpt { .. } => panic!("expected a subtask result, got file lines"),
+            Background::Jobs { .. } => panic!("expected a subtask result, got job review"),
             Background::Mcp { .. } => panic!("expected a subtask result, got MCP"),
             Background::Stats { .. } => panic!("expected a subtask result, got statistics"),
             Background::Files { .. } => panic!("expected a subtask result, got file names"),

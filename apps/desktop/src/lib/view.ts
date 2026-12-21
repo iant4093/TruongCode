@@ -95,6 +95,7 @@ export interface ShortcutHints {
   quickOpen: string;
   /** mod+j — show/hide the integrated terminal panel (T28). */
   terminal: string;
+  newTerminal: string;
   /** mod+\ — show/hide the workspace Files tree (T32, OpenCode `fileTree.toggle`). */
   files: string;
   /** mod+alt+b (macOS) / mod+shift+r — toggle the session Review pane (T30). */
@@ -168,6 +169,7 @@ export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): 
     findPrevious: fixedShortcutLabel('findPrevious', isMac),
     quickOpen: label('quickOpen'),
     terminal: label('toggleTerminal'),
+    newTerminal: label('newTerminal'),
     files: label('toggleFiles'),
     review: label('toggleReview'),
     browser: label('toggleBrowser'),

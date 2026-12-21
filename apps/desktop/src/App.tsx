@@ -313,6 +313,7 @@ import { SearchView } from './components/SearchView';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
 import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
 import { TabSnoozeDialog, returnTime, type SnoozeChoice } from './components/TabMenu';
+import { KeyboardTabLoad, requestedTab, sameDestination, type TabDestination, type TabPick } from './lib/tabNavigation';
 import { renameFromTabMenu, type TabRenameAction } from './lib/sessionTabs';
 import {
   MAX_SNOOZED, reconcileSnoozes, retainSnooze, sameSnoozeTarget, snoozeTarget, snoozeUntil,
@@ -494,7 +495,6 @@ import {
   reopenTab as reopenTabModel,
   runningSessionIdsForTabs,
   syncTabsWithSession,
-  tabAt,
   type AutoTabOptions,
   type OpenTab,
 } from './lib/tabs';
@@ -713,6 +713,7 @@ import {
   defaultSwallowChords,
   effectiveKeymap,
   fixedTabIndex,
+  type EffectiveKeymap,
   fixedZoomStep,
   formatChord,
   matchesFixedFindNext,
@@ -1640,6 +1641,8 @@ export function App() {
   const [diagnosticHistory] = useState(() => new DiagnosticHistory());
   useEffect(() => () => diagnosticHistory.clear(), [diagnosticHistory]);
   const panelClosedAt = useRef<number | null>(null);
+  const keyboardTab = useRef<{ load: KeyboardTabLoad; valid: (s: AppState) => boolean } | null>(null);
+  useEffect(() => () => keyboardTab.current?.load.cancel(), []);
   const [draftBook, setDraftBook] = useState(() => loadWorkspaceDrafts());
   const draftBookRef = useRef(draftBook);
   const [draftStorageFailed, setDraftStorageFailed] = useState(false);
@@ -1904,6 +1907,10 @@ export function App() {
       next = { ...next, rejected: null };
     }
     next = reconcileChatDock(previous, next);
+    // A transient blocker or edit can disappear before the native reply.
+    // Once interrupted, the queued keyboard switch must stay cancelled.
+    const pending = keyboardTab.current;
+    if (pending && next.pendingSessionId !== null && !pending.valid(next)) pending.load.cancel();
     ref.current = next;
     setState(next);
     if (restore) {
@@ -1928,10 +1935,13 @@ export function App() {
     () => shortcutAria(IS_MAC_PLATFORM, state.preferences.keymapOverrides),
     [state.preferences.keymapOverrides],
   );
-  // T39: canonical chords for the editable terminal toggle so the terminal
-  // panel lets the effective chord reach App's handler (xterm otherwise eats it).
-  const terminalToggleChords = useMemo(
-    () => effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM).bindings.toggleTerminal,
+  // xterm yields only the configured terminal panel shortcuts to the app.
+  const createTerminalRef = useRef<((workspace: string) => void) | null>(null);
+  const terminalPanelChords = useMemo(
+    () => {
+      const { bindings } = effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM);
+      return [...bindings.toggleTerminal, ...bindings.newTerminal];
+    },
     [state.preferences.keymapOverrides],
   );
 
@@ -6973,7 +6983,10 @@ export function App() {
   // sidebar clicks keep focusing the composer as before.
   async function handleSelectSession(
     sessionId: string,
-    options: { focusComposer?: boolean | (() => boolean); fork?: ForkScope; worker?: WorkerChoice; localOnly?: boolean } = {},
+    options: {
+      focusComposer?: boolean | (() => boolean); fork?: ForkScope; worker?: WorkerChoice;
+      localOnly?: boolean; localTab?: TabDestination;
+    } = {},
   ) {
     const { fork, worker } = options;
     const focusComposer = () => typeof options.focusComposer === 'function'
@@ -7026,7 +7039,9 @@ export function App() {
     update((s) => ({ ...s, pendingSessionId: sessionId }));
     const releaseStaleLink = () => {
       const now = ref.current;
-      if ((!fork && !worker) || (now.pendingSessionId === sessionId && sameComposerOrigin(cur.board, now.board) &&
+      if ((!fork && !worker && !options.localTab) ||
+          (now.pendingSessionId === sessionId && sameComposerOrigin(cur.board, now.board) &&
+          (!options.localTab || cur.composerOwner === now.composerOwner) &&
           (!worker || (cur.composerOwner === now.composerOwner && sameWorkerChoice(workerFamilyFor(now), worker))))) {
         return false;
       }
@@ -7039,6 +7054,12 @@ export function App() {
         ? await loadForkRelative(sessionId, fork.fromSessionId, fork.workspace)
         : await loadSession(sessionId);
       if (releaseStaleLink()) return;
+      const destination = options.localTab;
+      if (destination && (detail.session.id !== destination.sessionId || detail.session.parent_id !== null ||
+          detail.session.created_at !== destination.createdAt || ref.current.board.workspacePath !== destination.workspace ||
+          detail.messages.some((row) => row.session_id !== destination.sessionId))) {
+        throw new Error('This tab changed while opening. Select the chat again.');
+      }
       if (worker && (detail.session.id !== worker.id || detail.session.parent_id !== worker.parentId ||
           detail.messages.some((row) => row.session_id !== worker.id))) {
         throw new Error('The conversation changed. Reopen the worker list to try again.');
@@ -9469,7 +9490,7 @@ export function App() {
    *  allowed for any target — same runtime, another model, a new session or
    *  another workspace (cross-workspace tabs delegate to the cross-workspace
    *  opener); the running turn keeps running. */
-  async function activateTabRecord(tabId: string, renameFocus?: () => boolean) {
+  async function activateTabRecord(tabId: string, localFocus?: () => boolean, localTab?: TabDestination) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
     const prefs = cur.preferences;
@@ -9516,9 +9537,11 @@ export function App() {
     const inBoard =
       cur.board.activeSessionId === tab.sessionId ||
       cur.board.sessions.some((entry) => entry.id === tab.sessionId);
-    if (inBoard) await handleSelectSession(tab.sessionId, { focusComposer: renameFocus, localOnly: !!renameFocus });
-    else if (!renameFocus) await handleOpenSession(tab.sessionId);
+    if (inBoard) await handleSelectSession(tab.sessionId, { focusComposer: localFocus, localOnly: !!localFocus, localTab });
+    else if (!localFocus) await handleOpenSession(tab.sessionId);
     const after = ref.current;
+    if (localTab && (after.board.workspacePath !== localTab.workspace ||
+        after.preferences.activeTabId !== tab.id || after.pendingSessionId !== null)) return;
     if (after.board.activeSessionId === tab.sessionId) {
       if (after.preferences.activeTabId !== tab.id) updatePreferences({ activeTabId: tab.id });
       return;
@@ -10158,9 +10181,74 @@ export function App() {
     });
   }
 
-  function selectTabByIndex(index: number) {
-    const tab = tabAt(visibleSessionTabs(ref.current), index);
-    if (tab) void activateTabRecord(tab.id);
+  function localKeyboardTab(id: string): TabDestination | undefined {
+    const s = ref.current;
+    const tab = s.preferences.openTabs.find((item) => item.id === id);
+    if (!tab || s.pendingDelete?.hiddenIds.includes(tab.sessionId) ||
+        s.sessionUi.archived.includes(tab.sessionId) || s.sessionUi.hidden.includes(tab.sessionId) ||
+        (s.board.activeSessionId !== tab.sessionId && !s.board.sessions.some((row) => row.id === tab.sessionId))) return;
+    const owner = closedOwner(s, tab.sessionId);
+    if (owner?.workspace === s.board.workspacePath && !sessionIsInAnotherWorkspace(tab.sessionId)) {
+      return { id, sessionId: tab.sessionId, ...owner };
+    }
+  }
+
+  function keyboardRouteBlocked(s: AppState) {
+    // The tracked load itself is the only transition allowed here.
+    const available = s.pendingSessionId === null ? s : { ...s, pendingSessionId: null };
+    return selectionTransition(available) || sectionActionBlocked(available) || s.tabSelection ||
+      s.selection || s.switchingEffort || s.setupFromComposer || s.sessionMenu || s.projectMenuAnchor ||
+      s.worktreeMenuAnchor || s.board.activeSession?.parent_id !== null || historySwitchBlocked(s);
+  }
+
+  async function switchTabByKey(pick: TabPick, keymap: EffectiveKeymap) {
+    const cur = ref.current;
+    const pending = keyboardTab.current;
+    if (pending) {
+      if (!pending.valid(cur)) pending.load.cancel();
+      else pending.load.pick(visibleSessionTabs(cur), pick, localKeyboardTab);
+      return;
+    }
+    // Never attach a key sequence to a click, palette, history, or project load.
+    if (cur.pendingSessionId !== null) return;
+    const id = requestedTab(visibleSessionTabs(cur), cur.preferences.activeTabId, pick);
+    if (!id) return;
+    let destination = localKeyboardTab(id);
+    if (!destination || keyboardRouteBlocked(cur) || destination.sessionId === cur.board.activeSessionId) {
+      return activateTabRecord(id);
+    }
+
+    while (destination) {
+      const load: KeyboardTabLoad = new KeyboardTabLoad(destination, keymap, IS_MAC_PLATFORM);
+      try {
+        // The first press is immediate. activateTabRecord synchronously
+        // installs its optimistic tab and pending session before awaiting IPC.
+        const task = activateTabRecord(destination.id, load.focus, destination);
+        const admitted = ref.current;
+        if (admitted.pendingSessionId !== destination.sessionId) return await task;
+        const stable = (s: AppState) => load.current &&
+          s.board.workspacePath === load.target.workspace && s.tabSections === admitted.tabSections &&
+          s.preferences.activeTabId === load.target.id && s.preferences.openTabs === admitted.preferences.openTabs &&
+          s.preferences.interfaceLayout === admitted.preferences.interfaceLayout &&
+          s.preferences.keymapOverrides === admitted.preferences.keymapOverrides && !keyboardRouteBlocked(s);
+        keyboardTab.current = {
+          load, valid: (s) => s.pendingSessionId === load.target.sessionId &&
+            s.composerRevision === admitted.composerRevision && stable(s),
+        };
+        await task;
+        const after = ref.current;
+        if (!load.hasFollowUp || after.pendingSessionId !== null || after.composerOwner !== admitted.composerOwner + 1 ||
+            after.board.activeSessionId !== load.target.sessionId || !stable(after) ||
+            !sameDestination(load.target, localKeyboardTab(load.target.id)) ||
+            getContextMenuRequest() || document.querySelector(
+              '[aria-modal="true"], [role="menu"], .composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu',
+            )) return;
+        destination = load.followUp(visibleSessionTabs(after), localKeyboardTab);
+      } finally {
+        if (keyboardTab.current?.load === load) keyboardTab.current = null;
+        load.cancel();
+      }
+    }
   }
 
   function cycleOpenTabs(delta: 1 | -1) {
@@ -11083,6 +11171,9 @@ export function App() {
       }
       case 'toggle-terminal':
         toggleTerminalPanel();
+        return;
+      case 'new-terminal':
+        if (cur.paletteOpen && sameComposerOrigin(state.board, cur.board)) newTerminalPanel();
         return;
       case 'compact':
         update((s) => ({ ...s, view: 'workbench' }));
@@ -12692,6 +12783,19 @@ export function App() {
   // (including the new-thread stage); from Home/Search/Settings the toggle
   // brings the workbench forward and opens the terminal, matching the way
   // OpenCode's bottom panel belongs to the active tab.
+  function newTerminalPanel() {
+    const cur = ref.current;
+    const workspace = cur.board.workspacePath;
+    if (!workspace.trim() || settingsActionLocked(cur) || cur.worktreeBusy ||
+        cur.permissionPending || cur.board.permissions.length || cur.fileViewerOpen ||
+        cur.quickOpenOpen || cur.modelPickerOpen || cur.sessionMenu || cur.projectMenuAnchor ||
+        cur.worktreeMenuAnchor || getContextMenuRequest()) return;
+    // A cold panel already starts exactly one PTY when ready. Never queue
+    // an extra spawn to run after a late import, close or project switch.
+    createTerminalRef.current?.(workspace);
+    update((s) => ({ ...s, view: 'workbench', terminalOpen: true }));
+  }
+
   function toggleTerminalPanel() {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
@@ -13002,6 +13106,16 @@ export function App() {
       return;
     }
 
+    if (action === 'newTerminal') {
+      if (document.querySelector('.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, [role="menu"], [aria-modal="true"]')) return;
+      if (!terminalFocus && event.target instanceof Element &&
+          event.target.closest('input, select, textarea, [contenteditable], [role="textbox"]') &&
+          !event.target.matches('.composer-input')) return;
+      event.preventDefault();
+      if (!event.repeat) newTerminalPanel();
+      return;
+    }
+
     // T28: while focus is inside the terminal panel the terminal owns the
     // keyboard — Ctrl+C/D/R/L, Esc, arrows and plain letters go to the shell.
     // Terminal-local shortcuts (including an optional leader) run inside the
@@ -13076,7 +13190,7 @@ export function App() {
         return;
       }
       event.preventDefault();
-      cycleOpenTabs(action === 'prevTab' ? -1 : 1);
+      void switchTabByKey({ step: action === 'prevTab' ? -1 : 1 }, keymap);
       return;
     }
 
@@ -13274,7 +13388,7 @@ export function App() {
     // T22: ⌘1…⌘9 / Ctrl+1…9 select a tab by index (fixed).
     if (fixedTab !== null) {
       event.preventDefault();
-      selectTabByIndex(fixedTab);
+      void switchTabByKey({ index: fixedTab }, keymap);
       return;
     }
     // mod+= / mod+- / mod+0 interface zoom (fixed; Shift turns them into + / _).
@@ -13910,6 +14024,9 @@ export function App() {
     if (cur.view !== 'workbench') return;
     const prefs = cur.preferences;
     const activeSessionId = cur.board.activeSessionId;
+    // A just-settled load can already have a keyboard follow-up in flight.
+    // Don't replace that exact optimistic view with the intermediate chat.
+    if (cur.pendingSessionId && keyboardTab.current?.load.target.sessionId === cur.pendingSessionId) return;
     // Reopen restores its own record, including the original duplicate tab ID.
     if (cur.navigating || reopeningTabRef.current?.sessionId === activeSessionId) return;
     if (activeSessionId === null) {
@@ -16637,7 +16754,10 @@ export function App() {
               visible={state.view === 'workbench'}
               workspacePath={board.workspacePath}
               shortcut={shortcuts.terminal}
-              toggleChords={terminalToggleChords}
+              toggleChords={terminalPanelChords}
+              newTabRef={createTerminalRef}
+              newTabShortcut={shortcuts.newTerminal}
+              newTabAria={shortcutAriaMap?.newTerminal}
               leader={terminalLeader}
               terminalShell={state.preferences.terminalShell}
               terminalFontSize={state.preferences.terminalFontSize}

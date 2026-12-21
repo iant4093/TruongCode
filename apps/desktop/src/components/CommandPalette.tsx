@@ -172,6 +172,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   review: FileDiff,
   browser: Globe2,
   'toggle-terminal': SquareTerminal,
+  'new-terminal': SquareTerminal,
   compact: Minimize2,
   'open-model': Cpu,
   'cycle-variant': Gauge,
