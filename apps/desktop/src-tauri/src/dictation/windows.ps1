@@ -2,10 +2,30 @@
 # transcript from the workspace is passed into the script.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+# Resolve event commands from the installed shell only. Automatic module
+# discovery can block before a command ever runs on Windows Server.
+$PSModuleAutoLoadingPreference = 'None'
+Import-Module ($PSHOME + '\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')
+if ($ProbeOnly) {
+    # Exercise the same event queue without allocating a recording device.
+    # A broken event host must fail the check even without a language pack.
+    $timer = [Timers.Timer]::new(50)
+    try {
+        $timer.AutoReset = $false
+        $null = Register-ObjectEvent $timer Elapsed -SourceIdentifier tick
+        $timer.Start()
+        $tick = Wait-Event -SourceIdentifier tick -Timeout 3
+        if (-not $tick -or -not (Get-Event -SourceIdentifier tick)) { throw 'No timer event' }
+    } finally {
+        $timer.Dispose()
+    }
+}
 $engine = $null
 $failure = 'unavailable'
 try {
-    Add-Type -AssemblyName System.Speech
+    # Use the desktop framework assembly directly. The Add-Type lookup
+    # can stall in a private Windows PowerShell host even when it is installed.
+    $null = [Reflection.Assembly]::Load('System.Speech, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35')
     $recognizers = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
     if ($ProbeOnly) {
         [Console]::WriteLine('probe')
