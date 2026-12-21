@@ -405,6 +405,13 @@ impl Host {
         if self.runner.is_cancelled() {
             self.rebuild_runner();
         }
+        let Ok(path) = self.directory_argument(session, path) else {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "The selected directory changed. Choose it again or enter a different path.",
+            );
+            return;
+        };
         let change = match self
             .runtime
             .prepare_directory_change(&self.runner, session, path)

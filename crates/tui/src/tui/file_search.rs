@@ -193,6 +193,8 @@ pub(super) enum Status {
 #[derive(Default)]
 pub(super) struct Menu {
     pub(super) guarded: bool,
+    /// True only for built-in /cd arguments, never explicit @ mentions.
+    pub(super) directory: bool,
     pub(super) status: Status,
     pub(super) navigated: bool,
     pub(super) needs_frame: bool,
@@ -217,6 +219,7 @@ impl Menu {
         self.generation = self.generation.wrapping_add(1);
         self.pick = None;
         self.folder = None;
+        self.directory = false;
         self.status = Status::Idle;
         self.navigated = false;
         self.needs_frame = false;
@@ -238,6 +241,7 @@ impl Menu {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Target {
     pub(super) session: Uuid,
+    pub(super) directory: bool,
     pub(super) query: String,
     pub(super) folder: Option<String>,
     pub(super) start: usize,
@@ -250,6 +254,52 @@ pub(super) struct Target {
 }
 
 impl AppState {
+    pub(super) fn directory_query(&self) -> Option<(usize, String)> {
+        let chars = self.composer.chars();
+        if !self.file_menu.guarded
+            || !self.tab_idle()
+            || self.worker_parent.is_some()
+            || self.has_files()
+            || self.composer.rejected_setup
+            || self.composer.selection().is_some()
+            || chars.len() < 4
+            || chars.len() > MAX_QUERY + 4
+            || chars.first() != Some(&'/')
+            || chars.get(3) != Some(&' ')
+            || !chars[1].eq_ignore_ascii_case(&'c')
+            || !chars[2].eq_ignore_ascii_case(&'d')
+            || !self
+                .commands
+                .iter()
+                .any(|cmd| cmd.is_builtin() && cmd.name == "cd")
+        {
+            return None;
+        }
+        let start = chars[4..].iter().take_while(|ch| **ch == ' ').count() + 4;
+        let cursor = self.composer.cursor();
+        if cursor != chars.len()
+            && !(cursor + 1 == chars.len()
+                && cursor > start
+                && matches!(chars[start], '\'' | '"')
+                && chars.get(cursor) == chars.get(start))
+        {
+            return None;
+        }
+        let query: String = chars.get(start..cursor)?.iter().collect();
+        if query.len() > MAX_QUERY
+            || query.chars().any(char::is_control)
+            || query.starts_with('@')
+            || query == "--reset"
+            || query.starts_with('~')
+            || query.chars().next().is_some_and(|ch| {
+                matches!(ch, '\'' | '"') && query.len() > 1 && query.ends_with(ch)
+            })
+        {
+            return None;
+        }
+        Some((start, query))
+    }
+
     pub(super) fn file_target(&self) -> Option<Target> {
         let Overlay::Files {
             token_start, query, ..
@@ -257,25 +307,37 @@ impl AppState {
         else {
             return None;
         };
-        if !self.prompt_available() || self.worker_parent.is_some() || !valid_query(query) {
-            return None;
-        }
-        let cursor = self.composer.cursor();
-        let chars = self.composer.chars();
-        if chars.get(*token_start) != Some(&'@')
-            || (*token_start > 0 && !chars[*token_start - 1].is_whitespace())
-            || cursor.saturating_sub(*token_start) > MAX_QUERY + 1
+        let directory = self.file_menu.directory;
+        if !self.prompt_available()
+            || self.worker_parent.is_some()
+            || !directory && !valid_query(query)
         {
             return None;
         }
-        let actual: String = chars.get(token_start + 1..cursor)?.iter().collect();
-        #[cfg(windows)]
-        let actual = actual.replace('\\', "/");
-        if *query != actual {
-            return None;
+        let cursor = self.composer.cursor();
+        if directory {
+            let (start, current) = self.directory_query()?;
+            if start != *token_start || &current != query {
+                return None;
+            }
+        } else {
+            let chars = self.composer.chars();
+            if chars.get(*token_start) != Some(&'@')
+                || (*token_start > 0 && !chars[*token_start - 1].is_whitespace())
+                || cursor.saturating_sub(*token_start) > MAX_QUERY + 1
+            {
+                return None;
+            }
+            let actual: String = chars.get(token_start + 1..cursor)?.iter().collect();
+            #[cfg(windows)]
+            let actual = actual.replace('\\', "/");
+            if *query != actual {
+                return None;
+            }
         }
         Some(Target {
             session: self.session_id?,
+            directory,
             query: query.clone(),
             folder: self
                 .file_menu
@@ -320,7 +382,10 @@ impl AppState {
         expand: bool,
     ) -> Vec<Effect> {
         self.suppress_repeat = true;
-        if path.ends_with('/') && (mention_query(query).1 || expand && query == path) {
+        if !self.file_menu.directory
+            && path.ends_with('/')
+            && (mention_query(query).1 || expand && query == path)
+        {
             return Vec::new();
         }
         if !self.file_menu.guarded {
@@ -331,11 +396,12 @@ impl AppState {
             return Vec::new();
         };
         if self.file_menu.needs_frame
-            || self
-                .composer
-                .chars()
-                .get(target.cursor)
-                .is_some_and(|ch| !ch.is_whitespace())
+            || !target.directory
+                && self
+                    .composer
+                    .chars()
+                    .get(target.cursor)
+                    .is_some_and(|ch| !ch.is_whitespace())
         {
             return Vec::new();
         }

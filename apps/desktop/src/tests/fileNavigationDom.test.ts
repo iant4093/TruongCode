@@ -138,6 +138,9 @@ it('opens encoded Markdown only on activation through the guarded viewer and res
   expect(bridge.read).not.toHaveBeenCalled();
   expect((await activate(link + ' strong')).defaultPrevented).toBe(true);
   expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path: 'src/file name.rs' });
+  expect(Array.from(container.querySelectorAll('[data-jump-range]'), (row) => row.getAttribute('data-line')))
+    .toEqual(['2', '3']);
+  expect(container.querySelector('.file-viewer-line[data-selected]')).toBeNull();
   expect(container.querySelector('.file-viewer-line[data-jump]')?.textContent).toContain('two');
   expect(container.querySelector('.file-tabs [aria-selected=true]')?.getAttribute('aria-label')).toBe('src/file name.rs');
   await activate('button[aria-label="Close file viewer"]');
@@ -633,6 +636,52 @@ it('discards a pending read after switching to another workspace', async () => {
   expect(container.querySelector('.file-viewer-layer')).toBeNull();
   expect(container.textContent).not.toContain('stale content');
   expect(container.querySelector(link)).toBeNull();
+});
+
+it('opens a completed bounded read at its first line, without staging a selection or moving to the inspector', async () => {
+  displayed = snapshot({ workspace_path: '/work/demo', messages: [
+    userMessage('user', 'Read two lines'),
+    assistantMessage('request', [toolCallPart('call', 'read', { path: 'src/sample.rs', offset: 2, limit: 2 })]),
+    toolMessage('result', [toolResultPart('call', 'read', '2: two\n3: three')]),
+    assistantMessage('reply', [textPart('Done.')]),
+  ] });
+  await act(async () => root.render(createElement(App)));
+  await activate('.tool-summary-toggle');
+  expect(container.querySelector('.tool-step-main')?.getAttribute('title')).toContain('inspector');
+  await activate('.tool-open-file');
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith('src/sample.rs');
+  expect(document.activeElement).toBe(container.querySelector('[data-line="2"] button'));
+  expect(container.querySelectorAll('[data-jump-range]')).toHaveLength(2);
+  expect(container.querySelector('.file-viewer-code [aria-pressed=true]')).toBeNull();
+  expect(container.querySelector<HTMLButtonElement>('.file-context-bar button')?.disabled).toBe(true);
+});
+
+it('replaces an in-document highlight when the same source line is opened with a new range', async () => {
+  const content = '[Wide](#L1-L3) [Narrow](#L1-L2)\n\nLast line';
+  await openGuide(content);
+  bridge.read.mockResolvedValue(markdown('docs/guide.md', content));
+  await activate(previewLink);
+  expect(container.querySelectorAll('[data-jump-range]')).toHaveLength(3);
+  await activate('[data-file-view-mode="preview"]');
+  await activate(preview + ' a[href="#L1-L2"]');
+  expect(container.querySelectorAll('[data-jump-range]')).toHaveLength(2);
+  expect(document.activeElement).toBe(container.querySelector('[data-line="1"] button'));
+  expect(bridge.read).toHaveBeenCalledTimes(3);
+});
+
+it('does not carry an unfinished source range into the next chat', async () => {
+  let finish!: (file: WorkspaceFileContent) => void;
+  bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>((resolve) => { finish = resolve; }));
+  await mount('[Bounded](src/old.rs#L1-L3)');
+  await activate(link);
+  const next = session({ id: SESSION_ID_2 });
+  displayed = snapshot({ workspace_path: '/work/demo', session: next, sessions: [next] });
+  await act(async () => bridge.agent?.({
+    payload: { type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 },
+  }));
+  await act(async () => finish(source('src/old.rs')));
+  expect(container.querySelector('.file-viewer-layer')).toBeNull();
+  expect(container.querySelector('[data-jump-range]')).toBeNull();
 });
 
 it('opens a completed tool call at its read offset without replacing the inspector', async () => {

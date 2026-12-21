@@ -1,0 +1,157 @@
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, RefObject } from 'react';
+import { createPortal } from 'react-dom';
+import { History } from 'lucide-react';
+import { promptHits } from '../lib/promptHistory';
+
+export function PromptHistory({
+  entries, editor, onPreview, onClose,
+}: {
+  entries: readonly string[];
+  editor: RefObject<HTMLTextAreaElement | null>;
+  onPreview: (text: string) => void;
+  /** Only an explicit pick or editor focus keeps a prompt. */
+  onClose: (text: string | null, focus: boolean) => void;
+}) {
+  const id = useId();
+  const popup = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const composing = useRef(false);
+  const [position, setPosition] = useState<CSSProperties>({});
+  const [query, setQuery] = useState('');
+  const [active, setActive] = useState(0);
+  const hits = useMemo(() => promptHits(entries, query), [entries, query]);
+  const selected = hits[active];
+  const preview = selected ? entries[selected.index]! : '';
+
+  useLayoutEffect(() => {
+    const place = () => {
+      const card = editor.current?.closest('.composer-card');
+      if (!card) return;
+      const box = card.getBoundingClientRect();
+      const available = Math.max(0, window.innerWidth - 16);
+      const width = Math.min(available, Math.max(240, box.width));
+      // Reserve native traffic lights and Windows caption controls. A short
+      // new-thread window can fit more rows below the editor than above it.
+      const viewport = card.closest('.content-viewport')?.getBoundingClientRect();
+      const above = box.top - Math.max(36, viewport?.top ?? 0) - 14;
+      const below = (viewport?.bottom || window.innerHeight) - box.bottom - 14;
+      const up = above >= 120 || above >= below;
+      setPosition({
+        width, left: Math.max(8, Math.min(box.left, window.innerWidth - width - 8)),
+        maxHeight: Math.max(72, Math.min(330, up ? above : below)),
+        ...(up ? { bottom: window.innerHeight - box.top + 6 } : { top: box.bottom + 6, bottom: 'auto' }),
+      });
+    };
+    place();
+    input.current?.focus({ preventScroll: true });
+    const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(place) : null;
+    if (editor.current) resize?.observe(editor.current);
+    window.addEventListener('resize', place);
+    return () => {
+      resize?.disconnect();
+      window.removeEventListener('resize', place);
+    };
+  }, [editor]);
+
+  useLayoutEffect(() => {
+    onPreview(preview);
+    const row = popup.current?.querySelector<HTMLElement>('[aria-selected="true"]');
+    const list = row?.parentElement;
+    if (!row || !list) return;
+    // Scroll only the results, never the conversation behind them.
+    const top = row.offsetTop;
+    const bottom = top + row.offsetHeight;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
+  }, [preview, onPreview, active, query]);
+
+  useLayoutEffect(() => {
+    const outside = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && popup.current?.contains(target)) return;
+      if (target === editor.current) {
+        if (event.type === 'focusin') {
+          onClose(!composing.current && input.current?.value === query && preview ? preview : null, false);
+        }
+      } else {
+        onClose(null, false);
+      }
+    };
+    const leaveWindow = () => onClose(null, false);
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('focusin', outside, true);
+    window.addEventListener('blur', leaveWindow);
+    return () => {
+      document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('focusin', outside, true);
+      window.removeEventListener('blur', leaveWindow);
+    };
+  }, [editor, onClose, preview, query]);
+
+  return createPortal(
+    <div className="composer-popup prompt-history" ref={popup} style={position}>
+      <div className="prompt-history-header">
+        <History size={14} aria-hidden="true" />
+        <input
+          ref={input}
+          type="search"
+          role="combobox"
+          aria-label="Search sent prompts"
+          aria-autocomplete="list"
+          aria-expanded="true"
+          aria-controls={id}
+          aria-activedescendant={selected ? id + '-' + selected.index : undefined}
+          placeholder="Search sent prompts"
+          autoComplete="off"
+          autoCorrect="off"
+          spellCheck={false}
+          maxLength={256}
+          value={query}
+          onChange={(event) => { setQuery(event.currentTarget.value); setActive(0); }}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={() => { composing.current = false; }}
+          onKeyDown={(event) => {
+            event.stopPropagation();
+            if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              onClose(null, true);
+            } else if (event.key === 'Enter' || event.key === 'Tab') {
+              event.preventDefault();
+              if (event.repeat || event.currentTarget.value !== query) return;
+              if (selected || event.key === 'Tab') onClose(preview || null, true);
+            } else if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') &&
+                !event.metaKey && !event.altKey && !event.ctrlKey) {
+              event.preventDefault();
+              const delta = event.key === 'ArrowUp' ? -1 : 1;
+              setActive((at) => Math.max(0, Math.min(hits.length - 1, at + delta)));
+            }
+          }}
+        />
+        <span className="muted" aria-hidden="true">{selected ? active + 1 + ' / ' + hits.length : '0'}</span>
+      </div>
+      <div role="listbox" aria-label="Sent prompts" id={id} className="prompt-history-list">
+        {hits.map((item, at) => (
+          <div
+            key={item.index}
+            id={id + '-' + item.index}
+            role="option"
+            className={'composer-popup-row' + (at === active ? ' is-active' : '')}
+            aria-selected={at === active}
+            onPointerMove={(event) => {
+              if (event.pointerType !== 'touch' && !composing.current) setActive(at);
+            }}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              if (!composing.current && input.current?.value === query) onClose(entries[item.index]!, true);
+            }}
+          >
+            <span dir="auto">{item.before}{item.match && <mark>{item.match}</mark>}{item.after}</span>
+          </div>
+        ))}
+      </div>
+      {!hits.length && <div className="composer-popup-empty" role="status">No matching prompts</div>}
+    </div>, document.body,
+  );
+}

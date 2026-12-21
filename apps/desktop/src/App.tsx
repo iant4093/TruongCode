@@ -1176,6 +1176,7 @@ interface AppState {
   fileViewerOpen: boolean;
   fileViewerPath: string;
   fileViewerLine?: number;
+  fileViewerEndLine?: number;
   /** One local Markdown jump, never part of persisted file tabs or scroll positions. */
   fileViewerHeading?: {
     heading: string;
@@ -1996,7 +1997,7 @@ export function App() {
           next.phase !== 'ready' || next.setupReconfigure)) {
       next = {
         ...next, fileViewerOpen: false, quickOpenOpen: false, fileViewerPath: '',
-        fileViewerLine: undefined, fileViewerFile: null, fileViewerLoading: false,
+        fileViewerLine: undefined, fileViewerEndLine: undefined, fileViewerFile: null, fileViewerLoading: false,
         fileViewerError: null,
       };
     }
@@ -10487,7 +10488,7 @@ export function App() {
       s.fast?.status !== 'confirming';
   }
 
-  function dictationAvailable(s: AppState): boolean {
+  function primaryComposerAvailable(s: AppState): boolean {
     return workbenchInputAvailable(s) && !selectionTransition(s) && !s.attachmentRead &&
       !s.board.cancelling && !s.workspaceDock.expanded && workerParentId(s.board) === null &&
       (s.board.activeSession?.id ?? null) === s.board.activeSessionId;
@@ -11590,7 +11591,10 @@ export function App() {
       !cur.deleteTarget && !cur.rewindTarget && !cur.moveTarget && cur.fast?.status !== 'confirming';
   }
 
-  async function loadFileViewer(path: string, line?: number, changedTabs?: FileTabs, heading?: string) {
+  async function loadFileViewer(
+    path: string, line?: number, changedTabs?: FileTabs,
+    { heading, endLine }: { heading?: string; endLine?: number } = {},
+  ) {
     const cur = ref.current;
     if (cur.workspaceBusy || cur.pendingSessionId !== null || cur.phase !== 'ready' ||
         cur.view !== 'workbench') return;
@@ -11612,6 +11616,7 @@ export function App() {
       fileViewerOpen: true,
       fileViewerPath: path,
       fileViewerLine: line,
+      fileViewerEndLine: endLine,
       fileViewerHeading: jump,
       fileViewerLoading: true,
       fileViewerError: null,
@@ -11684,7 +11689,8 @@ export function App() {
   }
 
   function retryFileViewer() {
-    if (ref.current.fileViewerPath.length > 0) void loadFileViewer(ref.current.fileViewerPath, ref.current.fileViewerLine);
+    const { fileViewerPath, fileViewerLine, fileViewerEndLine } = ref.current;
+    if (fileViewerPath) void loadFileViewer(fileViewerPath, fileViewerLine, undefined, { endLine: fileViewerEndLine });
   }
 
   /**
@@ -11744,6 +11750,7 @@ export function App() {
       fileViewerOpen: false,
       fileViewerPath: '',
       fileViewerLine: undefined,
+      fileViewerEndLine: undefined,
       fileViewerFile: null,
       fileViewerLoading: false,
       fileViewerError: null,
@@ -14787,10 +14794,20 @@ export function App() {
   }, [state.composerOwner, state.composerRevision, state.selectionRevision, state.composerMenu]);
   // The callback identity also marks the original draft revision. Revalidate
   // live refs before accepting native events arriving between React commits.
-  const ownsDictation = useCallback(() =>
+  const ownsPrimaryPrompt = useCallback(() =>
     ownsAction() && state.preferences.activeTabId === ref.current.preferences.activeTabId &&
-    dictationAvailable(ref.current) && !sendInFlightRef.current && !mcpPromptBusyRef.current,
+    primaryComposerAvailable(ref.current) && !sendInFlightRef.current && !mcpPromptBusyRef.current,
   [ownsAction, state.preferences.activeTabId]);
+  const historyEntries = promptHistoryRef.current;
+  const promptHistory = useMemo(() => ({
+    entries: historyEntries,
+    current: () => {
+      const cur = ref.current;
+      return ownsPrimaryPrompt() && promptHistoryRef.current === historyEntries &&
+        !cur.shellMode && !cur.draft && !cur.pendingAttachments.length && !cur.quotes.length &&
+        cur.historyCursor === null;
+    },
+  }), [historyEntries, ownsPrimaryPrompt]);
   const onWorkspaceAccess = useCallback(() => {
     if (ownsAction()) openWorkspaceAccess();
   }, [ownsAction, state.workspaceAccess]);
@@ -15576,7 +15593,7 @@ export function App() {
           return;
         }
         fileViewerReturnFocusRef.current = anchor;
-        void loadFileViewer(target.path, target.line, undefined, target.heading);
+        void loadFileViewer(target.path, target.line, undefined, target);
       },
     };
   }, [board.activeSessionId, board.workspacePath]);
@@ -17477,7 +17494,8 @@ export function App() {
             ) : <Composer
               attachFileRef={attachFileRef}
               composeTarget={composeInput.target}
-              ownsDictation={dictationAvailable(state) ? ownsDictation : undefined}
+              ownsDictation={primaryComposerAvailable(state) ? ownsPrimaryPrompt : undefined}
+              promptHistory={primaryComposerAvailable(state) ? promptHistory : undefined}
               sessionId={board.activeSessionId}
               onShell={enterShell}
               value={state.draft}
@@ -18072,9 +18090,10 @@ export function App() {
           )}
           {state.fileViewerOpen && (
             <FileViewer
-              key={filePositionKey + ':' + (state.fileViewerLine ?? '')}
+              key={filePositionKey + ':' + (state.fileViewerLine ?? '') + ':' + (state.fileViewerEndLine ?? '')}
               suspended={modalOpen || activeSecretRequest !== null}
               initialLine={state.fileViewerLine}
+              initialEndLine={state.fileViewerEndLine}
               initialHeading={state.fileViewerHeading?.file ? state.fileViewerHeading.heading : undefined}
               currentFile={currentFileLink}
               onHeadingHandled={() => update((s) => s.fileViewerHeading === state.fileViewerHeading
@@ -18136,8 +18155,8 @@ export function App() {
               onReveal={(path) => {
                 void handleRevealInFiles(path);
               }}
-              onOpenFile={(next, line, heading) => {
-                if (currentFileLink()) void loadFileViewer(next, line, undefined, heading);
+              onOpenFile={(next, line, heading, endLine) => {
+                if (currentFileLink()) void loadFileViewer(next, line, undefined, { heading, endLine });
               }}
             />
           )}

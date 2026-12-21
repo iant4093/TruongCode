@@ -71,6 +71,8 @@ mod clipboard;
 mod credentials_host;
 #[path = "diff_host.rs"]
 mod diff_host;
+#[path = "directory.rs"]
+mod directory;
 #[path = "excerpt_host.rs"]
 mod excerpt_host;
 #[path = "export_host.rs"]
@@ -914,6 +916,13 @@ impl Host {
                 }
                 maybe_background = self.bg_rx.recv() => {
                     if let Some(message) = maybe_background {
+                        // A fast local command may finish before any frame is
+                        // painted. Bind its review to the same job as the result.
+                        if let (Some(surface),Background::UserShell{job_id,session,..}) = (&mini, &message) {
+                            if self.session_id==*session && self.active_job==Some(*job_id) {
+                                surface.review_shell(&mut self.state);
+                            }
+                        }
                         self.handle_background(message).await;
                         dirty = true;
                     }
@@ -3188,6 +3197,7 @@ impl Host {
                 kind,
                 text,
             } => {
+                self.remember_directory(job_id, session, kind);
                 self.finish_user_shell(job_id, session, kind, text);
             }
             Background::ShellCompleted { session_id } => {

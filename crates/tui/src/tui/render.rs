@@ -1535,6 +1535,7 @@ fn render_composer(
 /// confirmation, an exit warning or the controls for a running turn.
 fn show_footer(state: &AppState) -> bool {
     state.view.prompt_hints
+        || state.can_close_shell_review()
         || !state.overlay.is_none()
         || state.pending_permission.is_some()
         || state.pending_question.is_some()
@@ -1617,6 +1618,17 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         Overlay::Slash { .. } => {
             add_key_hint(&mut spans, "↑ ↓", "select", theme);
             add_key_hint(&mut spans, "Enter / Tab", "run", theme);
+            add_key_hint(&mut spans, "Esc", "close", theme);
+        }
+        Overlay::Files { query, .. } if state.file_menu.directory => {
+            add_key_hint(&mut spans, "↑ ↓", "select", theme);
+            add_key_hint(&mut spans, "Tab", "browse folder", theme);
+            let action = if state.file_menu.navigated || query.is_empty() {
+                "insert path"
+            } else {
+                "use typed path"
+            };
+            add_key_hint(&mut spans, "Enter", action, theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
         Overlay::Files {
@@ -2036,6 +2048,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             } else if state.user_shell == UserShell::Running {
                 add_key_hint(&mut spans, "Esc / Ctrl+C", "cancel command", theme);
                 add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
+            } else if state.can_close_shell_review() {
+                add_key_hint(&mut spans, "Esc / F12", "return to Mini", theme);
+                add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
             } else if state.worker_parent.is_some() {
                 add_key_hint(&mut spans, "Ctrl+X ↑", "parent", theme);
                 add_key_hint(&mut spans, "Ctrl+X ← →", "siblings", theme);
@@ -2329,7 +2344,20 @@ fn render_file_popup(
         Status::Unavailable => " · unavailable",
         Status::Idle | Status::Ready => "",
     };
-    let title = if query.is_empty() {
+    let directory = state.file_menu.directory;
+    let picking = !directory || query.is_empty() || state.file_menu.navigated;
+    let title = if directory {
+        let action = if picking {
+            "Enter fill"
+        } else {
+            "Enter typed path"
+        };
+        if rect.width < 54 {
+            format!(" /cd{status} · Tab drill ")
+        } else {
+            format!(" /cd{status} · Tab drill · ↑↓ choose · {action} ")
+        }
+    } else if query.is_empty() {
         format!(" files{status} ")
     } else {
         let budget = usize::from(rect.width).saturating_sub(status.chars().count() + 5);
@@ -2348,9 +2376,12 @@ fn render_file_popup(
     let mut lines: Vec<Line<'static>> = Vec::new();
     if matches.is_empty() {
         let message = match state.file_menu.status {
+            Status::Searching if directory => "Finding directories…",
             Status::Searching => "Searching workspace…",
             Status::Partial => "Search limit reached · narrow the query",
+            Status::Unavailable if directory => "Directory suggestions unavailable",
             Status::Unavailable => "Workspace search unavailable",
+            _ if directory => "No matching directories",
             _ if state.workspace_files.is_empty() => "No workspace files indexed",
             _ => "No matching workspace files",
         };
@@ -2361,7 +2392,7 @@ fn render_file_popup(
     } else {
         let window = visible_window(selected, matches.len(), inner_height);
         for (position, file) in matches.iter().enumerate().skip(window).take(inner_height) {
-            let is_selected = position == selected;
+            let is_selected = picking && position == selected;
             let marker = if is_selected { "▸ " } else { "  " };
             let marker_style = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
             let mut spans = vec![Span::styled(marker, marker_style)];

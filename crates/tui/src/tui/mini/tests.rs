@@ -486,3 +486,131 @@ fn mini_staged_images_stay_on_the_alternate_screen_even_when_previews_are_enable
             && !scrollback.contains("iVBOR")
     );
 }
+
+#[test]
+fn shell_review_is_bound_to_the_original_session_and_to_bang_commands() {
+    let mut state = demo();
+    let view = Surface::new(&state, true).unwrap();
+    for phase in [
+        UserShell::Off,
+        UserShell::Editing,
+        UserShell::ChangingDirectory,
+    ] {
+        state.user_shell = phase;
+        view.review_shell(&mut state);
+        assert!(!state.mini_shell_review);
+    }
+    state.user_shell = UserShell::Running;
+    let id = state.session_id;
+    state.session_id = Some(Uuid::new_v4());
+    view.review_shell(&mut state);
+    assert!(!state.mini_shell_review);
+    state.session_id = id;
+    state.workspace_root = "/other".into();
+    view.review_shell(&mut state);
+    assert!(!state.mini_shell_review);
+    state.workspace_root = "/start".into();
+    state.worker_parent = Some(Uuid::new_v4());
+    view.review_shell(&mut state);
+    assert!(!state.mini_shell_review);
+    state.worker_parent = None;
+    view.review_shell(&mut state);
+    assert!(state.mini_shell_review);
+}
+
+#[test]
+fn shell_review_does_not_intercept_edits_or_modal_keys_and_honors_hidden_hints() {
+    let mut state = demo();
+    let mut view = Surface::new(&state, true).unwrap();
+    let size = Size::new(84, 24);
+    state.view.prompt_hints = false;
+    state.user_shell = UserShell::Running;
+    view.review_shell(&mut state);
+    state.user_shell = UserShell::Off;
+    state.push_notice(NoticeKind::Success, "Local shell\nPRIVATE_ROWS");
+    assert!(!view.eligible(&state, size));
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(size.width, size.height))
+            .unwrap();
+    terminal
+        .draw(|frame| crate::tui::render::draw_interactive(frame, &mut state))
+        .unwrap();
+    let shown: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(
+        shown.contains("PRIVATE_ROWS") && shown.contains("return to Mini"),
+        "{shown}"
+    );
+    let escape = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    state.open_help();
+    assert!(!view.toggle(&mut state, &escape));
+    state.close_overlay();
+    state.composer.insert_str("private draft");
+    assert!(!view.toggle(&mut state, &escape));
+    assert_eq!(state.composer.text(), "private draft");
+    state.composer.clear();
+    assert!(!view.toggle(
+        &mut state,
+        &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT))
+    ));
+    assert!(!view.toggle(
+        &mut state,
+        &Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat
+        ))
+    ));
+    assert!(state.can_close_shell_review());
+    assert!(view.toggle(&mut state, &escape));
+    assert!(!state.mini_shell_review && state.suppress_repeat);
+    assert!(view.eligible(&state, size));
+    let primary = paint(&mut view, &state, 84);
+    assert!(!primary.contains("PRIVATE_ROWS") && !primary.contains("private draft"));
+    assert!(!view.toggle(&mut state, &escape));
+}
+
+#[test]
+fn shell_review_return_prints_split_replies_once_with_clean_row_boundaries() {
+    let mut state = demo();
+    state.view.hide_tool_details = true;
+    let id = Uuid::new_v4();
+    let mut card = ToolCard::new(
+        "private_call",
+        "private_tool",
+        serde_json::json!({"input":"private_field"}),
+    );
+    card.message_id = Some(id);
+    state.transcript = vec![
+        TranscriptEntry::User {
+            text: "private_prompt".into(),
+        },
+        answer(id, "split "),
+        TranscriptEntry::Tool(Box::new(card)),
+        answer(id, "reply\nnext row"),
+    ];
+    let mut view = Surface::new(&state, true).unwrap();
+    state.user_shell = UserShell::Running;
+    view.review_shell(&mut state);
+    state.user_shell = UserShell::Off;
+    state.push_notice(NoticeKind::Warning, "private_cancelled");
+    let toggle = Event::Key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+    assert!(view.toggle(&mut state, &toggle));
+    let shown = paint(&mut view, &state, 42);
+    assert!(
+        shown.contains(
+            "  > Prompt sent\r\n  Tools used  1\r\n  Assistant\r\n  split reply\r\n  next row\r\n"
+        ),
+        "{shown:?}"
+    );
+    assert!(!shown.contains("private_"));
+    state.transcript.push(answer(id, "split reply\nnext row"));
+    state.transcript_epoch += 1;
+    let again = paint(&mut view, &state, 90);
+    assert!(!again.contains("split reply") && !again.contains("private_"));
+}

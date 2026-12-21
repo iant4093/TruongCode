@@ -51,6 +51,60 @@ afterEach(() => {
   container.remove();
 });
 
+describe('Visual source references', () => {
+  function show(initialLine: number, initialEndLine: number, source = file, suspended = false) {
+    act(() => root.render(createElement(FileSource, { initialLine, initialEndLine, file: source, context, suspended })));
+  }
+
+  it('focuses the first referenced line without selecting it, then yields to a real selection', () => {
+    show(2, 4);
+    expect(document.activeElement).toBe(line(2));
+    expect(line(2).getAttribute('aria-description')).toContain('Lines 2–4 highlighted');
+    expect(container.querySelectorAll('[data-jump-range]')).toHaveLength(3);
+    expect(container.querySelectorAll('[data-jump]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-selected]')).toHaveLength(0);
+    expect(attach().disabled).toBe(true);
+    expect(shortcut().defaultPrevented).toBe(false);
+    expect(add).not.toHaveBeenCalled();
+    act(() => line(4).click());
+    expect(container.querySelectorAll('[data-jump-range]')).toHaveLength(0);
+    expect(container.querySelectorAll('[data-selected]')).toHaveLength(1);
+    expect(attach().disabled).toBe(false);
+    act(() => attach().click());
+    expect(add).toHaveBeenCalledExactlyOnceWith({
+      role: 'file', detail: 'src/a.rs:4', turnId: '', messageId: null, text: '\treturn x;',
+    });
+  });
+
+  it('clips away an incomplete line and discards stale numbering on refresh', () => {
+    const clipped = { ...file, truncated: true };
+    show(3, 10, clipped);
+    expect(container.querySelectorAll('[data-jump-range]')).toHaveLength(2);
+    expect(line(5).parentElement?.hasAttribute('data-jump-range')).toBe(false);
+    expect(container.textContent).toContain('Lines 3–4 highlighted (requested through 10)');
+    act(() => line(1).focus());
+    show(3, 10, { ...clipped, content: 'a\nb\nc\nd\n' });
+    expect(document.activeElement).toBe(line(1));
+    expect(container.querySelector('[data-jump-range]')).toBeNull();
+    expect(attach().disabled).toBe(true);
+  });
+
+  it('caps very large references without adding rows or selecting new content', () => {
+    show(3, 0xffff_ffff, { ...file, content: 'entry\n'.repeat(2004) });
+    expect(container.querySelectorAll('[data-line]')).toHaveLength(2004);
+    expect(container.querySelectorAll('[data-jump-range]')).toHaveLength(2000);
+    expect(container.textContent).toContain('Lines 3–2002 highlighted (requested through 4294967295)');
+    expect(attach().disabled).toBe(true);
+  });
+
+  it('does not jump into a suspended viewer or replay when the priority dialog closes', () => {
+    show(2, 3, file, true);
+    show(2, 3);
+    expect(document.activeElement).not.toBe(line(2));
+    expect(container.querySelector('[data-jump-range]')).toBeNull();
+  });
+});
+
 describe('File context for a chat', () => {
   it('captures a reversed range with layout and line provenance, and supports dedupe and removal', () => {
     render();
@@ -74,9 +128,22 @@ describe('File context for a chat', () => {
   it('captures complete lines from native text selection and excludes a zero-offset endpoint', () => {
     render();
     const range = document.createRange();
-    const text = (n: number) => container.querySelector('[data-line="' + n + '"] code')!.firstChild!;
-    range.setStart(text(2), 4);
-    range.setEnd(text(5), 0);
+    // Shiki may have already split the source into token spans by the
+    // time the user starts selecting. Keep both endpoints at the exact
+    // same character offsets in either DOM.
+    function point(line: number, offset: number): [Node, number] {
+      const code = container.querySelector('[data-line="' + line + '"] code')!;
+      const text = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+      for (let node = text.nextNode(); node; node = text.nextNode()) {
+        const length = node.nodeValue!.length;
+        if (offset <= length) return [node, offset];
+        offset -= length;
+      }
+      throw new Error('Selection endpoint is outside the source line');
+    }
+    range.setStart(...point(2, 4));
+    range.setEnd(...point(5, 0));
+    expect(range.toString().startsWith('t x = 2;')).toBe(true);
     act(() => {
       const selection = document.getSelection()!;
       selection.removeAllRanges();

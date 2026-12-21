@@ -637,8 +637,16 @@ describe('Markdown preview destinations', () => {
 
   it('routes source lines and ranges without confusing ordinary headings', () => {
     expect(previewDestination('#L0', path)).toEqual({ kind: 'line', path, line: 1 });
-    for (const suffix of ['#L17', '#L17-L23', '#L17-23', '?view=raw#L17']) {
+    for (const suffix of ['#L17', '#L17-L17', '?view=raw#L17']) {
       expect(previewDestination('../src.rs' + suffix, path)).toEqual({ kind: 'line', path: 'src.rs', line: 17 });
+    }
+    for (const suffix of ['#L17-L23', '#L17-23', '?view=raw#L17%2DL23']) {
+      expect(previewDestination('../src.rs' + suffix, path)).toEqual({
+        kind: 'line', path: 'src.rs', line: 17, endLine: 23,
+      });
+    }
+    for (const suffix of ['#L0-L3', '#L17-L1', '#L3-4294967296']) {
+      expect(previewDestination('../src.rs' + suffix, path)).toEqual({ kind: 'blocked' });
     }
     expect(previewDestination('#L1-introduction', path)).toEqual({ kind: 'heading', path, heading: 'L1-introduction' });
     expect(previewDestination('#L4294967296', path)).toEqual({ kind: 'heading', path, heading: 'L4294967296' });

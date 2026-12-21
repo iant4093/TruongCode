@@ -1362,6 +1362,8 @@ struct VariantRequest {
 pub struct AppState {
     /// Affects display only. The runner and fork paths use stored history.
     pub(crate) mini_replay: Option<usize>,
+    /// A completed local ! command is being reviewed on Mini's private screen.
+    pub(super) mini_shell_review: bool,
     /// Only a regular, unmodified primary Build turn may inspect live shells.
     pub(super) shell_turn: Option<u64>,
     /// Exact primary turn minted by the host. Never set by the reducer.
@@ -1561,6 +1563,7 @@ impl AppState {
             .unwrap_or_else(|| workspace_root.display().to_string());
         Self {
             mini_replay: None,
+            mini_shell_review: false,
             shell_turn: None,
             live_tab_job: None,
             mini_turn: None,
@@ -1817,6 +1820,7 @@ impl AppState {
             self.pending_files = Default::default();
         }
         self.user_shell = UserShell::Off;
+        self.mini_shell_review = false;
         self.followups.pause();
         self.live_tab_job = None;
         self.session_id = Some(session.id);
@@ -3773,10 +3777,19 @@ impl AppState {
                 *selected = wrap_index(*selected, len, delta);
             }
             Overlay::Files {
-                selected, matches, ..
+                selected,
+                matches,
+                query,
+                ..
             } => {
                 let len = matches.len();
-                *selected = wrap_index(*selected, len, delta);
+                let first_move =
+                    self.file_menu.directory && !query.is_empty() && !self.file_menu.navigated;
+                *selected = if first_move && delta > 0 {
+                    0
+                } else {
+                    wrap_index(*selected, len, delta)
+                };
                 self.file_menu.navigate(len > 0);
             }
             Overlay::Model { .. } => {}
@@ -4206,10 +4219,13 @@ impl AppState {
                         self.suppress_repeat = true;
                         Vec::new()
                     }
-                    BuiltinCommand::Cd
-                    | BuiltinCommand::Rename
-                    | BuiltinCommand::Attach
-                    | BuiltinCommand::Detach => {
+                    BuiltinCommand::Cd => {
+                        self.composer.set_text("/cd ");
+                        self.refresh_completion_overlay();
+                        self.suppress_repeat = true;
+                        Vec::new()
+                    }
+                    BuiltinCommand::Rename | BuiltinCommand::Attach | BuiltinCommand::Detach => {
                         self.composer.set_text(&format!("/{} ", builtin.name()));
                         Vec::new()
                     }
@@ -4334,6 +4350,16 @@ impl AppState {
                 selected: 0,
                 matches,
                 token_start,
+            };
+            return;
+        }
+        if let Some((token_start, query)) = self.directory_query() {
+            self.file_menu.directory = true;
+            self.overlay = Overlay::Files {
+                token_start,
+                query,
+                matches: Vec::new(),
+                selected: 0,
             };
             return;
         }

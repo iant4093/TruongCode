@@ -23,6 +23,47 @@ const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 const SESSION_DELETE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_ERROR_BODY_CHARS: usize = 300;
 
+// A GET reconnect or best-effort DELETE belongs to the session which
+// accepted this credential. It must not read a different account from the
+// current token file or initiate a refresh as the transport shuts down.
+struct SessionBearer {
+    order: u64,
+    session: Option<String>,
+    value: HeaderValue,
+}
+
+#[derive(Default)]
+struct AcceptedBearer(StdMutex<Option<SessionBearer>>);
+
+impl AcceptedBearer {
+    fn accept(&self, mut bearer: SessionBearer, response: &HeaderMap) {
+        if let Some(value) = session_header(response) {
+            bearer.session = Some(value.to_owned());
+        }
+        let mut previous = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if previous
+            .as_ref()
+            .is_none_or(|prior| prior.order < bearer.order)
+        {
+            *previous = Some(bearer);
+        }
+    }
+    fn apply(&self, headers: &mut HeaderMap, session: Option<&str>) {
+        let saved = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(bearer) = saved.as_ref().filter(|s| s.session.as_deref() == session) {
+            headers.insert(AUTHORIZATION, bearer.value.clone());
+        }
+    }
+}
+
+fn session_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 /// Streamable HTTP JSON-RPC transport.
 pub(crate) struct HttpTransport {
     server: String,
@@ -33,6 +74,8 @@ pub(crate) struct HttpTransport {
     /// transport only sends the configured headers (stdio/`oauth = false`/plain
     /// HTTP servers keep the pre-T67 behaviour).
     oauth: Option<Arc<HttpOAuth>>,
+    accepted: Arc<AcceptedBearer>,
+    auth_order: AtomicU64,
     session_id: StdMutex<Option<String>>,
     protocol_version: StdMutex<Option<String>>,
     /// T87: handler for server notifications received on SSE/JSON payloads.
@@ -117,6 +160,8 @@ impl HttpTransport {
             client,
             custom_headers,
             oauth,
+            accepted: Arc::default(),
+            auth_order: AtomicU64::new(0),
             session_id: StdMutex::new(None),
             protocol_version: StdMutex::new(None),
             notification_handler: StdMutex::new(None),
@@ -147,12 +192,7 @@ impl HttpTransport {
     }
 
     fn remember_session(&self, headers: &HeaderMap) {
-        if let Some(value) = headers
-            .get(SESSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
+        if let Some(value) = session_header(headers) {
             *self
                 .session_id
                 .lock()
@@ -315,8 +355,8 @@ impl HttpTransport {
             if super::modern::is_modern(message) {
                 super::modern::route(&mut headers, message, method, schema)?;
             }
-            if let Some(token) = token.as_deref() {
-                let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+            let sent = if let Some(token) = token.as_deref() {
+                let mut value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
                     McpError::AuthRequired {
                         server: self.server.clone(),
                         message: format!(
@@ -325,8 +365,16 @@ impl HttpTransport {
                         ),
                     }
                 })?;
-                headers.insert(AUTHORIZATION, value);
-            }
+                value.set_sensitive(true);
+                headers.insert(AUTHORIZATION, value.clone());
+                Some(SessionBearer {
+                    order: self.auth_order.fetch_add(1, Ordering::Relaxed),
+                    session: session_header(&headers).map(str::to_owned),
+                    value,
+                })
+            } else {
+                None
+            };
             let response = self
                 .client
                 .post(self.url.clone())
@@ -345,6 +393,11 @@ impl HttpTransport {
                     "MCP redirect refused (HTTP {}). Configure the final server URL.",
                     response.status().as_u16()
                 )));
+            }
+            if response.status().is_success() {
+                if let Some(bearer) = sent {
+                    self.accepted.accept(bearer, response.headers());
+                }
             }
             if response.status() != StatusCode::UNAUTHORIZED {
                 return Ok(response);
@@ -473,7 +526,7 @@ impl HttpTransport {
         };
         let client = self.client.clone();
         let url = self.url.clone();
-        let oauth = self.oauth.clone();
+        let accepted = Arc::clone(&self.accepted);
         let closed = Arc::clone(&self.closed);
         let custom_headers = self.custom_headers.clone();
         let session = self.session_id();
@@ -496,11 +549,7 @@ impl HttpTransport {
                         headers.insert(HeaderName::from_static(PROTOCOL_HEADER), value);
                     }
                 }
-                if let Some(token) = oauth.as_ref().and_then(|oauth| oauth.peek_access_token()) {
-                    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
-                        headers.insert(AUTHORIZATION, value);
-                    }
-                }
+                accepted.apply(&mut headers, session.as_deref());
                 let started = tokio::time::Instant::now();
                 let response = match client.get(url.clone()).headers(headers).send().await {
                     Ok(response) => response,
@@ -796,15 +845,7 @@ impl RpcTransport for HttpTransport {
             return;
         };
         let mut headers = self.custom_headers.clone();
-        if let Some(token) = self
-            .oauth
-            .as_ref()
-            .and_then(|oauth| oauth.peek_access_token())
-        {
-            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
-                headers.insert(AUTHORIZATION, value);
-            }
-        }
+        self.accepted.apply(&mut headers, Some(&session));
         if let Ok(value) = HeaderValue::from_str(&session) {
             headers.insert(HeaderName::from_static(SESSION_HEADER), value);
         }

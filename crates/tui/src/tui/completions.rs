@@ -916,6 +916,27 @@ pub(super) fn initial_files(access: &Access) -> Vec<String> {
     files
 }
 
+/// Return real, visible directory names only. Use the same limits, policy,
+/// and cancellation path as metadata-only file completions.
+pub(super) fn directory_candidates(
+    access: &Access,
+    parent: &Path,
+    recent: &[PathBuf],
+) -> (Vec<String>, bool) {
+    let root = &access.ctx.workspace_root;
+    if !access.directory(root) || !access.directory(parent) {
+        return (Vec::new(), false);
+    }
+    collect_flat_candidates(
+        root,
+        MAX_SEARCH_CANDIDATES,
+        SEARCH_WALK_TIME_BUDGET,
+        Some(access),
+        None,
+        Some((parent, recent)),
+    )
+}
+
 /// A deep lookup uses the existing bounded index and fuzzy ordering. Keep
 /// ranking cancellable and avoid materializing every match in a large tree.
 pub(super) fn search_files(
@@ -938,6 +959,7 @@ pub(super) fn search_files(
         } else {
             folder.map(|path| (path, false))
         },
+        None,
     );
     let (base, ranged) = super::file_search::mention_query(query);
     let mut best = Vec::new();
@@ -1033,7 +1055,7 @@ fn collect_workspace_candidates(
     }
     match bucket_quota {
         Some(quota) => collect_bucketed_candidates(root, budget, quota, time_budget, None),
-        None => collect_flat_candidates(root, budget, time_budget, None, None).0,
+        None => collect_flat_candidates(root, budget, time_budget, None, None, None).0,
     }
 }
 
@@ -1210,6 +1232,7 @@ fn collect_flat_candidates(
     time_budget: Duration,
     access: Option<&Access>,
     folder: Option<(&str, bool)>,
+    directories: Option<(&Path, &[PathBuf])>,
 ) -> (Vec<String>, bool) {
     let mut builder = workspace_walk_builder(root);
     let directory = if let Some((folder, direct)) = folder {
@@ -1264,6 +1287,27 @@ fn collect_flat_candidates(
                     return ignore::WalkState::Continue;
                 }
             };
+            // /cd walks only ancestors of the requested folder or a
+            // remembered destination. Start at the root so ignored parents
+            // and denied directories cannot be bypassed by typing their names.
+            let mut next = ignore::WalkState::Continue;
+            if let Some((parent, recent)) = directories {
+                let path = entry.path();
+                if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                    return ignore::WalkState::Skip;
+                }
+                let descend = parent.starts_with(path)
+                    || recent
+                        .iter()
+                        .any(|dir| dir != path && dir.starts_with(path));
+                let include = path.parent() == Some(parent) || recent.iter().any(|dir| dir == path);
+                if !descend && !include {
+                    return ignore::WalkState::Skip;
+                }
+                if !descend {
+                    next = ignore::WalkState::Skip;
+                }
+            }
             if directory.as_ref().is_some_and(|folder| {
                 !entry.path().starts_with(folder) && !folder.starts_with(entry.path())
             }) {
@@ -1296,7 +1340,7 @@ fn collect_flat_candidates(
                 stop.store(true, Ordering::Relaxed);
                 return ignore::WalkState::Quit;
             }
-            ignore::WalkState::Continue
+            next
         })
     });
     let mut guard = candidates

@@ -22,6 +22,7 @@ const DEBOUNCE: Duration = Duration::from_millis(110);
 pub(super) struct Index {
     policy: Arc<dyn PermissionRequester>,
     active: Option<Search>,
+    pub(super) directories: super::directory::Directories,
 }
 
 struct Search {
@@ -56,6 +57,7 @@ impl Index {
             Self {
                 policy: runner.config().permission_requester.clone(),
                 active: None,
+                directories: Default::default(),
             },
             files,
         )
@@ -63,6 +65,7 @@ impl Index {
 
     pub(super) fn cancel(&mut self) {
         self.active = None;
+        self.directories.listing = None;
     }
 
     #[cfg(test)]
@@ -142,7 +145,9 @@ impl Host {
 
     fn clear_file_results(&mut self, status: Status) {
         self.file_index.cancel();
+        let directory = self.state.file_menu.directory;
         self.state.file_menu.reset();
+        self.state.file_menu.directory = directory;
         self.state.file_menu.status = status;
         if let Overlay::Files {
             matches, selected, ..
@@ -182,6 +187,13 @@ impl Host {
             self.clear_file_results(Status::Unavailable);
             return;
         };
+        if target.directory {
+            let Some(listing) = self.directory_listing(&target.query, &access) else {
+                self.clear_file_results(Status::Unavailable);
+                return;
+            };
+            self.file_index.directories.listing = Some(listing);
+        }
         // Prune cached names again to catch deletions and link swaps since
         // startup. The asynchronous lookup may then add more candidates.
         if let Overlay::Files {
@@ -203,7 +215,7 @@ impl Host {
             self.state.file_menu.needs_frame |= matches.len() != old_len;
             *selected = (*selected).min(matches.len().saturating_sub(1));
         }
-        if target.query.is_empty() {
+        if target.query.is_empty() && !target.directory {
             self.state.file_menu.status = Status::Ready;
             return;
         }
@@ -212,6 +224,7 @@ impl Host {
         let worker = access.clone();
         let query = target.query.clone();
         let folder = target.folder.clone();
+        let listing = self.file_index.directories.listing.clone();
         let task = tokio::spawn(async move {
             tokio::time::sleep(DEBOUNCE).await;
             if worker.cancelled() {
@@ -219,7 +232,11 @@ impl Host {
             }
             let scoped = worker.clone();
             let result = tokio::task::spawn_blocking(move || {
-                search_files(&scoped, &query, folder.as_deref())
+                if let Some(listing) = listing {
+                    listing.search(&scoped)
+                } else {
+                    search_files(&scoped, &query, folder.as_deref())
+                }
             })
             .await
             .ok();
@@ -260,6 +277,10 @@ impl Host {
             self.clear_file_results(Status::Unavailable);
             return;
         };
+        if active.target.directory && !self.current_listing() {
+            self.clear_file_results(Status::Unavailable);
+            return;
+        }
         let visible =
             |path: &str| active.access.entry(path) && editor::validate(path, &values).is_ok();
         let Overlay::Files {
@@ -271,6 +292,32 @@ impl Host {
         else {
             return;
         };
+        if active.target.directory {
+            let Some(listing) = self.file_index.directories.listing.as_mut() else {
+                return;
+            };
+            let Some((paths, partial)) = result else {
+                self.clear_file_results(Status::Unavailable);
+                return;
+            };
+            *matches = paths
+                .iter()
+                .take(crate::tui::completions::MAX_COMPLETION_ITEMS)
+                .filter_map(|path| {
+                    listing.publish(path, &active.access, |value| {
+                        editor::validate(value, &values).is_ok()
+                    })
+                })
+                .collect();
+            *selected = 0;
+            self.state.file_menu.status = if partial {
+                Status::Partial
+            } else {
+                Status::Ready
+            };
+            self.state.file_menu.needs_frame = true;
+            return;
+        }
         let selected_path = if self.state.file_menu.navigated {
             matches.get(*selected).map(|row| row.path.clone())
         } else {
@@ -368,6 +415,17 @@ impl Host {
             || !matches!(&self.state.overlay,
             Overlay::Files{selected,matches,..} if *selected==index && matches.get(index).is_some_and(|row|row.path==path))
         {
+            return;
+        }
+        if target.directory {
+            if !self.file_owner(&target) || self.fill_directory(&target, &path, expand).is_none() {
+                self.clear_file_results(Status::Unavailable);
+                self.state.push_notice(
+                    NoticeKind::Warning,
+                    "Directory unavailable. Refresh the suggestions to choose again.",
+                );
+            }
+            self.file_index.cancel();
             return;
         }
         self.file_index.cancel();

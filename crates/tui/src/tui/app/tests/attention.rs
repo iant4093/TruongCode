@@ -187,7 +187,7 @@ async fn terminal_bell_hidden_question_and_foreground_completion_never_replay_on
     assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
     assert!(host.take_bell(true));
     workspace_shortcut(&mut host, '2').await;
-    assert_eq!(host.session_id, right);
+    assert_eq!(host.session_id, right, "{}", rendered_screen(&host.state));
     assert!(!host.take_bell(true));
     provider.shutdown();
 }

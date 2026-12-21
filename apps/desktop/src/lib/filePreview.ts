@@ -733,7 +733,7 @@ export function classifyPreviewLink(href: string, currentPath: string): PreviewL
 }
 
 export type PreviewDestination = PreviewLinkAction
-  | { kind: 'line'; path: string; line: number }
+  | { kind: 'line'; path: string; line: number; endLine?: number }
   | { kind: 'heading'; path: string; heading: string };
 
 /** Split the fragment before decoding either side. A literal %23 in a local
@@ -753,9 +753,15 @@ export function previewDestination(href: string, currentPath: string): PreviewDe
   }
   if (/[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(heading)) return { kind: 'blocked' };
   const path = action.kind === 'file' ? action.path : currentPath;
-  // The source reader jumps to one line, including the start of #L3-L7.
+  // Preserve explicit source ranges. Single-line #L0 still means the first line.
   const lines = /^L(\d+)(?:-L?(\d+))?$/.exec(heading);
-  if (lines && Number(lines[1]) <= 0xffff_ffff && (!lines[2] || Number(lines[2]) <= 0xffff_ffff)) {
+  if (lines?.[2]) {
+    const line = Number(lines[1]);
+    const endLine = Number(lines[2]);
+    if (line < 1 || endLine < line || endLine > 0xffff_ffff) return { kind: 'blocked' };
+    if (endLine > line) return { kind: 'line', path, line, endLine };
+  }
+  if (lines && Number(lines[1]) <= 0xffff_ffff) {
     return { kind: 'line', path, line: Math.max(1, Number(lines[1])) };
   }
   return { kind: 'heading', path, heading };

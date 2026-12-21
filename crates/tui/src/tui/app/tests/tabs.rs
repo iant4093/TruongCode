@@ -323,3 +323,103 @@ async fn word_delete_stays_in_the_live_editor_without_closing_a_tab() {
     assert!(host.state.composer.history().is_empty() && provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn tabs_replay_again_if_first_title_arrives_between_list_and_switch() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let host = test_host(&f).await;
+    let repo = &host.runtime.repository;
+    let previous = repo.get_session(host.session_id).unwrap().unwrap();
+    let target = saved_session(&host, "", None);
+    let reply = Message::new(
+        target.id,
+        Role::Assistant,
+        vec![MessagePart::Text {
+            text: "latest".into(),
+        }],
+        opencode_core::now_millis(),
+    );
+    let mut loads = Vec::new();
+    let (messages, row) = tab_host::load_checked_tab(repo, &target, |candidate| {
+        loads.push(candidate.title.clone());
+        let messages = load_replay(repo, candidate, None).unwrap();
+        if loads.len() == 1 {
+            repo.update_session_title(previous.id, "First chat")
+                .unwrap();
+            repo.append_message(&reply).unwrap();
+            repo.update_session_title(target.id, "Second chat").unwrap();
+        }
+        Ok(messages)
+    })
+    .unwrap();
+    assert_eq!(loads, ["", "Second chat"]);
+    assert_eq!(row.title, "Second chat");
+    assert_eq!(messages, [reply]);
+    assert_eq!(
+        tab_host::confirmed_row(repo, &previous).unwrap().title,
+        "First chat"
+    );
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tabs_never_accept_an_unrelated_change_as_a_first_title() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let host = test_host(&f).await;
+    let repo = &host.runtime.repository;
+    for change in [
+        "mode",
+        "model",
+        "move",
+        "archive",
+        "delete",
+        "rename",
+        "second rename",
+        "time only",
+        "replaced",
+    ] {
+        let saved = saved_session(&host, if change == "rename" { "named" } else { "" }, None);
+        let mut expected = saved.clone();
+        if change == "replaced" {
+            expected.created_at -= 1;
+        }
+        let mut count = 0;
+        let opened = tab_host::load_checked_tab(repo, &expected, |_| {
+            count += 1;
+            if count == 1 {
+                if change != "time only" {
+                    repo.update_session_title(saved.id, "New title").unwrap();
+                }
+                match change {
+                    "mode" => {
+                        repo.update_session_mode(saved.id, AgentMode::Plan).unwrap();
+                    }
+                    "model" => {
+                        repo.update_session_model(saved.id, "another-model")
+                            .unwrap();
+                    }
+                    "move" => {
+                        repo.move_session_to_workspace(saved.id, "/other").unwrap();
+                    }
+                    "archive" => repo.set_session_archived(saved.id, true).unwrap(),
+                    "delete" => assert!(repo.delete_session(saved.id).unwrap()),
+                    "time only" => {
+                        repo.update_session_title(saved.id, "").unwrap();
+                    }
+                    _ => {}
+                }
+            } else if change == "second rename" {
+                repo.update_session_title(saved.id, "Different title")
+                    .unwrap();
+            }
+            Ok(())
+        });
+        assert!(opened.is_err(), "{change}");
+        assert!(count <= 2);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

@@ -2144,6 +2144,74 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
+.composer-popup.prompt-history {
+  position: fixed;
+  z-index: 75;
+  overflow: hidden;
+  right: auto;
+}
+
+.prompt-history-header {
+  display: flex;
+  gap: 8px;
+  flex: none;
+  align-items: center;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.prompt-history-header input {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+}
+
+.prompt-history-header:focus-within {
+  border-bottom-color: var(--text-secondary);
+}
+
+.prompt-history-header input:focus-visible {
+  outline: none;
+}
+
+.prompt-history-header input::placeholder {
+  color: var(--text-muted);
+}
+
+.prompt-history-list {
+  position: relative;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-top: 3px;
+}
+
+.prompt-history-list .composer-popup-row span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  unicode-bidi: isolate;
+}
+
+.prompt-history-list mark {
+  background: color-mix(in srgb, var(--text-primary) 17%, transparent);
+  color: var(--text-primary);
+  border-radius: 2px;
+}
+
+.composer-input[data-history-preview]::placeholder {
+  color: var(--text-secondary);
+  opacity: 1;
+}
+
 .composer-popup-row {
   display: flex;
   align-items: center;
@@ -13712,6 +13780,11 @@ button.file-viewer-ln:focus-visible,
 button.file-viewer-ln[aria-pressed="true"] {
   color: var(--text-primary);
   opacity: 1;
+}
+
+.file-viewer-line[data-jump-range] {
+  background: color-mix(in srgb, var(--info-text) 9%, transparent);
+  box-shadow: inset 2px 0 color-mix(in srgb, var(--info-text) 65%, transparent);
 }
 
 .file-viewer-line[data-jump] {

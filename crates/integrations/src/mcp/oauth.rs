@@ -398,7 +398,7 @@ struct StoreFile {
 
 /// `0600` JSON token store for MCP OAuth credentials.
 ///
-/// Cheap to clone (clones share the in-process write lock). Reads tolerate a
+/// Handles share the in-process store lock, even when opened separately. Reads tolerate a
 /// missing file; a malformed file is a clean [`OAuthErrorKind::Storage`] error
 /// (never a panic, never silently overwritten). Writes go to a sibling temp
 /// file created with mode `0600`, are `fsync`ed, then atomically renamed over
@@ -406,16 +406,12 @@ struct StoreFile {
 #[derive(Debug, Clone)]
 pub struct OAuthTokenStore {
     path: PathBuf,
-    lock: Arc<StdMutex<()>>,
 }
 
 impl OAuthTokenStore {
     /// Bind a store to an explicit path (tests/embedders).
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            lock: Arc::new(StdMutex::new(())),
-        }
+        Self { path: path.into() }
     }
 
     /// Default token file: `<data_dir>/mcp-oauth.json` from the environment
@@ -432,21 +428,33 @@ impl OAuthTokenStore {
 
     /// Read one server entry (`None` when the file or entry is absent).
     pub fn read_server(&self, server: &str) -> Result<Option<StoredServerAuth>, OAuthError> {
-        let _guard = self.lock();
+        let _guard = Self::lock();
         let file = self.load()?;
         Ok(file.servers.get(server).cloned())
     }
 
     /// Names of every server with a stored entry.
     pub fn servers(&self) -> Result<Vec<String>, OAuthError> {
-        let _guard = self.lock();
+        let _guard = Self::lock();
         Ok(self.load()?.servers.into_keys().collect())
     }
 
     /// Insert/replace one server entry and persist atomically (`0600`).
     pub fn write_server(&self, server: &str, auth: &StoredServerAuth) -> Result<(), OAuthError> {
-        let _guard = self.lock();
+        self.write_matching(server, None, auth)
+    }
+
+    fn write_matching(
+        &self,
+        server: &str,
+        previous: Option<&StoredServerAuth>,
+        auth: &StoredServerAuth,
+    ) -> Result<(), OAuthError> {
+        let _guard = Self::lock();
         let mut file = self.load()?;
+        if previous.is_some() && previous != file.servers.get(server) {
+            return Err(changed_sign_in());
+        }
         file.version = 1;
         file.servers.insert(server.to_owned(), auth.clone());
         self.save(&file)
@@ -455,8 +463,19 @@ impl OAuthTokenStore {
     /// Remove one server entry (sign-out). Returns true when something was
     /// removed. The file is deleted once no entries remain.
     pub fn remove_server(&self, server: &str) -> Result<bool, OAuthError> {
-        let _guard = self.lock();
+        self.remove_matching(server, None)
+    }
+
+    fn remove_matching(
+        &self,
+        server: &str,
+        previous: Option<&StoredServerAuth>,
+    ) -> Result<bool, OAuthError> {
+        let _guard = Self::lock();
         let mut file = self.load()?;
+        if previous.is_some() && previous != file.servers.get(server) {
+            return Err(changed_sign_in());
+        }
         let removed = file.servers.remove(server).is_some();
         if !removed {
             return Ok(false);
@@ -478,8 +497,11 @@ impl OAuthTokenStore {
         Ok(true)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock.lock().unwrap_or_else(PoisonError::into_inner)
+    // Sign-in UI, runtime managers and cleanup can open the same store
+    // independently. Hold the guard for file access only, never across HTTP.
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        static STORE_IO: StdMutex<()> = StdMutex::new(());
+        STORE_IO.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn load(&self) -> Result<StoreFile, OAuthError> {
@@ -2090,10 +2112,7 @@ fn tokens_from_response(
         if !token_type.eq_ignore_ascii_case("bearer") {
             return Err(OAuthError::new(
                 OAuthErrorKind::Token,
-                format!(
-                    "the authorization server issued an unsupported token type `{}`; only Bearer tokens are supported",
-                    bounded_clean(token_type, 40)
-                ),
+                "the authorization server issued an unsupported token type; only Bearer tokens are supported",
             ));
         }
     }
@@ -2174,6 +2193,42 @@ fn apply_client_auth(
     Ok(pairs)
 }
 
+// Some authorization servers use "code" instead of the standard "error".
+// Descriptions can echo a submitted secret, so only show known diagnostics.
+fn token_error_code(body: &serde_json::Value) -> Option<&str> {
+    ["error", "code"]
+        .into_iter()
+        .filter_map(|key| body.get(key)?.as_str())
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+}
+
+fn token_error_summary(body: &serde_json::Value) -> &str {
+    match token_error_code(body) {
+        Some("invalid_grant")
+            if body
+                .get("error_description")
+                .and_then(serde_json::Value::as_str)
+                == Some("PKCE verification failed") =>
+        {
+            "invalid_grant: PKCE verification failed"
+        }
+        Some(
+            value @ ("invalid_client"
+            | "unauthorized_client"
+            | "invalid_grant"
+            | "invalid_request"
+            | "unsupported_grant_type"
+            | "invalid_scope"
+            | "temporarily_unavailable"
+            | "server_error"
+            | "access_denied"
+            | "invalid_target"),
+        ) => value,
+        _ => "the authorization server returned an error",
+    }
+}
+
 async fn post_token_request(
     http: &reqwest::Client,
     endpoint: &str,
@@ -2188,57 +2243,67 @@ async fn post_token_request(
         CONTENT_TYPE,
         HeaderValue::from_static("application/x-www-form-urlencoded"),
     );
-    let encoded = encode_pairs(&apply_client_auth(pairs, client, &mut headers)?);
-    let response = http
-        .post(endpoint_url)
-        .headers(headers)
-        .body(encoded)
-        .send()
-        .await
-        .map_err(|error| {
+    let mut pairs = apply_client_auth(pairs, client, &mut headers)?;
+    loop {
+        let response = http
+            .post(endpoint_url.clone())
+            .headers(headers.clone())
+            .body(encode_pairs(&pairs))
+            .send()
+            .await
+            .map_err(|error| {
+                OAuthError::new(
+                    OAuthErrorKind::Http,
+                    format!("the OAuth token request failed: {}", error.without_url()),
+                )
+            })?;
+        let status = response.status();
+        let bytes = read_bounded(response, "token").await?;
+        if !status.is_success() {
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            let code = token_error_code(&body);
+            // RFC 6749 §6: omitting scope requests the original grant. Some
+            // servers reject the repeated scope. Remove it once, keeping the
+            // same endpoint, resource, grant and client authentication.
+            if operation == "refresh"
+                && status == StatusCode::BAD_REQUEST
+                && code == Some("invalid_scope")
+                && pairs.iter().any(|(key, _)| *key == "scope")
+            {
+                pairs.retain(|(key, _)| *key != "scope");
+                continue;
+            }
+            let rejected = status == StatusCode::UNAUTHORIZED
+                || (status == StatusCode::BAD_REQUEST
+                    && matches!(
+                        code,
+                        Some("invalid_grant" | "invalid_client" | "unauthorized_client")
+                    ));
+            let summary = token_error_summary(&body);
+            let message = match (operation, rejected) {
+                ("refresh", true) => format!("the OAuth token refresh was rejected: {summary}"),
+                ("refresh", false) => format!("the OAuth token refresh failed: {summary}"),
+                (_, true) => format!("the OAuth token exchange was rejected: {summary}"),
+                (_, false) => format!("the OAuth token exchange failed: {summary}"),
+            };
+            return Err(OAuthError::new(
+                if rejected {
+                    OAuthErrorKind::Rejected
+                } else {
+                    OAuthErrorKind::Token
+                },
+                message,
+            ));
+        }
+        let parsed: TokenResponse = serde_json::from_slice(&bytes).map_err(|_| {
             OAuthError::new(
-                OAuthErrorKind::Http,
-                format!("the OAuth token request failed: {}", error.without_url()),
+                OAuthErrorKind::Token,
+                "the authorization server returned an invalid token response",
             )
         })?;
-    let status = response.status();
-    let bytes = read_bounded(response, "token").await?;
-    if !status.is_success() {
-        let body: serde_json::Value =
-            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-        let code = body
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        let rejected = code.as_deref().is_some_and(|code| {
-            matches!(
-                code,
-                "invalid_grant" | "invalid_client" | "unauthorized_client"
-            )
-        }) || status == StatusCode::UNAUTHORIZED;
-        let summary = oauth_error_summary(&body);
-        let message = match (operation, rejected) {
-            ("refresh", true) => format!("the OAuth token refresh was rejected: {summary}"),
-            ("refresh", false) => format!("the OAuth token refresh failed: {summary}"),
-            (_, true) => format!("the OAuth token exchange was rejected: {summary}"),
-            (_, false) => format!("the OAuth token exchange failed: {summary}"),
-        };
-        return Err(OAuthError::new(
-            if rejected {
-                OAuthErrorKind::Rejected
-            } else {
-                OAuthErrorKind::Token
-            },
-            message,
-        ));
+        return Ok(parsed);
     }
-    let parsed: TokenResponse = serde_json::from_slice(&bytes).map_err(|_| {
-        OAuthError::new(
-            OAuthErrorKind::Token,
-            "the authorization server returned an invalid token response",
-        )
-    })?;
-    Ok(parsed)
 }
 
 /// Outcome of a best-effort RFC 7009 token revocation (T87).
@@ -2462,12 +2527,31 @@ async fn refresh_access_token(
     }
     let response =
         post_token_request(http, &discovery.token_endpoint, client, pairs, "refresh").await?;
+    if let (Some(requested), Some(granted)) = (effective_scope, response.scope.as_deref()) {
+        let allowed: std::collections::HashSet<_> = requested.split_ascii_whitespace().collect();
+        if granted
+            .split_ascii_whitespace()
+            .any(|scope| !allowed.contains(scope))
+        {
+            return Err(OAuthError::new(
+                OAuthErrorKind::Token,
+                "The OAuth refresh returned permissions outside the requested scope.",
+            ));
+        }
+    }
     tokens_from_response(response, Some(refresh_token), effective_scope, now_millis())
 }
 
 // ---------------------------------------------------------------------------
 // Runtime bearer-token provider (shared by the HTTP transport)
 // ---------------------------------------------------------------------------
+
+fn changed_sign_in() -> OAuthError {
+    OAuthError::new(
+        OAuthErrorKind::Authorization,
+        "The MCP sign-in changed during the request. Reconnect to use the current sign-in.",
+    )
+}
 
 fn sign_in_required_message(server: &str) -> String {
     format!(
@@ -2505,6 +2589,8 @@ pub(crate) struct HttpOAuth {
     store: OAuthTokenStore,
     registry: Arc<McpAuthRegistry>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    // Avoid retrying a refused proactive refresh on every list/call.
+    refused_early_expiry: std::sync::atomic::AtomicI64,
     http: reqwest::Client,
 }
 
@@ -2527,6 +2613,7 @@ impl HttpOAuth {
             store,
             registry,
             refresh_lock,
+            refused_early_expiry: std::sync::atomic::AtomicI64::new(0),
             http,
         })
     }
@@ -2543,14 +2630,16 @@ impl HttpOAuth {
             .set(&self.server, McpAuthStatus::needs_auth(message.to_owned()));
     }
 
-    /// Read the stored token without refreshing (best-effort DELETE/shutdown).
-    pub(crate) fn peek_access_token(&self) -> Option<String> {
-        self.store
-            .read_server(&self.server)
-            .ok()
-            .flatten()
-            .filter(|auth| auth.matches_url(&self.server_url))
-            .map(|auth| auth.tokens.access_token)
+    fn current_access_usable(&self, tokens: &StoredTokens, now: i64) -> bool {
+        !tokens.is_expiring(now)
+            || tokens.expires_at.is_some_and(|expiry| {
+                expiry > now
+                    && (tokens.refresh_token.as_deref().is_none_or(str::is_empty)
+                        || self
+                            .refused_early_expiry
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            == expiry)
+            })
     }
 
     /// Token to send on the next request. `None` = nothing stored yet (probe
@@ -2574,7 +2663,7 @@ impl HttpOAuth {
         let Some(auth) = stored.filter(|auth| auth.matches_url(&self.server_url)) else {
             return Ok(None);
         };
-        if !auth.tokens.is_expiring(now) {
+        if self.current_access_usable(&auth.tokens, now) {
             return Ok(Some(auth.tokens.access_token.clone()));
         }
         let has_refresh = auth
@@ -2600,10 +2689,10 @@ impl HttpOAuth {
             // Signed out while waiting for the lock: probe unauthenticated.
             return Ok(None);
         };
-        if !auth.tokens.is_expiring(now) {
+        if self.current_access_usable(&auth.tokens, now) {
             return Ok(Some(auth.tokens.access_token.clone()));
         }
-        self.refresh_locked(&mut auth, None).await?;
+        self.refresh_locked(&mut auth, None, false).await?;
         Ok(Some(auth.tokens.access_token.clone()))
     }
 
@@ -2643,7 +2732,7 @@ impl HttpOAuth {
             .as_deref()
             .is_some_and(|token| !token.is_empty());
         if !has_refresh {
-            let _ = self.store.remove_server(&self.server);
+            self.store.remove_matching(&self.server, Some(&auth))?;
             let message = sign_in_expired_message(&self.server);
             self.registry
                 .set(&self.server, McpAuthStatus::needs_auth(message.clone()));
@@ -2651,7 +2740,8 @@ impl HttpOAuth {
         }
         // Discovery parses the challenge once. Passing just the URL here
         // would discard the hint and cause an extra unauthenticated POST.
-        self.refresh_locked(&mut auth, www_authenticate).await?;
+        self.refresh_locked(&mut auth, www_authenticate, true)
+            .await?;
         Ok(auth.tokens.access_token.clone())
     }
 
@@ -2689,6 +2779,7 @@ impl HttpOAuth {
         &self,
         auth: &mut StoredServerAuth,
         www_authenticate: Option<&str>,
+        unauthorized: bool,
     ) -> Result<(), OAuthError> {
         let discovery = match auth.discovery.as_ref() {
             Some(stored) => {
@@ -2754,12 +2845,19 @@ impl HttpOAuth {
         .await;
         match refreshed {
             Ok(tokens) => {
+                let previous = auth.clone();
                 auth.tokens = tokens;
                 auth.client = Some(client);
                 auth.discovery = Some(discovery.to_stored());
                 auth.resource = Some(discovery.resource.clone());
                 auth.updated_at = now_millis();
-                if let Err(error) = self.store.write_server(&self.server, auth) {
+                if let Err(error) = self
+                    .store
+                    .write_matching(&self.server, Some(&previous), auth)
+                {
+                    if error.kind() == OAuthErrorKind::Authorization {
+                        return Err(error);
+                    }
                     let message = format!(
                         "Could not save the refreshed OAuth token for MCP server `{}`: {}",
                         self.server,
@@ -2774,7 +2872,24 @@ impl HttpOAuth {
             }
             Err(error) => {
                 if error.is_rejected() {
-                    let _ = self.store.remove_server(&self.server);
+                    // A failed early refresh is not a refusal of the current
+                    // access token. A real 401 or expiry bypasses this grace.
+                    if !unauthorized {
+                        if let Some(expiry) = auth
+                            .tokens
+                            .expires_at
+                            .filter(|expiry| *expiry > now_millis())
+                        {
+                            if self.store.read_server(&self.server)?.as_ref() != Some(auth) {
+                                return Err(changed_sign_in());
+                            }
+                            self.refused_early_expiry
+                                .store(expiry, std::sync::atomic::Ordering::Relaxed);
+                            self.registry.set(&self.server, McpAuthStatus::authorized());
+                            return Ok(());
+                        }
+                    }
+                    self.store.remove_matching(&self.server, Some(auth))?;
                 }
                 let message = refresh_failed_message(&self.server, &error);
                 self.registry

@@ -2,8 +2,9 @@
 //! can leave the foreground. Keep their runner, cancellation token and exact
 //! broker queues together. Inactive transcripts are released on completion.
 use super::{
-    local_commands::VariantDefaults, AgentMode, Background, Effect, Host, NoticeKind,
-    SessionRecord, Uuid,
+    local_commands::VariantDefaults,
+    tab_host::{confirmed_row, load_checked_tab},
+    AgentMode, Background, Effect, Host, NoticeKind, SessionRecord, Uuid,
 };
 use crate::tui::tabs::Activity;
 use std::{mem, sync::Arc};
@@ -204,25 +205,27 @@ impl Host {
                 || peer.active_job != peer.state.live_tab_job
                 || !peer.live_tabs.is_empty()
                 || !self.state.tabs.find(row.id).is_some_and(|t| t.owns(row))
-                || !matches!(repo.get_session(row.id), Ok(Some(ref current)) if current == row)
             {
                 return Err(INVALID);
             }
-            (self.live_tabs.remove(&row.id).ok_or(INVALID)?, row.clone())
+            let row = confirmed_row(&repo, row)?;
+            (self.live_tabs.remove(&row.id).ok_or(INVALID)?, row)
         } else {
             if !parking {
                 return Err(INVALID);
             }
-            let next = self.new_tab_host(target)?;
-            let row = repo
-                .get_session(next.session_id)
-                .ok()
-                .flatten()
-                .ok_or(INVALID)?;
-            if target.is_some_and(|saved| *saved != row)
-                || !next.tab_owner_matches(&row)
-                || !self.workspace_identity_matches()
-            {
+            let (next, row) = if let Some(saved) = target {
+                load_checked_tab(&repo, saved, |row| self.new_tab_host(Some(row)))?
+            } else {
+                let next = self.new_tab_host(None)?;
+                let row = repo
+                    .get_session(next.session_id)
+                    .ok()
+                    .flatten()
+                    .ok_or(INVALID)?;
+                (next, row)
+            };
+            if !next.tab_owner_matches(&row) || !self.workspace_identity_matches() {
                 return Err(INVALID);
             }
             (next, row)

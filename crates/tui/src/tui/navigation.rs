@@ -203,7 +203,19 @@ impl AppState {
                 self.push_notice(NoticeKind::Warning, "Wait for this turn to finish first.")
             }
             "cd" => {
-                let path = args.trim();
+                let raw = args.trim();
+                let path = if let Some(quote @ ('\'' | '"')) = raw.chars().next() {
+                    let Some(path) = raw[1..].strip_suffix(quote) else {
+                        self.push_notice(
+                            NoticeKind::Warning,
+                            "Close the quote around the directory first.",
+                        );
+                        return Some(Vec::new());
+                    };
+                    path
+                } else {
+                    raw
+                };
                 if path.is_empty() || args.chars().any(char::is_control) {
                     self.push_notice(
                         NoticeKind::Warning,
@@ -213,7 +225,7 @@ impl AppState {
                     self.overlay = Overlay::None;
                     return Some(vec![Effect::ChangeDirectory {
                         session,
-                        path: (path != "--reset").then(|| path.to_owned()),
+                        path: (raw != "--reset").then(|| path.to_owned()),
                     }]);
                 }
             }

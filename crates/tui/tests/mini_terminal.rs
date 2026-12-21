@@ -1076,3 +1076,71 @@ fn cli_wizard_defers_session_export_until_confirmation_and_restores_terminal() {
         }
     }
 }
+
+#[test]
+fn mini_pty_shell_output_stays_private_and_readable_until_dismissed() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--replay-limit", "1"]);
+    term.wait("RECENT_REPLY");
+    term.wait("Scrollback on");
+    term.send(b"!printf 'ROW_%s\\n' ONE TWO\r");
+    term.wait("permission required");
+    let approval = term.mark;
+    term.send(b"y");
+    term.wait("ROW_ONE");
+    term.wait("ROW_TWO");
+    // The terminal diff can reuse characters from "cancel command".
+    term.wait("F12");
+    term.wait("Mini");
+    term.resize(14, 46);
+    term.wait("ROW_ONE");
+    term.wait("ROW_TWO");
+    term.wait("F12");
+    term.wait("Mini");
+    assert!(!String::from_utf8_lossy(&term.bytes[approval..term.mark]).contains(LEAVE));
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert_eq!(public.matches("RECENT_REPLY").count(), 1);
+    for private in [
+        "printf",
+        "ROW_",
+        "permission required",
+        "Local shell",
+        "return to Mini",
+    ] {
+        assert!(!public.contains(private), "{private:?}");
+    }
+}
+
+#[test]
+fn mini_pty_shell_cancel_can_return_by_f12_without_logging_output() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"!sleep 15\r");
+    term.wait("permission required");
+    let approval = term.mark;
+    term.send(b"y");
+    term.wait("cancel command");
+    assert!(!String::from_utf8_lossy(&term.bytes[approval..term.mark]).contains(LEAVE));
+    term.send(b"\x1b");
+    term.wait("cancelled");
+    // The terminal diff can reuse characters from "cancel command".
+    term.wait("F12");
+    term.wait("Mini");
+    assert!(!String::from_utf8_lossy(&term.bytes[approval..term.mark]).contains(LEAVE));
+    term.send(F12);
+    term.wait(LEAVE);
+    term.wait("Notice available");
+    term.wait("Type to edit");
+    let public = term.quit();
+    for private in [
+        "sleep 15",
+        "permission required",
+        "cancelled",
+        "return to Mini",
+    ] {
+        assert!(!public.contains(private), "{private:?}");
+    }
+}

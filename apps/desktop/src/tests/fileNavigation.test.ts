@@ -3,20 +3,22 @@ import type { ReviewFile } from '../contract';
 import { fileTargetLabel, replyTarget, reviewFileTarget, toolFileTarget } from '../lib/fileNavigation';
 
 const workspace = '/work/demo';
-const file = (path: string, line?: number) => ({ kind: 'file', path, ...(line ? { line } : {}) });
+const file = (path: string, line?: number, endLine?: number) => ({
+  kind: 'file', path, ...(line ? { line } : {}), ...(endLine ? { endLine } : {}),
+});
 const diff = '--- a/src/old.rs\n+++ b/src/new.rs\n@@ -9,2 +9,2 @@\n first\n-old\n+new\n';
 
 describe('transcript link destinations', () => {
   it.each([
-    ['src/lib.rs:24', 'src/lib.rs', 24],
-    ['./src/lib.rs#L24-L40', 'src/lib.rs', 24],
-    ['src\\main.rs:7-11', 'src/main.rs', 7],
-    ['/work/demo/src/hello%20world.rs#L1', 'src/hello world.rs', 1],
-    ['file:///work/demo/%C3%A9%23%25.md:7', 'é#%.md', 7],
-    ['file://localhost/work/demo/file.md', 'file.md', undefined],
-    ['README.md', 'README.md', undefined],
-  ] as const)('routes %s inside the current workspace', (href, path, line) => {
-    expect(replyTarget(href, workspace)).toEqual(file(path, line));
+    ['src/lib.rs:24', 'src/lib.rs', 24, undefined],
+    ['./src/lib.rs#L24-L40', 'src/lib.rs', 24, 40],
+    ['src\\main.rs:7-11', 'src/main.rs', 7, 11],
+    ['/work/demo/src/hello%20world.rs#L1', 'src/hello world.rs', 1, undefined],
+    ['file:///work/demo/%C3%A9%23%25.md:7', 'é#%.md', 7, undefined],
+    ['file://localhost/work/demo/file.md', 'file.md', undefined, undefined],
+    ['README.md', 'README.md', undefined, undefined],
+  ] as const)('routes %s inside the current workspace', (href, path, line, endLine) => {
+    expect(replyTarget(href, workspace)).toEqual(file(path, line, endLine));
   });
 
   it('matches Windows drive paths on boundaries without changing the case of the file', () => {
@@ -54,8 +56,10 @@ describe('transcript link destinations', () => {
   });
 
   it('keeps Markdown line ranges, drive paths and external fragments distinct', () => {
-    expect(replyTarget('docs/a.md#L3-L9', workspace)).toEqual(file('docs/a.md', 3));
-    expect(replyTarget('docs/a.md:4-6', workspace)).toEqual(file('docs/a.md', 4));
+    expect(replyTarget('docs/a.md#L3-L9', workspace)).toEqual(file('docs/a.md', 3, 9));
+    expect(replyTarget('docs/a.md#L3-L3', workspace)).toEqual(file('docs/a.md', 3));
+    expect(replyTarget('docs/a.md#L3-L4294967296', workspace)).toBeNull();
+    expect(replyTarget('docs/a.md:4-6', workspace)).toEqual(file('docs/a.md', 4, 6));
     expect(replyTarget('d:\\repo\\Docs\\Guide.md#overview', 'D:/Repo')).toEqual({
       kind: 'file', path: 'Docs/Guide.md', heading: 'overview',
     });
@@ -98,6 +102,25 @@ describe('file actions from native output', () => {
       output: 'main.rs\nlib.rs\n' }, workspace)).toBeNull();
     expect(fileTargetLabel({ kind: 'file', path: 'src/file.rs', line: 8 })).toBe('Open src/file.rs at line 8');
   });
+  it('carries only valid one-based text ranges, including tail reads resolved from numbered output', () => {
+    const target = (offset: unknown, limit: unknown, output = '3: first\n4: second') =>
+      toolFileTarget({ ...read, arguments: { path: 'src/readme.md', offset, limit }, output }, workspace);
+    expect(target(3, 2)).toEqual(file('src/readme.md', 3, 4));
+    expect(target(-2, 2)).toEqual(file('src/readme.md', 3, 4));
+    expect(target(undefined, 2)).toEqual(file('src/readme.md', 3, 4));
+    expect(target(0xffff_ffff, 2)).toEqual(file('src/readme.md', 0xffff_ffff));
+    expect(target(1, 0xffff_ffff)).toEqual(file('src/readme.md', 1, 0xffff_ffff));
+    for (const count of [1, 0, -4, 1.5, '5', 2 ** 32, undefined, Infinity]) {
+      expect(target(3, count)).toEqual(file('src/readme.md', 3));
+    }
+    for (const offset of [0, 1.5, '2', 2 ** 32, Infinity]) {
+      expect(target(offset, 2)).toEqual(file('src/readme.md', 3));
+    }
+    expect(target(1, 3, '--- Page 1 ---\nBody')).toEqual(file('src/readme.md'));
+    expect(target(1, 3, 'Read image successfully: image.png')).toEqual(file('src/readme.md'));
+    expect(target(1, 3, 'file1.txt\nfile2.txt')).toBeNull();
+  });
+
   it('prefers the actual changed path and first changed line, and handles restored patch calls', () => {
     for (const name of ['edit', 'write', 'multiedit', 'apply_patch']) {
       expect(toolFileTarget({ ...read, name, diff }, workspace)).toEqual(file('src/new.rs', 10));

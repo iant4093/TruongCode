@@ -166,6 +166,7 @@ impl TurnSummary {
 
 impl AppState {
     pub(in crate::tui) fn begin_mini_turn(&mut self, job: u64, runner: &AgentRunner) {
+        self.mini_shell_review = false;
         self.mini_turn = None;
         let config = runner.config();
         if self.mini_replay.is_none()

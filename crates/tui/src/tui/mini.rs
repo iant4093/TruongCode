@@ -10,7 +10,7 @@ mod tests;
 
 use super::{
     editor::ProtectedValues,
-    state::AppState,
+    state::{AppState, UserShell},
     terminal::{inline, TuiTerminal},
 };
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -33,6 +33,20 @@ pub(super) struct Surface {
     primary: bool,
     review: bool,
     editing: bool,
+}
+
+impl AppState {
+    pub(super) fn can_close_shell_review(&self) -> bool {
+        self.mini_shell_review
+            && self.tab_idle()
+            && self.overlay.is_none()
+            && self.composer.is_empty()
+            && !self.composer.rejected_setup
+            && !self.composer.has_recall_draft()
+            && !self.has_files()
+            && !self.quit_armed
+            && self.leader_at.is_none()
+    }
 }
 
 impl Surface {
@@ -59,6 +73,14 @@ impl Surface {
             && state.workspace_root == self.workspace
             && state.worker_parent.is_none()
             && state.mini_replay.is_some()
+    }
+
+    /// Keep local output visible without copying commands, credentials,
+    /// or arbitrary notice text to irreversible terminal scrollback.
+    pub(super) fn review_shell(&self, state: &mut AppState) {
+        if self.home(state) && !self.history.full() && state.user_shell == UserShell::Running {
+            state.mini_shell_review = true;
+        }
     }
 
     pub(super) fn toggle(&mut self, state: &mut AppState, event: &Event) -> bool {
@@ -94,8 +116,9 @@ impl Surface {
         {
             self.editing = false;
         }
+        let close = key.code == KeyCode::Esc && state.can_close_shell_review();
         if key.kind != KeyEventKind::Press
-            || key.code != KeyCode::F(12)
+            || (!close && key.code != KeyCode::F(12))
             || !key.modifiers.is_empty()
             || !state.overlay.is_none()
             || !state.composer.is_empty()
@@ -105,8 +128,12 @@ impl Surface {
             return false;
         }
         self.editing = false;
+        let closing_shell = std::mem::take(&mut state.mini_shell_review);
+        if closing_shell {
+            state.suppress_repeat = true;
+        }
         state.reset_interrupt();
-        self.review = self.primary;
+        self.review = self.primary && !closing_shell;
         if !self.review {
             state.follow_latest();
             state.selected_tool = None;
@@ -121,6 +148,7 @@ impl Surface {
     fn eligible(&self, state: &AppState, size: Size) -> bool {
         self.home(state)
             && !self.review
+            && !state.mini_shell_review
             && !self.editing
             && !self.history.full()
             && size.width >= 40

@@ -176,6 +176,8 @@ import {
 import { QuoteCommentEditor } from './QuoteCommentEditor';
 import type { FollowUpBehavior } from '../lib/preferences';
 import { useDictation } from '../lib/dictation';
+import { searchablePrompts, type PromptHistorySource } from '../lib/promptHistory';
+import { PromptHistory } from './PromptHistory';
 import { DictationControls } from './DictationControls';
 import { isTauri } from '../lib/tauri';
 import type { ComposeTarget } from '../lib/typeToCompose';
@@ -244,6 +246,7 @@ function ComposerImpl({
   fastArmed,
   fastBlocked,
   onToggleFast,
+  promptHistory,
   historyCount,
   historyCursor,
   historySignal,
@@ -337,6 +340,8 @@ function ComposerImpl({
   fastArmed?: boolean;
   fastBlocked?: string;
   onToggleFast?: () => void;
+  /** Primary editor only. Search never changes the saved draft until an explicit pick. */
+  promptHistory?: PromptHistorySource;
   /** Number of sent prompts available for ArrowUp/ArrowDown recall. */
   historyCount: number;
   /** History cursor from the App: `null` = in-progress draft, 0 = newest prompt. */
@@ -846,6 +851,37 @@ function ComposerImpl({
   // instead of silently vanishing; slash commands keep their old behavior.
   const mentionEmpty = trigger?.kind === 'mention' && items.length === 0;
   const popupOpen = trigger !== null && (items.length > 0 || mentionEmpty);
+  const [historySearch, setHistorySearch] = useState<{
+    source: PromptHistorySource; entries: string[]; signal: number;
+  } | null>(null);
+  const [historyPreview, setHistoryPreview] = useState('');
+  const canSearch = promptHistory && historyCount > 0 && historyCursor === null && !value &&
+    !locked && !popupOpen && !modelPickerOpen && !plusOpen && !projectMenuOpen && !worktreeMenuOpen &&
+    !agentOpen && !accessOpen && !attachmentBusy && !plusBusy && !dragActive && !dictation.status &&
+    !cancelling && !quotes.length && !attachments.length && !composing;
+  const searching = canSearch && historySearch?.source === promptHistory && historySearch.signal === focusSignal;
+  useLayoutEffect(() => {
+    if (historySearch && !searching) {
+      setHistorySearch(null);
+      setHistoryPreview('');
+    }
+  }, [historySearch, searching]);
+
+  function closeHistory(text: string | null, focus: boolean) {
+    setHistorySearch(null);
+    setHistoryPreview('');
+    const field = textareaRef.current;
+    if (!searching || !historySearch.source.current() || !editablePrompt(field) || !field.isConnected ||
+        field.closest('[inert]') || field.value || reader.current || mediaEdit.current) return;
+    if (text && historySearch.entries.includes(text)) {
+      attachmentHistory.clear();
+      setDismissed(true);
+      pendingCaret.current = text.length;
+      onChange(text);
+    } else if (focus) {
+      field.focus({ preventScroll: true });
+    }
+  }
   const active = items.length === 0 ? 0 : Math.min(Math.max(activeIndex, 0), items.length - 1);
 
   useLayoutEffect(() => {
@@ -1677,6 +1713,21 @@ function ComposerImpl({
       }
     }
 
+    if (event.key === 'ArrowUp' && event.shiftKey && !event.ctrlKey && !event.metaKey &&
+        !event.altKey && !event.repeat && !binding && canSearch && !historySearch && !reader.current &&
+        !mediaEdit.current && event.currentTarget === document.activeElement && !event.currentTarget.value &&
+        event.currentTarget.selectionStart === event.currentTarget.selectionEnd && editablePrompt(event.currentTarget) &&
+        !event.currentTarget.closest('[inert]') && !document.querySelector('[aria-modal="true"],[role="menu"]') &&
+        !resolveKeymapAction(event.nativeEvent, keymap, keymap.isMac) && promptHistory.current()) {
+      const entries = searchablePrompts(promptHistory.entries);
+      if (entries.length) {
+        event.preventDefault();
+        event.stopPropagation();
+        setHistorySearch({ source: promptHistory, entries, signal: focusSignal });
+        return;
+      }
+    }
+
     // Prompt history (T18): ArrowUp recalls older prompts only when the caret
     // is on the first line (an empty composer included); ArrowDown moves
     // forward only while browsing history and only from the last line. Inside
@@ -1958,6 +2009,14 @@ function ComposerImpl({
           dictation={dictation.available}
           onSelect={selectPlusAction}
           onClose={(restoreFocus) => closePlus(restoreFocus)}
+        />
+      )}
+      {searching && (
+        <PromptHistory
+          editor={textareaRef}
+          entries={historySearch.entries}
+          onPreview={setHistoryPreview}
+          onClose={closeHistory}
         />
       )}
       {popupOpen && (
@@ -2260,7 +2319,10 @@ function ComposerImpl({
           className="composer-input"
           aria-describedby={media?.blocked || media?.warning ? mediaId : undefined}
           rows={1}
-          placeholder={placeholder}
+          // Preview only in the placeholder. The DOM value, draft, send
+          // state and history cursor stay untouched until a choice is made.
+          placeholder={searching && historyPreview ? historyPreview : placeholder}
+          data-history-preview={searching && !!historyPreview || undefined}
           aria-label="Prompt"
           aria-autocomplete="list"
           aria-expanded={popupOpen}
@@ -2268,8 +2330,8 @@ function ComposerImpl({
           aria-activedescendant={
             popupOpen && items.length > 0 ? `${listId}-option-${active}` : undefined
           }
-          aria-keyshortcuts={keys.aria}
-          title={busy ? keys.promptBusy : keys.promptIdle}
+          aria-keyshortcuts={canSearch ? [keys.aria, 'Shift+ArrowUp'].filter(Boolean).join(' ') : keys.aria}
+          title={[busy ? keys.promptBusy : keys.promptIdle, canSearch && 'Shift+↑ searches sent prompts'].filter(Boolean).join(' · ')}
           spellCheck={!setup && spellcheck}
           autoComplete={setup ? 'off' : undefined}
           autoCorrect={setup ? 'off' : undefined}

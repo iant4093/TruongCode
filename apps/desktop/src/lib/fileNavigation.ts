@@ -5,7 +5,7 @@ import type { ToolStepView } from './ledger';
 import { parseUnifiedDiff, type DiffFile } from './diff';
 import { validTabPath } from './fileTabs';
 
-export type FileTarget = { kind: 'file'; path: string; line?: number; heading?: string };
+export type FileTarget = { kind: 'file'; path: string; line?: number; endLine?: number; heading?: string };
 export type ReplyTarget = FileTarget | { kind: 'external'; url: string };
 export interface FileNavigation {
   workspace: string;
@@ -65,9 +65,11 @@ export function replyTarget(href: string, workspace: string): ReplyTarget | null
   if (raw.includes('?') || /^[a-z]:[^/\\]/i.test(raw) || /%(?:2f|5c)/i.test(raw)) return null;
   const suffix = /(?:#L|:)(\d+)(?:-L?(\d+))?$/i.exec(raw);
   const line = positiveLine(Number(suffix?.[1]));
+  let endLine: number | undefined;
   if (suffix) {
     const end = suffix[2] === undefined ? line : positiveLine(Number(suffix[2]));
     if (!line || !end || end < line) return null;
+    if (end > line) endLine = end;
     raw = raw.slice(0, suffix.index);
   }
   // Split before decoding so a literal %23 in the filename stays part of
@@ -77,7 +79,7 @@ export function replyTarget(href: string, workspace: string): ReplyTarget | null
     const decoded = decodeURIComponent(hash < 0 ? raw : raw.slice(0, hash));
     if (/%[a-f0-9]{2}/i.test(decoded)) return null;
     const target = fileTarget(decoded, workspace, line);
-    if (hash < 0) return target;
+    if (hash < 0) return target && endLine ? { ...target, endLine } : target;
     if (!target || line || !/\.(?:md|markdown|mdx)$/i.test(target.path)) return null;
 
     const heading = decodeURIComponent(raw.slice(hash + 1));
@@ -127,7 +129,16 @@ export function toolFileTarget(
   }
   const first = positiveLine(Number(/^(\d+): /.exec(tool.output)?.[1]));
   if (tool.output && !first && !tool.output.startsWith('[End of file.')) return null;
-  return fileTarget(path, workspace, positiveLine(args.offset) ?? first);
+  const offset = positiveLine(args.offset);
+  const line = offset ?? first;
+  const target = fileTarget(path, workspace, line);
+  // Negative offsets resolve through the first returned line. A missing or
+  // invalid limit is not a range, and a large sum must never wrap around.
+  const limit = positiveLine(args.limit);
+  const relative = typeof args.offset === 'number' && Number.isSafeInteger(args.offset) && args.offset < 0;
+  if (!target || !line || !limit || limit <= 1 || (args.offset !== undefined && !offset && !relative)) return target;
+  const endLine = positiveLine(line + limit - 1);
+  return endLine ? { ...target, endLine } : target;
 }
 
 export function reviewFileTarget(file: ReviewFile, workspace: string): FileTarget | null {

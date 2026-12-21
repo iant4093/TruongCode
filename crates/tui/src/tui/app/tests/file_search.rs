@@ -647,3 +647,326 @@ async fn folder_mentions_revalidate_after_replacement_owner_change_and_range_sel
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn cd_search_drills_quoted_directories_and_keeps_selection_separate_from_execution() {
+    let endpoint = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let f = TuiFixture::new(&endpoint.base_url);
+        f.write_global_config("[permissions]\nread = \"ask\"\n");
+        f.write_workspace_file("my notes/not a folder.txt", "hidden contents");
+        std::fs::create_dir_all(f.workspace.join("my notes/日本 #2")).unwrap();
+        std::fs::create_dir_all(f.workspace.join("my notes/Archive")).unwrap();
+        let mut host = test_host(&f).await;
+        if mini {
+            host.options.mini_replay = Some(10);
+            host.state.mini_replay = Some(10);
+            host.options.mini_scrollback = true;
+        }
+        type_query(&mut host, "/cd \"MY").await;
+        finish(&mut host).await;
+        assert_eq!(paths(&host), ["my notes/"]);
+        assert!(draw(&mut host, 104, 25).contains("Tab drill"));
+        key(&mut host, KeyCode::Tab).await;
+        assert_eq!(host.state.composer.text(), "/cd \"my notes/\"");
+        assert_eq!(
+            host.state.composer.cursor(),
+            host.state.composer.chars().len() - 1
+        );
+        finish(&mut host).await;
+        assert_eq!(paths(&host), ["my notes/Archive/", "my notes/日本 #2/"]);
+        key(&mut host, KeyCode::Up).await;
+        assert_eq!(selected_path(&host), "my notes/日本 #2/");
+        let frame = draw(&mut host, 104, 25);
+        assert!(!frame.contains("hidden contents") && !frame.contains("not a folder"));
+        key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "/cd \"my notes/日本 #2/\"");
+        assert!(host.state.overlay.is_none() && !host.state.has_files());
+        assert!(host.active_job.is_none() && host.state.pending_permission.is_none());
+        assert!(host.state.transcript.is_empty());
+        let id = host.session_id;
+        let root = host.runtime.workspace_key.clone();
+        assert_eq!(
+            host.runtime
+                .repository
+                .session_directory(id, &root)
+                .unwrap(),
+            None
+        );
+        key(&mut host, KeyCode::Enter).await;
+        answer_read_prompt(&mut host, &format!("{root}/my notes/日本 #2"), 'y').await;
+        assert!(finish_local_command(&mut host)
+            .await
+            .contains("my notes/日本 #2"));
+        assert_eq!(
+            host.runtime
+                .repository
+                .session_directory(id, &root)
+                .unwrap()
+                .as_deref(),
+            Some("my notes/日本 #2")
+        );
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(id)
+            .unwrap()
+            .is_empty());
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn cd_search_resolves_current_directory_and_remembers_only_accepted_destinations() {
+    let endpoint = MockAnthropic::start().await;
+    let f = TuiFixture::new(&endpoint.base_url);
+    f.write_global_config("[permissions]\nread = \"ask\"\n");
+    for dir in ["a project/deeper", "destination", "aaa root", "rejected"] {
+        std::fs::create_dir_all(f.workspace.join(dir)).unwrap();
+    }
+    let mut host = test_host(&f).await;
+    let root = host.runtime.workspace_key.clone();
+    // First select the command itself. Empty-argument Enter fills only.
+    type_query(&mut host, "/cd").await;
+    key(&mut host, KeyCode::Tab).await;
+    finish(&mut host).await;
+    assert_eq!(host.state.composer.text(), "/cd ");
+    assert_eq!(selected_path(&host), "a project/");
+    draw(&mut host, 90, 22);
+    key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "/cd a project/");
+    assert!(host.active_job.is_none());
+    key(&mut host, KeyCode::Enter).await;
+    answer_read_prompt(&mut host, &format!("{root}/a project"), 'y').await;
+    assert!(finish_local_command(&mut host).await.contains("a project"));
+    query(&mut host, "/cd ");
+    finish(&mut host).await;
+    assert_eq!(paths(&host), ["deeper/"]);
+    query(&mut host, "/cd ../de");
+    finish(&mut host).await;
+    assert_eq!(paths(&host), ["../destination/"]);
+    draw(&mut host, 90, 25);
+    key(&mut host, KeyCode::Down).await;
+    key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "/cd ../destination/");
+    key(&mut host, KeyCode::Enter).await;
+    answer_read_prompt(&mut host, &format!("{root}/destination"), 'y').await;
+    assert!(finish_local_command(&mut host)
+        .await
+        .contains("destination"));
+    submit_draft(&mut host, "/cd '../rejected'").await;
+    answer_read_prompt(&mut host, &format!("{root}/rejected"), 'n').await;
+    assert!(finish_local_command(&mut host).await.contains("denied"));
+    query(&mut host, "/cd ");
+    finish(&mut host).await;
+    assert_eq!(paths(&host), ["../a project/"]);
+    key(&mut host, KeyCode::Esc).await;
+    host.state.composer.clear();
+    submit_draft(&mut host, "/cd --reset").await;
+    answer_read_prompt(&mut host, &root, 'y').await;
+    finish_local_command(&mut host).await;
+    query(&mut host, "/cd ");
+    finish(&mut host).await;
+    assert_eq!(&paths(&host)[..2], ["destination/", "a project/"]);
+    std::fs::remove_dir(f.workspace.join("destination")).unwrap();
+    query(&mut host, "/cd ");
+    finish(&mut host).await;
+    assert_eq!(selected_path(&host), "a project/");
+    assert!(!paths(&host).iter().any(|p| p.contains("destination")));
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn cd_search_respects_read_glob_ignore_link_and_credential_boundaries() {
+    let endpoint = MockAnthropic::start().await;
+    let f = TuiFixture::new(&endpoint.base_url);
+    f.write_global_config("[permissions]\nread = { \"**/skip-read\" = \"deny\" }\nglob = { \"**/skip-glob\" = \"deny\" }\n");
+    f.write_workspace_file(".gitignore", "ignored-pack/\n");
+    for parent in [
+        "skip-read",
+        "skip-glob",
+        "ignored-pack",
+        ".hidden",
+        "safe",
+        "secret-dir",
+    ] {
+        std::fs::create_dir_all(f.workspace.join(parent).join("child")).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(f._root.path(), f.workspace.join("outside")).unwrap();
+        std::os::unix::fs::symlink("safe", f.workspace.join("inside")).unwrap();
+    }
+    let mut host = test_host(&f).await;
+    host.secret_store
+        .set(
+            &host.runtime.workspace_root,
+            "EXTRA_KEY",
+            "secret-dir",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    query(&mut host, "/cd ");
+    finish(&mut host).await;
+    assert_eq!(paths(&host), ["safe/"]);
+    for parent in [
+        "skip-read",
+        "skip-glob",
+        "ignored-pack",
+        ".hidden",
+        "secret-dir",
+        "outside",
+        "inside",
+        "safe/..",
+        "..",
+    ] {
+        host.state.composer.set_text(&format!("/cd {parent}/"));
+        host.state.refresh_completion_overlay();
+        host.sync_file_search();
+        finish(&mut host).await;
+        assert!(paths(&host).is_empty(), "{parent}");
+    }
+    query(&mut host, "/cd sa");
+    finish(&mut host).await;
+    draw(&mut host, 90, 22);
+    host.secret_store
+        .set(
+            &host.runtime.workspace_root,
+            "ROTATED",
+            "safe",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    key(&mut host, KeyCode::Tab).await;
+    assert_eq!(host.state.composer.text(), "/cd sa");
+    assert!(paths(&host).is_empty());
+    assert!(host.state.pending_permission.is_none() && host.active_job.is_none());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn cd_search_keeps_typed_enter_and_rejects_unseen_rows_cursor_changes_or_new_owners() {
+    let endpoint = MockAnthropic::start().await;
+    let f = TuiFixture::new(&endpoint.base_url);
+    f.write_global_config("[permissions]\nread = \"ask\"\n");
+    for path in ["guide notes", "guide tools", "outside"] {
+        std::fs::create_dir(f.workspace.join(path)).unwrap();
+    }
+    let mut host = test_host(&f).await;
+    query(&mut host, "/cd gu");
+    finish(&mut host).await;
+    key(&mut host, KeyCode::Tab).await;
+    assert_eq!(host.state.composer.text(), "/cd gu");
+    draw(&mut host, 20, 8);
+    key(&mut host, KeyCode::Tab).await;
+    assert_eq!(host.state.composer.text(), "/cd gu");
+    draw(&mut host, 90, 24);
+    let stale = press_key(&mut host.state, KeyCode::Tab).pop().unwrap();
+    key(&mut host, KeyCode::Left).await;
+    host.execute_effect(stale).await;
+    assert_eq!(host.state.composer.text(), "/cd gu");
+    query(&mut host, "/cd gu");
+    finish(&mut host).await;
+    draw(&mut host, 90, 24);
+    assert!(
+        matches!(press_key(&mut host.state,KeyCode::Enter).as_slice(),[Effect::ChangeDirectory{path:Some(path),..}] if path=="gu")
+    );
+    query(&mut host, "/cd gu");
+    finish(&mut host).await;
+    draw(&mut host, 90, 24);
+    let ticket = press_key(&mut host.state, KeyCode::Tab).pop().unwrap();
+    let session = host.session_id;
+    host.new_session();
+    assert_ne!(host.session_id, session);
+    host.execute_effect(ticket).await;
+    assert!(host.state.composer.is_empty());
+    host.load_session(session).await;
+    assert_eq!(host.state.composer.text(), "/cd gu");
+    assert!(host.active_job.is_none() && host.state.pending_permission.is_none());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn cd_search_rejects_changed_working_directories_before_results_and_before_execution() {
+    let endpoint = MockAnthropic::start().await;
+    let f = TuiFixture::new(&endpoint.base_url);
+    f.write_global_config("[permissions]\nread = \"ask\"\n");
+    for dir in ["target", "other/target"] {
+        std::fs::create_dir_all(f.workspace.join(dir)).unwrap();
+    }
+    let mut host = test_host(&f).await;
+    let repo = host.runtime.repository.clone();
+    let session = host.session_id;
+    let root = host.runtime.workspace_key.clone();
+    query(&mut host, "/cd ta");
+    assert!(repo.set_manual_directory(session, &root, "other").unwrap());
+    finish(&mut host).await;
+    assert!(paths(&host).is_empty());
+    query(&mut host, "/cd ta");
+    finish(&mut host).await;
+    draw(&mut host, 90, 24);
+    key(&mut host, KeyCode::Down).await;
+    key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "/cd target/");
+    assert!(repo.set_manual_directory(session, &root, ".").unwrap());
+    key(&mut host, KeyCode::Enter).await;
+    assert_eq!(
+        repo.session_directory(session, &root).unwrap().as_deref(),
+        Some(".")
+    );
+    assert_eq!(host.state.composer.text(), "/cd target/");
+    assert!(host.active_job.is_none() && host.state.pending_permission.is_none());
+    query(&mut host, "/cd ta");
+    finish(&mut host).await;
+    draw(&mut host, 90, 24);
+    let selection = press_key(&mut host.state, KeyCode::Tab).pop().unwrap();
+    std::fs::rename(f.workspace.join("target"), f.workspace.join("moved")).unwrap();
+    std::fs::create_dir(f.workspace.join("target")).unwrap();
+    host.execute_effect(selection).await;
+    assert_eq!(host.state.composer.text(), "/cd ta");
+    assert!(paths(&host).is_empty());
+    assert!(host.active_job.is_none() && host.state.pending_permission.is_none());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn cd_search_never_lists_for_custom_commands_disabled_tools_or_blocked_composers() {
+    let endpoint = MockAnthropic::start().await;
+    let f = TuiFixture::new(&endpoint.base_url);
+    std::fs::create_dir(f.workspace.join("private_folder")).unwrap();
+    f.write_project_agent(
+        "limited",
+        "---\nmode: primary\ntools: read\n---\nRead only.",
+    );
+    let mut host = test_host(&f).await;
+    submit_draft(&mut host, "/agent limited").await;
+    host.state.composer.set_text("/cd ");
+    host.state.refresh_completion_overlay();
+    host.sync_file_search();
+    assert!(host.file_index.active().is_none());
+    assert!(!draw(&mut host, 92, 20).contains("private_folder"));
+    host.state.close_overlay();
+    host.state.composer.clear();
+    host.state.commands.retain(|cmd| cmd.name != "cd");
+    host.state.composer.set_text("/cd pr");
+    host.state.refresh_completion_overlay();
+    assert!(host.state.overlay.is_none());
+    host.state.commands = crate::tui::completions::tui_builtin_commands();
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: host.session_id,
+        action: PermissionAction::Read,
+        target: "other.txt".into(),
+        description: None,
+    });
+    host.state.refresh_completion_overlay();
+    assert!(!host.state.file_menu.directory);
+    assert!(host.file_index.active().is_none());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

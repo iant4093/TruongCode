@@ -204,6 +204,7 @@ export function FileViewer({
   tabs,
   suspended = false,
   initialLine,
+  initialEndLine,
   initialHeading,
   currentFile,
   onHeadingHandled,
@@ -230,6 +231,7 @@ export function FileViewer({
   tabs?: FileTabControls;
   suspended?: boolean;
   initialLine?: number;
+  initialEndLine?: number;
   /** One destination from the winning read of a linked Markdown document. */
   initialHeading?: string;
   currentFile?: () => boolean;
@@ -269,7 +271,7 @@ export function FileViewer({
   /** Reveal the loaded file in Finder / File Explorer / the file manager. */
   onReveal: (path: string) => void;
   /** T59: open a workspace-relative link from a Markdown preview in the viewer. */
-  onOpenFile: (path: string, line?: number, heading?: string) => void;
+  onOpenFile: (path: string, line?: number, heading?: string, endLine?: number) => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -782,11 +784,11 @@ export function FileViewer({
     } else if (action.kind === 'line') {
       // The same file and line reuse the viewer key if the user switched
       // back to Preview after an earlier source jump.
-      if (action.path === path && action.line === initialLine) {
+      if (action.path === path && action.line === initialLine && action.endLine === initialEndLine) {
         setLine(action.line);
         setModeChoice('source');
       }
-      onOpenFile(action.path, action.line);
+      onOpenFile(action.path, action.line, undefined, action.endLine);
     } else if (action.kind === 'heading') {
       if (action.path === displayPath) scrollToMarkdownHeading(root, action.heading);
       else onOpenFile(action.path, undefined, action.heading);
@@ -1643,7 +1645,7 @@ export function FileViewer({
                   loaded in this read-only preview.
                 </div>
               )}
-              <FileSource file={file} context={fileContext} suspended={suspended} initialLine={line}
+              <FileSource file={file} context={fileContext} suspended={suspended} initialLine={line} initialEndLine={initialEndLine}
                 commentsReady={() => !refreshInFlightRef.current && activePathRef.current === file.path &&
                   !refreshing && !checkingPreview && freshness === 'current'}
                 find={find.position} wrapLines={wrapLines} />

@@ -20,6 +20,10 @@ export interface FileContextActions {
 
 type SourceRange = { anchor: number; focus: number };
 
+// The ordinary direct read limit. A reference may name a much larger range,
+// but must never expand the amount of data loaded or allocate by line number.
+const MAX_REFERENCE_LINES = 2_000;
+
 /** Resolve a source offset through Shiki's text nodes. A match may begin in a
  * keyword and end in another token. Never split nodes or touch the selection. */
 function hitRange(root: HTMLElement, hit: FileHit): Range | null {
@@ -184,11 +188,12 @@ function selectedRange(root: HTMLElement): SourceRange | null {
   return { anchor, focus };
 }
 
-export function FileSource({ file, context, initialLine, suspended, find, wrapLines = false, commentsReady }: {
+export function FileSource({ file, context, initialLine, initialEndLine, suspended, find, wrapLines = false, commentsReady }: {
   file: WorkspaceFileContent;
   context?: FileContextActions;
   commentsReady?: () => boolean;
   initialLine?: number;
+  initialEndLine?: number;
   suspended?: boolean;
   find?: FileFindPosition | null;
   wrapLines?: boolean;
@@ -209,14 +214,21 @@ export function FileSource({ file, context, initialLine, suspended, find, wrapLi
   );
   const [selection, setSelection] = useState<SourceRange | null>(null);
   const [editingComment, setEditingComment] = useState(false);
-  const [jump, setJump] = useState(initialLine);
-  const [cursor, setCursor] = useState(initialLine && initialLine <= lines.length ? initialLine : 1);
+  const [jump, setJump] = useState(suspended ? undefined : initialLine);
+  const [cursor, setCursor] = useState(jump && jump <= lines.length ? jump : 1);
+  const complete = file.truncated && !file.content.endsWith('\n') ? lines.length - 1 : lines.length;
+  const referenceEnd = !selection && jump && jump <= complete && initialEndLine &&
+    Number.isSafeInteger(initialEndLine) && initialEndLine > jump && initialEndLine <= 0xffff_ffff
+    ? Math.min(initialEndLine, complete, jump + MAX_REFERENCE_LINES - 1) : undefined;
+  const reference = referenceEnd === undefined ? undefined :
+    (jump === referenceEnd ? 'Line ' + jump : 'Lines ' + jump + '–' + referenceEnd) + ' highlighted' +
+    (referenceEnd === initialEndLine ? '' : ' (requested through ' + initialEndLine + ')');
   const previousFile = useRef(file);
   // Jump once on opening. A subsequent disk refresh or a selection must
   // never move keyboard focus back to this line or silently quote it.
   useLayoutEffect(() => {
-    if (!initialLine) return;
-    const row = root.current?.querySelector<HTMLElement>('[data-line="' + initialLine + '"]');
+    if (!jump) return;
+    const row = root.current?.querySelector<HTMLElement>('[data-line="' + jump + '"]');
     if (!row) return;
     row.scrollIntoView?.({ block: 'center', inline: 'nearest' });
     (row.querySelector('button') ?? row).focus({ preventScroll: true });
@@ -289,6 +301,7 @@ export function FileSource({ file, context, initialLine, suspended, find, wrapLi
       const count = markers?.get(number);
       return (
         <div className="file-viewer-line" key={number} data-line={number} data-selected={selected || undefined}
+          data-jump-range={referenceEnd !== undefined && jump !== undefined && number >= jump && number <= referenceEnd || undefined}
           data-jump={jump === number && !selection || undefined} tabIndex={jump === number && !interactive ? -1 : undefined}>
           {interactive ? (
             <button
@@ -298,7 +311,8 @@ export function FileSource({ file, context, initialLine, suspended, find, wrapLi
                 'Select line · Shift-click to extend'}
               data-source-comments={count}
               aria-label={'Select line ' + number}
-              aria-description={count ? count + (count === 1 ? ' comment' : ' comments') : undefined}
+              aria-description={count ? count + (count === 1 ? ' comment' : ' comments') +
+                (number === jump && reference ? '. ' + reference : '') : number === jump ? reference : undefined}
               aria-pressed={selected}
               tabIndex={cursor === number ? 0 : -1}
               onClick={(event) => select(number, event.shiftKey)}
@@ -321,7 +335,7 @@ export function FileSource({ file, context, initialLine, suspended, find, wrapLi
         </div>
       );
     });
-  }, [lines, tokens, interactive, cursor, selection, start, end, jump, markers]);
+  }, [lines, tokens, interactive, cursor, selection, start, end, jump, referenceEnd, reference, markers]);
 
   function add() {
     if (!canAdd || !context) return;
@@ -352,7 +366,7 @@ export function FileSource({ file, context, initialLine, suspended, find, wrapLi
       )}
       <div className="file-viewer-code-wrap">
         <div ref={root} className={wrapLines ? 'file-viewer-code is-wrapped' : 'file-viewer-code'}
-          role="region" aria-label={'Contents of ' + file.path}
+          role="region" aria-label={'Contents of ' + file.path} aria-description={reference}
           tabIndex={0} onMouseDown={(event) => {
             if ((event.target as Element).closest('.file-viewer-text')) setSelection(null);
           }}>
@@ -365,7 +379,7 @@ export function FileSource({ file, context, initialLine, suspended, find, wrapLi
           {!editingComment && (
             <>
               <span role="status">
-                {problem ?? (selection ? (start === end ? 'Line ' : 'Lines ') + label : 'Select text or Shift-click line numbers')}
+                {problem ?? reference ?? (selection ? (start === end ? 'Line ' : 'Lines ') + label : 'Select text or Shift-click line numbers')}
               </span>
               <button className="button button-quiet" type="button" disabled={!canAdd}
                 aria-keyshortcuts={context.ariaShortcut} onClick={add}>

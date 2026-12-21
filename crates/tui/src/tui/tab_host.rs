@@ -1,12 +1,60 @@
 //! Switching tabs does not cancel a runner, start a turn or acknowledge a
 //! completion notice. An existing live turn resumes with its original host.
-use super::{load_replay, Host, NoticeKind, Overlay, Uuid};
+use super::{load_replay, Host, NoticeKind, Overlay, SessionRecord, SqliteRepository, Uuid};
 use crate::tui::{
     lineage::{Picker, Row},
     state::TabAction,
 };
 
 const STALE: &str = "That tab changed or left this workspace. Use /sessions to check saved chats.";
+
+// A first title can arrive between listing the tabs and loading the replay.
+// Do not accept a rename, a time bump by itself, or changes to any other field.
+pub(super) fn confirmed_row(
+    repo: &SqliteRepository,
+    expected: &SessionRecord,
+) -> Result<SessionRecord, &'static str> {
+    let row = repo
+        .get_session(expected.id)
+        .map_err(|_| STALE)?
+        .ok_or(STALE)?;
+    if &row != expected {
+        if !expected.title.trim().is_empty()
+            || row.title.trim().is_empty()
+            || row.updated_at <= expected.updated_at
+        {
+            return Err(STALE);
+        }
+        let mut titled = expected.clone();
+        titled.title.clone_from(&row.title);
+        titled.updated_at = row.updated_at;
+        if row != titled {
+            return Err(STALE);
+        }
+    }
+    Ok(row)
+}
+
+pub(super) fn load_checked_tab<T>(
+    repo: &SqliteRepository,
+    expected: &SessionRecord,
+    mut load: impl FnMut(&SessionRecord) -> Result<T, &'static str>,
+) -> Result<(T, SessionRecord), &'static str> {
+    let mut replay = load(expected)?;
+    let row = confirmed_row(repo, expected)?;
+    if &row != expected {
+        // Discard the old replay even for the first title. A turn could have
+        // appended messages in the same interval. A second change fails closed.
+        drop(replay);
+        replay = load(&row)?;
+        confirmed_row(repo, &row)?;
+    }
+    if row.parent_id.is_none() && !repo.unarchived_session_owners(&[row.id], false)
+        .is_ok_and(|owners| matches!(owners.as_slice(), [(id, path, created)] if *id == row.id && path == &row.workspace_path && *created == row.created_at)) {
+        return Err(STALE);
+    }
+    Ok((replay, row))
+}
 
 impl Host {
     pub(super) fn remember_tab_update(&mut self) {
@@ -124,14 +172,12 @@ impl Host {
             }
             return Ok(());
         }
-        let messages = load_replay(&repo, next, self.options.mini_replay)
-            .map_err(|_| "Could not reopen this chat. The current draft was kept.")?;
-        if ![current, next].into_iter().all(
-            |expected| matches!(repo.get_session(expected.id),Ok(Some(ref row)) if row == expected),
-        ) {
-            return Err(STALE);
-        }
-        self.activate_session(next.clone(), &messages).await;
+        let (messages, next) = load_checked_tab(&repo, next, |row| {
+            load_replay(&repo, row, self.options.mini_replay)
+                .map_err(|_| "Could not reopen this chat. The current draft was kept.")
+        })?;
+        confirmed_row(&repo, current)?;
+        self.activate_session(next, &messages).await;
         self.state.suppress_repeat = true;
         if close_current && self.session_id == target {
             self.close_parked_tab(session);

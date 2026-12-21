@@ -93,6 +93,9 @@ struct MockStateInner {
     issue_refresh: bool,
     expires_in: Option<u64>,
     reject_refresh: bool,
+    refresh_failures: std::collections::VecDeque<Value>,
+    granted_refresh_scope: Option<String>,
+    delete_authorization: Option<String>,
     refresh_server_error: bool,
     token_auth_methods: Vec<String>,
     expire_session_once: bool,
@@ -140,6 +143,9 @@ impl MockStateInner {
             issue_refresh: true,
             expires_in: Some(3600),
             reject_refresh: false,
+            refresh_failures: Default::default(),
+            granted_refresh_scope: None,
+            delete_authorization: None,
             refresh_server_error: false,
             token_auth_methods: vec![
                 "none".to_owned(),
@@ -746,6 +752,9 @@ fn token_route(
         }
         "refresh_token" => {
             guard.refresh_requests += 1;
+            if let Some(body) = guard.refresh_failures.pop_front() {
+                return MockReply::json(400, "Bad Request", body);
+            }
             if guard.refresh_server_error {
                 return MockReply::error(
                     503,
@@ -774,7 +783,10 @@ fn token_route(
             let new_refresh = guard.new_id("rt");
             guard.refresh.remove(&refresh_value);
             guard.refresh.insert(new_refresh.clone(), client_id.clone());
-            let scope = form.get("scope").cloned();
+            let scope = guard
+                .granted_refresh_scope
+                .clone()
+                .or_else(|| form.get("scope").cloned());
             if let Some(scope) = scope.as_deref() {
                 guard.token_scopes.push(scope.to_owned());
             }
@@ -1047,6 +1059,8 @@ async fn handle_mock_connection(
         let form = parse_form(&request.body);
         token_route(&state, &form, &request.headers)
     } else if path == MCP_PATH && method == "DELETE" {
+        state.lock().expect("state").delete_authorization =
+            request.headers.get("authorization").cloned();
         MockReply::Raw {
             status: 200,
             reason: "OK",
@@ -3363,4 +3377,197 @@ async fn revocation_without_endpoint_is_local_only_and_unsafe_endpoints_are_skip
         );
         assert!(!message.contains("rt-secret-456"));
     }
+}
+
+fn for_refresh(server: &MockServer, store: &OAuthTokenStore) -> HttpOAuth {
+    HttpOAuth::new(
+        "remote",
+        &server.mcp_url(),
+        None,
+        store.clone(),
+        Arc::default(),
+        Arc::default(),
+    )
+    .expect("oauth")
+}
+
+#[tokio::test]
+async fn refresh_without_scope_is_one_retry_of_the_same_grant_and_resource() {
+    let server = MockServer::start().await;
+    let (_dir, store) = temp_store();
+    let config = config_with(|cfg| cfg.scope = Some("mcp:tools".to_owned()));
+    let mut auth = run_flow(&server, &store, Some(config))
+        .await
+        .expect("sign in");
+    auth.tokens.expires_at = Some(now_millis() - 1);
+    store.write_server("remote", &auth).unwrap();
+    server.with(|s| {
+        s.refresh_failures
+            .push_back(json!({"error":"invalid_scope","error_description":"omit scope"}))
+    });
+    let access = for_refresh(&server, &store)
+        .access_token()
+        .await
+        .unwrap()
+        .unwrap();
+    let saved = store.read_server("remote").unwrap().unwrap();
+    assert_eq!(saved.tokens.access_token, access);
+    assert_ne!(saved.tokens.refresh_token, auth.tokens.refresh_token);
+    assert_eq!(saved.tokens.scope, auth.tokens.scope);
+    server.with(|s| {
+        assert_eq!(s.refresh_requests, 2);
+        assert!(!s.last_token_form.contains_key("scope"));
+        assert_eq!(s.last_token_form.get("resource"), auth.resource.as_ref());
+        assert_eq!(
+            s.last_token_form.get("refresh_token"),
+            auth.tokens.refresh_token.as_ref()
+        );
+        assert!(s.last_token_form.contains_key("client_id") || s.last_token_auth.is_some());
+    });
+}
+
+#[tokio::test]
+async fn scoped_retry_is_bounded_and_never_accepts_an_expanded_scope() {
+    for broaden in [true, false] {
+        let server = MockServer::start().await;
+        let (_dir, store) = temp_store();
+        let config = config_with(|cfg| cfg.scope = Some("mcp:tools".to_owned()));
+        let mut auth = run_flow(&server, &store, Some(config)).await.unwrap();
+        auth.tokens.expires_at = Some(now_millis() - 1);
+        store.write_server("remote", &auth).unwrap();
+        server.with(|s| {
+            s.refresh_failures
+                .push_back(json!({"code":"invalid_scope"}));
+            if broaden {
+                s.granted_refresh_scope = Some("mcp:tools additional".into());
+            } else {
+                s.refresh_failures.push_back(
+                    json!({"error":"invalid_scope","error_description":"sensitive-echo"}),
+                );
+            }
+        });
+        let error = for_refresh(&server, &store)
+            .access_token()
+            .await
+            .expect_err("no implicit privileges");
+        assert!(!error.is_rejected());
+        assert!(!error.message().contains("sensitive-echo"));
+        assert_eq!(server.with(|s| s.refresh_requests), 2);
+        assert_eq!(store.read_server("remote").unwrap(), Some(auth));
+    }
+}
+
+#[tokio::test]
+async fn misnamed_refusal_keeps_a_usable_token_until_the_resource_rejects_it() {
+    let server = MockServer::start().await;
+    let (_dir, store) = temp_store();
+    let mut auth = run_flow(&server, &store, None).await.unwrap();
+    auth.tokens.expires_at = Some(now_millis() + REFRESH_LEEWAY_MS - 1);
+    store.write_server("remote", &auth).unwrap();
+    server.with(|s| {
+        for _ in 0..2 {
+            s.refresh_failures
+                .push_back(json!({"code":"invalid_grant","description":"sensitive-echo"}));
+        }
+    });
+    let oauth = for_refresh(&server, &store);
+    for _ in 0..2 {
+        assert_eq!(
+            oauth.access_token().await.unwrap().as_deref(),
+            Some(auth.tokens.access_token.as_str())
+        );
+    }
+    assert_eq!(server.with(|s| s.refresh_requests), 1);
+    assert_eq!(store.read_server("remote").unwrap().as_ref(), Some(&auth));
+    let error = oauth
+        .refresh_after_unauthorized(Some(&auth.tokens.access_token), None)
+        .await
+        .unwrap_err();
+    assert!(error.is_rejected());
+    assert!(!error.message().contains("sensitive-echo"));
+    assert_eq!(server.with(|s| s.refresh_requests), 2);
+    assert!(store.read_server("remote").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn early_expiry_without_refresh_token_still_uses_remaining_time() {
+    let server = MockServer::start().await;
+    let (_dir, store) = temp_store();
+    let mut auth = run_flow(&server, &store, None).await.unwrap();
+    auth.tokens.expires_at = Some(now_millis() + REFRESH_LEEWAY_MS - 1);
+    auth.tokens.refresh_token = None;
+    store.write_server("remote", &auth).unwrap();
+    let oauth = for_refresh(&server, &store);
+    assert_eq!(
+        oauth.access_token().await.unwrap(),
+        Some(auth.tokens.access_token.clone())
+    );
+    assert!(oauth
+        .refresh_after_unauthorized(Some(&auth.tokens.access_token), None)
+        .await
+        .is_err());
+    assert!(store.read_server("remote").unwrap().is_none());
+    assert_eq!(server.with(|s| s.refresh_requests), 0);
+}
+
+#[tokio::test]
+async fn stale_refresh_outcomes_cannot_remove_replace_or_revive_another_sign_in() {
+    for (reject, sign_out) in [(false, false), (true, false), (false, true), (true, true)] {
+        let server = MockServer::start().await;
+        let (_dir, store) = temp_store();
+        let other = OAuthTokenStore::new(store.path());
+        let mut old = run_flow(&server, &store, None).await.unwrap();
+        old.tokens.expires_at = Some(now_millis() - 1);
+        store.write_server("remote", &old).unwrap();
+        let oauth = for_refresh(&server, &store);
+        // Model the snapshot taken before awaiting the token response. The
+        // user can switch accounts or sign out in an independent window.
+        let next = if sign_out {
+            assert!(other.remove_server("remote").unwrap());
+            None
+        } else {
+            let next = run_flow(&server, &other, None).await.unwrap();
+            other.write_server("remote", &next).unwrap();
+            Some(next)
+        };
+        server.with(|s| s.reject_refresh = reject);
+        let error = oauth
+            .refresh_locked(&mut old, None, true)
+            .await
+            .expect_err("stale");
+        assert!(error.message().contains("sign-in changed"));
+        assert_eq!(store.read_server("remote").unwrap(), next);
+    }
+}
+
+#[tokio::test]
+async fn legacy_delete_carries_the_last_successful_session_bearer_without_refreshing() {
+    let server = MockServer::start().await;
+    let (_dir, store) = temp_store();
+    let auth = run_flow(&server, &store, None).await.unwrap();
+    store.write_server("remote", &auth).unwrap();
+    let manager = McpManager::with_timeout(Duration::from_secs(5)).with_oauth_store(store.clone());
+    let mut config = server.config("remote");
+    config.protocol = Some(McpProtocol::Legacy);
+    manager.connect(&config).await.unwrap();
+    let mut other = auth.clone();
+    other.tokens.access_token = "different-sign-in".to_owned();
+    other.tokens.expires_at = Some(now_millis() - 1);
+    store.write_server("remote", &other).unwrap();
+    manager.shutdown().await;
+    server.with(|s| {
+        assert_eq!(s.refresh_requests, 0);
+        assert_eq!(
+            s.delete_authorization,
+            Some(format!("Bearer {}", auth.tokens.access_token))
+        );
+    });
+    assert_eq!(store.read_server("remote").unwrap(), Some(other));
+}
+
+#[test]
+fn token_diagnostics_ignore_untrusted_text_and_prioritize_standard_errors() {
+    let body = json!({"error":"temporarily_unavailable","code":"invalid_grant","error_description":"sensitive-echo"});
+    assert_eq!(token_error_summary(&body), "temporarily_unavailable");
+    assert!(!token_error_summary(&json!({"error":"sensitive-echo"})).contains("sensitive-echo"));
 }

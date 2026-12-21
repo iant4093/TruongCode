@@ -753,6 +753,20 @@ impl AppState {
             {
                 return Vec::new();
             }
+            // /cd keeps plain Enter for a typed path. Only an explicit
+            // selection may replace it. An empty argument can be completed
+            // but never executed by the same keystroke.
+            if self.file_menu.directory
+                && !self.file_menu.navigated
+                && matches!(&self.overlay, Overlay::Files{query,..} if !query.is_empty())
+                && key.code == KeyCode::Enter
+                && !alt
+                && !shift
+            {
+                self.overlay = Overlay::None;
+                self.file_menu.reset();
+                return self.typed_navigation().unwrap_or_default();
+            }
             match key.code {
                 KeyCode::Up => {
                     self.move_overlay_selection(-1);
