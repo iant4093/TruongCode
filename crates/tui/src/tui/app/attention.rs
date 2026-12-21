@@ -2,7 +2,7 @@
 //! A tab carries its own deduplication state as it moves between foreground
 //! and background. No terminal I/O happens on a hidden host.
 use super::Host;
-use std::{collections::HashMap, mem, sync::Arc};
+use std::{collections::HashMap, mem};
 use uuid::Uuid;
 
 const INPUT_LIMIT: usize = 1024;
@@ -44,11 +44,7 @@ impl Host {
                     && runner.config().session_id == self.session_id
                     && runner.config().workspace_root == self.runtime.workspace_root
                     && runner.mode() == self.state.mode
-                    && runner.config().model == self.runtime.model
-                    && Arc::ptr_eq(
-                        &runner.config().permission_requester,
-                        &self.runtime.permission_requester,
-                    )
+                    && self.same_tab_route(runner)
             })
     }
 
@@ -125,7 +121,7 @@ impl Host {
                 .get_session(self.session_id)
                 .ok()
                 .flatten()
-                .is_some_and(|row| self.tab_owner_matches(&row))
+                .is_some_and(|row| self.live_owner_matches(&row))
     }
 
     /// Consume every candidate before deciding whether to ring. Multiple

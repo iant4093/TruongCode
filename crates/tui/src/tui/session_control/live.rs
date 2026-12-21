@@ -24,6 +24,7 @@ pub(super) struct Work {
     // Each live host has its own permission channel. A reopened chat can
     // reuse a job number but cannot reuse the old host's channel.
     broker: Arc<dyn PermissionRequester>,
+    credentials: Option<crate::runtime::aside::Guard>,
     directory: DirectoryId,
     workers: Vec<Uuid>,
     shells: Vec<Arc<ShellEntry>>,
@@ -34,6 +35,7 @@ impl PartialEq for Work {
         self.session == other.session
             && self.job == other.job
             && self.directory == other.directory
+            && self.credentials == other.credentials
             && Arc::ptr_eq(&self.broker, &other.broker)
             && self.workers == other.workers
             && self.shells.len() == other.shells.len()
@@ -86,12 +88,12 @@ pub(super) fn review(
     let runner = peer.active_parent(id).ok_or_else(stale)?;
     let turn = peer.active_job.ok_or_else(stale)?;
     if peer.state.live_tab_job != Some(turn)
-        || !peer.tab_owner_matches(&row)
+        || !peer.live_owner_matches(&row)
         || !host.state.tabs.find(id).is_some_and(|tab| tab.owns(&row))
         || peer.quitting
         || runner.is_cancelled()
         || runner.mode() != row.mode
-        || runner.config().model.id != row.model_id
+        || !peer.same_tab_route(runner)
         || runner.config().workspace_root != runtime.workspace_root
         || peer.runtime.workspace_root != runtime.workspace_root
         || peer.runtime.loaded.config.permissions != runtime.loaded.config.permissions
@@ -100,6 +102,23 @@ pub(super) fn review(
         return Err(stale());
     }
     let config = runner.config();
+    let agent = peer.state.active_agent_label();
+    // Interruptions must remain possible after an edit to a profile. A
+    // separately billed steer must use the exact, still-authorized route.
+    let credentials = if text.is_some() {
+        if !peer.runtime.handoff_settings_current()
+            || !runtime.handoff_settings_current()
+            || peer.runtime.handoff_model(agent, &row.model_id)?.effective != config.model
+        {
+            return Err(stale());
+        }
+        Some(
+            crate::runtime::aside::Guard::new(&peer.runtime, &peer.secret_store)
+                .map_err(|_| stale())?,
+        )
+    } else {
+        None
+    };
     let path = crate::runtime::cd::current(
         &runtime.repository,
         id,
@@ -111,6 +130,7 @@ pub(super) fn review(
         session: id,
         job: turn,
         broker: Arc::clone(&config.permission_requester),
+        credentials,
         directory: directory_id(&path).map_err(|_| stale())?,
         workers: Vec::new(),
         shells: Vec::new(),
@@ -120,6 +140,8 @@ pub(super) fn review(
     };
     if (!row.title.is_empty() && !safe(&row.title, super::TITLE_LIMIT))
         || !safe(&directory, 4096)
+        || !safe(agent, 64)
+        || !safe(&row.model_id, 256)
         || !safe(&config.model.provider, 256)
         || !safe(&config.model.id, 256)
     {
@@ -183,10 +205,10 @@ pub(super) fn review(
         (Action::Interrupt { session_id: id }, "interrupt", details)
     };
     let description = format!(
-        "Workspace: {}\nFrom chat {}\nTo chat {} {}\nModel: {} / {} ({:?})\nWorking directory: {}\n{}",
+        "Workspace: {}\nFrom chat {}\nTo chat {} {}\nPrimary agent: {}\nBase model: {}\nModel: {} / {} ({:?}, effort: {})\nWorking directory: {}\n{}",
         json!(runtime.workspace_key),
-        source.id, id, json!(row.title),
-        json!(config.model.provider), json!(config.model.id), row.mode,
+        source.id, id, json!(row.title),json!(agent),json!(row.model_id),
+        json!(config.model.provider), json!(config.model.id), row.mode,config.reasoning_effort.map_or("default",opencode_core::ReasoningEffort::as_str),
         json!(directory), details
     );
     if protected.contains(&description) || !runtime.can_forward_verbatim(&description) {

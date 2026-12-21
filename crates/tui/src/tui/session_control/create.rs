@@ -154,15 +154,14 @@ impl Input {
                     .permission_engine
                     .evaluate(PermissionAction::Subagent, "session://start/new")
                     == PermissionEffect::Deny
-                || agent != "build"
                 || !matches!(mode, AgentMode::Plan | AgentMode::Build)
                 || target
                     .select_tab_model(&model.stored)
                     .map_err(|_| stale())?
-                    .model
-                    != model.effective
+                    .exact_primary_model(agent)
+                    != Some(&model.effective)
             {
-                return Err(ToolError::InvalidInput("An initial prompt needs an interactive Build or Plan tab with the selected model available. Omit prompt to create a different chat.".into()));
+                return Err(ToolError::InvalidInput("An initial prompt needs an interactive Build, Plan or custom primary tab with the selected model available. Omit prompt to create a different chat.".into()));
             }
             (format!("Create a new {mode:?} chat and start a paid turn in a separate tab."),format!(
                 "\nIt can use its permitted tools. Your draft stays unsent.\nForward this text once?\n{}",json!(payload)))
@@ -186,6 +185,7 @@ impl Input {
             host,
             source.created_at,
             &path,
+            agent,
             &model.effective,
             model.effort,
         )?;

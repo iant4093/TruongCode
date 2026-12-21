@@ -210,7 +210,7 @@ impl Tool for SessionTool {
                 "action":{"type":"string","enum":["create","rename","prompt","interrupt","worktree_list","worktree_create","worktree_remove","move"]},
                 "session_id":{"type":"string","format":"uuid"},
                 "title":{"type":"string","minLength":1,"maxLength":TITLE_LIMIT},
-                "prompt":{"type":"string","minLength":1,"maxLength":live::MAX_TEXT,"description":"Create only. Initial message for a new Build or Plan tab with an available model."},
+                "prompt":{"type":"string","minLength":1,"maxLength":live::MAX_TEXT,"description":"Create only. Initial message for a new Build, Plan or custom primary tab with an available model."},
                 "agent":{"type":"string","minLength":1,"maxLength":64,"description":"Create only. build, plan, explore or a configured primary agent."},
                 "directory":{"type":"string","minLength":1,"maxLength":1024,"description":"Create only. Existing workspace folder, defaults to the current folder."},
                 "model":{"type":"string","minLength":1,"maxLength":256},

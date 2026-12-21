@@ -41,6 +41,15 @@ function visibleTargets(scroller: HTMLElement) {
   ));
 }
 
+// Client rectangles include the workbench's CSS zoom. scrollTop, like
+// the transcript's layout spacing, stays in unscaled CSS pixels.
+function transcriptScale(scroller: HTMLElement, bounds: DOMRect) {
+  const scale = scroller.currentCSSZoom ||
+    Number(scroller.ownerDocument.documentElement.style.getPropertyValue('--ui-zoom')) ||
+    (scroller.offsetWidth && bounds.width / scroller.offsetWidth);
+  return Number.isFinite(scale) && scale > 0 ? scale : 1;
+}
+
 /** The end of the transcript is one step after the last user message.
  * Remember the selected turn when several prompts fit within one viewport.
  * A manual scroll or session switch invalidates that position. */
@@ -60,7 +69,8 @@ export function adjacentPrompt(
     if (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2) {
       base = nodes.length;
     } else {
-      const top = scroller.getBoundingClientRect().top + 24;
+      const bounds = scroller.getBoundingClientRect();
+      const top = bounds.top + 24 * transcriptScale(scroller, bounds);
       for (let i = nodes.length - 1; i >= 0; i--) {
         if (nodes[i].getBoundingClientRect().top <= top) {
           base = i;
@@ -78,7 +88,12 @@ export function adjacentPrompt(
 export function scrollToPrompt(scroller: HTMLElement, sessionId: string, turnId: string): PromptCursor | null {
   const target = visibleTargets(scroller).find((node) => node.dataset.turnId === turnId);
   if (!target) return null;
-  const delta = target.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-  scroller.scrollTop += delta - 16;
+  const bounds = scroller.getBoundingClientRect();
+  const scale = transcriptScale(scroller, bounds);
+  const delta = (target.getBoundingClientRect().top - bounds.top) / scale;
+  const position = scroller.scrollTop + delta - 16;
+  // WebKit rounds down when applying a fractional scroll offset and again
+  // when zoomed out. Round once before handing it a reduced-scale position.
+  scroller.scrollTop = scale < 1 ? Math.ceil(position) : position;
   return { sessionId, turnId, scrollTop: scroller.scrollTop };
 }

@@ -103,16 +103,13 @@ import {
   browserStatusLabel,
   browserTabLabel,
   canZoomBrowser,
-  computeBrowserFrame,
   describeBrowserError,
   domOverlayOpen,
   externalBrowserUrl,
   formatBrowserZoom,
-  framesEqual,
-  hiddenBrowserFrame,
   normalizeBrowserUrl,
-  type BrowserFrame,
 } from '../lib/browser';
+import { BrowserFrameQueue, watchBrowserFrame } from '../lib/browserFrame';
 import type { QuoteDraft } from '../lib/messageQuotes';
 import { isTauri } from '../lib/tauri';
 import { copyToClipboard } from '../lib/clipboard';
@@ -134,6 +131,8 @@ import {
   BrowserDiagnostics,
   type BrowserDiagnosticsTab,
 } from './BrowserDiagnostics';
+
+const frames = new BrowserFrameQueue((frame) => setBrowserBounds(frame));
 
 export interface BrowserPanelProps {
   /** Tab visibility (the Browser tab is open in the Workspace dock). */
@@ -223,16 +222,9 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
   const diagResume = useRef(false);
   const harBusyRef = useRef(false);
   const editingRef = useRef(false);
-  const activeRef = useRef(active);
   const domBlockedRef = useRef(false);
-  const lastFrameRef = useRef<BrowserFrame | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
-
-  // Refs read from event listeners / the rAF loop get the freshest props.
-  useEffect(() => {
-    activeRef.current = active;
-  }, [active]);
 
   const selectionTicket = useRef(0);
   const controlTicket = useRef(0);
@@ -716,71 +708,24 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
     }
   }
 
-  // Native-webview frame sync. Runs one rAF loop while the panel is open:
-  //   * hides the native view whenever App state (`active`) or a transient DOM
-  //     overlay (context menu, composer popup, lightbox, toast) could cover it;
-  //   * otherwise measures the content element and sends a logical-pixel frame
-  //     only when it actually changed (window resize, sidebar/topbar changes,
-  //     zoom, scrolling of an ancestor, …).
-  // The cleanup (panel closed / unmounted / leaving the workbench) always hides
-  // the native view so it can never outlive or cover the app chrome.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isTauri()) return;
-    let cancelled = false;
-    const hide = () => {
-      const frame = hiddenBrowserFrame(lastFrameRef.current);
-      if (framesEqual(lastFrameRef.current, frame)) return;
-      lastFrameRef.current = frame;
-      void setBrowserBounds(frame).catch(() => undefined);
-    };
-    if (!open || !visible) {
-      hide();
-      return;
+    const owner = frames.bind((reason) => setError(describeBrowserError(reason)));
+    const slot = contentRef.current;
+    if (!canPoll || !slot) {
+      owner.place(null);
+      return owner.release;
     }
-    let raf = 0;
-    let lastErrorAt = 0;
-    const tick = () => {
-      if (cancelled) return;
-      const blocked = domOverlayOpen(document);
-      if (blocked !== domBlockedRef.current) {
-        domBlockedRef.current = blocked;
-        setDomBlocked(blocked);
-      }
-      const el = contentRef.current;
-      const rect = el ? el.getBoundingClientRect() : null;
-      const frame = computeBrowserFrame(
-        rect ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height } : null,
-        activeRef.current && !blocked,
-      );
-      if (frame !== null) {
-        if (!framesEqual(lastFrameRef.current, frame)) {
-          lastFrameRef.current = frame;
-          void setBrowserBounds(frame).catch((reason: unknown) => {
-            if (cancelled) return;
-            const now = Date.now();
-            if (now - lastErrorAt > 1500) {
-              lastErrorAt = now;
-              setError(describeBrowserError(reason));
-            }
-            lastFrameRef.current = null; // retry on the next frame
-          });
-        }
-      } else {
-        hide();
-      }
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
+    const stop = watchBrowserFrame(slot, owner, (blocked) => {
+      if (blocked === domBlockedRef.current) return;
+      domBlockedRef.current = blocked;
+      setDomBlocked(blocked);
+    });
     return () => {
-      cancelled = true;
-      cancelAnimationFrame(raf);
-      const frame = hiddenBrowserFrame(lastFrameRef.current);
-      if (!framesEqual(lastFrameRef.current, frame)) {
-        lastFrameRef.current = frame;
-        void setBrowserBounds(frame).catch(() => undefined);
-      }
+      stop();
+      owner.release();
     };
-  }, [open, visible]);
+  }, [canPoll]);
 
   // A late reply may carry newer native state, but it must never reclaim
   // focus, replace a fresh address edit or report an old page's error.

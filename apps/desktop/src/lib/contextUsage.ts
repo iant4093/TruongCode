@@ -1,6 +1,7 @@
 // A context reading describes a single completed model step. A session's
 // aggregate token and cost counters keep accumulating across compactions.
 import type { ContextPolicy, MessageDto, ModelDto, TokenUsage } from '../contract';
+import { appendContext, contextReading, type ContextEntry } from './contextHistory';
 import type { TokenTotalsView } from './ledger';
 
 type Measurement =
@@ -9,6 +10,7 @@ type Measurement =
 
 export interface ContextHistory {
   measurement: Measurement;
+  entries: readonly ContextEntry[];
   // A newly loaded snapshot may already include a queued StepFinished event.
   restored?: ReadonlySet<string>;
   recent?: { message: string; step: number };
@@ -18,11 +20,14 @@ export interface ContextHistory {
 }
 
 export function emptyContext(policy?: ContextPolicy): ContextHistory {
-  return { measurement: { status: 'empty' }, additionalInput: 0, policy };
+  return { measurement: { status: 'empty' }, entries: [], additionalInput: 0, policy };
 }
 
 export function afterCompaction(history: ContextHistory): ContextHistory {
-  return { ...history, measurement: { status: 'compacted' } };
+  return {
+    ...history, measurement: { status: 'compacted' },
+    entries: appendContext(history.entries, { kind: 'compacted' }),
+  };
 }
 
 function tokens(value: number): number {
@@ -31,7 +36,10 @@ function tokens(value: number): number {
 
 /** Mirror core context_tokens. An OpenAI-compatible nonzero input total
  * includes cache hits, even if an upstream breakdown exceeds that total. */
-function account(history: ContextHistory, model: string, usage: TokenUsage, route?: ModelDto): ContextHistory {
+function account(
+  history: ContextHistory, model: string, usage: TokenUsage, route?: ModelDto,
+  message?: string, cost?: number, ambiguous = false,
+): ContextHistory {
   const input = tokens(usage.input_tokens);
   const cached = tokens(usage.cache_read_tokens) + tokens(usage.cache_write_tokens);
   const disjoint = route?.cache_in_input === false || input === 0;
@@ -40,6 +48,7 @@ function account(history: ContextHistory, model: string, usage: TokenUsage, rout
   return {
     ...history,
     additionalInput: history.additionalInput + extra,
+    entries: appendContext(history.entries, contextReading(usage, used, ambiguous ? undefined : route, message, cost)),
     measurement: used > 0 && model
       ? { status: 'measured', model, used }
       : { status: 'unreported' },
@@ -48,15 +57,22 @@ function account(history: ContextHistory, model: string, usage: TokenUsage, rout
 
 export function measureStep(
   history: ContextHistory, model: string, usage: TokenUsage, models: readonly ModelDto[],
+  message?: string, cost?: number,
 ): ContextHistory {
-  return account(history, model, usage, models.find((entry) => entry.id === model));
+  const routes = models.filter((entry) => entry.id === model);
+  return account(history, model, usage, routes[0], message, cost, routes.length > 1);
 }
 
 export function restoreContext(
   session: string | null, messages: readonly MessageDto[], models: readonly ModelDto[], policy?: ContextPolicy,
 ): ContextHistory {
   if (!session) return emptyContext();
-  const routes = new Map(models.map((model) => [model.id, model]));
+  const routes = new Map<string, ModelDto>();
+  const ambiguous = new Set<string>();
+  for (const model of models) {
+    if (routes.has(model.id)) ambiguous.add(model.id);
+    routes.set(model.id, model);
+  }
   let history = emptyContext(policy);
   const restored = new Set<string>();
   for (const message of messages) {
@@ -69,9 +85,13 @@ export function restoreContext(
     const report = message.parts.find((part) => part.type === 'step_meta');
     if (report) {
       restored.add(message.id);
-      history = account(history, report.model_id, report, routes.get(report.model_id));
+      history = account(history, report.model_id, report, routes.get(report.model_id),
+        message.id, report.cost_usd, ambiguous.has(report.model_id));
     } else {
-      history = { ...history, measurement: { status: 'unreported' } };
+      history = {
+        ...history, measurement: { status: 'unreported' },
+        entries: appendContext(history.entries, { kind: 'unreported' }),
+      };
     }
   }
   return restored.size ? { ...history, restored } : history;

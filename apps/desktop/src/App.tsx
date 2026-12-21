@@ -246,6 +246,7 @@ import { WorkspaceStatsDialog } from './components/WorkspaceStatsDialog';
 import type { WorkspaceStatsTarget } from './contract';
 import { ContextMeter, UsageDialog } from './components/ContextMeter';
 import { contextDetails } from './lib/contextUsage';
+import { contextTurn, type ContextEntry } from './lib/contextHistory';
 import { createDiagnosticCapture, type DiagnosticAction, type DiagnosticCapture } from './lib/diagnostics';
 import { FastModeDialog } from './components/FastModeDialog';
 import { WorkspaceAccessDialog } from './components/WorkspaceAccessDialog';
@@ -1567,6 +1568,15 @@ function diagnosticsBlocked(s: AppState): string | undefined {
       isUpdateInFlight(s.update.phase)) return 'Another action is in progress';
 }
 
+function usageBlocked(s: AppState) {
+  if (s.view !== 'workbench' || !s.board.activeSessionId ||
+      s.board.activeSessionId !== s.board.activeSession?.id) return 'Open a chat to inspect context';
+  if (s.workspaceStats || s.diagnostics || s.goalSession || s.sideQuestion ||
+      s.workerActivity || s.sessionJobs || s.secretEditor || s.secretReview ||
+      s.setupFromComposer || s.permissionPending || s.findOpen) return 'Another action is in progress';
+  return diagnosticsBlocked(s);
+}
+
 function statsBlocked(s: AppState) {
   const { board } = s;
   if (s.view !== 'workbench' || s.shellMode || !validAccessWorkspace(board.workspacePath) ||
@@ -2080,8 +2090,10 @@ export function App() {
     // A permission, question or secret prompt always takes priority. Closing
     // the inspector also abandons any pending result from its native picker.
     if (next.usageSession && (next.board.activeSessionId !== next.usageSession ||
-        next.board.workspacePath !== ref.current.board.workspacePath || next.view !== 'workbench' ||
-        next.diagnostics || next.paletteOpen || diagnosticsBlocked(next))) {
+        next.board.workspacePath !== ref.current.board.workspacePath ||
+        next.preferences.activeTabId !== ref.current.preferences.activeTabId ||
+        next.board.activeSession?.created_at !== ref.current.board.activeSession?.created_at ||
+        next.paletteOpen || usageBlocked(next))) {
       next = { ...next, usageSession: null };
     }
     // Revoke the timer synchronously, including a rapid A → B → A switch.
@@ -2743,7 +2755,7 @@ export function App() {
     };
   }, [revokeJobCopy]);
   const diagnosticsFocus = useRef<HTMLElement | null>(null);
-  const usageFocus = useRef<HTMLButtonElement | null>(null);
+  const usageFocus = useRef<HTMLElement | null>(null);
   const scrollContentRef = useRef<HTMLDivElement>(null);
   // T17 find / Quick Open / file viewer focus + request bookkeeping.
   const findInputRef = useRef<HTMLInputElement>(null);
@@ -11894,10 +11906,9 @@ export function App() {
     restoreShellFocus(review.anchor);
   }
 
-  function openUsage(anchor: HTMLButtonElement) {
+  function openUsage(anchor: HTMLElement | null) {
     const cur = ref.current;
-    if (cur.workspaceStats || cur.usageSession || cur.diagnostics || cur.paletteOpen || diagnosticsBlocked(cur) ||
-        !cur.board.activeSessionId || cur.view !== 'workbench') return;
+    if (cur.usageSession || cur.paletteOpen || usageBlocked(cur)) return;
     usageFocus.current = anchor;
     update((s) => ({
       ...s, usageSession: s.board.activeSessionId,
@@ -11913,10 +11924,38 @@ export function App() {
     update((s) => ({ ...s, usageSession: null }));
     deferShellFocus(anchor, () => {
       const cur = ref.current;
-      if (anchor?.isConnected && cur.view === 'workbench' && cur.board.activeSessionId === session &&
-          !cur.usageSession && !cur.diagnostics && !cur.paletteOpen && !diagnosticsBlocked(cur)) {
-        anchor.focus({ preventScroll: true });
+      if (cur.board.activeSessionId === session && !cur.usageSession && !cur.paletteOpen && !usageBlocked(cur)) {
+        (anchor?.isConnected ? anchor : scrollerRef.current)?.focus({ preventScroll: true });
       }
+    });
+  }
+
+  function jumpFromUsage(entry: ContextEntry, turnId: string) {
+    const { usageSession: session, composerOwner, preferences } = state;
+    const current = () => {
+      const cur = ref.current;
+      if (!session || cur.board.activeSessionId !== session || cur.composerOwner !== composerOwner ||
+          cur.preferences.activeTabId !== preferences.activeTabId || usageBlocked(cur) ||
+          !cur.board.contextHistory.entries.includes(entry)) return null;
+      const match = contextTurn(entry, cur.board.turns);
+      return match?.id === turnId ? match : null;
+    };
+    if (!session || ref.current.usageSession !== session || !current()) return;
+    usageFocus.current = null;
+    update((s) => ({ ...s, usageSession: null }));
+    deferShellFocus(scrollerRef.current, () => {
+      const row = current();
+      const scroller = scrollerRef.current;
+      if (!row || !scroller || !canUseWorkbenchOverlay()) return;
+      const cursor = scrollToPrompt(scroller, session, turnId);
+      if (!cursor) return;
+      promptCursor.current = cursor;
+      const near = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 2;
+      scroller.focus({ preventScroll: true });
+      update((s) => ({
+        ...s, followLatest: near, showJump: !near,
+        messageNavAnnouncement: { sessionId: session, turnId, text: 'Message ' + row.number },
+      }));
     });
   }
 
@@ -12761,6 +12800,9 @@ export function App() {
         return;
       case 'side-question':
         if (cur.paletteOpen) showSideQuestion(paletteAnchor);
+        return;
+      case 'view-context-usage':
+        if (cur.paletteOpen) openUsage(paletteAnchor);
         return;
       case 'workspace-stats':
         if (cur.paletteOpen) showWorkspaceStats(paletteAnchor);
@@ -16757,6 +16799,7 @@ export function App() {
     artifactsBlocked: artifactsBlocked(state),
     sideQuestion: { blocked: sideQuestionBlocked(state) },
     goal: { blocked: goalBlocked(state) },
+    contextUsage: { blocked: usageBlocked(state) },
     workspaceStats: { blocked: statsBlocked(state) },
     diagnosticsBlocked: diagnosticsBlocked(state),
     diagnosticsFiles: isTauri(),
@@ -19263,6 +19306,7 @@ export function App() {
       )}
       {state.usageSession && (
         <UsageDialog details={usage} onClose={closeUsage}
+          entries={board.contextHistory.entries} turns={board.turns} onJump={jumpFromUsage}
           onWorkspace={statsBlocked(state) ? undefined : () => showWorkspaceStats(usageFocus.current)}
           onCompact={usage.used !== null && board.activeSession?.parent_id === null &&
             !board.busy && !state.compacting ? compactFromUsage : undefined}

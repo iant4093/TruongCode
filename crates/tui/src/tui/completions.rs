@@ -415,7 +415,7 @@ impl BuiltinCommand {
             BuiltinCommand::Redo => "Redo the most recently undone snapshot",
             BuiltinCommand::Clear => "Start a fresh session and clear the transcript",
             BuiltinCommand::Model => "Switch the active model",
-            BuiltinCommand::Sessions => "Filter, open, rename or delete workspace sessions",
+            BuiltinCommand::Sessions => "Browse, rename, delete · /sessions pin N",
             BuiltinCommand::Agent => "Switch the active primary agent (T98)",
             BuiltinCommand::Attach => "Stage an image or PDF by path",
             BuiltinCommand::PasteImage => "Stage a local clipboard image without sending",

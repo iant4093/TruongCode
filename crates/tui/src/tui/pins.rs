@@ -1,7 +1,10 @@
 //! The session manager ranks pinned primary chats by the order in which
 //! the user pinned them. Filtering still controls membership, and unpinned
 //! matches keep their normal order. Archived pins return on restore.
-use super::{filter_session_indices, AppState, Effect, Overlay, SessionAction, SessionRecord};
+use super::{
+    filter_session_indices, AppState, Effect, NoticeKind, Overlay, PinSource, SessionAction,
+    SessionRecord,
+};
 use crate::tui::workspace::DirectoryId;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -44,6 +47,24 @@ impl Pins {
         }
     }
 
+    // Assign numbers before filtering. Removing or archiving a chat frees
+    // its slot, but typing a search cannot silently reassign the keyboard.
+    pub(in crate::tui) fn slots(
+        &self,
+        rows: &[SessionRecord],
+        archived: &HashSet<Uuid>,
+    ) -> Vec<Uuid> {
+        if self.rank.is_empty() {
+            return Vec::new();
+        }
+        let mut active = rows
+            .iter()
+            .filter_map(|row| self.position(row, archived).map(|rank| (rank, row.id)))
+            .collect::<Vec<_>>();
+        active.sort_unstable_by_key(|&(rank, _)| rank);
+        active.into_iter().take(9).map(|(_, id)| id).collect()
+    }
+
     pub(in crate::tui) fn disarm(&mut self) {
         self.pending = None;
     }
@@ -84,6 +105,97 @@ impl Pins {
 }
 
 impl AppState {
+    pub(in crate::tui) fn pin_slots(&self) -> Vec<Uuid> {
+        match &self.overlay {
+            Overlay::Sessions {
+                pins,
+                sessions,
+                archived,
+                ..
+            } => pins.slots(sessions, archived),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(in crate::tui) fn current_pin_command(&self, slot: usize) -> bool {
+        let line = self.composer.text();
+        let Some((name, args)) = line.trim().split_once(char::is_whitespace) else {
+            return false;
+        };
+        let Some(name) = name.strip_prefix('/') else {
+            return false;
+        };
+        (name.eq_ignore_ascii_case("sessions") || self.local_alias(name) == Some("sessions"))
+            && Self::pin_number(args) == Some(slot)
+    }
+
+    fn pin_number(args: &str) -> Option<usize> {
+        let mut args = args.split_whitespace();
+        if !args.next()?.eq_ignore_ascii_case("pin") {
+            return None;
+        }
+        args.next()
+            .and_then(|value| match value.as_bytes() {
+                [n @ b'1'..=b'9'] => Some(usize::from(*n - b'1')),
+                _ => None,
+            })
+            .filter(|_| args.next().is_none())
+    }
+
+    pub(in crate::tui) fn pinned_command(&mut self, args: &str) -> Vec<Effect> {
+        let Some(index) = Self::pin_number(args) else {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Use /sessions pin 1 through /sessions pin 9.",
+            );
+            return Vec::new();
+        };
+        self.request_pinned(index, true)
+    }
+
+    pub(in crate::tui) fn request_pinned(&mut self, slot: usize, slash: bool) -> Vec<Effect> {
+        self.suppress_repeat = true;
+        let Some(session) = self.session_id.filter(|_| self.tab_switch_ready()) else {
+            return Vec::new();
+        };
+        let source = match &self.overlay {
+            Overlay::Sessions {
+                sessions,
+                matches,
+                action: SessionAction::Browse,
+                ..
+            } if !slash => {
+                let Some(id) = self.pin_slots().get(slot).copied() else {
+                    self.sessions_refresh_failed(
+                        "No chat at this pin. Press F5 to refresh.".into(),
+                    );
+                    return Vec::new();
+                };
+                if !matches
+                    .iter()
+                    .any(|&i| sessions.get(i).is_some_and(|row| row.id == id))
+                {
+                    self.sessions_refresh_failed(
+                        "That pin is outside the filter. Clear the search first.".into(),
+                    );
+                    return Vec::new();
+                }
+                PinSource::Picker(id)
+            }
+            overlay if slash && (overlay.is_none() || overlay.is_completion()) => {
+                self.overlay = Overlay::None;
+                PinSource::Command
+            }
+            Overlay::None => PinSource::Shortcut,
+            _ => return Vec::new(),
+        };
+        vec![Effect::OpenPin {
+            session,
+            slot,
+            source,
+        }]
+    }
+
     pub(in crate::tui) fn session_pinned(&self, row: &SessionRecord) -> bool {
         matches!(&self.overlay, Overlay::Sessions { pins, archived, .. }
             if pins.position(row, archived).is_some())

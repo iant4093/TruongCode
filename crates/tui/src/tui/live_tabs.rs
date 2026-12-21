@@ -91,13 +91,9 @@ impl Host {
                     && !self.options.mini_scrollback
                     && runner.config().session_id == id
                     && runner.mode() == self.state.mode
-                    && runner.config().model == self.runtime.model
-                    && Arc::ptr_eq(
-                        &runner.config().permission_requester,
-                        &self.runtime.permission_requester,
-                    )
+                    && self.same_tab_route(runner)
                     && self.prompt_owner(id).is_some_and(|row| {
-                        self.tab_owner_matches(&row)
+                        self.live_owner_matches(&row)
                             && self.state.tabs.find(id).is_some_and(|tab| tab.owns(&row))
                     }) => {}
             _ => return Err(UNSAFE),
@@ -109,10 +105,16 @@ impl Host {
         row.model_id == self.runtime.model.id && self.navigable_tab(row)
     }
 
-    pub(super) fn navigable_tab(&self, row: &SessionRecord) -> bool {
+    pub(super) fn live_tab_target(&self, row: &SessionRecord) -> bool {
         row.parent_id.is_none()
             && row.workspace_path == self.runtime.workspace_key
             && matches!(row.mode, AgentMode::Build | AgentMode::Plan)
+    }
+
+    // The idle legacy path has no primary profile parameter. It can only
+    // attach to a default agent while other chats share project services.
+    fn navigable_tab(&self, row: &SessionRecord) -> bool {
+        self.live_tab_target(row)
             && matches!(self.runtime.repository.get_session_agent(row.id), Ok(None))
     }
 
@@ -121,17 +123,50 @@ impl Host {
     }
 
     pub(super) fn tab_owner_matches(&self, row: &SessionRecord) -> bool {
-        self.session_id == row.id
+        self.active_agent.is_none() && self.live_owner_matches(row)
+    }
+
+    pub(super) fn same_tab_route(&self, runner: &super::AgentRunner) -> bool {
+        let current = self.runner.config();
+        let active = runner.config();
+        active.model == current.model
+            && Arc::ptr_eq(&active.provider, &current.provider)
+            && Arc::ptr_eq(&active.permission_requester, &current.permission_requester)
+    }
+
+    pub(super) fn live_owner_matches(&self, row: &SessionRecord) -> bool {
+        let config = self.runner.config();
+        let route = match self.active_agent.as_deref() {
+            None => {
+                config.model == self.runtime.model
+                    && Arc::ptr_eq(&config.provider, &self.runtime.provider)
+                    && Arc::ptr_eq(
+                        &config.permission_requester,
+                        &self.runtime.permission_requester,
+                    )
+            }
+            Some(name) => self
+                .runtime
+                .custom_primary_agent(name)
+                .is_some_and(|entry| {
+                    self.runtime.exact_primary_model(name) == Some(&config.model)
+                        && Arc::ptr_eq(&config.provider, &entry.provider)
+                        && self.state.displayed_model() == entry.model.id
+                }),
+        };
+        route
+            && self.session_id == row.id
             && self.state.session_id == Some(row.id)
             && self.state.worker_parent.is_none()
-            && self.active_agent.is_none()
-            && self.state.active_agent.is_none()
+            && self.active_agent == self.state.active_agent
+            && matches!(self.runtime.repository.get_session_agent(row.id), Ok(agent) if agent == self.active_agent)
             && self.runner.config().session_id == row.id
             && self.runner.config().workspace_root == self.runtime.workspace_root
             && self.state.mode == row.mode
             && self.runner.mode() == row.mode
             && self.state.model_id == row.model_id
-            && self.primary_tab_target(row)
+            && row.model_id == self.runtime.model.id
+            && self.live_tab_target(row)
             && self.workspace_identity_matches()
     }
 
@@ -184,7 +219,22 @@ impl Host {
             runtime = runtime.select_tab_model(&row.model_id)?;
             options = options.with_model(row.model_id.clone());
         }
-        let host = Host::open(runtime, options, target.cloned(), None)
+        let agent = target
+            .map(|row| runtime.repository.get_session_agent(row.id))
+            .transpose()
+            .map_err(|_| INVALID)?
+            .flatten();
+        if let Some(name) = agent.as_deref() {
+            // An unavailable override can normally fall back to Automatic.
+            // Switching while another chat runs must keep the exact profile.
+            if runtime.custom_primary_agent(name).is_none()
+                || runtime.exact_primary_model(name).is_none()
+                || !runtime.handoff_settings_current()
+            {
+                return Err("This chat's agent or model changed. Reload before opening it.");
+            }
+        }
+        let host = Host::open(runtime, options, target.cloned(), agent)
             .map_err(|_| "Could not open a second chat. The original turn is still running.")?;
         Ok(Box::new(host))
     }
@@ -197,8 +247,7 @@ impl Host {
         self.check_tab_origin(previous)?;
         let parking = self.active_job.is_some();
         if self.state.worker_parent.is_some()
-            || self.active_agent.is_some()
-            || self.state.active_agent.is_some()
+            || self.active_agent != self.state.active_agent
             || self.options.mini_replay.is_some()
             || self.options.mini_scrollback
         {
@@ -209,7 +258,7 @@ impl Host {
             if row.id == previous {
                 return Ok(());
             }
-            if !self.navigable_tab(row)
+            if !self.live_tab_target(row)
                 || self
                     .state
                     .tabs
@@ -225,7 +274,7 @@ impl Host {
             // Reject replaced rows before detaching the existing broker. The
             // selected chat can be awaiting a decision, so do not use its
             // outgoing-tab prompt guard for this incoming check.
-            if !peer.tab_owner_matches(row)
+            if !peer.live_owner_matches(row)
                 || peer.active_job.is_none()
                 || peer.active_job != peer.state.live_tab_job
                 || !peer.live_tabs.is_empty()
@@ -250,7 +299,7 @@ impl Host {
                     .ok_or(INVALID)?;
                 (next, row)
             };
-            if !next.tab_owner_matches(&row) || !self.workspace_identity_matches() {
+            if !next.live_owner_matches(&row) || !self.workspace_identity_matches() {
                 return Err(INVALID);
             }
             (next, row)
@@ -353,7 +402,7 @@ impl Host {
                     .ok()
                     .flatten()
                     .filter(|row| {
-                        peer.tab_owner_matches(row)
+                        peer.live_owner_matches(row)
                             && self.state.tabs.find(id).is_some_and(|tab| tab.owns(row))
                     });
                 let Some(row) = current else {
@@ -387,7 +436,7 @@ impl Host {
                 tab.title != crate::tui::tabs::title_text(&peer.state.session_title)
             }) {
                 if let Ok(Some(row)) = peer.runtime.repository.get_session(id) {
-                    if peer.tab_owner_matches(&row) {
+                    if peer.live_owner_matches(&row) {
                         self.state.tabs.rename(&row);
                         dirty = true;
                     }

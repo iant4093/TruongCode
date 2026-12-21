@@ -1,8 +1,11 @@
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { getContextMenuRequest } from './ContextMenu';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { formatCost, formatTokens } from '../lib/format';
+import { ContextHistoryView } from './ContextHistoryView';
+import type { ContextEntry } from '../lib/contextHistory';
+import type { TurnView } from '../lib/ledger';
 import type { UsageDetails } from '../lib/contextUsage';
 
 const exact = new Intl.NumberFormat('en-US');
@@ -51,7 +54,10 @@ export function ContextMeter({ details, open, onOpen }: {
   );
 }
 
-export function UsageDialog({ details, onClose, onCompact, onWorkspace }: {
+export function UsageDialog({ details, entries, turns, onJump, onClose, onCompact, onWorkspace }: {
+  entries: readonly ContextEntry[];
+  turns: readonly TurnView[];
+  onJump: (entry: ContextEntry, turn: string) => void;
   details: UsageDetails;
   onClose: () => void;
   onCompact?: () => void;
@@ -60,7 +66,14 @@ export function UsageDialog({ details, onClose, onCompact, onWorkspace }: {
   const panel = useRef<HTMLDivElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   useDialogKeyboard(panel, { blocked: () => getContextMenuRequest() !== null, onCancel: onClose });
-  useEffect(() => { close.current?.focus(); }, []);
+  const history = useRef<HTMLButtonElement>(null);
+  const [inspect, setInspect] = useState(false);
+  const back = useRef(false);
+  useLayoutEffect(() => {
+    if (panel.current) panel.current.scrollTop = 0;
+    if (!inspect) (back.current ? history.current ?? close.current : close.current)?.focus();
+    back.current = inspect;
+  }, [inspect]);
   const { policy, used, limit, last, changed } = details;
   const trigger = policy?.trigger_tokens;
   const showAuto = trigger !== undefined && trigger !== null && limit > 0;
@@ -71,55 +84,63 @@ export function UsageDialog({ details, onClose, onCompact, onWorkspace }: {
       <div className="panel confirm-dialog context-usage-dialog" ref={panel} tabIndex={-1}
         role="dialog" aria-modal="true" aria-labelledby="context-heading"
         onKeyDown={(event) => {
-          if (event.key !== 'Tab' || event.defaultPrevented || !onWorkspace) return;
-          const buttons = Array.from(event.currentTarget.querySelectorAll('button:enabled'));
+          if (event.key !== 'Tab' || event.defaultPrevented) return;
+          const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:enabled, [role="slider"]'));
           const index = buttons.findIndex((button) => button === document.activeElement);
           const next = buttons[index + (event.shiftKey ? -1 : 1)];
-          if (next instanceof HTMLButtonElement) {
+          if (next) {
             event.preventDefault();
             next.focus();
           }
         }}>
         <header>
-          <h3 id="context-heading">Context and usage</h3>
+          <h3 id="context-heading">{inspect ? 'Context history' : 'Context and usage'}</h3>
           <button type="button" ref={close} className="icon-button" onClick={onClose} aria-label="Close usage details">
             <X size={16} aria-hidden="true" />
           </button>
         </header>
-        <p className="context-model mono">{details.active}</p>
-        <div className="context-reading">
-          <Ring details={details} />
-          <strong>{reading(details)}</strong>
-        </div>
-        {used !== null && limit > 0 && (
-          <div className="context-capacity">
-            <progress aria-label="Last measured context" max={limit} value={Math.min(used, limit)} />
-            <span className="tabular">{count(used)} of {count(limit)} tokens at the last model step</span>
-          </div>
+        {inspect ? (
+          <ContextHistoryView entries={entries} turns={turns} onJump={onJump} onOverview={() => setInspect(false)} />
+        ) : (
+          <>
+            <p className="context-model mono">{details.active}</p>
+            <div className="context-reading">
+              <Ring details={details} />
+              <strong>{reading(details)}</strong>
+            </div>
+            {used !== null && limit > 0 && (
+              <div className="context-capacity">
+                <progress aria-label="Last measured context" max={limit} value={Math.min(used, limit)} />
+                <span className="tabular">{count(used)} of {count(limit)} tokens at the last model step</span>
+              </div>
+            )}
+            {changed && last.status === 'measured' && (
+              <p>Last reading on {details.previousLabel || 'a previous model'} used {count(last.used)} tokens.</p>
+            )}
+            {showAuto && (
+              <p>Automatic compaction starts at {count(trigger)} tokens
+                {policy?.working_window && policy.working_window < limit
+                  ? ' in a ' + count(policy.working_window) + '-token working window' : ''}.</p>
+            )}
+            {limit > 0 && trigger === null && <p>Automatic compaction is off.</p>}
+            <dl className="context-totals tabular">
+              <div><dt>Session tokens</dt><dd>{count(details.total)}</dd></div>
+              <div><dt>Input including cache</dt><dd>{count(details.input)}</dd></div>
+              <div><dt>Output</dt><dd>{count(details.output)}</dd></div>
+              <div><dt>Cache reads</dt><dd>{count(details.read)}</dd></div>
+              <div><dt>Cache writes</dt><dd>{count(details.written)}</dd></div>
+              <div><dt>Estimated chat cost</dt><dd>{formatCost(details.cost)}</dd></div>
+            </dl>
+            <p>Totals include earlier steps in this chat. Providers may bill tools and other services separately.</p>
+            {onWorkspace && <button type="button" className="button" onClick={onWorkspace}>Workspace usage</button>}
+            {entries.length > 0 && <button type="button" ref={history} className="button"
+              onClick={() => setInspect(true)}>Step history</button>}
+            {onCompact && <footer>
+              <span>Summarizing earlier messages uses a model request.</span>
+              <button className="button" type="button" onClick={onCompact}>Compact now</button>
+            </footer>}
+          </>
         )}
-        {changed && last.status === 'measured' && (
-          <p>Last reading on {details.previousLabel || 'a previous model'} used {count(last.used)} tokens.</p>
-        )}
-        {showAuto && (
-          <p>Automatic compaction starts at {count(trigger)} tokens
-            {policy?.working_window && policy.working_window < limit
-              ? ' in a ' + count(policy.working_window) + '-token working window' : ''}.</p>
-        )}
-        {limit > 0 && trigger === null && <p>Automatic compaction is off.</p>}
-        <dl className="context-totals tabular">
-          <div><dt>Session tokens</dt><dd>{count(details.total)}</dd></div>
-          <div><dt>Input including cache</dt><dd>{count(details.input)}</dd></div>
-          <div><dt>Output</dt><dd>{count(details.output)}</dd></div>
-          <div><dt>Cache reads</dt><dd>{count(details.read)}</dd></div>
-          <div><dt>Cache writes</dt><dd>{count(details.written)}</dd></div>
-          <div><dt>Estimated chat cost</dt><dd>{formatCost(details.cost)}</dd></div>
-        </dl>
-        <p>Totals include earlier steps in this chat. Providers may bill tools and other services separately.</p>
-        {onWorkspace && <button type="button" className="button" onClick={onWorkspace}>Workspace usage</button>}
-        {onCompact && <footer>
-          <span>Summarizing earlier messages uses a model request.</span>
-          <button className="button" type="button" onClick={onCompact}>Compact now</button>
-        </footer>}
       </div>
     </div>
   );

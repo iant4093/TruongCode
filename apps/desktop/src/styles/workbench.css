@@ -9392,6 +9392,72 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
 .context-usage-dialog footer { gap: 14px; margin-top: 16px; }
 .context-usage-dialog footer button { flex: none; margin-left: auto; }
 
+.context-usage-dialog > .button { margin: 4px 8px 0 0; }
+.context-history-actions, .context-history-scale, .context-history-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.context-history-actions {
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+.context-history-actions [aria-pressed="true"] {
+  border-color: var(--info-text);
+  color: var(--info-text);
+}
+.context-history #context-chart-help { margin-top: 8px; }
+.context-history-scale {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.context-history-controls { margin: 6px 0 10px; }
+.context-history-controls .icon-button[aria-disabled="true"] { opacity: 0.45; cursor: default; }
+.context-history-bars {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  height: clamp(48px, 12vh, 80px);
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-main);
+  cursor: pointer;
+  user-select: none;
+}
+.context-history-bars:focus-visible { outline: 1px solid var(--info-text); }
+.context-history-bars .context-bar {
+  display: flex;
+  flex: 1;
+  align-items: flex-end;
+  justify-content: center;
+  border-radius: 3px;
+}
+.context-history-bars i {
+  width: min(80%, 26px);
+  min-height: 4px;
+  background: var(--text-secondary);
+  border-radius: 2px;
+}
+.context-history-bars .unreported i { height: 5px; background: none; border: 1px dashed var(--text-secondary); }
+.context-history-bars .compacted i { height: 88%; width: 0; border-left: 2px dashed var(--text-secondary); }
+.context-history-bars .context-bar:hover { background: var(--surface-input); }
+.context-history-bars [data-current="true"] { outline: 1px solid var(--info-text); outline-offset: -1px; }
+.context-history-bars [data-current="true"].step i { background: var(--info-text); }
+.context-history-caption {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+.context-history-caption strong { font-weight: 550; }
+.context-history .context-totals { overflow-wrap: anywhere; }
+.context-history .context-totals dd { text-align: right; }
+
 .confirm-dialog.workspace-stats {
   width: min(648px, calc(100vw - 32px));
   height: min(712px, calc(100vh - 32px));

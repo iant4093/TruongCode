@@ -137,6 +137,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'background-shells': SquareTerminal,
   'side-question': MessageSquare,
   'manage-goal': Target,
+  'view-context-usage': Gauge,
   'workspace-stats': Activity,
   'session-jobs': Activity,
   'manage-secrets': LockKeyhole,

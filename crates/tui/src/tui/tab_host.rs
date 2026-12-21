@@ -159,7 +159,6 @@ impl Host {
         } else {
             action
         };
-        let repo = self.runtime.repository.clone();
         let rows = self.tab_rows()?;
         let current = rows.iter().find(|row| row.id == session).ok_or(STALE)?;
         if current.parent_id != self.state.worker_parent
@@ -281,6 +280,32 @@ impl Host {
             return Ok(());
         }
         let next = rows.iter().find(|row| row.id == target).ok_or(STALE)?;
+        self.visit_tab(current, next).await?;
+        if let Some(visits) = visits {
+            self.state.tabs.visits = visits;
+        }
+        if close_current {
+            self.close_parked_tab(session);
+        }
+        Ok(())
+    }
+
+    // Both tab visits and numbered pins revalidate the exact row before
+    // adopting a replay or exchanging ownership of a running turn.
+    pub(super) async fn visit_tab(
+        &mut self,
+        current: &SessionRecord,
+        next: &SessionRecord,
+    ) -> Result<(), &'static str> {
+        if !self.state.tabs.accepts_chat(next) || next.workspace_path != self.runtime.workspace_key
+        {
+            return Err(STALE);
+        }
+        let target = next.id;
+        if target == current.id {
+            return Ok(());
+        }
+        let repo = self.runtime.repository.clone();
         if self.active_job.is_some() || !self.live_tabs.is_empty() {
             self.change_live_tab(Some(next))?;
         } else {
@@ -295,13 +320,7 @@ impl Host {
         if self.session_id != target || self.state.session_id != Some(target) {
             return Err(STALE);
         }
-        if let Some(visits) = visits {
-            self.state.tabs.visits = visits;
-        }
         self.protect_tab_titles();
-        if close_current {
-            self.close_parked_tab(session);
-        }
         Ok(())
     }
 

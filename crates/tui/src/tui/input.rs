@@ -134,7 +134,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X ← / →", "Previous / next sibling worker"),
     ("Ctrl+X { / }", "Tab history · /tabs back or /tabs forward"),
     ("Ctrl+W / Alt+Backspace", "Delete previous word"),
-    ("Ctrl+L / Ctrl+R", "Open the session manager · Ctrl+F pins or unpins a chat"),
+    ("Ctrl+L / Ctrl+R", "Sessions · Ctrl+F pin · Alt+1…9 open a pinned chat"),
     ("Ctrl+U", "Undo the latest snapshot for this session"),
     ("Ctrl+O", "Toggle the selected (or latest) tool card"),
     (
@@ -234,6 +234,15 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
         "Skip the request / cancel the turn",
     ),
 ];
+
+fn pin_shortcut(key: KeyEvent) -> Option<usize> {
+    match key.code {
+        KeyCode::Char(n @ '1'..='9') if key.modifiers == KeyModifiers::ALT => {
+            Some(usize::from(n as u8 - b'1'))
+        }
+        _ => None,
+    }
+}
 
 impl AppState {
     /// Translate one terminal key event into state changes and host effects.
@@ -343,6 +352,14 @@ impl AppState {
             self.composer.start_shell_edit();
             self.user_shell = UserShell::Editing;
             return Vec::new();
+        }
+
+        if let Some(slot) = pin_shortcut(key) {
+            return if key.kind == KeyEventKind::Press {
+                self.request_pinned(slot, false)
+            } else {
+                Vec::new()
+            };
         }
 
         // 4. Ctrl+C always means cancel (busy) or arm/complete double-tap quit.
@@ -1939,6 +1956,13 @@ impl AppState {
             return Vec::new();
         };
         pins.disarm();
+        if let Some(slot) = pin_shortcut(key) {
+            return if key.kind == KeyEventKind::Press {
+                self.request_pinned(slot, false)
+            } else {
+                Vec::new()
+            };
+        }
         if key.modifiers.contains(KeyModifiers::ALT) {
             return Vec::new();
         }

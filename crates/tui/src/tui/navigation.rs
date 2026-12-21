@@ -113,6 +113,14 @@ impl AppState {
         match name.to_ascii_lowercase().as_str() {
             "fast" => return Some(self.review_fast(true)),
             "tabs" => return Some(self.tab_command(args)),
+            "sessions"
+                if args
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("pin")) =>
+            {
+                return Some(self.pinned_command(args))
+            }
             "stats" => return Some(self.open_stats(args.trim(), true)),
             "mcps" => return Some(self.request_mcp(args.trim(), true)),
             "debug" => return Some(self.open_debug(args.trim(), true)),

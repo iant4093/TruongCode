@@ -378,3 +378,295 @@ async fn session_pins_refuse_links_and_stale_identity_without_touching_the_origi
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+async fn open_pin_key(host: &mut Host, key: char) {
+    host_key(host, KeyCode::Char(key), KeyModifiers::ALT).await;
+}
+async fn pin_saved(host: &mut Host, row: &SessionRecord) {
+    focus(host, row).await;
+    pin(host).await;
+    assert!(host.state.session_pinned(row));
+    host_key_plain(host, KeyCode::Esc).await;
+}
+
+#[tokio::test]
+async fn numbered_pins_follow_pin_order_even_when_filtered_and_do_not_replace_tab_numbers() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.options.mini_replay = mini.then_some(2);
+        host.state.mini_replay = host.options.mini_replay;
+        let owner = host.session_id;
+        let one = saved_session(&host, "Alpha slot", None);
+        let two = saved_session(&host, "Beta slot", None);
+        let three = saved_session(&host, "Gamma slot", None);
+        for row in [&two, &one, &three] {
+            pin_saved(&mut host, row).await;
+        }
+        let (path, _) = files(&host);
+        let pins = std::fs::read(&path).unwrap();
+        host.state.composer.set_text("preserve my draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        host.open_sessions();
+        assert_eq!(host.state.pin_slots(), [two.id, one.id, three.id]);
+        host_type(&mut host, "Alpha slot").await;
+        let view = rendered_screen(&host.state);
+        assert!(
+            view.contains("Alt+2") && view.contains("Alpha slot"),
+            "{view}"
+        );
+        open_pin_key(&mut host, '1').await;
+        assert_eq!(host.session_id, owner);
+        assert_eq!(listed(&host), [one.id]);
+        open_pin_key(&mut host, '2').await;
+        assert_eq!(host.session_id, one.id);
+        assert!(host.state.overlay.is_none());
+        assert!(host.state.composer.is_empty());
+        submit_draft(&mut host, "/sessions pin 3").await;
+        assert_eq!(host.session_id, three.id);
+        assert!(host.state.composer.is_empty());
+        workspace_shortcut(&mut host, '1').await;
+        assert_eq!(host.session_id, owner);
+        assert_eq!(host.state.composer.text(), "preserve my draft");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        open_pin_key(&mut host, '1').await;
+        assert_eq!(host.session_id, two.id);
+        workspace_shortcut(&mut host, '2').await;
+        assert_eq!(host.session_id, one.id);
+        assert!(host.state.composer.is_empty());
+        assert_eq!(std::fs::read(path).unwrap(), pins);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn pin_slots_are_bounded_and_compact_after_archive_deletion_or_move() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let chats = (0..11)
+        .map(|n| saved_session(&host, &format!("named {n}"), None))
+        .collect::<Vec<_>>();
+    for row in &chats {
+        pin_saved(&mut host, row).await;
+    }
+    let repo = host.runtime.repository.clone();
+    let (path, _) = files(&host);
+    let before = fs::read(&path).unwrap();
+    host.open_sessions();
+    assert_eq!(
+        host.state.pin_slots(),
+        chats[..9].iter().map(|s| s.id).collect::<Vec<_>>()
+    );
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    repo.set_session_archived(chats[0].id, true).unwrap();
+    assert!(repo.delete_session(chats[2].id).unwrap());
+    repo.move_session_to_workspace(chats[3].id, "/other")
+        .unwrap();
+    open_pin_key(&mut host, '1').await;
+    assert_eq!(host.session_id, chats[1].id);
+    open_pin_key(&mut host, '2').await;
+    assert_eq!(host.session_id, chats[4].id);
+    open_pin_key(&mut host, '9').await;
+    assert_eq!(host.session_id, chats[4].id);
+    repo.set_session_archived(chats[0].id, false).unwrap();
+    open_pin_key(&mut host, '9').await;
+    assert_eq!(host.session_id, chats[10].id);
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn pinned_picker_rejects_stale_slots_instead_of_visiting_a_different_chat() {
+    let provider = MockAnthropic::start().await;
+    for reason in [
+        "archive",
+        "move",
+        "delete",
+        "rename",
+        "profile",
+        "workspace",
+        "repin",
+        "pending",
+        "other",
+        "closed",
+        "mode",
+    ] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        let owner = host.session_id;
+        let first = saved_session(&host, "first pin", None);
+        let second = saved_session(&host, "second pin", None);
+        pin_saved(&mut host, &first).await;
+        pin_saved(&mut host, &second).await;
+        host.state.composer.set_text("my unsent input");
+        host.open_sessions();
+        let effects = host.state.handle_key(
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT),
+            Instant::now(),
+        );
+        assert!(matches!(effects.as_slice(), [Effect::OpenPin { .. }]));
+        let alt = tempfile::tempdir().unwrap();
+        let repo = host.runtime.repository.clone();
+        match reason {
+            "archive" => repo.set_session_archived(first.id, true).unwrap(),
+            "move" => {
+                repo.move_session_to_workspace(first.id, "/other").unwrap();
+            }
+            "delete" => assert!(repo.delete_session(first.id).unwrap()),
+            "rename" => {
+                repo.update_session_title(first.id, "renamed").unwrap();
+            }
+            "profile" => {
+                let (path, _) = files(&host);
+                fs::copy(&path, alt.path().join(path.file_name().unwrap())).unwrap();
+                host.runtime.loaded.paths.data_dir = alt.path().canonicalize().unwrap();
+            }
+            "workspace" => host.state.workspace_root = alt.path().to_owned(),
+            "repin" => {
+                let mut peer = test_host(&f).await;
+                focus(&mut peer, &first).await;
+                pin(&mut peer).await;
+                assert!(!peer.state.session_pinned(&first));
+            }
+            "pending" => host
+                .state
+                .present_permission(opencode_core::PermissionRequest {
+                    id: Uuid::new_v4(),
+                    session_id: owner,
+                    action: opencode_core::PermissionAction::Read,
+                    target: "pending".into(),
+                    description: None,
+                }),
+            "other" => host.state.session_id = Some(Uuid::new_v4()),
+            "closed" => host.state.close_overlay(),
+            _ => assert!(host.state.begin_session_rename()),
+        }
+        for effect in effects {
+            host.execute_effect(effect).await;
+        }
+        assert_eq!(host.session_id, owner, "{reason}");
+        assert_eq!(host.state.composer.text(), "my unsent input", "{reason}");
+        assert_eq!(host.state.tabs.open.len(), 1, "{reason}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn invalid_pin_commands_and_modified_or_repeated_keys_remain_local() {
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let owner = host.session_id;
+    let chat = saved_session(&host, "shortcut", None);
+    pin_saved(&mut host, &chat).await;
+    for line in [
+        "/sessions pin",
+        "/sessions pin 0",
+        "/sessions pin 10",
+        "/sessions pin 01",
+        "/sessions PIN extra",
+        "/sessions pin 1 extra",
+        "/sessions pin 9",
+    ] {
+        submit_draft(&mut host, line).await;
+        assert_eq!(host.session_id, owner, "{line}");
+        assert_eq!(host.state.composer.text(), line);
+        host.state.composer.clear();
+        host.state.close_overlay();
+    }
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        let mut key = KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT);
+        key.kind = kind;
+        assert!(host.state.handle_key(key, Instant::now()).is_empty());
+    }
+    for modifier in [
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+        KeyModifiers::ALT | KeyModifiers::CONTROL,
+    ] {
+        host_key(&mut host, KeyCode::Char('1'), modifier).await;
+        assert_eq!(host.session_id, owner);
+    }
+    host.state.composer.clear();
+    host.state.composer.set_text("kept");
+    host.state.open_help();
+    open_pin_key(&mut host, '1').await;
+    assert!(matches!(host.state.overlay, Overlay::Help));
+    host.state.close_overlay();
+    host.state.user_shell = UserShell::Editing;
+    open_pin_key(&mut host, '1').await;
+    host.state.user_shell = UserShell::Off;
+    assert_eq!(host.session_id, owner);
+    assert!(host.state.composer.history().is_empty());
+    host.state.composer.clear();
+    type_into(&mut host.state, "/sessions pin 1");
+    let actions = press_key(&mut host.state, KeyCode::Enter);
+    assert!(matches!(actions.as_slice(), [Effect::OpenPin { .. }]));
+    host.state.composer.set_text("newer private draft");
+    for effect in actions {
+        host.execute_effect(effect).await;
+    }
+    assert_eq!(host.session_id, owner);
+    assert_eq!(host.state.composer.text(), "newer private draft");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pin_switch_keeps_the_same_live_job_and_requires_its_pending_question_first() {
+    let provider = MockAnthropic::start_scripted(vec![
+        tool_use_sse("left-pin", "question", &question_args_one()),
+        text_sse("left done"),
+    ])
+    .await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let left = host
+        .runtime
+        .repository
+        .get_session(host.session_id)
+        .unwrap()
+        .unwrap();
+    let right = saved_session(&host, "idle pin", None);
+    pin_saved(&mut host, &left).await;
+    pin_saved(&mut host, &right).await;
+    let third = saved_session(&host, "another idle chat", None);
+    pin_saved(&mut host, &third).await;
+    submit_draft(&mut host, "ask left").await;
+    let job = host.active_job.unwrap();
+    let runner = host.turn_runner.clone().unwrap();
+    host.state.composer.set_text("left unsent");
+    open_pin_key(&mut host, '2').await;
+    assert_eq!(host.session_id, right.id);
+    host.state.composer.set_text("right unsent");
+    super::live_turns::wait_for_tab(&mut host, left.id, true).await;
+    open_pin_key(&mut host, '3').await;
+    assert_eq!(host.session_id, third.id);
+    assert!(host.live_tabs[&left.id].state.pending_question.is_some());
+    assert!(host.state.composer.is_empty());
+    open_pin_key(&mut host, '1').await;
+    assert_eq!(host.session_id, left.id);
+    let question = host.state.pending_question.as_ref().unwrap().question_id;
+    open_pin_key(&mut host, '2').await;
+    assert_eq!(host.session_id, left.id);
+    assert_eq!(host.active_job, Some(job));
+    assert_eq!(
+        host.state.pending_question.as_ref().unwrap().question_id,
+        question
+    );
+    assert_eq!(host.state.composer.text(), "left unsent");
+    assert!(!runner.is_cancelled());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    open_pin_key(&mut host, '2').await;
+    assert_eq!(host.session_id, right.id);
+    assert_eq!(host.state.composer.text(), "right unsent");
+    assert_eq!(provider.turn_requests().len(), 2);
+    provider.shutdown();
+}

@@ -2812,6 +2812,7 @@ fn modal_block(title: String, color: Color, theme: &Theme) -> Block<'static> {
 /// a small view struct so the filter/prefix/row builders stay readable and
 /// testable without a frame.
 struct SessionPickerView<'a> {
+    slots: Vec<uuid::Uuid>,
     state: &'a AppState,
     sessions: &'a [opencode_storage::repository::SessionRecord],
     query: &'a str,
@@ -2938,6 +2939,12 @@ impl SessionPickerView<'_> {
             (_, true, _) => format!("[{}] [pinned] ", session.mode.as_str().to_uppercase()),
             _ => format!("[{}] ", session.mode.as_str().to_uppercase()),
         };
+        let mut badge = badge;
+        if self.inner_width >= 45 && self.action.is_browse() {
+            if let Some(slot) = self.slots.iter().position(|&id| id == session.id) {
+                badge.push_str(&format!("Alt+{} ", slot + 1));
+            }
+        }
         let prefix_width = Span::raw(format!("{marker}{badge}")).width();
         let available = self.inner_width.saturating_sub(prefix_width);
         let display_title: String = session_display_title(&session.title)
@@ -3192,6 +3199,7 @@ fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, theme:
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
     let now_ms = opencode_core::now_millis();
     let view = SessionPickerView {
+        slots: state.pin_slots(),
         state,
         sessions,
         query,

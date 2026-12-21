@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, WorkspaceSnapshot } from '../contract';
-import { assistantMessage, model, session, snapshot, stepMetaPart, textPart, userMessage,
+import { assistantMessage, compactionPart, model, session, snapshot, stepMetaPart, textPart, userMessage,
   SESSION_ID, SESSION_ID_2 } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
@@ -117,4 +117,108 @@ it('resets the ring on compaction, ignoring hidden events and restoring from the
   expect(button().getAttribute('aria-label')).toContain('30%');
   await click(button());
   expect(dialog()?.textContent).not.toContain('Compact now');
+});
+
+const pressed = (key: string, more: KeyboardEventInit = {}) => act(async () => {
+  (document.activeElement ?? window).dispatchEvent(new KeyboardEvent('keydown', {
+    key, bubbles: true, cancelable: true, ...more,
+  }));
+});
+const frame = () => act(async () => { await new Promise<void>((done) => requestAnimationFrame(() => done())); });
+const named = (name: string) => [...dialog()!.querySelectorAll('button')].find((row) => row.textContent === name)!;
+const chart = () => dialog()!.querySelector<HTMLElement>('[role="slider"]')!;
+const pulse = (payload: AgentEvent) => act(async () => bridge.event?.({ payload }));
+const inspect = async () => {
+  await click(button());
+  await click(named('Step history'));
+};
+
+it('opens context usage from the palette, inspects reported steps and summaries and returns focus', async () => {
+  await mount({ messages: [
+    userMessage('q', 'PRIVATE question'),
+    assistantMessage('a', [textPart('PRIVATE response'), stepMetaPart()]),
+    { ...userMessage('s', ''), parts: [compactionPart('PRIVATE summary')] },
+    assistantMessage('b', [stepMetaPart({ model_id: 'PRIVATE-retired', input_tokens: 14 })]),
+    assistantMessage('c', [textPart('PRIVATE unreported')]),
+  ] });
+  const input = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+  input.focus();
+  await pressed('k', { code: 'KeyK', ctrlKey: true, shiftKey: true });
+  await click(container.querySelector<HTMLElement>('.palette-command-row[aria-label="View context usage"]')!);
+  await click(named('Step history'));
+  expect(document.activeElement).toBe(chart());
+  expect(chart().getAttribute('aria-valuenow')).toBe('4');
+  expect(dialog()!.textContent).toContain('Usage unavailable');
+  await pressed('ArrowLeft');
+  expect(dialog()!.textContent).toContain('Catalog context limitUnavailable');
+  expect(named('Jump to message 1')).toBeUndefined();
+  await pressed('ArrowDown');
+  expect(dialog()!.textContent).toContain('Context compacted');
+  await pressed('Home');
+  expect(dialog()!.textContent).toContain('135 tokens');
+  expect(dialog()!.textContent).toContain('Catalog context limit1,000');
+  expect(dialog()!.textContent).toContain('Cache writes5');
+  expect(dialog()!.innerHTML).not.toContain('PRIVATE');
+  await pressed('End');
+  await click(named('Overview'));
+  expect(document.activeElement).toBe(named('Step history'));
+  await pressed('Escape');
+  await frame();
+  expect(dialog()).toBeNull();
+  expect(document.activeElement).toBe(input);
+  expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'compact_now' || cmd === 'send_prompt')).toBe(false);
+});
+
+it('keeps a selected reading stable during a live turn and follows new measurements only when requested', async () => {
+  await mount({ busy: true, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID] });
+  await inspect();
+  const report = (step: number): AgentEvent => ({
+    type: 'step_finished', step, model_id: route.id, session_id: SESSION_ID, message_id: 'live' + step,
+    usage: { input_tokens: step * 30, output_tokens: 20, cache_read_tokens: 10, cache_write_tokens: 0 },
+    cost_usd: 0.05,
+  });
+  await pulse(report(2));
+  expect(chart().getAttribute('aria-valuetext')).toContain('90 tokens');
+  await pressed('Home');
+  await pulse(report(3));
+  expect(chart().getAttribute('aria-valuetext')).toContain('135 tokens');
+  await click(named('Follow latest'));
+  expect(chart().getAttribute('aria-valuetext')).toContain('120 tokens');
+  await pressed('Home');
+  await act(async () => {
+    for (let step = 4; step < 110; step += 1) bridge.event?.({ payload: report(step) });
+  });
+  expect(dialog()!.textContent).toContain('selected reading left');
+  expect(dialog()!.textContent).toContain('latest 96 entries');
+  expect(chart().querySelectorAll('.context-bar')).toHaveLength(24);
+  expect(named('Jump to message 1')).toBeUndefined();
+  await pressed('End');
+  expect(dialog()!.querySelector('[role="alert"]')).toBeNull();
+  await pulse({ type: 'permission_requested', request: {
+    id: 'decision', session_id: SESSION_ID, action: 'read', target: 'Read project',
+  } });
+  expect(dialog()).toBeNull();
+  expect(container.querySelector('[role="alertdialog"]')).toBeTruthy();
+});
+
+it.each([true, false])('jumps only while the exact owner retains focus, interrupted=%s', async (interrupted) => {
+  await mount();
+  const scroller = container.querySelector<HTMLElement>('.workbench-scroll')!;
+  const row = scroller.querySelector<HTMLElement>('[data-prompt-turn]')!;
+  vi.spyOn(row, 'getBoundingClientRect').mockReturnValue({ top: 240 } as DOMRect);
+  await inspect();
+  const before = scroller.scrollTop;
+  const newer = document.createElement('input');
+  container.appendChild(newer);
+  // Intervene in the same event turn, before the scheduled jump frame.
+  act(() => {
+    named('Jump to message 1').click();
+    if (interrupted) newer.focus();
+  });
+  if (interrupted) expect(document.activeElement).toBe(newer);
+  await frame();
+  expect(dialog()).toBeNull();
+  expect(document.activeElement).toBe(interrupted ? newer : scroller);
+  expect(scroller.scrollTop).toBe(interrupted ? before : before + 224);
+  expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'compact_now')).toBe(false);
 });

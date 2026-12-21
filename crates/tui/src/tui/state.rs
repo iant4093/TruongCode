@@ -172,6 +172,14 @@ pub enum TabAction {
     Reopen,
 }
 
+/// The picker binds a slot to the chat the user saw before a refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinSource {
+    Shortcut,
+    Command,
+    Picker(Uuid),
+}
+
 /// One user-visible action the async host must perform against the runtime.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -329,6 +337,12 @@ pub enum Effect {
     },
     /// Apply the requested pin state of the exact highlighted parent.
     SessionPin(Uuid),
+    /// Visit an unarchived, pinned primary chat in this workspace.
+    OpenPin {
+        session: Uuid,
+        slot: usize,
+        source: PinSource,
+    },
     /// T117: persist the inline rename from the `/sessions` manager. The host
     /// calls `SqliteRepository::update_session_title` (title-only; no runtime
     /// rebuild) and reports the result through `AppState::session_renamed` /

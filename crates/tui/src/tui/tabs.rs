@@ -479,7 +479,6 @@ impl AppState {
                 && self.live_tab_job.is_some()
                 && self.mini_replay.is_none()
                 && self.worker_parent.is_none()
-                && self.active_agent.is_none()
                 && self.prompt_available())
     }
 

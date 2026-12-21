@@ -1692,6 +1692,11 @@ impl Host {
             }
             Effect::SetSessionArchived { id, archived } => self.set_session_archived(id, archived),
             Effect::SessionPin(ticket) => self.set_session_pin(ticket),
+            Effect::OpenPin {
+                session,
+                slot,
+                source,
+            } => self.open_pin(session, slot, source).await,
             Effect::RenameSession { id, title } => self.rename_session(id, title),
             Effect::DeleteSession { id } => self.delete_session(id).await,
             Effect::RefreshSessions => self.refresh_sessions(),
@@ -1994,7 +1999,7 @@ impl Host {
         self.state.live_tab_job = (!matches!(source, TurnSource::Goal(_))
             && self.options.mini_replay.is_none()
             && !self.options.mini_scrollback
-            && self.active_agent.is_none()
+            && self.active_agent == self.state.active_agent
             && matches!(self.state.mode, AgentMode::Build | AgentMode::Plan)
             && self.state.worker_parent.is_none())
         .then_some(job_id);

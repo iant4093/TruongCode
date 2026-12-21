@@ -35,7 +35,7 @@ impl Handoff {
         let Ok(row) = primary(&host.runtime, self.session) else {
             return;
         };
-        if !host.tab_owner_matches(&row) {
+        if !host.live_owner_matches(&row) {
             return;
         }
         // Seal the final revision before the host can process other input.
@@ -83,12 +83,15 @@ pub(super) fn prepare(
     let runner = peer.active_parent(*id).ok_or_else(stale)?;
     let job = peer.active_job.ok_or_else(stale)?;
     if peer.state.live_tab_job != Some(job)
-        || !peer.tab_owner_matches(row)
+        || !peer.live_owner_matches(row)
         || peer.quitting
         || runner.is_cancelled()
         || runner.mode() != row.mode
-        || runner.config().model != peer.runtime.model
-        || runner.config().model.id != row.model_id
+        || !peer.same_tab_route(runner)
+        || peer
+            .runtime
+            .exact_primary_model(peer.state.active_agent_label())
+            != Some(&runner.config().model)
         || host.runtime.loaded.catalog.model(&row.model_id) != Some(&peer.runtime.model)
         || runner.config().workspace_root != host.runtime.workspace_root
         || peer.runtime.loaded.config.permissions != host.runtime.loaded.config.permissions

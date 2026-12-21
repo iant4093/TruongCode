@@ -841,3 +841,13 @@ it('distinguishes section history from file snapshot undo and blocks stale actio
   ]);
   expect(find(true).every((action) => action.disabledReason === 'Another action is in progress')).toBe(true);
 });
+
+it('offers context usage independently from chat edits and workspace reports', () => {
+  const usage = (more: Partial<PaletteCommandInput>) => paletteCommands(commandInput({ contextUsage: {}, ...more }))
+    .find((item) => item.id === 'view-context-usage');
+  expect(usage({ busy: true, worker: true })?.disabled).toBe(false);
+  expect(usage({ hasSession: false })?.disabled).toBe(true);
+  expect(usage({ contextUsage: { blocked: 'Please wait' } })?.disabledReason).toBe('Please wait');
+  expect(usage({ contextUsage: undefined })).toBeUndefined();
+  expect(usage({})?.label).toBe('View context usage');
+});

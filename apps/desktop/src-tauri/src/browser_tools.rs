@@ -716,10 +716,29 @@ const JS_ELEMENT_SCREENSHOT: &str = r#"(() => {
   // view; the tool restores this exact offset after the snapshot.
   const startScrollX = Number(window.scrollX || 0);
   const startScrollY = Number(window.scrollY || 0);
+  const capture = globalThis[Symbol.for('truongcode.browser.capture')];
+  if (capture && typeof WeakRef === 'function') {
+    for (let parent = el.parentElement; parent && capture.parents.length < 32; parent = parent.parentElement) {
+      if (parent === document.scrollingElement) continue;
+      if (parent.scrollHeight > parent.clientHeight || parent.scrollWidth > parent.clientWidth) {
+        capture.parents.push({ ref: new WeakRef(parent), x: parent.scrollLeft, y: parent.scrollTop });
+      }
+    }
+  }
   try {
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   } catch (_) {
     el.scrollIntoView();
+  } finally {
+    if (capture) {
+      capture.toX = window.scrollX;
+      capture.toY = window.scrollY;
+      for (const parent of capture.parents) {
+        const container = parent.ref.deref();
+        parent.toX = container?.scrollLeft;
+        parent.toY = container?.scrollTop;
+      }
+    }
   }
   const r = el.getBoundingClientRect();
   const d = document.documentElement || {};
@@ -1301,7 +1320,7 @@ impl BrowserTool {
                 self.bridge.confirm_document(&target).map_err(tool_error)?;
                 Ok(ToolOutput::text(format_snapshot(&value, target.id())))
             }
-            BrowserOp::Screenshot => self.screenshot(args, tab_id, ctx).await,
+            BrowserOp::Screenshot => cancellable(ctx, self.screenshot(args, tab_id, ctx)).await?,
             BrowserOp::Find => self.find(args, tab_id, ctx).await,
             BrowserOp::Evaluate => self.evaluate(args, tab_id, ctx).await,
             BrowserOp::Wait => self.wait(args, tab_id, ctx).await,
@@ -1381,7 +1400,14 @@ impl BrowserTool {
             .authorize(ctx, mode.permission_target().to_owned(), tab_id, true)
             .await?;
         let tab_id = target.id();
-        cancellable(ctx, self.settle_for_screenshot(tab_id)).await??;
+        // The outer cancellation guard covers lock acquisition, planning,
+        // native callbacks and cleanup, including failed element resolution.
+        let mut capture = self
+            .bridge
+            .begin_capture(&target)
+            .await
+            .map_err(tool_error)?;
+        self.settle_for_screenshot(tab_id).await?;
         self.bridge.confirm_document(&target).map_err(tool_error)?;
 
         let state = self.bridge.tool_state(tab_id).map_err(tool_error)?;
@@ -1391,9 +1417,8 @@ impl BrowserTool {
         //    title/URL, which are clipped and prefixed with the notice.
         let (shot, detail) = match &mode {
             ScreenshotMode::Viewport => {
-                let shot = self
-                    .bridge
-                    .screenshot_in(tab_id, crate::browser_snapshot::SNAPSHOT_TIMEOUT)
+                let shot = capture
+                    .screenshot_in(crate::browser_snapshot::SNAPSHOT_TIMEOUT)
                     .await
                     .map_err(tool_error)?;
                 (
@@ -1417,9 +1442,8 @@ impl BrowserTool {
                     .map_err(ToolError::InvalidInput)?;
                 let shot = if plan.tiled {
                     // T106: long page → overlapping tiles + native stitch.
-                    self.bridge
+                    capture
                         .screenshot_tiled_full_page_in(
-                            tab_id,
                             crate::browser_screenshot::TiledFullPageRequest {
                                 tiles: plan.tiles.clone(),
                                 width_points: plan.width_points,
@@ -1433,9 +1457,8 @@ impl BrowserTool {
                         .map_err(tool_error)?
                 } else {
                     // T80: short page → one resized native snapshot (unchanged).
-                    self.bridge
+                    capture
                         .screenshot_full_page_in(
-                            tab_id,
                             plan.height_points,
                             plan.snapshot_width_points,
                             (metrics.scroll_x, metrics.scroll_y),
@@ -1460,11 +1483,7 @@ impl BrowserTool {
                     .screenshot_bounds_in(tab_id)
                     .map_err(tool_error)?;
                 let script = element_screenshot_script(selector.as_deref(), reference.as_deref())?;
-                let raw = self
-                    .bridge
-                    .eval_reviewed(&target, &script)
-                    .await
-                    .map_err(tool_error)?;
+                let raw = capture.element(&script).await.map_err(tool_error)?;
                 let resolution = parse_element_resolution(&raw);
                 let (rect, metrics) = match resolution {
                     ElementResolution::Found { rect, metrics } => (rect, metrics),
@@ -1483,32 +1502,21 @@ impl BrowserTool {
                 self.bridge.confirm_document(&target).map_err(tool_error)?;
                 let clip =
                     SnapshotClip::new(plan.clip.x, plan.clip.y, plan.clip.width, plan.clip.height);
-                let capture = self
-                    .bridge
+                let shot = capture
                     .screenshot_clip_in(
-                        tab_id,
                         clip,
                         plan.snapshot_width_points,
                         crate::browser_snapshot::SNAPSHOT_TIMEOUT,
                     )
-                    .await;
-                // Restore the pre-capture scroll offset even when the snapshot
-                // failed or timed out.
-                let _ = self
-                    .bridge
-                    .eval_reviewed(
-                        &target,
-                        &crate::browser::scroll_restore_script(metrics.scroll_x, metrics.scroll_y),
-                    )
-                    .await;
-                let shot = capture.map_err(tool_error)?;
+                    .await
+                    .map_err(tool_error)?;
                 let target = match (selector.as_deref(), reference.as_deref()) {
                     (Some(selector), _) => format!("selector {selector:?}"),
                     (_, Some(reference)) => format!("ref {reference}"),
                     _ => "element".to_owned(),
                 };
                 let detail = format!(
-                    "Element capture for {target} ({}×{} CSS px at viewport position {}, {}) — scrolled into view and clipped with the native snapshot rect; scroll position restored (native snapshot, PNG).",
+                    "Element capture for {target} ({}×{} CSS px at viewport position {}, {}) — scrolled into view and clipped with the native snapshot rect (native snapshot, PNG).",
                     format_css(rect.width),
                     format_css(rect.height),
                     format_css(rect.x),
@@ -1531,10 +1539,8 @@ impl BrowserTool {
                     .map_err(ToolError::InvalidInput)?;
                 let clip =
                     SnapshotClip::new(plan.clip.x, plan.clip.y, plan.clip.width, plan.clip.height);
-                let shot = self
-                    .bridge
+                let shot = capture
                     .screenshot_clip_in(
-                        tab_id,
                         clip,
                         plan.snapshot_width_points,
                         crate::browser_snapshot::SNAPSHOT_TIMEOUT,
@@ -1551,7 +1557,7 @@ impl BrowserTool {
                 (shot, detail)
             }
         };
-
+        drop(capture);
         self.bridge.confirm_document(&target).map_err(tool_error)?;
         let title = if state.title.trim().is_empty() {
             "(untitled)".to_owned()

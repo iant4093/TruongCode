@@ -41,6 +41,7 @@ pub(super) struct Binding {
     origin_created_at: i64,
     directory: DirectoryId,
     generation: u64,
+    agent: String,
     model: Arc<opencode_core::ModelSpec>,
     effort: Option<ReasoningEffort>,
 }
@@ -50,6 +51,7 @@ impl Binding {
         host: &Host,
         origin_created_at: i64,
         path: &std::path::Path,
+        agent: &str,
         model: &opencode_core::ModelSpec,
         effort: Option<ReasoningEffort>,
     ) -> Result<Self, ToolError> {
@@ -59,6 +61,7 @@ impl Binding {
             origin_created_at,
             directory: directory_id(path).map_err(|_| stale())?,
             generation: host.runtime.mcp.tool_generation(),
+            agent: agent.to_owned(),
             model: Arc::new(model.clone()),
             effort,
         })
@@ -88,7 +91,7 @@ pub(super) fn review(
     if id == source.id
         || runtime.permission_engine.mode() != PermissionMode::Interactive
         || !settings_current(&runtime.loaded)
-        || !host.navigable_tab(&row)
+        || !host.live_tab_target(&row)
         || !waiting
             && (host.live_tabs.contains_key(&id) || host.state.tabs.running.contains_key(&id))
         || !host.state.tabs.find(id).is_some_and(|t| t.owns(&row))
@@ -115,8 +118,15 @@ pub(super) fn review(
     .map_err(|_| stale())?
     .select_tab_model(&row.model_id)
     .map_err(|_| stale())?;
-    let model = &next.model;
-    let effort = next.chat_effort(Some(&row), "build", model);
+    let selection = repo.get_session_agent(id).map_err(|_| stale())?;
+    let agent = selection.as_deref().unwrap_or("build");
+    let model = next.exact_primary_model(agent).ok_or_else(stale)?;
+    if selection.is_some() && next.custom_primary_agent(agent).is_none()
+        || next.handoff_model(agent, &row.model_id)?.effective != *model
+    {
+        return Err(stale());
+    }
+    let effort = next.chat_effort(Some(&row), agent, model);
     let payload = message(source.id, text);
     let safe = |s: &str, limit| {
         safe_text(s, limit) && !protected.contains(s) && runtime.can_forward_verbatim(s)
@@ -124,6 +134,8 @@ pub(super) fn review(
     if !prompt_text(text)
         || protected.contains(&payload)
         || !runtime.can_forward_verbatim(&payload)
+        || !safe(agent, 64)
+        || !safe(&row.model_id, 256)
         || !safe(&model.id, 256)
         || !safe(&model.provider, 256)
         || !safe(&directory, 4096)
@@ -138,9 +150,9 @@ pub(super) fn review(
         ("idle", "")
     };
     let description = format!(
-        "Workspace: {}\nFrom chat {}\nTo {recipient} chat {} {}\nModel: {} / {} ({:?}, effort: {label})\nWorking directory: {}\n{delay}Start a new paid turn in that tab? It can use its existing history and permitted tools. Any draft stays unsent.\nForward this text?\n{}",
+        "Workspace: {}\nFrom chat {}\nTo {recipient} chat {} {}\nPrimary agent: {}\nBase model: {}\nModel: {} / {} ({:?}, effort: {label})\nWorking directory: {}\n{delay}Start a new paid turn in that tab? It can use its existing history and permitted tools. Any draft stays unsent.\nForward this text?\n{}",
         json!(runtime.workspace_key),
-        source.id, id, json!(row.title),
+        source.id, id, json!(row.title),json!(agent),json!(row.model_id),
         json!(model.provider), json!(model.id), row.mode,
         json!(directory),json!(payload),
     );
@@ -164,7 +176,7 @@ pub(super) fn review(
         dispatch: Dispatch::Idle(Start {
             stamp,
             created: false,
-            binding: Binding::capture(host, source.created_at, &path, model, effort)?,
+            binding: Binding::capture(host, source.created_at, &path, agent, model, effort)?,
         }),
     })
 }
@@ -190,7 +202,7 @@ impl Drop for Receipt {
 impl Start {
     fn open(&self, host: &Host, row: &SessionRecord) -> Result<Box<Host>, ToolError> {
         let peer = host.new_tab_host(Some(row)).map_err(|_| stale())?;
-        if !peer.tab_owner_matches(row)
+        if !peer.live_owner_matches(row)
             || !peer.state.tab_idle()
             || peer.state.has_files()
             || peer.mcp_runner_stale()
@@ -198,7 +210,9 @@ impl Start {
             || peer.runtime.permission_engine.mode() != PermissionMode::Interactive
             || peer.runner.config().reasoning_effort != self.binding.effort
             || peer.runner.config().model != *self.binding.model
-            || peer.runtime.model != *self.binding.model
+            || peer.state.active_agent_label() != self.binding.agent
+            || peer.runtime.exact_primary_model(&self.binding.agent)
+                != Some(self.binding.model.as_ref())
             || primary(&peer.runtime, row.id)? != *row
             || !peer
                 .runtime

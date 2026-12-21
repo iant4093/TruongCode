@@ -301,3 +301,369 @@ async fn a_missing_destination_key_never_falls_back_to_the_active_provider() {
     left.shutdown();
     right.shutdown();
 }
+
+const COACH: &str = "---\nmode: primary\nmodel: other-chat\ntools: read, edit, question\npermission:\n  edit: deny\n---\nPRIVATE COACH INSTRUCTIONS";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_primary_tab_preserves_its_provider_policy_draft_and_broker() {
+    let base = MockAnthropic::start_scripted(vec![
+        tool_use_sse("base-wait", "question", &question_args_one()),
+        text_sse("base done"),
+    ])
+    .await;
+    let other = MockAnthropic::start_scripted(vec![
+        tool_use_sse("coach-wait", "question", &question_args_one()),
+        tool_use_sse(
+            "coach-deny",
+            "edit",
+            &json!({"path":"untouched.txt","old_string":"one","new_string":"two"}),
+        ),
+        text_sse("coach done"),
+    ])
+    .await;
+    let f = TuiFixture::new(&base.base_url);
+    add_provider(&f, &other, true);
+    f.write_workspace_file("untouched.txt", "one");
+    f.write_project_agent("coach", COACH);
+    f.write_global_config("[permissions]\nedit=\"allow\"\n");
+    let mut host = test_host(&f).await;
+    host.state.view.bell = crate::tui::display::Bell::Always;
+    let first = host.session_id;
+    let repo = host.runtime.repository.clone();
+    let custom = repo
+        .create_session_with_settings(
+            &NewSession::new(&host.runtime.workspace_key, "test-model").with_title("Coach"),
+            Some("coach"),
+            None,
+        )
+        .unwrap();
+    submit_draft(&mut host, "request for base only").await;
+    host.execute_effect(Effect::LoadSession(custom.id)).await;
+    assert_eq!(host.session_id, custom.id);
+    assert_eq!(host.state.active_agent_label(), "coach");
+    assert_eq!(host.state.displayed_model(), MODEL);
+    assert_eq!(host.runtime.model.id, "test-model");
+    assert_eq!(host.runner.config().model.id, MODEL);
+    let policy = Arc::clone(&host.runner.config().permission_requester);
+    assert!(!Arc::ptr_eq(&policy, &host.runtime.permission_requester));
+    assert!(
+        !host.tab_owner_matches(&custom),
+        "Default-agent handoffs remain unavailable to a custom primary"
+    );
+    wait_for_tab(&mut host, first, true).await;
+    submit_draft(&mut host, "request for coach only").await;
+    host.state.composer.set_text("private coach draft");
+    host.execute_effect(Effect::LoadSession(first)).await;
+    assert_eq!(host.session_id, first);
+    assert!(host.state.pending_question.is_some());
+    assert_eq!(host.active_agent, None);
+    wait_for_tab(&mut host, custom.id, true).await;
+    assert_eq!(
+        host.live_tabs[&custom.id]
+            .state
+            .pending_question
+            .as_ref()
+            .unwrap()
+            .session_id,
+        custom.id
+    );
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    host.drain_events();
+    host_key(&mut host, KeyCode::Tab, KeyModifiers::CONTROL).await;
+    assert_eq!(host.session_id, custom.id);
+    assert_eq!(host.state.active_agent_label(), "coach");
+    assert!(Arc::ptr_eq(
+        &policy,
+        &host.runner.config().permission_requester
+    ));
+    assert_eq!(host.state.composer.text(), "private coach draft");
+    assert!(host.bell_turn(host.active_job.unwrap()));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    let outcome = next_turn(&mut host).await;
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 3);
+    assert!(host.state.pending_permission.is_none());
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("untouched.txt")).unwrap(),
+        "one"
+    );
+    let calls = other.turn_requests();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls[2].to_ascii_lowercase().contains("denied"),
+        "Agent policy must block before writing"
+    );
+    for raw in &calls {
+        let body = request_json(raw);
+        assert_eq!(request_model(&body), MODEL);
+        assert!(system_text(&body).contains("PRIVATE COACH INSTRUCTIONS"));
+        assert_eq!(tool_names(&body), ["edit", "question", "read"]);
+        assert!(raw.contains("request for coach only"));
+        assert!(!raw.contains("private coach draft") && !raw.contains("request for base only"));
+    }
+    let calls = base.turn_requests();
+    assert_eq!(calls.len(), 2);
+    assert!(calls
+        .iter()
+        .all(|s| !s.contains("PRIVATE COACH") && !s.contains("coach only")));
+    base.shutdown();
+    other.shutdown();
+}
+
+#[tokio::test]
+async fn switching_live_chats_never_falls_back_for_stale_custom_primaries() {
+    let base = MockAnthropic::start_scripted(vec![
+        tool_use_sse("base-wait", "question", &question_args_one()),
+        text_sse("base done"),
+    ])
+    .await;
+    let other = MockAnthropic::start().await;
+    let f = TuiFixture::new(&base.base_url);
+    add_provider(&f, &other, false);
+    f.write_project_agent("coach", COACH);
+    f.write_project_agent("worker", "---\nmode: subagent\n---\nworker");
+    f.write_project_agent("available", "---\nmode: primary\n---\nreview");
+    let mut host = test_host(&f).await;
+    let left = host.session_id;
+    let repo = host.runtime.repository.clone();
+    let right = another(&host, "test-model");
+    submit_draft(&mut host, "first request").await;
+    host.state.composer.set_text("still here");
+    for name in ["missing", "worker", "coach", "available"] {
+        if name == "available" {
+            f.write_project_agent(name, "---\nmode: primary\ntools: read\n---\nchanged policy");
+        }
+        repo.set_session_agent(right, Some(name)).unwrap();
+        host.execute_effect(Effect::LoadSession(right)).await;
+        assert_eq!(host.session_id, left, "{name}");
+        assert_eq!(
+            repo.get_session_agent(right).unwrap().as_deref(),
+            Some(name)
+        );
+        assert!(host.live_tabs.is_empty() && host.active_job.is_some());
+        assert_eq!(host.state.composer.text(), "still here");
+    }
+    assert!(other.turn_requests().is_empty());
+    host.cancel_active_work();
+    base.shutdown();
+    other.shutdown();
+}
+
+async fn review_coach(host: &mut Host, text: &str) {
+    super::super::session_control::request(host).await;
+    super::super::excerpt::approval(host).await;
+    let view = super::super::fork_picker::draw(host, 146, 54);
+    for value in [
+        "Primary agent: \"coach\"",
+        "Base model: \"test-model\"",
+        PROVIDER,
+        MODEL,
+        text,
+    ] {
+        assert!(view.contains(value), "{value} missing from {view}");
+    }
+    assert!(host
+        .state
+        .permission_view
+        .is_some_and(|view| view.review_complete));
+    assert!(!view.contains("PRIVATE COACH INSTRUCTIONS"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reviewed_handoffs_use_the_custom_recipient_for_first_queued_and_idle_turns() {
+    use super::super::session_control::request;
+    use tokio::sync::oneshot;
+    let left = MockAnthropic::start().await;
+    let (started, arrived) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    let right =
+        MockAnthropic::start_with_gate(vec![text_sse("coach response")], Some((started, gate)))
+            .await;
+    let f = TuiFixture::new(&left.base_url);
+    add_provider(&f, &right, true);
+    f.write_project_agent("coach", COACH);
+    f.write_global_config("terminal_session_control=true");
+    let mut host = test_host(&f).await;
+    let source = host.session_id;
+    host.rename_session(source, "Control".into());
+    left.queue(tool_use_sse(
+        "make",
+        "session_control",
+        &json!({
+            "action":"create","agent":"coach","title":"Assigned","prompt":"start assigned"
+        }),
+    ));
+    submit_draft(&mut host, "ask for review").await;
+    review_coach(&mut host, "start assigned").await;
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    request(&mut host).await;
+    let id = *host.live_tabs.keys().next().unwrap();
+    tokio::time::timeout(Duration::from_secs(8), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        host.runtime
+            .repository
+            .get_session_agent(id)
+            .unwrap()
+            .as_deref(),
+        Some("coach")
+    );
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    host.drain_events();
+    let mut release = Some(release);
+    for (queue, text) in [(true, "after first task"), (false, "ask idle coach")] {
+        left.queue(tool_use_sse(
+            "send",
+            "session_control",
+            &json!({
+                "action":"prompt","session_id":id,"text":text,"queue":queue
+            }),
+        ));
+        submit_draft(&mut host, "propose another task").await;
+        review_coach(&mut host, text).await;
+        host_key_plain(&mut host, KeyCode::Char('y')).await;
+        if queue {
+            assert_eq!(right.turn_requests().len(), 1);
+            release.take().unwrap().send(()).unwrap();
+            wait_for_tab(&mut host, id, false).await;
+        }
+        request(&mut host).await;
+        let peer = &host.live_tabs[&id];
+        assert_eq!(peer.runner.config().model.id, MODEL);
+        assert_eq!(peer.runtime.model.id, "test-model");
+        assert_eq!(peer.state.active_agent_label(), "coach");
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        wait_for_tab(&mut host, id, false).await;
+        host.drain_events();
+        assert_eq!(host.session_id, source);
+    }
+    let calls = right.turn_requests();
+    assert_eq!(calls.len(), 3);
+    for (raw, text) in calls
+        .iter()
+        .zip(["start assigned", "after first task", "ask idle coach"])
+    {
+        let body = request_json(raw);
+        assert_eq!(request_model(&body), MODEL);
+        assert!(system_text(&body).contains("PRIVATE COACH INSTRUCTIONS"));
+        assert_eq!(tool_names(&body), ["edit", "question", "read"]);
+        assert!(raw.contains(text) && raw.contains(&source.to_string()));
+    }
+    assert!(left
+        .turn_requests()
+        .iter()
+        .all(|raw| !raw.contains("PRIVATE COACH")
+            && !raw.contains("start assigned")
+            && !raw.contains("ask idle coach")
+            && !raw.contains("after first task")));
+    left.shutdown();
+    right.shutdown();
+}
+
+#[tokio::test]
+async fn edited_custom_policy_revokes_reviewed_creation_before_insertion() {
+    let left = MockAnthropic::start().await;
+    let right = MockAnthropic::start().await;
+    let f = TuiFixture::new(&left.base_url);
+    add_provider(&f, &right, true);
+    f.write_project_agent("coach", COACH);
+    f.write_global_config("terminal_session_control=true");
+    let mut host = test_host(&f).await;
+    let source = host.session_id;
+    host.rename_session(source, "Control".into());
+    left.queue(tool_use_sse(
+        "make",
+        "session_control",
+        &json!({
+            "action":"create","agent":"coach","prompt":"keep this confidential"
+        }),
+    ));
+    submit_draft(&mut host, "propose a new chat").await;
+    review_coach(&mut host, "keep this confidential").await;
+    f.write_project_agent("coach", &COACH.replace("edit: deny", "edit: ask"));
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    super::super::session_control::request(&mut host).await;
+    next_turn(&mut host).await;
+    assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+    assert_eq!(host.session_id, source);
+    assert!(host.live_tabs.is_empty());
+    assert!(right.turn_requests().is_empty());
+    assert!(left
+        .turn_requests()
+        .iter()
+        .all(|raw| !raw.contains("keep this confidential")));
+    left.shutdown();
+    right.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_recipient_steer_checks_profile_and_credentials_before_delivery() {
+    use super::super::session_control::request;
+    for revoke in ["no", "auth", "profile"] {
+        let left = MockAnthropic::start().await;
+        let right = MockAnthropic::start_scripted(vec![
+            tool_use_sse("q", "question", &question_args_one()),
+            text_sse("done"),
+        ])
+        .await;
+        let f = TuiFixture::new(&left.base_url);
+        add_provider(&f, &right, true);
+        f.write_project_agent("coach", COACH);
+        f.write_global_config("terminal_session_control=true");
+        let mut host = test_host(&f).await;
+        let target = host.session_id;
+        host.rename_session(target, "Assigned".into());
+        submit_draft(&mut host, "/agent coach").await;
+        submit_draft(&mut host, "review here").await;
+        host.state.composer.set_text("stay private");
+        let source = new_tab(&mut host).await;
+        host.rename_session(source, "Control".into());
+        wait_for_tab(&mut host, target, true).await;
+        let runner = host.live_tabs[&target].turn_runner.clone().unwrap();
+        left.queue(tool_use_sse(
+            "send",
+            "session_control",
+            &json!({
+                "action":"prompt","session_id":target,"text":"steer the coach"
+            }),
+        ));
+        submit_draft(&mut host, "ask the other chat").await;
+        review_coach(&mut host, "steer the coach").await;
+        match revoke {
+            "auth" => {
+                f.paths
+                    .auth_store()
+                    .save_api_key(PROVIDER, "other-auth-rotated")
+                    .unwrap();
+            }
+            "profile" => f.write_project_agent("coach", &COACH.replace("edit: deny", "edit: ask")),
+            _ => {}
+        }
+        host_key_plain(&mut host, KeyCode::Char('y')).await;
+        request(&mut host).await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        assert_eq!(
+            runner.pending_steers(),
+            usize::from(revoke == "no"),
+            "{revoke}"
+        );
+        assert!(left
+            .turn_requests()
+            .iter()
+            .all(|raw| !raw.contains("stay private") && !raw.contains("steer the coach")));
+        host.execute_effect(Effect::LoadSession(target)).await;
+        assert_eq!(host.session_id, target);
+        assert_eq!(host.state.composer.text(), "stay private");
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        let calls = right.turn_requests();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].contains("steer the coach"), revoke == "no");
+        assert!(!calls[1].contains("stay private"));
+        left.shutdown();
+        right.shutdown();
+    }
+}

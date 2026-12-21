@@ -87,3 +87,47 @@ describe('message navigation', () => {
     }
   });
 });
+
+it.each([0.8, 0.9, 1, 1.1, 1.2])('scrolls forward, backward and to clamped prompt edges at scale %s', (scale) => {
+  const scroller = document.createElement('div');
+  scroller.innerHTML = '<div class="transcript-content"><div class="turns"></div></div>';
+  const group = scroller.querySelector('.turns')!;
+  let top = 350;
+  Object.defineProperties(scroller, {
+    scrollHeight: { value: 1200 }, clientHeight: { value: 200 },
+    currentCSSZoom: { value: scale },
+    scrollTop: { get: () => top, set: (n) => { top = Math.max(0, Math.min(1000, n)); } },
+  });
+  vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({ top: 92 } as DOMRect);
+  const offsets = [0, 200, 372, 780, 1190];
+  for (const y of offsets) {
+    const target = document.createElement('article');
+    target.dataset.promptTurn = '';
+    target.dataset.turnId = String(y);
+    vi.spyOn(target, 'getBoundingClientRect').mockImplementation(() =>
+      ({ top: 92 + scale * (y - top) }) as DOMRect);
+    group.appendChild(target);
+  }
+  expect(adjacentPrompt(scroller, 'chat', null, -1)).toBe('200');
+  for (const [id, wanted] of [['780', 764], ['200', 184], ['1190', 1000], ['0', 0]] as const) {
+    const cursor = scrollToPrompt(scroller, 'chat', id);
+    expect(cursor?.scrollTop).toBeCloseTo(wanted);
+    expect(scroller.scrollTop).toBeCloseTo(wanted);
+    expect(cursor?.turnId).toBe(id);
+  }
+  expect(scrollToPrompt(scroller, 'chat', 'missing')).toBeNull();
+});
+
+it('keeps the requested inset after a long reverse jump with WebKit integer offsets at 90%', () => {
+  const scroller = document.createElement('div');
+  scroller.innerHTML = '<div class="transcript-content"><div class="turns">' +
+    '<article data-prompt-turn data-turn-id="earlier"></article></div></div>';
+  let top = 15498;
+  Object.defineProperties(scroller, {
+    currentCSSZoom: { value: 0.9 },
+    scrollTop: { get: () => top, set: (n) => { top = Math.floor(Math.floor(Math.floor(n) * 0.9) / 0.9); } },
+  });
+  const row = scroller.querySelector('article')!;
+  vi.spyOn(row, 'getBoundingClientRect').mockReturnValue({ top: -11507.5 } as DOMRect);
+  expect(scrollToPrompt(scroller, 'chat', 'earlier')?.scrollTop).toBe(2695);
+});

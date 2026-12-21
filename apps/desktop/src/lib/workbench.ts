@@ -1500,7 +1500,8 @@ export function applyAgentEvent(
       const ensured = ensureStreamingTurn({
         ...scoped,
         contextHistory: {
-          ...measureStep(scoped.contextHistory, event.model_id, event.usage, scoped.models),
+          ...measureStep(scoped.contextHistory, event.model_id, event.usage, scoped.models,
+            event.message_id, event.cost_usd),
           recent: { message: event.message_id, step: event.step },
         },
       }, now);

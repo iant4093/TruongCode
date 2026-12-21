@@ -121,6 +121,7 @@ export type PaletteCommandId =
   | 'background-shells'
   | 'side-question'
   | 'manage-goal'
+  | 'view-context-usage'
   | 'workspace-stats'
   | 'session-jobs'
   | 'manage-secrets'
@@ -180,6 +181,7 @@ export interface PaletteCommandInput {
   canBackgroundShells?: boolean;
   sideQuestion?: { blocked?: string };
   goal?: { blocked?: string };
+  contextUsage?: { blocked?: string };
   workspaceStats?: { blocked?: string };
   sessionJobs?: { blocked?: string };
   cancelling?: boolean;
@@ -676,6 +678,10 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   if (input.sideQuestion) {
     add('side-question', 'Ask a side question', 'Review a one-time request without adding it to this chat',
       ['btw', '/btw', 'aside', 'temporary', 'question'], undefined, input.sideQuestion.blocked ?? locked);
+  }
+  if (input.contextUsage) {
+    add('view-context-usage', 'View context usage', 'Inspect recent model steps, cache counts and chat totals',
+      ['context', 'history', 'tokens', 'costs', 'limit'], undefined, input.contextUsage.blocked ?? noSession ?? locked);
   }
   if (input.workspaceStats) {
     add('workspace-stats', 'Workspace usage', 'Review local activity, tokens and estimated costs in this workspace',

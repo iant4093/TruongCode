@@ -5,7 +5,11 @@ use super::{workspace_host::directory_id, Host, Overlay, SessionRecord};
 use crate::{
     tui::{
         preference_store::{self, StoreLock},
-        state::pins::{Intent, Pins, Scope, INVALID, STALE},
+        sessions::SessionAction,
+        state::{
+            pins::{Intent, Pins, Scope, INVALID, STALE},
+            PinSource,
+        },
     },
     worktrees::WorkspaceDirectory,
 };
@@ -193,6 +197,93 @@ impl Host {
                 .repository
                 .session_archives()
                 .is_ok_and(|flags| flags.get(&row.id) != Some(&true))
+    }
+
+    fn pin_destination(
+        &self,
+        owner: Uuid,
+        slot: usize,
+        source: PinSource,
+    ) -> Result<(SessionRecord, SessionRecord)> {
+        if slot >= 9
+            || owner != self.session_id
+            || self.state.session_id != Some(owner)
+            || !self.state.tab_switch_ready()
+        {
+            return Err(STALE);
+        }
+        let pins = Store::load(self)?;
+        let (rows, archives) = self.session_rows().map_err(|_| INVALID)?;
+        let current = rows.iter().find(|row| row.id == owner).ok_or(STALE)?;
+        if current.parent_id != self.state.worker_parent
+            || archives.contains(&current.parent_id.unwrap_or(owner))
+            || !self
+                .state
+                .tabs
+                .find(owner)
+                .is_some_and(|tab| tab.owns(current))
+        {
+            return Err(STALE);
+        }
+        let id = pins
+            .slots(&rows, &archives)
+            .get(slot)
+            .copied()
+            .ok_or("No chat at this pin. Open /sessions and press Ctrl+F to pin a chat.")?;
+        let target = rows.iter().find(|row| row.id == id).ok_or(STALE)?;
+        match (source, &self.state.overlay) {
+            (PinSource::Shortcut, Overlay::None) => {}
+            (PinSource::Command, Overlay::None) if self.state.current_pin_command(slot) => {}
+            (
+                PinSource::Picker(expected),
+                Overlay::Sessions {
+                    action: SessionAction::Browse,
+                    pins: shown,
+                    matches,
+                    sessions,
+                    ..
+                },
+            ) if expected == id
+                && **shown == pins
+                && self.state.pin_slots().get(slot) == Some(&id)
+                && matches.iter().any(|&i| sessions.get(i) == Some(target)) => {}
+            _ => return Err(STALE),
+        }
+        Ok((current.clone(), target.clone()))
+    }
+
+    pub(super) async fn open_pin(&mut self, owner: Uuid, slot: usize, source: PinSource) {
+        let (current, target) = match self.pin_destination(owner, slot, source) {
+            Ok(rows) => rows,
+            Err(message) => {
+                self.state.sessions_refresh_failed(message.to_owned());
+                return;
+            }
+        };
+        let picker = std::mem::replace(&mut self.state.overlay, Overlay::None);
+        let command = if source == PinSource::Command {
+            let input = self.state.composer.clone();
+            self.state.composer.clear();
+            Some(input)
+        } else {
+            None
+        };
+        let visit = match self.check_tab_origin(owner) {
+            Ok(()) => self.visit_tab(&current, &target).await,
+            Err(message) => Err(message),
+        };
+        self.state.suppress_repeat = true;
+        if let Err(message) = visit {
+            if self.session_id == owner && self.state.session_id == Some(owner) {
+                if let Some(input) = command.filter(|_| self.state.composer.is_empty()) {
+                    self.state.composer = input;
+                }
+                if self.state.overlay.is_none() && self.state.prompt_available() {
+                    self.state.overlay = picker;
+                }
+            }
+            self.state.sessions_refresh_failed(message.to_owned());
+        }
     }
 
     pub(super) fn load_session_pins(&mut self, preserve: bool) {
