@@ -86,6 +86,7 @@ describe('workbench archive sync', () => {
     expect(loadSessionState().pinned).toEqual(['pin']);
     expect(invoke).toHaveBeenCalledWith('prune_empty_sessions', {
       keepIds: expect.arrayContaining([other.id, 'legacy', 'pin']),
+      expectedWorkspace: snapshot.workspace_path,
     });
     archived = false;
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);

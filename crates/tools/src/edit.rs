@@ -188,7 +188,10 @@ impl Tool for EditTool {
         let target = normalize_path(&resolved);
         let display = display_path(ctx, &resolved);
         guarded
-            .check_permission(ctx, PermissionAction::Edit)
+            .check_edit(
+                ctx,
+                crate::proposal::edit(&args.old_string, &args.new_string, replace_all),
+            )
             .await?;
 
         check_text_target(ctx, &args.path, &guarded)?;

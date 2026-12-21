@@ -2817,13 +2817,11 @@ export function listEmptySessions(): Promise<string[]> {
 }
 
 /**
- * T71: delete abandoned empty sessions not in `keepIds` (pinned/archived/
- * hidden/unread/muted/saved-draft ids). The host also protects the
- * active/running session and never deletes content, children or renamed rows.
- * Resolves with the ids actually removed.
+ * Remove only unheld, abandoned chats in the project that supplied the keep
+ * list. A changed project or busy host skips cleanup and returns no IDs.
  */
-export function pruneEmptySessions(keepIds: readonly string[]): Promise<string[]> {
-  return invoke<string[]>('prune_empty_sessions', { keepIds });
+export function pruneEmptySessions(keepIds: readonly string[], expectedWorkspace: string): Promise<string[]> {
+  return invoke<string[]>('prune_empty_sessions', { keepIds, expectedWorkspace });
 }
 
 /** Make an existing workspace session active and return its stored transcript. */

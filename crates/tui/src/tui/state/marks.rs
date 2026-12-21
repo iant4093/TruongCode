@@ -6,8 +6,13 @@ use super::{AppState, Composer, NoticeKind, UserShell};
 
 #[derive(Clone)]
 enum Kind {
-    Paste { lines: usize },
-    File { label: String, included: bool },
+    Paste {
+        lines: usize,
+    },
+    File {
+        label: std::sync::Arc<str>,
+        included: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -66,9 +71,41 @@ impl Marks {
     }
 }
 
+/// Only folded paste labels differ from the source. Keep the map sparse
+/// even when the user pastes a full 64 KiB selection.
+pub(in crate::tui) struct Preview<'a> {
+    pub(in crate::tui) chars: Cow<'a, [char]>,
+    pub(super) cursor: usize,
+    pub(in crate::tui) selected: Option<Range<usize>>,
+    folds: Vec<(Range<usize>, Range<usize>)>,
+}
+
+impl Preview<'_> {
+    /// A folded annotation can cover several wrapped rows. Move across it
+    /// in the requested direction instead of sticking to the nearest edge.
+    pub(super) fn source_offset(&self, offset: usize, forward: bool) -> usize {
+        for (label, source) in self.folds.iter().rev() {
+            if offset >= label.end {
+                return offset - label.end + source.end;
+            }
+            if offset >= label.start {
+                return if forward && offset > label.start {
+                    source.end
+                } else {
+                    source.start
+                };
+            }
+        }
+        offset
+    }
+}
+
 impl Composer {
     pub(in crate::tui) fn insert_paste(&mut self, text: &str) {
-        let start = self.cursor;
+        if text.is_empty() {
+            return;
+        }
+        let start = self.selection().map_or(self.cursor, |span| span.start);
         self.insert_str(text);
         let lines = text.split('\n').count();
         if lines >= 3 || self.cursor - start > 150 {
@@ -109,19 +146,25 @@ impl Composer {
         })
     }
 
-    fn preview(&self, fold: bool) -> (Cow<'_, [char]>, usize) {
+    fn preview(&self, fold: bool) -> Preview<'_> {
+        let mut preview = Preview {
+            chars: Cow::Borrowed(&self.chars),
+            cursor: self.cursor,
+            selected: self.selection(),
+            folds: Vec::new(),
+        };
         if !fold || self.marks.expanded || !self.marks.has_paste() || self.command_prefix() {
-            return (Cow::Borrowed(&self.chars), self.cursor);
+            return preview;
         }
         let mut chars = Vec::new();
-        let mut cursor = self.cursor;
         let mut start = 0;
         for mark in &self.marks.entries {
             let Kind::Paste { lines } = mark.kind else {
                 continue;
             };
             let span = &mark.span;
-            if self.cursor > span.start && self.cursor < span.end {
+            let inside = |offset| offset > span.start && offset < span.end;
+            if inside(self.cursor) || self.edit.selection.anchor.is_some_and(inside) {
                 continue;
             }
             chars.extend_from_slice(&self.chars[start..span.start]);
@@ -130,21 +173,37 @@ impl Composer {
             } else {
                 format!("[Pasted {} chars]", span.len())
             };
-            if self.cursor >= span.end {
-                cursor = cursor - span.len() + label.len();
+            let label_span = chars.len()..chars.len() + label.len();
+            let map = |offset: &mut usize| {
+                if *offset >= label_span.start + span.len() {
+                    *offset = *offset - span.len() + label.len();
+                }
+            };
+            map(&mut preview.cursor);
+            if let Some(selected) = &mut preview.selected {
+                map(&mut selected.start);
+                map(&mut selected.end);
             }
+            preview.folds.push((label_span, span.clone()));
             chars.extend(label.chars());
             start = span.end;
         }
         chars.extend_from_slice(&self.chars[start..]);
-        (Cow::Owned(chars), cursor)
+        preview.chars = Cow::Owned(chars);
+        preview
     }
 }
 
 impl AppState {
-    pub(in crate::tui) fn composer_preview(&self) -> (Cow<'_, [char]>, usize) {
+    pub(super) fn projected_draft(&self) -> Preview<'_> {
         self.composer
             .preview(self.view.paste_summary && self.user_shell == UserShell::Off)
+    }
+
+    #[cfg(test)]
+    fn composer_preview(&self) -> (Cow<'_, [char]>, usize) {
+        let preview = self.projected_draft();
+        (preview.chars, preview.cursor)
     }
 
     pub(in crate::tui) fn context_hint(&self) -> Option<String> {
@@ -215,7 +274,7 @@ impl AppState {
             .or_else(|| composer.files().next_back())
             .map(|m| m.span.start);
         if let Some(cursor) = start.filter(|_| !composer.command_prefix()) {
-            composer.cursor = cursor;
+            composer.place(cursor, false);
         } else {
             self.push_notice(
                 NoticeKind::Info,

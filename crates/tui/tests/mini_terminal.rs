@@ -583,3 +583,48 @@ async fn hidden_mini_summary_stays_out_of_both_views_and_live_controls_still_wor
     assert_eq!(server.request_count(), 1);
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mini_pty_only_sends_the_final_selection_replacement_and_keeps_drafts_private() {
+    let root = tempfile::tempdir().unwrap();
+    let cassette = root.path().join("fixture.jsonl");
+    let turn = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+        .lines()
+        .nth(3)
+        .unwrap();
+    fs::write(&cassette, format!("{turn}\n")).unwrap();
+    let server = MockCassetteServer::start(cassette).await;
+    let mut term = Pty::launch(root.path(), server.base_url(), &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"\x1b[200~private_prefix DROP_THIS_WORD\x1b[201~");
+    term.wait(ENTER);
+    term.wait("DROP_THIS_WORD");
+    // Ctrl+Shift+Left selects the word. A bracketed paste replaces it.
+    term.send("\x1b[1;6D\x1b[200~界e\u{301}\x1b[201~".as_bytes());
+    term.wait("界");
+    // The Alt punctuation aliases also work in a legacy PTY that cannot
+    // report Ctrl punctuation or Super key events.
+    term.send(b"\x1b-");
+    term.wait("DROP_THIS_WORD");
+    term.send(b"\x1b.");
+    term.wait("界");
+    // Shift+Left selects the whole combining sequence, then ordinary
+    // typing replaces the selection, without submitting the draft early.
+    term.send("\x1b[1;2Dfinal_text⚑".as_bytes());
+    // Each typed character is interleaved with SGR and cursor movement.
+    // Wait for the last glyph, then check the entire submitted string below.
+    term.wait("⚑");
+    assert_eq!(server.request_count(), 0);
+    term.send(b"\r");
+    term.wait("All done");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert_eq!(server.request_count(), 1);
+    let request = server.recorded_requests()[0].json().to_string();
+    assert!(request.contains("private_prefix 界final_text⚑"));
+    assert!(!request.contains("DROP_THIS_WORD"));
+    for private in ["private_prefix", "DROP_THIS_WORD", "界", "final_text", "⚑"] {
+        assert!(!public.contains(private));
+    }
+    server.shutdown().await;
+}

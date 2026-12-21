@@ -610,6 +610,7 @@ pub fn format_tokens(tokens: u64) -> String {
     }
 }
 
+mod edit;
 mod marks;
 
 /// Multi-line prompt composer with cursor and prompt history.
@@ -618,6 +619,8 @@ pub struct Composer {
     pub(super) rejected_setup: bool,
     marks: marks::Marks,
     draft_marks: marks::Marks,
+    edit: edit::Editor,
+    draft_edit: Option<Box<(edit::Editor, usize)>>,
     chars: Vec<char>,
     cursor: usize,
     history: Vec<String>,
@@ -655,6 +658,9 @@ impl Composer {
         self.rejected_setup = false;
         self.marks = Default::default();
         self.draft_marks = Default::default();
+        self.edit = Default::default();
+        self.draft_edit = None;
+        self.draft.clear();
         self.chars = text.chars().collect();
         self.cursor = self.chars.len();
         self.history_pos = None;
@@ -665,115 +671,12 @@ impl Composer {
         self.rejected_setup = false;
         self.marks = Default::default();
         self.draft_marks = Default::default();
+        self.edit = Default::default();
+        self.draft_edit = None;
         self.chars.clear();
         self.cursor = 0;
         self.history_pos = None;
         self.draft.clear();
-    }
-
-    /// Insert one character at the cursor.
-    pub fn insert_char(&mut self, ch: char) {
-        self.marks.edit(self.cursor..self.cursor, 1);
-        self.chars.insert(self.cursor, ch);
-        self.cursor += 1;
-        self.history_pos = None;
-    }
-
-    /// Insert a string at the cursor.
-    pub fn insert_str(&mut self, text: &str) {
-        let inserted: Vec<char> = text.chars().collect();
-        let count = inserted.len();
-        self.marks.edit(self.cursor..self.cursor, count);
-        self.chars.splice(self.cursor..self.cursor, inserted);
-        self.cursor += count;
-        self.history_pos = None;
-    }
-
-    /// Delete the character before the cursor; returns whether anything changed.
-    pub fn backspace(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
-        }
-        self.cursor -= 1;
-        self.marks.edit(self.cursor..self.cursor + 1, 0);
-        self.chars.remove(self.cursor);
-        self.history_pos = None;
-        true
-    }
-
-    /// Remove the preceding whitespace-delimited word, preserving the next
-    /// word and the rest of a multiline draft. At a line break join lines.
-    pub(super) fn delete_previous_word(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let mut start = self.cursor;
-        if self.chars[start - 1] == '\n' {
-            start -= 1;
-        } else {
-            while start > 0
-                && self.chars[start - 1] != '\n'
-                && self.chars[start - 1].is_whitespace()
-            {
-                start -= 1;
-            }
-            while start > 0 && !self.chars[start - 1].is_whitespace() {
-                start -= 1;
-            }
-        }
-        self.replace_token(start, self.cursor, "");
-    }
-
-    /// Delete the character at the cursor; returns whether anything changed.
-    pub fn delete(&mut self) -> bool {
-        if self.cursor >= self.chars.len() {
-            return false;
-        }
-        self.marks.edit(self.cursor..self.cursor + 1, 0);
-        self.chars.remove(self.cursor);
-        self.history_pos = None;
-        true
-    }
-
-    /// Move the cursor one character left.
-    pub fn move_left(&mut self) {
-        self.cursor = self.cursor.saturating_sub(1);
-    }
-
-    /// Move the cursor one character right.
-    pub fn move_right(&mut self) {
-        if self.cursor < self.chars.len() {
-            self.cursor += 1;
-        }
-    }
-
-    /// Move the cursor to the start of the current line.
-    pub fn home(&mut self) {
-        self.cursor = self.chars[..self.cursor]
-            .iter()
-            .rposition(|&ch| ch == '\n')
-            .map_or(0, |index| index + 1);
-    }
-
-    /// Move the cursor to the end of the current line.
-    pub fn end(&mut self) {
-        self.cursor = self.chars[self.cursor..]
-            .iter()
-            .position(|&ch| ch == '\n')
-            .map_or(self.chars.len(), |index| self.cursor + index);
-    }
-
-    /// Replace a char range with `replacement`, placing the cursor after it.
-    pub fn replace_token(&mut self, start: usize, end: usize, replacement: &str) {
-        let len = self.chars.len();
-        let start = start.min(len);
-        let end = end.min(len).max(start);
-        let inserted: Vec<char> = replacement.chars().collect();
-        let count = inserted.len();
-        self.marks.edit(start..end, count);
-        self.chars.splice(start..end, inserted);
-        self.cursor = start + count;
-        self.history_pos = None;
     }
 
     /// Take the prompt out of the composer, preserving large paste whitespace.
@@ -808,6 +711,7 @@ impl Composer {
             None => {
                 self.draft = self.text();
                 self.draft_marks = std::mem::take(&mut self.marks);
+                self.draft_edit = Some(Box::new((std::mem::take(&mut self.edit), self.cursor)));
                 let position = self.history.len() - 1;
                 self.history_pos = Some(position);
                 self.chars = self.history[position].chars().collect();
@@ -817,6 +721,7 @@ impl Composer {
             Some(position) if position > 0 => {
                 let next = position - 1;
                 self.history_pos = Some(next);
+                self.edit = Default::default();
                 self.chars = self.history[next].chars().collect();
                 self.cursor = self.chars.len();
                 true
@@ -833,13 +738,19 @@ impl Composer {
         if position + 1 < self.history.len() {
             let next = position + 1;
             self.history_pos = Some(next);
+            self.edit = Default::default();
             self.chars = self.history[next].chars().collect();
             self.cursor = self.chars.len();
         } else {
             self.history_pos = None;
             self.chars = self.draft.chars().collect();
             self.marks = std::mem::take(&mut self.draft_marks);
-            self.cursor = self.chars.len();
+            if let Some(saved) = self.draft_edit.take() {
+                (self.edit, self.cursor) = *saved;
+            } else {
+                self.edit = Default::default();
+                self.cursor = self.chars.len();
+            }
         }
         true
     }
@@ -848,6 +759,15 @@ impl Composer {
     pub fn history(&self) -> &[String] {
         &self.history
     }
+}
+
+/// Scroll bounds from the most recent unobscured permission frame.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PermissionViewport {
+    pub id: Uuid,
+    pub offset: usize,
+    pub max: usize,
+    pub page: usize,
 }
 
 /// Pending permission prompt presented as a centered modal.
@@ -1475,6 +1395,7 @@ pub struct AppState {
     pub scroll_back: usize,
     /// Height of the last interactive transcript after composer layout.
     pub(super) viewport_rows: usize,
+    pub(super) composer_width: usize,
     /// Repeated Enter must never send a draft just restored or populated.
     pub(super) suppress_repeat: bool,
     /// Expiring Ctrl+X key prefix for prompt actions.
@@ -1485,6 +1406,7 @@ pub struct AppState {
     pub overlay: Overlay,
     /// Permission modal currently shown.
     pub pending_permission: Option<PermissionModal>,
+    pub(super) permission_view: Option<PermissionViewport>,
     /// Permission requests queued behind the modal (engine is FIFO; normally empty).
     pub permission_backlog: VecDeque<PermissionRequest>,
     /// T101: active ask-user question form, if the model is waiting for an answer.
@@ -1605,11 +1527,13 @@ impl AppState {
             help_offset: 0,
             scroll_back: 0,
             viewport_rows: PAGE_LINES,
+            composer_width: usize::MAX,
             suppress_repeat: false,
             leader_at: None,
             selected_tool: None,
             overlay: Overlay::None,
             pending_permission: None,
+            permission_view: None,
             permission_backlog: VecDeque::new(),
             pending_question: None,
             question_backlog: VecDeque::new(),
@@ -4171,6 +4095,10 @@ impl AppState {
             return;
         }
         self.file_menu.reset();
+        if self.composer.selection().is_some() {
+            self.overlay = Overlay::None;
+            return;
+        }
         if let Some((query, matches)) = self.slash_query() {
             self.overlay = Overlay::Slash {
                 query,

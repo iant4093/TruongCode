@@ -13,6 +13,8 @@ const MAX_STASH_BYTES: usize = 32 * 1024 * 1024;
 struct Draft {
     text: String,
     cursor: usize,
+    selection: super::edit::Selection,
+    marks: super::marks::Marks,
     files: PendingFiles,
     bytes: usize,
     created: i64,
@@ -120,6 +122,8 @@ impl AppState {
         self.stash.entries.push_front(Draft {
             text: self.composer.text(),
             cursor: self.composer.cursor(),
+            selection: std::mem::take(&mut self.composer.edit.selection),
+            marks: std::mem::take(&mut self.composer.marks),
             files: std::mem::take(&mut self.pending_files),
             bytes,
             created: opencode_core::now_millis(),
@@ -163,6 +167,8 @@ impl AppState {
         self.close_overlay();
         self.composer.set_text(&draft.text);
         self.composer.cursor = draft.cursor;
+        self.composer.edit.selection = draft.selection;
+        self.composer.marks = draft.marks;
         self.pending_files = draft.files;
         self.suppress_repeat = true;
     }

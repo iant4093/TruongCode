@@ -1,0 +1,349 @@
+//! Draft-local editor. The only persistent indices are offsets in the source
+//! character vector, never byte offsets, terminal columns or preview offsets.
+use super::{marks::Marks, Composer};
+use std::{collections::VecDeque, fmt, ops::Range};
+
+mod layout;
+
+// Bound both tiny edits and whole-draft replacements. A change records only
+// removed text, never a copy of the entire draft for every keystroke.
+const MAX_EDITS: usize = 100;
+const MAX_CHANGED_CHARS: usize = 128 * 1024;
+
+#[derive(Clone, Default, Debug)]
+pub(super) struct Selection {
+    pub(super) anchor: Option<usize>,
+    column: Option<usize>,
+    wrap_end: bool,
+}
+
+#[derive(Clone)]
+struct Change {
+    span: Range<usize>,
+    removed: Vec<char>,
+    marks: Marks,
+    cursor: usize,
+    selection: Selection,
+}
+
+impl Change {
+    fn size(&self) -> usize {
+        self.span.len().saturating_add(self.removed.len())
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Editor {
+    pub(super) selection: Selection,
+    undo: VecDeque<Change>,
+    redo: Vec<Change>,
+    typing: bool,
+    private: bool,
+}
+
+// Never expose erased text through diagnostics.
+impl fmt::Debug for Editor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Editor")
+            .field("selection", &self.selection)
+            .field("undo", &self.undo.len())
+            .field("redo", &self.redo.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Editor {
+    fn save(&mut self, change: Change, typing: bool) {
+        self.redo.clear();
+        if self.typing && typing && change.removed.is_empty() {
+            if let Some(previous) = self.undo.back_mut().filter(|previous| {
+                previous.span.end == change.span.start && previous.size() < MAX_CHANGED_CHARS
+            }) {
+                previous.span.end = change.span.end;
+            } else {
+                self.undo.push_back(change);
+            }
+        } else {
+            self.undo.push_back(change);
+        }
+        self.typing = typing;
+        let mut total = self.undo.iter().map(Change::size).sum::<usize>();
+        while self.undo.len() > MAX_EDITS || total > MAX_CHANGED_CHARS {
+            let Some(old) = self.undo.pop_front() else {
+                break;
+            };
+            total -= old.size();
+        }
+    }
+}
+
+impl Composer {
+    pub(in crate::tui) fn start_shell_edit(&mut self) {
+        self.clear();
+        self.edit.private = true;
+    }
+
+    pub(in crate::tui) fn has_draft_edits(&self) -> bool {
+        !self.edit.undo.is_empty() || !self.edit.redo.is_empty()
+    }
+
+    /// Selected characters, in source order, excluding the end.
+    pub fn selection(&self) -> Option<Range<usize>> {
+        let anchor = self.edit.selection.anchor?;
+        (anchor != self.cursor).then(|| anchor.min(self.cursor)..anchor.max(self.cursor))
+    }
+
+    pub(super) fn place(&mut self, to: usize, extend: bool) {
+        let anchor = extend.then(|| self.edit.selection.anchor.unwrap_or(self.cursor));
+        self.cursor = to.min(self.chars.len());
+        self.edit.selection = Selection {
+            anchor,
+            ..Default::default()
+        };
+        self.edit.typing = false;
+    }
+
+    pub(in crate::tui) fn deselect(&mut self) {
+        self.place(self.cursor, false);
+    }
+
+    pub(in crate::tui) fn select_all(&mut self) {
+        self.place(0, false);
+        self.place(self.chars.len(), true);
+    }
+
+    fn replace(
+        &mut self,
+        span: Range<usize>,
+        inserted: impl ExactSizeIterator<Item = char>,
+        typing: bool,
+    ) {
+        if span.is_empty() && inserted.len() == 0 {
+            return;
+        }
+        let start = span.start;
+        let end = start + inserted.len();
+        let marks = self.marks.clone();
+        self.marks.edit(span.clone(), inserted.len());
+        let removed = self.chars.splice(span, inserted).collect();
+        let selection = std::mem::take(&mut self.edit.selection);
+        if !self.edit.private {
+            self.edit.save(
+                Change {
+                    span: start..end,
+                    removed,
+                    marks,
+                    cursor: self.cursor,
+                    selection,
+                },
+                typing,
+            );
+        }
+        self.cursor = end;
+        self.history_pos = None;
+        self.draft_edit = None;
+        self.draft.clear();
+        self.draft_marks = Default::default();
+    }
+
+    pub(in crate::tui) fn undo_edit(&mut self, redo: bool) {
+        let next = if redo {
+            self.edit.redo.pop()
+        } else {
+            self.edit.undo.pop_back()
+        };
+        let Some(change) = next else { return };
+        // Capture the inverse here, after a picker or paste has added marks.
+        let inverse = Change {
+            span: change.span.start..change.span.start + change.removed.len(),
+            removed: self.chars.splice(change.span, change.removed).collect(),
+            marks: std::mem::replace(&mut self.marks, change.marks),
+            cursor: std::mem::replace(&mut self.cursor, change.cursor),
+            selection: std::mem::replace(&mut self.edit.selection, change.selection),
+        };
+        self.edit.typing = false;
+        if redo {
+            self.edit.undo.push_back(inverse);
+        } else {
+            self.edit.redo.push(inverse);
+        }
+    }
+
+    fn replace_range(&self) -> Range<usize> {
+        self.selection().unwrap_or(self.cursor..self.cursor)
+    }
+
+    /// Insert one character or replace the selected range.
+    pub fn insert_char(&mut self, ch: char) {
+        let span = self.replace_range();
+        let typing = !ch.is_whitespace();
+        self.replace(span, std::iter::once(ch), typing);
+    }
+
+    /// Insert a string or replace the selection in one undoable edit.
+    pub fn insert_str(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.replace(
+                self.replace_range(),
+                text.chars().collect::<Vec<_>>().into_iter(),
+                false,
+            );
+        }
+    }
+
+    /// Replace a char range with replacement, placing the cursor after it.
+    pub fn replace_token(&mut self, start: usize, end: usize, replacement: &str) {
+        let len = self.chars.len();
+        let start = start.min(len);
+        let end = end.min(len).max(start);
+        self.replace(
+            start..end,
+            replacement.chars().collect::<Vec<_>>().into_iter(),
+            false,
+        );
+    }
+}
+
+impl Composer {
+    fn logical_line(&self) -> Range<usize> {
+        let start = self.chars[..self.cursor]
+            .iter()
+            .rposition(|&ch| ch == '\n')
+            .map_or(0, |n| n + 1);
+        let end = self.chars[self.cursor..]
+            .iter()
+            .position(|&ch| ch == '\n')
+            .map_or(self.chars.len(), |n| self.cursor + n);
+        start..end
+    }
+
+    fn word_boundary(&self, forward: bool) -> usize {
+        let mut at = self.cursor;
+        // Whitespace delimits words, including arguments and paths. Do not
+        // silently delete into a neighbouring logical line.
+        let next = |at: usize| {
+            if forward {
+                self.chars.get(at)
+            } else {
+                at.checked_sub(1).and_then(|n| self.chars.get(n))
+            }
+        };
+        let step = |n: usize| if forward { n + 1 } else { n - 1 };
+        if next(at) == Some(&'\n') {
+            return step(at);
+        }
+        while next(at).is_some_and(|&c| c != '\n' && c.is_whitespace()) {
+            at = step(at);
+        }
+        while next(at).is_some_and(|c| !c.is_whitespace()) {
+            at = step(at);
+        }
+        at
+    }
+
+    pub(in crate::tui) fn horizontal(&mut self, forward: bool, word: bool, extend: bool) {
+        if !extend && !word {
+            if let Some(span) = self.selection() {
+                self.place(if forward { span.end } else { span.start }, false);
+                return;
+            }
+        }
+        let next = if word {
+            self.word_boundary(forward)
+        } else {
+            self.cluster_boundary(forward)
+        };
+        self.place(next, extend);
+    }
+
+    /// Move one displayed character left or collapse a selection.
+    pub fn move_left(&mut self) {
+        self.horizontal(false, false, false);
+    }
+
+    /// Move one displayed character right or collapse a selection.
+    pub fn move_right(&mut self) {
+        self.horizontal(true, false, false);
+    }
+
+    pub(in crate::tui) fn line_edge(&mut self, end: bool, extend: bool) {
+        let span = self.logical_line();
+        self.place(if end { span.end } else { span.start }, extend);
+    }
+
+    pub(in crate::tui) fn select_buffer_edge(&mut self, end: bool) {
+        self.place(if end { self.chars.len() } else { 0 }, true);
+    }
+
+    /// Move the cursor to the start of the current logical line.
+    pub fn home(&mut self) {
+        self.line_edge(false, false);
+    }
+
+    /// Move the cursor to the end of the current logical line.
+    pub fn end(&mut self) {
+        self.line_edge(true, false);
+    }
+
+    fn erase(&mut self, span: Range<usize>) -> bool {
+        if span.is_empty() {
+            return false;
+        }
+        self.replace(span, std::iter::empty(), false);
+        true
+    }
+
+    fn erase_to(&mut self, to: usize) -> bool {
+        self.erase(self.cursor.min(to)..self.cursor.max(to))
+    }
+
+    /// Delete the selection or the preceding character.
+    pub fn backspace(&mut self) -> bool {
+        if let Some(span) = self.selection() {
+            return self.erase(span);
+        }
+        self.erase_to(self.cluster_boundary(false))
+    }
+
+    /// Delete the selection or the next character.
+    pub fn delete(&mut self) -> bool {
+        if let Some(span) = self.selection() {
+            return self.erase(span);
+        }
+        self.erase_to(self.cluster_boundary(true))
+    }
+
+    pub(in crate::tui) fn delete_word(&mut self, forward: bool) {
+        if let Some(span) = self.selection() {
+            self.erase(span);
+        } else {
+            self.erase_to(self.word_boundary(forward));
+        }
+    }
+
+    pub(in crate::tui) fn delete_previous_word(&mut self) {
+        self.delete_word(false);
+    }
+
+    pub(in crate::tui) fn delete_line(&mut self, to_end: Option<bool>) {
+        if let Some(span) = self.selection() {
+            self.erase(span);
+            return;
+        }
+        let mut span = self.logical_line();
+        if let Some(end) = to_end {
+            self.erase_to(if end { span.end } else { span.start });
+        } else {
+            if span.end < self.chars.len() {
+                span.end += 1;
+            } else {
+                span.start = span.start.saturating_sub(1);
+            }
+            self.erase(span);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

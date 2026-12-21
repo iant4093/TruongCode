@@ -690,6 +690,25 @@ impl Inner {
         ids.into_iter().map(|id| id.to_string()).collect()
     }
 
+    /// Cleanup only runs on an idle host. The displayed busy flag alone
+    /// misses background and starting turns, including a reserved first send.
+    fn can_prune_empty_sessions(&self) -> bool {
+        !self.retired
+            && !self.transitioning
+            && !self.display_switching
+            && !self.busy
+            && self.running.is_empty()
+            && self.pending_turns.is_empty()
+            && self.auto_scheduled.is_empty()
+            && !self.pending_new_session
+            && self.user_shell.is_none()
+            && self.removing_worktree.strong_count() == 0
+            && !self
+                .pending_handoffs
+                .iter()
+                .any(|(_, owner)| owner.strong_count() > 0)
+    }
+
     /// T78: whether `id` has a running or starting turn in this registry.
     fn session_turn_busy(&self, id: Uuid) -> bool {
         self.running.contains_key(&id) || self.pending_turns.contains(&id)
@@ -3668,63 +3687,68 @@ impl AppRuntime {
             .collect())
     }
 
-    /// T71: delete abandoned empty sessions that are not in `keep_ids`.
-    ///
-    /// Reuses `empty_session_candidates` (top-level, childless, default
-    /// title, zero messages) and protects every id the WebView holds (pinned,
-    /// archived, hidden, unread, muted, saved drafts) plus the active/running
-    /// session. Refuses (returns an empty list) during a lifecycle transition
-    /// or while a turn is running so pruning never races a send that is about
-    /// to create/adopt a session. Returns the ids actually removed; a database
-    /// error is surfaced instead of being swallowed.
+    /// Delete abandoned chats only in the idle displayed project. The
+    /// webview supplies its held IDs, including open tabs, drafts and queues.
+    /// Native ownership and SQLite eligibility are both rechecked per row.
     pub async fn prune_empty_sessions(&self, keep_ids: &[String]) -> Result<Vec<String>, String> {
-        let mut protected: BTreeSet<Uuid> = BTreeSet::new();
-        for raw in keep_ids {
-            if let Ok(id) = Uuid::parse_str(raw.trim()) {
-                protected.insert(id);
-            }
-        }
-        let runtime = {
+        self.prune_empty_sessions_checked(keep_ids, None).await
+    }
+
+    /// An IPC request can land after a project switch. Match its origin
+    /// under the same guard used to capture the runtime for the whole pass.
+    pub(crate) async fn prune_empty_sessions_checked(
+        &self,
+        keep_ids: &[String],
+        expected_workspace: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let protected: BTreeSet<_> = keep_ids
+            .iter()
+            .filter_map(|raw| Uuid::parse_str(raw.trim()).ok())
+            .collect();
+        let (runtime, active) = {
             let state = self.inner.lock().await;
-            if state.retired
-                || state.transitioning
-                || state.display_switching
-                || state.busy
-                || !state.running.is_empty()
-            {
+            if !state.can_prune_empty_sessions() {
                 return Ok(Vec::new());
             }
             let Some(runtime) = state.runtime.clone() else {
                 return Ok(Vec::new());
             };
-            if let Some(session) = &state.session {
-                protected.insert(session.id);
+            if expected_workspace.is_some_and(|key| key != runtime.workspace_key) {
+                return Ok(Vec::new());
             }
-            if let Some(id) = state.running_session_id {
-                protected.insert(id);
-            }
-            for raw in state.running_session_ids() {
-                if let Ok(id) = Uuid::parse_str(raw.trim()) {
-                    protected.insert(id);
-                }
-            }
-            runtime
+            (runtime, state.session.as_ref().map(|s| s.id))
         };
-        let candidates = empty_session_candidates(&runtime)?;
+        // Keep the scan and all refresh callbacks outside the state lock.
+        let candidates = runtime
+            .repository
+            .workspace_empty_session_candidates(&runtime.workspace_key)
+            .map_err(|error| format!("failed to identify empty sessions: {error}"))?;
         let mut removed = Vec::new();
         for (id, title) in candidates {
-            if protected.contains(&id) {
+            if Some(id) == active || protected.contains(&id) {
                 continue;
             }
-            match runtime.repository.prune_empty_session(id, &title) {
-                Ok(true) => {
-                    self.sink.refresh_session(id);
-                    removed.push(id.to_string());
+            let deleted = {
+                // Hold the guard across just one conditional write so a
+                // switch or send cannot adopt its target between checks.
+                let state = self.inner.lock().await;
+                if !state.can_prune_empty_sessions()
+                    || state.session.as_ref().map(|s| s.id) != active
+                    || !state
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|r| Arc::ptr_eq(r, &runtime))
+                {
+                    break;
                 }
-                Ok(false) => {}
-                Err(error) => {
-                    return Err(format!("failed to prune an empty session: {error}"));
-                }
+                runtime
+                    .repository
+                    .prune_workspace_empty_session(&runtime.workspace_key, id, &title)
+                    .map_err(|error| format!("failed to prune an empty session: {error}"))?
+            };
+            if deleted {
+                self.sink.refresh_session(id);
+                removed.push(id.to_string());
             }
         }
         Ok(removed)
@@ -10279,6 +10303,37 @@ async fn join_turn_task(task: JoinHandle<()>) {
         task.abort();
         let _ = task.await;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn empty_session_cleanup_blocks_reservations_even_when_display_is_idle() {
+    let mut state = Inner::new(AgentMode::Build);
+    let hidden = Uuid::new_v4();
+    assert!(state.can_prune_empty_sessions());
+    state.pending_turns.insert(hidden);
+    state.sync_running_summary();
+    assert!(!state.busy);
+    assert!(!state.can_prune_empty_sessions());
+    state.pending_turns.clear();
+    state.pending_new_session = true;
+    assert!(!state.can_prune_empty_sessions());
+    state.pending_new_session = false;
+    state.sync_running_summary();
+    let handoff = Arc::new(());
+    state
+        .pending_handoffs
+        .push((hidden, Arc::downgrade(&handoff)));
+    assert!(!state.can_prune_empty_sessions());
+    drop(handoff);
+    assert!(state.can_prune_empty_sessions());
+    state.auto_scheduled.insert(hidden);
+    assert!(!state.can_prune_empty_sessions());
+    state.auto_scheduled.clear();
+    state.display_switching = true;
+    assert!(!state.can_prune_empty_sessions());
+    state.display_switching = false;
+    assert!(state.can_prune_empty_sessions());
 }
 
 #[cfg(test)]

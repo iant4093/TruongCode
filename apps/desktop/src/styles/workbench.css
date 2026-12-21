@@ -3129,6 +3129,68 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   padding: 20px;
 }
 
+.permission-dialog.permission-file {
+  width: min(760px, calc(100vw - 32px));
+}
+
+@media (min-width: 560px) {
+  .permission-file .permission-choices {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-height: 680px) {
+  .permission-dialog.permission-file { padding: 14px; }
+  .permission-file .permission-head,
+  .permission-file .permission-detail { margin-bottom: 9px; }
+  .permission-file .permission-choice { padding: 6px 8px; }
+  .permission-file .permission-foot { display: none; }
+}
+
+.permission-file-preview {
+  min-width: 0;
+}
+
+.permission-file-summary {
+  color: var(--warn-text);
+  font-size: 12px;
+  margin-bottom: 6px;
+  overflow-wrap: anywhere;
+}
+
+.permission-file-body {
+  margin: 0;
+  max-height: clamp(72px, calc(100vh - 465px), 360px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--surface-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 5px 0;
+  font-family: var(--font-mono);
+  line-height: 1.55;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.permission-file-body:focus-visible {
+  outline: 1px solid var(--text-muted);
+  outline-offset: 2px;
+}
+
+.permission-file-body > span {
+  display: block;
+  padding-inline: 8px;
+  unicode-bidi: isolate;
+}
+
+.permission-file-body .permission-hunk {
+  color: var(--text-muted);
+}
+
 .permission-head {
   display: flex;
   align-items: flex-start;

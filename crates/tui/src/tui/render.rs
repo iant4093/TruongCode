@@ -32,7 +32,7 @@ use opencode_core::todo::TodoStatus;
 
 use crate::tui::completions::{BuiltinCommand, FileMatch, MAX_COMPLETION_ITEMS};
 use crate::tui::display::Setting;
-use crate::tui::input::KEY_BINDINGS;
+use crate::tui::input::{EDIT_BINDINGS, KEY_BINDINGS};
 use crate::tui::markdown::{
     self, char_display_width, render_diff_with, render_markdown_with, render_text_block,
     truncate_display, WrapMode,
@@ -42,8 +42,8 @@ use crate::tui::sessions::{
     SessionTitleEditor,
 };
 use crate::tui::state::{
-    AppState, NoticeKind, Overlay, PermissionModal, QuestionModal, SecretModal, ToolCard,
-    ToolStatus, TranscriptEntry, UserShell, MAX_COMPOSER_ROWS,
+    AppState, NoticeKind, Overlay, PermissionModal, PermissionViewport, QuestionModal, SecretModal,
+    ToolCard, ToolStatus, TranscriptEntry, UserShell, MAX_COMPOSER_ROWS,
 };
 use crate::tui::theme::Theme;
 
@@ -88,6 +88,15 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
 }
 
 fn draw_chat(frame: &mut Frame, state: &mut AppState) {
+    // A very small viewport falls back to a borderless prompt at full width.
+    let area = frame.area();
+    let borderless = area.width < 4
+        || (!compact_prompt(state) && area.height < 4 + u16::from(show_footer(state)));
+    state.composer_width = usize::from(if borderless {
+        area.width.max(1)
+    } else {
+        area.width - 2
+    });
     if let Overlay::Settings(menu) = &mut state.overlay {
         menu.visible = state.pending_permission.is_none()
             && state.pending_question.is_none()
@@ -227,7 +236,9 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
             && state.pending_question.is_none()
             && state.pending_secret.is_none();
     }
-    if let Some(viewport) = draw_frame(frame, state) {
+    let (viewport, permission) = draw_frame(frame, state);
+    state.permission_view = permission;
+    if let Some(viewport) = viewport {
         state.viewport_rows = viewport.height;
         state.viewport_entry = viewport.entry;
         state.viewport_line = viewport.line;
@@ -243,11 +254,14 @@ struct Viewport {
     line: usize,
 }
 
-fn draw_frame(frame: &mut Frame, state: &AppState) -> Option<Viewport> {
+fn draw_frame(
+    frame: &mut Frame,
+    state: &AppState,
+) -> (Option<Viewport>, Option<PermissionViewport>) {
     let theme = Theme::default();
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
-        return None;
+        return (None, None);
     }
     frame.render_widget(Block::new().style(theme.base()), area);
 
@@ -296,8 +310,7 @@ fn draw_frame(frame: &mut Frame, state: &AppState) -> Option<Viewport> {
     render_composer(frame, composer_area, state, &theme);
     render_footer(frame, footer_area, state, &theme);
     render_completion_popups(frame, area, composer_area, state, &theme);
-    render_modal_overlays(frame, area, state, &theme);
-    offset
+    (offset, render_modal_overlays(frame, area, state, &theme))
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,47 +1141,7 @@ fn welcome_lines(state: &AppState, theme: &Theme) -> Vec<Line<'static>> {
 // Composer
 // ---------------------------------------------------------------------------
 
-fn composer_layout(chars: &[char], cursor: usize, width: usize) -> (Vec<Vec<char>>, usize, usize) {
-    let width = width.max(1);
-    let cursor = cursor.min(chars.len());
-    let mut rows: Vec<Vec<char>> = vec![Vec::new()];
-    let mut row = 0usize;
-    let mut column = 0usize;
-    let mut cursor_position = (0usize, 0usize);
-    let mut recorded = false;
-    for (index, ch) in chars.iter().enumerate() {
-        if index == cursor && !recorded {
-            cursor_position = (row, column);
-            recorded = true;
-        }
-        if *ch == '\n' {
-            row += 1;
-            column = 0;
-            rows.push(Vec::new());
-            continue;
-        }
-        let char_width = markdown::char_display_width(*ch);
-        if column + char_width > width && column > 0 {
-            row += 1;
-            column = 0;
-            rows.push(Vec::new());
-        }
-        rows[row].push(*ch);
-        column += char_width;
-    }
-    if !recorded {
-        cursor_position = (row, column);
-    }
-    let (mut cursor_row, mut cursor_column) = cursor_position;
-    if cursor_column >= width {
-        cursor_row += 1;
-        cursor_column = 0;
-        while rows.len() <= cursor_row {
-            rows.push(Vec::new());
-        }
-    }
-    (rows, cursor_row, cursor_column)
-}
+mod composer;
 
 /// Keep every file number visible in a normal terminal. The batch is
 /// capped at eight files and uses no more than four rows.
@@ -1185,9 +1158,11 @@ fn composer_height(state: &AppState, width: u16) -> u16 {
         return 1;
     }
     let inner = usize::from(width.saturating_sub(2)).max(1);
-    let (chars, cursor) = state.composer_preview();
-    let (rows, _, _) = composer_layout(&chars, cursor, inner);
-    let visible = rows.len().clamp(1, MAX_COMPOSER_ROWS);
+    let visible = state
+        .editor_layout(inner)
+        .rows
+        .len()
+        .clamp(1, MAX_COMPOSER_ROWS);
     if compact_prompt(state) {
         return visible as u16;
     }
@@ -1205,29 +1180,31 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
         return;
     }
     let compact = compact_prompt(state);
-    if (!compact && area.height < 3) || area.width < 4 {
-        let (text, style) = if state.composer.is_empty() {
-            if state.busy {
-                let placeholder = if state.cancelling {
-                    "cancelling…"
-                } else {
-                    "running… (Esc to cancel)"
-                };
-                (placeholder.to_owned(), theme.muted_style())
-            } else {
-                ("Type a prompt…".to_owned(), theme.muted_style())
-            }
-        } else {
-            (state.composer_preview().0.iter().collect(), theme.base())
-        };
-        frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), area);
-        return;
-    }
     let focused = (!state.busy || !state.composer.is_empty())
         && state.overlay.is_none()
         && state.pending_permission.is_none()
         && state.pending_question.is_none()
         && state.pending_secret.is_none();
+    if (!compact && area.height < 3) || area.width < 4 {
+        if !state.composer.is_empty() {
+            composer::draw(frame, area, state, theme, focused);
+            return;
+        }
+        let placeholder = if state.busy {
+            if state.cancelling {
+                "cancelling…"
+            } else {
+                "running… (Esc to cancel)"
+            }
+        } else {
+            "Type a prompt…"
+        };
+        frame.render_widget(Span::styled(placeholder, theme.muted_style()), area);
+        if focused {
+            frame.set_cursor_position(area.as_position());
+        }
+        return;
+    }
     let border_style = if focused {
         Style::new().fg(theme.border_focus).bg(theme.ink)
     } else {
@@ -1372,64 +1349,38 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
             inner.y += 1;
         }
     }
-    let inner_width = usize::from(inner.width);
-    let inner_height = usize::from(inner.height);
-    let (chars, cursor) = state.composer_preview();
-    let (rows, cursor_row, cursor_column) = composer_layout(&chars, cursor, inner_width);
-    let max_rows = inner_height.clamp(1, MAX_COMPOSER_ROWS);
-    let first_visible = cursor_row.saturating_sub(max_rows.saturating_sub(1));
-    let empty = state.composer.is_empty();
-    let input_style = if empty {
-        theme.muted_style().add_modifier(Modifier::ITALIC)
-    } else {
-        Style::new().fg(theme.text).bg(theme.ink)
-    };
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if empty {
-        let placeholder = if state.worker_parent.is_some() {
-            "Use Ctrl+L to open the parent chat".to_owned()
-        } else if state.user_shell == UserShell::Editing {
-            "Type one command · Esc discards it".to_owned()
-        } else if state.user_shell == UserShell::Running {
-            "Waiting for shell output…".to_owned()
-        } else if state.user_shell == UserShell::ChangingDirectory {
-            "Waiting for directory access…".to_owned()
-        } else if state.busy {
-            if state.cancelling {
-                "cancelling — waiting for the runner to stop…".to_owned()
-            } else {
-                "running — Esc cancels the turn".to_owned()
-            }
-        } else if state.has_files() {
-            "Add a prompt or press Enter to send the staged files".to_owned()
-        } else if compact {
-            "Ask or type / for commands".to_owned()
-        } else {
-            "Ask opencode-rs to build, explain or plan…   / commands · @ files".to_owned()
-        };
-        lines.push(Line::from(Span::styled(placeholder, input_style)));
-    } else {
-        for row in rows.iter().skip(first_visible).take(inner_height) {
-            let content: String = row.iter().collect();
-            lines.push(Line::from(Span::styled(content, input_style)));
-        }
+    if !state.composer.is_empty() {
+        composer::draw(frame, inner, state, theme, focused);
+        return;
     }
-    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
-    if focused {
-        let offset = cursor_row.saturating_sub(first_visible);
-        let cursor_y = inner
-            .y
-            .saturating_add(u16::try_from(offset).unwrap_or(u16::MAX));
-        let column = cursor_column.min(inner_width.saturating_sub(1));
-        let cursor_x = inner
-            .x
-            .saturating_add(u16::try_from(column).unwrap_or(u16::MAX));
-        if cursor_y < inner.y.saturating_add(inner.height) && cursor_y < area.y + area.height {
-            frame.set_cursor_position(Position {
-                x: cursor_x,
-                y: cursor_y,
-            });
+    let input_style = theme.muted_style().add_modifier(Modifier::ITALIC);
+    let placeholder = if state.worker_parent.is_some() {
+        "Use Ctrl+L to open the parent chat".to_owned()
+    } else if state.user_shell == UserShell::Editing {
+        "Type one command · Esc discards it".to_owned()
+    } else if state.user_shell == UserShell::Running {
+        "Waiting for shell output…".to_owned()
+    } else if state.user_shell == UserShell::ChangingDirectory {
+        "Waiting for directory access…".to_owned()
+    } else if state.busy {
+        if state.cancelling {
+            "cancelling — waiting for the runner to stop…".to_owned()
+        } else {
+            "running — Esc cancels the turn".to_owned()
         }
+    } else if state.has_files() {
+        "Add a prompt or press Enter to send the staged files".to_owned()
+    } else if compact {
+        "Ask or type / for commands".to_owned()
+    } else {
+        "Ask opencode-rs to build, explain or plan…   / commands · @ files".to_owned()
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(placeholder, input_style)),
+        inner,
+    );
+    if focused {
+        frame.set_cursor_position(inner.as_position());
     }
 }
 
@@ -2279,7 +2230,12 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+fn render_modal_overlays(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) -> Option<PermissionViewport> {
     match &state.overlay {
         Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
@@ -2354,16 +2310,10 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
         Overlay::Help => render_help(frame, area, state, theme),
         _ => {}
     }
-    if let Some(modal) = &state.pending_permission {
-        render_permission_modal(
-            frame,
-            area,
-            modal,
-            state.session_id != Some(modal.request.session_id),
-            state.user_shell != UserShell::Running && !matches!(state.overlay, Overlay::Excerpt(_)),
-            theme,
-        );
-    }
+    let permission = state
+        .pending_permission
+        .as_ref()
+        .and_then(|modal| render_permission_modal(frame, area, modal, state, theme));
     // T111: masked write-only secret prompt. Drawn above the permission modal;
     // if a question form is somehow pending too, the question form draws last
     // (and owns the keys first, matching `handle_key`'s priority).
@@ -2377,6 +2327,7 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
     if let Some(modal) = &state.pending_question {
         render_question_modal(frame, area, modal, theme);
     }
+    permission.filter(|_| state.pending_secret.is_none() && state.pending_question.is_none())
 }
 
 fn modal_block(title: String, color: Color, theme: &Theme) -> Block<'static> {
@@ -3657,17 +3608,18 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         "Keymap · O opens the TruongCode README online",
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
     )));
+    let binding = |(key, action): &(&str, &'static str)| {
+        Line::from(vec![
+            Span::styled(format!(" {key} "), theme.keycap()),
+            Span::raw("  "),
+            Span::styled(*action, Style::new().fg(theme.text)),
+        ])
+    };
     let keys = |leader: bool| {
         KEY_BINDINGS
             .iter()
             .filter(move |(key, _)| key.starts_with("Ctrl+X ") == leader)
-            .map(|(key, action)| {
-                Line::from(vec![
-                    Span::styled(format!(" {key} "), theme.keycap()),
-                    Span::raw("  "),
-                    Span::styled(*action, Style::new().fg(theme.text)),
-                ])
-            })
+            .map(binding)
     };
     append_help_rows(&mut content, inner_width, keys(false));
     // Show the safety controls before the extensible list of commands.
@@ -3701,6 +3653,11 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         ])
     });
     append_help_rows(&mut content, inner_width, commands);
+    content.push(Line::from(Span::styled(
+        "Editing a draft",
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+    )));
+    append_help_rows(&mut content, inner_width, EDIT_BINDINGS.iter().map(binding));
     content.push(Line::from(Span::styled(
         "Ctrl+X shortcuts",
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
@@ -3742,13 +3699,15 @@ fn render_permission_modal(
     frame: &mut Frame,
     area: Rect,
     modal: &PermissionModal,
-    delegated: bool,
-    allow_always: bool,
+    state: &AppState,
     theme: &Theme,
-) {
+) -> Option<PermissionViewport> {
     if area.width < 26 || area.height < 8 {
-        return;
+        return None;
     }
+    let delegated = state.session_id != Some(modal.request.session_id);
+    let allow_always =
+        state.user_shell != UserShell::Running && !matches!(state.overlay, Overlay::Excerpt(_));
     let width = area.width.saturating_sub(6).clamp(40, 82).min(area.width);
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
     let content = permission_content(
@@ -3771,17 +3730,62 @@ fn render_permission_modal(
     } else {
         "permission required".to_owned()
     };
-    let block = modal_block(title, theme.warning, theme);
+    // Approval controls stay at the bottom even while reading a long
+    // target, shell command or multi-line file proposal.
+    let buttons = if modal.answered.is_some() {
+        1
+    } else {
+        2 + usize::from(
+            allow_always && !requires_one_time_consent(modal.request.action, &modal.request.target),
+        )
+    };
+    let mut block = modal_block(title, theme.warning, theme);
     let inner = block.inner(rect);
-    frame.render_widget(block, rect);
-    if inner.height == 0 || inner.width == 0 {
-        return;
+    let rows = usize::from(inner.height).saturating_sub(buttons);
+    if rows == 0 || inner.width == 0 {
+        return None;
     }
-    let visible: Vec<Line<'static>> = content
+    let split = content.len().saturating_sub(buttons);
+    let max = split.saturating_sub(rows);
+    let id = modal.request.id;
+    let offset = state.permission_view.filter(|v| v.id == id).map_or(0, |v| {
+        // Keep the end of the review anchored across a narrower resize.
+        if v.max > 0 && v.offset == v.max {
+            max
+        } else {
+            v.offset.min(max)
+        }
+    });
+    if max > 0 {
+        block = block.title_bottom(Line::styled(
+            format!(" ↑↓ PgUp/Dn {}/{} ", offset + 1, max + 1),
+            Style::new().fg(theme.warning),
+        ));
+    }
+    frame.render_widget(block, rect);
+    let mut lines = content;
+    let controls = lines.split_off(split);
+    let visible = lines
         .into_iter()
-        .take(usize::from(inner.height))
-        .collect();
+        .skip(offset)
+        .take(rows)
+        .chain(controls)
+        .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);
+    Some(PermissionViewport {
+        id,
+        offset,
+        max,
+        page: rows.saturating_sub(1).max(1),
+    })
+}
+
+pub(super) fn file_proposal(request: &PermissionRequest) -> bool {
+    request.action == PermissionAction::Edit
+        && request
+            .description
+            .as_deref()
+            .is_some_and(|text| text.starts_with("Proposed file change · "))
 }
 
 /// Build the wrapped lines shown inside the permission modal. Exposed for
@@ -3837,16 +3841,44 @@ fn permission_content(
     if let Some(description) = &request.description {
         if !description.trim().is_empty() {
             lines.push(Line::default());
-            lines.push(Line::from(Span::styled(
-                "description",
-                Style::new().fg(theme.muted).add_modifier(Modifier::BOLD),
-            )));
-            lines.extend(render_text_block(
-                description,
-                inner_width,
-                Style::new().fg(theme.muted),
-                &[Span::raw("  ")],
-            ));
+            if file_proposal(request) {
+                for row in description.lines() {
+                    let color = if row.starts_with("+ ") {
+                        theme.diff_add
+                    } else if row.starts_with("- ") {
+                        theme.diff_remove
+                    } else if row.starts_with("@@") {
+                        theme.diff_hunk
+                    } else if row.starts_with("Proposed file change · ") {
+                        theme.warning
+                    } else {
+                        theme.text
+                    };
+                    lines.extend(render_text_block(
+                        row,
+                        inner_width,
+                        Style::new().fg(color),
+                        &[Span::raw("  ")],
+                    ));
+                }
+                lines.extend(render_text_block(
+                    "Submitted text before matching and formatting.",
+                    inner_width,
+                    Style::new().fg(theme.muted),
+                    &[Span::raw("  ")],
+                ));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "description",
+                    Style::new().fg(theme.muted).add_modifier(Modifier::BOLD),
+                )));
+                lines.extend(render_text_block(
+                    description,
+                    inner_width,
+                    Style::new().fg(theme.muted),
+                    &[Span::raw("  ")],
+                ));
+            }
         }
     }
     lines.push(Line::default());

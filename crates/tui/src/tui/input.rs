@@ -61,7 +61,38 @@ use crate::tui::state::{
     TabAction, UserShell, INTERRUPT_WINDOW,
 };
 
-/// Full keymap shown in the help overlay (key, action).
+mod edit;
+
+/// Additional draft shortcuts in the help overlay.
+pub(super) const EDIT_BINDINGS: &[(&str, &str)] = &[
+    (
+        "Shift+arrows",
+        "Select text · type or paste to replace · Esc clears selection",
+    ),
+    (
+        "Shift+Home / End",
+        "Select to start / end of draft · Super+A selects all",
+    ),
+    (
+        "Ctrl+← / → or Alt+B / F",
+        "Move by word · add Shift to select",
+    ),
+    (
+        "Ctrl+A / E",
+        "Logical line start / end · add Shift to select",
+    ),
+    ("Alt+A / E", "Wrapped row start / end · add Shift to select"),
+    ("Ctrl+Delete / Alt+D", "Delete next word"),
+    ("Alt+U / K", "Delete to start / end of line"),
+    ("Ctrl+Shift+D", "Delete line or selection"),
+    (
+        "Ctrl+- / Ctrl+.",
+        "Undo / redo draft edit · Alt+- / Alt+. also work",
+    ),
+    ("Super+Z / Super+Shift+Z", "Undo / redo draft edit"),
+];
+
+/// Main keymap shown in the help overlay (key, action).
 pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("!", "Open a local shell in an empty prompt (Build only). Enter runs once, Esc clears and exits."),
     ("Tab", "Toggle BUILD / PLAN mode (or accept a completion)"),
@@ -98,7 +129,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+O", "Toggle the selected (or latest) tool card"),
     (
         "Up / Down",
-        "Select tool cards or browse prompt history",
+        "Move by row, recall at edges or select tools",
     ),
     ("t", "Toggle the latest tool card (empty composer)"),
     (
@@ -286,6 +317,7 @@ impl AppState {
             && self.worker_parent.is_none()
         {
             self.reset_interrupt();
+            self.composer.start_shell_edit();
             self.user_shell = UserShell::Editing;
             return Vec::new();
         }
@@ -299,6 +331,12 @@ impl AppState {
         if key.code == KeyCode::Esc {
             if self.overlay.is_completion() {
                 self.close_overlay();
+                return Vec::new();
+            }
+            if self.composer.selection().is_some() {
+                self.composer.deselect();
+                self.suppress_repeat = true;
+                self.reset_interrupt();
                 return Vec::new();
             }
             if let Some(text) = self.fast_prompt(&self.composer.text()) {
@@ -611,6 +649,10 @@ impl AppState {
             return Vec::new();
         }
 
+        if self.edit_draft(key) {
+            return Vec::new();
+        }
+
         // 6. Global control shortcuts.
         if ctrl {
             match key.code {
@@ -656,16 +698,6 @@ impl AppState {
                     } else {
                         self.toggle_latest_tool();
                     }
-                    return Vec::new();
-                }
-                KeyCode::Char('a') => {
-                    self.composer.home();
-                    self.refresh_completion_overlay();
-                    return Vec::new();
-                }
-                KeyCode::Char('e') => {
-                    self.composer.end();
-                    self.refresh_completion_overlay();
                     return Vec::new();
                 }
                 _ => return Vec::new(),
@@ -846,14 +878,14 @@ impl AppState {
             KeyCode::Up => {
                 if self.composer.is_empty() {
                     self.select_prev_tool();
-                } else if self.composer.history_prev() {
+                } else if self.vertical(false, false) || self.composer.history_prev() {
                     self.refresh_completion_overlay();
                 }
             }
             KeyCode::Down => {
                 if self.composer.is_empty() {
                     self.select_next_tool();
-                } else if self.composer.history_next() {
+                } else if self.vertical(true, false) || self.composer.history_next() {
                     self.refresh_completion_overlay();
                 }
             }
@@ -1117,10 +1149,27 @@ impl AppState {
             modal.request.action,
             &modal.request.target,
         );
-        if modal.answered.is_some()
-            || (modifier && !cancel)
-            || ((excerpt || once_only) && key.kind != KeyEventKind::Press)
-        {
+        if modal.answered.is_some() || (modifier && !cancel) {
+            return Vec::new();
+        }
+        let visible = self
+            .permission_view
+            .as_mut()
+            .filter(|v| v.id == modal.request.id);
+        let hidden = hidden || (super::render::file_proposal(&modal.request) && visible.is_none());
+        if let Some(view) = visible {
+            view.offset = match key.code {
+                KeyCode::Up => view.offset.saturating_sub(1),
+                KeyCode::Down => view.offset.saturating_add(1).min(view.max),
+                KeyCode::PageUp => view.offset.saturating_sub(view.page),
+                KeyCode::PageDown => view.offset.saturating_add(view.page).min(view.max),
+                KeyCode::Home => 0,
+                KeyCode::End => view.max,
+                _ => view.offset,
+            };
+        }
+        // A held key can scroll but cannot answer a new queued request.
+        if key.kind != KeyEventKind::Press {
             return Vec::new();
         }
         let decision = match key.code {
@@ -1128,7 +1177,7 @@ impl AppState {
                 Some(opencode_core::permission::PermissionDecision::Allow)
             }
             KeyCode::Char('a' | 'A')
-                if self.user_shell != UserShell::Running && !excerpt && !once_only =>
+                if self.user_shell != UserShell::Running && !hidden && !excerpt && !once_only =>
             {
                 Some(opencode_core::permission::PermissionDecision::AllowAlways)
             }
@@ -1258,7 +1307,12 @@ impl AppState {
                 modal.backspace();
             }
             KeyCode::Char(ch) => {
-                if ctrl || alt {
+                if ctrl
+                    || alt
+                    || key
+                        .modifiers
+                        .intersects(KeyModifiers::SUPER | KeyModifiers::META | KeyModifiers::HYPER)
+                {
                     return Vec::new();
                 }
                 if !modal.insert_char(ch) && !ch.is_control() {
@@ -2268,6 +2322,76 @@ mod tests {
             .transcript
             .iter()
             .any(|entry| matches!(entry, crate::tui::state::TranscriptEntry::Notice { .. })));
+    }
+
+    #[test]
+    fn proposal_scroll_pins_choices_clamps_after_resize_and_cannot_answer_a_hidden_successor() {
+        use crate::tui::render;
+        let mut state = state();
+        let now = Instant::now();
+        let draw = |state: &mut AppState, width, height| {
+            let mut t =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            t.draw(|f| render::draw_interactive(f, state)).unwrap();
+            let cells = t.backend().buffer().content();
+            cells.iter().map(|cell| cell.symbol()).collect::<String>()
+        };
+        let id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        state.session_id = Some(session_id);
+        let request = PermissionRequest {
+            id,
+            session_id,
+            action: PermissionAction::Edit,
+            target: "src/app.rs".into(),
+            description: Some(format!(
+                "Proposed file change · Apply patch\n- original\n{}\n+ final replacement",
+                "+ more lines\n".repeat(40)
+            )),
+        };
+        state.pending_permission = Some(crate::tui::state::PermissionModal {
+            request,
+            answered: None,
+        });
+        state.composer.set_text("keep draft");
+        for key in ['y', 'a'] {
+            assert!(state.handle_key(press(KeyCode::Char(key)), now).is_empty());
+        }
+        let start = draw(&mut state, 64, 16);
+        assert!(start.contains("src/app.rs") && start.contains("Proposed file change"));
+        assert!(
+            start.contains("PgUp/Dn") && start.contains("allow once") && start.contains("deny")
+        );
+        assert!(!start.contains("final replacement"));
+        let mut repeat = press(KeyCode::Char('y'));
+        repeat.kind = KeyEventKind::Repeat;
+        assert!(state.handle_key(repeat, now).is_empty());
+        assert!(state.handle_key(press(KeyCode::PageDown), now).is_empty());
+        let middle = draw(&mut state, 64, 16);
+        assert!(middle.contains("more lines") && !middle.contains("original"));
+        assert!(state.handle_key(press(KeyCode::End), now).is_empty());
+        let end = draw(&mut state, 50, 12);
+        assert!(
+            end.contains("final replacement") && end.contains("allow once") && end.contains("deny"),
+            "{end}"
+        );
+        assert!(state.handle_key(press(KeyCode::Home), now).is_empty());
+        assert!(draw(&mut state, 64, 16).contains("src/app.rs"));
+        assert!(state.handle_key(press(KeyCode::End), now).is_empty());
+        let next = Uuid::new_v4();
+        state.pending_permission.as_mut().unwrap().request.id = next;
+        assert!(state.handle_key(press(KeyCode::Char('a')), now).is_empty());
+        draw(&mut state, 20, 7);
+        assert!(state.handle_key(press(KeyCode::Char('y')), now).is_empty());
+        assert!(draw(&mut state, 64, 16).contains("src/app.rs"));
+        assert_eq!(
+            state.handle_key(press(KeyCode::Char('y')), now),
+            vec![Effect::AnswerPermission {
+                request_id: next,
+                decision: PermissionDecision::Allow
+            }]
+        );
+        assert_eq!(state.composer.text(), "keep draft");
     }
 
     #[test]

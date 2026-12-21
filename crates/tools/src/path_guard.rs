@@ -46,6 +46,26 @@ impl GuardedPath {
         ctx: &ToolContext,
         action: PermissionAction,
     ) -> Result<(), ToolError> {
+        self.permission_with_preview(ctx, action, None).await
+    }
+
+    /// Show only the model's proposed change. Keep the denial check on
+    /// every alias and the normal permission target for the requested path.
+    pub(crate) async fn check_edit(
+        &self,
+        ctx: &ToolContext,
+        preview: String,
+    ) -> Result<(), ToolError> {
+        self.permission_with_preview(ctx, PermissionAction::Edit, Some(preview))
+            .await
+    }
+
+    async fn permission_with_preview(
+        &self,
+        ctx: &ToolContext,
+        action: PermissionAction,
+        preview: Option<String>,
+    ) -> Result<(), ToolError> {
         let filter = DenyFilter::new(ctx, action)?;
         if let Some((action, target)) = filter.denial(&self.logical, &self.canonical) {
             // Report an actual denied request to the CLI's denial recorder.
@@ -53,7 +73,7 @@ impl GuardedPath {
             ctx.check_permission(action, target.clone()).await?;
             return Err(ToolError::PermissionDenied { action, target });
         }
-        ctx.check_permission(action, normalize_path(&self.logical))
+        ctx.check_permission_with_description(action, normalize_path(&self.logical), preview)
             .await
     }
 

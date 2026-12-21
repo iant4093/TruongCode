@@ -1,0 +1,342 @@
+use super::*;
+use crate::{
+    secrets::PendingSecretRequest,
+    tui::{
+        render,
+        state::{Effect, Overlay, UserShell},
+        theme::{ColorMode, Theme},
+    },
+};
+use opencode_core::{PermissionAction, PermissionRequest};
+use opencode_integrations::env_secrets::EnvSecretScope;
+use ratatui::{backend::TestBackend, style::Modifier, Terminal};
+use std::time::Instant;
+use uuid::Uuid;
+
+const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+const ALT: KeyModifiers = KeyModifiers::ALT;
+const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+const SUPER: KeyModifiers = KeyModifiers::SUPER;
+const NONE: KeyModifiers = KeyModifiers::NONE;
+
+fn key(state: &mut AppState, code: KeyCode, mods: KeyModifiers) {
+    assert!(
+        state
+            .handle_key(KeyEvent::new(code, mods), Instant::now())
+            .is_empty(),
+        "{code:?} {mods:?}"
+    );
+}
+
+#[test]
+fn word_line_and_buffer_edits_preserve_the_workspace_undo_shortcut() {
+    use KeyCode::*;
+    let mut state = AppState::new(".");
+    state.composer.set_text("red 文\nblue fox");
+    key(&mut state, Left, CTRL | SHIFT);
+    assert_eq!(state.composer.selection(), Some(11..14));
+    key(&mut state, Char('q'), NONE);
+    key(&mut state, Char('u'), NONE);
+    key(&mut state, Char('x'), NONE);
+    assert_eq!(state.composer.text(), "red 文\nblue qux");
+    key(&mut state, Char('-'), CTRL);
+    assert_eq!(state.composer.selection(), Some(11..14));
+    key(&mut state, Char('.'), CTRL);
+    assert_eq!(state.composer.text(), "red 文\nblue qux");
+    key(&mut state, Char('z'), SUPER);
+    key(&mut state, Char('Z'), SUPER | SHIFT);
+    assert_eq!(state.composer.text(), "red 文\nblue qux");
+    key(&mut state, Char('b'), ALT);
+    key(&mut state, Char('u'), ALT);
+    assert_eq!(state.composer.text(), "red 文\nqux");
+    key(&mut state, Char('f'), ALT | SHIFT);
+    assert_eq!(state.composer.selection(), Some(6..9));
+    key(&mut state, Esc, NONE);
+    assert_eq!(state.composer.selection(), None);
+    key(&mut state, Char('D'), CTRL | SHIFT);
+    assert_eq!(state.composer.text(), "red 文");
+    key(&mut state, Char('A'), CTRL | SHIFT);
+    assert_eq!(state.composer.selection(), Some(0..5));
+    key(&mut state, Left, NONE);
+    key(&mut state, Delete, CTRL);
+    assert_eq!(state.composer.text(), " 文");
+    key(&mut state, Char('E'), CTRL | SHIFT);
+    key(&mut state, Char('w'), CTRL);
+    assert!(state.composer.is_empty());
+    key(&mut state, Char('-'), CTRL);
+    assert_eq!(state.composer.selection(), Some(0..2));
+    key(&mut state, Char('j'), CTRL);
+    key(&mut state, Enter, CTRL);
+    assert_eq!(state.composer.text(), "\n\n");
+    let effects = state.handle_key(KeyEvent::new(Char('u'), CTRL), Instant::now());
+    assert!(matches!(effects.as_slice(), [Effect::Undo]));
+}
+
+#[test]
+fn vertical_movement_uses_rows_before_history_and_shift_never_recalls() {
+    use KeyCode::*;
+    let mut state = AppState::new(".");
+    state.composer.record_prompt("prior");
+    state.composer.set_text("abcdef\nβ");
+    state.composer_width = 4;
+    key(&mut state, Up, NONE);
+    assert_eq!(state.composer.cursor(), 5);
+    key(&mut state, Char('a'), ALT);
+    assert_eq!(state.composer.cursor(), 4);
+    key(&mut state, Char('E'), SHIFT | ALT);
+    assert_eq!(state.composer.selection(), Some(4..6));
+    key(&mut state, Left, NONE);
+    key(&mut state, Up, NONE);
+    assert_eq!(state.composer.cursor(), 0);
+    key(&mut state, Up, SHIFT);
+    assert_eq!(state.composer.text(), "abcdef\nβ");
+    key(&mut state, Up, NONE);
+    assert_eq!(state.composer.text(), "prior");
+    key(&mut state, Down, NONE);
+    assert_eq!(state.composer.text(), "abcdef\nβ");
+    assert_eq!(state.composer.cursor(), 0);
+    key(&mut state, Down, SHIFT);
+    assert_eq!(state.composer.selection(), Some(0..4));
+    key(&mut state, End, SHIFT);
+    assert_eq!(state.composer.selection(), Some(0..8));
+    key(&mut state, Home, SHIFT);
+    assert_eq!(state.composer.selection(), None);
+    key(&mut state, Char('a'), SUPER);
+    state.handle_paste("replaced\r\nλ");
+    assert_eq!(state.composer.text(), "replaced\nλ");
+    key(&mut state, Char('-'), CTRL);
+    assert_eq!(state.composer.selection(), Some(0..8));
+}
+
+#[test]
+fn selection_closes_completion_and_undo_of_replacement_restores_the_selected_range() {
+    use KeyCode::*;
+    let mut state =
+        AppState::new(".").with_workspace_files(vec!["foo.rs".into(), "folder.rs".into()]);
+    state.composer.set_text("read @fo");
+    state.refresh_completion_overlay();
+    assert!(matches!(state.overlay, Overlay::Files { .. }));
+    key(&mut state, Down, NONE);
+    assert_eq!(state.composer.cursor(), 8);
+    key(&mut state, Left, SHIFT);
+    assert!(state.overlay.is_none());
+    assert_eq!(state.composer.selection(), Some(7..8));
+    key(&mut state, Char('a'), NONE);
+    assert_eq!(state.composer.text(), "read @fa");
+    key(&mut state, Char('-'), CTRL);
+    assert_eq!(state.composer.selection(), Some(7..8));
+    assert!(state.overlay.is_none());
+    key(&mut state, Right, NONE);
+    assert!(matches!(state.overlay, Overlay::Files { .. }));
+    key(&mut state, Left, CTRL | SHIFT);
+    assert!(state.overlay.is_none());
+    let before = state.composer.text();
+    state.handle_paste(&"x".repeat(65537));
+    state.handle_paste("\x1b");
+    assert_eq!(state.composer.text(), before);
+    assert_eq!(state.composer.selection(), Some(5..8));
+    state.handle_paste("note");
+    assert_eq!(state.composer.text(), "read note");
+}
+
+#[test]
+fn masked_prompts_and_shell_edits_never_enter_the_draft_journal() {
+    use KeyCode::*;
+    let mut state = AppState::new(".");
+    let session_id = Uuid::new_v4();
+    state.session_id = Some(session_id);
+    state.composer.insert_str("kept");
+    key(&mut state, Home, SHIFT);
+    state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id,
+        action: PermissionAction::Read,
+        target: "read-me".into(),
+        description: None,
+    });
+    key(&mut state, Char('-'), CTRL);
+    key(&mut state, Right, SHIFT);
+    assert_eq!(state.composer.selection(), Some(0..4));
+    state.pending_permission = None;
+    state.present_secret_request(PendingSecretRequest {
+        id: Uuid::new_v4(),
+        session_id,
+        call_id: "key".into(),
+        created_at: 1,
+        name: "PRIVATE_KEY".into(),
+        scope: EnvSecretScope::Project,
+        reason: None,
+    });
+    state.handle_paste("masked_value");
+    key(&mut state, Char('a'), SUPER);
+    key(&mut state, Char('z'), SUPER);
+    assert_eq!(state.pending_secret.as_ref().unwrap().value, "masked_value");
+    key(&mut state, Char('-'), CTRL);
+    key(&mut state, Right, SHIFT);
+    assert_eq!(state.composer.selection(), Some(0..4));
+    state.pending_secret = None;
+    key(&mut state, Char('-'), CTRL);
+    assert!(state.composer.is_empty());
+    key(&mut state, Char('.'), CTRL);
+    assert_eq!(state.composer.text(), "kept");
+    state.composer.clear();
+    key(&mut state, Char('!'), NONE);
+    state.handle_paste("sensitive shell input");
+    key(&mut state, Backspace, NONE);
+    assert!(!state.composer.has_draft_edits());
+    key(&mut state, Esc, NONE);
+    assert_eq!(state.user_shell, UserShell::Off);
+    key(&mut state, Char('-'), CTRL);
+    assert!(state.composer.is_empty());
+    state.handle_paste("/secret PRIVATE_KEY prohibited_value");
+    assert!(state.composer.rejected_setup);
+    key(&mut state, Esc, NONE);
+    key(&mut state, Char('-'), CTRL);
+    key(&mut state, Char('.'), CTRL);
+    assert!(state.composer.is_empty());
+}
+
+#[test]
+fn media_review_keeps_the_selected_draft_and_undo_does_not_replace_staged_files() {
+    use KeyCode::*;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("original.pdf");
+    std::fs::write(&path, b"%PDF-1.7\nlocal\n%%EOF").unwrap();
+    let mut state = AppState::new(root.path());
+    let id = Uuid::new_v4();
+    state.session_id = Some(id);
+    state.pending_files.append(&path).unwrap();
+    let labels = state
+        .file_labels()
+        .map(|(_, name)| name.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(labels, ["original.pdf"]);
+    state.composer.insert_str("kept");
+    key(&mut state, Home, SHIFT);
+    state.open_media(id, false);
+    assert!(matches!(state.overlay, Overlay::Media(_)));
+    key(&mut state, Char('-'), CTRL);
+    key(&mut state, Right, SHIFT);
+    state.close_media();
+    assert_eq!(state.composer.selection(), Some(0..4));
+    key(&mut state, Char('λ'), NONE);
+    key(&mut state, Char('-'), CTRL);
+    assert_eq!(state.composer.selection(), Some(0..4));
+    assert_eq!(state.file_labels().collect::<Vec<_>>().len(), 1);
+    assert_eq!(state.file_labels().next().unwrap().1, "original.pdf");
+}
+
+#[test]
+fn real_frames_keep_the_active_edge_visible_in_fullscreen_mini_and_monochrome() {
+    for compact in [false, true] {
+        for mono in [false, true] {
+            let mut state = AppState::new(".");
+            state.mini_replay = compact.then_some(0);
+            state.colors.choice = Some(if mono {
+                ColorMode::Never
+            } else {
+                ColorMode::Always
+            });
+            state.composer.set_text("a界e\u{301}\n\nbcd\\\n末");
+            key(&mut state, KeyCode::Home, SHIFT);
+            for (width, height) in [(20, 12), (7, 11), (3, 8), (1, 5), (42, 4), (70, 20)] {
+                let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+                term.draw(|frame| render::draw_interactive(frame, &mut state))
+                    .unwrap();
+                let position = term.get_cursor_position().unwrap();
+                let buffer = term.backend().buffer();
+                let cell = buffer.cell(position).unwrap();
+                assert_eq!(cell.symbol(), "a", "{compact} {width}×{height}");
+                if mono {
+                    assert!(cell.modifier.contains(Modifier::BOLD | Modifier::REVERSED));
+                } else {
+                    assert_eq!(cell.bg, Theme::default().selection_bg);
+                }
+                if width >= 20 && height >= 12 {
+                    let blank = buffer.cell((position.x, position.y + 1)).unwrap();
+                    assert_eq!(blank.symbol(), " ");
+                    if mono {
+                        assert!(blank.modifier.contains(Modifier::REVERSED));
+                    } else {
+                        assert_eq!(blank.bg, Theme::default().selection_bg);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn folded_preview_highlights_a_whole_range_and_partial_selection_reveals_the_caret() {
+    let mut state = AppState::new(".");
+    state.composer.insert_str("before ");
+    state.handle_paste("first\nsecond\nthird");
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    key(&mut state, KeyCode::Home, SHIFT);
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut state))
+        .unwrap();
+    let position = terminal.get_cursor_position().unwrap();
+    let buffer = terminal.backend().buffer();
+    for (index, expected) in "before [Pasted 3 lines]".chars().enumerate() {
+        let cell = buffer
+            .cell((position.x + index as u16, position.y))
+            .unwrap();
+        assert_eq!(cell.symbol(), expected.to_string());
+        assert_eq!(cell.bg, Theme::default().selection_bg);
+    }
+    key(&mut state, KeyCode::Right, NONE);
+    key(&mut state, KeyCode::Left, SHIFT);
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut state))
+        .unwrap();
+    let caret = terminal.get_cursor_position().unwrap();
+    let cell = terminal.backend().buffer().cell(caret).unwrap();
+    assert_eq!(cell.symbol(), "d");
+    assert_eq!(cell.bg, Theme::default().selection_bg);
+    assert_eq!(state.composer.text(), "before first\nsecond\nthird");
+}
+
+#[test]
+fn one_column_viewport_keeps_wide_character_selection_visible() {
+    let mut state = AppState::new(".");
+    state.colors.choice = Some(ColorMode::Always);
+    state.composer.set_text("界");
+    key(&mut state, KeyCode::Left, SHIFT);
+    let mut term = Terminal::new(TestBackend::new(1, 6)).unwrap();
+    term.draw(|frame| render::draw_interactive(frame, &mut state))
+        .unwrap();
+    let pos = term.get_cursor_position().unwrap();
+    let cell = term.backend().buffer().cell(pos).unwrap();
+    assert_eq!(cell.symbol(), "…");
+    assert_eq!(cell.bg, Theme::default().selection_bg);
+    assert_eq!(state.composer.text(), "界");
+}
+
+#[test]
+fn help_lists_draft_shortcuts_and_scrolling_it_preserves_the_active_selection() {
+    let mut state = AppState::new(".");
+    state.composer.set_text("selected draft");
+    key(&mut state, KeyCode::Home, SHIFT);
+    state.open_help();
+    let mut term = Terminal::new(TestBackend::new(150, 48)).unwrap();
+    let mut visible = String::new();
+    for _ in 0..12 {
+        term.draw(|frame| render::draw_interactive(frame, &mut state))
+            .unwrap();
+        visible.extend(term.backend().buffer().content.iter().map(|c| c.symbol()));
+        if visible.contains("Editing a draft") && visible.contains("Ctrl+- / Ctrl+.") {
+            break;
+        }
+        key(&mut state, KeyCode::PageDown, NONE);
+    }
+    for expected in [
+        "Editing a draft",
+        "Shift+arrows",
+        "Alt+A / E",
+        "Ctrl+- / Ctrl+.",
+    ] {
+        assert!(visible.contains(expected), "{expected}");
+    }
+    assert_eq!(state.composer.selection(), Some(0..14));
+}

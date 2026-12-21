@@ -262,6 +262,7 @@ impl AppState {
             composer.clear();
         }
         if composer.is_empty()
+            && !composer.has_draft_edits()
             && composer.history().is_empty()
             && files.iter().len() == 0
             && scroll_back == 0

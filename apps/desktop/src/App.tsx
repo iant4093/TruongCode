@@ -598,6 +598,7 @@ import {
   filterHiddenEmptySessions,
   hiddenEmptySessionIds,
   pruneKeepIds,
+  queuedSessionIds,
   withoutRemovedSessions,
 } from './lib/emptySessions';
 import {
@@ -1232,11 +1233,13 @@ function inboxInputForState(
 }
 
 /** T71: everything that keeps an otherwise-empty session visible / unpruned. */
-function emptyKeepStateFor(state: AppState, drafts: DraftMap) {
-  const running = state.board.runningSessionId;
+function emptyKeepStateFor(state: AppState, drafts: DraftMap, queues: QueueStore) {
   return {
     activeSessionId: state.board.activeSessionId,
-    runningSessionIds: running === null ? [] : [running],
+    pendingSessionId: state.pendingSessionId,
+    runningSessionIds: [...runningSessionIdsOf(state.board), ...(state.overview?.running_session_ids ?? [])],
+    openSessionIds: state.preferences.openTabs.map((tab) => tab.sessionId),
+    queuedSessionIds: queuedSessionIds(queues),
     pinnedIds: state.sessionUi.pinned,
     archivedIds: state.sessionUi.archived,
     hiddenIds: state.sessionUi.hidden,
@@ -13556,20 +13559,21 @@ export function App() {
     state.selection, state.draftEffort, state.newThreadBaselineModelId, state.draft, queues.new,
   ]);
 
-  // T71: prune abandoned empty sessions once on ready. Everything the user
-  // holds (pinned/archived/hidden/unread/muted ids, saved drafts, the
-  // active/running session) is passed as keep ids; the host independently
-  // refuses to touch content, children, renamed or active/running rows, and
-  // skips pruning while busy/transitioning.
+  // T71: prune once on ready. Read live ownership after archive sync, since
+  // tabs or queues may have changed while it was pending. A switch to a
+  // different project cancels this startup's cleanup.
   useEffect(() => {
     if (state.phase !== 'ready' || state.setupReconfigure || pruneDoneRef.current) return;
     pruneDoneRef.current = true;
+    const workspace = state.board.workspacePath;
     void (async () => {
       try {
         if (!(await archiveSync.beforePrune())) return;
-        if (ref.current.phase !== 'ready' || ref.current.setupReconfigure) return;
-        const keep = pruneKeepIds(emptyKeepStateFor(ref.current, draftsRef.current));
-        const removed = await pruneEmptySessions(keep);
+        const cur = ref.current;
+        if (cur.phase !== 'ready' || cur.setupReconfigure || cur.workspaceBusy ||
+            cur.board.workspacePath !== workspace) return;
+        const keep = pruneKeepIds(emptyKeepStateFor(cur, draftsRef.current, queuesRef.current));
+        const removed = await pruneEmptySessions(keep, workspace);
         if (removed.length === 0) return;
         update((s) => ({
           ...s,
@@ -13804,12 +13808,6 @@ export function App() {
       }
       return false;
     };
-    // T71/T73: tabs for abandoned empty sessions hidden from the lists are
-    // just as stale as archived ones — drop them silently (the session stays
-    // reachable if it ever gains content again, and navigating re-opens it).
-    const emptyHidden = new Set(
-      hiddenEmptySessionIds(cur.emptySessionIds, emptyKeepStateFor(cur, draftsRef.current)),
-    );
     const prefs = cur.preferences;
     const { tabs: nextTabs, closed } = pruneTabs(
       prefs.openTabs,
@@ -13817,7 +13815,7 @@ export function App() {
       (sessionId) =>
         sessionId !== activeId &&
         !running.has(sessionId) &&
-        (isArchivedTree(sessionId) || emptyHidden.has(sessionId)),
+        isArchivedTree(sessionId),
     );
     if (closed.length === 0) return;
     const activeStillOpen = nextTabs.some((tab) => tab.id === prefs.activeTabId);
@@ -13831,21 +13829,24 @@ export function App() {
     state.board.activeSessionId,
     archivedTabKey,
     tabRunningKey,
-    state.emptySessionIds,
-    state.sessionUi,
-    draftsRevision,
+    state.board.sessions,
     state.overview?.sessions,
   ]);
 
-  // T73/T71: persisted tabs can outlive their sessions (empty sessions pruned
-  // by T71, deleted in another window, or rows from an older install). Once
-  // the global overview is available, silently drop tabs whose session is no
-  // longer known anywhere — never active, running or pinned tabs, and never
-  // while the lists themselves are still loading.
+  // Home is capped, so an open chat in another project can be absent from
+  // both lists. Wait for the global empty-session check before pruning stale
+  // tabs. A live empty row is positive evidence that its tab still exists.
   useEffect(() => {
-    if (state.phase !== 'ready' || state.setupReconfigure || state.overview === null) return;
+    if (state.phase !== 'ready' || state.setupReconfigure || state.overview === null ||
+        !state.closedMetadataReady) return;
     const cur = ref.current;
-    const known = new Set<string>();
+    const known = new Set(cur.emptySessionIds);
+    // Keep the route back to locally held work even when neither listing
+    // contains the owner. The host still verifies it on navigation.
+    for (const id of draftSessionIdsFromDrafts(draftsRef.current)) known.add(id);
+    for (const id of queuedSessionIds(queuesRef.current)) known.add(id);
+    if (cur.pendingSessionId) known.add(cur.pendingSessionId);
+    for (const id of cur.overview?.running_session_ids ?? []) known.add(id);
     for (const session of cur.board.sessions) known.add(session.id);
     for (const session of cur.overview?.sessions ?? []) known.add(session.id);
     if (cur.board.activeSessionId !== null) known.add(cur.board.activeSessionId);
@@ -13867,6 +13868,9 @@ export function App() {
     state.phase,
     state.setupReconfigure,
     state.overview,
+    state.closedMetadataReady,
+    state.emptySessionIds,
+    state.pendingSessionId,
     state.board.sessions,
     state.board.activeSessionId,
     state.sessionUi.pinned,
@@ -13955,7 +13959,7 @@ export function App() {
       onOpen={(id) => void handleSelectSession(id, { fork: relatedChats })} />
   );
   // T71: abandoned-empty-session hiding. Candidate ids come from the host
-  // (`list_empty_sessions`); active/running/pinned/overlay-held/draft-bearing
+  // (`list_empty_sessions`); active, running, open, queued and draft-bearing
   // ids stay visible. `sidebarHiddenIds` merges them into the existing
   // T20/T31 hidden overlay the Sidebar/Inbox already filter on.
   // Draft changes can add or remove a keep exemption. Preserve the previous
@@ -13964,7 +13968,7 @@ export function App() {
   const hiddenEmptyIds = useMemo(
     () => {
       if (!state.emptySessionIds.length) return NO_SESSION_IDS;
-      const hidden = hiddenEmptySessionIds(state.emptySessionIds, emptyKeepStateFor(state, draftsRef.current));
+      const hidden = hiddenEmptySessionIds(state.emptySessionIds, emptyKeepStateFor(state, draftsRef.current, queues));
       if (!hidden.length) return NO_SESSION_IDS;
       const last = previousHidden.current;
       return hidden.length === last.length && hidden.every((id, index) => last[index] === id) ? last : hidden;
@@ -13973,7 +13977,13 @@ export function App() {
       state.emptySessionIds,
       state.board.activeSessionId,
       state.board.runningSessionId,
+      state.board.runningSessionIds,
+      state.board.busy,
+      state.overview?.running_session_ids,
+      state.pendingSessionId,
+      state.preferences.openTabs,
       state.sessionUi,
+      queues,
       draftsRevision,
     ],
   );

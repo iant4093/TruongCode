@@ -17,6 +17,7 @@ pub mod grep;
 pub mod handoff;
 pub mod list;
 pub mod path_guard;
+mod proposal;
 pub mod read;
 mod search;
 pub mod skill;

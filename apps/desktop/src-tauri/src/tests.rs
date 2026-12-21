@@ -26505,7 +26505,7 @@ async fn empty_session_list_and_prune_only_touch_abandoned_rows() {
 
 /// T71: the three new Tauri commands are registered with the documented wire
 /// shape: `begin_new_thread` → WorkspaceSnapshot with `session: null`,
-/// `list_empty_sessions` → `Vec<String>`, `prune_empty_sessions { keepIds }`
+/// `list_empty_sessions` → `Vec<String>`, `prune_empty_sessions { keepIds, expectedWorkspace }`
 /// (camelCase) → removed ids. A first send from the ephemeral draft creates
 /// the real session through `send_prompt`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -26541,16 +26541,33 @@ async fn new_thread_and_empty_session_ipc_commands_are_registered() {
         invoke_ipc(&webview, "list_empty_sessions", json!({})).expect("list_empty_sessions IPC ok");
     assert_eq!(listed, json!([empty_id]));
 
+    // Missing and stale project references must never be interpreted as
+    // permission to prune whatever project is currently open.
+    for args in [
+        json!({ "keepIds": [] }),
+        json!({ "keepIds": [], "expectedWorkspace": "" }),
+        json!({ "keepIds": [], "expectedWorkspace": "/wrong-project" }),
+    ] {
+        assert_eq!(
+            invoke_ipc(&webview, "prune_empty_sessions", args).unwrap(),
+            json!([])
+        );
+    }
     // `keepIds` is camelCase on the wire; a kept id is not pruned.
+    let workspace = &cleared["workspace_path"];
     let kept = invoke_ipc(
         &webview,
         "prune_empty_sessions",
-        json!({ "keepIds": [empty_id] }),
+        json!({ "keepIds": [empty_id], "expectedWorkspace": workspace }),
     )
     .expect("prune_empty_sessions keep IPC ok");
     assert_eq!(kept, json!([]));
-    let removed = invoke_ipc(&webview, "prune_empty_sessions", json!({ "keepIds": [] }))
-        .expect("prune_empty_sessions IPC ok");
+    let removed = invoke_ipc(
+        &webview,
+        "prune_empty_sessions",
+        json!({ "keepIds": [], "expectedWorkspace": workspace }),
+    )
+    .expect("prune_empty_sessions IPC ok");
     assert_eq!(removed, json!([empty_id]));
 
     // First send from the ephemeral draft creates the real session on demand.
@@ -36030,6 +36047,7 @@ async fn context_policy_follows_the_selected_runner_without_creating_one_for_a_d
 mod chat_window;
 mod closed_tabs;
 mod draft_picks;
+mod empty_sessions;
 mod fork_origin;
 mod move_review;
 mod reload;

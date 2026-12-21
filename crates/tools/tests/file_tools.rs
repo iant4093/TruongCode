@@ -39,6 +39,7 @@ use opencode_tools::write::WriteTool;
 
 #[derive(Default)]
 struct RecordingPermissions {
+    previews: Mutex<Vec<Option<String>>>,
     requests: Mutex<Vec<(PermissionAction, String)>>,
     deny_target_containing: Mutex<Option<String>>,
 }
@@ -69,6 +70,7 @@ impl PermissionRequester for RecordingPermissions {
         &self,
         request: PermissionRequest,
     ) -> Result<PermissionDecision, PermissionError> {
+        self.previews.lock().unwrap().push(request.description);
         let denied = self
             .deny_target_containing
             .lock()
@@ -4774,4 +4776,96 @@ async fn formatter_pipe_filter_round_trips_more_than_one_pipe_buffer() {
         .await
         .unwrap();
     assert_eq!(h.read_fixture("large.txt"), input.to_ascii_uppercase());
+}
+
+#[tokio::test]
+async fn consent_previews_use_only_submitted_bytes_and_leave_denied_files_untouched() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("protected.txt", "HIDDEN_DISK_TEXT\n");
+    h.permissions.deny_target_containing("protected.txt");
+    let write = WriteTool::new()
+        .execute(
+            json!({"path":"protected.txt","content":"header\nnew material\n"}),
+            &h.ctx,
+        )
+        .await;
+    let edit=EditTool::new().execute(json!({"path":"protected.txt","oldString":"remove","newString":"replacement\n","replaceAll":true}),&h.ctx).await;
+    let delete = ApplyPatchTool::new()
+        .execute(
+            json!({"patch":"*** Begin Patch\n*** Delete File: protected.txt\n*** End Patch"}),
+            &h.ctx,
+        )
+        .await;
+    for result in [write, edit, delete] {
+        assert!(matches!(
+            result,
+            Err(ToolError::PermissionDenied {
+                action: PermissionAction::Edit,
+                ..
+            })
+        ));
+    }
+    let previews = h.permissions.previews.lock().unwrap();
+    let text = |i: usize| previews[i].as_deref().unwrap();
+    assert!(text(0).contains("Write entire file"));
+    assert!(text(0).ends_with("+ header\n+ new material"));
+    assert!(text(1).contains("Replace every match"));
+    assert!(text(1).contains("- remove"));
+    assert!(text(1).ends_with("+ replacement"));
+    assert!(text(2).ends_with("Delete protected.txt"));
+    assert!(previews
+        .iter()
+        .flatten()
+        .all(|s| !s.contains("HIDDEN_DISK_TEXT")));
+    assert!(h.snapshots.calls().is_empty());
+    assert_eq!(h.read_fixture("protected.txt"), "HIDDEN_DISK_TEXT\n");
+}
+
+#[tokio::test]
+async fn per_path_previews_include_both_sides_of_a_move_and_never_mix_unrelated_files() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("old.txt", "before\n");
+    h.permissions.deny_target_containing("blocked.txt");
+    let patch="*** Begin Patch\n*** Update File: old.txt\n*** Move to: new.txt\n@@\n-before\n+after\n*** Add File: blocked.txt\n+separate\n*** End Patch";
+    let error = ApplyPatchTool::new()
+        .execute(json!({"patchText":patch}), &h.ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ToolError::PermissionDenied { .. }));
+    let previews = h.permissions.previews.lock().unwrap();
+    assert_eq!(previews.len(), 3);
+    for item in &previews[..2] {
+        let detail = item.as_deref().unwrap();
+        assert!(detail.contains("Move from old.txt\nMove to new.txt"));
+        assert!(detail.contains("- before\n+ after"));
+        assert!(!detail.contains("separate"));
+    }
+    let last = previews[2].as_deref().unwrap();
+    assert!(last.contains("Create blocked.txt"));
+    assert!(last.contains("+ separate"));
+    assert!(!last.contains("before"));
+    assert!(h.snapshots.calls().is_empty());
+    assert!(!h.exists("new.txt") && !h.exists("blocked.txt"));
+    assert_eq!(h.read_fixture("old.txt"), "before\n");
+}
+
+#[tokio::test]
+async fn unified_proposal_shows_all_hunks_for_the_same_file_before_validation() {
+    let h = Harness::new(AgentMode::Build);
+    h.permissions.deny_target_containing("large.txt");
+    let patch="--- a/large.txt\n+++ b/large.txt\n@@ -1 +1 @@\n-one\n+first\n@@ -99 +99 @@\n-last\n+final\n";
+    let error = ApplyPatchTool::new()
+        .execute(json!({"patch":patch}), &h.ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ToolError::PermissionDenied { .. }));
+    let previews = h.permissions.previews.lock().unwrap();
+    assert_eq!(previews.len(), 1);
+    let detail = previews[0].as_deref().unwrap();
+    assert!(detail.contains("@@ line 1,"));
+    assert!(detail.contains("- one\n+ first"));
+    assert!(detail.contains("@@ line 99,"));
+    assert!(detail.contains("- last\n+ final"));
+    assert!(!h.exists("large.txt"));
+    assert!(h.snapshots.calls().is_empty());
 }

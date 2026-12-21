@@ -70,6 +70,39 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     return { onDecide, onAcceptAllInChat };
   }
 
+  it('focuses a literal, scrollable file proposal, keeps the target visible and requires an explicit choice', () => {
+    const target = 'src/view.tsx';
+    const request: PermissionRequest = { ...REQUEST, target, description:
+      'Proposed file change · Apply patch · Preview truncated\n@@ line 3\n- old\n+ <img src=x onerror=alert(1)>\n  tail' };
+    const { onDecide } = render({ request });
+    const body = container.querySelector<HTMLElement>('.permission-file-body')!;
+    expect(document.activeElement).toBe(body);
+    expect(body.getAttribute('aria-labelledby')).toBe('permission-preview');
+    expect(container.querySelector('#permission-preview')?.textContent).toContain('Preview truncated');
+    expect(container.querySelector('.permission-target')?.textContent).toBe(target);
+    expect(body.querySelector('.diff-line-remove')?.textContent).toBe('- old');
+    expect(body.querySelector('.diff-line-add')?.textContent).toBe('+ <img src=x onerror=alert(1)>');
+    expect(body.querySelector('img')).toBeNull();
+    for (const key of ['Enter', 'End', 'PageDown', 'ArrowDown']) {
+      act(() => { body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })); });
+    }
+    expect(onDecide).not.toHaveBeenCalled();
+    act(() => { body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true })); });
+    const last = Array.from(container.querySelectorAll('button')).at(-1);
+    expect(document.activeElement).toBe(last);
+    act(() => { last?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true })); });
+    expect(document.activeElement).toBe(body);
+    act(() => { body.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', bubbles: true, repeat: true })); });
+    expect(onDecide).not.toHaveBeenCalled();
+    act(() => { body.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true })); });
+    expect(onDecide).toHaveBeenCalledWith('deny');
+  });
+
+  it('shows an empty full-file proposal without guessing at existing disk contents', () => {
+    render({ request: { ...REQUEST, description: 'Proposed file change · Write entire file (0 bytes)' } });
+    expect(container.querySelector('.permission-file-body')?.textContent).toBe('Empty file');
+  });
+
   function decisionButtons(): HTMLButtonElement[] {
     return Array.from(container.querySelectorAll<HTMLButtonElement>('button[data-decision]'));
   }

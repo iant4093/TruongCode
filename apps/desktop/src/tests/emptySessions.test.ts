@@ -9,6 +9,7 @@ import {
   hiddenEmptySessionIds,
   isEmptySessionTitle,
   pruneKeepIds,
+  queuedSessionIds,
   withoutRemovedSessions,
 } from '../lib/emptySessions';
 
@@ -80,6 +81,27 @@ describe('draft + prune keep ids', () => {
         bogus: 'x',
       }),
     ).toEqual(['s1', 's3']);
+  });
+
+  it('protects pending navigation, duplicate open views and nonempty queues by ID alone', () => {
+    const opaque = { get text(): never { throw new Error('prompt text was inspected'); } };
+    const queueIds = queuedSessionIds({
+      'session: waiting ': [opaque],
+      'session:': [opaque],
+      'session:empty': [],
+      'session:invalid': null as unknown as [],
+      new: [opaque],
+      unrelated: [opaque],
+    });
+    expect(queueIds).toEqual(['waiting']);
+    const keep = {
+      pendingSessionId: 'switch',
+      runningSessionIds: ['one', 'two'],
+      openSessionIds: ['copy', ' copy ', 'two'],
+      queuedSessionIds: queueIds,
+    };
+    expect(pruneKeepIds(keep)).toEqual(['switch', 'one', 'two', 'copy', 'waiting']);
+    expect(hiddenEmptySessionIds(['waiting', 'copy', 'switch', 'one', 'two', 'empty'], keep)).toEqual(['empty']);
   });
 
   it('prune keep ids include every user-held overlay and draft session', () => {

@@ -118,6 +118,25 @@ impl SqliteRepository {
     /// Empty, unarchived root sessions eligible for the desktop's startup
     /// cleanup. Avoid reading message content or decoding any media.
     pub fn empty_session_candidates(&self) -> Result<Vec<(Uuid, String)>, StorageError> {
+        self.empty_candidates(None)
+    }
+
+    /// Startup cleanup can only act on the project that launched it. Other
+    /// projects may still be visible in Home, but have different owners.
+    pub fn workspace_empty_session_candidates(
+        &self,
+        workspace: &str,
+    ) -> Result<Vec<(Uuid, String)>, StorageError> {
+        if workspace.trim().is_empty() {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        self.empty_candidates(Some(workspace))
+    }
+
+    fn empty_candidates(
+        &self,
+        workspace: Option<&str>,
+    ) -> Result<Vec<(Uuid, String)>, StorageError> {
         let db = self.lock()?;
         let filter = unarchived_filter(&db)?;
         // A deliberate branch before the first prompt may have no messages.
@@ -129,13 +148,13 @@ impl SqliteRepository {
         };
         let mut query = db.prepare(&format!(
             "SELECT s.id, s.title FROM sessions s
-             WHERE s.parent_id IS NULL
+             WHERE s.parent_id IS NULL AND (?1 IS NULL OR s.workspace_path=?1)
                AND NOT EXISTS(SELECT 1 FROM sessions WHERE parent_id=s.id)
                AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=s.id)
                {filter} {forks}
              ORDER BY s.updated_at DESC, s.rowid DESC"
         ))?;
-        let mut rows = query.query([])?;
+        let mut rows = query.query([workspace])?;
         let mut candidates = Vec::new();
         while let Some(row) = rows.next()? {
             let title: String = row.get(1)?;
@@ -151,6 +170,29 @@ impl SqliteRepository {
     /// candidate inspected by the host. Another client may have archived,
     /// renamed or started filling it since the candidate list was built.
     pub fn prune_empty_session(&self, id: Uuid, title: &str) -> Result<bool, StorageError> {
+        self.prune_empty(id, title, None)
+    }
+
+    /// Recheck the exact workspace inside the deletion so a concurrent move
+    /// cannot turn a local cleanup into a write in a different project.
+    pub fn prune_workspace_empty_session(
+        &self,
+        workspace: &str,
+        id: Uuid,
+        title: &str,
+    ) -> Result<bool, StorageError> {
+        if workspace.trim().is_empty() {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        self.prune_empty(id, title, Some(workspace))
+    }
+
+    fn prune_empty(
+        &self,
+        id: Uuid,
+        title: &str,
+        workspace: Option<&str>,
+    ) -> Result<bool, StorageError> {
         if !is_default_title(title) {
             return Ok(false);
         }
@@ -158,11 +200,12 @@ impl SqliteRepository {
         let deleted = db.execute(
             "DELETE FROM sessions
              WHERE id=?1 AND parent_id IS NULL AND title=?2
+               AND (?3 IS NULL OR workspace_path=?3)
                AND NOT EXISTS(SELECT 1 FROM sessions WHERE parent_id=?1)
                AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1)
                AND NOT EXISTS(SELECT 1 FROM session_fork_origins WHERE session_id=?1 OR source_session_id=?1)
                AND NOT EXISTS(SELECT 1 FROM session_archives WHERE session_id=?1 AND archived=1)",
-            params![id.to_string(), title],
+            params![id.to_string(), title, workspace],
         )?;
         Ok(deleted == 1)
     }
@@ -285,6 +328,62 @@ mod tests {
         );
         assert!(db.prune_empty_session(archived, "  UnTiTled ").unwrap());
         assert!(db.session_archives().unwrap().is_empty());
+    }
+
+    #[test]
+    fn workspace_cleanup_rechecks_ownership_and_child_creation_after_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let db = SqliteRepository::open(&path).unwrap();
+        let other = SqliteRepository::open(&path).unwrap();
+        let spec = NewSession::new("/work", "test");
+        let create = || db.create_session(&spec).unwrap();
+        let (moved, parent, abandoned) = (create(), create(), create());
+        let foreign = db
+            .create_session(&NewSession::new("/work/sub", "test"))
+            .unwrap();
+        let list = db.workspace_empty_session_candidates("/work").unwrap();
+        assert_eq!(list.len(), 3);
+        assert!(!list.iter().any(|(id, _)| *id == foreign.id));
+        assert_eq!(db.empty_session_candidates().unwrap().len(), 4);
+        assert!(matches!(
+            db.workspace_empty_session_candidates(" "),
+            Err(StorageError::InvalidWorkspacePath)
+        ));
+        assert!(matches!(
+            db.prune_workspace_empty_session("", abandoned.id, &abandoned.title),
+            Err(StorageError::InvalidWorkspacePath)
+        ));
+
+        other
+            .move_session_to_workspace(moved.id, "/work/sub")
+            .unwrap();
+        let child = other
+            .create_session(&spec.with_parent_id(parent.id))
+            .unwrap();
+        for (id, title) in list {
+            assert_eq!(
+                db.prune_workspace_empty_session("/work", id, &title)
+                    .unwrap(),
+                id == abandoned.id
+            );
+        }
+        assert!(!db
+            .prune_workspace_empty_session("/work", foreign.id, &foreign.title)
+            .unwrap());
+        assert!(db
+            .workspace_empty_session_candidates("/work")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.workspace_empty_session_candidates("/work/sub")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(db.get_session(parent.id).unwrap(), Some(parent));
+        assert_eq!(db.get_session(child.id).unwrap(), Some(child));
+        assert_eq!(db.list_sessions().unwrap().len(), 4);
     }
 
     #[test]

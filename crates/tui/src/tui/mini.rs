@@ -74,8 +74,18 @@ impl Surface {
         // composer and its caret on screen until the user submits, cancels
         // or explicitly returns to the footer. Pass all editing keys through.
         if matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
-            || (key.modifiers == KeyModifiers::CONTROL
-                && matches!(key.code, KeyCode::Char('w' | 'W')))
+            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(
+                    key.code,
+                    KeyCode::Char('w' | 'W' | 'd' | 'D' | '-' | '_' | '.')
+                ))
+            || (key.modifiers.contains(KeyModifiers::SUPER)
+                && matches!(key.code, KeyCode::Char('z' | 'Z')))
+            || (key.modifiers == KeyModifiers::ALT
+                && matches!(
+                    key.code,
+                    KeyCode::Char('d' | 'D' | 'k' | 'K' | 'u' | 'U' | '-' | '_' | '.')
+                ))
         {
             self.editing |= !state.composer.is_empty();
         } else if matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::F(9))

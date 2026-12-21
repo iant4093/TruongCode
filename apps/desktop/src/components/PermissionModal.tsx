@@ -58,6 +58,9 @@ export function PermissionModal({
 }) {
   const handoff = isChatHandoff(request);
   const mcp = request.action === 'mcp';
+  const proposal = request.action === 'edit' && request.description?.startsWith('Proposed file change · ')
+    ? request.description.split('\n') : null;
+  const reviewFile = proposal !== null;
   const review = sessionReview(request);
   const approvalDisabled = !!approvalBlocked || !!review?.missingPreview;
   const onceOnly = explicitOnceOnly || requiresOneTimeConsent(request);
@@ -68,13 +71,14 @@ export function PermissionModal({
   const [error, setError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const allowRef = useRef<HTMLButtonElement>(null);
+  const proposalRef = useRef<HTMLPreElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
   const destroyed = useRef(false);
 
-  function focusableButtons(): HTMLButtonElement[] {
+  function focusableItems(): HTMLElement[] {
     const panel = panelRef.current;
     if (!panel) return [];
-    return Array.from(panel.querySelectorAll<HTMLButtonElement>('button:not([disabled])'));
+    return Array.from(panel.querySelectorAll<HTMLElement>('pre[tabindex="0"], button:not([disabled])'));
   }
 
   async function decide(decision: PermissionDecision) {
@@ -134,7 +138,7 @@ export function PermissionModal({
     destroyed.current = false;
     previousFocus.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    (handoff ? panelRef : allowRef).current?.focus();
+    (reviewFile ? proposalRef : handoff ? panelRef : allowRef).current?.focus();
     return () => {
       destroyed.current = true;
       const previous = previousFocus.current;
@@ -142,7 +146,7 @@ export function PermissionModal({
         previous.focus();
       }
     };
-  }, [handoff]);
+  }, [reviewFile, handoff]);
 
   // Keyboard shortcuts + tab trap. Re-armed when the pending state changes so
   // Enter/choices cannot race an in-flight decision.
@@ -150,14 +154,14 @@ export function PermissionModal({
     const handleWindowKeydown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Tab') {
-        const buttons = focusableButtons();
+        const buttons = focusableItems();
         if (buttons.length === 0) {
           event.preventDefault();
           panelRef.current?.focus();
           return;
         }
-        const first = buttons[0] as HTMLButtonElement;
-        const last = buttons[buttons.length - 1] as HTMLButtonElement;
+        const first = buttons[0];
+        const last = buttons[buttons.length - 1];
         const active = document.activeElement;
         const inside =
           panelRef.current !== null && active instanceof Node && panelRef.current.contains(active);
@@ -205,26 +209,26 @@ export function PermissionModal({
   // Keep focus inside the dialog while every button is disabled awaiting the
   // runtime. Failed handoffs need another explicit decision.
   useEffect(() => {
-    if (awaiting && focusableButtons().length === 0) {
+    if (awaiting && focusableItems().length === 0) {
       panelRef.current?.focus();
     }
   }, [awaiting]);
 
   useEffect(() => {
     if (error !== null) {
-      (handoff ? panelRef : allowRef).current?.focus();
+      (reviewFile ? proposalRef : handoff ? panelRef : allowRef).current?.focus();
     }
-  }, [error, handoff]);
+  }, [error, reviewFile, handoff]);
 
   return (
     <div className="modal-backdrop">
       <div
         ref={panelRef}
-        className="panel confirm-dialog permission-dialog"
+        className={reviewFile ? "panel confirm-dialog permission-dialog permission-file" : "panel confirm-dialog permission-dialog"}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="permission-title"
-        aria-describedby={(handoff || mcp) && request.description?.trim() ? 'permission-desc permission-preview' : 'permission-desc'}
+        aria-describedby={(handoff || mcp || reviewFile) && request.description?.trim() ? 'permission-desc permission-preview' : 'permission-desc'}
         tabIndex={-1}
       >
         <div className="permission-head">
@@ -232,9 +236,9 @@ export function PermissionModal({
             <ShieldAlert size={18} />
           </span>
           <div>
-            <h3 id="permission-title">{review?.title ?? (mcp ? 'Allow this MCP action?' : 'Permission required')}</h3>
+            <h3 id="permission-title">{review?.title ?? (reviewFile ? 'Review file change' : mcp ? 'Allow this MCP action?' : 'Permission required')}</h3>
             <p id="permission-desc">
-              {approvalBlocked ?? review?.description ?? (mcp ? 'MCP tools can read data or make changes using the server’s permissions.' :
+              {approvalBlocked ?? review?.description ?? (reviewFile ? 'The proposal shows submitted text before matching and formatting.' : mcp ? 'MCP tools can read data or make changes using the server’s permissions.' :
                 handoff ? 'Review the destination and action before allowing this handoff.' :
                 'Paused before the action below. Choose how to continue.')}
             </p>
@@ -252,7 +256,28 @@ export function PermissionModal({
             <span className="permission-label">Target</span>
             <code className="permission-target mono">{request.target}</code>
           </div>
-          {request.description && (
+          {proposal && (
+            <div className="permission-file-preview">
+              <div className="permission-file-summary" id="permission-preview">{proposal[0]}</div>
+              <pre aria-labelledby="permission-preview" ref={proposalRef} tabIndex={0}
+                className="permission-file-body diff-view" dir="ltr" role="region"
+                onKeyDown={(event) => {
+                  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.nativeEvent.isComposing) return;
+                  if (event.key === 'Home' || event.key === 'End') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    event.currentTarget.scrollTop = event.key === 'Home' ? 0 : event.currentTarget.scrollHeight;
+                  }
+                }}>
+                {proposal.length === 1 ? 'Empty file' : proposal.slice(1).map((line, index) => (
+                  <span key={index} className={line.startsWith('+ ') ? 'diff-line-add'
+                    : line.startsWith('- ') ? 'diff-line-remove'
+                    : line.startsWith('@@') ? 'permission-hunk' : undefined}>{line}</span>
+                ))}
+              </pre>
+            </div>
+          )}
+          {!proposal && request.description && (
             <div className="permission-row">
               <span className="permission-label">Details</span>
               <span className="permission-desc" id="permission-preview">{request.description}</span>
@@ -284,7 +309,10 @@ export function PermissionModal({
                     }`}
                     data-decision="accept-all"
                     disabled={submitting || awaiting}
-                    onClick={() => void decideAcceptAllInChat()}
+                    onClick={(event) => {
+                      if (reviewFile && event.detail > 1) return;
+                      void decideAcceptAllInChat();
+                    }}
                   >
                     <kbd className="keycap choice-key">{ACCEPT_ALL_IN_CHAT_HINT}</kbd>
                     <span className="choice-body">
@@ -309,7 +337,7 @@ export function PermissionModal({
                   data-decision={choice.decision}
                   disabled={submitting || awaiting || (approvalDisabled && choice.decision === 'allow')}
                   onClick={(event) => {
-                    if (handoff && event.detail > 1) return;
+                    if ((handoff || reviewFile) && event.detail > 1) return;
                     void decide(choice.decision);
                   }}
                 >

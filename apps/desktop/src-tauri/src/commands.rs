@@ -1180,14 +1180,21 @@ pub async fn list_empty_sessions(state: State<'_, Arc<AppRuntime>>) -> Result<Ve
     state.inner().list_empty_sessions().await
 }
 
-/// T71: delete abandoned empty sessions not in `keepIds` (pinned/archived/
-/// hidden/unread/muted/saved-draft ids); returns the ids actually removed.
+/// Delete abandoned chats only in the project that supplied the keep list.
+/// Older clients omit the origin and safely skip this optional cleanup.
 #[tauri::command]
 pub async fn prune_empty_sessions(
     state: State<'_, Arc<AppRuntime>>,
     keep_ids: Vec<String>,
+    expected_workspace: Option<String>,
 ) -> Result<Vec<String>, String> {
-    state.inner().prune_empty_sessions(&keep_ids).await
+    let Some(workspace) = expected_workspace.filter(|key| !key.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    state
+        .inner()
+        .prune_empty_sessions_checked(&keep_ids, Some(&workspace))
+        .await
 }
 
 /// Make an existing workspace session active and return its stored transcript.

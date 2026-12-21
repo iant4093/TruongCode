@@ -11,6 +11,30 @@ pub(super) struct Chunk {
     eof: bool,
 }
 
+impl Chunk {
+    pub(super) fn preview(&self, body: &mut crate::proposal::Preview) -> bool {
+        for anchor in &self.anchors {
+            if !body.row("@@ ", anchor) {
+                return false;
+            }
+        }
+        if self.anchors.is_empty() && !body.row("@@", "") {
+            return false;
+        }
+        for (marker, line) in &self.lines {
+            let prefix = match marker {
+                '+' => "+ ",
+                '-' => "- ",
+                _ => "  ",
+            };
+            if !body.row(prefix, line) {
+                return false;
+            }
+        }
+        !self.eof || body.row("  ", "[end of file]")
+    }
+}
+
 fn filename(name: &str) -> Result<String, ToolError> {
     let name = name.trim();
     if name.is_empty() || name.contains(char::is_control) {

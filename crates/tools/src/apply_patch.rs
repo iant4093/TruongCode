@@ -104,6 +104,54 @@ impl FilePatch {
         std::iter::once(self.path.as_str()).chain(self.move_to.as_deref())
     }
 
+    fn preview(&self, body: &mut crate::proposal::Preview) {
+        let prefix = match self.action {
+            FileAction::Create => "Create ",
+            FileAction::Delete => "Delete ",
+            FileAction::Modify if self.move_to.is_some() => "Move from ",
+            FileAction::Modify => "Update ",
+        };
+        if !body.row(prefix, &self.path) {
+            return;
+        }
+        if let Some(to) = &self.move_to {
+            if !body.row("Move to ", to) {
+                return;
+            }
+        }
+        match &self.body {
+            Body::Context(chunks) => {
+                for chunk in chunks {
+                    if !chunk.preview(body) {
+                        return;
+                    }
+                }
+            }
+            Body::Unified(hunks) => {
+                for hunk in hunks {
+                    if !body.row(
+                        "@@ ",
+                        &format!("line {}, {} original lines", hunk.old_start, hunk.old_count),
+                    ) {
+                        return;
+                    }
+                    for line in &hunk.lines {
+                        let prefix = match line.kind {
+                            HunkLineKind::Context => "  ",
+                            HunkLineKind::Remove => "- ",
+                            HunkLineKind::Add => "+ ",
+                        };
+                        if !body.row(prefix, &line.text)
+                            || (!line.has_newline && !body.row("  ", "[no final newline]"))
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn apply(&self, display: &str, original: &str) -> Result<String, ToolError> {
         match &self.body {
             Body::Unified(hunks) => apply_hunks(display, original, hunks),
@@ -230,12 +278,27 @@ impl Tool for ApplyPatchTool {
 
         // Permission is requested for every touched path before any file is
         // read or mutated; one denial aborts the whole patch.
+        // Group all operations on the same resolved spelling. Show a move
+        // on both ends, without including proposals for unrelated files.
+        let mut proposals = HashMap::<&PathBuf, Vec<&FilePatch>>::new();
+        for file in &files {
+            for input in file.paths() {
+                proposals
+                    .entry(&targets[input].logical)
+                    .or_default()
+                    .push(file);
+            }
+        }
         for (logical, canonical) in paths.iter().zip(&io_paths) {
+            let mut body = crate::proposal::Preview::new();
+            for file in &proposals[logical] {
+                file.preview(&mut body);
+            }
             GuardedPath {
                 logical: logical.clone(),
                 canonical: canonical.clone(),
             }
-            .check_permission(ctx, PermissionAction::Edit)
+            .check_edit(ctx, body.finish("Apply patch"))
             .await?;
         }
 

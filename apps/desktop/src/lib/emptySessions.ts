@@ -10,11 +10,10 @@
 //   * zero persisted messages.
 //
 // The frontend hides those candidates from the sidebar / Home / Search /
-// palette / @mentions unless the session is active, running, pinned, has a
-// local draft, or is otherwise explicitly held by the user (archived, hidden,
-// unread, muted). On ready the host prunes candidates that are not in the keep
-// list (`prune_empty_sessions`); the backend additionally refuses to delete
-// the active/running session or anything with content.
+// palette / @mentions unless the session is open, starting, running, pinned,
+// has a draft or queue, or is otherwise held (archived, hidden, unread, muted).
+// On ready the host prunes only in the displayed project. It independently
+// protects active/running sessions, child trees and anything with content.
 //
 // Pure module: no React/DOM/Tauri.
 
@@ -31,6 +30,12 @@ export function isEmptySessionTitle(title: string): boolean {
 export interface EmptySessionKeepState {
   /** The displayed session always stays visible while it is open. */
   activeSessionId?: string | null;
+  /** The destination of an in-flight navigation. */
+  pendingSessionId?: string | null;
+  /** Persisted open tabs, including duplicate views and inactive projects. */
+  openSessionIds?: readonly string[];
+  /** Sessions with unsent follow-ups. */
+  queuedSessionIds?: readonly string[];
   /** Running turn session ids (T70 may report several). */
   runningSessionIds?: readonly string[];
   /** Pinned/archived/hidden/unread/muted overlay ids (user intent). */
@@ -49,8 +54,11 @@ export function emptySessionKeepIds(state: EmptySessionKeepState): string[] {
   const add = (id: string | null | undefined) => {
     if (typeof id === 'string' && id.trim().length > 0) keep.add(id.trim());
   };
-  add(state.activeSessionId ?? null);
+  add(state.activeSessionId);
+  add(state.pendingSessionId);
   for (const id of state.runningSessionIds ?? []) add(id);
+  for (const id of state.openSessionIds ?? []) add(id);
+  for (const id of state.queuedSessionIds ?? []) add(id);
   for (const id of state.pinnedIds ?? []) add(id);
   for (const id of state.archivedIds ?? []) add(id);
   for (const id of state.hiddenIds ?? []) add(id);
@@ -99,9 +107,20 @@ export function draftSessionIdsFromDrafts(drafts: Readonly<Record<string, string
   return ids;
 }
 
+/** Only existing sessions can own a saved queue. Never read prompt bodies. */
+export function queuedSessionIds(queues: Readonly<Record<string, readonly unknown[]>>): string[] {
+  const ids: string[] = [];
+  for (const [key, items] of Object.entries(queues)) {
+    if (!key.startsWith('session:') || !Array.isArray(items) || !items.length) continue;
+    const id = key.slice('session:'.length).trim();
+    if (id) ids.push(id);
+  }
+  return ids;
+}
+
 /**
  * Keep list passed to `prune_empty_sessions`: every session the UI treats as
- * user-held (overlay ids, drafts, active/running). The backend independently
+ * user-held (overlays, drafts, queues, tabs, active/running). The backend independently
  * protects active/running and never deletes a session with messages/children.
  */
 export function pruneKeepIds(state: EmptySessionKeepState): string[] {
