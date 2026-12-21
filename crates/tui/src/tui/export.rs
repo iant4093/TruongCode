@@ -80,7 +80,7 @@ struct Transcript {
     entries: Vec<Entry>,
 }
 
-fn text_part(entry: &TranscriptEntry) -> Option<(&'static str, &str)> {
+pub(super) fn text_part(entry: &TranscriptEntry) -> Option<(&'static str, &str)> {
     match entry {
         TranscriptEntry::User { text } => {
             // The terminal presents sent files as generated prompt rows.

@@ -141,11 +141,11 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
         "User messages {} · Assistant messages {} · Steps {} · Tool calls {}",
         stats.user_messages, stats.assistant_messages, stats.usage.steps, stats.tool_calls
     )?;
-    if stats.usage.titles > 0 || stats.usage.compactions > 0 {
+    if stats.usage.titles > 0 || stats.usage.compactions > 0 || stats.usage.asides > 0 {
         writeln!(
             out,
-            "Additional requests in total · Titles {} · Compactions {}",
-            stats.usage.titles, stats.usage.compactions
+            "Additional requests in total · Titles {} · Compactions {} · Side questions {}",
+            stats.usage.titles, stats.usage.compactions, stats.usage.asides
         )?;
     }
     writeln!(
@@ -167,11 +167,11 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
         for model in stats.models.iter().take(limit) {
             let usage = &model.usage;
             write!(out, "  {} · {} steps", model.model_id, usage.steps)?;
-            if usage.titles > 0 || usage.compactions > 0 {
+            if usage.titles > 0 || usage.compactions > 0 || usage.asides > 0 {
                 write!(
                     out,
-                    " · Titles {} · Compactions {}",
-                    usage.titles, usage.compactions
+                    " · Titles {} · Compactions {} · Side questions {}",
+                    usage.titles, usage.compactions, usage.asides
                 )?;
             }
             if args.models || args.full {
@@ -220,6 +220,7 @@ mod tests {
         let usage = || Usage {
             steps: 1,
             compactions: 2,
+            asides: 4,
             titles: 3,
             cost_usd: 0.8,
             ..Usage::default()
@@ -247,6 +248,9 @@ mod tests {
         let value = serde_json::to_value(report).unwrap();
         assert_eq!(value["usage"]["titles"], 3);
         assert_eq!(value["models"][0]["compactions"], 2);
+        assert_eq!(value["usage"]["asides"], 4);
+        assert_eq!(value["models"][0]["asides"], 4);
+        assert_eq!(text.matches("Side questions 4").count(), 2);
     }
 
     #[test]

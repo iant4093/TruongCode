@@ -146,8 +146,31 @@ async fn workspace_stats_ipc_is_scoped_redacted_and_includes_auxiliary_costs_onc
     assert_eq!(all["activity"], report["activity"]);
     assert!(read(1, "today").is_err());
     assert!(read(2, "all").is_err());
+    repo.record_auxiliary_usage(&AuxiliaryUsage {
+        id: Uuid::new_v4(),
+        session_id: parent.id,
+        model_id: "private-side-question-model".into(),
+        created_at: now,
+        kind: AuxiliaryKind::Aside,
+        cost_usd: 0.06,
+        usage: TokenUsage {
+            input_tokens: 4,
+            output_tokens: 2,
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let newer = read(3, "seven_days").unwrap();
+    assert_eq!(newer["tokens"], 175);
+    assert_eq!(newer["usage"]["asides"], 1);
+    assert_eq!(newer["usage"]["steps"], 2);
+    assert_eq!(newer["models"][1]["name"], "Other models");
+    assert_eq!(newer["models"][1]["usage"]["asides"], 1);
+    assert_eq!(newer["activity"], report["activity"]);
+    assert!(!newer.to_string().contains("private"));
     invoke_ipc(&view, "close_workspace_stats", json!({"id":id})).unwrap();
     assert!(read(3, "year").is_err());
+    assert!(read(4, "year").is_err());
     // A concurrent window moved the chat, leaving our in-memory owner stale.
     let stale = open(target(&owner)).unwrap();
     repo.move_session_to_workspace(parent.id, "/other-workspace")

@@ -268,6 +268,7 @@ impl Model {
         other.steps = other.steps.saturating_add(usage.steps);
         other.titles = other.titles.saturating_add(usage.titles);
         other.compactions = other.compactions.saturating_add(usage.compactions);
+        other.asides = other.asides.saturating_add(usage.asides);
         other.input_tokens = other.input_tokens.saturating_add(usage.input_tokens);
         other.output_tokens = other.output_tokens.saturating_add(usage.output_tokens);
         other.cache_read_tokens = other
@@ -365,7 +366,11 @@ impl Labels {
                 other.add(count, &usage);
             }
         }
-        if other.usage.steps != 0 || other.usage.titles != 0 || other.usage.compactions != 0 {
+        if other.usage.steps != 0
+            || other.usage.titles != 0
+            || other.usage.compactions != 0
+            || other.usage.asides != 0
+        {
             models.push(other);
         }
         let mut tools = Vec::new();

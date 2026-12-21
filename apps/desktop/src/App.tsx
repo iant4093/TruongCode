@@ -262,6 +262,7 @@ import {
   type ModelSelection,
   type SelectionRequest,
 } from './lib/modelSelection';
+import { clearRecentModels, loadRecentModels, recordRecentModel, RECENT_MODELS_KEY } from './lib/modelRecents';
 import { fastTarget, sameFastTarget, type FastChoice } from './lib/fast';
 import { focusHeaderAction, HeaderActions, HEADER_MENU_ID } from './components/HeaderActions';
 import { BrowserPanel } from './components/BrowserPanel';
@@ -746,7 +747,7 @@ import { isTauri, openExternalUrl } from './lib/tauri';
 import type { FileNavigation } from './lib/fileNavigation';
 import type { ToolChangeRequest } from './lib/toolChange';
 import { normalizeBrowserUrl } from './lib/browser';
-import { isTerminalFocusTarget } from './lib/terminal';
+import { isTerminalFocusTarget, terminalChat } from './lib/terminal';
 import type { TerminalLeaderConfig } from './lib/terminalLeader';
 import {
   FALLBACK_OPEN_IN_EDITORS,
@@ -876,6 +877,7 @@ interface Toast {
   text: string;
   /** T31: optional inline action (Undo on the session-deleted toast). */
   action?: ToastAction;
+  modelSwitch?: boolean;
 }
 
 interface FirstSend {
@@ -1863,6 +1865,14 @@ function initialAppState(): AppState {
 
 export function App() {
   const [state, setState] = useState<AppState>(initialAppState);
+  const [recentModels, setRecentModels] = useState(loadRecentModels);
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (event.key === null || event.key === RECENT_MODELS_KEY) setRecentModels(loadRecentModels());
+    };
+    window.addEventListener('storage', sync);
+    return () => window.removeEventListener('storage', sync);
+  }, []);
   const ref = useRef<AppState>(state);
   const [mcpDrafts] = useState(() => new McpDrafts());
   const [permissionProgress, setPermissionProgress] = useState<ReplyProgress<PermissionRequest> | null>(null);
@@ -1965,6 +1975,11 @@ export function App() {
     // Revoke a pending selection at the first transition. Returning to the
     // same tab before the old reply arrives must not restore its authority.
     const prior = ref.current;
+    // An open panel only authorizes a shell in the project where it was
+    // requested. The panel disposes that project's PTYs on a workspace switch.
+    if (next.terminalOpen && prior.board.workspacePath !== next.board.workspacePath) {
+      next = { ...next, terminalOpen: false };
+    }
     const selectionOwnerChanged = !sameSelectionOwner(prior.board, next.board);
     if (selectionOwnerChanged || prior.view !== next.view ||
         (next.workspaceDock.open && (!prior.workspaceDock.open || next.workspaceDock.tab !== prior.workspaceDock.tab)) ||
@@ -2807,14 +2822,14 @@ export function App() {
   function pushToast(
     kind: ToastKind,
     text: string,
-    options: { action?: ToastAction; duration?: number | null } = {},
+    options: { action?: ToastAction; duration?: number | null; modelSwitch?: boolean } = {},
   ): number {
     const id = (toastSeqRef.current += 1);
     update((s) => ({
       ...s,
       toasts: [
         ...s.toasts,
-        { id, kind, text, ...(options.action !== undefined ? { action: options.action } : {}) },
+        { id, kind, text, action: options.action, modelSwitch: options.modelSwitch },
       ],
     }));
     const duration = options.duration === undefined ? 4800 : options.duration;
@@ -2826,6 +2841,14 @@ export function App() {
       toastTimersRef.current.set(id, timer);
     }
     return id;
+  }
+
+  // A confirmation must not cover the control needed to change the
+  // model again or outlive the next deliberate choice.
+  function dismissModelNotice() {
+    for (const toast of ref.current.toasts) {
+      if (toast.modelSwitch) dismissToast(toast.id);
+    }
   }
 
   function dismissToast(id: number) {
@@ -7429,8 +7452,17 @@ export function App() {
         pushToast('success', `Agent: ${agentDisplayName(board.agent)}.`);
       } else {
         const preset = request.preset;
+        // Only a confirmed manual change counts. Agent routing, draft
+        // restoration, and presets changing only the effort stay out.
+        const provider = request.provider ?? preset?.provider;
+        if (provider && board.modelId !== current.board.modelId && board.modelId === request.model &&
+            !current.preferences.hiddenModels.includes(board.modelId) &&
+            board.models.find((model) => model.id === board.modelId)?.provider === provider) {
+          setRecentModels(recordRecentModel({ id: board.modelId, provider }));
+        }
+        dismissModelNotice();
         pushToast('success', preset ? `Preset ${preset.slot} · ${presetLabel(preset)}`
-          : `Model switched to ${modelDisplayName(board.modelId)}.`);
+          : `Model switched to ${modelDisplayName(board.modelId)}.`, { modelSwitch: true });
       }
     } catch (reason) {
       if (ref.current.selection !== selection) return;
@@ -12129,6 +12161,7 @@ export function App() {
       return;
     }
     const active = document.activeElement;
+    dismissModelNotice();
     modelPickerReturnFocusRef.current =
       active instanceof HTMLElement && active !== document.body ? active : null;
     update((s) => ({
@@ -14179,8 +14212,8 @@ export function App() {
   function newTerminalPanel() {
     const cur = ref.current;
     const workspace = cur.board.workspacePath;
-    if (!workspace.trim() || settingsActionLocked(cur) || cur.worktreeBusy ||
-        cur.permissionPending || cur.board.permissions.length || cur.fileViewerOpen ||
+    if (!workspace.trim() || settingsActionLocked(cur) || cur.worktreeBusy || cur.pendingSessionId !== null ||
+        cur.board.activeSessionId !== (cur.board.activeSession?.id ?? null) || cur.permissionPending || cur.board.permissions.length || cur.fileViewerOpen ||
         cur.quickOpenOpen || cur.modelPickerOpen || cur.sessionMenu || cur.projectMenuAnchor ||
         cur.worktreeMenuAnchor || getContextMenuRequest()) return;
     // A cold panel already starts exactly one PTY when ready. Never queue
@@ -16354,6 +16387,7 @@ export function App() {
     [state.preferences.keymapOverrides],
   );
   const leaderEnabled = !!currentKeymap.bindings.terminalLeader.length && terminalLeaderAvailable(state);
+  const terminalOwner = useMemo(() => terminalChat(board.activeSession), [board.activeSession]);
   const terminalLeader = useMemo<TerminalLeaderConfig | undefined>(() => {
     if (!leaderEnabled) return undefined;
     const origin = { workspacePath: board.workspacePath, activeSessionId: board.activeSessionId };
@@ -16550,11 +16584,11 @@ export function App() {
   // tiny bridge; forward them to the existing toast stack (one subscription).
   useEffect(() => subscribeToasts((kind, text) => pushToast(kind, text)), []);
 
-  // Archive and window undo actions stay clear of the draft and Stop button.
-  const floatingUndos = state.toasts.length > 0 &&
-    state.toasts.every((toast) => toast.action?.windowUndo || toast.action?.archive);
+  // Keep model confirmations and undo actions clear of composer controls.
+  const aboveComposer = state.toasts.length > 0 &&
+    state.toasts.every((toast) => toast.modelSwitch || toast.action?.windowUndo || toast.action?.archive);
   useLayoutEffect(() => {
-    if (!floatingUndos || state.view !== 'workbench') return;
+    if (!aboveComposer || state.view !== 'workbench') return;
     const stack = toastStackRef.current;
     const composer = document.querySelector('.composer-stage .composer-dock');
     if (!stack || !composer) return;
@@ -16574,7 +16608,7 @@ export function App() {
       window.removeEventListener('resize', place);
       stack.style.removeProperty('bottom');
     };
-  }, [floatingUndos, state.view, state.composerOwner, state.workspaceDock, turns.length > 0]);
+  }, [aboveComposer, state.view, state.composerOwner, state.workspaceDock, turns.length > 0]);
 
   // T31: opening/viewing the workbench thread clears its unread mark. Runs only
   // when the route/session changes (not when the mark itself changes), so
@@ -18491,6 +18525,7 @@ export function App() {
               open={state.terminalOpen}
               visible={state.view === 'workbench'}
               workspacePath={board.workspacePath}
+              chat={terminalOwner}
               shortcut={shortcuts.terminal}
               toggleChords={terminalPanelChords}
               newTabRef={createTerminalRef}
@@ -19019,6 +19054,12 @@ export function App() {
           } : undefined}
           currentModelId={board.modelId}
           favouriteIds={state.preferences.favouriteModels}
+          recentModels={recentModels}
+          onClearRecent={() => {
+            if (!ref.current.modelPickerOpen) return;
+            if (!clearRecentModels()) pushToast('warning', 'Could not clear recent models on this device.');
+            setRecentModels([]);
+          }}
           hiddenModelIds={state.preferences.hiddenModels}
           onSelect={handleModelPickerSelect}
           onToggleFavourite={handleToggleFavouriteModel}

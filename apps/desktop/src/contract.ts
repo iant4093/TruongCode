@@ -1419,6 +1419,7 @@ export interface RecordedUsage extends TokenUsage {
   steps: number;
   titles?: number;
   compactions?: number;
+  asides?: number;
   cost_usd: number;
 }
 
@@ -3951,9 +3952,16 @@ export function listTerminalShells(): Promise<TerminalShellInfo[]> {
   return invoke<TerminalShellInfo[]>('list_terminal_shells');
 }
 
+/** Only the host resolves the saved directory. Never pass a path or label. */
+export interface TerminalChat {
+  sessionId: string;
+  createdAt: number;
+  parentId: string | null;
+}
+
 /**
- * Open a new PTY-backed shell in the active workspace (or in `cwd` when it
- * canonicalizes to a directory inside that workspace). Sizes are clamped by
+ * Open a new PTY-backed shell in the displayed chat's saved working directory.
+ * A null owner means the active blank draft. Sizes are clamped by
  * the host (cols 2–500, rows 1–300); at most 8 sessions may be live.
  *
  * T96: `shell` is an optional curated shell id (`default`/`zsh`/`bash`/`sh`;
@@ -3964,7 +3972,7 @@ export function listTerminalShells(): Promise<TerminalShellInfo[]> {
 export function openTerminal(
   cols: number,
   rows: number,
-  cwd: string | null,
+  cwd: TerminalChat | null,
   shell: string | null,
   expectedWorkspace: string,
   deferOutput = false,
@@ -3975,8 +3983,8 @@ export function openTerminal(
 }
 
 /** Release a deferred shell only after both listeners can route its id. */
-export function attachTerminal(id: string, expectedWorkspace: string): Promise<void> {
-  return invoke<void>('terminal_attach', { id, expectedWorkspace });
+export function attachTerminal(id: string, expectedWorkspace: string, cwd?: TerminalChat): Promise<void> {
+  return invoke<void>('terminal_attach', { id, expectedWorkspace, ...(cwd ? { cwd } : {}) });
 }
 
 /** Send raw input (keystrokes, paste data) to a terminal's PTY. */

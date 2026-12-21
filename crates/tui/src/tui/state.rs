@@ -218,6 +218,8 @@ pub enum Effect {
     OpenHandoffs(Uuid),
     /// Redeem a single approval for the currently displayed change.
     SaveHandoffs(Uuid),
+    /// Review or send the approved, one-use side question.
+    Aside(Uuid),
     /// Browse already visible attachments or confirm removal of a staged file.
     Media {
         session: Uuid,
@@ -1169,6 +1171,8 @@ pub enum Overlay {
     Diff(Box<diff::Menu>),
     /// Global consent for terminal chat actions.
     Handoffs(Box<super::app::session_settings::Review>),
+    /// A private, transient side question outside the transcript.
+    Aside(Box<super::aside::Menu>),
     /// Visible attachments only, with a local first-frame thumbnail.
     Media(super::media::MediaViewer),
     /// Search current-session diagnostics without changing the draft.
@@ -1315,6 +1319,7 @@ impl Overlay {
                 | Overlay::Workers(_)
                 | Overlay::Diff(_)
                 | Overlay::Handoffs(_)
+                | Overlay::Aside(_)
                 | Overlay::Diagnostics(_)
                 | Overlay::Stats(_)
                 | Overlay::Todos(_)
@@ -3578,6 +3583,7 @@ impl AppState {
                 | Overlay::Workers(_)
                 | Overlay::Diff(_)
                 | Overlay::Handoffs(_)
+                | Overlay::Aside(_)
                 | Overlay::Settings(_)
                 | Overlay::Export(_)
                 | Overlay::Fork(_)
@@ -3843,7 +3849,7 @@ impl AppState {
             Overlay::Jobs(menu) => menu.step(delta > 0, false),
             Overlay::Workers(menu) => menu.step(delta > 0, false),
             Overlay::Diff(menu) => menu.scroll(delta > 0, 1),
-            Overlay::Handoffs(_) => {}
+            Overlay::Handoffs(_) | Overlay::Aside(_) => {}
             Overlay::Media(menu) => {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
@@ -3989,6 +3995,7 @@ impl AppState {
             | Overlay::Workers(_)
             | Overlay::Diff(_)
             | Overlay::Handoffs(_)
+            | Overlay::Aside(_)
             | Overlay::Diagnostics(_)
             | Overlay::Todos(_)
             | Overlay::Stats(_)
@@ -4151,6 +4158,7 @@ impl AppState {
                         | BuiltinCommand::Workers
                         | BuiltinCommand::Diff
                         | BuiltinCommand::Handoffs
+                        | BuiltinCommand::Aside
                         | BuiltinCommand::Media
                         | BuiltinCommand::Diagnostics
                         | BuiltinCommand::Todos
@@ -4216,6 +4224,7 @@ impl AppState {
                     BuiltinCommand::Workers => self.request_workers(true),
                     BuiltinCommand::Diff => self.request_diff(true),
                     BuiltinCommand::Handoffs => self.request_handoffs(true),
+                    BuiltinCommand::Aside => self.request_aside(true),
                     BuiltinCommand::Export => self.request_export(true),
                     BuiltinCommand::Todos => {
                         self.open_todos(true);

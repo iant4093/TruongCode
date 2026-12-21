@@ -54,6 +54,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useImperativeHandle,
   type Ref,
   useRef,
@@ -102,6 +103,7 @@ import {
   openTerminal,
   resizeTerminal,
   writeTerminal,
+  type TerminalChat,
   type TerminalExitEvent,
   type TerminalInfo,
   type TerminalOutputEvent,
@@ -185,6 +187,8 @@ export interface TerminalPanelProps {
   visible: boolean;
   /** Active workspace root; changing it closes all terminals (no wrong cwd). */
   workspacePath: string;
+  /** Only new launches capture the displayed owner. Live shells remain unchanged. */
+  chat?: TerminalChat | null;
   /** Platform shortcut hint for tooltips (`⌘J` / `Ctrl+J`), '' when unbound. */
   shortcut: string;
   /**
@@ -344,6 +348,7 @@ function TerminalPanelImpl({
   open,
   visible,
   workspacePath,
+  chat = null,
   shortcut,
   toggleChords = DEFAULT_TOGGLE_CHORDS,
   newTabRef,
@@ -433,6 +438,11 @@ function TerminalPanelImpl({
   const openRef = useRef(open);
   const visibleRef = useRef(visible);
   const workspaceRef = useRef(workspacePath);
+  const owner = useMemo(() => ({ workspace: workspacePath, chat }),
+    [workspacePath, chat?.sessionId, chat?.createdAt, chat?.parentId]);
+  const ownerRef = useRef(owner);
+  const requested = useRef(new Map<number, typeof owner>());
+  useLayoutEffect(() => { ownerRef.current = owner; }, [owner]);
   const toggleChordsRef = useRef<readonly string[]>(toggleChords);
   toggleChordsRef.current = toggleChords;
   const mountedRef = useRef(true);
@@ -783,7 +793,17 @@ function TerminalPanelImpl({
     async (key: number) => {
       const runtime = runtimesRef.current.get(key);
       if (!runtime || startingRef.current.has(runtime)) return;
-      const workspace = workspaceRef.current;
+      const origin = requested.current.get(key);
+      requested.current.delete(key);
+      const changed = () => {
+        if (origin === ownerRef.current) return false;
+        runtime.pendingInput = '';
+        updateTabs((current) => applyTerminalFailure(current, key,
+          'Chat changed during startup. Retry in the displayed chat.'));
+        return true;
+      };
+      if (changed() || !origin) return;
+      const { workspace, chat } = origin;
       const launch = ++runtime.launch;
       const ownsLaunch = () => mountedRef.current && workspaceRef.current === workspace &&
         runtimesRef.current.get(key) === runtime && runtime.launch === launch;
@@ -809,7 +829,7 @@ function TerminalPanelImpl({
         );
         let info: TerminalInfo;
         try {
-          info = await openTerminal(cols, rows, null, effectiveShellRef.current, workspace, true);
+          info = await openTerminal(cols, rows, chat, effectiveShellRef.current, workspace, true);
         } catch (reason) {
           if (ownsLaunch()) {
             runtime.pendingInput = '';
@@ -819,8 +839,8 @@ function TerminalPanelImpl({
           }
           return;
         }
-        if (!ownsLaunch()) {
-          // Tab closed while the shell was starting: never leave an orphan.
+        if (!ownsLaunch() || changed()) {
+          // Closed or retargeted during launch. Never leave an orphan.
           void closeTerminal(info.id).catch(() => undefined);
           return;
         }
@@ -835,7 +855,8 @@ function TerminalPanelImpl({
         // must neither undo that exit nor affect the next launch.
         startingRef.current.delete(runtime);
         try {
-          await attachTerminal(info.id, workspace);
+          if (chat) await attachTerminal(info.id, workspace, chat);
+          else await attachTerminal(info.id, workspace);
         } catch (reason) {
           if (stillStarting()) {
             runtime.pendingInput = '';
@@ -845,6 +866,10 @@ function TerminalPanelImpl({
           return;
         }
         if (!stillStarting()) return;
+        if (changed()) {
+          void closeTerminal(info.id).catch(() => undefined);
+          return;
+        }
         updateTabs((current) =>
           current.map((tab) => (tab.key === key ? applyTerminalInfo(tab, info) : tab)),
         );
@@ -927,6 +952,7 @@ function TerminalPanelImpl({
       return;
     }
     const key = nextTerminalTabKey(current);
+    requested.current.set(key, ownerRef.current);
     updateTabs((previous) => [...previous, createTerminalTab(key, workspaceRef.current)]);
     setActiveKey(key);
     setMenu(null);
@@ -993,6 +1019,7 @@ function TerminalPanelImpl({
       const runtime = runtimesRef.current.get(key);
       runtimesRef.current.delete(key);
       containersRef.current.delete(key);
+      requested.current.delete(key);
       if (runtime) disposeRuntime(runtime);
       if (tab.id !== null) void closeTerminal(tab.id).catch(() => undefined);
       updateTabs((previous) => previous.filter((candidate) => candidate.key !== key));
@@ -1031,9 +1058,12 @@ function TerminalPanelImpl({
       // cached lines/results from the old buffer survive.
       rebuildRuntimeSearch(key, runtime);
       if (searchWasOpen) runSearchRef.current('restart');
+      requested.current.set(key, ownerRef.current);
       updateTabs((current) =>
         current.map((tab) =>
-          tab.key === key ? createTerminalTab(key, workspaceRef.current || tab.cwd) : tab,
+          tab.key === key
+            ? { ...createTerminalTab(key, workspaceRef.current || tab.cwd), label: tab.label }
+            : tab,
         ),
       );
       setMenu(null);
@@ -1255,9 +1285,9 @@ function TerminalPanelImpl({
 
   useImperativeHandle(newTabRef, () => (workspace: string) => {
     if (connecting || workspace !== workspacePath || workspaceRef.current !== workspace ||
-        tabsRef.current.length === 0 || suppressCreateRef.current) return;
+        ownerRef.current !== owner || tabsRef.current.length === 0 || suppressCreateRef.current) return;
     createTab();
-  }, [workspacePath, connecting, createTab]);
+  }, [workspacePath, owner, connecting, createTab]);
 
   // Mount xterm.js instances for new tabs and start their PTYs.
   useEffect(() => {
@@ -1315,6 +1345,7 @@ function TerminalPanelImpl({
   useEffect(() => {
     if (workspaceRef.current === workspacePath) return;
     workspaceRef.current = workspacePath;
+    requested.current.clear();
     setRatio(0.5);
     setNotice(null);
     for (const runtime of runtimesRef.current.values()) {
@@ -1700,6 +1731,10 @@ function TerminalPanelImpl({
     requestAnimationFrame(() => fitActive());
   }, [fitActive]);
 
+  const renameTab = (key: number, label: string) => {
+    updateTabs((current) => current.map((tab) => tab.key === key ? { ...tab, label: label || undefined } : tab));
+  };
+
   const moveTab = (key: number, destination: number) => {
     if (!panelShown || workspacePath !== workspaceRef.current) return;
     updateTabs((current) => {
@@ -1866,7 +1901,7 @@ function TerminalPanelImpl({
       <div className="terminal-tabstrip">
         <TerminalTabs key={workspacePath} tabs={tabs} active={activeKey} shown={shown} width={width}
           newTabShortcut={newTabShortcut} newTabAria={newTabAria}
-          side={tabSide} activate={activateTab} close={closeTab} create={createTab} move={moveTab} />
+          side={tabSide} activate={activateTab} close={closeTab} create={createTab} move={moveTab} rename={renameTab} notice={setNotice} />
         <div className="terminal-panel-actions">
           {shown && active && (
             <TerminalSplitButton

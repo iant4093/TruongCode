@@ -65,6 +65,8 @@ use crate::tui::state::{
 use crate::tui::terminal::TuiTerminal;
 use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, UndoError};
 
+#[path = "aside_host.rs"]
+mod aside_host;
 mod attention;
 mod clipboard;
 #[path = "credentials_host.rs"]
@@ -159,6 +161,7 @@ struct SubtaskOutcome {
 enum Background {
     SessionControl(Box<session_control::Request>),
     GitDiff(Box<git_diff_host::Reply>),
+    Aside(aside_host::Reply),
     McpPrompt {
         ticket: Uuid,
         reply: Option<zeroize::Zeroizing<String>>,
@@ -631,6 +634,13 @@ impl Host {
             );
             return;
         }
+        if super::aside::command(prompt) {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Open /btw in the terminal to review a side question.",
+            );
+            return;
+        }
         if session_settings::command(prompt) {
             self.state.push_notice(
                 NoticeKind::Warning,
@@ -984,7 +994,12 @@ impl Host {
                     && matches!(key.code, crossterm::event::KeyCode::Char('r' | 'R'));
                 let local = self.state.session_id == Some(self.session_id)
                     && self.state.workspace_root == self.runtime.workspace_root;
-                if !local && matches!(self.state.overlay, Overlay::Diff(_) | Overlay::Handoffs(_)) {
+                if !local
+                    && matches!(
+                        self.state.overlay,
+                        Overlay::Diff(_) | Overlay::Handoffs(_) | Overlay::Aside(_)
+                    )
+                {
                     self.state.close_overlay();
                     return true;
                 }
@@ -1094,6 +1109,9 @@ impl Host {
             }
             Event::Resize(_, _) => {
                 self.state.invalidate_permission_frame();
+                if let Overlay::Aside(menu) = &mut self.state.overlay {
+                    menu.invalidate();
+                }
                 if let Overlay::Handoffs(menu) = &mut self.state.overlay {
                     menu.disarm();
                 }
@@ -1219,6 +1237,11 @@ impl Host {
             self.state.overlay,
             Overlay::Diagnostics(_) | Overlay::Todos(_) | Overlay::Palette(_)
         ) && !matches!(effect, Effect::Quit | Effect::CancelTurn)
+        {
+            return;
+        }
+        if matches!(self.state.overlay, Overlay::Aside(_))
+            && !matches!(effect, Effect::Aside(_) | Effect::Quit | Effect::CancelTurn)
         {
             return;
         }
@@ -1421,6 +1444,7 @@ impl Host {
             Effect::Diff(ticket) => self.open_diff(ticket),
             Effect::OpenHandoffs(session) => self.open_handoffs(session),
             Effect::SaveHandoffs(ticket) => self.save_handoffs(ticket),
+            Effect::Aside(ticket) => self.aside_action(ticket),
             Effect::Queue(request) => {
                 if self.prompt_owner(request.session).is_some() {
                     self.state.apply_queue_request(request, self.active_job);
@@ -1940,6 +1964,7 @@ impl Host {
                     | Overlay::Workers(_)
                     | Overlay::Diff(_)
                     | Overlay::Handoffs(_)
+                    | Overlay::Aside(_)
                     | Overlay::Diagnostics(_)
                     | Overlay::Todos(_)
                     | Overlay::Stats(_)
@@ -3282,6 +3307,7 @@ impl Host {
             Background::Files { id, result } => self.file_results(id, result),
             Background::SessionControl(request) => request.handle(self),
             Background::GitDiff(reply) => self.finish_git_diff(*reply),
+            Background::Aside(reply) => self.finish_aside(reply),
             Background::Stats { id, report } => {
                 self.state
                     .stats_loaded(&self.runtime, self.session_id, id, report);
@@ -3341,6 +3367,7 @@ impl Host {
                         | Overlay::Workers(_)
                         | Overlay::Diff(_)
                         | Overlay::Handoffs(_)
+                        | Overlay::Aside(_)
                 ) {
                     self.deferred_shell = Some(session_id);
                     return;
@@ -3594,6 +3621,7 @@ pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
 
 #[cfg(test)]
 mod tests {
+    mod aside;
     mod attention;
     mod clipboard_image;
     mod credentials;
@@ -5907,6 +5935,7 @@ mod tests {
             }
             Background::SessionControl(_) => panic!("unexpected terminal session control"),
             Background::GitDiff(_) => panic!("unexpected Git review"),
+            Background::Aside(_) => panic!("unexpected side answer"),
             Background::Stats { .. } => panic!("expected a turn result, got statistics"),
             Background::Files { .. } => panic!("expected a turn result, got file names"),
         }
@@ -5941,6 +5970,7 @@ mod tests {
             }
             Background::SessionControl(_) => panic!("unexpected terminal session control"),
             Background::GitDiff(_) => panic!("unexpected Git review"),
+            Background::Aside(_) => panic!("unexpected side answer"),
             Background::Stats { .. } => panic!("expected a subtask result, got statistics"),
             Background::Files { .. } => panic!("expected a subtask result, got file names"),
             Background::ShellCompleted { .. } => {

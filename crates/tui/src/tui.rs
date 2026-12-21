@@ -73,6 +73,7 @@ pub mod theme;
 pub mod workspace;
 
 pub(crate) mod app;
+mod aside;
 mod attachments;
 mod checkout;
 mod clipboard;

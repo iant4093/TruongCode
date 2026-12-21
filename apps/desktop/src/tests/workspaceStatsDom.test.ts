@@ -115,6 +115,19 @@ async function show() {
   await settled();
 }
 
+it('counts side questions in model requests without adding a step or a day', async () => {
+  read.mockImplementationOnce((args: ReadArgs) => {
+    const current = report(args);
+    const metered = { ...usage, asides: 3 };
+    return { ...current, usage: metered, models: [{ ...current.models[0], usage: metered }] };
+  });
+  await mount();
+  await show();
+  expect(stats().textContent).toContain('Side questions3');
+  expect(get('.workspace-stats tbody').textContent).toContain('Other models757');
+  expect(stats().textContent).toContain('Total tokens57');
+});
+
 it('loads only on request, keeps manual compaction separate and returns focus to the meter', async () => {
   await mount();
   meter().focus();

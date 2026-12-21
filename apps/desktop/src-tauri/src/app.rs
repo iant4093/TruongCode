@@ -100,6 +100,7 @@ pub use draft_picks::DraftSelection;
 mod move_review;
 mod session_control;
 pub(crate) mod stats;
+mod terminal_launch;
 pub(crate) mod workers;
 mod worktree_removal;
 use tokio::task::JoinHandle;

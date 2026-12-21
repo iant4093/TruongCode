@@ -1,6 +1,8 @@
 //! Explicit terminal copy commands. Only inspect the already displayed
 //! transcript, never reload history omitted by Mini or copy tool payloads.
 pub(super) mod image;
+#[cfg(any(windows, test))]
+mod windows;
 
 use std::io::{self, Write};
 
@@ -132,11 +134,34 @@ pub(super) async fn send_reviewed(text: &str) -> io::Result<&'static str> {
     send(text).await
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
+fn local_session(present: impl Fn(&str) -> bool) -> bool {
+    !["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
+        .into_iter()
+        .any(present)
+}
+
 pub(super) async fn send(text: &str) -> io::Result<&'static str> {
-    #[cfg(target_os = "macos")]
-    if std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("SSH_TTY").is_none() {
-        local_pasteboard(text).await?;
-        return Ok("Copied to clipboard.");
+    #[cfg(any(windows, target_os = "macos"))]
+    if local_session(|key| std::env::var_os(key).is_some()) {
+        #[cfg(target_os = "macos")]
+        {
+            local_pasteboard(text).await?;
+            return Ok("Copied to clipboard.");
+        }
+        #[cfg(windows)]
+        if windows::copy(text).await? {
+            return Ok("Copied to clipboard.");
+        }
+    }
+    // A remote or non-console terminal can still handle OSC 52. Never
+    // print that encoded payload into a pipe or redirected file.
+    use std::io::IsTerminal;
+    if !reviewed_terminal(
+        io::stdout().is_terminal(),
+        std::env::var_os("TERM").as_deref(),
+    ) {
+        return Err(io::Error::other("Clipboard unavailable"));
     }
     osc52(io::stdout().lock(), text)?;
     Ok("Copy sent to terminal. Requires OSC 52 clipboard support.")
@@ -157,6 +182,14 @@ mod tests {
     use super::*;
     use crate::tui::state::Effect;
     use uuid::Uuid;
+
+    #[test]
+    fn ssh_sessions_never_write_to_the_host_pasteboard() {
+        for indicator in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
+            assert!(!local_session(|key| key == indicator));
+        }
+        assert!(local_session(|_| false));
+    }
 
     #[test]
     fn reviewed_output_refuses_pipes_and_dumb_terminals_before_dispatch() {

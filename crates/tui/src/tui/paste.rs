@@ -115,6 +115,10 @@ impl AppState {
             }
             return;
         }
+        if let super::state::Overlay::Aside(menu) = &mut self.overlay {
+            menu.paste(text);
+            return;
+        }
         if matches!(
             self.overlay,
             super::state::Overlay::Diff(_)

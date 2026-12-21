@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { attachTerminal, closeAllTerminals, openTerminal } from '../contract';
+import { terminalChat, terminalLabel } from '../lib/terminal';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }));
@@ -27,4 +28,27 @@ it('asks for an explicit output barrier and releases only the named PTY for this
     ['terminal_open', { cols: 90, rows: 32, cwd: null, shell: 'sh', expectedWorkspace: '/proj', deferOutput: true }],
     ['terminal_attach', { id: 'new-id', expectedWorkspace: '/proj' }],
   ]);
+});
+
+it('sends only the chat identity at open and attach, with no private title or path', async () => {
+  vi.mocked(invoke).mockClear().mockResolvedValue(undefined);
+  const owner = terminalChat({ id: 'session', created_at: 12, parent_id: null, title: 'Local name',
+    model_id: 'private', mode: 'build', updated_at: 17 });
+  const expected = { sessionId: 'session', createdAt: 12, parentId: null };
+  expect(owner).toEqual(expected);
+  await openTerminal(46, 14, owner, 'pwsh', 'C:/work', true);
+  await attachTerminal('term', 'C:/work', owner!);
+  expect(vi.mocked(invoke).mock.calls).toEqual([
+    ['terminal_open', { cols: 46, rows: 14, cwd: expected, shell: 'pwsh', expectedWorkspace: 'C:/work', deferOutput: true }],
+    ['terminal_attach', { id: 'term', expectedWorkspace: 'C:/work', cwd: expected }],
+  ]);
+});
+
+it('allows short Unicode labels and reset while blocking controls, bidi spoofing and long input', () => {
+  expect(terminalLabel('  Local 👋  ')).toBe('Local 👋');
+  expect(terminalLabel('   ')).toBe('');
+  expect(terminalLabel('😃'.repeat(64))).toBe('😃'.repeat(64));
+  for (const label of ['private\u0000', '\nline', '\u001b[32m', 'hide\u202e', '\u0085', 'x'.repeat(65), ' '.repeat(129) + 'title']) {
+    expect(terminalLabel(label)).toBeNull();
+  }
 });

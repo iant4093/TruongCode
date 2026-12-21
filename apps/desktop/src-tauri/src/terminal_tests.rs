@@ -1639,3 +1639,116 @@ fn deferred_reader_does_not_block_close_or_leave_an_unclaimed_shell() {
     assert!(sink.output_events().is_empty());
     assert_eq!(sink.exit_events().len(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_launch_and_attach_require_the_displayed_chat_and_its_exact_saved_directory() {
+    use crate::app::AppRuntime;
+    use crate::bridge::TauriEventSink;
+    use crate::tests::{
+        invoke_ipc, mock_context_with_updater_plugin, MockProvider, WorkspaceFixture,
+    };
+    use serde_json::{json, Value};
+    use tauri::{test::mock_builder, Manager, WebviewWindowBuilder};
+
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    // cmd.exe and the runtime both use a local drive path without the
+    // Windows verbatim prefix. The IPC workspace key also normalizes slashes.
+    let root =
+        opencode_tui::runtime::canonicalize_workspace(&fixture.options().workspace_root.unwrap())
+            .unwrap();
+    let workspace = opencode_core::normalize_path(&root);
+    for name in ["one", "two"] {
+        std::fs::create_dir(root.join(name)).unwrap();
+    }
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let runtime = AppRuntime::start(
+        fixture.options(),
+        Arc::new(TauriEventSink::new(app.handle().clone())),
+    )
+    .await;
+    let terminals = Arc::new(TerminalManager::new(Arc::new(RecordingSink::default())));
+    app.manage(runtime.clone());
+    app.manage(terminals.clone());
+    let db = runtime.window_repository().unwrap();
+    let chat = runtime.new_session().await.unwrap().session;
+    let owner = json!({"sessionId": chat.id,"createdAt":chat.created_at,"parentId":null});
+    let open = |target: Value| {
+        invoke_ipc(
+            &webview,
+            "terminal_open",
+            json!({"cwd":target,"expectedWorkspace":workspace,"cols":80,"rows":24,
+            "deferOutput":true,"shell":if cfg!(windows) {"cmd"} else {"sh"}}),
+        )
+    };
+    let attach = |id: &str, target: Value| {
+        invoke_ipc(
+            &webview,
+            "terminal_attach",
+            json!({"id":id, "expectedWorkspace":workspace,"cwd":target}),
+        )
+    };
+    assert!(db.set_manual_directory(chat.id, &workspace, "one").unwrap());
+    for invalid in [
+        Value::Null,
+        json!(root.join("one")),
+        json!("one"),
+        json!({"sessionId":chat.id}),
+        json!({"sessionId":chat.id,"createdAt":chat.created_at+1}),
+        json!({"sessionId":chat.id,"createdAt":chat.created_at,"parentId":chat.id}),
+        json!({"sessionId":chat.id,"createdAt":chat.created_at,"path":"two"}),
+    ] {
+        assert!(open(invalid).is_err());
+        assert!(terminals.list().is_empty());
+    }
+    let started = open(owner.clone()).unwrap();
+    let id = started["id"].as_str().unwrap();
+    assert_eq!(started["cwd"], root.join("one").to_string_lossy().as_ref());
+    assert!(attach(id, Value::Null).is_err());
+    assert!(db.set_manual_directory(chat.id, &workspace, "two").unwrap());
+    assert!(attach(id, owner.clone()).is_err());
+    assert!(terminals.write(id, "stale").is_err());
+    assert!(terminals.close(id));
+
+    let running = open(owner.clone()).unwrap();
+    let current = running["id"].as_str().unwrap();
+    assert_eq!(running["cwd"], root.join("two").to_string_lossy().as_ref());
+    attach(current, owner.clone()).unwrap();
+    for bad in ["../one", "missing", ""] {
+        assert!(db.set_manual_directory(chat.id, &workspace, bad).unwrap());
+        assert!(open(owner.clone()).is_err());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("one"), root.join("alias")).unwrap();
+        assert!(db
+            .set_manual_directory(chat.id, &workspace, "alias")
+            .unwrap());
+        assert!(open(owner.clone()).is_err());
+    }
+    assert!(db.set_manual_directory(chat.id, &workspace, ".").unwrap());
+    let root_shell = open(owner.clone()).unwrap();
+    assert_eq!(root_shell["cwd"], root.to_string_lossy().as_ref());
+    let waiting = root_shell["id"].as_str().unwrap();
+    let second = runtime.new_session().await.unwrap().session;
+    assert!(open(owner.clone()).is_err());
+    assert!(attach(waiting, owner).is_err());
+    let replacement = json!({"sessionId": second.id,"createdAt":second.created_at});
+    assert!(attach(waiting, replacement.clone()).is_err());
+    assert!(terminals.close(waiting));
+    assert!(db.delete_session(second.id).unwrap());
+    assert!(open(replacement).is_err());
+    let live = terminals.list();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].id, current);
+    assert_eq!(live[0].cwd, running["cwd"]);
+    assert!(terminals.close(current));
+    assert!(terminals.wait_until_idle(WAIT));
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

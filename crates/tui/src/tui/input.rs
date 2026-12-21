@@ -739,6 +739,12 @@ impl AppState {
             if let Some(effects) = self.typed_paste_image(key.kind == KeyEventKind::Press) {
                 return effects;
             }
+            if super::aside::command(&self.composer.text()) {
+                if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+                    return Vec::new();
+                }
+                return self.request_aside(true);
+            }
             if super::app::session_settings::command(&self.composer.text()) {
                 if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
                     return Vec::new();
@@ -1065,6 +1071,10 @@ impl AppState {
         }
         if matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
             self.leader_at = None;
+        }
+        if let Overlay::Aside(menu) = &mut self.overlay {
+            menu.wheel(kind);
+            return;
         }
         if matches!(self.overlay, Overlay::Help) {
             match kind {
@@ -1513,6 +1523,9 @@ impl AppState {
             && self.activity_switch_available()
         {
             return self.switch_activity();
+        }
+        if matches!(self.overlay, Overlay::Aside(_)) {
+            return self.aside_key(key);
         }
         if matches!(self.overlay, Overlay::Handoffs(_)) {
             return self.handoff_key(key);

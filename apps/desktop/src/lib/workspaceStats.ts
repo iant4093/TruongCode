@@ -14,11 +14,11 @@ function count(value: number) {
 }
 
 function checkedUsage(usage: RecordedUsage): RecordedUsage {
-  const { steps, titles = 0, compactions = 0, input_tokens, output_tokens,
+  const { steps, titles = 0, compactions = 0, asides = 0, input_tokens, output_tokens,
     cache_read_tokens, cache_write_tokens, cost_usd } = usage;
-  if (![steps, titles, compactions, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens].every(count) ||
+  if (![steps, titles, compactions, asides, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens].every(count) ||
       !Number.isFinite(cost_usd) || cost_usd < 0) throw new Error();
-  return { steps, titles, compactions, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd };
+  return { steps, titles, compactions, asides, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd };
 }
 
 function label(name: string, other: string) {

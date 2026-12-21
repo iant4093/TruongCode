@@ -1,0 +1,347 @@
+//! A transient side question has its own editor, review and answer.
+//! It never enters composer history or the session's tool loop.
+use std::{fmt, path::PathBuf, sync::Arc};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use opencode_core::{AgentMode, ModelSpec, Provider};
+use opencode_storage::repository::SessionRecord;
+use tokio::task::AbortHandle;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::state::{AppState, Effect, NoticeKind, Overlay};
+use crate::worktrees::WorkspaceDirectory;
+
+pub(super) const MAX_QUESTION: usize = 2048;
+pub(super) const STALE: &str = "The chat, model or permissions changed. Close and reopen /btw.";
+const IDLE: &str = "Finish pending work and use /btw in an idle primary chat without --auto.";
+const QUESTION: &str = "Enter a question up to 2 KiB without terminal controls.";
+
+pub(super) fn command(text: &str) -> bool {
+    text.split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("/btw"))
+}
+
+pub(super) fn printable(text: &str) -> bool {
+    text.chars().all(|c|(!c.is_control()||matches!(c,'\n'|'\t'))&&!matches!(c,
+        '\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'
+    ))
+}
+
+pub(super) struct Route(pub Arc<dyn Provider>);
+
+impl PartialEq for Route {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(PartialEq)]
+pub(super) struct Review {
+    pub row: SessionRecord,
+    pub workspace: WorkspaceDirectory,
+    pub route: Route,
+    pub model: ModelSpec,
+    pub body: Zeroizing<String>,
+    pub entries: usize,
+    pub limit: u32,
+}
+
+// The worker does not hold this handle. Escape, interruption and terminal
+// teardown all drop it, cancelling the stream and finalizing its usage.
+pub(super) struct Running {
+    pub id: Uuid,
+    pub task: AbortHandle,
+    // Recheck against this snapshot as well as the current credentials.
+    // A rotated key must not reappear in a delayed answer.
+    pub guard: super::editor::ProtectedValues,
+}
+
+impl PartialEq for Running {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) enum Phase {
+    Edit,
+    Review(Arc<Review>),
+    Waiting(Arc<Review>, Arc<Running>),
+    Answer(Zeroizing<String>),
+    Failed(&'static str),
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Paint {
+    pub width: u16,
+    pub height: u16,
+    pub page: usize,
+    pub max: usize,
+    pub offset: usize,
+    pub reviewed: usize,
+    pub complete: bool,
+    pub visible: bool,
+}
+
+/// Scoped to the originating session. Debug intentionally omits all text.
+#[derive(Clone, PartialEq)]
+pub struct Menu {
+    pub(super) session: Uuid,
+    workspace: PathBuf,
+    model: String,
+    mode: AgentMode,
+    pub(super) slash: Option<Zeroizing<String>>,
+    pub(super) question: Zeroizing<String>,
+    pub(super) cursor: usize,
+    pub(super) include: bool,
+    pub(super) phase: Phase,
+    pub(super) error: Option<&'static str>,
+    pub(super) paint: Paint,
+    pub(super) pending: Option<Uuid>,
+}
+
+impl fmt::Debug for Menu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SideQuestion").finish_non_exhaustive()
+    }
+}
+
+impl Menu {
+    pub(super) fn invalidate(&mut self) {
+        self.pending = None;
+        self.paint = Paint::default();
+    }
+
+    pub(super) fn set_phase(&mut self, phase: Phase) {
+        self.invalidate();
+        self.error = None;
+        self.phase = phase;
+    }
+
+    fn request(&mut self) -> Vec<Effect> {
+        let id = Uuid::new_v4();
+        self.pending = Some(id);
+        vec![Effect::Aside(id)]
+    }
+
+    pub(super) fn paste(&mut self, text: &str) {
+        if !matches!(self.phase, Phase::Edit) || self.pending.is_some() {
+            return;
+        }
+        if self.question.len().saturating_add(text.len()) > MAX_QUESTION || !printable(text) {
+            self.error = Some(QUESTION);
+            return;
+        }
+        self.error = None;
+        self.question.insert_str(self.cursor, text);
+        self.cursor += text.len();
+    }
+
+    fn edit(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let previous = self.question[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index);
+        let next = self.cursor
+            + self.question[self.cursor..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8);
+        let plain = key.modifiers.is_empty();
+        match key.code {
+            KeyCode::Enter if plain && key.kind == KeyEventKind::Press && self.paint.visible => {
+                if self.question.trim().is_empty() {
+                    self.error = Some(QUESTION);
+                } else {
+                    return self.request();
+                }
+            }
+            KeyCode::Char('u' | 'U') if key.modifiers == KeyModifiers::CONTROL => {
+                self.question.clear();
+                self.cursor = 0;
+                self.error = None;
+            }
+            KeyCode::Left if plain => self.cursor = previous,
+            KeyCode::Right if plain => self.cursor = next,
+            KeyCode::Home if plain => self.cursor = 0,
+            KeyCode::End if plain => self.cursor = self.question.len(),
+            KeyCode::Backspace if plain => {
+                self.question.replace_range(previous..self.cursor, "");
+                self.cursor = previous;
+                self.error = None;
+            }
+            KeyCode::Delete if plain => {
+                self.question.replace_range(self.cursor..next, "");
+                self.error = None;
+            }
+            KeyCode::Enter if key.modifiers == KeyModifiers::SHIFT => self.paste("\n"),
+            KeyCode::Char(ch) if plain || key.modifiers == KeyModifiers::SHIFT => {
+                self.paste(ch.encode_utf8(&mut [0; 4]))
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn scroll(&mut self, code: KeyCode, step: usize) {
+        let p = &mut self.paint;
+        let offset = match code {
+            KeyCode::Up => p.offset.saturating_sub(step),
+            KeyCode::Down => p.offset.saturating_add(step).min(p.max),
+            KeyCode::PageUp => p.offset.saturating_sub(p.page),
+            KeyCode::PageDown => p.offset.saturating_add(p.page).min(p.max),
+            KeyCode::Home => 0,
+            KeyCode::End => p.max,
+            _ => return,
+        };
+        if offset != p.offset {
+            p.visible = false;
+            p.offset = offset;
+            self.pending = None;
+        }
+    }
+
+    pub(super) fn wheel(&mut self, kind: MouseEventKind) {
+        if matches!(self.phase, Phase::Review(_) | Phase::Answer(_)) {
+            let rows = self.paint.page.min(3);
+            match kind {
+                MouseEventKind::ScrollUp => self.scroll(KeyCode::Up, rows),
+                MouseEventKind::ScrollDown => self.scroll(KeyCode::Down, rows),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl AppState {
+    fn aside_available(&self) -> bool {
+        self.tab_idle()
+            && !self.auto_approve
+            && self.active_agent.is_none()
+            && self.worker_parent.is_none()
+            && self.tabs.running.is_empty()
+            && self
+                .session_id
+                .is_some_and(|id| !self.followups.running(id))
+    }
+
+    pub(super) fn request_aside(&mut self, slash: bool) -> Vec<Effect> {
+        self.suppress_repeat = true;
+        if self.overlay.is_modal() {
+            return Vec::new();
+        }
+        let Some(session) = self.session_id.filter(|_| self.aside_available()) else {
+            self.push_notice(NoticeKind::Warning, IDLE);
+            return Vec::new();
+        };
+        let draft = slash.then(|| Zeroizing::new(self.composer.text()));
+        let mut question = Zeroizing::new(String::new());
+        if let Some(line) = &draft {
+            if self.composer.has_recall_draft()
+                || self.composer.selection().is_some()
+                || self.composer.cursor() != self.composer.chars().len()
+                || !command(line) && !"/btw".starts_with(&line.to_ascii_lowercase())
+            {
+                self.push_notice(
+                    NoticeKind::Warning,
+                    "Use Ctrl+P to ask a side question without changing this draft.",
+                );
+                return Vec::new();
+            }
+            let body = line
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, body)| body.trim());
+            if body.len() > MAX_QUESTION || !printable(body) {
+                self.push_notice(NoticeKind::Warning, QUESTION);
+                return Vec::new();
+            }
+            question.push_str(body);
+        }
+        let mut menu = Menu {
+            session,
+            workspace: self.workspace_root.clone(),
+            model: self.model_id.clone(),
+            mode: self.mode,
+            slash: draft,
+            cursor: question.len(),
+            question,
+            include: true,
+            phase: Phase::Edit,
+            error: None,
+            paint: Paint::default(),
+            pending: None,
+        };
+        let effects = if menu.question.is_empty() {
+            Vec::new()
+        } else {
+            menu.request()
+        };
+        self.overlay = Overlay::Aside(Box::new(menu));
+        effects
+    }
+
+    pub(super) fn displayed_aside(&self) -> Option<&Menu> {
+        let Overlay::Aside(menu) = &self.overlay else {
+            return None;
+        };
+        (self.aside_available()
+            && self.session_id == Some(menu.session)
+            && self.workspace_root == menu.workspace
+            && self.mode == menu.mode
+            && self.model_id == menu.model
+            && menu
+                .slash
+                .as_ref()
+                .is_none_or(|line| self.composer.chars().iter().copied().eq(line.chars())))
+        .then_some(menu)
+    }
+
+    pub(super) fn aside_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let press = key.kind == KeyEventKind::Press;
+        if self.displayed_aside().is_none()
+            || press
+                && (key.code == KeyCode::Esc
+                    || key.modifiers == KeyModifiers::CONTROL
+                        && matches!(key.code, KeyCode::Char('c' | 'C')))
+        {
+            self.close_overlay();
+            self.suppress_repeat = true;
+            return Vec::new();
+        }
+        let Overlay::Aside(menu) = &mut self.overlay else {
+            return Vec::new();
+        };
+        if menu.pending.is_some() {
+            return Vec::new();
+        }
+        if matches!(menu.phase, Phase::Edit) {
+            return menu.edit(key);
+        }
+        if matches!(menu.phase, Phase::Review(_)) && press && menu.paint.visible {
+            if key.modifiers.is_empty() && key.code == KeyCode::Tab {
+                menu.include = !menu.include;
+                menu.set_phase(Phase::Edit);
+                return menu.request();
+            }
+            if key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('y' | 'Y'))
+                && menu.paint.complete
+            {
+                return menu.request();
+            }
+        }
+        if key.modifiers.is_empty() {
+            menu.scroll(key.code, 1);
+        }
+        Vec::new()
+    }
+}

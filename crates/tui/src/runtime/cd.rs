@@ -96,6 +96,18 @@ impl Tool for ChangeDirectory {
 }
 
 impl super::Runtime {
+    /// Resolve a displayed chat's saved folder for a new interactive shell.
+    /// The caller verifies the displayed owner. A blank or reset directory
+    /// means this workspace. A stale or redirected one fails closed.
+    pub fn session_working_directory(&self, session: Uuid) -> Result<PathBuf, ToolError> {
+        current(
+            &self.repository,
+            session,
+            &self.workspace_root,
+            &self.workspace_root,
+        )
+    }
+
     /// Prepare a local, user-requested directory change with the current
     /// agent's tools and permission policy. The caller reserves an idle
     /// primary session until the returned future completes.

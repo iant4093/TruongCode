@@ -5,7 +5,22 @@
 // guard and the terminal-tab state model are unit-testable in isolation and
 // shared by `TerminalPanel.tsx` and `App.tsx`.
 
-import type { TerminalExitEvent, TerminalInfo } from '../contract';
+import type { SessionDto, TerminalChat, TerminalExitEvent, TerminalInfo } from '../contract';
+
+export function terminalChat(row: SessionDto | null): TerminalChat | null {
+  return row && { sessionId: row.id, createdAt: row.created_at, parentId: row.parent_id ?? null };
+}
+
+export function terminalContextKey(workspace: string, chat?: TerminalChat | null) {
+  return JSON.stringify([workspace, chat?.sessionId, chat?.createdAt, chat?.parentId]);
+}
+
+/** A local tab label. Empty restores the title supplied by the shell. */
+export function terminalLabel(value: string): string | null {
+  if (value.length > 128 || /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(value)) return null;
+  const clean = value.trim();
+  return Array.from(clean).length <= 64 ? clean : null;
+}
 
 /** localStorage key for the persisted terminal panel height (px). */
 export const TERMINAL_HEIGHT_STORAGE_KEY = 'tc.terminal.panel.height';
@@ -184,6 +199,8 @@ export interface TerminalTab {
   /** Backend terminal id once `terminal_open` resolved (null while starting). */
   id: string | null;
   title: string;
+  /** Local override only. Never pass this text to the shell or storage. */
+  label?: string;
   cwd: string;
   shell: string;
   status: TerminalTabStatus;
@@ -216,7 +233,8 @@ export function nextTerminalTabKey(tabs: readonly TerminalTab[]): number {
 }
 
 /** Visible tab label: backend title, else shell name, else `Terminal`. */
-export function terminalTabTitle(tab: Pick<TerminalTab, 'title' | 'shell'>): string {
+export function terminalTabTitle(tab: Pick<TerminalTab, 'title' | 'shell' | 'label'>): string {
+  if (tab.label) return tab.label;
   const title = tab.title.trim();
   if (title.length > 0 && title !== TERMINAL_PLACEHOLDER_TITLE) return title;
   const shell = tab.shell.trim();

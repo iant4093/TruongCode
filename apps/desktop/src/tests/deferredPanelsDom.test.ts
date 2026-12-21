@@ -73,6 +73,17 @@ it('only opens the requested workspace, cancels cold starts and retains the firs
   await show({ workspacePath: '/two' });
   expect(onClosePanel).toHaveBeenCalledTimes(2);
   await show({ open: false, workspacePath: '/two' });
+  const owner = { sessionId: 'one', createdAt: 42, parentId: null };
+  for (const replacement of [{ ...owner, sessionId: 'two' }, { ...owner, createdAt: 43 }, null]) {
+    const closes = onClosePanel.mock.calls.length;
+    await show({ chat: owner });
+    await show({ chat: { ...owner } });
+    expect(onClosePanel).toHaveBeenCalledTimes(closes);
+    await show({ chat: replacement });
+    expect(onClosePanel).toHaveBeenCalledTimes(closes + 1);
+    expect(container.childElementCount).toBe(0);
+    await show({ open: false });
+  }
   await act(async () => { host.finish(); await vi.dynamicImportSettled(); });
   expect(host.imported).toHaveBeenCalledOnce();
   expect(host.started).not.toHaveBeenCalled();

@@ -8,6 +8,7 @@ import { FileTabsBar } from './FileTabsBar';
 import { useFileViewerKeys } from '../lib/fileViewerKeys';
 import type { ReviewPanelProps } from './ReviewPanel';
 import type { TerminalPanelProps } from './TerminalPanel';
+import { terminalContextKey } from '../lib/terminal';
 
 function panel<T, K extends keyof T>(load: () => Promise<T>, url: string, key: K) {
   return localFeature(async (attempt) => {
@@ -105,16 +106,17 @@ export function TerminalPanel({ blocked, ...props }: TerminalPanelProps & { bloc
   const [attached, setAttached] = useState(false);
   const connected = useCallback(() => setAttached(true), []);
   const [opening, setOpening] = useState<string | null>(null);
-  const stale = !attached && opening !== null && opening !== props.workspacePath;
+  const owner = terminalContextKey(props.workspacePath, props.chat);
+  const stale = !attached && opening !== null && opening !== owner;
   const requested = props.open && props.visible && !blocked && !stale && !!props.workspacePath.trim();
   const { Component, ...loading } = useLocalFeature(terminal, requested);
-  const { open, workspacePath, onClosePanel } = props;
+  const { open, onClosePanel } = props;
   useLayoutEffect(() => {
     if (attached) return;
     if (!open) setOpening(null);
     else if (stale) onClosePanel();
-    else if (opening === null) setOpening(workspacePath);
-  }, [attached, open, stale, opening, workspacePath, onClosePanel]);
+    else if (opening === null) setOpening(owner);
+  }, [attached, open, stale, opening, owner, onClosePanel]);
   if (Component && (attached || requested)) return <Component {...props} onConnected={connected} />;
   return requested ? <TerminalStatus {...loading} onClose={onClosePanel} /> : null;
 }

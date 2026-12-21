@@ -7799,3 +7799,48 @@ async fn early_summary_skips_default_disabled_unmeasured_and_far_below_threshold
         assert!(context_compacted(h.events()).is_empty());
     }
 }
+
+#[test]
+fn auxiliary_meter_records_a_cancelled_side_question_once_without_transcript_text() {
+    use opencode_core::agent::{AuxiliaryKind, AuxiliaryMeter};
+    let id = Uuid::new_v4();
+    let store = TestStore::new();
+    store.seed_session(id, "Session", AgentMode::Build);
+    let provider = ScriptedProvider::new(Vec::new());
+    let model = cheap_model();
+    let events = EventBus::new(8);
+    let make = || AuxiliaryMeter::new(id, AuxiliaryKind::Aside, &model, &provider, &store, &events);
+    {
+        let mut unused = make();
+        unused.observe(text("private reply"));
+    }
+    assert!(store.state.lock().unwrap().auxiliary.is_empty());
+    {
+        let mut meter = make();
+        meter.observe(usage(10, 1));
+        meter.observe(text("partial private reply"));
+        meter.observe(usage(12, 2));
+        meter.observe(StreamChunk::ProviderCharge { usd: 0.025 });
+        meter.observe(StreamChunk::ProviderCharge { usd: f64::NAN });
+        // The reader is cancelled here without a Done event.
+    }
+    {
+        let mut estimated = make();
+        estimated.observe(usage(80, 4));
+    }
+    assert!(store.load_messages(id).unwrap().is_empty());
+    let state = store.state.lock().unwrap();
+    let rows = &state.auxiliary;
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].id, rows[1].id);
+    assert!(rows.iter().all(|row| row.kind == AuxiliaryKind::Aside
+        && row.session_id == id
+        && row.model_id == model.id));
+    assert_eq!(rows[0].usage.input_tokens, 12);
+    assert_eq!(rows[0].usage.output_tokens, 2);
+    assert_eq!(rows[0].cost_usd, 0.025);
+    assert_eq!(
+        rows[1].cost_usd,
+        opencode_core::agent::compute_cost_usd(&model, &rows[1].usage)
+    );
+}

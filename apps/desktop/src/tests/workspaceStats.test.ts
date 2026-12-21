@@ -13,6 +13,20 @@ const sample: WorkspaceStats = {
 const checked = (changes: Partial<WorkspaceStats>) => checkedStats({ ...sample, ...changes }, id, 4, 'seven_days');
 
 describe('Workspace usage reports', () => {
+  it('checks optional side question counts for the totals and individual model rows', () => {
+    expect(checked({}).usage.asides).toBe(0);
+    const extra = { ...usage, asides: 2 };
+    const item = { ...sample.models[0], usage: extra };
+    const report = checked({ usage: extra, models: [item] });
+    expect(report.usage.asides).toBe(2);
+    expect(report.models[0].usage.asides).toBe(2);
+    for (const asides of [-1, 0.5, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      const usage = { ...extra, asides };
+      expect(() => checked({ usage })).toThrow();
+      expect(() => checked({ models: [{ ...item, usage }] })).toThrow();
+    }
+  });
+
   it('checks opaque host handles and projects legacy counts without forwarding unknown fields', () => {
     expect(validStatsId(id)).toBe(true);
     expect(validStatsId(id + '/extra')).toBe(false);

@@ -250,11 +250,13 @@ pub enum BuiltinCommand {
     Todos,
     /// Review the trusted, global consent for terminal chat actions.
     Handoffs,
+    /// Ask a reviewed, one-shot question outside the transcript.
+    Aside,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 48] = [
+    pub const ALL: [BuiltinCommand; 49] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -303,6 +305,7 @@ impl BuiltinCommand {
         BuiltinCommand::Diff,
         BuiltinCommand::Todos,
         BuiltinCommand::Handoffs,
+        BuiltinCommand::Aside,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -389,6 +392,7 @@ impl BuiltinCommand {
             BuiltinCommand::Diff => "diff",
             BuiltinCommand::Todos => "todos",
             BuiltinCommand::Handoffs => "handoffs",
+            BuiltinCommand::Aside => "btw",
             BuiltinCommand::Diagnostics => "diagnostics",
             BuiltinCommand::Export => "export",
             BuiltinCommand::Stats => "stats",
@@ -442,6 +446,7 @@ impl BuiltinCommand {
             BuiltinCommand::Diff => "Chat edits · /diff worktree or /diff branch for Git",
             BuiltinCommand::Todos => "Review tasks and progress in this chat",
             BuiltinCommand::Handoffs => "Review terminal chat actions across all projects",
+            BuiltinCommand::Aside => "Ask a side question · review context and cost first",
             BuiltinCommand::Diagnostics => "Search language-server issues · Ctrl+X L or /problems",
             BuiltinCommand::Lineage => "Browse the fork source and direct copies in this workspace",
             BuiltinCommand::Debug => "View debug info · /debug panel or /debug console",
@@ -593,6 +598,7 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
                         | BuiltinCommand::Connect
                         | BuiltinCommand::Secret
                         | BuiltinCommand::Handoffs
+                        | BuiltinCommand::Aside
                 )
         })
         .copied()
@@ -644,6 +650,7 @@ pub fn collect_tui_commands(commands: &BTreeMap<String, CommandDefinition>) -> V
                                 BuiltinCommand::Connect
                                     | BuiltinCommand::Secret
                                     | BuiltinCommand::Handoffs
+                                    | BuiltinCommand::Aside
                             ) && builtin.name().eq_ignore_ascii_case(&definition.name)))
                 })
             })
@@ -1572,7 +1579,8 @@ mod tests {
                 "workers",
                 "diff",
                 "todos",
-                "handoffs"
+                "handoffs",
+                "btw"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1596,12 +1604,13 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 48);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 49);
         assert_eq!(filter_slash_commands(&palette, "todos").first(), Some(&46));
         assert_eq!(
             filter_slash_commands(&palette, "handoffs").first(),
             Some(&47)
         );
+        assert_eq!(filter_slash_commands(&palette, "btw").first(), Some(&48));
         assert_eq!(filter_slash_commands(&palette, "diff").first(), Some(&45));
         assert_eq!(
             filter_slash_commands(&palette, "workers").first(),

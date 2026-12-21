@@ -12,6 +12,7 @@
 // keeps showing the active label; the picker simply omits the row).
 
 import type { ModelDto } from '../contract';
+import type { RecentModel } from './modelRecents';
 import { matchModels } from './modelSearch';
 import { mediaSearchTerms } from './inputMedia';
 import { formatContextWindow, modelDisplayName } from './format';
@@ -36,10 +37,10 @@ export interface ModelPickerRow {
 }
 
 export interface ModelPickerGroup {
-  /** `favourites` or `provider:<provider id>`. */
+  /** Stable group key, independent of the display label. */
   id: string;
   title: string;
-  kind: 'favourites' | 'provider';
+  kind: 'favourites' | 'recent' | 'provider';
   models: ModelPickerRow[];
 }
 
@@ -62,6 +63,7 @@ export interface ModelPickerModel {
 export interface ModelPickerInput {
   currentModelId: string;
   favouriteIds: readonly string[];
+  recentModels?: readonly RecentModel[];
   /** Ids hidden in Settings → Models; never shown in the picker. */
   hiddenIds: readonly string[];
   /** Exact serving route. A vendor prefix in a model id is not a route. */
@@ -163,12 +165,25 @@ export function buildModelPicker(
     });
   }
 
-  // Provider groups in catalog order (first appearance), excluding favourites —
-  // they already live in the Favourites section above.
+  // History changes browsing order only. A search still ranks exact ids
+  // independently, and an old route cannot select a different provider.
+  const recent = new Map<string, ModelDto>();
+  if (!input.query.trim()) {
+    for (const saved of input.recentModels ?? []) {
+      if (favourites.has(saved.id) || recent.has(saved.id)) continue;
+      const model = matchedModels.find((row) => row.id === saved.id && row.provider === saved.provider);
+      if (model) recent.set(model.id, model);
+    }
+    if (recent.size) {
+      groups.push({ id: 'recent', title: 'Recent', kind: 'recent', models: Array.from(recent.values(), makeRow) });
+    }
+  }
+
+  // Keep the remaining models in provider and catalog order.
   const providerOrder: string[] = [];
   const byProvider = new Map<string, ModelDto[]>();
   for (const model of matchedModels) {
-    if (favourites.has(model.id)) continue;
+    if (favourites.has(model.id) || recent.has(model.id)) continue;
     let bucket = byProvider.get(model.provider);
     if (bucket === undefined) {
       bucket = [];
@@ -195,6 +210,24 @@ export function buildModelPicker(
     providers,
     query: input.query.trim(),
   };
+}
+
+/** Provider folds affect browsing only. Searches and an explicit provider
+ * reveal their complete results without changing the user's folds. */
+export function browseModelGroups(
+  result: ModelPickerModel,
+  collapsed: ReadonlySet<string>,
+  providerFilter: string | null,
+) {
+  const browsing = !result.query && providerFilter === null;
+  const groups = result.groups.map((group) => {
+    const foldable = browsing && group.kind === 'provider';
+    return { ...group, foldable, folded: foldable && collapsed.has(group.id) };
+  });
+  const rows = browsing && collapsed.size
+    ? groups.flatMap((group) => group.folded ? [] : group.models)
+    : result.rows;
+  return { groups, rows };
 }
 
 /** Counts are scoped to the selected provider before applying text search. */

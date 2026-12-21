@@ -24,6 +24,7 @@ vi.mock('../components/TerminalPanel', async () => {
 });
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const project = '/work/demo';
+const other = '/work/other';
 const chat = session({ title: 'Terminal check' });
 const composer = () => document.querySelector<HTMLTextAreaElement>('.composer-input')!;
 const panel = () => document.querySelector<HTMLElement>('.terminal-panel');
@@ -42,7 +43,9 @@ beforeEach(() => {
       case 'bootstrap': return snapshot({ session: chat, sessions: [chat], workspace_path: project });
       case 'get_home_overview': return { workspace_path: project, sessions: [], projects: [] };
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
-      case 'list_empty_sessions': case 'list_projects':
+      case 'list_projects': return [{ path: other, name: 'Other', session_count: 0, updated_at: 22 }];
+      case 'open_workspace': return snapshot({ session: null, sessions: [], workspace_path: other });
+      case 'list_empty_sessions':
       case 'pending_questions': case 'pending_secret_requests': return [];
       default: throw new Error('Unexpected command ' + name);
     }
@@ -105,4 +108,19 @@ it('honors a custom shortcut and opens another terminal from the command palette
   await act(async () => command.click());
   expect(warm.mock.calls).toEqual([[project]]);
   expect(composer().value).toBe('unsent note');
+});
+
+it('requires a fresh terminal command after switching projects with the panel open', async () => {
+  await act(async () => root.render(createElement(App)));
+  await key(composer());
+  await vi.waitFor(() => expect(panel()?.hidden).toBe(false));
+  await key(window, { key: 'o', code: 'KeyO', altKey: false, shiftKey: true });
+  const row = host.querySelector<HTMLElement>('.palette-project-row[data-path="' + other + '"]')!;
+  await act(async () => row.click());
+  expect(invoke).toHaveBeenCalledWith('open_workspace', { path: other });
+  expect(panel()?.hidden).toBe(true);
+  expect(warm).not.toHaveBeenCalled();
+  await key(composer());
+  expect(panel()?.hidden).toBe(false);
+  expect(warm.mock.calls).toEqual([[other]]);
 });

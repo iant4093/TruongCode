@@ -1251,3 +1251,41 @@ fn mini_pty_enlarges_shell_permission_without_printing_it_to_scrollback() {
         assert!(!public.contains(private));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mini_pty_side_question_and_answer_never_enter_native_scrollback() {
+    let root = tempfile::tempdir().unwrap();
+    let cassette = root.path().join("fixture.jsonl");
+    let turn = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+        .lines()
+        .nth(3)
+        .unwrap();
+    fs::write(&cassette, format!("{turn}\n")).unwrap();
+    let server = MockCassetteServer::start(cassette).await;
+    let mut term = Pty::launch(root.path(), server.base_url(), &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"\x1b[200~/btw PRIVATE_SIDE_QUESTION\x1b[201~\r");
+    term.wait("Review side question");
+    term.wait("Ctrl+Y");
+    assert_eq!(server.request_count(), 0);
+    let review = term.mark;
+    term.send(b"\x19");
+    term.wait("All done");
+    assert!(!String::from_utf8_lossy(&term.bytes[review..term.mark]).contains(LEAVE));
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert_eq!(server.request_count(), 1);
+    let body = server.recorded_requests()[0].json().to_string();
+    assert!(body.contains("PRIVATE_SIDE_QUESTION"));
+    assert!(!body.contains("private_question"));
+    for private in [
+        "PRIVATE_SIDE_QUESTION",
+        "Review side question",
+        "All done",
+        "Side answer",
+    ] {
+        assert!(!public.contains(private), "{private}");
+    }
+    server.shutdown().await;
+}

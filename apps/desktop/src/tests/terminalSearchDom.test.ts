@@ -1870,3 +1870,132 @@ describe('side-by-side terminal ownership', () => {
     expect(terminal(2).disposed).toBe(false);
   });
 });
+
+describe('per-chat terminal starts and local tab names', () => {
+  const chat = { sessionId: 'one', createdAt: 101, parentId: null };
+  const other = { ...chat, sessionId: 'two' };
+  function beginName(index = 0) {
+    expect(dispatchKey(tabButtons()[index], { key: 'F2' }).defaultPrevented).toBe(true);
+    const field = container.querySelector<HTMLInputElement>('.terminal-name input');
+    if (!field) throw new Error('Missing terminal name field');
+    expect(document.activeElement).toBe(field);
+    return field;
+  }
+
+  it('follows the displayed owner only on explicit starts, including new split and blank draft', async () => {
+    const newTabRef = { current: null as ((workspace: string) => void) | null };
+    render({ chat, newTabRef });
+    await flush();
+    expect(contractMock.openTerminal.mock.calls[0].slice(2)).toEqual([chat, 'default', '/work/project', true]);
+    expect(contractMock.attachTerminal).toHaveBeenCalledWith('term-1', '/work/project', chat);
+    const previous = newTabRef.current;
+    const existing = terminal();
+    render({ chat: other, newTabRef });
+    act(() => previous?.('/work/project'));
+    await flush();
+    expect(contractMock.openTerminal).toHaveBeenCalledOnce();
+    clickTestId('terminal-split-button');
+    clickTestId('terminal-split-new');
+    await flush();
+    expect(contractMock.openTerminal.mock.calls[1][2]).toEqual(other);
+    expect(contractMock.attachTerminal).toHaveBeenLastCalledWith('term-2', '/work/project', other);
+    render({ chat: null, newTabRef });
+    await flush();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+    act(() => newTabRef.current?.('/work/project'));
+    await flush();
+    expect(contractMock.openTerminal.mock.calls[2][2]).toBeNull();
+    expect(contractMock.attachTerminal).toHaveBeenLastCalledWith('term-3', '/work/project');
+    expect(terminal()).toBe(existing);
+    expect(existing.disposed).toBe(false);
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+    existing.dataCb?.('first');
+    expect(contractMock.writeTerminal.mock.calls).toEqual([['term-1', 'first']]);
+  });
+
+  it.each(['open', 'attach'])('drops startup input after a chat changes and returns during %s', async (stage) => {
+    let release!: () => void;
+    if (stage === 'open') {
+      contractMock.openTerminal.mockImplementationOnce(() => new Promise((resolve) => {
+        release = () => resolve({ id: 'term-1', cwd: '/work/project/old', title: 'Old', shell: 'sh' });
+      }));
+    } else {
+      contractMock.attachTerminal.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+    }
+    render({ chat });
+    await flush();
+    terminal().dataCb?.('unsent input');
+    render({ chat: { ...chat, createdAt: 102 } });
+    render({ chat });
+    release();
+    await flush();
+    expect(contractMock.closeTerminal.mock.calls).toEqual([['term-1']]);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.attachTerminal).toHaveBeenCalledTimes(stage === 'open' ? 0 : 1);
+    expect(byTestId('terminal-error-overlay')?.textContent).toContain('Chat changed');
+    expect(contractMock.openTerminal).toHaveBeenCalledOnce();
+    render({ chat: other });
+    clickTestId('terminal-retry-button');
+    await flush();
+    expect(contractMock.openTerminal.mock.calls[1][2]).toEqual(other);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('supports local rename, cancel, reset and composition without shell input or new PTYs', async () => {
+    render({ chat });
+    await flush();
+    let field = beginName();
+    field.value = ' Local label 🧭 ';
+    expect(dispatchKey(field, { key: 'Enter', isComposing: true }).defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(field);
+    dispatchKey(field, { key: 'Enter' });
+    expect(tabButtons()[0].textContent).toBe('Local label 🧭');
+    expect(document.activeElement).toBe(tabButtons()[0]);
+    field = beginName();
+    field.value = 'using\u202econtrols';
+    dispatchKey(field, { key: 'Enter' });
+    expect(field.getAttribute('aria-invalid')).toBe('true');
+    expect(byTestId('terminal-notice')?.textContent).toContain('control characters');
+    dispatchKey(field, { key: 'Escape' });
+    expect(tabButtons()[0].textContent).toBe('Local label 🧭');
+    field = beginName();
+    field.value = 'on blur';
+    act(() => field.blur());
+    expect(tabButtons()[0].textContent).toBe('on blur');
+    field = beginName();
+    field.value = '';
+    dispatchKey(field, { key: 'Enter' });
+    expect(tabButtons()[0].textContent).toBe('Terminal 1');
+    expect(contractMock.openTerminal).toHaveBeenCalledOnce();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('keeps a label on its own tab across launch, reorder and restart and drops it on close', async () => {
+    render({ chat });
+    await flush();
+    let release!: () => void;
+    contractMock.openTerminal.mockImplementationOnce(() => new Promise((resolve) => {
+      release = () => resolve({ id: 'second', cwd: '/work/project', title: 'Host shell', shell: 'sh' });
+    }));
+    clickTestId('terminal-new-tab');
+    await flush();
+    const field = beginName(1);
+    field.value = 'local only';
+    dispatchKey(field, { key: 'Enter' });
+    release();
+    await flush();
+    expect(tabButtons()[1].textContent).toBe('local only');
+    dispatchKey(tabButtons()[1], { key: 'ArrowLeft', altKey: true });
+    expect(tabButtons()[0].textContent).toBe('local only');
+    act(() => listeners.exit?.({ id: 'second', code: 2, signal: null }));
+    clickTestId('terminal-restart-button');
+    await flush();
+    expect(tabButtons()[0].textContent).toBe('local only');
+    expect(JSON.stringify(contractMock.openTerminal.mock.calls)).not.toContain('local only');
+    act(() => container.querySelectorAll<HTMLButtonElement>('.terminal-tab-close')[0].click());
+    clickTestId('terminal-new-tab');
+    await flush();
+    expect(tabButtons().some((button) => button.textContent?.includes('local only'))).toBe(false);
+  });
+});

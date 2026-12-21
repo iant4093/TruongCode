@@ -51,6 +51,9 @@ function show(overrides: Partial<ComponentProps<typeof ModelPickerDialog>> = {})
 }
 
 const serving = () => host.querySelector<HTMLSelectElement>('#model-serving-provider')!;
+const fold = (provider: string) => button('[data-model-fold="provider:' + provider + '"]');
+const toggle = (provider: string) => act(() => fold(provider).click());
+
 function filterBy(provider: string) {
   act(() => {
     serving().focus();
@@ -230,6 +233,136 @@ it('keeps an unavailable provider selected until explicitly reset, even after a 
   expect(active()).toBe(exact.id);
   expect(details().textContent).toContain('Served byReplacement');
   expect(select).not.toHaveBeenCalled();
+});
+
+it('keeps the highlighted route and filter when clearing recent choices, including hidden history', () => {
+  const onClearRecent = vi.fn();
+  const recentModels = [alias, exact, other];
+  show({ recentModels, onClearRecent });
+  expect(host.querySelectorAll('.model-picker-group--recent .model-picker-row')).toHaveLength(2);
+  expect(host.querySelector('.model-picker-group--recent .model-picker-provider')?.textContent).toContain('OpenAI');
+  expect(active()).toBe(alias.id);
+  key('ArrowDown');
+  expect(active()).toBe(exact.id);
+  filterBy('openai');
+  expect(active()).toBe(exact.id);
+  act(() => button('[aria-label="Clear recent models"]').click());
+  expect(onClearRecent).toHaveBeenCalledOnce();
+  show({ recentModels: [], onClearRecent });
+  expect(host.querySelector('.model-picker-group--recent')).toBeNull();
+  expect(host.querySelector('.model-picker-clear-recent')).toBeNull();
+  expect(active()).toBe(exact.id);
+  expect(serving().value).toBe('openai');
+  expect(document.activeElement).toBe(search());
+  expect(select).not.toHaveBeenCalled();
+  expect(star).not.toHaveBeenCalled();
+  show({ recentModels: [other], hiddenModelIds: [other.id], onClearRecent });
+  expect(host.querySelector('.model-picker-group--recent')).toBeNull();
+  expect(button('[aria-label="Clear recent models"]')).not.toBeNull();
+});
+
+it('reveals matching folded providers without changing the browsing folds or redirecting Enter', () => {
+  show({ currentModelId: exact.id });
+  const control = fold('openai');
+  const group = host.querySelector<HTMLElement>('#' + control.getAttribute('aria-controls'))!;
+  expect(group.hidden).toBe(false);
+  toggle('openai');
+  expect(control.getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(control);
+  expect(group.hidden).toBe(true);
+  expect(active()).toBeUndefined();
+  expect(search().hasAttribute('aria-activedescendant')).toBe(false);
+  expect(details().textContent).toContain('Expand a provider');
+  act(() => search().focus());
+  key('Enter');
+  expect(select).not.toHaveBeenCalled();
+  type(exact.id);
+  expect(active()).toBe(exact.id);
+  expect(host.querySelector('.model-picker-fold')).toBeNull();
+  act(() => button('[aria-label="Clear model search"]').click());
+  expect(active()).toBeUndefined();
+  expect(fold('openai').getAttribute('aria-expanded')).toBe('false');
+  filterBy('openai');
+  expect(active()).toBe(exact.id);
+  expect(host.querySelector('.model-picker-fold')).toBeNull();
+  act(() => button('[aria-label="Clear provider filter"]').click());
+  expect(active()).toBeUndefined();
+  expect(fold('openai').getAttribute('aria-expanded')).toBe('false');
+  toggle('openai');
+  expect(active()).toBe(exact.id);
+  expect(select).not.toHaveBeenCalled();
+});
+
+it('uses one keyboard stop for the provider headings and preserves IME and modifier input', () => {
+  show();
+  const first = fold('anthropic');
+  const last = fold('openai');
+  expect(first.tabIndex).toBe(0);
+  expect(last.tabIndex).toBe(-1);
+  act(() => first.focus());
+  key('ArrowDown');
+  expect(document.activeElement).toBe(last);
+  expect(first.tabIndex).toBe(-1);
+  expect(last.tabIndex).toBe(0);
+  key('Home');
+  expect(document.activeElement).toBe(first);
+  key('End');
+  expect(document.activeElement).toBe(last);
+  key('ArrowLeft', { isComposing: true });
+  key('ArrowLeft', { shiftKey: true });
+  key('ArrowLeft', { repeat: true });
+  expect(last.getAttribute('aria-expanded')).toBe('true');
+  key('ArrowLeft');
+  expect(last.getAttribute('aria-expanded')).toBe('false');
+  expect(key('Enter', { repeat: true }).defaultPrevented).toBe(true);
+  expect(key(' ', { repeat: true }).defaultPrevented).toBe(true);
+  key('ArrowRight');
+  expect(last.getAttribute('aria-expanded')).toBe('true');
+  expect(document.activeElement).toBe(last);
+  key('ArrowRight');
+  expect(document.activeElement).toBe(search());
+  expect(active()).toBe(exact.id);
+  expect(select).not.toHaveBeenCalled();
+  key('Enter');
+  expect(select).toHaveBeenCalledExactlyOnceWith(exact.id);
+});
+
+it('preserves recent and favourite routes, skipping folded providers during row navigation', () => {
+  const recentModels = [exact];
+  show({ recentModels });
+  expect(host.querySelectorAll('.model-picker-fold')).toHaveLength(1);
+  toggle('anthropic');
+  expect(active()).toBe(alias.id);
+  act(() => search().focus());
+  key('ArrowUp');
+  expect(active()).toBe(exact.id);
+  key('ArrowDown');
+  expect(active()).toBe(alias.id);
+  act(() => fold('anthropic').focus());
+  show({ recentModels, models: [exact, alias] });
+  expect(document.activeElement).toBe(search());
+  expect(active()).toBe(alias.id);
+  expect(select).not.toHaveBeenCalled();
+});
+
+it('keeps all provider headings when folded and refuses to follow a stale route after expansion', () => {
+  show({ favouriteIds: [] });
+  for (const provider of ['openrouter', 'openai', 'anthropic']) toggle(provider);
+  expect(host.querySelectorAll('.model-picker-fold')).toHaveLength(3);
+  expect(host.querySelector('.model-picker-empty')).toBeNull();
+  expect(host.querySelectorAll('.model-picker-row')).toHaveLength(0);
+  act(() => search().focus());
+  key('ArrowDown');
+  key('Enter');
+  expect(select).not.toHaveBeenCalled();
+  show({ favouriteIds: [], models: [{ ...alias, provider: 'replacement' }, exact, other] });
+  expect(active()).toBeUndefined();
+  expect(details().textContent).toContain('This model changed');
+  key('Enter');
+  expect(select).not.toHaveBeenCalled();
+  key('ArrowDown');
+  expect(active()).toBe(alias.id);
+  expect(details().textContent).toContain('Served byReplacement');
 });
 
 it('requires a fresh highlighted choice after removal or reassignment while filtering', () => {

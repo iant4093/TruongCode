@@ -31,6 +31,9 @@ pub struct Usage {
     pub titles: u64,
     #[serde(skip_serializing_if = "zero")]
     pub compactions: u64,
+    /// Metered standalone side questions, without stored chat content.
+    #[serde(skip_serializing_if = "zero")]
+    pub asides: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -256,7 +259,7 @@ fn read(
          )
          SELECT model,sum(kind='step'),sum(input),sum(output),sum(reads),sum(writes),total(cost),
                 sum(CASE WHEN input=0 THEN reads+writes ELSE 0 END),
-                sum(kind='title'),sum(kind='compaction')
+                sum(kind='title'),sum(kind='compaction'),sum(kind='aside')
          FROM requests GROUP BY model ORDER BY count(*) DESC,model"))?;
     let rows = query.query_map(window, |row| {
         Ok(ModelUsage {
@@ -266,6 +269,7 @@ fn read(
                 steps: count(row, 1)?,
                 titles: count(row, 8)?,
                 compactions: count(row, 9)?,
+                asides: count(row, 10)?,
                 input_tokens: count(row, 2)?,
                 output_tokens: count(row, 3)?,
                 cache_read_tokens: count(row, 4)?,
@@ -281,6 +285,7 @@ fn read(
         usage.steps += model.usage.steps;
         usage.titles += model.usage.titles;
         usage.compactions += model.usage.compactions;
+        usage.asides += model.usage.asides;
         usage.input_tokens += model.usage.input_tokens;
         usage.output_tokens += model.usage.output_tokens;
         usage.cache_read_tokens += model.usage.cache_read_tokens;
@@ -317,6 +322,65 @@ mod tests {
     use super::*;
     use crate::repository::{NewSession, SqliteRepository};
     use opencode_core::{Message, MessagePart, Role};
+
+    #[test]
+    fn auxiliary_side_questions_count_once_without_a_reply_day_or_step() {
+        use opencode_core::agent::{AuxiliaryKind, AuxiliaryUsage, MessageStore};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stats.db");
+        let db = SqliteRepository::open(&path).unwrap();
+        let session = db
+            .create_session(&NewSession::new("/workspace", "main"))
+            .unwrap();
+        let row = AuxiliaryUsage {
+            id: uuid::Uuid::new_v4(),
+            session_id: session.id,
+            kind: AuxiliaryKind::Aside,
+            model_id: "ask".into(),
+            usage: opencode_core::TokenUsage {
+                input_tokens: 11,
+                output_tokens: 9,
+                ..Default::default()
+            },
+            cost_usd: 0.015,
+            created_at: 125,
+        };
+        db.record_auxiliary_usage(&row).unwrap();
+        db.record_auxiliary_usage(&row).unwrap();
+        let report = StatsScan::default()
+            .read_workspace(&path, "/workspace", 100, 200)
+            .unwrap();
+        assert!(report.activity.is_empty());
+        assert_eq!(
+            (
+                report.user_messages,
+                report.assistant_messages,
+                report.usage.steps
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (
+                report.usage.titles,
+                report.usage.compactions,
+                report.usage.asides
+            ),
+            (0, 0, 1)
+        );
+        assert_eq!(report.usage.cost_usd, 0.015);
+        assert_eq!(report.models.len(), 1);
+        assert_eq!(report.models[0].usage.asides, 1);
+        assert_eq!(report.models[0].usage.input_tokens, 11);
+        assert_eq!(report.models[0].usage.output_tokens, 9);
+        assert_eq!(read_stats(&path, None, 0, 125).unwrap().usage.asides, 0);
+        assert_eq!(
+            read_stats(&path, Some("/other"), 100, 200)
+                .unwrap()
+                .usage
+                .asides,
+            0
+        );
+    }
 
     #[test]
     fn auxiliary_requests_are_local_to_the_original_session_and_time_without_extra_steps() {
@@ -443,6 +507,7 @@ mod tests {
         let json = serde_json::to_value(stats).unwrap();
         assert!(json["usage"].get("titles").is_none());
         assert!(json["usage"].get("compactions").is_none());
+        assert!(json["usage"].get("asides").is_none());
         let connection =
             Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let count: i64 = connection

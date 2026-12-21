@@ -13,6 +13,8 @@ pub enum AuxiliaryKind {
     Title,
     /// A history summary, including a prepared summary that was discarded.
     Compaction,
+    /// A one-off side question. Its prompt and answer stay off the transcript.
+    Aside,
 }
 
 /// One provider request, without chat contents or generated text.
@@ -36,7 +38,7 @@ pub struct AuxiliaryUsage {
 
 /// Owned by the stream consumer. Finalize once on every exit, including
 /// timeouts, interrupted streams and discarded background summaries.
-pub(super) struct Meter<'a> {
+pub struct Meter<'a> {
     session_id: Uuid,
     kind: AuxiliaryKind,
     model: &'a ModelSpec,
@@ -48,7 +50,9 @@ pub(super) struct Meter<'a> {
 }
 
 impl<'a> Meter<'a> {
-    pub(super) fn new(
+    /// Start one standard-speed provider request. Dropping the meter
+    /// records only reported counters or charges, including on cancellation.
+    pub fn new(
         session_id: Uuid,
         kind: AuxiliaryKind,
         model: &'a ModelSpec,
@@ -68,7 +72,8 @@ impl<'a> Meter<'a> {
         }
     }
 
-    pub(super) fn observe(&mut self, chunk: StreamChunk) {
+    /// Observe a cumulative usage or charge chunk. No text is retained.
+    pub fn observe(&mut self, chunk: StreamChunk) {
         match chunk {
             StreamChunk::ProviderCharge { usd } if usd.is_finite() && usd >= 0.0 => {
                 self.charge = Some(usd);
@@ -86,7 +91,7 @@ impl Drop for Meter<'_> {
         }
         let usage = self.tokens.unwrap_or_default();
         let cost_usd = self.charge.unwrap_or_else(|| {
-            // Neither title generation nor summarization requests Fast mode.
+            // Auxiliary requests never use Fast mode.
             if self.direct {
                 pricing::tier_cost_usd(self.model, &usage, ServiceTier::Standard)
             } else {
@@ -106,7 +111,7 @@ impl Drop for Meter<'_> {
             self.events.publish(AgentEvent::Error {
                 session_id: Some(self.session_id),
                 message:
-                    "Could not save usage for a title or summary. Recorded cost may be incomplete."
+                    "Could not save usage for an additional request. Recorded cost may be incomplete."
                         .into(),
                 fatal: false,
             });

@@ -20,7 +20,7 @@
 //! Commands (all async, so the webview never blocks on a slow PTY write):
 //!
 //! * `terminal_open(cwd?, cols, rows, shell?, expectedWorkspace, deferOutput?) -> TerminalInfo`
-//! * `terminal_attach(id, expectedWorkspace)` releases a deferred reader.
+//! * `terminal_attach(id, expectedWorkspace, cwd?)` releases a deferred reader.
 //! * `terminal_write(id, data)`
 //! * `terminal_resize(id, cols, rows)`
 //! * `terminal_list() -> TerminalInfo[]`
@@ -44,8 +44,8 @@
 //!   escalates to `SIGKILL` if the process has not exited after a short grace
 //!   period. On Windows the child is terminated and the ConPTY master dropped
 //!   so the blocked reader observes EOF. No orphan shells are left behind.
-//! * The working directory is the canonical active workspace; an optional
-//!   `cwd` is accepted only when it canonicalizes inside that workspace.
+//! * The host resolves `cwd` from the displayed session's saved directory.
+//!   A draft opens at the workspace root. Never accept a browser path.
 //! * Provider `*_API_KEY` environment variables are scrubbed from the shell
 //!   environment (matching the `bash` tool and MCP children); `TERM`,
 //!   `COLORTERM` and the rest of the user's environment are inherited, and
@@ -1620,7 +1620,23 @@ pub(crate) fn checked_terminal_cwd(
     resolve_terminal_cwd(workspace, cwd)
 }
 
-/// Open a new terminal in the active workspace (`cwd` must stay inside it).
+/// Only identity crosses IPC. Resolve the saved directory on the host and
+/// require the same owner and physical directory before releasing output.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct TerminalChat {
+    pub(crate) session_id: Uuid,
+    pub(crate) created_at: i64,
+    pub(crate) parent_id: Option<Uuid>,
+}
+
+fn terminal_chat(cwd: Option<serde_json::Value>) -> Result<Option<TerminalChat>, String> {
+    cwd.map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| "Choose a chat directory inside the active workspace.".to_owned())
+}
+
+/// Open a new terminal in the displayed chat (`cwd` is its owner or null).
 ///
 /// `shell` is optional and backward compatible: omitted/`null`/`"default"`
 /// keep the `$SHELL` login shell. Curated ids (`zsh`, `bash`, `sh`; Windows:
@@ -1630,7 +1646,7 @@ pub(crate) fn checked_terminal_cwd(
 #[tauri::command]
 pub async fn terminal_open<R: tauri::Runtime>(
     app: AppHandle<R>,
-    cwd: Option<String>,
+    cwd: Option<serde_json::Value>,
     cols: u16,
     rows: u16,
     shell: Option<String>,
@@ -1643,20 +1659,23 @@ pub async fn terminal_open<R: tauri::Runtime>(
     let terminals = app
         .try_state::<Arc<TerminalManager>>()
         .ok_or("Terminal is unavailable.")?;
-    let workspace = runtime.workspace_root().await?;
-    let target = checked_terminal_cwd(&workspace, &expected_workspace, cwd.as_deref())?;
-    if defer_output == Some(true) {
-        terminals.open_deferred(
-            &target,
-            cols,
-            rows,
-            shell.as_deref(),
-            &expected_workspace,
-            Duration::from_secs(15),
-        )
-    } else {
-        terminals.open_with_shell(&target, cols, rows, shell.as_deref())
-    }
+    let chat = terminal_chat(cwd)?;
+    runtime
+        .with_terminal_directory(&expected_workspace, chat, |target, owner| {
+            if defer_output == Some(true) {
+                terminals.open_deferred(
+                    target,
+                    cols,
+                    rows,
+                    shell.as_deref(),
+                    owner,
+                    Duration::from_secs(15),
+                )
+            } else {
+                terminals.open_with_shell(target, cols, rows, shell.as_deref())
+            }
+        })
+        .await
 }
 
 /// Release the reader only after the workbench can route its first event.
@@ -1666,10 +1685,14 @@ pub async fn terminal_attach(
     terminals: State<'_, Arc<TerminalManager>>,
     id: String,
     expected_workspace: String,
+    cwd: Option<serde_json::Value>,
 ) -> Result<(), String> {
-    let workspace = runtime.workspace_root().await?;
-    checked_terminal_cwd(&workspace, &expected_workspace, None)?;
-    terminals.attach(&id, &expected_workspace)
+    let chat = terminal_chat(cwd)?;
+    runtime
+        .with_terminal_directory(&expected_workspace, chat, |_, owner| {
+            terminals.attach(&id, owner)
+        })
+        .await
 }
 
 /// List the selectable terminal shells (`default` + curated names) with

@@ -167,7 +167,7 @@ mod view;
 mod worker_snapshots;
 pub use worker_snapshots::{snapshot_worker, WorkerSnapshots};
 
-pub use auxiliary::{AuxiliaryKind, AuxiliaryUsage};
+pub use auxiliary::{AuxiliaryKind, AuxiliaryUsage, Meter as AuxiliaryMeter};
 pub use compaction::{
     context_tokens, AutoCompaction, CompactionBudget, CompactionResult, COMPACTION_SYSTEM_PROMPT,
     DEFAULT_COMPACTION_THRESHOLD, TODO_SECTION_HEADING,

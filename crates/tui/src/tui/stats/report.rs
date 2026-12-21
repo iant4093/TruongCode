@@ -65,10 +65,10 @@ fn levels(activity: &[(i64, u64)]) -> Vec<(i64, usize)> {
 }
 
 fn model_line(display: &str, usage: &Usage) -> String {
-    let additional = if usage.titles > 0 || usage.compactions > 0 {
+    let additional = if usage.titles > 0 || usage.compactions > 0 || usage.asides > 0 {
         format!(
-            " · Titles {} · Compactions {}",
-            usage.titles, usage.compactions
+            " · Titles {} · Compactions {} · Side questions {}",
+            usage.titles, usage.compactions, usage.asides
         )
     } else {
         String::new()
@@ -131,6 +131,7 @@ impl Labels {
                 other.steps = other.steps.saturating_add(u.steps);
                 other.titles = other.titles.saturating_add(u.titles);
                 other.compactions = other.compactions.saturating_add(u.compactions);
+                other.asides = other.asides.saturating_add(u.asides);
                 other.input_tokens = other.input_tokens.saturating_add(u.input_tokens);
                 other.output_tokens = other.output_tokens.saturating_add(u.output_tokens);
                 other.cache_read_tokens =
@@ -141,7 +142,7 @@ impl Labels {
                 other.cost_usd += u.cost_usd;
             }
         }
-        if other.steps > 0 || other.titles > 0 || other.compactions > 0 {
+        if other.steps > 0 || other.titles > 0 || other.compactions > 0 || other.asides > 0 {
             models.push(model_line("Other models", &other));
         }
 
@@ -187,12 +188,12 @@ impl Labels {
                 money(totals.cost_usd)
             ),
         ];
-        if totals.titles > 0 || totals.compactions > 0 {
+        if totals.titles > 0 || totals.compactions > 0 || totals.asides > 0 {
             summary.insert(
                 1,
                 format!(
-                    "Additional requests in total · Titles {} · Compactions {}",
-                    totals.titles, totals.compactions
+                    "Additional requests in total · Titles {} · Compactions {} · Side questions {}",
+                    totals.titles, totals.compactions, totals.asides
                 ),
             );
         }
@@ -206,7 +207,8 @@ impl Labels {
             has_history: stats.sessions > 0
                 || stats.subagents > 0
                 || totals.titles > 0
-                || totals.compactions > 0,
+                || totals.compactions > 0
+                || totals.asides > 0,
             first_day: if from == 0 {
                 stats
                     .activity
@@ -236,6 +238,7 @@ mod tests {
         let usage = || Usage {
             titles: 1,
             compactions: 2,
+            asides: 3,
             input_tokens: 14,
             output_tokens: 2,
             cost_usd: 0.5,
@@ -263,6 +266,8 @@ mod tests {
             .contains("Titles 1 · Compactions 2"));
         let models = report.models.join(" ");
         assert!(models.contains("Other models · 0 steps · Titles 1 · Compactions 2"));
+        assert!(models.contains("Side questions 3"));
+        assert!(report.summary.join(" ").contains("Side questions 3"));
         assert!(!models.contains("private-deployment"));
     }
 
