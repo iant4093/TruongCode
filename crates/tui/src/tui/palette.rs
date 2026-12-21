@@ -5,6 +5,7 @@ use std::fmt;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use opencode_integrations::config::validate_command_name_format;
+use opencode_storage::review::ReviewSource;
 use uuid::Uuid;
 
 use super::{
@@ -22,6 +23,7 @@ pub(super) const INVALID: &str = "Use one line of up to 128 characters.";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Native(Builtin),
+    GitDiff(ReviewSource),
     Custom(usize),
     Setting(usize),
     Editor(super::editor_context::Action, Uuid),
@@ -301,6 +303,8 @@ impl Row {
             }
             Action::Native(Builtin::Queue) => "Opening the queue pauses waiting prompts.",
             Action::Native(Builtin::Diff) => "Read-only review of this chat’s live edits. The draft stays in place.",
+            Action::GitDiff(ReviewSource::Branch) => "Compare the branch and local edits with the merge base. Your draft stays in place.",
+            Action::GitDiff(_) => "Review staged, unstaged and untracked files. Your draft stays in place.",
             Action::Native(Builtin::Workers) => {
                 "Check worker status and recorded cost. Opening an idle worker needs an empty draft."
             }
@@ -399,6 +403,25 @@ impl AppState {
         };
         for (index, entry) in self.commands.iter().enumerate() {
             match entry.kind {
+                SlashCommandKind::Builtin(Builtin::Diff) => {
+                    add(Row::native(Builtin::Diff));
+                    for (source, title, command) in [
+                        (
+                            ReviewSource::Uncommitted,
+                            "Review Git worktree changes",
+                            "diff worktree",
+                        ),
+                        (
+                            ReviewSource::Branch,
+                            "Review Git branch changes",
+                            "diff branch",
+                        ),
+                    ] {
+                        let mut row = Row::new(Action::GitDiff(source), title, "Workspace", "");
+                        row.command = command.into();
+                        add(row);
+                    }
+                }
                 SlashCommandKind::Builtin(command) => add(Row::native(command)),
                 SlashCommandKind::Custom
                     if entry.name.len() <= 32
@@ -645,6 +668,7 @@ impl AppState {
             return Vec::new();
         }
         match row.action {
+            Action::GitDiff(source) => return self.request_diff_source(false, source),
             Action::Native(native) => match native {
                 Model => self.open_models(),
                 Agent => self.open_agents(),

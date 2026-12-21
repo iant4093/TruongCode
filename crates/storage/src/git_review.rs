@@ -40,6 +40,8 @@
 //! [`MAX_REVIEW_GIT_TIME`]. List output and individual Git commands are
 //! output-capped as well; a cut list sets `totals.truncated`.
 
+mod guarded;
+pub use guarded::review_git_changes_guarded;
 mod isolation;
 mod untracked;
 
@@ -447,11 +449,28 @@ pub fn review_git_changes_with_options(
     base: Option<&str>,
     options: GitReviewOptions,
 ) -> Result<SessionReview, SnapshotError> {
+    run_review(workspace_root, session_id, source, base, options, None)
+}
+
+fn run_review(
+    workspace_root: &Path,
+    session_id: Uuid,
+    source: ReviewSource,
+    base: Option<&str>,
+    options: GitReviewOptions,
+    policy: guarded::Policy<'_>,
+) -> Result<SessionReview, SnapshotError> {
     let deadline = Instant::now() + MAX_REVIEW_GIT_TIME;
     let repo = detect_repo(workspace_root, deadline)?
         .ok_or_else(|| SnapshotError::Other("Not a git repository.".to_owned()))?;
     let runner = &repo.runner;
-    let info = inspect_repo(runner);
+    // The guarded worktree view never exposes branch metadata. It only
+    // needs HEAD, so avoid enumerating refs and remotes for this source.
+    let info = if policy.is_some() && source == ReviewSource::Uncommitted {
+        ReviewGitInfo::default()
+    } else {
+        inspect_repo(runner)
+    };
 
     let mut review = SessionReview::empty(session_id, None);
     review.source = source;
@@ -466,15 +485,16 @@ pub fn review_git_changes_with_options(
             review.label = Some("Working tree".to_owned());
             match head_commit(runner)? {
                 Some(_) => {
-                    let tracked = collect_tracked(runner, "HEAD", ignore_whitespace)?;
+                    let tracked = collect_tracked(runner, "HEAD", ignore_whitespace, policy)?;
                     let (untracked, untracked_truncated) =
-                        collect_worktree_paths(runner, &repo, true)?;
+                        collect_worktree_paths(runner, &repo, true, policy)?;
                     let pending = merge_pending(tracked.entries, &tracked.stats, untracked);
                     let truncated = tracked.truncated || untracked_truncated;
                     (pending, truncated, Some("HEAD".to_owned()))
                 }
                 None => {
-                    let (paths, mut truncated) = collect_worktree_paths(runner, &repo, false)?;
+                    let (paths, mut truncated) =
+                        collect_worktree_paths(runner, &repo, false, policy)?;
                     // There is no baseline commit: a file exists "since the
                     // empty tree" only while it is still on disk. A path that
                     // was staged and then removed again has no net change.
@@ -504,8 +524,9 @@ pub fn review_git_changes_with_options(
             let merge_base = merge_base(runner, &base_sha, &label)?;
             review.base = Some(label.clone());
             review.label = Some(format!("vs {label}"));
-            let tracked = collect_tracked(runner, &merge_base, ignore_whitespace)?;
-            let (untracked, untracked_truncated) = collect_worktree_paths(runner, &repo, true)?;
+            let tracked = collect_tracked(runner, &merge_base, ignore_whitespace, policy)?;
+            let (untracked, untracked_truncated) =
+                collect_worktree_paths(runner, &repo, true, policy)?;
             let pending = merge_pending(tracked.entries, &tracked.stats, untracked);
             let truncated = tracked.truncated || untracked_truncated;
             (pending, truncated, Some(merge_base))
@@ -524,6 +545,7 @@ pub fn review_git_changes_with_options(
         pending,
         truncated,
         ignore_whitespace,
+        policy,
     )?;
     review.totals = review_totals(&files, any_truncated);
     review.files = files;
@@ -601,6 +623,7 @@ fn assemble_files(
     pending: BTreeMap<String, PendingFile>,
     mut any_truncated: bool,
     ignore_whitespace: bool,
+    policy: guarded::Policy<'_>,
 ) -> Result<(Vec<ReviewFile>, bool), SnapshotError> {
     let capped_by_count = pending.len() > MAX_REVIEW_FILES;
     any_truncated |= capped_by_count;
@@ -608,6 +631,10 @@ fn assemble_files(
     let mut files: Vec<ReviewFile> = Vec::with_capacity(pending.len().min(MAX_REVIEW_FILES));
 
     for (path, entry) in pending.into_iter().take(MAX_REVIEW_FILES) {
+        guarded::root(policy)?;
+        if !guarded::allowed(policy, &path, entry.old_path.as_deref()) {
+            continue;
+        }
         if Instant::now() >= runner.deadline {
             any_truncated = true;
             files.push(ReviewFile {
@@ -714,6 +741,10 @@ fn assemble_files(
         let cut_by_size = output.truncated;
         remaining_total = remaining_total.saturating_sub(output.stdout.len());
         let bytes = output.stdout;
+        if policy.is_some() && !guarded::exact_patch(&bytes, &path, entry.old_path.as_deref()) {
+            any_truncated = true;
+            continue;
+        }
 
         if bytes.contains(&0) {
             any_truncated |= cut_by_size;
@@ -1004,7 +1035,9 @@ fn collect_tracked(
     runner: &GitRunner,
     diff_ref: &str,
     ignore_whitespace: bool,
+    policy: guarded::Policy<'_>,
 ) -> Result<TrackedChanges, SnapshotError> {
+    guarded::root(policy)?;
     let mut name_args: Vec<&str> = vec![
         "diff",
         "--no-color",
@@ -1030,7 +1063,14 @@ fn collect_tracked(
     let mut entries = parse_name_status_lenient(&name_output.stdout, name_output.truncated)?;
     // Defense in depth: only workspace-relative paths that pass the shared
     // path validator are ever joined to the workspace or passed to Git.
+    let mut visible = 0;
     entries.retain(|entry| {
+        // A guarded client may perform filesystem checks on each endpoint.
+        // Stop calling it after the first visible overflow or deadline.
+        if policy.is_some() && (visible > MAX_REVIEW_FILES || Instant::now() >= runner.deadline) {
+            truncated = true;
+            return false;
+        }
         // Git paths are bytes; lossy decoding of an invalid-UTF-8 filename is
         // not a usable pathspec, so skip and flag it as an omission.
         let path_ok =
@@ -1043,6 +1083,8 @@ fn collect_tracked(
         if !keep {
             truncated = true;
         }
+        let keep = keep && guarded::allowed(policy, &entry.path, entry.old_path.as_deref());
+        visible += usize::from(keep);
         keep
     });
 
@@ -1061,7 +1103,18 @@ fn collect_tracked(
         // Same filter as the listing/diff so counts match the visible patch.
         numstat_args.push("--ignore-all-space");
     }
-    numstat_args.extend(["--numstat", "-z", diff_ref, "--", "."]);
+    numstat_args.extend(["--numstat", "-z", diff_ref, "--"]);
+    if policy.is_some() {
+        truncated |= entries.len() > MAX_REVIEW_FILES;
+        entries.truncate(MAX_REVIEW_FILES);
+        let stats = guarded::stats(runner, &numstat_args, &entries, policy, &mut truncated)?;
+        return Ok(TrackedChanges {
+            entries,
+            stats,
+            truncated,
+        });
+    }
+    numstat_args.push(".");
     let numstat_output = runner.run_output(&numstat_args, MAX_REVIEW_GIT_LIST_BYTES)?;
     if !numstat_output.success && !numstat_output.truncated {
         return Err(runner.failure(&numstat_args, &numstat_output));
@@ -1120,7 +1173,9 @@ fn collect_worktree_paths(
     runner: &GitRunner,
     repo: &RepoContext,
     untracked_only: bool,
+    policy: guarded::Policy<'_>,
 ) -> Result<(Vec<String>, bool), SnapshotError> {
+    guarded::root(policy)?;
     let args = [
         "status",
         "--porcelain=v1",
@@ -1142,6 +1197,11 @@ fn collect_worktree_paths(
         .split(|byte| *byte == 0)
         .filter(|chunk| !chunk.is_empty())
     {
+        if policy.is_some() && (paths.len() > MAX_REVIEW_FILES || Instant::now() >= runner.deadline)
+        {
+            truncated = true;
+            break;
+        }
         if chunk.len() < 4 {
             truncated = true;
             continue;
@@ -1160,6 +1220,9 @@ fn collect_worktree_paths(
         };
         match validate_relative_path(&relative) {
             Ok(_) => {
+                if !guarded::allowed(policy, &relative, None) {
+                    continue;
+                }
                 // `git status` lists a nested repository as `dir/`; the review
                 // never descends into it and flags the omission as truncated.
                 let is_dir = std::fs::symlink_metadata(repo.workspace.join(&relative))

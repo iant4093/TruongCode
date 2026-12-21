@@ -3912,6 +3912,28 @@ fn safety_shortcuts_remain_visible_above_a_long_custom_command_list() {
 }
 
 #[test]
+fn help_separates_long_slash_names_from_descriptions_in_both_columns() {
+    let mut state = dashboard_state().with_commands(
+        ["review-stage", "review-branch"]
+            .into_iter()
+            .map(|name| SlashCommand::custom(name, "Inspect the changes", "Show the diff"))
+            .collect(),
+    );
+    state.open_help();
+    for width in [100, 150] {
+        let text = question_text(&state, width, 120);
+        assert_contains(
+            &text,
+            &[
+                "/review-stage Inspect the changes",
+                "/review-branch Inspect the changes",
+            ],
+            "separate command names",
+        );
+    }
+}
+
+#[test]
 fn terminal_help_keeps_local_slash_actions_discoverable_with_safety_controls_first() {
     let mut state = dashboard_state();
     state.open_help();
@@ -3937,6 +3959,8 @@ fn terminal_help_keeps_local_slash_actions_discoverable_with_safety_controls_fir
         &[
             "/workers",
             "/mcps",
+            "/diff worktree",
+            "/diff branch",
             "/todos",
             "/lineage",
             "/jobs",

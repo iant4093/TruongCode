@@ -1,0 +1,293 @@
+//! Cancellable, read-only Git review. Only validated display rows return
+//! from the worker. Losing the modal drops the request's only strong token.
+use super::{
+    excerpt_host::reference_protection, Background, Host, NoticeKind, Overlay, SessionRecord,
+};
+use crate::{
+    tui::{
+        editor::ProtectedValues,
+        file_search::workspace_context,
+        state::diff::{git_path, GitChanges},
+    },
+    worktrees::WorkspaceDirectory,
+};
+use opencode_core::{secret_redaction::Redactor, PermissionAction, ToolContext};
+use opencode_storage::{git_review::review_git_changes_guarded, review::ReviewSource};
+use opencode_tools::path_guard::{guard_workspace_path, DenyFilter, GuardedPath};
+use std::{path::Path, sync::Arc};
+use uuid::Uuid;
+
+pub(super) struct Reply {
+    ticket: Uuid,
+    source: ReviewSource,
+    session: SessionRecord,
+    agent: Option<String>,
+    pin: WorkspaceDirectory,
+    changes: Option<GitChanges>,
+}
+
+struct Access {
+    ctx: ToolContext,
+    source: ReviewSource,
+    base: ToolContext,
+    filters: [DenyFilter; 2],
+    protected: ProtectedValues,
+    redactor: Redactor,
+}
+
+impl Access {
+    fn new(host: &Host, source: ReviewSource, protected: ProtectedValues) -> Option<Self> {
+        let ctx = workspace_context(&host.runner, "git-review".into());
+        // A custom agent must not relax the project's own restrictions.
+        let mut base = ctx.clone();
+        base.permission_requester = host.runtime.permission_engine.clone();
+        let filters = [
+            DenyFilter::new(&ctx, PermissionAction::Glob).ok()?,
+            DenyFilter::new(&base, PermissionAction::Glob).ok()?,
+        ];
+        let redactor = protected.output_redactor();
+        let access = Self {
+            ctx,
+            source,
+            base,
+            filters,
+            protected,
+            redactor,
+        };
+        access.root().then_some(access)
+    }
+
+    fn permitted(&self, action: PermissionAction, value: &str) -> bool {
+        [&self.ctx, &self.base].iter().all(|context| {
+            !context
+                .permission_requester
+                .is_explicitly_denied(action, value)
+        })
+    }
+
+    fn path_allowed(&self, path: &str) -> bool {
+        // DenyFilter covers absolute spellings, ancestors and aliases.
+        // Check relative rules before even resolving a candidate on disk.
+        Path::new(path).ancestors().all(|ancestor| {
+            let Some(value) = ancestor.to_str() else {
+                return false;
+            };
+            value.is_empty()
+                || (self.permitted(PermissionAction::Read, value)
+                    && self.permitted(PermissionAction::Glob, value))
+        }) && {
+            let logical = self.ctx.workspace_root.join(path);
+            let candidate = GuardedPath {
+                canonical: logical.clone(),
+                logical,
+            };
+            self.filters
+                .iter()
+                .all(|filter| !filter.blocked(&candidate))
+        }
+    }
+
+    fn root(&self) -> bool {
+        !self.ctx.cancel.is_cancelled()
+            && [
+                ".",
+                ".git",
+                ".git/config",
+                ".git/HEAD",
+                ".git/index",
+                ".git/objects",
+                ".git/refs",
+            ]
+            .into_iter()
+            .all(|name| self.path_allowed(name))
+            && [
+                "git",
+                "git config",
+                "git rev-parse",
+                "git status",
+                "git diff",
+                "git status --porcelain=v1",
+                "git diff --name-status",
+                "git diff --numstat",
+            ]
+            .into_iter()
+            .all(|cmd| self.permitted(PermissionAction::Shell, cmd))
+            && (self.source != ReviewSource::Branch
+                || [
+                    "git branch",
+                    "git merge-base",
+                    "git symbolic-ref",
+                    "git for-each-ref",
+                    "git remote",
+                ]
+                .into_iter()
+                .all(|cmd| self.permitted(PermissionAction::Shell, cmd)))
+    }
+
+    fn file(&self, path: &str) -> bool {
+        if !git_path(path, &self.protected, &self.redactor) || !self.path_allowed(path) {
+            return false;
+        }
+        let Ok(guarded) = guard_workspace_path(&self.ctx, path) else {
+            return false;
+        };
+        if guarded.logical != self.ctx.workspace_root.join(path)
+            || self.filters.iter().any(|filter| filter.blocked(&guarded))
+            || crate::runtime::strip_verbatim_prefix(guarded.canonical) != guarded.logical
+        {
+            return false;
+        }
+        match guarded.logical.symlink_metadata() {
+            Ok(metadata) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if metadata.nlink() != 1 {
+                        return false;
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if metadata.file_attributes() & 0x400 != 0 {
+                        return false;
+                    }
+                }
+                metadata.is_file()
+            }
+            // Deleted files and the source side of a rename may be gone.
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+}
+
+impl Host {
+    fn git_owner(&self) -> Option<SessionRecord> {
+        let row = self.prompt_owner(self.session_id)?;
+        let config = self.runner.config();
+        if self.active_job.is_some()
+            || self.turn_runner.is_some()
+            || !self.state.tab_idle()
+            || self.runner.is_cancelled()
+            || self.active_agent != self.state.active_agent
+            || self.runner.mode() != self.state.mode
+            || row.mode != self.state.mode
+            || row.model_id != self.state.model_id
+            || config.model.id != self.state.model_id
+            || self.runtime.repository.get_session_agent(row.id).ok()? != self.active_agent
+            || !config.tools.iter().any(|tool| {
+                tool.name() == "read"
+                    && tool.is_read_only()
+                    && tool.permission_action() == Some(PermissionAction::Read)
+            })
+        {
+            return None;
+        }
+        Some(row)
+    }
+
+    fn git_unavailable(&mut self) {
+        self.state.close_overlay();
+        self.state.push_notice(
+            NoticeKind::Warning,
+            "Git review unavailable. Check the workspace, permissions and comparison base.",
+        );
+    }
+
+    pub(super) fn open_git_diff(
+        &mut self,
+        ticket: Uuid,
+        source: ReviewSource,
+        protected: ProtectedValues,
+    ) {
+        let Some(session) = self.git_owner() else {
+            return self.git_unavailable();
+        };
+        let Some(access) = Access::new(self, source, protected) else {
+            return self.git_unavailable();
+        };
+        let Ok(pin) = WorkspaceDirectory::open(&self.runtime.workspace_root) else {
+            return self.git_unavailable();
+        };
+        // A cancelled Git command may still be draining its bounded pipes.
+        // Keep room for an immediate retry without allowing unbounded jobs.
+        let Ok(permit) = self.git_reviews.clone().try_acquire_owned() else {
+            self.state.close_overlay();
+            self.state.push_notice(
+                NoticeKind::Info,
+                "Wait for the previous Git review to stop.",
+            );
+            return;
+        };
+        let Overlay::Diff(menu) = &mut self.state.overlay else {
+            return;
+        };
+        menu.pending = None;
+        let cancel = Arc::downgrade(menu.loading.insert(Arc::new(ticket)));
+        let sender = self.bg_tx.clone();
+        let agent = self.active_agent.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let changes = review_git_changes_guarded(
+                &access.ctx.workspace_root,
+                session.id,
+                source,
+                None,
+                |path| {
+                    if cancel.strong_count() == 0 || access.ctx.cancel.is_cancelled() {
+                        return false;
+                    }
+                    if path == "." {
+                        pin.is_current() && access.root()
+                    } else {
+                        access.file(path)
+                    }
+                },
+            )
+            .ok()
+            .filter(|review| {
+                review.session_id == session.id && review.source == source && review.is_git
+            })
+            .map(|review| GitChanges::read(review, &access.protected, &access.redactor));
+            if cancel.strong_count() != 0 {
+                let _ = sender.send(Background::GitDiff(Box::new(Reply {
+                    ticket,
+                    source,
+                    session,
+                    agent,
+                    pin,
+                    changes,
+                })));
+            }
+        });
+    }
+
+    pub(super) fn finish_git_diff(&mut self, reply: Reply) {
+        if !matches!(&self.state.overlay, Overlay::Diff(menu)
+            if menu.loading.as_deref() == Some(&reply.ticket) && menu.source == reply.source)
+        {
+            return;
+        }
+        if self.state.displayed_diff().is_none()
+            || self.git_owner().as_ref() != Some(&reply.session)
+            || self.active_agent != reply.agent
+            || !reply.pin.is_current()
+        {
+            return self.git_unavailable();
+        }
+        let Some(changes) = reply.changes else {
+            return self.git_unavailable();
+        };
+        let Some(access) = reference_protection(&self.runtime, &self.secret_store)
+            .ok()
+            .and_then(|protected| Access::new(self, reply.source, protected))
+        else {
+            return self.git_unavailable();
+        };
+        if let Overlay::Diff(menu) = &mut self.state.overlay {
+            changes.install(menu, &access.protected, &access.redactor, |path| {
+                access.file(path)
+            });
+        }
+    }
+}

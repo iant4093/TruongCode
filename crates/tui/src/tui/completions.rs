@@ -435,7 +435,7 @@ impl BuiltinCommand {
             BuiltinCommand::Media => "Browse images and PDFs · Ctrl+X I",
             BuiltinCommand::Jobs => "Inspect or stop this chat's background shells",
             BuiltinCommand::Workers => "Browse this chat's active and inactive workers",
-            BuiltinCommand::Diff => "Review recorded edits and patches in this chat",
+            BuiltinCommand::Diff => "Chat edits · /diff worktree or /diff branch for Git",
             BuiltinCommand::Todos => "Review tasks and progress in this chat",
             BuiltinCommand::Diagnostics => "Search language-server issues · Ctrl+X L or /problems",
             BuiltinCommand::Lineage => "Browse the fork source and direct copies in this workspace",

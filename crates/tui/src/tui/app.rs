@@ -78,6 +78,8 @@ mod export_host;
 mod fast;
 #[path = "fork_host.rs"]
 mod fork_host;
+#[path = "git_diff_host.rs"]
+mod git_diff_host;
 #[path = "jobs_host.rs"]
 mod jobs_host;
 #[path = "live_tabs.rs"]
@@ -143,6 +145,7 @@ struct SubtaskOutcome {
 
 /// Results sent back from background turn / compaction tasks.
 enum Background {
+    GitDiff(Box<git_diff_host::Reply>),
     McpPrompt {
         ticket: Uuid,
         reply: Option<zeroize::Zeroizing<String>>,
@@ -223,6 +226,7 @@ pub(crate) struct Host {
     active_preview: Option<Uuid>,
     active_clipboard: Option<clipboard::Active>,
     active_excerpt: Option<excerpt_host::Active>,
+    git_reviews: Arc<tokio::sync::Semaphore>,
     job_review: Option<Box<jobs_host::Active>>,
     worker_review: Option<Box<workers_host::Active>>,
     deferred_shell: Option<Uuid>,
@@ -557,6 +561,7 @@ impl Host {
             active_preview: None,
             active_clipboard: None,
             active_excerpt: None,
+            git_reviews: Arc::new(tokio::sync::Semaphore::new(2)),
             job_review: None,
             worker_review: None,
             deferred_shell: None,
@@ -3121,6 +3126,7 @@ impl Host {
             Background::McpPrompt { ticket, reply } => self.finish_mcp_prompt(ticket, reply),
             Background::Mcp { ticket, outcome } => self.finish_mcp(ticket, *outcome),
             Background::Files { id, result } => self.file_results(id, result),
+            Background::GitDiff(reply) => self.finish_git_diff(*reply),
             Background::Stats { id, report } => {
                 self.state
                     .stats_loaded(&self.runtime, self.session_id, id, report);
@@ -3431,6 +3437,7 @@ mod tests {
     mod favorites;
     mod file_search;
     mod fork_picker;
+    mod git_diff;
     mod jobs;
     mod lineage;
     mod live_turns;
@@ -5723,6 +5730,7 @@ mod tests {
             Background::McpPrompt { .. } | Background::Mcp { .. } => {
                 panic!("expected a turn result, got MCP")
             }
+            Background::GitDiff(_) => panic!("unexpected Git review"),
             Background::Stats { .. } => panic!("expected a turn result, got statistics"),
             Background::Files { .. } => panic!("expected a turn result, got file names"),
         }
@@ -5755,6 +5763,7 @@ mod tests {
             Background::McpPrompt { .. } | Background::Mcp { .. } => {
                 panic!("expected a subtask result, got MCP")
             }
+            Background::GitDiff(_) => panic!("unexpected Git review"),
             Background::Stats { .. } => panic!("expected a subtask result, got statistics"),
             Background::Files { .. } => panic!("expected a subtask result, got file names"),
             Background::ShellCompleted { .. } => {

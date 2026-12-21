@@ -86,8 +86,8 @@ fn review_rechecks_configuration_between_discovery_and_diff() {
         .unwrap()
         .unwrap();
     fixture.git(&["config", "filter.probe.clean", "echo unsafe > filter-ran"]);
-    assert!(collect_tracked(&repo.runner, "HEAD", false).is_err());
-    assert!(collect_worktree_paths(&repo.runner, &repo, true).is_err());
+    assert!(collect_tracked(&repo.runner, "HEAD", false, None).is_err());
+    assert!(collect_worktree_paths(&repo.runner, &repo, true, None).is_err());
     assert!(!fixture.workspace.join("filter-ran").exists());
 }
 
@@ -163,4 +163,122 @@ fn untracked_reads_reject_escapes_and_hardlinks_but_support_deep_unicode_names()
             matches!(untracked::read(&root,"link"),Some(untracked::Contents::Link(name)) if name=="../outside")
         );
     }
+}
+
+#[test]
+fn guarded_review_has_no_denied_names_content_or_counts_in_either_source() {
+    let f = RepoFixture::new();
+    f.write("forbidden-old", "old renamed body\n");
+    f.write("before", "other rename\n");
+    f.write("forbidden-deleted", "deleted\n");
+    f.write("forbidden-tracked", "before\n");
+    f.write("available", "a\n");
+    f.commit("fixture");
+    f.git(&["checkout", "-qb", "forbidden-branch"]);
+    f.git(&["mv", "forbidden-old", "new"]);
+    f.git(&["mv", "before", "forbidden-new"]);
+    f.remove("forbidden-deleted");
+    f.write("available", "b\n");
+    f.write("forbidden-tracked", "after\n");
+    f.write("forbidden-unstaged", "hidden addition\n");
+    f.write("elsewhere", "visible addition\n");
+    for source in [ReviewSource::Uncommitted, ReviewSource::Branch] {
+        let result =
+            review_git_changes_guarded(&f.workspace, Uuid::new_v4(), source, None, |path| {
+                !path.contains("forbidden")
+            })
+            .unwrap();
+        assert_eq!(paths(&result), vec!["available", "elsewhere"]);
+        assert_eq!(result.totals.additions, 2);
+        assert_eq!(result.totals.deletions, 1);
+        let wire = serde_json::to_string(&result).unwrap();
+        assert!(
+            !wire.contains("forbidden")
+                && !wire.contains("hidden addition")
+                && !wire.contains("renamed body")
+        );
+        let all_hidden =
+            review_git_changes_guarded(&f.workspace, Uuid::new_v4(), source, None, |path| {
+                path == "."
+            })
+            .unwrap();
+        assert!(all_hidden.files.is_empty());
+        assert_eq!(all_hidden.totals.additions, 0);
+        assert_eq!(all_hidden.totals.deletions, 0);
+    }
+}
+
+#[test]
+fn guarded_review_checks_root_before_metadata_and_omits_git_diagnostics() {
+    let f = RepoFixture::new();
+    let calls = std::cell::Cell::new(0);
+    let error = review_git_changes_guarded(
+        &f.root.join("private-name"),
+        Uuid::new_v4(),
+        ReviewSource::Uncommitted,
+        None,
+        |path| {
+            calls.set(calls.get() + 1);
+            assert_eq!(path, ".");
+            false
+        },
+    )
+    .unwrap_err();
+    assert_eq!(calls.get(), 1);
+    assert!(!error.to_string().contains("private-name"));
+    f.write("permitted", "ok\n");
+    f.write("private-name", "private content\n");
+    let review = review_git_changes_guarded(
+        &f.workspace,
+        Uuid::new_v4(),
+        ReviewSource::Uncommitted,
+        None,
+        |p| p != "private-name",
+    )
+    .unwrap();
+    assert_eq!(paths(&review), vec!["permitted"]);
+    f.commit("fixture");
+    let error = review_git_changes_guarded(
+        &f.workspace,
+        Uuid::new_v4(),
+        ReviewSource::Branch,
+        Some("private-branch"),
+        |_| true,
+    )
+    .unwrap_err();
+    assert!(!error.to_string().contains("private-branch"));
+}
+
+#[test]
+fn guarded_review_limits_visible_files_after_filtering_and_rechecks_before_reads() {
+    let f = RepoFixture::new();
+    f.write("initial", "start\n");
+    f.commit("fixture");
+    for i in 0..MAX_REVIEW_FILES + 6 {
+        f.write(&format!("bulk/{i:04}"), "unchanged\n");
+    }
+    let visited = std::cell::RefCell::new(std::collections::HashSet::new());
+    let review = review_git_changes_guarded(
+        &f.workspace,
+        Uuid::new_v4(),
+        ReviewSource::Uncommitted,
+        None,
+        |path| {
+            if path == "." {
+                return true;
+            }
+            let first = visited.borrow_mut().insert(path.to_owned());
+            match path {
+                "bulk/0000" => false,
+                "bulk/0001" => first,
+                _ => true,
+            }
+        },
+    )
+    .unwrap();
+    assert!(review.totals.truncated);
+    assert_eq!(visited.borrow().len(), MAX_REVIEW_FILES + 2);
+    assert_eq!(review.totals.files, MAX_REVIEW_FILES - 1);
+    assert_eq!(review.files[0].path, "bulk/0002");
+    assert_eq!(review.totals.additions, (MAX_REVIEW_FILES - 1) as u64);
 }

@@ -3909,7 +3909,7 @@ fn render_help(
         };
         Line::from(vec![
             Span::styled(
-                format!(" /{:<10}", command.name),
+                format!(" /{:<9} ", command.name),
                 Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(description, Style::new().fg(theme.muted)),

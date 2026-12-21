@@ -16,7 +16,14 @@ fn build_mac_speech() -> Result<(), Box<dyn std::error::Error>> {
         "x86_64" => "x86_64",
         _ => return Err(io::Error::other("Unsupported macOS architecture").into()),
     };
-    let deployment = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".to_owned());
+    // Tauri can pass the Intel deployment floor to an Apple silicon build.
+    // Match rustc's arm64 minimum. Older Intel builds still need the runtime
+    // version checks in the Objective-C availability guards.
+    let minimum = if arch == "arm64" { "11.0" } else { "10.13" };
+    let deployment = env::var("MACOSX_DEPLOYMENT_TARGET")
+        .ok()
+        .filter(|version| !(arch == "arm64" && version.starts_with("10.")))
+        .unwrap_or_else(|| minimum.to_owned());
     let status = Command::new("xcrun")
         .args([
             "--sdk",
@@ -46,6 +53,29 @@ fn build_mac_speech() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=tc_speech");
+    // Rust links with -nodefaultlibs. When targeting macOS 10.13/10.14,
+    // Clang's @available emits __isPlatformVersionAtLeast from compiler-rt.
+    // Resolve the matching Apple SDK runtime and let the linker pull only
+    // the needed objects. Never embed the full compiler runtime in the rlib.
+    if arch == "x86_64" {
+        let output = Command::new("xcrun")
+            .args([
+                "--sdk",
+                "macosx",
+                "clang",
+                "-arch",
+                arch,
+                "--print-file-name=libclang_rt.osx.a",
+            ])
+            .output()?;
+        let runtime = PathBuf::from(String::from_utf8(output.stdout)?.trim());
+        let parent = runtime
+            .parent()
+            .filter(|_| output.status.success() && runtime.is_absolute() && runtime.is_file())
+            .ok_or_else(|| io::Error::other("Cannot locate the macOS Clang runtime"))?;
+        println!("cargo:rustc-link-search=native={}", parent.display());
+        println!("cargo:rustc-link-lib=static:-bundle=clang_rt.osx");
+    }
     for framework in ["Foundation", "AppKit", "AVFoundation", "Speech"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

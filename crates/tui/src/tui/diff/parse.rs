@@ -8,6 +8,9 @@ use crate::tui::{
 };
 use std::{collections::HashMap, iter::Peekable, str::Lines};
 
+#[path = "git.rs"]
+pub(in crate::tui) mod git;
+
 const SCAN: usize = 4096;
 const BYTES: usize = 512 * 1024;
 const LINES: usize = 8192;
@@ -200,6 +203,13 @@ fn hunk(
     ends: (u32, u32),
 ) -> Option<(u32, u32)> {
     let header = input.next()?;
+    // Git appends arbitrary source context to a hunk header. Only show
+    // the range, which is validated below, just like native tool hunks.
+    let header = if file.source == "Git" {
+        &header[..header.find(" @@")? + 3]
+    } else {
+        header
+    };
     let (a, b) = header
         .strip_prefix("@@ -")?
         .strip_suffix(" @@")?

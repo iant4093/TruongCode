@@ -6,7 +6,7 @@ use crate::{
 use crossterm::event::KeyEventKind;
 use opencode_core::{PermissionAction, PermissionRequest};
 
-fn git(f: &TuiFixture, args: &[&str]) -> String {
+pub(super) fn git(f: &TuiFixture, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .current_dir(&f.workspace)
         .args([
@@ -31,7 +31,7 @@ fn git(f: &TuiFixture, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-fn init(f: &TuiFixture, config: &str) {
+pub(super) fn init(f: &TuiFixture, config: &str) {
     f.write_workspace_file("opencode.toml", config);
     f.write_workspace_file("tracked.txt", "committed");
     git(f, &["init", "-q", "-b", "main"]);

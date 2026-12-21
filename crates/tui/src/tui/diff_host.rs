@@ -1,4 +1,4 @@
-//! Capture the current chat's existing tool diffs only after explicit review.
+//! Open the chosen review only for the current primary chat.
 use super::{excerpt_host::reference_protection, Host, NoticeKind, Overlay, Uuid};
 
 impl Host {
@@ -24,6 +24,14 @@ impl Host {
             );
             return;
         };
+        if let Some(source) = self
+            .state
+            .displayed_diff()
+            .map(|menu| menu.source)
+            .filter(|source| *source != opencode_storage::review::ReviewSource::Session)
+        {
+            return self.open_git_diff(ticket, source, protected);
+        }
         if let Overlay::Diff(menu) = &mut self.state.overlay {
             menu.pending = None;
             menu.collect(&self.state.transcript, &protected);

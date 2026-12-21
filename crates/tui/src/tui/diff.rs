@@ -1,5 +1,5 @@
-//! Read-only copies of completed tool diffs. No file is reopened, and a
-//! reviewed marker belongs only to a single occurrence in the current view.
+//! Read-only copies of completed tool diffs or an explicit Git comparison.
+//! Reviewed markers are local to one occurrence in the current view.
 use std::path::PathBuf;
 
 use super::{AppState, Effect, NoticeKind, Overlay};
@@ -8,10 +8,12 @@ use crate::tui::{
     display::Setting,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use opencode_storage::review::ReviewSource;
 use uuid::Uuid;
 
 #[path = "diff/parse.rs"]
 mod parse;
+pub(in crate::tui) use parse::git::{git_path, GitChanges};
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Origin {
@@ -91,7 +93,9 @@ impl File {
 #[derive(Clone, PartialEq)]
 pub struct Menu {
     origin: Origin,
+    pub(in crate::tui) source: ReviewSource,
     pub(in crate::tui) pending: Option<Uuid>,
+    pub(in crate::tui) loading: Option<std::sync::Arc<Uuid>>,
     pub(in crate::tui) files: Vec<File>,
     pub(in crate::tui) omitted: usize,
     pub(in crate::tui) limited: bool,
@@ -181,7 +185,7 @@ impl Menu {
             self.help = !self.help;
             return;
         }
-        if self.help || self.pending.is_some() {
+        if self.help || self.pending.is_some() || self.loading.is_some() {
             return;
         }
         let page = self.page.max(1);
@@ -243,17 +247,34 @@ impl AppState {
         if !self.native_diff(&text) {
             return None;
         }
-        if !text.trim().eq_ignore_ascii_case("/diff") {
-            self.push_notice(
-                NoticeKind::Warning,
-                "Use /diff without arguments. No files are opened.",
-            );
-            return Some(Vec::new());
+        let mut args = text.split_whitespace().skip(1);
+        match (args.next(), args.next()) {
+            (None, None) => Some(self.request_diff(true)),
+            (Some(scope), None) if scope.eq_ignore_ascii_case("worktree") => {
+                Some(self.request_diff_source(true, ReviewSource::Uncommitted))
+            }
+            (Some(scope), None) if scope.eq_ignore_ascii_case("branch") => {
+                Some(self.request_diff_source(true, ReviewSource::Branch))
+            }
+            _ => {
+                self.push_notice(
+                    NoticeKind::Warning,
+                    "Use /diff, /diff worktree or /diff branch. No files are opened.",
+                );
+                Some(Vec::new())
+            }
         }
-        Some(self.request_diff(true))
     }
 
     pub(in crate::tui) fn request_diff(&mut self, slash: bool) -> Vec<Effect> {
+        self.request_diff_source(slash, ReviewSource::Session)
+    }
+
+    pub(in crate::tui) fn request_diff_source(
+        &mut self,
+        slash: bool,
+        source: ReviewSource,
+    ) -> Vec<Effect> {
         let Some(session) = self.session_id else {
             return Vec::new();
         };
@@ -263,6 +284,13 @@ impl AppState {
         self.suppress_repeat = true;
         if self.worker_parent.is_some() {
             self.worker_notice();
+            return Vec::new();
+        }
+        if source != ReviewSource::Session && !self.tab_idle() {
+            self.push_notice(
+                NoticeKind::Info,
+                "Wait for the active turn before reviewing Git changes.",
+            );
             return Vec::new();
         }
         if self.view.hide_tool_details {
@@ -293,6 +321,8 @@ impl AppState {
                 workspace: self.workspace_root.clone(),
             },
             pending: Some(id),
+            source,
+            loading: None,
             files: vec![],
             omitted: 0,
             limited: false,
@@ -317,6 +347,7 @@ impl AppState {
             && self.workspace_root == menu.origin.workspace
             && self.worker_parent.is_none()
             && !self.view.hide_tool_details
+            && (menu.source == ReviewSource::Session || self.tab_idle())
             && self.prompt_available())
         .then_some(menu)
     }

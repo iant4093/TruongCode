@@ -5,6 +5,7 @@ use super::{
     Style, Theme,
 };
 use crate::tui::state::diff::{File, Kind, Menu, Row};
+use opencode_storage::review::ReviewSource;
 
 fn layout(area: Rect, menu: &Menu) -> (bool, usize, usize) {
     let width = usize::from(area.width.saturating_sub(2));
@@ -107,11 +108,28 @@ fn sidebar(menu: &Menu, line: usize, width: usize, theme: &Theme) -> Span<'stati
         }
         let prefix = if selected { "›" } else { " " };
         let label = file.path.rsplit('/').next().unwrap_or(&file.path);
+        let counts =
+            if menu.source != ReviewSource::Session && (file.added != 0 || file.removed != 0) {
+                let counts = format!(" +{} -{}", file.added, file.removed);
+                if width >= counts.len() + 16 {
+                    counts
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
         text = format!(
             "{prefix}{} {}",
             marker(file),
-            window(label, 0, width.saturating_sub(7))
+            window(label, 0, width.saturating_sub(7 + counts.len()))
         );
+        if !counts.is_empty() {
+            text.push_str(
+                &" ".repeat(width.saturating_sub(2 + counts.len() + Span::raw(&text).width())),
+            );
+            text.push_str(&counts);
+        }
     }
     text.push_str(&" ".repeat(width.saturating_sub(1 + Span::raw(&text).width())));
     text.push('│');
@@ -149,7 +167,14 @@ fn body(
             Style::new().fg(theme.accent),
         ));
         if file.rows.is_empty() && i == 0 {
-            spans.push(Span::styled("Empty file", theme.muted_style()));
+            spans.push(Span::styled(
+                if matches!(file.operation, "created" | "deleted") {
+                    "Empty file"
+                } else {
+                    "No text changes"
+                },
+                theme.muted_style(),
+            ));
         } else if split {
             if let Some(&(a, b)) = file.pairs.get(index) {
                 let old = a.and_then(|n| file.rows.get(n));
@@ -177,9 +202,13 @@ fn body(
     lines
 }
 
-fn help(frame: &mut Frame, inner: Rect, theme: &Theme) {
+fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
     let lines = [
-        "Live changes · keyboard shortcuts",
+        if git {
+            "Git changes · keyboard shortcuts"
+        } else {
+            "Live changes · keyboard shortcuts"
+        },
         "↑ ↓ or k j        Move one row",
         "PgUp PgDn         Page up or down · Ctrl+B / Ctrl+F",
         "Ctrl+U / Ctrl+D   Half page",
@@ -193,10 +222,22 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme) {
         "F7                Hide tool details and close",
         "? or Esc          Back to changes",
         "",
-        "Only verified, completed edits from this chat in this terminal.",
-        "Each occurrence is separate. Saved chats do not retain diffs.",
+        if git {
+            "Read-only Git snapshot. Reopen the same comparison to refresh."
+        } else {
+            "Only verified, completed edits from this chat in this terminal."
+        },
+        if git {
+            "Secret paths, denied files and unsupported formats are hidden."
+        } else {
+            "Each occurrence is separate. Saved chats do not retain diffs."
+        },
         "Errors, partial patches and unverified results are omitted.",
-        "Hidden lines prevent a review mark. Reopen /diff to refresh.",
+        if git {
+            "Hidden lines prevent a review mark."
+        } else {
+            "Hidden lines prevent a review mark. Reopen /diff to refresh."
+        },
     ];
     let compact = [
         "Keys · Esc Back",
@@ -223,7 +264,25 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme) {
     let area = frame.area();
     frame.render_widget(Clear, area);
     frame.render_widget(Block::new().style(theme.base()), area);
-    let block = modal_block("Live file changes".to_owned(), theme.accent, theme);
+    let (title, summary, refresh) = match menu.source {
+        ReviewSource::Session => (
+            "Live file changes",
+            "This chat · live snapshot · newest first · repeated edits shown separately",
+            "Live edits only · saved chats have no diffs · reopen /diff to refresh",
+        ),
+        ReviewSource::Uncommitted => (
+            "Git worktree changes",
+            "Working tree against HEAD · staged, unstaged and untracked files",
+            "Read-only · filtered files hidden · reopen /diff worktree to refresh",
+        ),
+        ReviewSource::Branch => (
+            "Git branch changes",
+            "Changes since the merge base · includes local edits and untracked files",
+            "Read-only · filtered files hidden · reopen /diff branch to refresh",
+        ),
+    };
+    let git = menu.source != ReviewSource::Session;
+    let block = modal_block(title.to_owned(), theme.accent, theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let (split, tree, page) = layout(area, menu);
@@ -233,7 +292,11 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme) {
         return;
     }
     if menu.help {
-        return help(frame, inner, theme);
+        return help(frame, inner, theme, git);
+    }
+    if git && (menu.pending.is_some() || menu.loading.is_some()) {
+        frame.render_widget(Paragraph::new("Reading Git changes… · Esc Cancel"), inner);
+        return;
     }
     let mode = if split {
         "Split · before / after"
@@ -243,19 +306,29 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme) {
         "Unified"
     };
     let active = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
-    let mut content = vec![Line::styled(
-        "This chat · live snapshot · newest first · repeated edits shown separately",
-        theme.muted_style(),
-    )];
+    let summary = if git && !menu.files.is_empty() {
+        let count = menu.files.len();
+        let noun = if count == 1 { "file" } else { "files" };
+        let added: usize = menu.files.iter().map(|file| file.added).sum();
+        let removed: usize = menu.files.iter().map(|file| file.removed).sum();
+        format!("{count} {noun} · +{added} -{removed} · {summary}")
+    } else {
+        summary.to_owned()
+    };
+    let mut content = vec![Line::styled(summary, theme.muted_style())];
     let mut issues = vec![];
     if menu.limited {
         issues.push("limit reached".to_owned());
     }
     if menu.omitted > 0 {
-        issues.push(format!(
-            "{} incomplete or unavailable calls omitted",
-            menu.omitted
-        ));
+        if git {
+            issues.push("binary, incomplete or unsupported patches omitted".into());
+        } else {
+            issues.push(format!(
+                "{} incomplete or unavailable calls omitted",
+                menu.omitted
+            ));
+        }
     }
     if let Some(file) = menu.current() {
         let reviewed = menu.files.iter().filter(|f| f.reviewed).count();
@@ -290,17 +363,21 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme) {
             );
         }
     } else {
-        content.push(Line::styled("No live changes", active));
-        content.push(Line::raw(
-            "New edit, write and apply_patch diffs will appear on the next review.",
-        ));
+        if git {
+            content.push(Line::styled("No reviewable changes", active));
+            content.push(Line::raw(
+                "Only permitted files with supported patches appear here.",
+            ));
+        } else {
+            content.push(Line::styled("No live changes", active));
+            content.push(Line::raw(
+                "New edit, write and apply_patch diffs will appear on the next review.",
+            ));
+        }
         content.resize_with(page + 3, Line::default);
     }
     let status = if issues.is_empty() {
-        Line::styled(
-            "Live edits only · saved chats have no diffs · reopen /diff to refresh",
-            theme.muted_style(),
-        )
+        Line::styled(refresh, theme.muted_style())
     } else {
         Line::styled(
             truncate_display(&format!("Partial · {}", issues.join(" · ")), width),

@@ -386,3 +386,18 @@ fn saved_drafts_never_render_in_mini_scrollback() {
     let later = paint(&mut view, &state, 100);
     assert!(!initial.contains("private unsent") && !later.contains("private unsent"));
 }
+
+#[test]
+fn git_diff_can_only_render_in_a_fullscreen_modal() {
+    let mut state = demo();
+    let mut view = Surface::new(&state, true).unwrap();
+    for text in ["/diff worktree", "/diff branch"] {
+        state.composer.set_text(text);
+        assert_eq!(state.typed_diff().unwrap().len(), 1);
+        assert!(state.displayed_diff().is_some());
+        assert!(!view.eligible(&state, Size::new(100, 25)));
+        state.handle_diff_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(state.transcript.is_empty());
+        assert!(!paint(&mut view, &state, 100).contains(text));
+    }
+}

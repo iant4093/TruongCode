@@ -130,6 +130,8 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X [ / ]", "Previous / next tab"),
     ("Alt+Shift+↑ / ↓", "Previous / next unread tab"),
     ("Ctrl+X D / U", "Close / reopen tab"),
+    ("Ctrl+X ↓ / ↑", "First worker / parent chat"),
+    ("Ctrl+X ← / →", "Previous / next sibling worker"),
     ("Ctrl+W / Alt+Backspace", "Delete previous word"),
     ("Ctrl+L / Ctrl+R", "Open the session manager"),
     ("Ctrl+U", "Undo the latest snapshot for this session"),
@@ -155,8 +157,6 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X A / N / H", "Review, cycle or clear a connected editor selection"),
     ("Ctrl+X G", "Jump to a selected file or reviewed range in this draft"),
     ("Ctrl+X V", "Show or fold long pastes in this draft"),
-    ("Ctrl+X ↓ / ↑", "First worker / parent chat"),
-    ("Ctrl+X ← / →", "Previous / next sibling worker"),
     #[cfg(unix)]
     ("Ctrl+Z", "Suspend · return with fg"),
     ("F5 or /skills", "Search and insert a skill at the cursor"),
