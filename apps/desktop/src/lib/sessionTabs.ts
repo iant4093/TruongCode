@@ -1,0 +1,128 @@
+import { useLayoutEffect, useRef, type MouseEvent } from 'react';
+
+export interface TabRenameAction {
+  activate: (mayFocus: () => boolean) => Promise<void>;
+  rename: () => void;
+}
+
+export type PrepareTabRename = (id: string) => TabRenameAction | null;
+
+const OVERLAY = '[role="menu"], [aria-modal="true"], .composer-popup, .dropdown-menu';
+
+function plain(event: MouseEvent<HTMLElement>) {
+  return !event.defaultPrevented && event.button === 0 &&
+    !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey &&
+    !(event.target as Element).closest('button, a, input, select, textarea, [contenteditable], [data-tauri-drag-region]');
+}
+
+/** Observe the original selection, even if the native session load finishes
+ * after the double-click. No second activation or delayed synthetic click. */
+function begin(anchor: HTMLElement, action: TabRenameAction, fromMenu = false) {
+  const control = new AbortController();
+  const options = { capture: true, signal: control.signal };
+  let second = fromMenu;
+  let confirmed = false;
+  const cancel = () => control.abort();
+  const live = () => !control.signal.aborted && anchor.isConnected &&
+    !anchor.closest('[hidden], [inert]') && !document.hidden;
+
+  const outside = (event: Event) => {
+    if (second || !(event.target instanceof Node) || !anchor.contains(event.target)) cancel();
+  };
+  window.addEventListener('pointerdown', outside, options);
+  window.addEventListener('focusin', (event) => {
+    if (event.target === anchor) return;
+    // A single click may normally focus the composer as its chat loads.
+    if (!second && event.target instanceof Element && event.target.matches('.composer-input')) return;
+    cancel();
+  }, options);
+  for (const type of ['keydown', 'input', 'compositionstart', 'contextmenu', 'pointercancel']) {
+    window.addEventListener(type, cancel, options);
+  }
+  window.addEventListener('blur', cancel, { signal: control.signal });
+  document.addEventListener('visibilitychange', cancel, options);
+  // The browser decides whether this is a double-click. Bound how long a
+  // lone click retains the captured view and listeners on an idle strip.
+  const timer = window.setTimeout(cancel, 4_000);
+  control.signal.addEventListener('abort', () => window.clearTimeout(timer));
+  const activation = action.activate(() => !second && live() && document.activeElement === anchor);
+  return {
+    anchor, cancel, signal: control.signal,
+    repeat() { second = true; },
+    async open() {
+      if (!second || confirmed || !live()) return;
+      confirmed = true;
+      window.clearTimeout(timer);
+      try {
+        await activation;
+        if (live() && document.activeElement === anchor && !document.querySelector(OVERLAY)) action.rename();
+      } finally {
+        cancel();
+      }
+    },
+  };
+}
+
+export function renameFromTabMenu(anchor: HTMLElement, action: TabRenameAction) {
+  if (!anchor.isConnected || anchor.closest('[hidden], [inert]')) return;
+  anchor.focus({ preventScroll: true });
+  void begin(anchor, action, true).open();
+}
+
+export function useTabRename(prepare: PrepareTabRename | undefined, disabled: boolean) {
+  const pending = useRef<ReturnType<typeof begin> | null>(null);
+  useLayoutEffect(() => {
+    if (pending.current && (disabled || !prepare || !pending.current.anchor.isConnected ||
+        document.querySelector(OVERLAY))) pending.current.cancel();
+  });
+  useLayoutEffect(() => () => pending.current?.cancel(), []);
+
+  function select(event: MouseEvent<HTMLDivElement>, id: string) {
+    pending.current?.cancel();
+    if (!prepare || disabled || event.detail !== 1 || !plain(event)) return false;
+    const action = prepare(id);
+    if (!action) return false;
+    const attempt = begin(event.currentTarget, action);
+    pending.current = attempt;
+    attempt.signal.addEventListener('abort', () => {
+      if (pending.current === attempt) pending.current = null;
+    });
+    return true;
+  }
+
+  function onClickCapture(event: MouseEvent<HTMLDivElement>) {
+    if (!prepare || event.button !== 0) return;
+    const attempt = pending.current;
+    if (event.currentTarget.closest('[hidden], [inert]') || document.querySelector(OVERLAY)) {
+      attempt?.cancel();
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (event.detail < 2) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      attempt?.cancel();
+      return;
+    }
+    if (event.detail === 2 && !disabled && plain(event) && attempt?.anchor === event.currentTarget) {
+      attempt.repeat();
+    } else {
+      attempt?.cancel();
+    }
+    // A second click must not re-run selection or close a neighboring
+    // button that slid under the pointer after the first click.
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  function onDoubleClick(event: MouseEvent<HTMLDivElement>) {
+    const attempt = pending.current;
+    const eligible = !disabled && event.detail === 2 && plain(event) && attempt?.anchor === event.currentTarget;
+    event.preventDefault();
+    event.stopPropagation();
+    if (eligible) void attempt.open();
+    else attempt?.cancel();
+  }
+
+  return { select, props: { onClickCapture, onDoubleClick } };
+}

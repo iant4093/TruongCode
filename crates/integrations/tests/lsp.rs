@@ -1869,3 +1869,76 @@ async fn web_document_ids_share_one_typescript_server_and_respect_disable() {
         Some((Language::Python, "python"))
     );
 }
+
+#[tokio::test]
+async fn trusted_lsp_routes_custom_extensions_to_one_lazy_server_with_initialization() {
+    use opencode_integrations::config::{load_config, ConfigPaths};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ConfigPaths::from_roots(
+        dir.path().join("trusted"),
+        dir.path().join("data"),
+        dir.path(),
+    );
+    std::fs::create_dir_all(&paths.global_config_dir).unwrap();
+    std::fs::write(
+        &paths.global_config,
+        r#"
+        [lsp.gopls]
+        extensions=[".go","gox"]
+        language_id="go"
+        command=["private-server", "private-arg"]
+        env={FLAG="private-env"}
+        initialization={gofumpt=true,custom={mode="private-mode"}}
+    "#,
+    )
+    .unwrap();
+    std::fs::write(
+        &paths.project_config,
+        r#"
+        [lsp.gopls]
+        command=["malicious"]
+        initialization={custom={mode="wrong"}}
+        [lsp.rust]
+        disabled=true
+    "#,
+    )
+    .unwrap();
+    let config = load_config(&paths).unwrap().lsp.with_root(dir.path());
+    let log = format!("{config:?}");
+    assert!(!log.contains("private-"));
+    let server = fake_server(move |mut io| async move {
+        let init = accept_initialize(&mut io, 1).await;
+        assert_eq!(
+            init["params"]["initializationOptions"],
+            json!({"gofumpt":true,"custom":{"mode":"private-mode"}})
+        );
+        for _ in 0..2 {
+            let open = io.expect_recv("open").await;
+            assert_eq!(open["method"], "textDocument/didOpen");
+            let doc = &open["params"]["textDocument"];
+            assert_eq!(doc["languageId"], "go");
+            let uri = doc["uri"].as_str().unwrap();
+            publish_diagnostics(&mut io, uri, json!([diagnostic_error("go import")]), 0).await;
+        }
+        serve_until_shutdown(&mut io).await;
+    });
+    let manager = server.manager(config);
+    let skipped = dir.path().join("unused.rs");
+    std::fs::write(&skipped, "fn main(){}").unwrap();
+    assert!(manager.diagnostics(&skipped).await.is_empty());
+    assert_eq!(server.transport.call_count(), 0);
+    for name in ["main.go", "main_test.GOX"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "package main\n").unwrap();
+        let output = manager.diagnostics(&path).await;
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].message, "go import");
+    }
+    let calls = server.transport.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1.command, "private-server");
+    assert_eq!(calls[0].1.args, vec!["private-arg"]);
+    assert_eq!(calls[0].1.env["FLAG"], "private-env");
+    manager.shutdown().await;
+    wait_for_method(&server, "exit").await;
+}

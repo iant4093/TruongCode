@@ -322,7 +322,7 @@ impl ServerSession {
             documents: StdMutex::new(HashMap::new()),
             sync_kind: StdMutex::new(TextDocumentSyncKind::FULL),
         });
-        if let Err(error) = session.initialize(config).await {
+        if let Err(error) = session.initialize(config, server).await {
             tracing::debug!(language = %language, error = %error, "language server initialization failed");
             session.abort().await;
             return Err(error);
@@ -330,8 +330,15 @@ impl ServerSession {
         Ok(session)
     }
 
-    async fn initialize(&self, config: &LspConfig) -> Result<(), StartError> {
-        let params = initialize_params(config.root.as_deref());
+    async fn initialize(
+        &self,
+        config: &LspConfig,
+        server: &LspServerConfig,
+    ) -> Result<(), StartError> {
+        let mut params = initialize_params(config.root.as_deref());
+        if let Some(options) = &server.initialization {
+            params["initializationOptions"] = options.clone();
+        }
         let result = match self
             .inner
             .request("initialize", params, config.initialize_timeout)
@@ -368,11 +375,7 @@ impl ServerSession {
 
     /// Ensure the on-disk content of `path` is synced to the server and collect
     /// its diagnostics.
-    pub(crate) async fn diagnostics(
-        &self,
-        path: &Path,
-        language_id: &'static str,
-    ) -> Vec<LspDiagnostic> {
+    pub(crate) async fn diagnostics(&self, path: &Path, language_id: &str) -> Vec<LspDiagnostic> {
         // One document operation at a time per language server. This keeps
         // didOpen/didChange versions ordered and makes concurrent `diagnostics`
         // calls safe; every wait below is bounded so the lock cannot be held

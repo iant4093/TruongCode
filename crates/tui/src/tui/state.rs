@@ -612,6 +612,7 @@ pub fn format_tokens(tokens: u64) -> String {
 
 mod edit;
 mod marks;
+mod recall;
 
 /// Multi-line prompt composer with cursor and prompt history.
 #[derive(Debug, Clone, Default)]
@@ -623,7 +624,7 @@ pub struct Composer {
     draft_edit: Option<Box<(edit::Editor, usize)>>,
     chars: Vec<char>,
     cursor: usize,
-    history: Vec<String>,
+    history: recall::Prompts,
     history_pos: Option<usize>,
     draft: String,
 }
@@ -691,73 +692,9 @@ impl Composer {
         } else {
             raw.trim().to_owned()
         };
-        self.record_prompt(&prompt);
+        self.record_submission(&prompt);
         self.clear();
         Some(prompt)
-    }
-
-    pub(super) fn record_prompt(&mut self, prompt: &str) {
-        if self.history.last().map(String::as_str) != Some(prompt) {
-            self.history.push(prompt.to_owned());
-        }
-    }
-
-    /// Previous history entry, preserving the in-progress draft.
-    pub fn history_prev(&mut self) -> bool {
-        if self.history.is_empty() {
-            return false;
-        }
-        match self.history_pos {
-            None => {
-                self.draft = self.text();
-                self.draft_marks = std::mem::take(&mut self.marks);
-                self.draft_edit = Some(Box::new((std::mem::take(&mut self.edit), self.cursor)));
-                let position = self.history.len() - 1;
-                self.history_pos = Some(position);
-                self.chars = self.history[position].chars().collect();
-                self.cursor = self.chars.len();
-                true
-            }
-            Some(position) if position > 0 => {
-                let next = position - 1;
-                self.history_pos = Some(next);
-                self.edit = Default::default();
-                self.chars = self.history[next].chars().collect();
-                self.cursor = self.chars.len();
-                true
-            }
-            Some(_) => false,
-        }
-    }
-
-    /// Next history entry; past the newest entry restores the saved draft.
-    pub fn history_next(&mut self) -> bool {
-        let Some(position) = self.history_pos else {
-            return false;
-        };
-        if position + 1 < self.history.len() {
-            let next = position + 1;
-            self.history_pos = Some(next);
-            self.edit = Default::default();
-            self.chars = self.history[next].chars().collect();
-            self.cursor = self.chars.len();
-        } else {
-            self.history_pos = None;
-            self.chars = self.draft.chars().collect();
-            self.marks = std::mem::take(&mut self.draft_marks);
-            if let Some(saved) = self.draft_edit.take() {
-                (self.edit, self.cursor) = *saved;
-            } else {
-                self.edit = Default::default();
-                self.cursor = self.chars.len();
-            }
-        }
-        true
-    }
-
-    /// Prompt history (oldest first).
-    pub fn history(&self) -> &[String] {
-        &self.history
     }
 }
 

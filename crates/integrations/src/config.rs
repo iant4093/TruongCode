@@ -186,6 +186,7 @@ mod formatter;
 mod frontmatter;
 mod fs_util;
 mod instructions;
+mod language_servers;
 mod loader;
 mod model;
 mod opencode_import;

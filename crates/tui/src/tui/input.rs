@@ -83,6 +83,10 @@ pub(super) const EDIT_BINDINGS: &[(&str, &str)] = &[
     ),
     ("Alt+A / E", "Wrapped row start / end · add Shift to select"),
     ("Ctrl+Delete / Alt+D", "Delete next word"),
+    (
+        "Ctrl+↑ / ↓",
+        "Previous / next sent prompt here · ↓ returns to draft",
+    ),
     ("Alt+U / K", "Delete to start / end of line"),
     ("Ctrl+Shift+D", "Delete line or selection"),
     (
@@ -230,6 +234,17 @@ impl AppState {
     /// protocol) are ignored. The clock controls both the Ctrl+X shortcut
     /// timeout and the idle double-tap quit window.
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Vec<Effect> {
+        self.handle_key_with_recall(key, now, || Ok(Default::default()))
+    }
+
+    /// The host checks the active credential stores lazily. A cursor move,
+    /// modal key or tool-card selection must not read a credential file.
+    pub(super) fn handle_key_with_recall(
+        &mut self,
+        key: KeyEvent,
+        now: Instant,
+        protect: impl FnOnce() -> Result<super::editor::ProtectedValues, &'static str>,
+    ) -> Vec<Effect> {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
@@ -649,6 +664,14 @@ impl AppState {
             return Vec::new();
         }
 
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Up | KeyCode::Down)
+        {
+            if self.overlay.is_none() {
+                self.recall_prompt(key.code == KeyCode::Down, protect);
+            }
+            return Vec::new();
+        }
+
         if self.edit_draft(key) {
             return Vec::new();
         }
@@ -875,18 +898,18 @@ impl AppState {
                 self.composer.end();
                 self.refresh_completion_overlay();
             }
-            KeyCode::Up => {
-                if self.composer.is_empty() {
-                    self.select_prev_tool();
-                } else if self.vertical(false, false) || self.composer.history_prev() {
+            KeyCode::Up | KeyCode::Down => {
+                let down = key.code == KeyCode::Down;
+                if self.composer.is_empty() && (down || self.tool_count() > 0) {
+                    if down {
+                        self.select_next_tool();
+                    } else {
+                        self.select_prev_tool();
+                    }
+                } else if !self.composer.is_empty() && self.vertical(down, false) {
                     self.refresh_completion_overlay();
-                }
-            }
-            KeyCode::Down => {
-                if self.composer.is_empty() {
-                    self.select_next_tool();
-                } else if self.vertical(true, false) || self.composer.history_next() {
-                    self.refresh_completion_overlay();
+                } else if key.modifiers.is_empty() {
+                    self.recall_prompt(down, protect);
                 }
             }
             KeyCode::PageUp => self.scroll_page_up(),

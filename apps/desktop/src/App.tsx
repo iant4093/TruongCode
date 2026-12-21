@@ -313,6 +313,7 @@ import { SearchView } from './components/SearchView';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
 import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
 import { TabSnoozeDialog, returnTime, type SnoozeChoice } from './components/TabMenu';
+import { renameFromTabMenu, type TabRenameAction } from './lib/sessionTabs';
 import {
   MAX_SNOOZED, reconcileSnoozes, retainSnooze, sameSnoozeTarget, snoozeTarget, snoozeUntil,
   verifySnoozeOwners, type SnoozedTab, type SnoozeTarget,
@@ -6967,10 +6968,11 @@ export function App() {
   // sidebar clicks keep focusing the composer as before.
   async function handleSelectSession(
     sessionId: string,
-    options: { focusComposer?: boolean; fork?: ForkScope; worker?: WorkerChoice; localOnly?: boolean } = {},
+    options: { focusComposer?: boolean | (() => boolean); fork?: ForkScope; worker?: WorkerChoice; localOnly?: boolean } = {},
   ) {
     const { fork, worker } = options;
-    const focusComposer = options.focusComposer !== false;
+    const focusComposer = () => typeof options.focusComposer === 'function'
+      ? options.focusComposer() : options.focusComposer !== false;
     flushPendingDeltas();
     const cur = ref.current;
     if (worker && (worker.id !== sessionId || workerNavigationBlocked(cur) ||
@@ -7077,7 +7079,7 @@ export function App() {
         workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
         followLatest: true,
         showJump: false,
-        focusSignal: focusComposer ? s.focusSignal + 1 : s.focusSignal,
+        focusSignal: focusComposer() ? s.focusSignal + 1 : s.focusSignal,
       }));
       // T31: opening a session marks it read.
       clearSessionUnread(sessionId);
@@ -9053,6 +9055,49 @@ export function App() {
     rememberClosed(active ? [...closing.filter((tab) => tab !== active), active] : closing, cur);
   }
 
+  function tabRenameSession(s: AppState, tab: OpenTab) {
+    if (!workbenchInputAvailable(s) || selectionTransition(s) || s.tabSelection || s.renameBusy ||
+        s.board.busy || s.board.cancelling || runningSessionIdsForTabs(s.board).has(tab.sessionId) ||
+        s.pendingDelete?.hiddenIds.includes(tab.sessionId) || s.sessionUi.hidden.includes(tab.sessionId) ||
+        s.sessionUi.archived.includes(tab.sessionId) || historySwitchBlocked(s) ||
+        document.querySelector('[data-source-editor], [data-review-comment-input], .followup-queue-edit-input')) return;
+    const session = s.board.activeSession?.id === tab.sessionId ? s.board.activeSession :
+      s.board.sessions.find((row) => row.id === tab.sessionId);
+    if (session?.parent_id === null && closedOwner(s, tab.sessionId)?.workspace === s.board.workspacePath) return session;
+  }
+
+  function prepareTabRename(tabId: string): TabRenameAction | null {
+    const before = ref.current;
+    const tab = before.preferences.openTabs.find((row) => row.id === tabId);
+    const origin = tab && tabRenameSession(before, tab);
+    if (!tab || !origin) return null;
+    const matches = (s: AppState) => {
+      const session = tabRenameSession(s, tab);
+      return session?.created_at === origin.created_at && session.title === origin.title &&
+        s.board.workspacePath === before.board.workspacePath &&
+        s.preferences.interfaceLayout === before.preferences.interfaceLayout;
+    };
+    const expectedOwner = before.composerOwner + (before.board.activeSessionId === tab.sessionId ? 0 : 1);
+    let selected = false;
+    return {
+      activate: async (mayFocus) => {
+        const s = ref.current;
+        if (s.composerOwner !== before.composerOwner || s.preferences.openTabs !== before.preferences.openTabs ||
+            !matches(s)) return;
+        selected = true;
+        await activateTabRecord(tabId, mayFocus);
+      },
+      rename: () => {
+        const s = ref.current;
+        if (!selected || !windowFocusedRef.current || s.composerOwner !== expectedOwner ||
+            s.preferences.activeTabId !== tabId || s.board.activeSessionId !== tab.sessionId ||
+            !s.preferences.openTabs.some((row) => row.id === tabId && row.sessionId === tab.sessionId) ||
+            !matches(s) || !renameTarget(s)) return;
+        handleOpenRename();
+      },
+    };
+  }
+
   function prepareTabMove(tabId: string): TabGesture | null {
     const before = ref.current;
     const { openTabs, activeTabId, interfaceLayout } = before.preferences;
@@ -9326,7 +9371,7 @@ export function App() {
    *  allowed for any target — same runtime, another model, a new session or
    *  another workspace (cross-workspace tabs delegate to the cross-workspace
    *  opener); the running turn keeps running. */
-  async function activateTabRecord(tabId: string) {
+  async function activateTabRecord(tabId: string, renameFocus?: () => boolean) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
     const prefs = cur.preferences;
@@ -9373,8 +9418,8 @@ export function App() {
     const inBoard =
       cur.board.activeSessionId === tab.sessionId ||
       cur.board.sessions.some((entry) => entry.id === tab.sessionId);
-    if (inBoard) await handleSelectSession(tab.sessionId, {});
-    else await handleOpenSession(tab.sessionId);
+    if (inBoard) await handleSelectSession(tab.sessionId, { focusComposer: renameFocus, localOnly: !!renameFocus });
+    else if (!renameFocus) await handleOpenSession(tab.sessionId);
     const after = ref.current;
     if (after.board.activeSessionId === tab.sessionId) {
       if (after.preferences.activeTabId !== tab.id) updatePreferences({ activeTabId: tab.id });
@@ -9846,6 +9891,13 @@ export function App() {
       },
     });
     const organization = [...sectionMenuItems(cur, tab, anchor), ...moveTabMenuItems(tab.id, anchor)];
+    const rename = prepareTabRename(tab.id);
+    if (rename) organization.unshift({
+      id: 'tab-rename', label: 'Rename session…', icon: Pencil,
+      description: 'Double-click the tab to rename this session',
+      shortcut: tab.id === cur.preferences.activeTabId ? shortcuts.rename : undefined,
+      onSelect: () => renameFromTabMenu(anchor, rename),
+    });
     if (cur.preferences.snoozeTabs && !cur.tabSelection && !sectionActionBlocked(cur)) {
       const target = snoozeTarget(cur, tab);
       if (target) organization.push({
@@ -16009,6 +16061,7 @@ export function App() {
           <SessionTabsStrip
             onSnoozedTabs={state.preferences.snoozedTabs.length ? showSnoozedTabs : undefined}
             onPrepareTabMove={prepareTabMove}
+            onPrepareTabRename={prepareTabRename}
             tabSections={tabSectionControls}
             onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}
@@ -16335,6 +16388,7 @@ export function App() {
           <TopTabsBar
             onSnoozedTabs={state.preferences.snoozedTabs.length ? showSnoozedTabs : undefined}
             onPrepareTabMove={prepareTabMove}
+            onPrepareTabRename={prepareTabRename}
             tabSections={tabSectionControls}
             onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}

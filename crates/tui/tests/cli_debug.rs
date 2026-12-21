@@ -241,3 +241,34 @@ fn parse_failures_identify_only_the_layer_without_echoing_private_input() {
         assert!(!error.contains("private-") && !error.contains("default_model"));
     }
 }
+
+#[test]
+fn debug_config_reports_language_server_count_without_programs_arguments_or_options() {
+    let lab = Lab::new();
+    std::fs::write(
+        &lab.paths.global_config,
+        r#"
+        [lsp.gopls]
+        extensions=["go"]
+        command=["private-command", "private-args"]
+        env={FLAG="private-env"}
+        initialization={custom="private-setting"}
+    "#,
+    )
+    .unwrap();
+    let text = lab.run(&["config", "--json"]);
+    let report: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(report["trust"]["language_server_commands"], "global_only");
+    assert_eq!(report["effective"]["language_servers"], 4);
+    for marker in [
+        "private-command",
+        "private-args",
+        "private-env",
+        "private-setting",
+    ] {
+        assert!(!text.contains(marker));
+    }
+    std::fs::write(&lab.paths.project_config, "lsp=false").unwrap();
+    let report: Value = serde_json::from_str(&lab.run(&["config", "--json"])).unwrap();
+    assert_eq!(report["effective"]["language_servers"], 0);
+}

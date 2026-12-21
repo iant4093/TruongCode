@@ -184,6 +184,9 @@ pub struct Config {
     /// Trusted global formatter commands in precedence order. A project
     /// may disable a formatter, never add or override its command.
     pub formatters: Vec<super::FormatterSetting>,
+    /// Server commands, environment and routes come from trusted global
+    /// settings. Projects may only disable them.
+    pub lsp: crate::lsp::LspConfig,
     /// Global opt-in to the session-local versioned deliverable tool.
     pub local_artifacts: bool,
     /// Explicit opt-in to separately billed classifications on the native
@@ -222,6 +225,7 @@ impl Default for Config {
             permissions: Vec::new(),
             mcp_servers: BTreeMap::new(),
             formatters: Vec::new(),
+            lsp: crate::lsp::LspConfig::default().without_root(),
             local_artifacts: false,
             openai_decisions: false,
             subagent_depth: 1,
@@ -372,6 +376,7 @@ struct RawConfig {
     permissions: Option<toml::Table>,
     mcp: Option<toml::Value>,
     formatter: Option<toml::Value>,
+    lsp: Option<toml::Value>,
     format_on_edit: Option<toml::Value>,
     local_artifacts: Option<toml::Value>,
     openai_decisions: Option<toml::Value>,
@@ -430,6 +435,7 @@ struct ConfigLayer {
     subagent_depth: Option<u8>,
     session_control: Option<bool>,
     formatter: Option<toml::Value>,
+    lsp: Option<toml::Value>,
     worktree: WorktreeConfig,
     websearch_provider: WebsearchProviderSetting,
 }
@@ -451,6 +457,7 @@ fn load_layer(
             permissions: Vec::new(),
             mcp_servers: BTreeMap::new(),
             formatter: None,
+            lsp: None,
             local_artifacts: false,
             openai_decisions: None,
             subagent_depth: None,
@@ -607,6 +614,7 @@ fn parse_layer(
             .map(|value| value.as_bool() == Some(true)),
         local_artifacts: scope == PermissionScope::Global
             && raw.local_artifacts.as_ref().and_then(toml::Value::as_bool) == Some(true),
+        lsp: raw.lsp,
         formatter: if raw.format_on_edit.as_ref().and_then(toml::Value::as_bool) == Some(false) {
             Some(toml::Value::Boolean(false))
         } else {
@@ -816,6 +824,7 @@ fn merge_layers(
         permissions,
         mcp_servers,
         formatters: super::formatter::resolve(global.formatter, project.formatter, global_path)?,
+        lsp: super::language_servers::resolve(global.lsp, project.lsp, global_path)?,
         local_artifacts: global.local_artifacts,
         openai_decisions: global.openai_decisions == Some(true)
             && project.openai_decisions != Some(false),

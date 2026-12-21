@@ -88,7 +88,7 @@ use opencode_integrations::config::{
     read_websearch_provider_from_path, ConfigError, ConfigLoader, ConfigPaths, ConfigScope,
     CustomAgentDefinition, CustomAgentToolPolicy, LoadedConfig, WebsearchProviderSetting,
 };
-use opencode_integrations::lsp::{LspConfig, LspManager};
+use opencode_integrations::lsp::LspManager;
 use opencode_integrations::mcp::{
     render_instructions_section, ListMcpEventsTool, ListMcpResourcesTool, McpManager,
     McpServerConfig, McpServerOutcome, ReadMcpResourceTool, SubscribeMcpResourceTool,
@@ -991,7 +991,7 @@ impl Runtime {
 
         // --- lazy LSP manager rooted at the workspace --------------------------
         let lsp = Arc::new(LspManager::with_config(
-            LspConfig::default().with_root(workspace_root.clone()),
+            loaded.config.lsp.clone().with_root(workspace_root.clone()),
         ));
 
         let tool_output_dir = loaded.paths.data_dir.join(TOOL_OUTPUT_DIRNAME);

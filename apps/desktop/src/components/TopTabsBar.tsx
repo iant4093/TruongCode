@@ -32,6 +32,7 @@ import {
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { MAX_OPEN_TABS } from '../lib/tabs';
 import type { PrepareTabMove } from '../lib/tabDrag';
+import { useTabRename, type PrepareTabRename } from '../lib/sessionTabs';
 import { TAB_MOVE_HINT, useTabDrag } from './TabDrag';
 import { GroupSelected, sectionTabs, type TabSectionControls } from './TabSections';
 import { useSessionTabPreview, type SessionPreviewTab } from './SessionTabPreview';
@@ -55,6 +56,7 @@ export function TopTabsBar({
   onSnoozedTabs,
   onSelectTab,
   onPrepareTabMove,
+  onPrepareTabRename,
   onCloseTab,
   onDuplicateTab,
   onReopenTab,
@@ -81,6 +83,7 @@ export function TopTabsBar({
   onSnoozedTabs?: (anchor: HTMLElement | null) => void;
   onSelectTab: (tabId: string) => void;
   onPrepareTabMove?: PrepareTabMove;
+  onPrepareTabRename?: PrepareTabRename;
   onCloseTab: (tabId: string) => void;
   onDuplicateTab: () => void;
   onReopenTab: () => void;
@@ -96,6 +99,7 @@ export function TopTabsBar({
   const activeTab = tabs.find((tab) => tab.active) ?? null;
   const drag = useTabDrag(onPrepareTabMove, disabled || menuOpen || !!tabSections?.blocked);
   const preview = useSessionTabPreview(tabs, disabled || menuOpen || drag.active);
+  const rename = useTabRename(onPrepareTabRename, disabled || menuOpen || drag.active || !!tabSections?.selection);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -188,7 +192,10 @@ export function TopTabsBar({
                 className={`top-tab${tab.active ? ' is-active' : ''}${tab.busy ? ' is-busy' : ''}${
                   tab.unread ? ' is-unread' : ''
                 }${tab.pinned ? ' is-pinned' : ''}`}
-                onClick={(event) => { if (!pick.handle(event)) onSelectTab(tab.id); }}
+                {...rename.props}
+                onClick={(event) => {
+                  if (!pick.handle(event) && !rename.select(event, tab.id)) onSelectTab(tab.id);
+                }}
                 onAuxClick={(event) => {
                   if (event.button === 1) {
                     event.preventDefault();

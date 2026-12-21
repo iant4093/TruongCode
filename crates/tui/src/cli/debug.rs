@@ -213,6 +213,7 @@ fn config_report(loaded: &LoadedConfig) -> Value {
         "trust": {
             "mcp_servers": "global_only",
             "formatter_commands": "global_only",
+            "language_server_commands": "global_only",
             "openai_decisions": "global_opt_in_project_veto",
             "subagent_depth": "global_opt_in_project_veto",
             "session_control": "global_opt_in_project_veto",
@@ -241,6 +242,7 @@ fn config_report(loaded: &LoadedConfig) -> Value {
                 "project": permissions(PermissionScope::Project),
             },
             "formatters": config.formatters.len(),
+            "language_servers": config.lsp.servers.len(),
             "openai_decisions": config.openai_decisions,
             "subagent_depth": config.subagent_depth,
             "session_control": config.session_control,

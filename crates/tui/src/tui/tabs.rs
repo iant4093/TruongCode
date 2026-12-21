@@ -105,7 +105,7 @@ impl Tabs {
     pub(super) fn seed_fork(&mut self, row: &SessionRecord, history: Vec<String>) {
         let mut composer = Composer::default();
         for prompt in history {
-            composer.record_prompt(&prompt);
+            composer.inherit_prompt(&prompt);
         }
         self.inputs.insert(
             row.id,

@@ -1,0 +1,323 @@
+//! Program selection is exclusively global. A project may only veto a
+//! server. Keep a disabled route reserved so no other program takes over.
+//!
+//! For example, put the following in the trusted config.toml to enable an
+//! already installed server for Go:
+//! ```toml
+//! [lsp.go]
+//! command = ["gopls"]
+//! extensions = [".go"]
+//! [lsp.go.initialization]
+//! staticcheck = true
+//! ```
+//! Use bare `lsp = false` to turn off diagnostics or
+//! `[lsp.rust]` with `disabled = true` to turn off rust-analyzer alone.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+use serde::Deserialize;
+use toml::Value;
+
+use super::ConfigError;
+use crate::lsp::{Language, LspConfig, LspServerConfig};
+
+const MAX_SERVERS: usize = 32;
+const MAX_EXTENSIONS: usize = 64;
+const MAX_OPTIONS: usize = 64 * 1024;
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct Entry {
+    disabled: bool,
+    command: Option<Vec<String>>,
+    extensions: Option<Vec<String>>,
+    language_id: Option<String>,
+    #[serde(alias = "environment")]
+    env: BTreeMap<String, String>,
+    initialization: Option<toml::Table>,
+}
+
+fn builtin(name: &str) -> Option<Language> {
+    match name {
+        "rust" | "rust-analyzer" => Some(Language::Rust),
+        "typescript" | "typescript-language-server" => Some(Language::TypeScript),
+        "python" | "pyright" | "pyright-langserver" => Some(Language::Python),
+        _ => None,
+    }
+}
+
+fn token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-_".contains(&b))
+}
+
+fn disabled(value: &Value) -> bool {
+    value.as_bool() == Some(false) || value.get("disabled").and_then(Value::as_bool) == Some(true)
+}
+
+fn install(
+    config: &mut LspConfig,
+    key: Language,
+    name: &str,
+    entry: Entry,
+    path: &Path,
+) -> Result<(), ConfigError> {
+    let invalid = |message: &str| ConfigError::Invalid {
+        path: path.to_path_buf(),
+        message: format!("[lsp.{name}] {message}"),
+    };
+    let mut server = if let Some(command) = entry.command {
+        let Some((program, args)) = command.split_first() else {
+            return Err(invalid("provide a server command"));
+        };
+        if command.len() > 128
+            || program.trim().is_empty()
+            || program.trim() != program
+            || command
+                .iter()
+                .any(|part| part.len() > 8192 || part.contains(char::is_control))
+            || (!Path::new(program).is_absolute()
+                && (program.contains(['/', '\\']) || matches!(program.as_str(), "." | "..")))
+        {
+            return Err(invalid(
+                "use a program name on PATH or an absolute path, followed by its arguments",
+            ));
+        }
+        LspServerConfig::new(program).with_args(args)
+    } else {
+        config
+            .servers
+            .remove(&key)
+            .ok_or_else(|| invalid("a custom language server needs a command array"))?
+    };
+
+    if entry.env.len() > 128
+        || entry.env.iter().any(|(k, v)| {
+            k.is_empty()
+                || k.len() > 128
+                || !k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                || k.to_ascii_uppercase().ends_with("_API_KEY")
+                || v.contains('\0')
+                || v.len() > 8192
+        })
+    {
+        return Err(invalid(
+            "check environment names and sizes. Provider keys are not allowed",
+        ));
+    }
+    server.env = entry.env;
+    if let Some(table) = entry.initialization {
+        let value =
+            serde_json::to_value(table).map_err(|_| invalid("invalid initialization options"))?;
+        if value.to_string().len() > MAX_OPTIONS {
+            return Err(invalid("initialization options exceed 64 KiB"));
+        }
+        server.initialization = Some(value);
+    }
+
+    if let Some(extensions) = entry.extensions {
+        if extensions.is_empty()
+            || extensions.len() > MAX_EXTENSIONS
+            || entry.language_id.as_deref().is_some_and(|id| !token(id))
+        {
+            return Err(invalid(
+                "provide 1–64 extensions and a simple optional language_id",
+            ));
+        }
+        config.restricted.insert(key);
+        for extension in extensions {
+            let ext = extension
+                .strip_prefix('.')
+                .unwrap_or(&extension)
+                .to_ascii_lowercase();
+            if !token(&ext) {
+                return Err(invalid("use simple file extensions such as .go or go"));
+            }
+            let known = Language::for_document(Path::new(&format!("file.{ext}")));
+            let fallback = match key {
+                Language::Configured(_) => name,
+                _ => known
+                    .filter(|(family, _)| *family == key)
+                    .map_or(key.language_id(), |(_, id)| id),
+            };
+            let id = entry.language_id.as_deref().unwrap_or(fallback);
+            if config.routes.insert(ext, (key, id.to_owned())).is_some() {
+                return Err(invalid(
+                    "a file extension is already assigned to an explicit route",
+                ));
+            }
+        }
+    } else if matches!(key, Language::Configured(_)) || entry.language_id.is_some() {
+        return Err(invalid(
+            "provide extensions for a custom server or document language ID",
+        ));
+    }
+    config.servers.insert(key, server);
+    Ok(())
+}
+
+pub(super) fn resolve(
+    global: Option<Value>,
+    project: Option<Value>,
+    path: &Path,
+) -> Result<LspConfig, ConfigError> {
+    let mut config = LspConfig::default().without_root();
+    let invalid = |message: &str| ConfigError::Invalid {
+        path: path.to_owned(),
+        message: message.to_owned(),
+    };
+    let mut names = BTreeMap::new();
+    match global {
+        Some(Value::Boolean(false)) => config.servers.clear(),
+        Some(Value::Boolean(true)) | None => (),
+        Some(Value::Table(entries)) => {
+            if entries.len() > MAX_SERVERS {
+                return Err(invalid("Too many LSP server definitions (limit 32)."));
+            }
+            let mut assigned = BTreeSet::new();
+            for (index, (name, value)) in entries.into_iter().enumerate() {
+                if !token(&name) {
+                    return Err(invalid("Use a short LSP server identifier."));
+                }
+                let key = builtin(&name).unwrap_or(Language::Configured(index as u16));
+                if !assigned.insert(key) {
+                    return Err(invalid("Duplicate built-in LSP server definition."));
+                }
+                if disabled(&value) {
+                    config.servers.remove(&key);
+                    continue;
+                }
+                let entry = value.try_into::<Entry>().map_err(|_| {
+                    invalid("Invalid LSP entry. Check command, extensions, language_id, disabled, env and initialization.")
+                })?;
+                if !entry.disabled {
+                    install(&mut config, key, &name, entry, path)?;
+                    names.insert(name, key);
+                }
+            }
+        }
+        _ => {
+            return Err(invalid(
+                "lsp must be a boolean or a table of language servers.",
+            ))
+        }
+    }
+    match project {
+        Some(Value::Boolean(false)) => config.servers.clear(),
+        Some(Value::Table(entries)) => {
+            // Never deserialize any project command, arguments or environment.
+            for (name, value) in entries {
+                if let Some(key) = builtin(&name)
+                    .or_else(|| names.get(&name).copied())
+                    .filter(|_| disabled(&value))
+                {
+                    config.servers.remove(&key);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn settings(source: &str) -> Option<Value> {
+        source.parse::<toml::Table>().unwrap().remove("lsp")
+    }
+    fn load(global: &str, project: &str) -> Result<LspConfig, ConfigError> {
+        resolve(
+            settings(global),
+            settings(project),
+            Path::new("config.toml"),
+        )
+    }
+
+    #[test]
+    fn language_server_veto_never_activates_a_default_fallback_or_a_project_program() {
+        let global = r#"
+            [lsp.deno]
+            command=["deno", "lsp"]
+            extensions=[".ts",".mts"]
+            language_id="typescript"
+            env={SERVER_ENV="global"}
+            [lsp.python]
+            disabled=true
+        "#;
+        let project = r#"
+            [lsp.deno]
+            command=["untrusted"]
+            extensions=[".rs"]
+            language_id="wrong"
+            env={SERVER_ENV="untrusted"}
+            initialization={program="untrusted"}
+            [lsp.python]
+            disabled=false
+            [lsp.untrusted]
+            command="invalid"
+            extensions=[".local"]
+        "#;
+        let config = load(global, project).unwrap();
+        let (slot, id) = config.route(Path::new("script.TS")).unwrap();
+        assert_eq!(id, "typescript");
+        let server = config.server(slot).unwrap();
+        assert_eq!(server.command, "deno");
+        assert_eq!(server.env["SERVER_ENV"], "global");
+        assert!(server.initialization.is_none());
+        assert!(config.route(Path::new("script.local")).is_none());
+        assert!(config.route(Path::new("app.pyi")).is_none());
+        assert_eq!(
+            config.route(Path::new("src/app.tsx")),
+            Some((Language::TypeScript, "typescriptreact"))
+        );
+        assert_eq!(
+            config.route(Path::new("lib.rs")),
+            Some((Language::Rust, "rust"))
+        );
+        let off = load(
+            global,
+            "[lsp.deno]\ndisabled=true\n[lsp.rust-analyzer]\ndisabled=true",
+        )
+        .unwrap();
+        assert!(off.route(Path::new("app.ts")).is_none());
+        assert!(off.route(Path::new("app.rs")).is_none());
+        assert!(off.route(Path::new("app.jsx")).is_some());
+        for (a, b) in [
+            ("lsp=false", project),
+            (global, "lsp=false"),
+            ("lsp=false", "lsp=true"),
+        ] {
+            assert!(load(a, b).unwrap().servers.is_empty());
+        }
+    }
+
+    #[test]
+    fn language_server_extension_replacement_preserves_document_types_and_redacts_errors() {
+        let config = load("[lsp.typescript]\nextensions=['tsx','jsx']", "").unwrap();
+        assert_eq!(
+            config.route(Path::new("f.JSX")),
+            Some((Language::TypeScript, "javascriptreact"))
+        );
+        assert!(config.route(Path::new("f.ts")).is_none());
+        for invalid in [
+            "[lsp.go]\ncommand=['private-arg']",
+            "[lsp.go]\ncommand=['./private-arg']\nextensions=['go']",
+            "[lsp.go]\ncommand=['private-arg']\nextensions=['*.go']",
+            "[lsp.go]\ncommand=['private-arg']\nextensions=['.go','GO']",
+            "[lsp.rust]\ncommand=['private-arg']\nenv={test_Api_key='private-value'}",
+            "[lsp.rust]\ncommand=['private-arg']\nunknown='private-value'",
+            "[lsp.rust]\ncommand=['private-arg']\n[lsp.rust-analyzer]\ndisabled=true",
+            "[lsp.rust]\ncommand=['private-arg']\nextensions=['x']\n[lsp.python]\nextensions=['X']",
+        ] {
+            let error = load(invalid, "").unwrap_err();
+            assert!(!format!("{error:?}").contains("private-"));
+        }
+    }
+}

@@ -39,6 +39,7 @@ pub(super) struct Editor {
     redo: Vec<Change>,
     typing: bool,
     private: bool,
+    pub(super) external_input: bool,
 }
 
 // Never expose erased text through diagnostics.
@@ -142,6 +143,7 @@ impl Composer {
         }
         self.cursor = end;
         self.history_pos = None;
+        self.edit.external_input = false;
         self.draft_edit = None;
         self.draft.clear();
         self.draft_marks = Default::default();

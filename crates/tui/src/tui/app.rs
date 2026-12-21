@@ -555,7 +555,7 @@ impl Host {
             );
             return;
         }
-        self.state.composer.set_text(prompt);
+        self.state.composer.set_external_prompt(prompt);
         if self.state.fast_prompt(prompt).is_some() {
             self.state.push_notice(
                 NoticeKind::Warning,
@@ -827,7 +827,14 @@ impl Host {
                 let prior_view = self.state.view;
                 let reset = matches!(self.state.overlay, Overlay::Transcript { .. })
                     && matches!(key.code, crossterm::event::KeyCode::Char('r' | 'R'));
-                let effects = self.state.handle_key(key, Instant::now());
+                let local = self.state.session_id == Some(self.session_id)
+                    && self.state.workspace_root == self.runtime.workspace_root;
+                let effects = self.state.handle_key_with_recall(key, Instant::now(), || {
+                    if !local {
+                        return Err("This chat is no longer active. Your draft was kept.");
+                    }
+                    excerpt_host::reference_protection(&self.runtime, &self.secret_store)
+                });
                 if prior_view != self.state.view
                     && self
                         .state
@@ -1470,7 +1477,9 @@ impl Host {
         let draft = self.state.composer.text();
         match runner.steer(&draft) {
             Ok(_) => {
-                let _ = self.state.composer.take_prompt();
+                // An accepted steer is a mid-turn instruction, not a new
+                // direct prompt that can later be recalled with an arrow key.
+                self.state.composer.clear();
                 self.state.on_submission();
                 self.state
                     .push_notice(NoticeKind::Info, "Steer accepted for the next step.");
@@ -3142,6 +3151,7 @@ mod tests {
     mod move_session;
     mod palette;
     mod queue;
+    mod recall;
     mod stats;
     mod tabs;
     mod usage;

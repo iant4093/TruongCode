@@ -2,7 +2,8 @@
 //!
 //! [`LspManager`] implements [`opencode_core::lsp::LspClient`]. It starts one
 //! language server per language on the first [`LspClient::diagnostics`] call for
-//! a supported Rust, TypeScript, JavaScript or Python file, keeps the document in sync with
+//! a supported file (Rust, TypeScript, JavaScript, Python, or a trusted custom
+//! route). It keeps the document in sync with
 //! `textDocument/didOpen` / `textDocument/didChange`, and returns normalized,
 //! **1-based** diagnostics.
 //!
@@ -116,6 +117,9 @@ pub enum Language {
     TypeScript,
     /// Python (`.py`), served by `pyright-langserver --stdio` by default.
     Python,
+    /// A separate lazy process slot assigned by the trusted global config.
+    /// The document language ID is resolved per extension.
+    Configured(u16),
 }
 
 impl Language {
@@ -162,18 +166,22 @@ impl Language {
             Self::Rust => "rust",
             Self::TypeScript => "typescript",
             Self::Python => "python",
+            Self::Configured(_) => "plaintext",
         }
     }
 }
 
 impl fmt::Display for Language {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.language_id())
+        match self {
+            Self::Configured(slot) => write!(f, "configured-{slot}"),
+            language => f.write_str(language.language_id()),
+        }
     }
 }
 
 /// Command and environment used to spawn one language server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LspServerConfig {
     /// Executable name or path; looked up on `PATH` like any spawned command.
     pub command: String,
@@ -182,6 +190,18 @@ pub struct LspServerConfig {
     /// Extra environment variables set on the child process after inherited
     /// provider API keys are removed.
     pub env: BTreeMap<String, String>,
+    /// Trusted server-specific options sent only with initialize.
+    pub initialization: Option<serde_json::Value>,
+}
+
+impl fmt::Debug for LspServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LspServerConfig")
+            .field("args", &self.args.len())
+            .field("env", &self.env.len())
+            .field("has_options", &self.initialization.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl LspServerConfig {
@@ -192,6 +212,7 @@ impl LspServerConfig {
             command: command.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
+            initialization: None,
         }
     }
 
@@ -222,11 +243,15 @@ impl LspServerConfig {
 /// | [`Language::Rust`] | `.rs` | `rust-analyzer` |
 /// | [`Language::TypeScript`] | `.ts` | `typescript-language-server --stdio` |
 /// | [`Language::Python`] | `.py` | `pyright-langserver --stdio` |
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspConfig {
     /// Language-to-server command table. Removing an entry (see
     /// [`LspConfig::without_language`]) disables that language.
     pub servers: BTreeMap<Language, LspServerConfig>,
+    /// Explicit routes take precedence, even when a project disables the
+    /// chosen server. Never fall back to another executable in that case.
+    pub(crate) routes: BTreeMap<String, (Language, String)>,
+    pub(crate) restricted: std::collections::BTreeSet<Language>,
     /// Maximum wait for fresh diagnostics after `didOpen` / `didChange`.
     pub wait_timeout: Duration,
     /// Maximum wait for the `initialize` handshake response.
@@ -250,6 +275,8 @@ impl Default for LspConfig {
         );
         Self {
             servers,
+            routes: BTreeMap::new(),
+            restricted: Default::default(),
             wait_timeout: DEFAULT_WAIT_TIMEOUT,
             initialize_timeout: DEFAULT_INITIALIZE_TIMEOUT,
             root: std::env::current_dir().ok(),
@@ -258,6 +285,22 @@ impl Default for LspConfig {
 }
 
 impl LspConfig {
+    /// Return the effective process slot and LSP document language ID.
+    /// A disabled route never activates the default fallback.
+    pub fn route(&self, path: &Path) -> Option<(Language, &str)> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        let (slot, id) = if let Some((slot, id)) = self.routes.get(&ext) {
+            (*slot, id.as_str())
+        } else {
+            let (slot, id) = Language::for_document(path)?;
+            if self.restricted.contains(&slot) {
+                return None;
+            }
+            (slot, id)
+        };
+        self.servers.contains_key(&slot).then_some((slot, id))
+    }
+
     /// Create the default configuration (same as [`LspConfig::default`]).
     pub fn new() -> Self {
         Self::default()
@@ -513,7 +556,7 @@ impl LspClient for LspManager {
         if self.is_closed() {
             return Vec::new();
         }
-        let Some((language, language_id)) = Language::for_document(path) else {
+        let Some((language, language_id)) = self.config.route(path) else {
             tracing::trace!(path = %path.display(), "no language server configured for this file extension");
             return Vec::new();
         };

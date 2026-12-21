@@ -628,3 +628,35 @@ async fn mini_pty_only_sends_the_final_selection_replacement_and_keeps_drafts_pr
     }
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mini_pty_recalls_only_the_current_interactive_prompt_without_resending_or_scrollback() {
+    let root = tempfile::tempdir().unwrap();
+    let cassette = root.path().join("fixture.jsonl");
+    let turn = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+        .lines()
+        .nth(3)
+        .unwrap();
+    fs::write(&cassette, format!("{turn}\n")).unwrap();
+    let server = MockCassetteServer::start(cassette).await;
+    let mut term = Pty::launch(root.path(), server.base_url(), &["--no-replay"]);
+    term.wait("Scrollback on");
+    term.send(b"\x1b[200~PRIVATE_RECALL_TEXT\x1b[201~\r");
+    term.wait("All done");
+    term.wait("Scrollback on");
+    term.send(b"\x1b[A");
+    term.wait(ENTER);
+    term.wait("PRIVATE_RECALL_TEXT");
+    term.send(b"\x1b[1;5B");
+    term.wait("Scrollback on");
+    term.send(b"\x1b[1;5A");
+    term.wait(ENTER);
+    term.wait("PRIVATE_RECALL_TEXT");
+    term.send(b"\x1b[1;5B");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert_eq!(server.request_count(), 1);
+    assert!(!public.contains("PRIVATE_RECALL_TEXT"));
+    assert_eq!(public.matches("All done").count(), 1);
+    server.shutdown().await;
+}
