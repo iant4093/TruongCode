@@ -44,14 +44,6 @@ jobs:
               for name in ["USERPROFILE","APPDATA","LOCALAPPDATA","TEMP","TMP","ProgramFiles","CommonProgramFiles"] {
                   if let Some(value) = std::env::var_os(name) { cmd.env(name,value); }
               }
-              if matches!(label, "arch"|"arch-direct"|"arch-tiny") {
-                  for name in ["PROCESSOR_ARCHITECTURE","NUMBER_OF_PROCESSORS","ProgramData","ALLUSERSPROFILE","HOMEDRIVE","HOMEPATH","SystemDrive","ProgramFiles(x86)","CommonProgramFiles(x86)","PUBLIC","OS","PATHEXT","USERNAME","COMPUTERNAME"] {
-                      if let Some(value) = std::env::var_os(name) { cmd.env(name,value); }
-                  }
-              }
-              if label=="paths" {
-                  cmd.env_remove("PSModulePath").env("Path",std::env::join_paths([system.clone(),home.clone(),windows.clone()]).unwrap());
-              }
               let body = std::fs::read_to_string("apps/desktop/src-tauri/src/dictation/windows.ps1").unwrap();
               let no_audio = body.split_once("    if ($recognizers.Count").unwrap().0;
               assert!(!no_audio.contains("AudioDevice"));
@@ -59,17 +51,48 @@ jobs:
               let mut script = script.replace("$ErrorActionPreference =", "[Console]::WriteLine('started')\n$ErrorActionPreference =")
                   .replace("    Add-Type", "[Console]::WriteLine('before-load')\n    Add-Type")
                   .replace("    $recognizers =", "[Console]::WriteLine('loaded')\n    $recognizers =");
-              if matches!(label, "direct"|"arch-direct"|"inline") {
-                  script = script.replace("Add-Type -AssemblyName System.Speech", "$null = [Reflection.Assembly]::Load('System.Speech, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35')");
+              script=script.replace("Add-Type -AssemblyName System.Speech", "$null = [Reflection.Assembly]::Load('System.Speech, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35')");
+              let mut events=r#"
+                  $timer=[Timers.Timer]::new(100)
+                  $timer.AutoReset=$false
+                  [Console]::WriteLine('timer')
+                  $null=Register-ObjectEvent $timer Elapsed -SourceIdentifier complete
+                  [Console]::WriteLine('registered')
+                  $timer.Start()
+                  $done=Wait-Event -SourceIdentifier complete -Timeout 3
+                  if ($done -and (Get-Event -SourceIdentifier complete)) { [Console]::WriteLine('delivered') }
+                  $timer.Dispose()
+              "#.to_string();
+              if label=="qualified" {
+                  events=events.replace("Register-ObjectEvent",r"Microsoft.PowerShell.Utility\Register-ObjectEvent")
+                      .replace("Wait-Event",r"Microsoft.PowerShell.Utility\Wait-Event")
+                      .replace("Get-Event",r"Microsoft.PowerShell.Utility\Get-Event");
               }
-              if matches!(label, "tiny"|"arch-tiny") {
-                  script="[Console]::WriteLine('started')".into();
+              if label=="import"||label=="explicit" {
+                  events=format!(r"Import-Module ($PSHOME + '\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')
+                      [Console]::WriteLine('imported')
+                      {events}");
               }
-              if label=="inline" {
-                  script="[Console]::WriteLine('started'); $ErrorActionPreference='Stop'; try { $null = [Reflection.Assembly]::Load('System.Speech, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35'); [Console]::WriteLine('loaded'); $r=[System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers(); [Console]::WriteLine('probe') } catch { [Console]::WriteLine('unavailable') }".into();
+              if label=="explicit"||label=="noload" {
+                  events=format!("$PSModuleAutoLoadingPreference='None'\n{events}");
               }
-              if label=="lf" { script=script.replace("\r\n","\n"); }
-              if label=="crlf" { script=script.replace("\r\n","\n").replace('\n',"\r\n"); }
+              if label=="manager" {
+                  events=r#"
+                  $timer=[Timers.Timer]::new(100)
+                  $timer.AutoReset=$false
+                  [Console]::WriteLine('timer')
+                  $null=$ExecutionContext.Events.SubscribeEvent($timer,'Elapsed','complete',$null,$null,$false,$false)
+                  [Console]::WriteLine('registered')
+                  $timer.Start()
+                  $end=[Diagnostics.Stopwatch]::StartNew()
+                  while ($end.ElapsedMilliseconds -lt 3000) {
+                      if ($ExecutionContext.Events.ReceivedEvents.Count -gt 0) { [Console]::WriteLine('delivered'); break }
+                      [Threading.Thread]::Sleep(25)
+                  }
+                  $timer.Dispose()
+                  "#.to_string();
+              }
+              script=script.replace("if ($ProbeOnly) {",&format!("if ($ProbeOnly) {{\n{events}"));
               let mut child=cmd.args(["-NoLogo","-NoProfile","-NonInteractive","-Command"])
                   .arg(script).creation_flags(0x08000000).stdin(Stdio::null())
                   .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
@@ -81,11 +104,11 @@ jobs:
               };
               let output=child.wait_with_output().unwrap();
               let result=String::from_utf8_lossy(&output.stdout);
-              let phases=result.lines().filter(|line| matches!(*line,"started"|"before-load"|"loaded"|"probe"|"unavailable")).collect::<Vec<_>>();
+              let phases=result.lines().filter(|line| matches!(*line,"started"|"before-load"|"loaded"|"probe"|"timer"|"imported"|"registered"|"delivered"|"unavailable")).collect::<Vec<_>>();
               println!("{label} {status:?} elapsed={}ms phases={phases:?}", start.elapsed().as_millis());
           }
           fn main() {
-              for group in [["tiny","original","direct","arch","arch-tiny"],["arch-direct","paths","inline","crlf","lf"]] {
+              for group in [["normal","explicit","qualified","manager","noload","import"]] {
                   thread::scope(|scope| { for name in group { scope.spawn(move||probe(name)); } });
               }
           }
