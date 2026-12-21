@@ -15,6 +15,8 @@ pub enum AuxiliaryKind {
     Compaction,
     /// A one-off side question. Its prompt and answer stay off the transcript.
     Aside,
+    /// A check of progress toward a user-defined session goal.
+    Goal,
 }
 
 /// One provider request, without chat contents or generated text.

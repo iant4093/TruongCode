@@ -65,14 +65,15 @@ fn levels(activity: &[(i64, u64)]) -> Vec<(i64, usize)> {
 }
 
 fn model_line(display: &str, usage: &Usage) -> String {
-    let additional = if usage.titles > 0 || usage.compactions > 0 || usage.asides > 0 {
-        format!(
-            " · Titles {} · Compactions {} · Side questions {}",
-            usage.titles, usage.compactions, usage.asides
-        )
-    } else {
-        String::new()
-    };
+    let additional =
+        if usage.titles > 0 || usage.compactions > 0 || usage.asides > 0 || usage.goal_checks > 0 {
+            format!(
+                " · Titles {} · Compactions {} · Side questions {} · Goal checks {}",
+                usage.titles, usage.compactions, usage.asides, usage.goal_checks
+            )
+        } else {
+            String::new()
+        };
     format!(
         "{display} · {} steps{additional} · {} in · {} out · {} read · {} written · {}",
         usage.steps,
@@ -132,6 +133,7 @@ impl Labels {
                 other.titles = other.titles.saturating_add(u.titles);
                 other.compactions = other.compactions.saturating_add(u.compactions);
                 other.asides = other.asides.saturating_add(u.asides);
+                other.goal_checks = other.goal_checks.saturating_add(u.goal_checks);
                 other.input_tokens = other.input_tokens.saturating_add(u.input_tokens);
                 other.output_tokens = other.output_tokens.saturating_add(u.output_tokens);
                 other.cache_read_tokens =
@@ -142,7 +144,12 @@ impl Labels {
                 other.cost_usd += u.cost_usd;
             }
         }
-        if other.steps > 0 || other.titles > 0 || other.compactions > 0 || other.asides > 0 {
+        if other.steps > 0
+            || other.titles > 0
+            || other.compactions > 0
+            || other.asides > 0
+            || other.goal_checks > 0
+        {
             models.push(model_line("Other models", &other));
         }
 
@@ -188,12 +195,16 @@ impl Labels {
                 money(totals.cost_usd)
             ),
         ];
-        if totals.titles > 0 || totals.compactions > 0 || totals.asides > 0 {
+        if totals.titles > 0
+            || totals.compactions > 0
+            || totals.asides > 0
+            || totals.goal_checks > 0
+        {
             summary.insert(
                 1,
                 format!(
-                    "Additional requests in total · Titles {} · Compactions {} · Side questions {}",
-                    totals.titles, totals.compactions, totals.asides
+                    "Additional requests in total · Titles {} · Compactions {} · Side questions {} · Goal checks {}",
+                    totals.titles, totals.compactions, totals.asides, totals.goal_checks
                 ),
             );
         }
@@ -208,7 +219,8 @@ impl Labels {
                 || stats.subagents > 0
                 || totals.titles > 0
                 || totals.compactions > 0
-                || totals.asides > 0,
+                || totals.asides > 0
+                || totals.goal_checks > 0,
             first_day: if from == 0 {
                 stats
                     .activity
@@ -232,6 +244,38 @@ impl Labels {
 mod tests {
     use super::*;
     use opencode_storage::stats::{ModelUsage, ToolUsage};
+
+    #[test]
+    fn goal_checks_only_still_show_up_in_history_without_disclosing_model_ids() {
+        let usage = || Usage {
+            goal_checks: 2,
+            ..Usage::default()
+        };
+        let report = Labels {
+            models: HashMap::new(),
+            tools: HashSet::new(),
+        }
+        .summarize(
+            Stats {
+                usage: usage(),
+                models: vec![ModelUsage {
+                    model_id: "private-deployment".into(),
+                    cache_only_tokens: 0,
+                    usage: usage(),
+                }],
+                ..Stats::default()
+            },
+            0,
+            DAY,
+        );
+        assert!(report.has_history);
+        assert_eq!(report.tokens, 0);
+        assert!(report.summary.join(" ").contains("Goal checks 2"));
+        let models = report.models.join(" ");
+        assert!(models.contains("Other models · 0 steps"));
+        assert!(models.contains("Goal checks 2"));
+        assert!(!models.contains("private-deployment"));
+    }
 
     #[test]
     fn auxiliary_only_windows_still_show_costs_and_keep_uncatalogued_models_private() {

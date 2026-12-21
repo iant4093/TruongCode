@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { ToolTimeline } from '../components/ToolTimeline';
 import type { ToolStepView } from '../lib/ledger';
+import { FILE_TABS_KEY, loadFileTabs, type FileTabs } from '../lib/fileTabs';
 import { REVIEW_LAYOUT_KEY } from '../lib/reviewLayout';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import type { AgentEvent, PendingSecretRequest, SessionReview, WorkspaceFileContent, WorkspaceSnapshot } from '../contract';
@@ -125,6 +126,100 @@ async function activate(selector: string, type = 'click', options: MouseEventIni
   }
   return event;
 }
+
+async function pickerKey(key: string, init: KeyboardEventInit = {}) {
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', {
+      key, ctrlKey: true, bubbles: true, cancelable: true, ...init,
+    }));
+  });
+  await act(async () => { await vi.dynamicImportSettled(); });
+}
+
+async function mountFileHistory() {
+  const current: FileTabs = {
+    root: SESSION_ID, workspace: '/work/demo',
+    active: 'src/first.rs', paths: ['src/first.rs', '2', '3', '4', '5', '6', 'lib/older.rs'],
+    closed: ['src/last.rs', 'archive/older.rs', 'archive/first.rs'],
+  };
+  localStorage.setItem(FILE_TABS_KEY, JSON.stringify([
+    { ...current, root: SESSION_ID_2, closed: ['foreign.rs'] },
+    { ...current, workspace: '/another', closed: ['other.rs'] },
+    current,
+  ]));
+  const handler = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation((name, args) =>
+    name === 'search_workspace_files' ? Promise.resolve([]) : handler(name, args));
+  await mount('Files');
+  await pickerKey('p');
+  expect(document.activeElement).toBe(container.querySelector('.quick-open-input'));
+  return current;
+}
+
+it('reopens an older scoped file by path and keeps the most recent file and its shortcut', async () => {
+  const current = await mountFileHistory();
+  const rows = () => [...container.querySelectorAll('.quick-open-row')].map((node) => node.getAttribute('data-path'));
+  await pickerKey('Tab');
+  expect(rows()).toEqual(current.paths);
+  await pickerKey('Tab');
+  expect(rows()).toEqual(current.closed);
+  await activate('[data-path="archive/older.rs"]');
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith('archive/older.rs');
+  expect(loadFileTabs()[0]).toMatchObject({
+    root: SESSION_ID, active: 'archive/older.rs', closed: ['src/last.rs', 'archive/first.rs'],
+  });
+  expect(loadFileTabs().slice(1).map((row) => row.closed)).toEqual([['foreign.rs'], ['other.rs']]);
+  const calls = () => bridge.invoke.mock.calls.filter(([name]) => name === 'search_workspace_files').length;
+  const prior = calls();
+  await activate('.file-tabs [aria-selected=true]', 'contextmenu');
+  const history = document.querySelector<HTMLButtonElement>('[data-menu-item="closed-list"]')!;
+  expect(history).toBeTruthy();
+  await act(async () => history.click());
+  expect(container.querySelector('[data-file-scope=closed]')).not.toBeNull();
+  expect(rows()).toEqual(['src/last.rs', 'archive/first.rs']);
+  expect(calls()).toBe(prior);
+  await pickerKey('T', { shiftKey: true, code: 'KeyT' });
+  expect(bridge.read).toHaveBeenLastCalledWith('src/last.rs');
+  expect(loadFileTabs()[0].closed).toEqual(['archive/first.rs']);
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+});
+
+it('does not replace the newer open file when a selected history entry finishes reading late', async () => {
+  await mountFileHistory();
+  await pickerKey('Tab', { shiftKey: true });
+  let finish!: (file: WorkspaceFileContent) => void;
+  bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>((resolve) => { finish = resolve; }));
+  await activate('[data-path="archive/older.rs"]');
+  await pickerKey('t');
+  await pickerKey('Tab');
+  await activate('[data-path="lib/older.rs"]');
+  await act(async () => finish({ ...source('archive/older.rs'), content: 'obsolete' }));
+  expect(bridge.read.mock.calls).toEqual([['archive/older.rs'], ['lib/older.rs']]);
+  expect(container.querySelector('.file-tabs [aria-selected=true]')?.getAttribute('aria-label')).toBe('lib/older.rs');
+  expect(container.textContent).not.toContain('obsolete');
+  expect(loadFileTabs()[0].active).toBe('lib/older.rs');
+});
+
+it('revokes the picker and its pending file when the displayed conversation is replaced with the same ID', async () => {
+  await mountFileHistory();
+  await pickerKey('Tab');
+  let finish!: (file: WorkspaceFileContent) => void;
+  bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>((resolve) => { finish = resolve; }));
+  await activate('[data-path="lib/older.rs"]');
+  await pickerKey('t');
+  await pickerKey('Tab', { shiftKey: true });
+  expect(container.querySelector('.quick-open-panel')).not.toBeNull();
+  const replacement = session({ created_at: session().created_at + 100 });
+  displayed = snapshot({ session: replacement, sessions: [replacement] });
+  await act(async () => bridge.agent?.({
+    payload: { type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 },
+  }));
+  await act(async () => finish({ ...source('lib/older.rs'), content: 'other owner' }));
+  expect(container.querySelector('.quick-open-panel')).toBeNull();
+  expect(container.querySelector('.file-viewer-layer')).toBeNull();
+  expect(container.textContent).not.toContain('other owner');
+  expect(bridge.read).toHaveBeenCalledOnce();
+});
 
 async function openReview() {
   await act(async () => {

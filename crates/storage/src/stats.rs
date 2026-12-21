@@ -34,6 +34,9 @@ pub struct Usage {
     /// Metered standalone side questions, without stored chat content.
     #[serde(skip_serializing_if = "zero")]
     pub asides: u64,
+    /// Model requests evaluating progress toward a saved session goal.
+    #[serde(skip_serializing_if = "zero")]
+    pub goal_checks: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -259,7 +262,7 @@ fn read(
          )
          SELECT model,sum(kind='step'),sum(input),sum(output),sum(reads),sum(writes),total(cost),
                 sum(CASE WHEN input=0 THEN reads+writes ELSE 0 END),
-                sum(kind='title'),sum(kind='compaction'),sum(kind='aside')
+                sum(kind='title'),sum(kind='compaction'),sum(kind='aside'),sum(kind='goal')
          FROM requests GROUP BY model ORDER BY count(*) DESC,model"))?;
     let rows = query.query_map(window, |row| {
         Ok(ModelUsage {
@@ -270,6 +273,7 @@ fn read(
                 titles: count(row, 8)?,
                 compactions: count(row, 9)?,
                 asides: count(row, 10)?,
+                goal_checks: count(row, 11)?,
                 input_tokens: count(row, 2)?,
                 output_tokens: count(row, 3)?,
                 cache_read_tokens: count(row, 4)?,
@@ -286,6 +290,7 @@ fn read(
         usage.titles += model.usage.titles;
         usage.compactions += model.usage.compactions;
         usage.asides += model.usage.asides;
+        usage.goal_checks += model.usage.goal_checks;
         usage.input_tokens += model.usage.input_tokens;
         usage.output_tokens += model.usage.output_tokens;
         usage.cache_read_tokens += model.usage.cache_read_tokens;
@@ -508,6 +513,7 @@ mod tests {
         assert!(json["usage"].get("titles").is_none());
         assert!(json["usage"].get("compactions").is_none());
         assert!(json["usage"].get("asides").is_none());
+        assert!(json["usage"].get("goal_checks").is_none());
         let connection =
             Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let count: i64 = connection

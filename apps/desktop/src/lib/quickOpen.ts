@@ -1,0 +1,50 @@
+import type { WorkspaceFileMatch } from '../contract';
+import { validTabPath, type FileTabs } from './fileTabs';
+import { fileQueryTarget } from './files';
+
+export const quickOpenScopes = ['workspace', 'open', 'closed'] as const;
+export type QuickOpenScope = typeof quickOpenScopes[number];
+export type TabScope = Exclude<QuickOpenScope, 'workspace'>;
+
+export function nextQuickOpenScope(scope: QuickOpenScope, reverse: boolean): QuickOpenScope {
+  const n = quickOpenScopes.length;
+  return quickOpenScopes[(quickOpenScopes.indexOf(scope) + (reverse ? n - 1 : 1)) % n];
+}
+
+const fold = (s: string) => s.normalize('NFC').toLowerCase();
+
+/** Match only the current owner's bounded, validated names. Never treat
+ * search text as a path or issue filesystem requests for local scopes. */
+export function matchFileTabs(tabs: FileTabs, scope: TabScope, query: string) {
+  const { active } = tabs;
+  const closed = scope === 'closed';
+  const source = closed ? tabs.closed : tabs.paths;
+  const paths = [...new Set(source.filter((p) => validTabPath(p) && (!closed || !tabs.paths.includes(p))))];
+  if (!closed && active && paths.includes(active)) {
+    paths.splice(paths.indexOf(active), 1);
+    paths.unshift(active);
+  }
+
+  // An existing literal file named e.g. "guide#L7" wins over a jump to
+  // "guide". An additional suffix still jumps inside the literal file.
+  const raw = query.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  const target = paths.includes(raw) ? { query: raw, line: undefined } : fileQueryTarget(raw);
+  const needle = fold(target.query);
+  const rows: { rank: number; file: WorkspaceFileMatch }[] = [];
+  if (needle.length <= 4096) {
+    const terms = needle.split(/\s+/u);
+    for (const path of paths) {
+      const normalized = fold(path);
+      if (!terms.every((term) => normalized.includes(term))) continue;
+      const at = path.lastIndexOf('/');
+      const file = { path, dir: at < 0 ? '' : path.slice(0, at), name: path.slice(at + 1) };
+      const name = fold(file.name);
+      const rank = !needle ? 0 : path === target.query ? 0 : normalized === needle ? 1
+        : file.name === target.query ? 2 : name === needle ? 3 : name.startsWith(needle) ? 4
+        : name.includes(needle) ? 5 : normalized.includes(needle) ? 6 : 7;
+      rows.push({ rank, file });
+    }
+  }
+  // A stable sort keeps tab order and newest-closed-first order on ties.
+  return { ...target, matches: rows.sort((a, b) => a.rank - b.rank).map((row) => row.file) };
+}

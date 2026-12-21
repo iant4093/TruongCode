@@ -1,10 +1,11 @@
 import { useLayoutEffect, useMemo, useRef } from 'react';
-import { ArrowLeft, ArrowRight, Plus, RotateCcw, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Plus, RotateCcw, Search, X } from 'lucide-react';
 import type { FileTabAction, FileTabs } from '../lib/fileTabs';
 import {
   chordFromEvent, effectiveKeymap, formatChord, resolveKeymapAction, type KeymapOverrides,
 } from '../lib/keymap';
 import { pointFromElement } from '../lib/fieldEdit';
+import type { TabScope } from '../lib/quickOpen';
 import { showContextMenu } from './ContextMenu';
 
 export interface FileTabControls {
@@ -13,6 +14,7 @@ export interface FileTabControls {
   overrides: KeymapOverrides;
   onAction: (action: FileTabAction) => void;
   onNew: () => void;
+  onTabSearch?: (scope: TabScope, anchor: HTMLElement) => void;
   /** Only a keyboard close arms the guard against closing a chat after the last file. */
   onCloseFileKey?: (path: string) => void;
   onCloseSessionTab?: () => void;
@@ -42,7 +44,7 @@ export function handleFileTabKey(event: KeyboardEvent, controls: FileTabControls
   return true;
 }
 
-export function FileTabsBar({ tabs, isMac, overrides, onAction, onNew }: FileTabControls) {
+export function FileTabsBar({ tabs, isMac, overrides, onAction, onNew, onTabSearch }: FileTabControls) {
   const strip = useRef<HTMLDivElement>(null);
   const { paths, active, closed } = tabs;
   const keys = useMemo(() => effectiveKeymap(overrides, isMac).bindings, [overrides, isMac]);
@@ -60,6 +62,12 @@ export function FileTabsBar({ tabs, isMac, overrides, onAction, onNew }: FileTab
     showContextMenu({
       ...point, anchor, label: 'File tab actions', header: { title: path },
       sections: [
+        ...(onTabSearch ? [{ id: 'search', items: [
+          { id: 'open-list', label: 'Find open file…', icon: Search,
+            onSelect: () => onTabSearch('open', anchor) },
+          { id: 'closed-list', label: 'Recently closed files…', icon: RotateCcw,
+            enabled: closed.length > 0, onSelect: () => onTabSearch('closed', anchor) },
+        ] }] : []),
         { id: 'position', items: [
           { id: 'left', label: 'Move left', icon: ArrowLeft, enabled: index > 0,
             restoreFocusOnSelect: true, onSelect: () => onAction({ type: 'move', path, to: index - 1 }) },

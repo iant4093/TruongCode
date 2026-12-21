@@ -1454,6 +1454,7 @@ export interface RecordedUsage extends TokenUsage {
   titles?: number;
   compactions?: number;
   asides?: number;
+  goal_checks?: number;
   cost_usd: number;
 }
 

@@ -147,6 +147,7 @@ mod continuation;
 mod delegation;
 mod dispatch;
 mod error;
+mod goal;
 mod input_limit;
 mod media;
 mod mixed_cancel;
@@ -174,6 +175,7 @@ pub use compaction::{
 };
 pub use continuation::provider_interruption;
 pub use error::AgentError;
+pub use goal::{GoalProgress, TurnGoal, MAX_GOAL_CHECKS, MAX_GOAL_OBJECTIVE};
 pub use input_limit::InputLimit;
 pub use media::validate_model_attachments;
 pub use request::compute_cost_usd;

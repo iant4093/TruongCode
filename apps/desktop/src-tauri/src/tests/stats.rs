@@ -168,9 +168,36 @@ async fn workspace_stats_ipc_is_scoped_redacted_and_includes_auxiliary_costs_onc
     assert_eq!(newer["models"][1]["usage"]["asides"], 1);
     assert_eq!(newer["activity"], report["activity"]);
     assert!(!newer.to_string().contains("private"));
+    assert!(newer["usage"].get("goal_checks").is_none());
+    repo.record_auxiliary_usage(&AuxiliaryUsage {
+        id: Uuid::new_v4(),
+        session_id: parent.id,
+        model_id: "private-goal-check-model".into(),
+        created_at: now,
+        kind: AuxiliaryKind::Goal,
+        cost_usd: 0.09,
+        usage: TokenUsage {
+            input_tokens: 7,
+            output_tokens: 1,
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let goals = read(4, "seven_days").unwrap();
+    assert_eq!(goals["tokens"], 183);
+    assert_eq!(goals["usage"]["goal_checks"], 1);
+    assert_eq!(goals["usage"]["asides"], 1);
+    assert_eq!(goals["usage"]["steps"], 2);
+    assert!((goals["usage"]["cost_usd"].as_f64().unwrap() - 1.05).abs() < 1e-8);
+    assert_eq!(goals["models"][1]["name"], "Other models");
+    assert_eq!(goals["models"][1]["usage"]["goal_checks"], 1);
+    assert_eq!(goals["models"][1]["usage"]["asides"], 1);
+    assert_eq!(goals["activity"], report["activity"]);
+    assert!(!goals.to_string().contains("private"));
     invoke_ipc(&view, "close_workspace_stats", json!({"id":id})).unwrap();
     assert!(read(3, "year").is_err());
     assert!(read(4, "year").is_err());
+    assert!(read(5, "year").is_err());
     // A concurrent window moved the chat, leaving our in-memory owner stale.
     let stale = open(target(&owner)).unwrap();
     repo.move_session_to_workspace(parent.id, "/other-workspace")

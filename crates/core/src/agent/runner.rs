@@ -822,6 +822,7 @@ impl fmt::Debug for AgentRunner {
 // window. All subsequent writes use the regular message store.
 enum PromptWrite<'a> {
     Normal,
+    Goal(&'a dyn super::TurnGoal),
     Receipt(&'a (dyn Fn(Uuid) + Sync)),
     Reviewed(&'a (dyn Fn(&Message) -> Result<(), AgentError> + Sync)),
 }
@@ -836,6 +837,7 @@ impl PromptWrite<'_> {
                 Ok(())
             }
             Self::Reviewed(commit) => commit(prompt),
+            Self::Goal(goal) => goal.append_prompt(prompt),
         }
     }
 }
@@ -1391,6 +1393,22 @@ impl AgentRunner {
         .await
     }
 
+    /// Run a single explicitly approved goal. The turn lock, tool checks,
+    /// step budget and stop token cover the entire operation. Only this
+    /// entry point can perform extra billed goal verification.
+    pub async fn run_goal_turn(
+        &self,
+        goal: &dyn super::TurnGoal,
+    ) -> Result<TurnOutcome, AgentError> {
+        self.run_turn_inner(
+            Some(goal.objective()),
+            Vec::new(),
+            false,
+            PromptWrite::Goal(goal),
+        )
+        .await
+    }
+
     /// Run one user turn that may also carry image attachments.
     ///
     /// Identical to [`AgentRunner::run_turn`] except that the persisted user
@@ -1523,6 +1541,14 @@ impl AgentRunner {
         if let Err(error) = super::validate_model_attachments(&config.model, &attachments) {
             return Err(self.abort_turn(0, AgentError::Provider(error)));
         }
+        let mut goal = if let PromptWrite::Goal(approved) = &write {
+            match super::goal::ActiveGoal::new(*approved, self) {
+                Ok(active) => Some(active),
+                Err(error) => return Err(self.abort_turn(0, error)),
+            }
+        } else {
+            None
+        };
         let supports_fast = self.supports_fast_mode();
         if fast && attachments.is_empty() && prompt.is_none_or(|s| s.trim().is_empty()) {
             return Err(self.abort_turn(
@@ -1628,6 +1654,13 @@ impl AgentRunner {
                     last_assistant.as_ref(),
                 ));
             }
+            if goal.as_ref().is_some_and(|active| !active.current(self)) {
+                return Ok(self.finish_turn(
+                    steps,
+                    TurnStopReason::Cancelled,
+                    last_assistant.as_ref(),
+                ));
+            }
             // Nested Explore reserves step one before session creation.
             // Every additional call draws from the same root-turn budget.
             if steps >= max_steps
@@ -1700,6 +1733,11 @@ impl AgentRunner {
             // model. The first iteration covers a steer submitted before the
             // very first provider call.
             let pending = self.steer.with(|state| state.take_pending());
+            if !pending.is_empty() {
+                if let Some(active) = goal.take() {
+                    active.steered();
+                }
+            }
             if !pending.is_empty() || persisted_notices > 0 {
                 continuation.reset();
             }
@@ -1727,6 +1765,9 @@ impl AgentRunner {
             let step_number = steps;
             let assistant_id = Uuid::new_v4();
             let mut request = build_completion_request(config, &tool_definitions, &history);
+            if let Some(active) = &mut goal {
+                active.describe(&mut request);
+            }
             if let Some(start) = persistent_start {
                 super::request::describe_persistent_turn(
                     &mut request,
@@ -2027,7 +2068,10 @@ impl AgentRunner {
                     // A complete JSON argument is still unsafe when the
                     // provider cut the response short. Pair all calls before
                     // considering continuation, cancellation or refusal.
-                    if let Some(result) = finish.skipped_tools(session_id, &calls, report_only) {
+                    let stale_goal = goal.as_ref().is_some_and(|active| !active.current(self));
+                    if let Some(result) =
+                        finish.skipped_tools(session_id, &calls, report_only, stale_goal)
+                    {
                         if let Err(error) = config.store.save_message(&result) {
                             return Err(self.abort_turn(steps, error));
                         }
@@ -2035,9 +2079,16 @@ impl AgentRunner {
                         // The next boundary handles cancellation or MaxSteps.
                         // Do not enter dispatch, prepare another summary or
                         // publish a tool start for a call that cannot run.
-                        if report_only && finish == Finish::Complete {
+                        if !stale_goal && report_only && finish == Finish::Complete {
                             continue;
                         }
+                    }
+                    if stale_goal {
+                        return Ok(self.finish_turn(
+                            steps,
+                            TurnStopReason::Cancelled,
+                            last_assistant.as_ref(),
+                        ));
                     }
                     let fragment = if finish == Finish::Length && calls.is_empty() {
                         last_assistant.as_ref().and_then(message_text)
@@ -2171,6 +2222,37 @@ impl AgentRunner {
                                 continue;
                             }
                         }
+                        // A goal check may take a while. Leave steering open and
+                        // decide on the verdict only after checking for new input.
+                        let proposed = if let Some(active) = &goal {
+                            active
+                                .propose(
+                                    self,
+                                    steps < max_steps,
+                                    continuation.prefix(),
+                                    last_assistant.as_ref(),
+                                )
+                                .await
+                        } else {
+                            None
+                        };
+                        if let Some(active) = &mut goal {
+                            if !active.current(self) {
+                                return Ok(self.finish_turn(
+                                    steps,
+                                    TurnStopReason::Cancelled,
+                                    last_assistant.as_ref(),
+                                ));
+                            }
+                            if self.pending_steers() == 0
+                                && proposed
+                                    .as_ref()
+                                    .is_some_and(|decision| active.advance(decision))
+                            {
+                                continuation.reset();
+                                continue;
+                            }
+                        }
                         // T55: final step boundary. A steer accepted during this
                         // step keeps the turn alive for one more provider call
                         // (the prior step had no tool calls, so without this the
@@ -2182,6 +2264,9 @@ impl AgentRunner {
                         // reached the budget, so `continue` can only happen
                         // while another provider call is still allowed.
                         if let Some(pending) = self.steer.with(|state| state.take_or_close()) {
+                            if let Some(active) = goal.take() {
+                                active.steered();
+                            }
                             continuation.reset();
                             match self.persist_steers(&mut history, session_id, pending) {
                                 Ok(0) => {
@@ -2194,6 +2279,9 @@ impl AgentRunner {
                                 Ok(_) => continue,
                                 Err(error) => return Err(self.abort_turn(steps, error)),
                             }
+                        }
+                        if let Some(active) = goal {
+                            active.finish(proposed);
                         }
                         let mut outcome = self.finish_turn(
                             steps,
@@ -2228,6 +2316,9 @@ impl AgentRunner {
                             &history,
                         )
                         .await;
+                    if let Some(active) = &mut goal {
+                        active.tools(outcomes.len(), outcomes.iter().any(|item| item.is_error));
+                    }
                     let result_parts: Vec<MessagePart> = outcomes
                         .iter()
                         .map(|outcome| {

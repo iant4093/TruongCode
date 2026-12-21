@@ -115,6 +115,21 @@ async function show() {
   await settled();
 }
 
+it('counts goal checks separately from side questions and steps in model requests', async () => {
+  read.mockImplementationOnce((args: ReadArgs) => {
+    const current = report(args);
+    const metered = { ...usage, asides: 3, goal_checks: 2 };
+    return { ...current, usage: metered, models: [{ ...current.models[0], usage: metered }] };
+  });
+  await mount();
+  await show();
+  expect(stats().textContent).toContain('Goal checks2');
+  expect(stats().textContent).toContain('Side questions3');
+  expect(stats().textContent).toContain('Model steps1');
+  expect(get('.workspace-stats tbody').textContent).toContain('Other models957');
+  expect(stats().textContent).toContain('Total tokens57');
+});
+
 it('counts side questions in model requests without adding a step or a day', async () => {
   read.mockImplementationOnce((args: ReadArgs) => {
     const current = report(args);

@@ -302,6 +302,7 @@ import {
   recentFileMatches, rememberFilePosition, saveFileTabs, validTabPath,
   type FilePosition, type FileTabAction, type FileTabs,
 } from './lib/fileTabs';
+import type { QuickOpenScope, TabScope } from './lib/quickOpen';
 import { FindBar } from './components/FindBar';
 import { McpPicker } from './components/McpPicker';
 import { MessageNav } from './components/MessageNav';
@@ -1201,6 +1202,7 @@ interface AppState {
   openInEditors: OpenInEditor[];
   /** T17 Quick Open file picker (⌘P). */
   quickOpenOpen: boolean;
+  quickOpenScope: QuickOpenScope;
   /** T17 read-only workspace file viewer (opened from Quick Open). */
   fileViewerOpen: boolean;
   fileViewerPath: string;
@@ -1458,6 +1460,16 @@ function archiveBlocked(s: AppState) {
 function currentSectionSelection(s: AppState, target: Pick<TabSelection, 'workspace' | 'ids'>) {
   const owners = sectionOwnersFor(s);
   return target.ids.length > 0 && target.ids.every((id) => owners.get(id)?.workspace === target.workspace);
+}
+
+// Two shell tabs can display the same chat. A picker, its row menu and
+// pending reads belong to the original tab as well as the file strip.
+function sameFileOwner(a: AppState, b: AppState) {
+  return a.preferences.activeTabId === b.preferences.activeTabId &&
+    a.composerOwner === b.composerOwner && sameComposerOrigin(a.board, b.board) &&
+    a.board.activeSession?.created_at === b.board.activeSession?.created_at &&
+    (a.board === b.board ||
+      filesForBoard(a.fileTabs, a.board).root === filesForBoard(b.fileTabs, b.board).root);
 }
 
 function displayTransitionLocked(cur: AppState, restoring = false): boolean {
@@ -1870,6 +1882,7 @@ function initialAppState(): AppState {
     terminalOpen: false,
     openInEditors: [...FALLBACK_OPEN_IN_EDITORS],
     quickOpenOpen: false,
+    quickOpenScope: 'workspace',
     fileViewerOpen: false,
     fileViewerPath: '',
     fileTabs: loadFileTabs(),
@@ -2069,7 +2082,7 @@ export function App() {
     // Never paint a previous chat's loaded snapshot in a new workspace,
     // including the render before the origin effects have run.
     if ((next.fileViewerOpen || next.quickOpenOpen) &&
-        (!sameComposerOrigin(ref.current.board, next.board) || next.view !== 'workbench' ||
+        (!sameFileOwner(ref.current, next) || next.view !== 'workbench' ||
           next.phase !== 'ready' || next.setupReconfigure)) {
       next = {
         ...next, fileViewerOpen: false, quickOpenOpen: false, fileViewerPath: '',
@@ -12016,17 +12029,17 @@ export function App() {
   }
 
   /** Open the Quick Open modal (⌘P / palette). */
-  function openQuickOpen() {
+  function openQuickOpen(scope: QuickOpenScope = 'workspace', anchor?: HTMLElement) {
     const cur = ref.current;
     if (cur.quickOpenOpen) return;
     if (!canUseWorkbenchOverlay() || cur.findOpen || cur.workspaceBusy ||
         (cur.fileViewerOpen && editingSourceComment())) return;
-    const active = document.activeElement;
+    const active = anchor ?? document.activeElement;
     quickOpenReturnFocusRef.current =
       active instanceof HTMLElement && active !== document.body ? active : null;
     update((s) => ({
       ...s,
-      quickOpenOpen: true,
+      quickOpenOpen: true, quickOpenScope: scope,
       projectMenuAnchor: null,
       worktreeMenuAnchor: null,
       worktreeCreateError: null,
@@ -12070,7 +12083,7 @@ export function App() {
     watchSchedulerRef.current?.cancelViewer();
     const token = ++fileViewerRequestRef.current;
     const current = () => token === fileViewerRequestRef.current && ref.current.fileViewerOpen &&
-      ref.current.fileViewerPath === path && sameComposerOrigin(cur.board, ref.current.board);
+      ref.current.fileViewerPath === path && sameFileOwner(cur, ref.current);
     update((s) => ({
       ...s,
       fileTabs: putFileTabs(s.fileTabs, tabs),
@@ -12109,7 +12122,8 @@ export function App() {
   function handleFileTabAction(action: FileTabAction) {
     const cur = ref.current;
     if (!cur.fileViewerOpen || cur.quickOpenOpen || cur.workspaceBusy || cur.pendingSessionId !== null ||
-        !sameComposerOrigin(state.board, cur.board) || state.fileViewerPath !== cur.fileViewerPath) return;
+        !sameFileOwner(state, cur) || state.fileViewerPath !== cur.fileViewerPath ||
+        state.fileTabs !== cur.fileTabs) return;
     const before = filesForBoard(cur.fileTabs, cur.board);
     const after = changeFileTabs(before, action);
     if (before === after || (after.active !== before.active && editingSourceComment())) return;
@@ -12121,9 +12135,16 @@ export function App() {
     if (after.active === null) closeFileViewer();
   }
 
+  function quickOpenCurrent() {
+    const cur = ref.current;
+    return cur.quickOpenOpen && !cur.workspaceBusy && !cur.navigating && !cur.resyncing &&
+      cur.pendingSessionId === null && state.fileTabs === cur.fileTabs && sameFileOwner(state, cur);
+  }
+
   /** A nested picker returns to the viewer. The viewer retains its original shell anchor. */
-  function handleQuickOpenChoose(match: Pick<WorkspaceFileMatch, 'path'>, line?: number) {
-    if (!ref.current.quickOpenOpen || !sameComposerOrigin(state.board, ref.current.board)) return;
+  function handleQuickOpenChoose(match: Pick<WorkspaceFileMatch, 'path'>, line?: number, scope?: TabScope) {
+    if (!quickOpenCurrent()) return;
+    if (scope && !(scope === 'open' ? openFiles.paths : openFiles.closed).includes(match.path)) return;
     if (ref.current.fileViewerOpen && match.path === ref.current.fileViewerPath &&
         !ref.current.fileViewerError && line === undefined) {
       closeQuickOpen(true);
@@ -12201,7 +12222,7 @@ export function App() {
       if (
         token !== fileViewerRequestRef.current ||
         !ref.current.fileViewerOpen ||
-        ref.current.fileViewerPath !== path
+        ref.current.fileViewerPath !== path || !sameFileOwner(cur, ref.current)
       ) {
         return null;
       }
@@ -12216,7 +12237,7 @@ export function App() {
       if (
         token !== fileViewerRequestRef.current ||
         !ref.current.fileViewerOpen ||
-        ref.current.fileViewerPath !== path
+        ref.current.fileViewerPath !== path || !sameFileOwner(cur, ref.current)
       ) {
         return null;
       }
@@ -12503,7 +12524,7 @@ export function App() {
       }
       case 'open-file': {
         quickOpenReturnFocusRef.current = paletteAnchor;
-        update((s) => ({ ...s, view: 'workbench', quickOpenOpen: true }));
+        update((s) => ({ ...s, view: 'workbench', quickOpenOpen: true, quickOpenScope: 'workspace' }));
         return;
       }
       case 'new-session':
@@ -18680,7 +18701,12 @@ export function App() {
                 isMac: IS_MAC_PLATFORM,
                 overrides: state.preferences.keymapOverrides,
                 onAction: handleFileTabAction,
-                onNew: openQuickOpen,
+                onNew: () => openQuickOpen(),
+                onTabSearch: (scope, anchor) => {
+                  const cur = ref.current;
+                  if (anchor.isConnected && cur.fileViewerOpen && state.fileTabs === cur.fileTabs &&
+                      sameFileOwner(state, cur)) openQuickOpen(scope, anchor);
+                },
                 onCloseFileKey: (path) => {
                   handleFileTabAction({ type: 'close', path });
                   if (!ref.current.fileViewerOpen) panelClosedAt.current = performance.now();
@@ -18961,13 +18987,15 @@ export function App() {
 
       {state.quickOpenOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <QuickOpen
+          tabs={openFiles}
+          initialScope={state.quickOpenScope}
           recentFiles={recentFiles}
           matchesReopen={(event) => resolveKeymapAction(event,
             effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM),
             IS_MAC_PLATFORM) === 'reopenClosedTab'}
           reopenPath={openFiles.closed[0]}
           onReopen={() => {
-            if (openFiles.closed[0]) handleQuickOpenChoose({ path: openFiles.closed[0] });
+            if (openFiles.closed[0]) handleQuickOpenChoose({ path: openFiles.closed[0] }, undefined, 'closed');
           }}
           watchTick={state.quickOpenWatchTick}
           onDismiss={() => closeQuickOpen(true)}
@@ -18975,10 +19003,10 @@ export function App() {
           editors={state.openInEditors}
           revealLabel={REVEAL_LABEL}
           onOpenInEditor={(path, editorId) => {
-            void handleOpenInEditor(path, editorId);
+            if (quickOpenCurrent()) void handleOpenInEditor(path, editorId);
           }}
           onReveal={(path) => {
-            void handleRevealInFiles(path);
+            if (quickOpenCurrent()) void handleRevealInFiles(path);
           }}
         />
       )}

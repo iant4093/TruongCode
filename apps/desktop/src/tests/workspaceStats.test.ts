@@ -13,6 +13,20 @@ const sample: WorkspaceStats = {
 const checked = (changes: Partial<WorkspaceStats>) => checkedStats({ ...sample, ...changes }, id, 4, 'seven_days');
 
 describe('Workspace usage reports', () => {
+  it('checks optional goal counts and safe request totals on summary and model rows', () => {
+    expect(checked({}).usage.goal_checks).toBe(0);
+    const extra = { ...usage, asides: 1, goal_checks: 2 };
+    const item = { ...sample.models[0], usage: extra };
+    const report = checked({ usage: extra, models: [item] });
+    expect(report.usage).toMatchObject({ steps: 1, asides: 1, goal_checks: 2 });
+    expect(report.models[0].usage).toMatchObject({ steps: 1, asides: 1, goal_checks: 2 });
+    for (const goal_checks of [-1, 0.5, NaN, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1]) {
+      const usage = { ...extra, goal_checks };
+      expect(() => checked({ usage })).toThrow();
+      expect(() => checked({ models: [{ ...item, usage }] })).toThrow();
+    }
+  });
+
   it('checks optional side question counts for the totals and individual model rows', () => {
     expect(checked({}).usage.asides).toBe(0);
     const extra = { ...usage, asides: 2 };

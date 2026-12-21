@@ -269,6 +269,7 @@ impl Model {
         other.titles = other.titles.saturating_add(usage.titles);
         other.compactions = other.compactions.saturating_add(usage.compactions);
         other.asides = other.asides.saturating_add(usage.asides);
+        other.goal_checks = other.goal_checks.saturating_add(usage.goal_checks);
         other.input_tokens = other.input_tokens.saturating_add(usage.input_tokens);
         other.output_tokens = other.output_tokens.saturating_add(usage.output_tokens);
         other.cache_read_tokens = other
@@ -370,6 +371,7 @@ impl Labels {
             || other.usage.titles != 0
             || other.usage.compactions != 0
             || other.usage.asides != 0
+            || other.usage.goal_checks != 0
         {
             models.push(other);
         }

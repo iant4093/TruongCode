@@ -12,7 +12,8 @@ const cost = new Intl.NumberFormat('en-US', {
 });
 const utc = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
 const date = (day: number) => utc.format(new Date(day * 86_400_000));
-const requests = (usage: RecordedUsage) => usage.steps + (usage.titles ?? 0) + (usage.compactions ?? 0) + (usage.asides ?? 0);
+const requests = (usage: RecordedUsage) => usage.steps + (usage.titles ?? 0) + (usage.compactions ?? 0)
+  + (usage.asides ?? 0) + (usage.goal_checks ?? 0);
 
 function Activity({ report }: { report: WorkspaceStats }) {
   const buckets = replyBuckets(report);
@@ -61,7 +62,7 @@ function Totals({ report }: { report: WorkspaceStats }) {
     ['User messages', report.user_messages], ['Replies', report.assistant_messages],
     ['Model steps', usage.steps], ['Tool calls', report.tool_calls],
     ['Title requests', usage.titles ?? 0], ['Compactions', usage.compactions ?? 0],
-    ['Side questions', usage.asides ?? 0],
+    ['Side questions', usage.asides ?? 0], ['Goal checks', usage.goal_checks ?? 0],
     ['Reported input', usage.input_tokens], ['Output tokens', usage.output_tokens],
     ['Cache reads', usage.cache_read_tokens], ['Cache writes', usage.cache_write_tokens],
   ] as const;
@@ -91,7 +92,7 @@ function Totals({ report }: { report: WorkspaceStats }) {
       </dl>
     </>}
     {report.unknown_cache && <p>Totals omit separate cache counts for unrecognized models.</p>}
-    <p>Active days and streaks count days with replies. Requests include chat steps, titles, compactions and side questions.
+    <p>Active days and streaks count days with replies. Requests include chat steps, titles, compactions, side questions and goal checks.
       Imported history is included. Known fork copies are excluded. Some requests may have no recorded price.</p>
   </div>;
 }

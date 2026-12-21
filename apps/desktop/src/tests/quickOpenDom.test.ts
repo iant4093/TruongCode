@@ -1,0 +1,166 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
+import { QuickOpen } from '../components/QuickOpen';
+import type { WorkspaceFileMatch } from '../contract';
+import type { FileTabs } from '../lib/fileTabs';
+import type { QuickOpenScope } from '../lib/quickOpen';
+
+const search = vi.hoisted(() => vi.fn());
+vi.mock('../contract', async (original) => ({
+  ...await original<typeof import('../contract')>(), searchWorkspaceFiles: search,
+}));
+
+const tabs: FileTabs = {
+  workspace: '/sample', root: 'root', active: 'a/app.ts',
+  paths: ['a/app.ts', 'b/app.ts', 'lib/thing.js', 'test.ts', 'note.txt', 'guide', 'docs/readme.md'],
+  closed: ['archive/readme.md', 'archive/app.ts', 'archive/app.test.ts', 'older.md'],
+};
+const workspaceRow = { path: 'workspace.ts', name: 'workspace.ts', dir: '' };
+const choose = vi.fn();
+const reopen = vi.fn();
+const dismiss = vi.fn();
+const open = vi.fn();
+const reveal = vi.fn();
+const oldScroll = Element.prototype.scrollIntoView;
+let host: HTMLDivElement;
+let root: Root;
+const tick = (time = 0) => act(async () => { await vi.advanceTimersByTimeAsync(time); });
+const render = (initialScope: QuickOpenScope = 'workspace', watchTick = 0, files = tabs) =>
+  act(async () => root.render(createElement(QuickOpen, {
+    initialScope, watchTick, tabs: files, onChoose: choose, onReopen: reopen,
+    matchesReopen: (e) => e.ctrlKey && e.shiftKey && e.key === 'T',
+    reopenPath: files.closed[0], onDismiss: dismiss, editors: [], revealLabel: 'Reveal',
+    onOpenInEditor: open, onReveal: reveal,
+  })));
+const input = () => host.querySelector<HTMLInputElement>('[role=combobox]')!;
+const scope = () => host.querySelector<HTMLElement>('[data-file-scope]')!.dataset.fileScope;
+const rows = () => [...host.querySelectorAll<HTMLElement>('[role=option]')].map((row) => row.dataset.path);
+const selected = () => host.querySelector<HTMLElement>('[aria-selected=true]')!;
+const key = async (key: string, init: KeyboardEventInit = {}) => {
+  const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+  await act(async () => { (document.activeElement ?? input()).dispatchEvent(event); });
+  return event.defaultPrevented;
+};
+const type = (text: string) => act(async () => {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input(), text);
+  input().dispatchEvent(new Event('input', { bubbles: true }));
+});
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  Element.prototype.scrollIntoView = vi.fn();
+  vi.clearAllMocks();
+  search.mockReset().mockResolvedValue([workspaceRow]);
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+});
+afterEach(() => {
+  act(() => {
+    hideContextMenu();
+    root.unmount();
+  });
+  host.remove();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  Element.prototype.scrollIntoView = oldScroll;
+});
+
+it('ignores slow workspace results in local scopes, preserves the query and refreshes on return', async () => {
+  let receive!: (value: WorkspaceFileMatch[]) => void;
+  search.mockReturnValueOnce(new Promise<WorkspaceFileMatch[]>((resolve) => { receive = resolve; }));
+  await render();
+  await tick();
+  expect(search).toHaveBeenCalledExactlyOnceWith('', 50);
+  expect(await key('Tab', { ctrlKey: true })).toBe(true);
+  expect(scope()).toBe('open');
+  expect(rows()).toEqual(tabs.paths);
+  expect(document.activeElement).toBe(input());
+  await type('app.ts#L8');
+  await key('ArrowDown');
+  expect(selected().dataset.path).toBe('b/app.ts');
+  expect(input().getAttribute('aria-activedescendant')).toBe(selected().id);
+  await act(async () => receive([workspaceRow]));
+  await render('workspace', 7);
+  await tick(200);
+  expect(rows()).toEqual(['a/app.ts', 'b/app.ts']);
+  expect(selected().dataset.path).toBe('b/app.ts');
+  expect(search).toHaveBeenCalledOnce();
+  await key('Tab', { ctrlKey: true });
+  expect(scope()).toBe('closed');
+  expect(input().value).toBe('app.ts#L8');
+  expect(rows()).toEqual(['archive/app.ts']);
+  await key('Enter');
+  expect(choose).toHaveBeenCalledExactlyOnceWith(
+    { path: 'archive/app.ts', name: 'app.ts', dir: 'archive' }, 8, 'closed',
+  );
+  await key('Tab', { ctrlKey: true });
+  expect(scope()).toBe('workspace');
+  await key('Enter');
+  expect(choose).toHaveBeenCalledOnce();
+  await tick(120);
+  expect(search).toHaveBeenLastCalledWith('app.ts', 50);
+  expect(rows()).toEqual(['workspace.ts']);
+});
+
+it('keeps the selected scope available during native failure and handles wrap, IME, reopen and Escape', async () => {
+  search.mockRejectedValueOnce(new Error('Unavailable'));
+  await render();
+  await tick();
+  expect(host.querySelector('[role=alert]')).toBeTruthy();
+  expect(await key('Tab', { ctrlKey: true, isComposing: true })).toBe(false);
+  await key('Tab', { ctrlKey: true, repeat: true });
+  expect(scope()).toBe('workspace');
+  await key('Tab', { ctrlKey: true, shiftKey: true });
+  expect(scope()).toBe('closed');
+  expect(host.querySelector('[role=alert]')).toBeNull();
+  await key('ArrowUp');
+  expect(selected().dataset.path).toBe('older.md');
+  await key('T', { ctrlKey: true, shiftKey: true });
+  expect(reopen).toHaveBeenCalledOnce();
+  expect(choose).not.toHaveBeenCalled();
+  await key('Escape');
+  expect(dismiss).toHaveBeenCalledOnce();
+});
+
+it('does not search the workspace for empty lists and keeps feedback and clear actions local', async () => {
+  await render('closed', 0, { ...tabs, closed: [] });
+  expect(host.textContent).toContain('No recently closed files in this chat.');
+  await type('private draft');
+  expect(rows()).toEqual([]);
+  expect(input().hasAttribute('aria-activedescendant')).toBe(false);
+  await key('Enter');
+  expect(choose).not.toHaveBeenCalled();
+  await act(async () => host.querySelector<HTMLButtonElement>('.quick-open-clear')!.click());
+  expect(input().value).toBe('');
+  expect(document.activeElement).toBe(input());
+  await act(async () => host.querySelectorAll<HTMLButtonElement>('.quick-open-scopes button')[1].click());
+  expect(rows()).toHaveLength(7);
+  expect(host.querySelector('.quick-open-scopes [aria-pressed=true]')!.textContent).toBe('Open files (7)');
+  await tick(300);
+  expect(search).not.toHaveBeenCalled();
+});
+
+it('rejects detached context actions even when the same path still appears for a different line', async () => {
+  await render('open');
+  await type('a/app.ts:4');
+  await act(async () => {
+    selected().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  });
+  const actions = getContextMenuRequest()!.sections.flatMap((section) => section.items);
+  expect(actions.map((item) => item.id)).toEqual(expect.arrayContaining(['file-open', 'file-open-editor', 'file-reveal']));
+  expect(await key('Escape')).toBe(false);
+  expect(dismiss).not.toHaveBeenCalled();
+  await act(async () => { hideContextMenu(); });
+  await type('a/app.ts:12');
+  for (const action of actions) action.onSelect();
+  expect(choose).not.toHaveBeenCalled();
+  expect(open).not.toHaveBeenCalled();
+  expect(reveal).not.toHaveBeenCalled();
+  await key('Enter');
+  expect(choose).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: 'a/app.ts' }), 12, 'open');
+});

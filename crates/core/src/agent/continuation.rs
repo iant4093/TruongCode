@@ -55,8 +55,10 @@ impl Finish {
         session: Uuid,
         calls: &[ParsedCall],
         report_only: bool,
+        stale_goal: bool,
     ) -> Option<Message> {
         let why = match self {
+            Self::Complete if stale_goal => "Tool not executed. The approved goal changed.",
             Self::Complete if report_only => {
                 "Tool not executed. The last step was reserved for the final response."
             }
@@ -137,6 +139,11 @@ impl Continuation {
                 }))
             }
         }
+    }
+
+    /// Prefix of the same visible answer, including output-limited segments.
+    pub(super) fn prefix(&self) -> &str {
+        &self.prefix
     }
 
     pub(super) fn reset(&mut self) {

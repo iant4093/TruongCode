@@ -114,6 +114,7 @@ use opencode_tools::list::ListTool;
 pub mod artifacts;
 pub mod aside;
 pub(crate) mod cd;
+pub mod goal;
 pub use cd::ReviewedDirectory;
 mod child_models;
 mod decisions;

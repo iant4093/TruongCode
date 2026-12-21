@@ -68,6 +68,7 @@ import {
 import { TerminalStatus } from './PanelStatus';
 import { TerminalPasteDialog, type PendingTerminalPaste } from './TerminalPasteDialog';
 import { bracketedPaste, terminalPaste, TERMINAL_INPUT_LIMIT } from '../lib/terminalPaste';
+import { terminalTextInput } from '../lib/terminalTextInput';
 import { TerminalTabs } from './TerminalTabs';
 import { TerminalDivider, TerminalSplitButton, type TerminalSplitAction } from './TerminalSplit';
 import {
@@ -254,6 +255,7 @@ interface TerminalRuntime {
   /** Unsent input until the PTY is attached. Null rejects an oversized batch. */
   pendingInput: string | null;
   nativePasteFallback: boolean;
+  textInput?: ReturnType<typeof terminalTextInput>;
   launch: number;
 }
 
@@ -855,8 +857,17 @@ function TerminalPanelImpl({
         ));
       }
 
+      runtime.textInput = terminalTextInput(term, container, () => {
+        const revision = actionRevision.current;
+        const owner = ownerRef.current;
+        const launch = runtime.launch;
+        return () => revision === actionRevision.current && launch === runtime.launch &&
+          owner === ownerRef.current && activeKeyRef.current === key && openRef.current &&
+          visibleRef.current && !pendingPaste.current && !pasteBlockedRef.current;
+      }, (text) => { void pasteFromClipboard(key, text); });
       term.onData((data) => {
-        if (runtimesRef.current.get(key) === runtime) handleTerminalData(key, data);
+        if (runtimesRef.current.get(key) !== runtime || runtime.textInput?.consume(data)) return;
+        handleTerminalData(key, data);
       });
       term.onResize(({ cols, rows }) => {
         if (runtimesRef.current.get(key) !== runtime) return;
@@ -1030,6 +1041,7 @@ function TerminalPanelImpl({
   // terminal (explicitly, even though xterm also disposes loaded addons).
   const disposeRuntime = useCallback((runtime: TerminalRuntime) => {
     try {
+      runtime.textInput?.dispose();
       runtime.prompts?.dispose();
       runtime.fileLinks?.dispose();
       runtime.searchResults.dispose();

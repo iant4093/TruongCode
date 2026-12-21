@@ -1127,6 +1127,423 @@ impl Harness {
     }
 }
 
+mod reviewed_goals {
+    use super::*;
+    use opencode_core::agent::{AuxiliaryKind, GoalProgress, TurnGoal};
+
+    const OBJECTIVE: &str = "Verify the workspace 🧰\nUse existing permissions.";
+    const FINISHED: &str = r#"{"verdict":"done","reason":"tests passed"}"#;
+    const CONTINUE: &str =
+        r#"{"verdict":"continue","reason":"need tests","next_step":"untrusted-suggestion"}"#;
+
+    struct Approval {
+        session: Uuid,
+        store: Arc<TestStore>,
+        valid: AtomicBool,
+        committed: AtomicBool,
+        save_enabled: AtomicBool,
+        status: Mutex<Vec<GoalProgress>>,
+    }
+
+    impl Approval {
+        fn new(h: &Harness) -> Self {
+            Self {
+                session: h.session_id,
+                store: h.store.clone(),
+                valid: AtomicBool::new(true),
+                committed: AtomicBool::new(false),
+                save_enabled: AtomicBool::new(true),
+                status: Mutex::default(),
+            }
+        }
+
+        fn latest(&self) -> GoalProgress {
+            *self.status.lock().unwrap().last().unwrap()
+        }
+    }
+
+    impl TurnGoal for Approval {
+        fn session_id(&self) -> Uuid {
+            self.session
+        }
+        fn objective(&self) -> &str {
+            OBJECTIVE
+        }
+        fn current(&self, _: &AgentRunner) -> bool {
+            self.valid.load(Ordering::SeqCst)
+        }
+        fn shareable(&self, text: &str) -> bool {
+            !text.contains("protected-value")
+        }
+        fn append_prompt(&self, message: &Message) -> Result<(), AgentError> {
+            assert_eq!(text_of(message), OBJECTIVE);
+            assert_eq!(message.session_id, self.session);
+            if self.committed.swap(true, Ordering::SeqCst) {
+                return Err(AgentError::Unsupported("Stale approval".to_owned()));
+            }
+            self.store.save_message(message)
+        }
+        fn save(&self, progress: GoalProgress) -> bool {
+            if !self.save_enabled.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.status.lock().unwrap().push(progress);
+            true
+        }
+    }
+
+    fn reply(s: &str) -> Script {
+        Script::ok(vec![text(s), done()])
+    }
+
+    #[tokio::test]
+    async fn goal_continues_in_one_turn_without_transcribing_or_obeying_the_reviewer() {
+        let probe = ProbeTool::new("check");
+        let h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    StreamChunk::ReasoningDelta("private-thought".into()),
+                    text("draft"),
+                    done(),
+                ]),
+                Script::ok(vec![
+                    usage(20, 5),
+                    text(CONTINUE),
+                    StreamChunk::ProviderCharge { usd: 0.08 },
+                    done(),
+                ]),
+                Script::ok(vec![
+                    call_start("one", "check"),
+                    call_args("one", r#"{"name":"raw-tool-data"}"#),
+                    done(),
+                ]),
+                reply("verified"),
+                Script::ok(vec![usage(33, 9), text(FINISHED), done()]),
+            ])
+            .with_tools(vec![probe.tool()]),
+        );
+        let goal = Approval::new(&h);
+        let outcome = h.runner.run_goal_turn(&goal).await.unwrap();
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(outcome.steps, 3);
+        assert_eq!(outcome.final_text.as_deref(), Some("verified"));
+        assert_eq!(probe.calls().len(), 1);
+        let rows = h.messages(h.session_id);
+        assert_eq!(rows.iter().filter(|m| m.role == Role::User).count(), 1);
+        assert_eq!(rows.last().unwrap().id, outcome.final_message_id.unwrap());
+        assert!(!format!("{rows:?}").contains("untrusted-suggestion"));
+        assert!(goal.latest().complete);
+        assert_eq!(goal.latest().rounds, 2);
+        let requests = h.requests();
+        assert_eq!(requests.len(), 5);
+        assert!(!format!("{requests:?}").contains("untrusted-suggestion"));
+        for idx in [1, 4] {
+            let check = &requests[idx];
+            assert!(check.tools.is_empty() && check.prompt_cache_breakpoints.is_empty());
+            assert_eq!(check.model_id, requests[0].model_id);
+            assert_eq!(check.messages.len(), 1);
+            assert_eq!(check.messages[0].role, Role::User);
+            assert!(!check.system_prompt.contains(OBJECTIVE));
+            let input = text_of(&check.messages[0]);
+            assert!(!input.contains("private-thought") && !input.contains("raw-tool-data"));
+            let json: Value = serde_json::from_str(&input).unwrap();
+            assert_eq!(json["objective"], OBJECTIVE);
+            assert_eq!(json["answer"], if idx == 1 { "draft" } else { "verified" });
+            assert_eq!(json["successful_tools"], if idx == 1 { 0 } else { 1 });
+        }
+        assert!(requests[2]
+            .messages
+            .iter()
+            .any(|m| m.role == Role::User && text_of(m).contains("Continue the same")));
+        let costs = h.store.state.lock().unwrap().auxiliary.clone();
+        assert_eq!(costs.len(), 2);
+        assert!(costs
+            .iter()
+            .all(|cost| cost.kind == AuxiliaryKind::Goal && cost.session_id == h.session_id));
+        assert_eq!(costs[0].cost_usd, 0.08);
+        assert_eq!(costs[1].usage.output_tokens, 9);
+        assert!(h.runner.run_goal_turn(&goal).await.is_err());
+        assert_eq!(h.requests().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn goal_rejects_bad_verdict_shapes_provider_failures_and_side_effects() {
+        for bad in [
+            reply("done"),
+            reply("{}"),
+            reply(r#"{"verdict":"done","reason":""}"#),
+            reply(r#"{"verdict":"done","reason":"verified","extra":"override"}"#),
+            reply(r#"{"verdict":"new","reason":"private failure"}"#),
+            reply(&format!("{CONTINUE}{}", " ".repeat(4096))),
+            Script::ok(vec![text(FINISHED)]),
+            Script::ok(vec![
+                text(FINISHED),
+                StreamChunk::Done {
+                    stop_reason: "length".into(),
+                },
+            ]),
+            Script::ok(vec![
+                text(FINISHED),
+                StreamChunk::Done {
+                    stop_reason: "tool_calls".into(),
+                },
+            ]),
+            Script::ok(vec![text(FINISHED), call_args("bad", "{}"), done()]),
+            Script::ok(vec![
+                call_start("bad", "check"),
+                text(CONTINUE),
+                usage(1, 2),
+                done(),
+            ]),
+            Script::launch_error(ProviderError::Other("private failure".into())),
+        ] {
+            let probe = ProbeTool::new("check");
+            let h = harness(
+                Options::new(vec![reply("first answer"), bad]).with_tools(vec![probe.tool()]),
+            );
+            let goal = Approval::new(&h);
+            let outcome = h.runner.run_goal_turn(&goal).await.unwrap();
+            assert_eq!(outcome.final_text.as_deref(), Some("first answer"));
+            assert_eq!(h.requests().len(), 2);
+            assert_eq!(h.messages(h.session_id).len(), 2);
+            assert_eq!(goal.latest().rounds, 1);
+            assert!(goal.latest().reason.contains("No usable"));
+            assert!(!goal.latest().complete);
+            assert!(probe.calls().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_pauses_on_stalls_wait_and_blockers_without_scheduling_more_work() {
+        for verdict in ["blocked", "paused", "wait"] {
+            let h = harness(Options::new(vec![
+                reply("stopped"),
+                reply(&format!(
+                    r#"{{"verdict":"{verdict}","reason":"requires input"}}"#
+                )),
+            ]));
+            let goal = Approval::new(&h);
+            h.runner.run_goal_turn(&goal).await.unwrap();
+            assert_eq!(h.requests().len(), 2);
+            assert!(!goal.latest().complete);
+            assert!(!goal.latest().reason.contains("No usable"));
+        }
+        let h = harness(Options::new(
+            (0..3)
+                .flat_map(|_| [reply("still working"), reply(CONTINUE)])
+                .collect(),
+        ));
+        let goal = Approval::new(&h);
+        let outcome = h.runner.run_goal_turn(&goal).await.unwrap();
+        assert_eq!(outcome.steps, 3);
+        assert_eq!(h.requests().len(), 6);
+        assert_eq!(goal.latest().stalls, 3);
+        assert!(goal.latest().reason.contains("without new progress"));
+    }
+
+    #[tokio::test]
+    async fn goal_checks_full_visible_reply_across_output_length_recovery() {
+        for (prefix, expected) in [("first ", 3), ("protected-", 2)] {
+            let h = harness(Options::new(vec![
+                Script::ok(vec![
+                    text(prefix),
+                    StreamChunk::Done {
+                        stop_reason: "length".into(),
+                    },
+                ]),
+                reply("value"),
+                reply(FINISHED),
+            ]));
+            let goal = Approval::new(&h);
+            h.runner.run_goal_turn(&goal).await.unwrap();
+            let requests = h.requests();
+            assert_eq!(requests.len(), expected);
+            if expected == 3 {
+                let input: Value =
+                    serde_json::from_str(&text_of(&requests[2].messages[0])).unwrap();
+                assert_eq!(input["answer"], "first value");
+                assert!(goal.latest().complete);
+            } else {
+                assert_eq!(goal.latest().rounds, 0);
+                assert!(!goal.latest().complete);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_never_extends_step_limit_reviews_failed_tools_or_reuses_stale_work() {
+        for options in [
+            Options::new(vec![reply("answer")]).with_max_steps(1),
+            Options::new(vec![reply("answer")]).with_model(model_with_context(400)),
+            Options::new(vec![reply("")]),
+            Options::new(vec![reply(&"a".repeat(24577))]),
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("no", "forbidden"),
+                    call_args("no", "{}"),
+                    done(),
+                ]),
+                reply("missing tool"),
+            ]),
+        ] {
+            let h = harness(options);
+            let goal = Approval::new(&h);
+            let outcome = h.runner.run_goal_turn(&goal).await.unwrap();
+            assert_eq!(h.requests().len(), outcome.steps as usize);
+            assert_eq!(goal.latest().rounds, 0);
+            assert!(!goal.latest().complete);
+        }
+        let h = harness(Options::new(vec![reply("first"), reply(CONTINUE)]));
+        let mut goal = Approval::new(&h);
+        goal.session = Uuid::new_v4();
+        assert!(h.runner.run_goal_turn(&goal).await.is_err());
+        assert!(h.messages(h.session_id).is_empty() && h.requests().is_empty());
+        goal.session = h.session_id;
+        goal.save_enabled.store(false, Ordering::SeqCst);
+        h.runner.run_goal_turn(&goal).await.unwrap();
+        assert_eq!(h.requests().len(), 2);
+        assert!(goal.status.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn goal_bounds_paid_checks_even_when_each_round_has_a_tool_and_new_evidence() {
+        for repeated in [false, true] {
+            let probe = ProbeTool::new("probe");
+            let rounds = if repeated { 4 } else { 50 };
+            let mut scripts = Vec::new();
+            for index in 0..rounds {
+                let id = format!("probe{index}");
+                scripts.push(Script::ok(vec![
+                    call_start(&id, "probe"),
+                    call_args(&id, "{}"),
+                    done(),
+                ]));
+                scripts.push(reply("Checked a file."));
+                let reason = if repeated {
+                    if index % 2 == 0 {
+                        "More testing".to_owned()
+                    } else {
+                        "MORE   testing".to_owned()
+                    }
+                } else {
+                    format!("File {index} tested")
+                };
+                scripts.push(reply(&format!(
+                    r#"{{"verdict":"continue","reason":"{reason}"}}"#
+                )));
+            }
+            let h = harness(
+                Options::new(scripts)
+                    .with_tools(vec![probe.tool()])
+                    .with_max_steps(120),
+            );
+            let goal = Approval::new(&h);
+            let result = h.runner.run_goal_turn(&goal).await.unwrap();
+            assert_eq!(result.steps, rounds * 2);
+            assert_eq!(h.requests().len(), rounds as usize * 3);
+            assert_eq!(probe.calls().len(), rounds as usize);
+            assert_eq!(goal.latest().rounds, rounds);
+            assert_eq!(goal.latest().stalls, if repeated { 3 } else { 0 });
+            assert!(!goal.latest().complete);
+            assert!(goal.latest().reason.contains(if repeated {
+                "without new progress"
+            } else {
+                "50 goal checks"
+            }));
+        }
+    }
+
+    struct Gate {
+        inner: Arc<ScriptedProvider>,
+        opened: Arc<Notify>,
+        resume: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Provider for Gate {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        async fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<ProviderStream, ProviderError> {
+            if self.inner.requests().len() == 1 {
+                let opened = self.opened.clone();
+                let resume = self.resume.clone();
+                let first = futures::stream::once(async { Ok(usage(9, 3)) });
+                let second = futures::stream::once(async move {
+                    opened.notify_one();
+                    resume.notified().await;
+                    Ok(text(CONTINUE))
+                });
+                let pieces = futures::StreamExt::chain(first, second);
+                self.inner.requests.lock().unwrap().push(request);
+                return Ok(Box::pin(futures::StreamExt::chain(
+                    pieces,
+                    futures::stream::once(async { Ok(done()) }),
+                )));
+            }
+            self.inner.stream(request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_steer_and_revocation_during_goal_review_discard_late_verdict_but_keep_billing() {
+        for action in ["cancel", "steer", "revoke"] {
+            let h = harness(Options::new(vec![
+                reply("first"),
+                reply("answering the steer"),
+            ]));
+            let goal = Approval::new(&h);
+            let mut config = h.runner.config().clone();
+            let gate = Arc::new(Gate {
+                inner: h.provider.clone(),
+                opened: Arc::new(Notify::new()),
+                resume: Arc::new(Notify::new()),
+            });
+            config.provider = gate.clone();
+            let runner = AgentRunner::new(config);
+            let during = async {
+                gate.opened.notified().await;
+                match action {
+                    "cancel" => runner.cancel(),
+                    "steer" => {
+                        runner.steer("answer differently").unwrap();
+                    }
+                    _ => goal.valid.store(false, Ordering::SeqCst),
+                }
+                if action == "revoke" {
+                    gate.resume.notify_one();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(runner.run_goal_turn(&goal), during)
+            })
+            .await
+            .unwrap();
+            let outcome = result.unwrap();
+            let costs = h.store.state.lock().unwrap().auxiliary.clone();
+            assert_eq!(costs.len(), 1);
+            assert_eq!(costs[0].usage.input_tokens, 9);
+            if action == "steer" {
+                assert_eq!(outcome.final_text.as_deref(), Some("answering the steer"));
+                assert_eq!(h.requests().len(), 3);
+                assert!(goal.latest().reason.contains("steered"));
+                assert_eq!(goal.latest().rounds, 0);
+                assert!(h
+                    .messages(h.session_id)
+                    .iter()
+                    .any(|msg| text_of(msg) == "answer differently"));
+            } else {
+                assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+                assert_eq!(h.requests().len(), 2);
+                assert!(goal.status.lock().unwrap().is_empty());
+            }
+        }
+    }
+}
+
 fn harness(options: Options) -> Harness {
     let Options {
         scripts,
@@ -7802,14 +8219,23 @@ async fn early_summary_skips_default_disabled_unmeasured_and_far_below_threshold
 
 #[test]
 fn auxiliary_meter_records_a_cancelled_side_question_once_without_transcript_text() {
-    use opencode_core::agent::{AuxiliaryKind, AuxiliaryMeter};
+    check_cancelled_meter(opencode_core::agent::AuxiliaryKind::Aside);
+}
+
+#[test]
+fn auxiliary_meter_records_a_cancelled_goal_check_once_without_transcript_text() {
+    check_cancelled_meter(opencode_core::agent::AuxiliaryKind::Goal);
+}
+
+fn check_cancelled_meter(kind: opencode_core::agent::AuxiliaryKind) {
+    use opencode_core::agent::AuxiliaryMeter;
     let id = Uuid::new_v4();
     let store = TestStore::new();
     store.seed_session(id, "Session", AgentMode::Build);
     let provider = ScriptedProvider::new(Vec::new());
     let model = cheap_model();
     let events = EventBus::new(8);
-    let make = || AuxiliaryMeter::new(id, AuxiliaryKind::Aside, &model, &provider, &store, &events);
+    let make = || AuxiliaryMeter::new(id, kind, &model, &provider, &store, &events);
     {
         let mut unused = make();
         unused.observe(text("private reply"));
@@ -7833,9 +8259,9 @@ fn auxiliary_meter_records_a_cancelled_side_question_once_without_transcript_tex
     let rows = &state.auxiliary;
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0].id, rows[1].id);
-    assert!(rows.iter().all(|row| row.kind == AuxiliaryKind::Aside
-        && row.session_id == id
-        && row.model_id == model.id));
+    assert!(rows
+        .iter()
+        .all(|row| row.kind == kind && row.session_id == id && row.model_id == model.id));
     assert_eq!(rows[0].usage.input_tokens, 12);
     assert_eq!(rows[0].usage.output_tokens, 2);
     assert_eq!(rows[0].cost_usd, 0.025);

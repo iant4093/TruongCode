@@ -7,6 +7,14 @@ const TOO_LONG = 'Paste exceeds the 1 MiB terminal limit. No input was sent.';
 const UNSAFE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ud800-\udfff]/u;
 const HIDDEN = /[\p{Default_Ignorable_Code_Point}\p{Bidi_Control}\p{Zl}\p{Zp}\u00a0\u2000-\u200a\u202f\u205f\u2800\u3000]/u;
 
+// Text insertions from an input method can contain the same control bytes
+// and invisible characters as clipboard text. Plain typing stays in xterm.
+const EMOJI = /^\p{Extended_Pictographic}\ufe0f?\p{Emoji_Modifier}?(?:\u200d\p{Extended_Pictographic}\ufe0f?\p{Emoji_Modifier}?)*$/u;
+export function needsTerminalPaste(text: string): boolean {
+  return text.length > TERMINAL_INPUT_LIMIT / 4 || /[\t\r\n]/u.test(text) ||
+    UNSAFE.test(text) || (HIDDEN.test(text) && !EMOJI.test(text));
+}
+
 export interface PasteReview {
   kind: 'review';
   text: string;

@@ -21,6 +21,7 @@ fn quote(text: &str) -> Result<PrivateText, &'static str> {
 
 /// Opaque snapshot of configured credentials and saved shell secrets.
 /// Recheck with a fresh snapshot before sending or displaying a reply.
+#[derive(PartialEq, Eq)]
 pub struct Guard(editor::ProtectedValues);
 
 impl Guard {
@@ -29,6 +30,22 @@ impl Guard {
         excerpt_host::reference_protection(runtime, store)
             .map(Self)
             .map_err(|_| PRIVATE)
+    }
+
+    pub(crate) fn snapshot(
+        config: &opencode_integrations::config::LoadedConfig,
+        workspace: &std::path::Path,
+        store: &EnvSecretStore,
+    ) -> Result<Self, &'static str> {
+        let stored = store.redaction_values(workspace).map_err(|_| PRIVATE)?;
+        editor::protected_values(config, stored)
+            .map(Self)
+            .map_err(|_| PRIVATE)
+    }
+
+    /// Text selected automatically deserves the stricter excerpt policy.
+    pub(crate) fn automatic(&self, text: &str) -> bool {
+        self.safe(text) && !text.lines().any(editor::sensitive_line)
     }
 
     /// Explicit questions and answers may discuss credentials, but must

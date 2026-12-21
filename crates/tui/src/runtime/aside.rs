@@ -13,6 +13,62 @@ use zeroize::Zeroizing;
 
 pub use crate::tui::app::Guard;
 
+impl super::Runtime {
+    /// Paid, tool-free requests still need the exact primary agent, model
+    /// and interactive permission policy. Both hosts check this before
+    /// presenting the review and again when consuming it.
+    pub fn allows_interactive_auxiliary(
+        &self,
+        agent: &str,
+        model: &ModelSpec,
+        kind: opencode_core::agent::AuxiliaryKind,
+    ) -> bool {
+        use super::{
+            AgentPermissionPolicy, ConfigScope, CustomAgentToolPolicy, PermissionMode,
+            PermissionScope,
+        };
+        use opencode_core::{agent::AuxiliaryKind, PermissionAction, PermissionEffect};
+        let purpose = match kind {
+            AuxiliaryKind::Aside => "aside",
+            AuxiliaryKind::Goal => "goal",
+            AuxiliaryKind::Title | AuxiliaryKind::Compaction => return false,
+        };
+        let target = format!("{purpose}:{}/{}", model.provider, model.id);
+        let action = PermissionAction::Subagent;
+        if self.exact_primary_model(agent) != Some(model)
+            || self.permission_engine.mode() != PermissionMode::Interactive
+            || self.permission_engine.evaluate(action, &target) == PermissionEffect::Deny
+        {
+            return false;
+        }
+        let Some(custom) = self.custom_primary_agent(agent) else {
+            return agent == "build";
+        };
+        let definition = &custom.definition;
+        let allowed = match &definition.tools {
+            CustomAgentToolPolicy::Inherit => true,
+            CustomAgentToolPolicy::Allow(names) => names.iter().any(|name| name == "subagent"),
+            CustomAgentToolPolicy::Disable(names) => !names.iter().any(|name| name == "subagent"),
+        };
+        let scope = match definition.scope {
+            ConfigScope::Global => PermissionScope::Global,
+            ConfigScope::Project => PermissionScope::Project,
+        };
+        allowed
+            && AgentPermissionPolicy::new(scope, definition.permissions.clone()).is_ok_and(
+                |policy| policy.evaluate(action, &target) != Some(PermissionEffect::Deny),
+            )
+    }
+}
+
+pub(crate) fn settings_current(loaded: &super::LoadedConfig) -> bool {
+    use opencode_integrations::config::{catalog_for, load_config, load_custom_agents};
+    let paths = &loaded.paths;
+    load_config(paths).is_ok_and(|config| config == loaded.config)
+        && catalog_for(paths).is_ok_and(|catalog| catalog == loaded.catalog)
+        && load_custom_agents(paths).is_ok_and(|custom| custom.agents == loaded.custom_agents)
+}
+
 /// Question, request body or answer cleared from memory when dropped.
 pub type PrivateText = Zeroizing<String>;
 

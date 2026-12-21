@@ -180,7 +180,7 @@ pub(super) struct PromptEditor {
     secrets: ProtectedValues,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct ProtectedValues {
     credentials: AuthFile,
     values: Vec<String>,

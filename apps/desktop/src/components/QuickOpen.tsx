@@ -2,7 +2,7 @@
 // `search_workspace_files` command (bounded + .gitignore-aware workspace index).
 // Debounced as-you-type search, empty-query workspace listing, keyboard
 // navigation (↑/↓/Enter/Esc), focus trap, mouse selection and clean errors.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import {
   ExternalLink,
@@ -26,6 +26,9 @@ import {
   quickOpenEmptyLabel,
   quickOpenOptionId,
 } from '../lib/files';
+import type { FileTabs } from '../lib/fileTabs';
+import { matchFileTabs, nextQuickOpenScope, type QuickOpenScope, type TabScope } from '../lib/quickOpen';
+import { SegmentedControl } from './ui';
 import { quickOpenMenuSections, terminalMenuHandlers } from '../lib/openIn';
 import {
   getContextMenuRequest,
@@ -48,6 +51,8 @@ function errorText(reason: unknown): string {
 
 export function QuickOpen({
   watchTick = 0,
+  tabs,
+  initialScope = 'workspace',
   recentFiles = [],
   reopenPath,
   onReopen,
@@ -65,7 +70,9 @@ export function QuickOpen({
    */
   watchTick?: number;
   onDismiss: () => void;
-  onChoose: (match: WorkspaceFileMatch, line?: number) => void;
+  onChoose: (match: WorkspaceFileMatch, line?: number, scope?: TabScope) => void;
+  tabs?: FileTabs;
+  initialScope?: QuickOpenScope;
   recentFiles?: readonly WorkspaceFileMatch[];
   reopenPath?: string;
   onReopen?: () => void;
@@ -79,14 +86,25 @@ export function QuickOpen({
 }) {
   const [query, setQuery] = useState('');
   const [matches, setMatches] = useState<WorkspaceFileMatch[]>([]);
-  const { query: fileQuery, line } = fileQueryTarget(query);
-  const recent = fileQuery ? [] : recentFiles;
-  const results = recent.length
+  const [selection, setSelection] = useState<QuickOpenScope>(initialScope);
+  const scope = tabs ? selection : 'workspace';
+  const local = useMemo(() => (
+    tabs && scope !== 'workspace' ? matchFileTabs(tabs, scope, query) : null
+  ), [scope, tabs, query]);
+  const { query: fileQuery, line } = local ?? fileQueryTarget(query);
+  const recent = fileQuery || local ? [] : recentFiles;
+  const results = local ? local.matches : recent.length
     ? [...recent, ...matches.filter((match) => !recent.some((row) => row.path === match.path))].slice(0, 50)
     : matches;
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [searching, setLoading] = useState(true);
+  const [failure, setError] = useState<string | null>(null);
+  const loading = !local && searching;
+  const error = local ? null : failure;
+  const [cursor, setActiveIndex] = useState(0);
+  const activeIndex = cursor < results.length ? cursor : 0;
+  const label = scope === 'open' ? 'Open files' : scope === 'closed' ? 'Recently closed files' : 'Workspace files';
+  const empty = scope === 'open' ? 'No open files in this chat.' : 'No recently closed files in this chat.';
+  const count = results.length;
   const [retryTick, setRetryTick] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -102,7 +120,22 @@ export function QuickOpen({
   loadingRef.current = loading || error !== null;
   const reopenRef = useRef({ reopenPath, onReopen, matchesReopen });
   reopenRef.current = { reopenPath, onReopen, matchesReopen };
-  chooseRef.current = (match) => line === undefined ? onChoose(match) : onChoose(match, line);
+  chooseRef.current = (match) => {
+    if (scope !== 'workspace') onChoose(match, line, scope);
+    else if (line === undefined) onChoose(match);
+    else onChoose(match, line);
+  };
+
+  function switchScope(next: QuickOpenScope) {
+    setSelection(next);
+    inputRef.current?.focus({ preventScroll: true });
+  }
+
+  const scopeRef = useRef<QuickOpenScope | null>(null);
+  scopeRef.current = tabs ? scope : null;
+  useLayoutEffect(() => {
+    setActiveIndex(0);
+  }, [scope, query]);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -141,6 +174,11 @@ export function QuickOpen({
       }
       if (event.key === 'Tab') {
         event.preventDefault();
+        event.stopPropagation();
+        if (scopeRef.current && event.ctrlKey && !event.altKey && !event.metaKey) {
+          if (!event.repeat) switchScope(nextQuickOpenScope(scopeRef.current, event.shiftKey));
+          return;
+        }
         const elements = Array.from(panelRef.current?.querySelectorAll<HTMLElement>(
           'input, button:not([disabled])',
         ) ?? []);
@@ -149,16 +187,13 @@ export function QuickOpen({
         elements[target]?.focus();
         return;
       }
-      if (event.key === 'ArrowDown') {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
-        const count = resultsRef.current.length;
-        if (count > 0) setActiveIndex((index) => (index + 1) % count);
-        return;
-      }
-      if (event.key === 'ArrowUp') {
-        event.preventDefault();
-        const count = resultsRef.current.length;
-        if (count > 0) setActiveIndex((index) => (index - 1 + count) % count);
+        event.stopPropagation();
+        inputRef.current?.focus({ preventScroll: true });
+        const size = resultsRef.current.length;
+        const delta = event.key === 'ArrowDown' ? 1 : -1;
+        if (size > 0) setActiveIndex((i) => ((i < size ? i : 0) + delta + size) % size);
         return;
       }
       if (event.key === 'Enter') {
@@ -176,7 +211,8 @@ export function QuickOpen({
   // Debounced workspace search: 120ms after typing; empty query fetches the
   // bounded index immediately. Stale responses are ignored. T105: a debounced
   // filesystem-watch batch re-runs the same search in place (query kept).
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (scope !== 'workspace') return;
     const id = ++requestId.current;
     setLoading(true);
     setError(null);
@@ -201,14 +237,14 @@ export function QuickOpen({
       window.clearTimeout(timer);
       requestId.current++;
     };
-  }, [fileQuery, retryTick, watchTick]);
+  }, [fileQuery, retryTick, watchTick, scope]);
 
   const activeDescendant =
     !loading && !error && results[activeIndex] ? quickOpenOptionId(activeIndex) : undefined;
 
   useEffect(() => {
     if (activeDescendant) document.getElementById(activeDescendant)?.scrollIntoView?.({ block: 'nearest' });
-  }, [activeDescendant]);
+  }, [activeDescendant, scope, query]);
 
   function openRowMenu(
     event: ReactMouseEvent<HTMLDivElement>,
@@ -218,6 +254,8 @@ export function QuickOpen({
     event.stopPropagation();
     const at = { x: event.clientX, y: event.clientY };
     const anchor = event.currentTarget;
+    const valid = () => anchor.isConnected && !anchor.closest('[hidden], [inert]') &&
+      anchor.dataset.path === match.path && !!panelRef.current?.contains(anchor);
     const specs = quickOpenMenuSections({ editors, revealLabel });
     showContextMenu({
       x: at.x,
@@ -232,18 +270,18 @@ export function QuickOpen({
       header: { title: match.name, meta: match.path },
       sections: toContextSections(specs, QUICK_OPEN_MENU_ICONS, {
         ...terminalMenuHandlers(editors, (id) => {
-          if (anchor.isConnected && !anchor.closest('[hidden], [inert]')) onOpenInEditor(match.path, id);
+          if (valid()) onOpenInEditor(match.path, id);
         }),
         'file-open': {
-          onSelect: () => chooseRef.current(match),
+          onSelect: () => { if (valid()) chooseRef.current(match); },
         },
         'file-open-editor': {
           restoreFocusOnSelect: true,
-          onSelect: () => onOpenInEditor(match.path, null),
+          onSelect: () => { if (valid()) onOpenInEditor(match.path, null); },
         },
         'file-reveal': {
           restoreFocusOnSelect: true,
-          onSelect: () => onReveal(match.path),
+          onSelect: () => { if (valid()) onReveal(match.path); },
         },
       }),
     });
@@ -262,6 +300,7 @@ export function QuickOpen({
         role="dialog"
         aria-modal="true"
         aria-label="Quick open file"
+        data-file-scope={scope}
       >
         <div className="palette-search quick-open-search">
           <Search size={16} className="palette-search-icon" aria-hidden="true" />
@@ -269,12 +308,14 @@ export function QuickOpen({
             ref={inputRef}
             type="text"
             className="palette-search-input quick-open-input"
-            aria-label="Search workspace files"
+            role="combobox"
+            aria-label={'Search ' + label.toLowerCase()}
             aria-controls="quick-open-list"
             aria-expanded="true"
             aria-autocomplete="list"
             aria-activedescendant={activeDescendant}
-            placeholder="Search files or jump to a line (path:24 or path#L24)…"
+            placeholder={local ? 'Search ' + label.toLowerCase() + ' or jump to a line…'
+              : 'Search files or jump to a line (path:24 or path#L24)…'}
             value={query}
             spellCheck={false}
             autoComplete="off"
@@ -298,15 +339,30 @@ export function QuickOpen({
             </kbd>
           )}
         </div>
+        {tabs && (
+          <div className="quick-open-scopes" aria-keyshortcuts="Control+Tab Control+Shift+Tab"
+            title="Ctrl+Tab and Ctrl+Shift+Tab switch file lists">
+            <SegmentedControl<QuickOpenScope>
+              label="Search in" value={scope} onChange={switchScope}
+              options={[
+                ['workspace', 'Workspace'],
+                ['open', 'Open files (' + tabs.paths.length + ')'],
+                ['closed', 'Recently closed (' + tabs.closed.length + ')'],
+              ]}
+            />
+            <span aria-hidden="true">Ctrl+Tab</span>
+          </div>
+        )}
         <div className="quick-open-meta">
           <span data-quick-open-count aria-live="polite">
             {loading
               ? 'Searching workspace…'
               : error
                 ? 'Search failed'
-                : quickOpenCountLabel(results.length, query)}
+                : local ? count + (count === 1 ? ' file' : ' files') + (query.trim() ? ' matching your search' : '')
+                : quickOpenCountLabel(count, query)}
           </span>
-          {reopenPath && onReopen && !fileQuery ? (
+          {!local && reopenPath && onReopen && !fileQuery ? (
             <button type="button" className="button button-quiet quick-open-reopen"
               data-reopen-file title={'Reopen ' + reopenPath} onClick={onReopen}>
               <RotateCcw size={12} aria-hidden="true" />
@@ -318,7 +374,8 @@ export function QuickOpen({
           className="palette-list quick-open-list"
           id="quick-open-list"
           role="listbox"
-          aria-label="Workspace files"
+          aria-label={label}
+          key={JSON.stringify([scope, query])}
         >
           {loading ? (
             <div className="palette-empty quick-open-loading" role="status">
@@ -339,9 +396,12 @@ export function QuickOpen({
             </div>
           ) : results.length === 0 ? (
             <div className="palette-empty quick-open-empty" role="status">
-              <p className="palette-empty-title">{quickOpenEmptyLabel(query)}</p>
+              <p className="palette-empty-title">
+                {local && !query.trim() ? empty : quickOpenEmptyLabel(query)}
+              </p>
               <p className="palette-empty-hint">
-                Try a shorter file name or part of its path (for example App, README or src/).
+                {local && !query.trim() ? 'Choose Workspace to browse project files.'
+                  : 'Try a shorter file name or part of its path.'}
               </p>
               {query.length > 0 && (
                 <button
@@ -368,6 +428,7 @@ export function QuickOpen({
                   aria-selected={active}
                   aria-label={match.path}
                   data-path={match.path}
+                  title={match.path}
                   className={`palette-row quick-open-row${active ? ' is-active' : ''}`}
                   onMouseMove={() => setActiveIndex(index)}
                   onClick={() => chooseRef.current(match)}
@@ -380,6 +441,7 @@ export function QuickOpen({
                     <span className="quick-open-name">{parts.name}</span>
                     <span className="quick-open-dir">{parts.dir || './'}</span>
                   </span>
+                  {scope === 'open' && tabs?.active === match.path && <span className="palette-row-meta">Active</span>}
                   {index < recent.length && <span className="palette-row-meta">Open</span>}
                   {line !== undefined && <span className="palette-row-meta">Line {line}</span>}
                 </div>

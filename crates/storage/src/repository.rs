@@ -40,10 +40,12 @@ use uuid::Uuid;
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
 mod chat_window;
+mod goals;
 mod move_session;
 mod worker_tree;
 mod workers;
 pub use chat_window::{ChatWindowHistory, ChatWindowMessage};
+pub use goals::SessionGoal;
 pub use move_session::SessionMoveReview;
 pub use workers::{WorkerInventory, WorkerRecord};
 
@@ -194,6 +196,7 @@ impl SqliteRepository {
         crate::output_cache::ensure_table(&connection)?;
         crate::child_threads::ensure_table(&connection)?;
         crate::working_directory::ensure_table(&mut connection)?;
+        goals::ensure_table(&connection)?;
         // Install the prompt-review triggers after every table they observe,
         // including any one-time migration of the working directory history.
         chat_window::revision::ensure_table(&connection)?;
@@ -610,7 +613,8 @@ impl SqliteRepository {
     /// Git directory itself is never touched (other sessions of the old
     /// workspace keep their history; the detached trees become unreachable).
     /// Undo/redo and rewind therefore start fresh in the target workspace;
-    /// messages, title, mode, model, agent selection and drafts are untouched.
+    /// a workspace-specific goal is also cleared in the same transaction.
+    /// Messages, title, mode, model, agent selection and drafts are untouched.
     ///
     /// Moving to the session's current path is a no-op (`changed == false`,
     /// timestamps and snapshot rows untouched, `moved_session_ids` empty).

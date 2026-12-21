@@ -1,6 +1,6 @@
 //! Commit one reviewed prompt before handing any context to a model.
 use super::{revision, select_session, SessionRecord, SqliteRepository, StorageError};
-use crate::repository::append_message_row;
+use crate::repository::{append_message_row, goals, SessionGoal};
 use opencode_core::{Message, MessagePart, Role};
 use rusqlite::{Connection, TransactionBehavior};
 use uuid::Uuid;
@@ -69,9 +69,37 @@ impl SqliteRepository {
         stamp: Uuid,
         message: &Message,
     ) -> Result<bool, StorageError> {
+        self.append_checked_prompt(expected, stamp, message, None)
+    }
+
+    /// Start or replace a goal and append its exact user-authored objective
+    /// in one commit. A stale goal, prompt review or primary chat changes
+    /// neither the transcript nor the saved goal.
+    pub fn append_goal_prompt(
+        &self,
+        owner: &SessionRecord,
+        reviewed: Uuid,
+        expected_goal: Option<Uuid>,
+        next: &SessionGoal,
+        message: &Message,
+    ) -> Result<bool, StorageError> {
+        self.append_checked_prompt(owner, reviewed, message, Some((expected_goal, next)))
+    }
+
+    fn append_checked_prompt(
+        &self,
+        expected: &SessionRecord,
+        stamp: Uuid,
+        message: &Message,
+        goal: Option<(Option<Uuid>, &SessionGoal)>,
+    ) -> Result<bool, StorageError> {
+        let [MessagePart::Text { text }] = message.parts.as_slice() else {
+            return Ok(false);
+        };
         if message.session_id != expected.id
             || message.role != Role::User
-            || !matches!(message.parts.as_slice(), [MessagePart::Text { text }] if !text.trim().is_empty())
+            || text.trim().is_empty()
+            || goal.is_some_and(|(_, next)| &next.objective != text)
         {
             return Ok(false);
         }
@@ -83,7 +111,25 @@ impl SqliteRepository {
         if !primary(&tx, expected)? || revision::current(&tx, expected.id)? != Some(stamp) {
             return Ok(false);
         }
+        if let Some((previous, next)) = goal {
+            if !goals::exchange(&tx, expected, previous, Some(next))? {
+                return Ok(false);
+            }
+        }
         append_message_row(&tx, message)?;
+        // A trigger can silently ignore a write. Verify the single text
+        // part was stored and the review consumed before committing.
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_parts WHERE message_id=?1 AND seq=0 AND kind='text')
+                AND NOT EXISTS(SELECT 1 FROM chat_window_reviews WHERE session_id=?2)",
+            [message.id.to_string(), expected.id.to_string()],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(StorageError::InvalidData {
+                column: "reviewed_prompt",
+                value: "incomplete write".into(),
+            });
+        }
         tx.commit()?;
         Ok(true)
     }

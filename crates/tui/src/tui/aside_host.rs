@@ -2,11 +2,7 @@
 //! No runner turn, tools, file expansion, title generation or transcript writes.
 use std::sync::Arc;
 
-use opencode_core::{
-    agent::{AuxiliaryKind, AuxiliaryMeter},
-    permission::{PermissionAction, PermissionEffect},
-};
-use opencode_integrations::config::load_config;
+use opencode_core::agent::{AuxiliaryKind, AuxiliaryMeter};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -81,19 +77,23 @@ impl Host {
             || self.runner.is_cancelled()
             || self.active_clipboard.is_some()
             || !self.live_tabs.is_empty()
-            || model.id != row.model_id
+            || self.active_agent.is_none() && model.id != row.model_id
             || model.retired_replacement.is_some()
-            || !load_config(&runtime.loaded.paths)
-                .is_ok_and(|current| current == runtime.loaded.config)
+            || runtime
+                .repository
+                .get_session_agent(row.id)
+                .map_err(|_| STALE)?
+                != self.active_agent
+            || !aside::settings_current(&runtime.loaded)
         {
             return Err(STALE);
         }
         let target = format!("aside:{}/{}", model.provider, model.id);
-        if runtime
-            .permission_engine
-            .evaluate(PermissionAction::Subagent, &target)
-            == PermissionEffect::Deny
-        {
+        if !runtime.allows_interactive_auxiliary(
+            self.active_agent.as_deref().unwrap_or("build"),
+            model,
+            AuxiliaryKind::Aside,
+        ) {
             return Err(DENIED);
         }
         let guard = aside::Guard::new(runtime, &self.secret_store)?;
