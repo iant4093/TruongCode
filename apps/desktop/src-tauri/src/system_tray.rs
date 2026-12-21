@@ -37,6 +37,23 @@ fn keep_open(
     main && enabled && ((registered() && hide()) || minimize())
 }
 
+/// Windows has one workbench and may have auxiliary settings or chat
+/// windows. Closing a secondary window belongs to that window. Closing the
+/// main one without a tray must request the same orderly application exit
+/// as Quit, independent of how many WebView2 windows still exist.
+#[cfg(any(windows, test))]
+fn handle_close(label: &str, retained: bool, prevent: impl FnOnce(), quit: impl FnOnce()) {
+    if label != "main" {
+        return;
+    }
+    // Retain the native workbench until Tauri processes the queued exit
+    // request. This avoids re-entering teardown in a native close listener.
+    prevent();
+    if !retained {
+        quit();
+    }
+}
+
 #[cfg(windows)]
 pub(crate) use native::attach;
 
@@ -65,7 +82,7 @@ mod native {
             .on_window_event(|window, event| {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     let app = window.app_handle();
-                    if super::keep_open(
+                    let retained = super::keep_open(
                         window.label() == "main",
                         app.state::<Preference>().enabled.load(Ordering::Acquire),
                         || {
@@ -74,9 +91,19 @@ mod native {
                         },
                         || window.hide().is_ok(),
                         || window.minimize().is_ok(),
-                    ) {
-                        api.prevent_close();
-                    }
+                    );
+                    super::handle_close(
+                        window.label(),
+                        retained,
+                        || {
+                            crate::trace_window("close-requested");
+                            api.prevent_close();
+                        },
+                        || {
+                            crate::trace_window("request-exit");
+                            app.exit(0);
+                        },
+                    );
                 }
             })
     }
@@ -161,6 +188,26 @@ mod native {
 mod tests {
     use super::keep_open;
     use std::cell::Cell;
+
+    #[test]
+    fn windows_main_close_uses_app_quit_unless_a_tray_or_taskbar_restore_is_available() {
+        for (label, retained, expected) in [
+            ("main", false, "keep quit"),
+            ("main", true, "keep"),
+            ("settings", false, ""),
+            ("chat-example", false, ""),
+            ("chat-example", true, ""),
+        ] {
+            let sequence = std::cell::RefCell::new(String::new());
+            super::handle_close(
+                label,
+                retained,
+                || sequence.borrow_mut().push_str("keep"),
+                || sequence.borrow_mut().push_str(" quit"),
+            );
+            assert_eq!(sequence.into_inner(), expected);
+        }
+    }
 
     #[test]
     fn close_is_unchanged_by_default_and_only_main_can_use_the_tray() {

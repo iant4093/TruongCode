@@ -8,7 +8,13 @@ mod tests;
 pub(crate) use geometry::Frame;
 use geometry::{fit, observe, Bounds, Mode, Screen};
 use persistence::History;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tauri::{
     AppHandle, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize, Runtime,
     WebviewWindow, WindowEvent,
@@ -106,6 +112,7 @@ fn open_with_history<R: Runtime>(
 ) -> tauri::Result<()> {
     let saved = history.as_ref().and_then(|h| h.latest());
     if let Some(history) = history {
+        window.app_handle().manage(PlacementPending::default());
         window.app_handle().manage(history);
     }
     if let Some(target) = plan(window, saved) {
@@ -113,7 +120,9 @@ fn open_with_history<R: Runtime>(
     }
     // Even a corrupt file or an unavailable monitor must leave the native
     // centered fallback usable. Never restore minimized or hidden state.
-    window.show()?;
+    if !cfg!(windows) || !window.is_visible().unwrap_or(false) {
+        window.show()?;
+    }
     if saved.is_none() {
         // Preserve the initial normal size if maximize is the user's
         // first action and there has never been a move or resize event.
@@ -171,10 +180,21 @@ fn remember<R: Runtime>(window: &WebviewWindow<R>) {
     }
 }
 
-/// Use the handle registered with the listener. Looking up a window by
-/// label also locks the WebView registry, which may be in the middle of
-/// dispatch or teardown. Close and focus-loss handlers must not make
-/// synchronous window queries. The last valid frame is flushed on exit.
+/// A burst of native geometry notifications only needs one read of the
+/// settled frame. No window handle is retained by its own event listener.
+#[derive(Default)]
+struct PlacementPending(AtomicBool);
+
+impl PlacementPending {
+    fn begin(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+
+    fn reset(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) fn changes_frame(event: &WindowEvent) -> bool {
     matches!(
         event,
@@ -182,10 +202,27 @@ pub(crate) fn changes_frame(event: &WindowEvent) -> bool {
     )
 }
 
-pub(crate) fn on_event<R: Runtime>(window: &WebviewWindow<R>, event: &WindowEvent) {
-    if changes_frame(event) {
-        remember(window);
+pub(crate) fn on_event<R: Runtime>(app: &AppHandle<R>, event: &WindowEvent) {
+    if !changes_frame(event)
+        || !app
+            .try_state::<PlacementPending>()
+            .is_some_and(|s| s.begin())
+    {
+        return;
     }
+    // Calling run_on_main_thread directly from a window listener executes
+    // inline. Post from a worker instead. The lookup and all native getters
+    // then run together outside the resize or close callback.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            handle.state::<PlacementPending>().reset();
+            if let Some(window) = handle.get_webview_window("main") {
+                remember(&window);
+            }
+        });
+    });
 }
 
 /// Both normal quit and an in-place updater may end the event loop before

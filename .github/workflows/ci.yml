@@ -280,7 +280,9 @@ jobs:
           # Each launch must create its own WebView2 host and exit cleanly.
           foreach ($phase in @('startup', 'reopen')) {
             $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $profileRoot "webview-$phase"
-            $desktop = Start-Process -FilePath $installed -WorkingDirectory $env:TRUONGCODE_WORKSPACE -PassThru
+            $env:TRUONGCODE_WINDOW_TRACE = '1'
+            $trace = Join-Path $profileRoot "desktop-$phase.stderr"
+            $desktop = Start-Process -FilePath $installed -WorkingDirectory $env:TRUONGCODE_WORKSPACE -RedirectStandardError $trace -PassThru
             try {
               $browser = $null
               $deadline = [DateTime]::UtcNow.AddSeconds(75)
@@ -301,18 +303,28 @@ jobs:
                 $desktop.Refresh()
                 if ($desktop.HasExited -or -not $desktop.Responding) { throw 'Reopened desktop became unavailable' }
               }
+              $originalWindow = $desktop.MainWindowHandle
+              Write-Host "Windows $phase main handle $originalWindow, application title $($desktop.MainWindowTitle -eq 'TruongCode')"
               $stopwatch = [Diagnostics.Stopwatch]::StartNew()
               if (-not $desktop.CloseMainWindow()) { throw "Close request was refused during $phase" }
               if (-not $desktop.WaitForExit(30000)) {
                 $desktop.Refresh()
                 $childCount = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($desktop.Id) AND Name = 'msedgewebview2.exe'").Count
-                throw "Desktop exit timed out during $phase (window $($desktop.MainWindowHandle), responsive $($desktop.Responding), WebView2 children $childCount)"
+                $same = $originalWindow -eq $desktop.MainWindowHandle
+                throw "Desktop exit timed out during $phase (window $($desktop.MainWindowHandle), same $same, responsive $($desktop.Responding), WebView2 children $childCount)"
               }
               Write-Host "Windows $phase closed after $($stopwatch.ElapsedMilliseconds) ms"
               if ($desktop.ExitCode -ne 0) { throw "Desktop exited with $($desktop.ExitCode)" }
             } finally {
               if (-not $desktop.HasExited) { $desktop.Kill($true) }
               $desktop.Dispose()
+              if (Test-Path -LiteralPath $trace) {
+                # Emit only fixed lifecycle names, never arbitrary native output.
+                $stages = @(Get-Content -LiteralPath $trace | Where-Object {
+                  $_ -cmatch '^tc-window (creating-main|native-ready|setup-complete|close-requested|request-exit|destroyed|exit-requested|shutdown-started|shutdown-finished)$'
+                })
+                Write-Host "Windows $phase window stages $($stages -join ', ')"
+              }
             }
           }
           $position = Join-Path $env:LOCALAPPDATA 'com.iantruong.truongcode/main-window-v1.json'

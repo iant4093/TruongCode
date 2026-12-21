@@ -184,6 +184,16 @@ use std::sync::Arc;
 
 use tauri::Manager;
 
+/// Opt-in native window diagnostics. Only fixed stage names are written
+/// to the caller's redirected stderr, never titles, paths or IPC payloads.
+#[cfg(windows)]
+fn trace_window(stage: &'static str) {
+    if std::env::var_os("TRUONGCODE_WINDOW_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "tc-window {stage}");
+    }
+}
+
 /// Build and run the Tauri desktop application.
 ///
 /// Returns an error only when the Tauri application itself cannot be built
@@ -245,7 +255,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.manage(remote);
             app.manage(terminals);
             app.manage(browser);
+            #[cfg(windows)]
+            trace_window("creating-main");
             create_main_window(app)?;
+            #[cfg(windows)]
+            trace_window("setup-complete");
             Ok(())
         })
         .build(tauri::generate_context!())?;
@@ -261,9 +275,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ) {
             let _ = window_placement::reveal(handle);
         }
+        #[cfg(windows)]
+        if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+            trace_window("exit-requested");
+        }
         if let tauri::RunEvent::Exit = event {
+            #[cfg(windows)]
+            trace_window("shutdown-started");
             if let Some(runtime) = handle.try_state::<Arc<AppRuntime>>() {
                 tauri::async_runtime::block_on(shutdown_desktop(handle, runtime.inner()));
+                #[cfg(windows)]
+                trace_window("shutdown-finished");
             }
         }
     });
@@ -304,7 +326,9 @@ fn create_main_window<R: tauri::Runtime>(
             .title("TruongCode")
             .inner_size(1280.0, 820.0)
             .min_inner_size(940.0, 620.0)
-            .visible(false)
+            // Let WebView2 create a visible top-level workbench. On macOS
+            // restore the saved frame before revealing the window.
+            .visible(cfg!(windows))
             .decorations(!cfg!(target_os = "windows"))
             .transparent(cfg!(target_os = "windows"))
             .shadow(true)
@@ -326,13 +350,17 @@ fn create_main_window<R: tauri::Runtime>(
             }
         })
         .build()?;
+    #[cfg(windows)]
+    trace_window("native-ready");
     window_placement::open(&window)?;
-    let main = window.clone();
+    let handle = app.handle().clone();
     window.on_window_event(move |event| {
-        window_placement::on_event(&main, event);
+        window_placement::on_event(&handle, event);
         if matches!(event, tauri::WindowEvent::Destroyed) {
-            chat_window::disconnect(main.app_handle());
-            settings_window::disconnect(main.app_handle());
+            #[cfg(windows)]
+            trace_window("destroyed");
+            chat_window::disconnect(&handle);
+            settings_window::disconnect(&handle);
         }
     });
     Ok(window)

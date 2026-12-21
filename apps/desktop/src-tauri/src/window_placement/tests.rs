@@ -180,8 +180,11 @@ async fn dock_or_tray_can_only_reveal_the_existing_main_and_update_flushes_the_l
     history.remember(maximized);
     // Fake monitor queries return None. Events must leave the most
     // recent good frame intact and never construct a fallback window.
-    on_event(&window, &WindowEvent::Focused(false));
-    on_event(&window, &WindowEvent::Resized(PhysicalSize::new(1000, 700)));
+    on_event(app.handle(), &WindowEvent::Focused(false));
+    on_event(
+        app.handle(),
+        &WindowEvent::Resized(PhysicalSize::new(1000, 700)),
+    );
     flush(app.handle()).await;
     assert_eq!(History::open(path.clone()).latest(), Some(maximized));
     assert_eq!(app.webview_windows().len(), 2);
@@ -263,4 +266,15 @@ fn only_geometry_events_can_request_a_native_placement_sample() {
     ] {
         assert!(!changes_frame(&event));
     }
+}
+
+#[test]
+fn geometry_callbacks_coalesce_until_the_main_loop_handles_the_sample() {
+    let pending = PlacementPending::default();
+    assert!(pending.begin());
+    for _ in 0..20 {
+        assert!(!pending.begin());
+    }
+    pending.reset();
+    assert!(pending.begin());
 }
