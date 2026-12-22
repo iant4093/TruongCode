@@ -2023,13 +2023,21 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             use super::excerpt::Phase;
             match review.phase {
                 Phase::Confirm => add_key_hint(&mut spans, "Enter", "read for preview", theme),
-                Phase::Choosing(_) => {
+                Phase::Choosing(ref menu) => {
                     add_key_hint(&mut spans, "↑↓", "choose", theme);
-                    add_key_hint(&mut spans, "Tab", "complete", theme);
+                    let tab = if menu.parent().is_some() {
+                        "listing"
+                    } else {
+                        "complete"
+                    };
+                    add_key_hint(&mut spans, "Tab", tab, theme);
                     add_key_hint(&mut spans, "Enter", "review", theme);
                 }
                 Phase::Catalog(_) => add_key_hint(&mut spans, "PgUp/Dn", "read", theme),
                 Phase::Preview(_) | Phase::Reference(_) => {
+                    if review.can_browse() {
+                        add_key_hint(&mut spans, "Tab", "choose entry", theme);
+                    }
                     add_key_hint(&mut spans, "Ctrl+Y", "insert text", theme);
                     add_key_hint(&mut spans, "PgUp/Dn", "read", theme);
                 }

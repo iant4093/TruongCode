@@ -2,7 +2,9 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent
 import { createPortal } from 'react-dom';
 import { FileCode, Folder, Search, X } from 'lucide-react';
 import { listLocalReferences, pickLocalReference, type LocalReferenceList, type ReadLocalContext } from '../contract';
-import { filterReferences, referenceError, validReferenceName, visibleReferences } from '../lib/referencePicker';
+import {
+  filterReferences, matchesReferenceLines, referenceError, referenceLines, validReferenceName, visibleReferences,
+} from '../lib/referencePicker';
 import type { AttachmentRead } from '../lib/sendRecovery';
 import { ReferenceManager } from './ReferenceManager';
 
@@ -17,6 +19,7 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
   const id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
+  const linesInput = useRef<HTMLInputElement>(null);
   const file = useRef<HTMLButtonElement>(null);
   const composing = useRef(false);
   const picking = useRef(false);
@@ -26,13 +29,16 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
   const [typed, setTyped] = useState(false);
+  const [lineSpec, setLineSpec] = useState('');
   const [cursor, setCursor] = useState<string | null>(null);
   const rows = catalog?.references ?? [];
   const matches = typed ? [] : filterReferences(rows, query);
   const index = Math.max(0, matches.findIndex((row) => row.name === (cursor ?? query)));
   const selected = typed ? rows.find((row) => row.name === query) : matches[index];
   const name = typed ? query : selected?.name;
-  const available = !!catalog && !!name && validReferenceName(name);
+  const lines = referenceLines(lineSpec);
+  const invalidLines = !!lineSpec && !lines;
+  const available = !!catalog && !!name && validReferenceName(name) && !invalidLines;
   const active = !typed && selected ? id + '-row-' + index : undefined;
 
   const close = () => {
@@ -46,6 +52,7 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
     setCursor(null);
     setError('');
     setTyped(false);
+    setLineSpec('');
     setManaging(!managing);
   }
   useLayoutEffect(() => {
@@ -86,21 +93,30 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
   async function choose(directory: boolean) {
     if (!read.current()) return close();
     if (!dialog.current?.open || !available || !name || composing.current || picking.current) return;
+    if (directory && lines) return;
+    const failed = (message: string) => {
+      picking.current = false;
+      setBusy(false);
+      setError(message);
+      (lines ? linesInput : input).current?.focus({ preventScroll: true });
+    };
     picking.current = true;
     setBusy(true);
     setError('');
     try {
-      const result = await pickLocalReference(workspacePath, sessionId, name, selected?.scope ?? null, directory);
+      const result = await pickLocalReference(
+        workspacePath, sessionId, name, selected?.scope ?? null, directory, lines?.suffix,
+      );
       if (!dialog.current?.open) return;
       if (!read.current()) return close();
+      if (lines && result !== null && !matchesReferenceLines(result, lines)) {
+        return failed('Could not verify the selected lines. Choose the file again.');
+      }
       finish(result, directory);
     } catch (reason) {
       if (!dialog.current?.open) return;
       if (!read.current()) return close();
-      picking.current = false;
-      setBusy(false);
-      setError(referenceError(reason));
-      input.current?.focus({ preventScroll: true });
+      failed(referenceError(reason));
     }
   }
 
@@ -123,12 +139,17 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
       const current = controls.findIndex((control) => control === event.target);
       const next = event.shiftKey ? (current <= 0 ? controls.length - 1 : current - 1) : current + 1;
       (controls[next] ?? controls[0])?.focus();
-    } else if (!busy && event.target === input.current && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    } else if (!busy && !event.altKey && !event.ctrlKey && !event.metaKey &&
+        (event.target === input.current || event.target === linesInput.current)) {
       if (event.key === 'Enter') {
-        // Selecting in the search box never launches the OS file dialog.
+        // Confirming either field never launches the OS file dialog.
         event.preventDefault();
-        if (available && !event.repeat) file.current?.focus();
-      } else if (matches.length && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+        if (event.repeat) return;
+        if (invalidLines) linesInput.current?.focus();
+        else if (available) file.current?.focus();
+        else input.current?.focus();
+      } else if (event.target === input.current && matches.length &&
+          (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
         event.preventDefault();
         const step = event.key === 'ArrowDown' ? 1 : -1;
         setCursor(matches[(index + matches.length + step) % matches.length]!.name);
@@ -157,6 +178,7 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
         <button type="button" className="button" disabled={busy} onClick={() => {
           if (composing.current) return;
           setTyped(!typed);
+          setLineSpec('');
           setQuery('');
           setCursor(null);
           setError('');
@@ -200,12 +222,41 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
         {busy && <div role="status">Waiting for a selection…</div>}
         {error && <div role="alert">{error}</div>}
       </div>
+      <div className="reference-lines">
+        <label htmlFor={id + '-lines'}>Lines <span>(optional)</span></label>
+        <input id={id + '-lines'} ref={linesInput} type="text" className="text-input"
+          placeholder="7 or 7-12" value={lineSpec} maxLength={32} readOnly={busy}
+          aria-invalid={invalidLines || undefined} aria-describedby={id + '-lines-help'}
+          autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false}
+          onChange={(event) => {
+            setLineSpec(event.currentTarget.value);
+            setError('');
+          }}
+          onPaste={(event) => {
+            // A single-line input silently joins pasted numbers across
+            // newlines. Keep a visible separator so the range stays invalid.
+            const value = event.clipboardData.getData('text/plain');
+            if (/[\r\n]/.test(value)) {
+              event.preventDefault();
+              if (busy || composing.current) return;
+              setLineSpec(value.slice(0, 32).replace(/[\r\n]/g, ' '));
+              setError('');
+            }
+          }} />
+        <span id={id + '-lines-help'} role="status">
+          {invalidLines ? 'Use a line number or a range of up to 200 lines, like 7 or 7-12.'
+            : lines ? (lines.first === lines.last ? 'Only line ' + lines.first
+              : 'Only lines ' + lines.first + '–' + lines.last) + ' · Up to 16 KiB from a file up to 1 MiB.'
+            : 'Leave blank for a whole file or a folder listing.'}
+        </span>
+      </div>
       <div className="reference-actions">
-        <button type="button" className="button" disabled={busy || !available} onClick={() => void choose(true)}>
+        <button type="button" className="button" disabled={busy || !available || !!lines}
+          onClick={() => void choose(true)}>
           <Folder size={14} aria-hidden="true" /> Folder listing…
         </button>
         <button type="button" ref={file} className="button button-primary" disabled={busy || !available}
-          onClick={() => void choose(false)}>
+          aria-describedby={lines ? id + '-lines-help' : undefined} onClick={() => void choose(false)}>
           <FileCode size={14} aria-hidden="true" /> Text file…
         </button>
       </div>

@@ -1,0 +1,238 @@
+//! A single replaceable, provider-private cache entry per session. Nothing in
+//! the transcript points here. Forks, exports and chat search use only the
+//! original messages. Rewinding past the saved tail deletes the whole entry.
+
+use crate::repository::{SqliteRepository, StorageError};
+use opencode_core::agent::{AgentError, NativeCheckpoint, MAX_CHECKPOINT_BYTES};
+use rusqlite::{params, Connection, OptionalExtension};
+use uuid::Uuid;
+
+pub(crate) fn ensure_table(db: &Connection) -> Result<(), StorageError> {
+    if !db.is_readonly(rusqlite::MAIN_DB)? {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_native_context (
+              session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+              generation TEXT NOT NULL,
+              cutoff TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+              tail TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+              checkpoint BLOB NOT NULL
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS native_cutoff ON session_native_context(cutoff);
+            CREATE INDEX IF NOT EXISTS native_tail ON session_native_context(tail);",
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn invalidate_rewrite(
+    db: &Connection,
+    session_id: Uuid,
+    seq: i64,
+) -> Result<(), StorageError> {
+    db.execute(
+        "DELETE FROM session_native_context WHERE session_id=?1 AND
+        (SELECT seq FROM messages WHERE id=tail) >= ?2",
+        params![session_id.to_string(), seq],
+    )?;
+    Ok(())
+}
+
+fn unavailable() -> AgentError {
+    // SQL or deserialization details could include retained input.
+    AgentError::Storage("Could not access the private context window.".into())
+}
+
+pub(crate) fn load(
+    repository: &SqliteRepository,
+    session_id: Uuid,
+) -> Result<Option<NativeCheckpoint>, AgentError> {
+    let db = repository.lock().map_err(|_| unavailable())?;
+    if !db
+        .table_exists(None, "session_native_context")
+        .map_err(|_| unavailable())?
+    {
+        return Ok(None);
+    }
+    let stored=db.query_row(
+        "SELECT cutoff,tail,checkpoint,generation FROM session_native_context WHERE session_id=?1
+         AND typeof(checkpoint)='blob' AND length(checkpoint) BETWEEN 1 AND ?2
+         AND length(cutoff)=36 AND length(tail)=36 AND length(generation)=36",
+        params![session_id.to_string(),MAX_CHECKPOINT_BYTES as i64],
+        |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Vec<u8>>(2)?,row.get::<_,String>(3)?)),
+    ).optional().map_err(|_|unavailable())?;
+    let Some((cutoff, tail, bytes, generation)) = stored else {
+        return Ok(None);
+    };
+    // Unknown formats and corrupt entries cannot make a session unusable.
+    Ok(serde_json::from_slice::<NativeCheckpoint>(&bytes)
+        .ok()
+        .filter(|row| {
+            row.boundary.id.to_string() == generation
+                && row.boundary.session_id == session_id
+                && row.boundary.cutoff.to_string() == cutoff
+                && row.boundary.tail.to_string() == tail
+        }))
+}
+
+pub(crate) fn save(
+    repository: &SqliteRepository,
+    row: &NativeCheckpoint,
+) -> Result<(), AgentError> {
+    let bytes = row.bounded_json().ok_or_else(unavailable)?;
+    let boundary = row.boundary;
+    let db = repository.lock().map_err(|_| unavailable())?;
+    // A single conditional upsert never revives a deleted session or replaces
+    // a newer checkpoint with one prepared against an old tail.
+    let written=db.execute(
+        "INSERT INTO session_native_context(session_id,cutoff,tail,checkpoint,generation)
+         SELECT ?1,?2,?3,?4,?5 WHERE EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND id=?2)
+         AND (SELECT id FROM messages WHERE session_id=?1 ORDER BY seq DESC LIMIT 1)=?3
+         ON CONFLICT(session_id) DO UPDATE SET cutoff=excluded.cutoff,tail=excluded.tail,checkpoint=excluded.checkpoint,generation=excluded.generation",
+        params![boundary.session_id.to_string(),boundary.cutoff.to_string(),boundary.tail.to_string(),bytes,boundary.id.to_string()],
+    ).map_err(|_|unavailable())?;
+    if written != 1 {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
+pub(crate) fn discard(
+    repository: &SqliteRepository,
+    session_id: Uuid,
+    id: Uuid,
+) -> Result<(), AgentError> {
+    let db = repository.lock().map_err(|_| unavailable())?;
+    db.execute(
+        "DELETE FROM session_native_context WHERE session_id=?1 AND generation=?2",
+        params![session_id.to_string(), id.to_string()],
+    )
+    .map_err(|_| unavailable())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repository::NewSession;
+    use opencode_core::{
+        agent::{MessageStore, NativeBoundary},
+        Message, ProviderReplay, Role,
+    };
+    use serde_json::json;
+
+    fn seed(repo: &SqliteRepository) -> (Message, Message, NativeCheckpoint) {
+        let session_id = repo
+            .create_session(&NewSession::new("/project", "primary"))
+            .unwrap()
+            .id;
+        let first = Message::text(session_id, Role::User, "start", 1);
+        let last = Message::text(session_id, Role::Assistant, "answer", 2);
+        for row in [&first, &last] {
+            repo.save_message(row).unwrap();
+        }
+        let checkpoint = NativeCheckpoint {
+            boundary: NativeBoundary {
+                id: Uuid::new_v4(),
+                session_id,
+                cutoff: first.id,
+                tail: last.id,
+                created_at: 3,
+            },
+            state: ProviderReplay {
+                provider: "mock".into(),
+                data: json!(["private-retained-body"]),
+            },
+        };
+        (first, last, checkpoint)
+    }
+
+    #[test]
+    fn private_window_survives_restart_but_is_never_forked_exported_or_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.db");
+        let repo = SqliteRepository::open(&path).unwrap();
+        let (first, last, row) = seed(&repo);
+        let id = first.session_id;
+        assert!(repo.supports_native_compaction());
+        repo.save_native_checkpoint(&row).unwrap();
+        drop(repo);
+        let repo = SqliteRepository::open(&path).unwrap();
+        let saved = repo.native_checkpoint(id).unwrap();
+        assert!(!format!("{saved:?}").contains("private-retained-body"));
+        assert_eq!(saved, Some(row.clone()));
+        assert_eq!(repo.load_messages(id).unwrap(), vec![first, last]);
+        let session = repo.get_session(id).unwrap().unwrap();
+        let child = repo
+            .fork_session_copy(&session, "child", None, false)
+            .unwrap();
+        assert!(repo.native_checkpoint(child.session.id).unwrap().is_none());
+        assert_eq!(repo.load_messages(child.session.id).unwrap().len(), 2);
+        assert!(repo.delete_session(id).unwrap());
+        assert!(repo.native_checkpoint(id).unwrap().is_none());
+        assert!(repo.save_native_checkpoint(&row).is_err());
+    }
+
+    #[test]
+    fn delayed_rejection_does_not_erase_a_newer_window_or_another_session() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let (_, _, old) = seed(&repo);
+        let (_, _, other) = seed(&repo);
+        let mut new = old.clone();
+        new.boundary.id = Uuid::new_v4();
+        for row in [&old, &other, &new] {
+            repo.save_native_checkpoint(row).unwrap();
+        }
+        let id = old.boundary.session_id;
+        repo.discard_native_checkpoint(id, old.boundary.id).unwrap();
+        assert_eq!(repo.native_checkpoint(id).unwrap(), Some(new.clone()));
+        repo.discard_native_checkpoint(id, new.boundary.id).unwrap();
+        assert!(repo.native_checkpoint(id).unwrap().is_none());
+        assert_eq!(
+            repo.native_checkpoint(other.boundary.session_id).unwrap(),
+            Some(other)
+        );
+    }
+
+    #[test]
+    fn private_window_checks_cutoff_tail_rewrites_and_bounded_storage() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let (first, last, row) = seed(&repo);
+        let id = first.session_id;
+        let (other, _, _) = seed(&repo);
+        let mut invalid = row.clone();
+        invalid.boundary.cutoff = other.id;
+        assert!(repo.save_native_checkpoint(&invalid).is_err());
+        repo.save_native_checkpoint(&row).unwrap();
+        let new = Message::text(id, Role::User, "added", 4);
+        repo.save_message(&new).unwrap();
+        assert!(repo.save_native_checkpoint(&row).is_err());
+        repo.save_message(&new).unwrap();
+        assert_eq!(repo.native_checkpoint(id).unwrap(), Some(row.clone()));
+        repo.save_message(&first).unwrap();
+        assert!(repo.native_checkpoint(id).unwrap().is_none());
+        let mut next = row.clone();
+        next.boundary.tail = new.id;
+        repo.save_native_checkpoint(&next).unwrap();
+        invalid = next.clone();
+        invalid.state.data = json!("a".repeat(MAX_CHECKPOINT_BYTES));
+        assert!(repo.save_native_checkpoint(&invalid).is_err());
+        assert_eq!(repo.native_checkpoint(id).unwrap(), Some(next));
+        repo.lock()
+            .unwrap()
+            .execute("DELETE FROM messages WHERE id=?1", [new.id.to_string()])
+            .unwrap();
+        assert!(repo.native_checkpoint(id).unwrap().is_none());
+        assert_eq!(repo.load_messages(id).unwrap(), vec![first, last]);
+        repo.save_native_checkpoint(&row).unwrap();
+        for expr in ["X'4142'", "zeroblob(8388609)"] {
+            repo.lock()
+                .unwrap()
+                .execute(
+                    &format!("UPDATE session_native_context SET checkpoint={expr}"),
+                    [],
+                )
+                .unwrap();
+            assert!(repo.native_checkpoint(id).unwrap().is_none());
+        }
+    }
+}

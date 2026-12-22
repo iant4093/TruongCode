@@ -20,7 +20,11 @@ fn layout(area: Rect, menu: &Chooser) -> (Rect, Vec<Line<'static>>, usize) {
     if width < 36 {
         return (rect, Vec::new(), 0);
     }
-    let query = rows(&format!("> {}", menu.query()), width);
+    let mut query = menu
+        .parent()
+        .map(|path| rows(path, width))
+        .unwrap_or_default();
+    query.extend(rows(&format!("> {}", menu.query()), width));
     let space = usize::from(rect.height).saturating_sub(6 + query.len());
     (rect, query, space)
 }
@@ -68,7 +72,13 @@ pub(super) fn page(area: Rect, menu: &Chooser) -> usize {
 
 pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Chooser, theme: &Theme) {
     let (rect, query, space) = layout(area, menu);
-    let block = modal_block("Choose reference".into(), theme.accent, theme);
+    let directory = menu.parent().is_some();
+    let title = if directory {
+        "Choose an entry"
+    } else {
+        "Choose reference"
+    };
+    let block = modal_block(title.into(), theme.accent, theme);
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
@@ -88,13 +98,19 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Chooser, theme: &Theme)
     }
     let accent = Style::new().fg(theme.accent_soft);
     let mut lines = vec![Line::styled(
-        "NAME · NAME/file#7-12 · NAME/dir/",
+        if directory {
+            "Filter entries · Tab for listing"
+        } else {
+            "NAME · NAME/file#7-12 · NAME/dir/"
+        },
         theme.muted_style(),
     )];
     lines.extend(query.into_iter().map(|line| line.style(accent)));
     lines.push(Line::default());
     if menu.count() == 0 {
-        let message = if menu.query().contains('/') {
+        let message = if directory {
+            "No matching entries"
+        } else if menu.query().contains('/') {
             "Only the typed path is checked"
         } else {
             "No matching visible references"
@@ -117,7 +133,13 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Chooser, theme: &Theme)
             );
         }
     }
-    let prompt = if menu.spec().is_none() {
+    let prompt = if directory {
+        if menu.count() == 0 {
+            "Backspace to edit the filter"
+        } else {
+            "Enter reviews the selected entry"
+        }
+    } else if menu.spec().is_none() {
         "Type an alias to continue"
     } else if menu.use_row() {
         "Enter reviews the selected folder"

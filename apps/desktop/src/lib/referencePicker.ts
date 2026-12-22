@@ -1,5 +1,5 @@
-import type { LocalReference, LocalReferenceList } from '../contract';
-import { CONTEXT_ERRORS } from './localContext';
+import type { LocalReference, LocalReferenceList, ReadLocalContext } from '../contract';
+import { CONTEXT_ERRORS, contextError, MAX_CONTEXT_BYTES } from './localContext';
 
 const textSize = new TextEncoder();
 
@@ -41,8 +41,49 @@ export function filterReferences(rows: readonly LocalReference[], query: string)
     scope.includes(term) || description?.toLowerCase().includes(term));
 }
 
+const MAX_LINES = 200;
+const MAX_EXCERPT_BYTES = 16 * 1024;
+
+interface ReferenceLines {
+  first: number;
+  last: number;
+  suffix: string;
+}
+
+/** The native selector accepts ASCII, one-based closed ranges. Do not trim
+ * or coerce a malformed selection into a different line or the whole file. */
+export function referenceLines(input: string): ReferenceLines | null {
+  const match = /^#?([1-9][0-9]{0,6})(?:-([1-9][0-9]{0,6}))?$/.exec(input);
+  if (!match) return null;
+  const first = Number(match[1]);
+  const last = Number(match[2] ?? first);
+  if (last < first || last > MAX_CONTEXT_BYTES || last - first >= MAX_LINES) return null;
+  return { first, last, suffix: '#' + first + (last === first ? '' : '-' + last) };
+}
+
+/** A host that only supports whole-file picks might ignore lineRange.
+ * Require both the canonical display label and exactly the selected lines.
+ * Native code checks the complete source, permissions and formatted budget. */
+export function matchesReferenceLines(file: ReadLocalContext, range: ReferenceLines) {
+  if (!file || typeof file.data !== 'string' || file.data.length > MAX_EXCERPT_BYTES ||
+      file.size > MAX_EXCERPT_BYTES || contextError(file, false) ||
+      Object.keys(file).some((key) => !['name', 'data', 'media_type', 'size'].includes(key))) return false;
+  const { suffix, first, last } = range;
+  if (!file.name.endsWith(suffix)) return false;
+  const base = file.name.slice(0, -suffix.length);
+  if (!base || base.startsWith('.') || /[:#*?<>"|\u2060-\u206f]/u.test(base)) return false;
+  if (/[\r\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/u.test(file.data)) return false;
+  const rows = file.data.split('\n', MAX_LINES + 2);
+  if (rows.pop() !== '' || rows.length !== last - first + 1) return false;
+  return rows.every((row, index) => row.startsWith((first + index) + ': '));
+}
+
 const errors: readonly string[] = [
   ...Object.values(CONTEXT_ERRORS),
+  'Choose up to 200 lines and 16 KiB from a file up to 1 MiB.',
+  'These lines are outside the file. Check the range.',
+  'Use NAME/file#7 or NAME/file#7-12 with up to 200 lines.',
+  'Choose a text file for a line selection.',
   'This reference is unavailable. Check its configuration and permissions.',
   'Choose a readable file or folder inside the reference.',
 ];

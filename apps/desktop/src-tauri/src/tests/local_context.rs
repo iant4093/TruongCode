@@ -369,6 +369,40 @@ async fn desktop_reference_commands_expose_only_visible_metadata_and_ignore_webv
         json!({"workspacePath":"wrong","sessionId":null})
     )
     .is_err());
+    for (range, directory, expected) in [
+        (
+            "#01",
+            false,
+            "Use NAME/file#7 or NAME/file#7-12 with up to 200 lines.",
+        ),
+        (
+            "#2-2",
+            false,
+            "Use NAME/file#7 or NAME/file#7-12 with up to 200 lines.",
+        ),
+        (
+            "#1-201",
+            false,
+            "Use NAME/file#7 or NAME/file#7-12 with up to 200 lines.",
+        ),
+        (
+            "#1/",
+            false,
+            "Use NAME/file#7 or NAME/file#7-12 with up to 200 lines.",
+        ),
+        ("#1", true, "Choose a text file for a line selection."),
+    ] {
+        let error = invoke_ipc(
+            &webview,
+            "pick_local_reference",
+            json!({
+                "workspacePath":key,"sessionId":null,"name":"guide","expectedScope":"global",
+                "directory":directory,"lineRange":range,"path":root.join("sample.txt")
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(error, expected);
+    }
     for (name, scope) in [
         ("guide/sample.txt", "global"),
         ("guide", "project"),
@@ -507,6 +541,80 @@ async fn reference_dialog_shares_picker_ownership_and_revokes_on_reload_chat_swi
                 "Choose a readable file or folder inside the reference."
             );
         }
+    }
+    assert!(provider.requests().is_empty());
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_reference_ranges_are_numbered_and_never_redirect_literal_picks() {
+    use opencode_integrations::config::ConfigScope;
+    use opencode_tui::reference::ReferenceSelection;
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let root = reference_fixture(&fixture);
+    let secret = "private-reference-key-in-an-unselected-line";
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("openai", secret)
+        .unwrap();
+    for (name, contents) in [
+        (
+            "guide.txt",
+            "hidden\r\nalpha\r\nbeta\r\nkept local\r\n".to_owned(),
+        ),
+        ("guide.txt#1", "literal".to_owned()),
+        ("protected.txt", format!("public\n{secret}\n")),
+        ("large.txt", "x".repeat(16 * 1024)),
+    ] {
+        std::fs::write(root.join(name), contents).unwrap()
+    }
+    let (app, _) = start_runtime(&fixture).await;
+    let key = app.begin_new_thread().await.unwrap().workspace_path;
+    let read = |name: &'static str, range: &'static str| {
+        app.pick_local_reference_with(
+            &key,
+            None,
+            "guide".into(),
+            Some(ConfigScope::Global),
+            ReferenceSelection::new(false, Some(range)).unwrap(),
+            move |dir, reply| reply(Some(FilePath::Path(dir.join(name)))),
+        )
+    };
+    for (range, text) in [("#2", "2: alpha\n"), ("#2-3", "2: alpha\n3: beta\n")] {
+        let value = read("guide.txt", range).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(value).unwrap(),
+            json!({
+                "media_type":FILE_TYPE,"name":format!("guide.txt{range}"),"data":text,"size":text.len()
+            })
+        );
+    }
+    for (file, range, expected) in [
+        (
+            "guide.txt#1",
+            "#1",
+            "Choose a readable file or folder inside the reference.",
+        ),
+        (
+            "protected.txt",
+            "#1",
+            "Choose a readable file or folder inside the reference.",
+        ),
+        (
+            "guide.txt",
+            "#4-5",
+            "These lines are outside the file. Check the range.",
+        ),
+        (
+            "large.txt",
+            "#1",
+            "Choose up to 200 lines and 16 KiB from a file up to 1 MiB.",
+        ),
+    ] {
+        assert_eq!(read(file, range).await.err().as_deref(), Some(expected));
     }
     assert!(provider.requests().is_empty());
     app.shutdown().await;

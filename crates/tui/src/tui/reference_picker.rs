@@ -1,13 +1,20 @@
 //! Explicit draft shortcut. Filtering only inspects already loaded alias
 //! metadata. Neither typing nor completing a name visits its directory.
-use super::{scope_label, unsafe_character, valid_relative, LocalReference};
+use super::{scope_label, unsafe_character, valid_relative, LocalReference, ReferencePreview};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+pub(super) enum Choice {
+    Alias(String, Option<Box<LocalReference>>),
+    Child(usize),
+    Listing(ReferencePreview),
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::tui) struct Chooser {
     rows: Arc<[LocalReference]>,
+    folder: Option<(String, ReferencePreview)>,
     matches: Vec<usize>,
     query: Zeroizing<String>,
     selected: usize,
@@ -18,6 +25,7 @@ impl Chooser {
     pub(in crate::tui) fn new(entries: Vec<LocalReference>, query: Zeroizing<String>) -> Self {
         let mut chooser = Self {
             rows: entries.into(),
+            folder: None,
             matches: Vec::new(),
             query,
             selected: 0,
@@ -26,6 +34,26 @@ impl Chooser {
         chooser.filter();
         chooser
     }
+    pub(in crate::tui) fn folder(
+        label: String,
+        preview: ReferencePreview,
+        query: Zeroizing<String>,
+    ) -> Self {
+        let mut menu = Self::new(Vec::new(), query);
+        menu.folder = Some((label, preview));
+        menu.filter();
+        menu
+    }
+
+    pub(in crate::tui) fn parent(&self) -> Option<&str> {
+        self.folder.as_ref().map(|item| item.0.as_str())
+    }
+
+    pub(in crate::tui) fn selected_listing(&self, index: usize) -> Option<&ReferencePreview> {
+        let (_, preview) = self.folder.as_ref()?;
+        (self.matches.get(self.selected) == Some(&index)).then_some(preview)
+    }
+
     pub(super) fn edit(query: &mut String, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::Backspace if key.modifiers.is_empty() => query.pop().is_some(),
@@ -53,7 +81,11 @@ impl Chooser {
         self.matches.len()
     }
     pub(in crate::tui) fn label(&self, index: usize) -> Option<String> {
-        let row = self.rows.get(*self.matches.get(index)?)?;
+        let actual = *self.matches.get(index)?;
+        if let Some((_, preview)) = &self.folder {
+            return Some(preview.value.children().get(actual)?.label());
+        }
+        let row = self.rows.get(actual)?;
         Some(format!("{} · {}", scope_label(row.scope), row.name))
     }
 
@@ -66,6 +98,21 @@ impl Chooser {
     fn filter(&mut self) {
         let prefix = self.query.to_lowercase();
         self.matches.clear();
+        if let Some((_, preview)) = &self.folder {
+            self.matches.extend(
+                preview
+                    .value
+                    .children()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| {
+                        prefix.is_empty() || row.label().to_lowercase().contains(&prefix)
+                    })
+                    .map(|(i, _)| i),
+            );
+            self.selected = 0;
+            return;
+        }
         if !prefix.contains('/') {
             self.matches.extend(
                 self.rows
@@ -88,6 +135,9 @@ impl Chooser {
     }
 
     pub(in crate::tui) fn spec(&self) -> Option<&str> {
+        if self.folder.is_some() {
+            return None;
+        }
         // A typed exact name may refer to a hidden entry. Never replace
         // it with a suggested prefix unless the user selects a row.
         let path = if self.use_row() {
@@ -98,15 +148,13 @@ impl Chooser {
         valid_relative(path.strip_suffix('/').unwrap_or(path)).then_some(path)
     }
 
-    pub(super) fn key(
-        &mut self,
-        key: KeyEvent,
-        visible: &mut bool,
-        page: usize,
-    ) -> Option<(String, Option<Box<LocalReference>>)> {
+    pub(super) fn key(&mut self, key: KeyEvent, visible: &mut bool, page: usize) -> Option<Choice> {
         let plain = key.modifiers.is_empty();
         let confirm = plain && key.kind == KeyEventKind::Press && *visible;
         match key.code {
+            KeyCode::Enter if confirm && self.folder.is_some() => {
+                return Some(Choice::Child(*self.matches.get(self.selected)?));
+            }
             KeyCode::Enter if confirm => {
                 let path = self.spec()?;
                 let name = path.split('/').next()?;
@@ -116,16 +164,26 @@ impl Chooser {
                     .find(|row| row.name == name)
                     .cloned()
                     .map(Box::new);
-                return Some((path.to_owned(), alias));
+                return Some(Choice::Alias(path.to_owned(), alias));
             }
             KeyCode::Tab if confirm => {
+                if let Some((_, preview)) = &self.folder {
+                    return Some(Choice::Listing(preview.clone()));
+                }
                 self.query = Zeroizing::new(format!("{}/", self.highlighted()?));
             }
-            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End
                 if plain && self.count() > 0 =>
             {
                 let n = self.count();
                 self.selected = match key.code {
+                    KeyCode::Home => 0,
+                    KeyCode::End => n - 1,
                     KeyCode::Up => (self.selected + n - 1) % n,
                     KeyCode::Down => (self.selected + 1) % n,
                     KeyCode::PageUp => self.selected.saturating_sub(page.max(1)),

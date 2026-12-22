@@ -4,7 +4,9 @@
 //!
 //! Only an explicit user action may call this API. Catalog loading and reads
 //! are blocking, so use a worker outside a UI event loop.
+mod children;
 pub(crate) mod lines;
+use children::{Child, Chosen};
 
 use std::{
     path::{Path, PathBuf},
@@ -28,7 +30,7 @@ use crate::runtime::strip_verbatim_prefix;
 mod management;
 pub use management::{reference_listing, ReferenceDocument, ReferenceFolder, ReferenceVersion};
 mod picker;
-pub use picker::ReferenceRoot;
+pub use picker::{ReferenceRoot, ReferenceSelection};
 
 const INVALID: &str = "Choose a local reference, name/folder/ or name/file.txt.";
 const STALE: &str = "The reference or its configuration changed. Select it again.";
@@ -45,6 +47,7 @@ pub struct ReferenceRequest {
     spec: String,
     relative: PathBuf,
     range: Option<lines::Lines>,
+    chosen: Option<Box<Chosen>>,
     directory: bool,
 }
 
@@ -74,6 +77,7 @@ pub struct Reviewed {
 struct Snapshot {
     context: LocalContext,
     range: Option<RangeSource>,
+    entries: Vec<Child>,
 }
 
 // A selected span must still belong to the exact source file. Keep
@@ -117,6 +121,7 @@ impl ReferenceRequest {
             spec: spec.to_owned(),
             relative: PathBuf::from(relative),
             range,
+            chosen: None,
             directory,
         })
     }
@@ -191,7 +196,22 @@ impl ReferenceRequest {
         if load_references(paths).map_err(|_| CONFIG)?.get(self.name()) != Some(&self.entry) {
             return Err(STALE);
         }
-        self.inspect_target(paths, policy)
+        let selected = self.inspect_target(paths, policy)?;
+        if let Some(expected) = &self.chosen {
+            let parent = selected.path.parent().ok_or(STALE)?;
+            let logical = self
+                .entry
+                .directory()
+                .join(self.relative.parent().ok_or(STALE)?);
+            if policy.blocked(&logical, parent)
+                || expected.root != selected.root
+                || expected.child != selected.target
+                || stamp(parent, true).map_err(|_| STALE)? != expected.parent
+            {
+                return Err(STALE);
+            }
+        }
+        Ok(selected)
     }
 
     // Also used to validate the proposed global registration *before*
@@ -300,10 +320,14 @@ impl ReferenceRequest {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(self.name());
+        let mut entries = Vec::new();
         let value = if self.directory {
-            let entries = std::fs::read_dir(path).map_err(|_| UNSUPPORTED)?;
+            let listing = std::fs::read_dir(path).map_err(|_| UNSUPPORTED)?;
             confirm()?;
-            let names = policy.list(entries, path)?;
+            entries = policy.list(listing, path)?;
+            let names = entries
+                .iter()
+                .map(|item| (item.name.clone(), item.stamp.directory));
             LocalContext::directory(name, names).map_err(|_| UNSUPPORTED)?
         } else {
             let bytes = crate::cli::attachments::read_opened(&handle, read_limit)
@@ -336,7 +360,11 @@ impl ReferenceRequest {
             return Err(TOO_LARGE);
         }
         policy.check()?;
-        Ok(Snapshot { context, range })
+        Ok(Snapshot {
+            context,
+            range,
+            entries,
+        })
     }
 }
 
@@ -414,7 +442,8 @@ impl Reviewed {
     /// insufficient proof that the text is unchanged.
     pub fn unchanged(&self, ctx: &ToolContext, paths: &ConfigPaths) -> bool {
         self.permit.load(ctx, paths).is_ok_and(|candidate| {
-            candidate.range == self.snapshot.range
+            candidate.entries == self.snapshot.entries
+                && candidate.range == self.snapshot.range
                 && candidate.context.text() == self.context().text()
                 && candidate.context.name() == self.context().name()
                 && candidate.context.media_type() == self.context().media_type()
@@ -480,11 +509,7 @@ impl<'a> Policy<'a> {
             .any(|filter| filter.selection_blocked(logical, canonical))
     }
 
-    fn list(
-        &self,
-        entries: std::fs::ReadDir,
-        path: &Path,
-    ) -> Result<Vec<(String, bool)>, &'static str> {
+    fn list(&self, entries: std::fs::ReadDir, path: &Path) -> Result<Vec<Child>, &'static str> {
         let mut found = false;
         let mut names = Vec::new();
         for (index, item) in entries.enumerate() {
@@ -508,9 +533,12 @@ impl<'a> Policy<'a> {
                 continue;
             }
             let kind = item.file_type().map_err(|_| STALE)?;
-            if (!kind.is_file() && !kind.is_dir()) || stamp(&child, kind.is_dir()).is_err() {
+            if !kind.is_file() && !kind.is_dir() {
                 continue;
             }
+            let Ok(stamp) = stamp(&child, kind.is_dir()) else {
+                continue;
+            };
             let Ok(canonical) = child.canonicalize() else {
                 continue;
             };
@@ -520,11 +548,12 @@ impl<'a> Policy<'a> {
             if names.len() >= MAX_LISTED_ENTRIES {
                 return Err(TOO_LARGE);
             }
-            names.push((name, kind.is_dir()));
+            names.push(Child { name, stamp });
         }
         if found && names.is_empty() {
             return Err("This folder has no shareable entries.");
         }
+        names.sort_by_cached_key(Child::label);
         Ok(names)
     }
 }

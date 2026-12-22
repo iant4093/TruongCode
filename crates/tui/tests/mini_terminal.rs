@@ -1060,6 +1060,93 @@ fn reference_ranges_never_print_adjacent_lines_or_inject_them_into_a_draft() {
 }
 
 #[test]
+fn reference_directory_browse_requires_another_grant_for_a_selected_child_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        let source = paths.workspace_root.join("tree_root");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("Reviewed.txt"), "CHILD_EXCERPT").unwrap();
+        fs::write(source.join(".concealed"), "PRIVATE_NEVER").unwrap();
+        let old = fs::read_to_string(&paths.project_config).unwrap();
+        fs::write(
+            &paths.project_config,
+            format!("{old}\n[references]\nREFTREE='./tree_root'\n"),
+        )
+        .unwrap();
+        let start = term.mark;
+        term.send(b"/reference REFTREE\r");
+        // Ask for a complete frame. A differential draw can skip the
+        // unchanged letters shared by the busy and confirmation titles.
+        term.wait("List this");
+        term.wait("\x1b[?25l");
+        term.resize(26, 108);
+        term.wait("List this folder?");
+        term.wait("Project folder");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("permission required");
+        term.send(b"y");
+        term.wait("Tab choose entry");
+        term.wait("\x1b[?25l");
+        term.send(b"\t");
+        term.wait("Filter entries");
+        term.wait("\x1b[?25l");
+        term.resize(7, 35);
+        term.wait("Enlarge");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25l");
+        term.resize(25, 108);
+        term.wait("Choose an entry");
+        term.wait("Reviewed.txt");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("Read this file?");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("permission required");
+        assert!(!String::from_utf8_lossy(&term.bytes[start..term.mark]).contains("CHILD_EXCERPT"));
+        term.send(b"y");
+        term.wait("CHILD_EXCERPT");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19");
+        term.wait_for_draft_frame("CHILD_EXCERPT");
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        term.shutdown();
+        let private = String::from_utf8_lossy(&term.bytes[start..]);
+        assert!(!private.contains(".concealed") && !private.contains("PRIVATE_NEVER"));
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "REFTREE",
+            "tree_root",
+            "Reviewed.txt",
+            "CHILD_EXCERPT",
+            "permission required",
+        ] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

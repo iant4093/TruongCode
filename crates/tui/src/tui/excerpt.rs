@@ -30,6 +30,8 @@ pub(super) const TOO_LONG: &str = "Choose up to 200 lines and 16 KiB from a file
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Resolve,
+    Browse,
+    Descend(usize),
     Read,
     Insert,
     Cancel,
@@ -257,6 +259,13 @@ pub struct Review {
     pub(super) total: usize,
 }
 
+impl Review {
+    pub(super) fn can_browse(&self) -> bool {
+        self.ticket.source.directory()
+            && matches!(&self.phase,Phase::Reference(preview) if !preview.value.children().is_empty())
+    }
+}
+
 impl fmt::Debug for Review {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FileRange")
@@ -472,8 +481,27 @@ impl AppState {
             return Vec::new();
         }
         if let Phase::Choosing(menu) = &mut review.phase {
-            let Some((path, alias)) = menu.key(key, &mut review.visible, review.page) else {
-                return Vec::new();
+            let (path, alias) = match menu.key(key, &mut review.visible, review.page) {
+                None => return Vec::new(),
+                Some(picker::Choice::Alias(path, alias)) => (path, alias),
+                Some(picker::Choice::Child(index)) => {
+                    review.ticket.id = Uuid::new_v4();
+                    let action = Action::Descend(index);
+                    review.visible = false;
+                    review.armed = Some(action);
+                    self.suppress_repeat = true;
+                    return vec![Effect::Excerpt {
+                        request: review.ticket.id,
+                        action,
+                    }];
+                }
+                Some(picker::Choice::Listing(preview)) => {
+                    review.buffered = Zeroizing::new(menu.query().to_owned());
+                    review.phase = Phase::Reference(preview);
+                    review.visible = false;
+                    self.suppress_repeat = true;
+                    return Vec::new();
+                }
             };
             let Source::Context { intent, .. } = review.ticket.source else {
                 return Vec::new();
@@ -488,6 +516,9 @@ impl AppState {
         if key.kind == KeyEventKind::Press && review.visible {
             let action = match review.phase {
                 Phase::Confirm if plain && key.code == KeyCode::Enter => Some(Action::Read),
+                Phase::Reference(_) if plain && key.code == KeyCode::Tab && review.can_browse() => {
+                    Some(Action::Browse)
+                }
                 Phase::Preview(_) | Phase::Reference(_)
                     if ctrl && matches!(key.code, KeyCode::Char('y' | 'Y')) =>
                 {

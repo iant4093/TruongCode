@@ -1869,14 +1869,19 @@ pub(crate) async fn list_local_references(
 #[tauri::command]
 pub(crate) async fn pick_local_reference<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
-    state: State<'_, Arc<AppRuntime>>,
     workspace_path: String,
     session_id: Option<uuid::Uuid>,
     name: String,
     expected_scope: Option<opencode_integrations::config::ConfigScope>,
     directory: bool,
+    line_range: Option<String>,
 ) -> Result<Option<crate::app::local_context::PickedContext>, String> {
     use tauri_plugin_dialog::DialogExt;
+    let selection =
+        opencode_tui::reference::ReferenceSelection::new(directory, line_range.as_deref())?;
+    let state = app
+        .try_state::<Arc<AppRuntime>>()
+        .ok_or("The main window is unavailable.")?;
     let main = app
         .get_webview_window("main")
         .ok_or("The main window is unavailable.")?;
@@ -1887,8 +1892,8 @@ pub(crate) async fn pick_local_reference<R: tauri::Runtime>(
             session_id,
             name,
             expected_scope,
-            directory,
-            move |root, reply| {
+            selection,
+            |root, reply| {
                 let picker = app.dialog().file().set_parent(&main).set_directory(root);
                 if directory {
                     picker

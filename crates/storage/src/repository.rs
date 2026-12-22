@@ -204,6 +204,7 @@ impl SqliteRepository {
         crate::session_effort::ensure_table(&connection)?;
         crate::archive::ensure_table(&connection)?;
         crate::auxiliary::ensure_table(&mut connection)?;
+        crate::native_compaction::ensure_table(&connection)?;
         crate::closed_windows::ensure_table(&connection)?;
         crate::fork_origin::ensure_table(&connection)?;
         crate::output_cache::ensure_table(&connection)?;
@@ -859,6 +860,11 @@ impl SqliteRepository {
                         message.id.to_string(),
                     ],
                 )?;
+                crate::native_compaction::invalidate_rewrite(
+                    &transaction,
+                    message.session_id,
+                    seq,
+                )?;
                 replace_parts(&transaction, message.id, &message.parts)?;
                 seq
             }
@@ -1341,6 +1347,29 @@ impl SqliteRepository {
 /// are unchanged — and maps every [`StorageError`] into
 /// [`AgentError::Storage`] with the original diagnostic preserved.
 impl MessageStore for SqliteRepository {
+    fn discard_native_checkpoint(&self, session_id: Uuid, id: Uuid) -> Result<(), AgentError> {
+        crate::native_compaction::discard(self, session_id, id)
+    }
+
+    fn supports_native_compaction(&self) -> bool {
+        self.lock()
+            .is_ok_and(|db| matches!(db.is_readonly(rusqlite::MAIN_DB), Ok(false)))
+    }
+
+    fn native_checkpoint(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<opencode_core::agent::NativeCheckpoint>, AgentError> {
+        crate::native_compaction::load(self, session_id)
+    }
+
+    fn save_native_checkpoint(
+        &self,
+        row: &opencode_core::agent::NativeCheckpoint,
+    ) -> Result<(), AgentError> {
+        crate::native_compaction::save(self, row)
+    }
+
     fn record_auxiliary_usage(
         &self,
         row: &opencode_core::agent::AuxiliaryUsage,

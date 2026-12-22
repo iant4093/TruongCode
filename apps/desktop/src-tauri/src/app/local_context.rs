@@ -3,7 +3,10 @@
 use super::{AppRuntime, Inner, Runtime};
 use crate::attachments::context::unsupported;
 use opencode_integrations::config::{load_references, ConfigScope, ReferenceList};
-use opencode_tui::{local_context::LocalContext, reference::ReferenceRoot};
+use opencode_tui::{
+    local_context::LocalContext,
+    reference::{ReferenceRoot, ReferenceSelection},
+};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Weak,
@@ -143,7 +146,7 @@ impl AppRuntime {
         session_id: Option<Uuid>,
         name: String,
         expected_scope: Option<ConfigScope>,
-        directory: bool,
+        selection: impl Into<ReferenceSelection>,
         choose: impl FnOnce(&std::path::Path, PickReply),
     ) -> Result<Option<PickedContext>, String> {
         if name.is_empty() || name.len() > 80 {
@@ -181,10 +184,11 @@ impl AppRuntime {
         let FilePath::Path(path) = selected else {
             return Err(CHOOSE.into());
         };
-        let selection = tokio::task::spawn_blocking(move || root.read_chosen(&path, directory))
+        let selection = selection.into();
+        let selection = tokio::task::spawn_blocking(move || root.read_chosen(&path, selection))
             .await
             .map_err(|_| CHOOSE)?
-            .map_err(|_| CHOOSE)?;
+            .map_err(|error| selection.line_error(error).unwrap_or(CHOOSE))?;
         owner.check(&*self.inner.lock().await, self)?;
         Ok(Some(selection.into()))
     }

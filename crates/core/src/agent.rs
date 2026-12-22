@@ -154,6 +154,7 @@ pub use local_context::append_local_context;
 mod media;
 mod mixed_cancel;
 mod mixed_wait;
+mod native_compaction;
 mod pricing;
 mod request;
 mod runner;
@@ -186,6 +187,9 @@ pub use error::AgentError;
 pub use goal::{GoalProgress, TurnGoal, MAX_GOAL_CHECKS, MAX_GOAL_OBJECTIVE};
 pub use input_limit::InputLimit;
 pub use media::validate_model_attachments;
+pub use native_compaction::{
+    NativeBoundary, NativeCheckpoint, NativeCompactor, MAX_CHECKPOINT_BYTES,
+};
 pub use request::compute_cost_usd;
 pub use runner::{
     AgentRunner, AgentRunnerConfig, DocumentAttachment, ImageAttachment, TurnOutcome,

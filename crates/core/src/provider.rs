@@ -274,6 +274,12 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// Optional stateless compaction on this exact provider and model.
+    /// A compatible protocol alone must never opt a route into this API.
+    fn native_compactor(&self, _model: &str) -> Option<&dyn crate::agent::NativeCompactor> {
+        None
+    }
+
     /// True only for a verified endpoint, provider and model combination.
     fn supports_fast_mode(&self, _model: &str) -> bool {
         false

@@ -139,6 +139,35 @@ pub trait MessageStore: Send + Sync {
     /// Rewriting an existing message preserves its position in the history.
     fn save_message(&self, message: &Message) -> Result<(), AgentError>;
 
+    /// Whether the store can save private checkpoints outside the transcript.
+    /// Check before starting a billable request.
+    fn supports_native_compaction(&self) -> bool {
+        false
+    }
+
+    /// Read an optional private cache. The originating provider must verify it.
+    fn native_checkpoint(
+        &self,
+        _session_id: Uuid,
+    ) -> Result<Option<super::NativeCheckpoint>, AgentError> {
+        Ok(None)
+    }
+
+    /// Replace the private cache only while its original tail is current.
+    fn save_native_checkpoint(
+        &self,
+        _checkpoint: &super::NativeCheckpoint,
+    ) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported(
+            "Private context storage is unavailable.".to_owned(),
+        ))
+    }
+
+    /// Retire only the failed generation, never a newer replacement.
+    fn discard_native_checkpoint(&self, _session_id: Uuid, _id: Uuid) -> Result<(), AgentError> {
+        Ok(())
+    }
+
     /// Record one provider request outside the chat steps. Message-only
     /// stores may omit accounting. Durable implementations must not add
     /// messages, resurrect deleted sessions or duplicate repeated writes.
@@ -232,6 +261,7 @@ pub trait MessageStore: Send + Sync {
 #[derive(Debug, Default)]
 pub struct InMemoryMessageStore {
     messages: Mutex<Vec<Message>>,
+    checkpoints: Mutex<std::collections::HashMap<Uuid, super::NativeCheckpoint>>,
 }
 
 impl InMemoryMessageStore {
@@ -248,6 +278,61 @@ impl InMemoryMessageStore {
 }
 
 impl MessageStore for InMemoryMessageStore {
+    fn discard_native_checkpoint(&self, session_id: Uuid, id: Uuid) -> Result<(), AgentError> {
+        let mut cache = self
+            .checkpoints
+            .lock()
+            .map_err(|_| AgentError::Storage("Context cache unavailable.".into()))?;
+        if cache
+            .get(&session_id)
+            .is_some_and(|row| row.boundary.id == id)
+        {
+            cache.remove(&session_id);
+        }
+        Ok(())
+    }
+
+    fn supports_native_compaction(&self) -> bool {
+        true
+    }
+
+    fn native_checkpoint(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<super::NativeCheckpoint>, AgentError> {
+        Ok(self
+            .checkpoints
+            .lock()
+            .map_err(|_| AgentError::Storage("Context cache unavailable.".into()))?
+            .get(&session_id)
+            .cloned())
+    }
+
+    fn save_native_checkpoint(
+        &self,
+        checkpoint: &super::NativeCheckpoint,
+    ) -> Result<(), AgentError> {
+        let bound = checkpoint.boundary;
+        let rows = self.lock()?;
+        let session = || {
+            rows.iter()
+                .filter(|message| message.session_id == bound.session_id)
+        };
+        if session().next_back().map(|row| row.id) != Some(bound.tail)
+            || !session().any(|row| row.id == bound.cutoff)
+            || checkpoint.bounded_json().is_none()
+        {
+            return Err(AgentError::Storage(
+                "Could not save the private context window.".into(),
+            ));
+        }
+        self.checkpoints
+            .lock()
+            .map_err(|_| AgentError::Storage("Context cache unavailable.".into()))?
+            .insert(bound.session_id, checkpoint.clone());
+        Ok(())
+    }
+
     fn load_messages(&self, session_id: Uuid) -> Result<Vec<Message>, AgentError> {
         let messages = self.lock()?;
         Ok(messages

@@ -17,13 +17,13 @@ fn confirmation(review: &Review) -> &'static str {
     }
     if global {
         return if review.ticket.source.directory() {
-            "This global folder may be outside the project. Enter previews names only. Ctrl+Y adds the listing to your draft. Nothing is sent."
+            "This global folder may be outside the project. Enter previews names only. Tab chooses an entry. Ctrl+Y adds the listing to your draft. Nothing is sent."
         } else {
             "This global file may be outside the project. Enter previews text. Ctrl+Y adds it to your draft. Nothing is sent."
         };
     }
     if review.ticket.source.directory() {
-        "Enter previews visible names only. Ctrl+Y adds the listing to your draft. Nothing is sent."
+        "Enter previews visible names only. Tab chooses an entry. Ctrl+Y adds the listing to your draft. Nothing is sent."
     } else {
         "Enter previews text. Ctrl+Y adds the full preview to your draft. Nothing is sent."
     }
@@ -159,7 +159,17 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, review: &Review, theme: &Theme
             let count = body.len();
             let start = review.offset.min(count.saturating_sub(page));
             lines.extend(body.into_iter().skip(start).take(page));
-            let status = if matches!(review.phase, Phase::Catalog(_)) {
+            let status = if review.can_browse() {
+                if count > page {
+                    format!(
+                        "Tab choose entry · Rows {}–{} of {count}",
+                        start + 1,
+                        start + page
+                    )
+                } else {
+                    "Tab choose entry · Ctrl+Y add list".to_owned()
+                }
+            } else if matches!(review.phase, Phase::Catalog(_)) {
                 if count > page {
                     format!("Rows {}–{} of {count} · PgUp/PgDn", start + 1, start + page)
                 } else {

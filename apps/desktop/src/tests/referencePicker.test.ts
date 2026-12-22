@@ -1,6 +1,8 @@
 import { expect, it } from 'vitest';
-import type { LocalReference, LocalReferenceList } from '../contract';
-import { filterReferences, referenceError, validReferenceName, visibleReferences } from '../lib/referencePicker';
+import type { LocalReference, LocalReferenceList, ReadLocalContext } from '../contract';
+import {
+  filterReferences, matchesReferenceLines, referenceError, referenceLines, validReferenceName, visibleReferences,
+} from '../lib/referencePicker';
 
 const docs: LocalReference = { name: 'docs', scope: 'project', description: 'Handbook' };
 const design: LocalReference = { name: '设计', scope: 'global', description: null };
@@ -49,4 +51,48 @@ it('fails closed for malformed native catalogs instead of guessing a source', ()
   expect(referenceError('untrusted secret')).not.toContain('secret');
   expect(referenceError('Choose a readable file or folder inside the reference.'))
     .toBe('Choose a readable file or folder inside the reference.');
+});
+
+it('parses closed one-based ASCII line selections with a canonical native suffix', () => {
+  expect(referenceLines('7')).toEqual({ first: 7, last: 7, suffix: '#7' });
+  expect(referenceLines('#7-7')).toEqual(referenceLines('7'));
+  expect(referenceLines('7-12')).toEqual({ first: 7, last: 12, suffix: '#7-12' });
+  expect(referenceLines('#1048377-1048576')).toEqual({ first: 1048377, last: 1048576, suffix: '#1048377-1048576' });
+  for (const input of ['', ' ', '#', '#0', '01', '#01-2', '1-02', '2-', '-2', '#4-3', '#2--4', '#1-201', '2-202',
+    '1048577', '1048576-1048577', '1-18446744073709551616', '7-8#9', '1#2', '##3', '#١', '７', '+3', '2.0',
+    ' 1', '3 ', '3\n', '3\u200b', '3–4', 'notes.md#3', 'file/notes.md#3', '7:9']) {
+    expect(referenceLines(input), input).toBeNull();
+  }
+});
+
+it('requires a verified numbered excerpt and rejects whole-file or mismatched native replies', () => {
+  const selection = referenceLines('#7-9')!;
+  const file = (data: string, name = '画面.md#7-9'): ReadLocalContext => ({
+    name, data, size: new TextEncoder().encode(data).length, media_type: 'text/plain',
+  });
+  const data = '7: α β\n8: \n9: \t/command\n';
+  const valid = file(data);
+  expect(matchesReferenceLines(valid, selection)).toBe(true);
+  const full = Array.from({ length: 200 }, (_, i) => (i + 1) + ': \n').join('');
+  expect(matchesReferenceLines(file(full, 'notes#1-200'), referenceLines('1-200')!)).toBe(true);
+  for (const bad of [
+    null, {}, file(data, 'plain.md'), file(data, 'name#7-9#7-9'), file(data, 'notes#7-8'), file(data, '#7-9'),
+    file(data, '../secret#7-9'), file(data, 'C:secret#7-9'), file('Whole text'), file(data + '\n'),
+    file(data.slice(0, -1)), file('7: first\n8: next\n'), file('7: first\n7: next\n9: last\n'),
+    file('7: \u200b\n8: next\n9: last\n'), file('7: \r\n8: next\n9: last\n'), file('7: a\n8: b\n9: c\n10: d\n'),
+    file('7: ' + '字'.repeat(5500) + '\n8: next\n9: last\n'), { ...valid, size: data.length },
+    { ...valid, path: '/private' }, { ...valid, media_type: 'text/x-directory-list' },
+  ]) expect(matchesReferenceLines(bad as ReadLocalContext, selection)).toBe(false);
+});
+
+it('only relays the known native range errors without any file or folder detail', () => {
+  for (const message of [
+    'Choose up to 200 lines and 16 KiB from a file up to 1 MiB.',
+    'These lines are outside the file. Check the range.',
+    'Use NAME/file#7 or NAME/file#7-12 with up to 200 lines.',
+    'Choose a text file for a line selection.',
+  ]) {
+    expect(referenceError(message)).toBe(message);
+    expect(referenceError(message + ' /private')).not.toContain('/private');
+  }
 });

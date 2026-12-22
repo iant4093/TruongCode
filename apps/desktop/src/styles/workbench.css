@@ -6895,10 +6895,31 @@ html[data-resolved-scheme='light'] .move-target-glyph {
   color: var(--danger-text);
 }
 
+.reference-lines {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 12px;
+  align-items: center;
+  padding: 8px 14px 0;
+  font-size: 13px;
+}
+
+.reference-lines span { color: var(--text-secondary); font-size: 12px; }
+.reference-lines [role="status"] { grid-column: 1 / -1; line-height: 1.5; }
+.reference-lines [aria-invalid="true"] + span { color: var(--danger-text); }
+
 .reference-actions {
   justify-content: flex-end;
   flex-wrap: wrap;
   padding-bottom: 14px;
+}
+
+@media (max-height: 520px) {
+  .reference-head { padding-block: 6px; }
+  .reference-picker .palette-search { height: 40px; }
+  .reference-info { padding-block: 6px 2px; }
+  .reference-lines { padding-top: 4px; row-gap: 3px; }
+  .reference-actions { padding-block: 6px 8px; }
 }
 
 .plus-menu-hint {

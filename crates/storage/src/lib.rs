@@ -18,6 +18,7 @@ pub mod git_review;
 pub mod guarded_file;
 pub mod history;
 pub mod migrations;
+mod native_compaction;
 mod output_cache;
 pub mod recall;
 pub mod repository;

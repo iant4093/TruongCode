@@ -18,6 +18,8 @@ const LARGE: &str = "Choose up to 64 KiB and 1,000 lines of formatted text.";
 pub(in crate::tui::app) enum Ready {
     Catalog(Vec<LocalReference>),
     Target(Box<ReferenceRequest>),
+    Browse(ReferencePreview),
+    Child(Box<ReferenceRequest>),
     Allowed(Box<Permit>),
     Preview(ReferencePreview),
     Insert(ReferencePreview),
@@ -91,11 +93,28 @@ impl Host {
                     .map(|permit| Ready::Allowed(Box::new(permit)));
                 send(&sender, id, result);
             }),
-            (Action::Insert, Phase::Reference(preview), Some(_)) => {
+            (Action::Descend(index), Phase::Choosing(menu), Some(parent)) if parent.directory() => {
+                let Some(listing) = menu.selected_listing(index) else {
+                    return self.fail_excerpt(id, STALE);
+                };
+                let listing = listing.clone();
+                tokio::task::spawn_blocking(move || {
+                    let next = listing
+                        .value
+                        .child(index, &worker, &paths)
+                        .map(|target| Ready::Child(Box::new(target)));
+                    send(&sender, id, next);
+                })
+            }
+            (Action::Insert | Action::Browse, Phase::Reference(preview), Some(_)) => {
                 let preview = preview.clone();
                 tokio::task::spawn_blocking(move || {
                     let result = if preview.value.unchanged(&worker, &paths) {
-                        Ok(Ready::Insert(preview))
+                        if action == Action::Browse {
+                            Ok(Ready::Browse(preview))
+                        } else {
+                            Ok(Ready::Insert(preview))
+                        }
                     } else {
                         Err(STALE)
                     };
@@ -184,6 +203,41 @@ impl Host {
                     && target.directory() == ticket.source.directory() =>
             {
                 self.validate_context_text(&[target.spec()])?;
+                request = Some(*target);
+                Phase::Confirm
+            }
+            Ready::Browse(preview)
+                if ticket.source.directory() && !preview.value.children().is_empty() =>
+            {
+                self.validate_reference(ticket, &preview)?;
+                let Overlay::Excerpt(review) = &mut self.state.overlay else {
+                    return Err(STALE);
+                };
+                Phase::Choosing(Box::new(Chooser::folder(
+                    ticket.label(),
+                    preview,
+                    std::mem::take(&mut review.buffered),
+                )))
+            }
+            Ready::Child(target)
+                if ticket.reference.as_ref().is_some_and(|parent| {
+                    parent.directory()
+                        && parent.name() == target.name()
+                        && parent.scope() == target.scope()
+                }) =>
+            {
+                self.validate_context_text(&[target.spec()])?;
+                let Overlay::Excerpt(review) = &mut self.state.overlay else {
+                    return Err(STALE);
+                };
+                let crate::tui::excerpt::Source::Context { intent, .. } = ticket.source else {
+                    return Err(STALE);
+                };
+                review.ticket.path = target.spec().into();
+                review.ticket.source = crate::tui::excerpt::Source::Context {
+                    intent,
+                    directory: target.directory(),
+                };
                 request = Some(*target);
                 Phase::Confirm
             }

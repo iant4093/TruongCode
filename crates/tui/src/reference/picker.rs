@@ -3,6 +3,54 @@
 use super::*;
 use std::path::Component;
 
+/// A validated native picker mode. A suffix can only select a span of
+/// text. It can never supply the name of a file or change the chosen path.
+#[derive(Clone, Copy)]
+pub struct ReferenceSelection {
+    directory: bool,
+    range: Option<lines::Lines>,
+}
+
+impl From<bool> for ReferenceSelection {
+    fn from(directory: bool) -> Self {
+        Self {
+            directory,
+            range: None,
+        }
+    }
+}
+
+impl ReferenceSelection {
+    /// Validate the optional canonical line label before opening the picker.
+    pub fn new(directory: bool, suffix: Option<&str>) -> Result<Self, &'static str> {
+        let Some(label) = suffix else {
+            return Ok(directory.into());
+        };
+        if directory {
+            return Err("Choose a text file for a line selection.");
+        }
+        if label.len() > 16 {
+            return Err(lines::RANGE);
+        }
+        let range = lines::closed(label.strip_prefix('#').ok_or(lines::RANGE)?)?;
+        if range.label() != label {
+            return Err(lines::RANGE);
+        }
+        Ok(Self {
+            directory,
+            range: Some(range),
+        })
+    }
+
+    /// Limit native error details to fixed, actionable selection bounds.
+    pub fn line_error(self, error: &str) -> Option<&'static str> {
+        self.range?;
+        [lines::LARGE, lines::OUTSIDE]
+            .into_iter()
+            .find(|&message| error == message)
+    }
+}
+
 /// Host-only state. Never send this directory or its identity to a WebView.
 pub struct ReferenceRoot {
     request: ReferenceRequest,
@@ -45,7 +93,12 @@ impl ReferenceRoot {
 
     /// Accept just one native picker result. Restrict it to the directory
     /// shown when the picker opened, including when the user navigates up.
-    pub fn read_chosen(self, chosen: &Path, directory: bool) -> Result<LocalContext, &'static str> {
+    pub fn read_chosen(
+        self,
+        chosen: &Path,
+        mode: impl Into<ReferenceSelection>,
+    ) -> Result<LocalContext, &'static str> {
+        let ReferenceSelection { directory, range } = mode.into();
         if !chosen.is_absolute()
             || chosen
                 .components()
@@ -72,6 +125,11 @@ impl ReferenceRoot {
             spec.push('/');
         } else if relative.as_os_str().is_empty() {
             return Err(INVALID);
+        }
+        // Parse the line label only after validating every native component.
+        // A literal filename ending in "#2" must never select a sibling.
+        if let Some(lines) = range {
+            spec.push_str(&lines.label());
         }
         let policy = Policy::new(&self.paths, Some(self.live))?;
         if self.request.inspect(&self.paths, &policy)? != self.selected {

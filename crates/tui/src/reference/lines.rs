@@ -5,8 +5,9 @@ use super::{LocalContext, INVALID, UNSUPPORTED};
 const MAX_LINES: usize = 200;
 pub(crate) const SNIPPET_LIMIT: usize = 16 * 1024;
 
-const LARGE: &str = "Choose up to 200 lines and 16 KiB from a file up to 1 MiB.";
-const RANGE: &str = "Use NAME/file#7 or NAME/file#7-12 with up to 200 lines.";
+pub(super) const LARGE: &str = "Choose up to 200 lines and 16 KiB from a file up to 1 MiB.";
+pub(super) const OUTSIDE: &str = "These lines are outside the file. Check the range.";
+pub(super) const RANGE: &str = "Use NAME/file#7 or NAME/file#7-12 with up to 200 lines.";
 
 pub(crate) fn unsafe_character(c: char) -> bool {
     c.is_control()
@@ -85,7 +86,7 @@ impl Lines {
             last = number;
         }
         if last == 0 || self.through.is_some_and(|end| last != end) {
-            return Err("These lines are outside the file. Check the range.");
+            return Err(OUTSIDE);
         }
 
         Ok(Passage {
@@ -113,6 +114,10 @@ pub(super) fn split(spec: &str) -> Result<(&str, Option<Lines>), &'static str> {
     if path.ends_with('/') || !path.contains('/') {
         return Err(INVALID);
     }
+    Ok((path, Some(closed(suffix)?)))
+}
+
+pub(super) fn closed(suffix: &str) -> Result<Lines, &'static str> {
     if suffix.split('-').any(|part| part.starts_with('0')) {
         return Err(RANGE);
     }
@@ -123,7 +128,7 @@ pub(super) fn split(spec: &str) -> Result<(&str, Option<Lines>), &'static str> {
                 .is_some_and(|end| end <= super::MAX_CONTEXT_BYTES)
         })
         .ok_or(RANGE)?;
-    Ok((path, Some(lines)))
+    Ok(lines)
 }
 
 impl Lines {

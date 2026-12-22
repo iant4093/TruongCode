@@ -1117,6 +1117,142 @@ it('opens named references only in the main desktop composer and stages a review
   expect(uploaded).toBe(true);
 });
 
+const lineInput = () => referenceDialog()!.querySelector<HTMLInputElement>('.reference-lines input')!;
+const setLines = (value: string) => act(async () => {
+  const field = lineInput();
+  field.focus();
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+});
+
+it('stages just the numbered lines for review and sends only on an explicit later action', async () => {
+  const original = bridge.invoke;
+  const picked: unknown[] = [];
+  const data = '7: /goal review this as text\n8: \tα β\n';
+  const file = { ...textFile(data), name: 'notes.md#7-8' };
+  let uploaded: unknown;
+  bridge.invoke = async (name, args) => {
+    if (name === 'list_local_references') return referenceList;
+    if (name === 'pick_local_reference') { picked.push(args); return file; }
+    if (name === 'send_prompt') uploaded = (args as { attachments: unknown }).attachments;
+    return original(name, args);
+  };
+  await mount();
+  await type('Keep my draft');
+  await openReference();
+  await referenceKey('Tab');
+  await referenceKey('Tab');
+  expect(document.activeElement).toBe(lineInput());
+  await setLines('7-8');
+  expect(referenceAction(true).disabled).toBe(true);
+  await referenceKey('ArrowDown');
+  expect(referenceDialog()?.querySelector('[aria-selected="true"]')?.textContent).toContain('local');
+  await referenceKey('Enter', { isComposing: true });
+  await referenceKey('Enter', { repeat: true });
+  expect(document.activeElement).toBe(lineInput());
+  await referenceKey('Enter');
+  expect(document.activeElement).toBe(referenceAction());
+  expect(picked).toEqual([]);
+  await act(async () => referenceAction().click());
+  expect(picked).toEqual([{
+    workspacePath: displayed.workspace_path, sessionId: SESSION_ID, name: 'local',
+    expectedScope: 'project', lineRange: '#7-8', directory: false,
+  }]);
+  expect(referenceDialog()).toBeNull();
+  expect(document.activeElement).toBe(input());
+  expect(input().value).toBe('Keep my draft');
+  expect(count()).toBe(1);
+  expect(sent).toHaveLength(0);
+  await click('.composer-context-button');
+  expect(container.querySelector('.composer-context-preview pre')?.textContent).toBe(data);
+  expect(container.querySelector('.composer-context-preview')?.textContent).toContain('notes.md#7-8');
+  expect(JSON.stringify(localStorage)).not.toMatch(/goal review|notes\.md/);
+  await click('[aria-label="Close preview"]');
+  await enter();
+  expect(uploaded).toEqual([{ name: file.name, data, media_type: 'text/plain' }]);
+});
+
+it('blocks invalid lines, multiline paste and folders without opening a picker or reverting to whole-file mode', async () => {
+  const original = bridge.invoke;
+  const picked: unknown[] = [];
+  bridge.invoke = async (name, args) => {
+    if (name === 'list_local_references') return referenceList;
+    if (name === 'pick_local_reference') { picked.push(args); return null; }
+    return original(name, args);
+  };
+  await mount();
+  await openReference();
+  for (const value of ['7-', '#1-201', '03', 'notes.md#7', '4-2', '0', ' ']) {
+    await setLines(value);
+    expect(lineInput().getAttribute('aria-invalid')).toBe('true');
+    expect(referenceAction().disabled).toBe(true);
+    expect(referenceAction(true).disabled).toBe(true);
+    await referenceKey('Enter');
+    expect(document.activeElement).toBe(lineInput());
+  }
+  await setLines('');
+  expect(referenceAction(true).disabled).toBe(false);
+  await act(async () => {
+    const event = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', { value: { getData: () => '7\n8' } });
+    lineInput().dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  });
+  expect(referenceAction().disabled).toBe(true);
+  await setLines('#7');
+  await click('.reference-picker .palette-search button');
+  expect(lineInput().value).toBe('');
+  await referenceQuery('PrivateGuide');
+  await setLines('#7-7');
+  expect(referenceAction(true).disabled).toBe(true);
+  expect(picked).toEqual([]);
+  await act(async () => referenceAction().click());
+  expect(picked).toEqual([{
+    workspacePath: displayed.workspace_path, sessionId: SESSION_ID, name: 'PrivateGuide',
+    expectedScope: null, lineRange: '#7', directory: false,
+  }]);
+  expect(referenceDialog()).toBeNull();
+  expect(count()).toBe(0);
+  expect(sent).toHaveLength(0);
+  expect(JSON.stringify(localStorage)).not.toContain('PrivateGuide');
+});
+
+it('rejects whole-file fallback and stale range labels, preserving the selection for a corrected retry', async () => {
+  const original = bridge.invoke;
+  let attempt = 0;
+  bridge.invoke = async (name, args) => {
+    if (name === 'list_local_references') return referenceList;
+    if (name === 'pick_local_reference') {
+      attempt++;
+      if (attempt === 1) return textFile('Unrequested whole data');
+      if (attempt === 2) throw 'These lines are outside the file. Check the range.';
+      if (attempt === 3) return { ...textFile('7: Mismatched\n'), name: 'notes.md#8' };
+      return { ...textFile('4: Requested\n'), name: 'notes.md#4' };
+    }
+    return original(name, args);
+  };
+  await mount();
+  await type('Keep this draft');
+  await openReference();
+  await setLines('7');
+  for (let n = 1; n <= 3; n++) {
+    await act(async () => referenceAction().click());
+    expect(referenceDialog()?.open).toBe(true);
+    expect(document.activeElement).toBe(lineInput());
+    expect(lineInput().value).toBe('7');
+    const alert = referenceDialog()?.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain(n === 2 ? 'outside the file' : 'verify the selected lines');
+    expect(referenceDialog()?.textContent).not.toMatch(/Unrequested|Mismatched/);
+    expect(count()).toBe(0);
+  }
+  await setLines('4');
+  await act(async () => referenceAction().click());
+  expect(count()).toBe(1);
+  expect(input().value).toBe('Keep this draft');
+  expect(sent).toHaveLength(0);
+  expect(JSON.stringify(localStorage)).not.toMatch(/Unrequested|Mismatched|Requested/);
+});
+
 it('requires explicit exact names for hidden references and never forwards paths or UI errors', async () => {
   const original = bridge.invoke;
   const picked: unknown[] = [];
@@ -1409,7 +1545,7 @@ it.each(['cancel', 'changed', 'bad list', 'same ticket', 'missing entry', 'error
   },
 );
 
-it.each(['list', 'pick', 'manage', 'save'])('revokes a pending reference %s on a duplicate tab round trip', async (phase) => {
+it.each(['list', 'pick', 'lines', 'manage', 'save'])('revokes a pending reference %s on a duplicate tab round trip', async (phase) => {
   savePreferences({
     ...DEFAULT_PREFERENCES, interfaceLayout: 'top',
     openTabs: [{ id: 'original', sessionId: SESSION_ID }, { id: 'duplicate', sessionId: SESSION_ID }],
@@ -1421,7 +1557,10 @@ it.each(['list', 'pick', 'manage', 'save'])('revokes a pending reference %s on a
   const wait = (value: unknown) => new Promise((resolve) => { release = () => resolve(value); });
   bridge.invoke = async (name, args) => {
     if (name === 'list_local_references') return phase === 'list' ? wait(referenceList) : referenceList;
-    if (name === 'pick_local_reference') { picks++; return wait(textFile('Stale data')); }
+    if (name === 'pick_local_reference') {
+      picks++;
+      return wait(phase === 'lines' ? { ...textFile('3: Stale data\n'), name: 'notes.md#3' } : textFile('Stale data'));
+    }
     if (name === 'get_reference_management') return phase === 'manage' ? wait(managementList(1)) : managementList(1);
     if (name === 'add_global_reference') return wait(managementList(2, true));
     return original(name, args);
@@ -1444,7 +1583,8 @@ it.each(['list', 'pick', 'manage', 'save'])('revokes a pending reference %s on a
     expect(referenceDialog()?.open).toBe(true);
     expect(referenceDialog()?.querySelectorAll('.reference-head button:disabled')).toHaveLength(2);
   }
-  if (phase === 'pick') {
+  if (phase === 'lines') await setLines('3');
+  if (phase === 'pick' || phase === 'lines') {
     await act(async () => { referenceAction().click(); referenceAction().click(); });
   }
   // The modal blocks new pointer and keyboard commands. A tab change
@@ -1463,7 +1603,7 @@ it.each(['list', 'pick', 'manage', 'save'])('revokes a pending reference %s on a
     expect(document.querySelector('[role=tab][data-tab-id="' + tab + '"]')?.getAttribute('aria-selected')).toBe('true');
   }
   await act(async () => release());
-  expect(picks).toBe(phase === 'pick' ? 1 : 0);
+  expect(picks).toBe(phase === 'pick' || phase === 'lines' ? 1 : 0);
   expect(referenceDialog()).toBeNull();
   expect(input().value).toBe('Keep this draft');
   expect(send().disabled).toBe(false);

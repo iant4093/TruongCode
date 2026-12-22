@@ -384,10 +384,11 @@ export function removeGlobalReference(
 
 export function pickLocalReference(
   workspacePath: string, sessionId: string | null, name: string,
-  expectedScope: LocalReference['scope'] | null, directory: boolean,
+  expectedScope: LocalReference['scope'] | null, directory: boolean, lineRange?: string,
 ): Promise<ReadLocalContext | null> {
   return invoke<ReadLocalContext | null>('pick_local_reference', {
     workspacePath, sessionId, name, expectedScope, directory,
+    ...(lineRange === undefined ? {} : { lineRange }),
   });
 }
 
