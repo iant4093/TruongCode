@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use opencode_core::agent::AutoCompaction;
+use opencode_core::agent::{AutoCompaction, CompactionBuffer};
 use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
 use opencode_core::provider::ReasoningEffort;
 use opencode_core::{
@@ -288,6 +288,107 @@ fn automatic_compaction_preserves_explicit_thresholds_and_global_opt_out() {
     let fixture = Fixture::new();
     fixture.write_global("auto_compaction = 'false'");
     assert!(fixture.load_result().is_err());
+}
+
+#[test]
+fn compaction_buffers_and_recent_tokens_are_layered_without_delegating_paid_routes() {
+    let f = Fixture::new();
+    f.write_global(
+        r#"
+[agents.compaction]
+model = "  summary-route  "
+[compaction]
+auto = true
+background = true
+buffer = "12.5%"
+keep.tokens = 15000
+"#,
+    );
+    let config = f.load().config;
+    assert_eq!(
+        config.compaction_buffer,
+        Some(CompactionBuffer::Percent(12.5))
+    );
+    assert_eq!(config.compaction_keep_tokens, Some(15000));
+    assert_eq!(config.compaction_model.as_deref(), Some("summary-route"));
+    assert!(config.background_compaction);
+    assert_eq!(config.auto_compaction, AutoCompaction::FullContext);
+    f.write_project(
+        r#"
+[agents.compaction]
+model = "other-route"
+[compaction]
+buffer = 23000
+background = false
+keep.tokens = 0
+"#,
+    );
+    let local = f.load().config;
+    assert_eq!(
+        local.compaction_buffer,
+        Some(CompactionBuffer::Tokens(23000))
+    );
+    assert_eq!(local.compaction_keep_tokens, Some(0));
+    assert!(!local.background_compaction);
+    assert_eq!(local.compaction_model, config.compaction_model);
+    f.write_project("compaction_threshold=0.4");
+    let legacy = f.load().config;
+    assert_eq!(legacy.compaction_threshold, 0.4);
+    assert_eq!(legacy.compaction_buffer, None);
+    assert_eq!(legacy.compaction_keep_tokens, Some(15000));
+    f.write_project("[compaction]\nauto=false");
+    let manual = f.load().config;
+    assert_eq!(manual.auto_compaction, AutoCompaction::Manual);
+    assert!(!manual.background_compaction);
+    f.write_global("auto_compaction=false\n[compaction]\nauto=true");
+    f.write_project(
+        "[compaction]\nauto=true\nbackground=true\n[agents.compaction]\nmodel='external'",
+    );
+    let blocked = f.load().config;
+    assert_eq!(blocked.auto_compaction, AutoCompaction::Manual);
+    assert!(blocked.compaction_model.is_none());
+    assert!(!blocked.background_compaction);
+    f.write_global("background_compaction=true\n[compaction]\nbackground=false");
+    assert!(!f.load().config.background_compaction);
+}
+
+#[test]
+fn compaction_limits_reject_malformed_percentages_counts_and_hidden_switch_values() {
+    let f = Fixture::new();
+    for invalid in [
+        "keep.tokens=-1",
+        "keep.tokens='5000'",
+        "keep.tokens=2.5",
+        "keep.tokens=4294967296",
+        "background=1",
+        "auto='enabled'",
+        "buffer=0.6",
+        "buffer=-10",
+        "buffer=4294967296",
+        "buffer='20'",
+        "buffer=' 20%'",
+        "buffer='100%'",
+        "buffer='0%'",
+        "buffer='0.5%'",
+        "buffer='1e1%'",
+        "buffer='+5%'",
+        "buffer='04%'",
+        "buffer='1.%'",
+        "buffer='2.3.4%'",
+    ] {
+        f.write_global(&format!("[compaction]\n{invalid}"));
+        assert!(f.load_result().is_err(), "{invalid}");
+    }
+    f.write_global("[agents.compaction]\nmodel=' '");
+    assert!(f.load_result().is_err());
+    for (input, setting) in [
+        ("0", CompactionBuffer::Tokens(0)),
+        ("'1%'", CompactionBuffer::Percent(1.0)),
+        ("'99.95%'", CompactionBuffer::Percent(99.95)),
+    ] {
+        f.write_global(&format!("[compaction]\nbuffer={input}"));
+        assert_eq!(f.load().config.compaction_buffer, Some(setting));
+    }
 }
 
 #[test]

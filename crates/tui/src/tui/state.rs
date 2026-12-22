@@ -1515,6 +1515,7 @@ pub struct AppState {
     pub(super) selection: super::clipboard::selection::Selection,
     /// Per-entry overrides belong to this replay only, never to settings.
     pub(super) folded_summaries: HashMap<usize, bool>,
+    pub(super) expanded_prompt: Option<(Option<Uuid>, u64, usize)>,
     /// Slash-command palette (built-ins + loaded custom commands).
     pub commands: Vec<SlashCommand>,
     /// T98: loaded agents for `/agent` and per-command validation (Build
@@ -1715,6 +1716,7 @@ impl AppState {
             tab_pointer: Default::default(),
             selection: Default::default(),
             folded_summaries: HashMap::new(),
+            expanded_prompt: None,
             commands: tui_builtin_commands(),
             agents: Vec::new(),
             active_agent: None,
@@ -1982,6 +1984,7 @@ impl AppState {
         self.media_history = Default::default();
         self.session_images = None;
         self.folded_summaries.clear();
+        self.expanded_prompt = None;
         self.tokens = TokenTotals::default();
         self.usage.reset();
         self.retrying = None;

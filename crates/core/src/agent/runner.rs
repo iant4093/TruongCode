@@ -794,6 +794,7 @@ pub struct AgentRunner {
     pub(crate) title_attempted: Arc<AtomicBool>,
     one_shot_titles: bool,
     background_compaction: bool,
+    pub(super) compaction: super::CompactionOptions,
     /// T55: mid-turn steering channel shared by clones of this runner.
     pub(crate) steer: Arc<SteerChannel>,
     pub(super) active_children: super::threads::ActiveChildren,
@@ -854,7 +855,15 @@ impl AgentRunner {
     /// parent tools. Both exclude [`Self::reserved_worker_tool`] capabilities.
     /// Delegation is limited to one generation by default.
     pub fn new(config: AgentRunnerConfig) -> Self {
-        Self::build(config, None, None, None)
+        Self::new_with_compaction(config, super::CompactionOptions::default())
+    }
+
+    /// Build a standalone runner with host-selected summary settings.
+    pub fn new_with_compaction(
+        config: AgentRunnerConfig,
+        options: super::CompactionOptions,
+    ) -> Self {
+        Self::build(config, None, None, None, options)
     }
 
     /// Construct a runner with parent-local named child sessions that can
@@ -863,7 +872,13 @@ impl AgentRunner {
         config: AgentRunnerConfig,
         resolver: Arc<dyn super::ChildThreadResolver>,
     ) -> Self {
-        Self::build(config, Some(resolver), None, None)
+        Self::build(
+            config,
+            Some(resolver),
+            None,
+            None,
+            super::CompactionOptions::default(),
+        )
     }
 
     /// Build with host-scoped named threads and explicit child model selection.
@@ -873,7 +888,31 @@ impl AgentRunner {
         models: Arc<dyn super::ChildModelResolver>,
         new_tracker: fn() -> Arc<dyn FileTracker>,
     ) -> Self {
-        Self::build(config, Some(resolver), Some(models), Some(new_tracker))
+        Self::new_with_children_and_compaction(
+            config,
+            resolver,
+            models,
+            new_tracker,
+            super::CompactionOptions::default(),
+        )
+    }
+
+    /// Set summary preferences before constructing the tool registry so
+    /// children use the same policy with their own model windows.
+    pub fn new_with_children_and_compaction(
+        config: AgentRunnerConfig,
+        resolver: Arc<dyn super::ChildThreadResolver>,
+        models: Arc<dyn super::ChildModelResolver>,
+        new_tracker: fn() -> Arc<dyn FileTracker>,
+        compaction: super::CompactionOptions,
+    ) -> Self {
+        Self::build(
+            config,
+            Some(resolver),
+            Some(models),
+            Some(new_tracker),
+            compaction,
+        )
     }
 
     /// Return whether this foreground tool must be removed before preparing
@@ -1008,6 +1047,7 @@ impl AgentRunner {
         resolver: Option<Arc<dyn super::ChildThreadResolver>>,
         models: Option<Arc<dyn super::ChildModelResolver>>,
         new_tracker: Option<fn() -> Arc<dyn FileTracker>>,
+        compaction: super::CompactionOptions,
     ) -> Self {
         let directory = super::cwd::DirectorySource::default();
         let tasks = super::task_list::TaskPolicy::default();
@@ -1160,6 +1200,7 @@ impl AgentRunner {
                     explore,
                     general,
                     custom,
+                    compaction: compaction.clone(),
                     compaction_threshold: config.compaction_threshold,
                     auto_compaction: config.auto_compaction,
                     title_timeout: config.title_timeout,
@@ -1193,6 +1234,7 @@ impl AgentRunner {
             title_attempted: Arc::new(AtomicBool::new(false)),
             one_shot_titles: false,
             background_compaction: false,
+            compaction,
             steer: Arc::new(SteerChannel::new()),
             active_children,
             delegation,

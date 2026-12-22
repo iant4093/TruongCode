@@ -69,19 +69,20 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 41 }
+        Overlay::Transcript { selected: 42 }
     ));
-    assert_eq!(Setting::ALL[41], Setting::Colors);
+    assert_eq!(Setting::ALL[42], Setting::Colors);
     press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 40 }
+        Overlay::Transcript { selected: 41 }
     ));
-    assert_eq!(Setting::ALL[40], Setting::TurnSummary);
+    assert_eq!(Setting::ALL[41], Setting::TurnSummary);
     for (index, expected) in [
-        (39, Setting::MiniFooter),
-        (38, Setting::MiniReplies),
-        (37, Setting::MiniReplay),
+        (40, Setting::MiniFooter),
+        (39, Setting::MiniReplies),
+        (38, Setting::MiniReplay),
+        (37, Setting::FoldPrompts),
         (36, Setting::NewChatLocation),
         (35, Setting::OutputRate),
         (34, Setting::CopySelection),
@@ -143,9 +144,10 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
             Setting::NewChatLocation,
             "New chat location",
         ),
-        (KeyCode::Down, 37, Setting::MiniReplay, "Mini replay"),
-        (KeyCode::Down, 38, Setting::MiniReplies, "Mini replies"),
-        (KeyCode::Down, 39, Setting::MiniFooter, "Mini footer"),
+        (KeyCode::Down, 37, Setting::FoldPrompts, "Fold prompts"),
+        (KeyCode::Down, 38, Setting::MiniReplay, "Mini replay"),
+        (KeyCode::Down, 39, Setting::MiniReplies, "Mini replies"),
+        (KeyCode::Down, 40, Setting::MiniFooter, "Mini footer"),
     ] {
         press(&mut host, key).await;
         let Overlay::Transcript { selected } = host.state.overlay else {
@@ -159,14 +161,14 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::Down).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 40 }
+        Overlay::Transcript { selected: 41 }
     ));
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 41 }
+        Overlay::Transcript { selected: 42 }
     ));
-    assert_eq!(Setting::ALL[41], Setting::Colors);
+    assert_eq!(Setting::ALL[42], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -241,6 +243,7 @@ async fn palette_finds_display_toggles_without_editing_or_sending_drafts() {
         Setting::CopySelection,
         Setting::OutputRate,
         Setting::NewChatLocation,
+        Setting::FoldPrompts,
         Setting::MiniReplay,
         Setting::MiniReplies,
         Setting::SessionImages,
@@ -606,6 +609,7 @@ async fn mini_startup_preferences_only_apply_to_future_launches() {
     let initial = host.state.composer.clone();
     for (query, label) in [
         ("mini replay", "Mini replay"),
+        ("fold prompts", "Fold prompts"),
         ("mini replies", "Mini replies"),
     ] {
         settings_ctrl(&mut host, 'p').await;

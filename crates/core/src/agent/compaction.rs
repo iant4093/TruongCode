@@ -5,9 +5,9 @@
 //! of the working window, the runner summarizes the provider-visible
 //! conversation **before the next provider request** (and before finishing a
 //! turn whose final step crossed the threshold, so the next turn starts from
-//! the compacted view). The summarizer is the configured cheap/explore model
-//! when a [`super::SubagentConfig`] is present, otherwise the session's own
-//! provider and model.
+//! the compacted view). A host may choose a dedicated summarizer. The
+//! automatic route uses the configured Explore model when available,
+//! otherwise the session's own provider and model.
 //!
 //! A compaction persists one new [`Message`] with role [`Role::User`] whose
 //! only part is [`MessagePart::Compaction`]:
@@ -33,7 +33,10 @@
 //! after the last compaction. Include cached tokens only once. The working
 //! window never replaces the model's actual input or generation limits.
 
+mod budget;
 mod early;
+mod retention;
+pub use budget::CompactionBuffer;
 
 use std::sync::Arc;
 
@@ -66,6 +69,35 @@ pub enum AutoCompaction {
     FullContext,
     /// Only summarize on explicit request, including after a context error.
     Manual,
+}
+
+/// Select only the summarizer, independently of workers and automatic titles.
+#[derive(Clone, Default)]
+pub enum CompactionRoute {
+    /// Follow the Explore route, using this runner's model without Explore.
+    #[default]
+    Automatic,
+    /// Stay with this runner, including when a custom preference is unavailable.
+    Session,
+    /// A host-resolved, trusted route for summaries only.
+    Custom {
+        /// The authenticated provider instance.
+        provider: Arc<dyn Provider>,
+        /// Catalog entry belonging to this provider.
+        model: Arc<ModelSpec>,
+    },
+}
+
+/// Optional per-host summary preferences. Omitting both limits preserves
+/// the existing fraction and exchange retention rules.
+#[derive(Clone, Default)]
+pub struct CompactionOptions {
+    /// Preferred summarizer for all compaction triggers.
+    pub route: CompactionRoute,
+    /// Explicit free space for a new step.
+    pub buffer: Option<CompactionBuffer>,
+    /// Approximate recent tokens to retain, in whole user exchanges.
+    pub keep_tokens: Option<u32>,
 }
 
 /// Effective automatic compaction limits, in tokens. Neither field changes
@@ -184,7 +216,17 @@ pub(super) fn is_context_overflow(error: &ProviderError) -> bool {
 /// Split only at a user boundary. In particular a tool call and its results
 /// can never land on opposite sides. A prior summary alone is not a useful
 /// prefix to summarize again.
-fn summary_prefix(view: &[Message], trigger: CompactionTrigger, window: u32) -> &[Message] {
+fn summary_prefix(
+    view: &[Message],
+    trigger: CompactionTrigger,
+    window: u32,
+    keep: Option<u32>,
+) -> &[Message] {
+    // After an actual input rejection always protect the pending user turn,
+    // but use the maximum viable prefix so the single retry can make progress.
+    if let Some(keep) = keep.filter(|_| trigger != CompactionTrigger::Overflow) {
+        return retention::prefix(view, if window == 0 { keep } else { keep.min(window) });
+    }
     if trigger == CompactionTrigger::Explicit {
         return view;
     }
@@ -293,6 +335,13 @@ impl AgentRunner {
     pub fn compaction_budget(&self) -> Option<CompactionBudget> {
         let config = self.config();
         let model = &config.model;
+        if let Some(buffer) = self.compaction.buffer {
+            return if config.auto_compaction == AutoCompaction::Manual {
+                None
+            } else {
+                buffer.budget(model.context_window)
+            };
+        }
         let window = match config.auto_compaction {
             AutoCompaction::Manual => return None,
             AutoCompaction::Metered
@@ -309,8 +358,8 @@ impl AgentRunner {
     /// Explicitly compact the session history now (`/compact`).
     ///
     /// Loads the persisted history, summarizes the provider-visible
-    /// conversation (using the configured cheap/explore model when present,
-    /// otherwise the session model), persists a new `Role::User` message that
+    /// conversation using the resolved summary route, persists a new
+    /// `Role::User` message that
     /// carries the [`MessagePart::Compaction`] summary, keeps all old message
     /// rows and emits [`AgentEvent::ContextCompacted`] (plus a fresh
     /// `TodoListUpdated` when a todo list is active). The session's live
@@ -361,11 +410,18 @@ impl AgentRunner {
     /// open. Only prepare an older prefix that ends before the newest user
     /// request. Optional earlier preparation is handled separately.
     pub(super) fn prepare_compaction(&self, history: &[Message]) -> Option<PreparedSummary> {
+        // A token-based split can move when the in-flight tools finish. Do not
+        // spend twice on an automatic summary just to overlap a tool call.
+        // Speculative work still has a separate explicit background opt-in.
+        if self.compaction.keep_tokens.is_some() {
+            return None;
+        }
         let view = provider_visible_messages(history);
         let prefix = summary_prefix(
             &view,
             CompactionTrigger::Automatic,
             self.compaction_budget()?.window,
+            self.compaction.keep_tokens,
         );
         if prefix.len() == view.len() {
             return None;
@@ -376,9 +432,13 @@ impl AgentRunner {
 
     async fn summarize_prefix(&self, prefix: &[Message]) -> SummarizerStop {
         let config = self.config();
-        let (provider, model) = match &config.subagent {
-            Some(subagent) => (&subagent.provider, &subagent.model),
-            None => (&config.provider, &config.model),
+        let (provider, model) = match &self.compaction.route {
+            CompactionRoute::Custom { provider, model } => (provider, model.as_ref()),
+            CompactionRoute::Session => (&config.provider, &config.model),
+            CompactionRoute::Automatic => match &config.subagent {
+                Some(subagent) => (&subagent.provider, &subagent.model),
+                None => (&config.provider, &config.model),
+            },
         };
         summarize(
             provider,
@@ -404,7 +464,15 @@ impl AgentRunner {
         trigger: CompactionTrigger,
         prepared: Option<PreparedSummary>,
     ) -> CompactionAttempt {
-        if !has_uncompacted_messages(history) {
+        if !has_uncompacted_messages(history)
+            || (trigger == CompactionTrigger::Explicit
+                && self.compaction.keep_tokens.is_some()
+                && history.last().is_some_and(|row| {
+                    matches!(row.parts.as_slice(), [MessagePart::Compaction { .. }])
+                }))
+        {
+            // Repeated /compact must not erode an explicitly retained tail
+            // or bill another summary until the conversation advances.
             return CompactionAttempt::NothingToCompact;
         }
         let config = self.config();
@@ -417,13 +485,15 @@ impl AgentRunner {
             },
             _ => config.model.context_window,
         };
-        let prefix = summary_prefix(&view, trigger, window);
+        let prefix = summary_prefix(&view, trigger, window, self.compaction.keep_tokens);
         let Some(cutoff) = prefix.last().map(|message| message.id) else {
             return CompactionAttempt::NothingToCompact;
         };
         let prepared = match prepared {
             Some(draft) if trigger == CompactionTrigger::Automatic => {
-                draft.resolve(&view, cutoff).await
+                draft
+                    .resolve(&view, cutoff, self.compaction.keep_tokens.is_some())
+                    .await
             }
             _ => None,
         };

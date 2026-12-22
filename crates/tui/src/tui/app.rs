@@ -4004,6 +4004,7 @@ mod tests {
     mod fast_mode;
     mod favorites;
     mod file_search;
+    mod folded_prompts;
     mod fork_picker;
     mod git_diff;
     mod goal;

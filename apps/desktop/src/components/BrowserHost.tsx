@@ -37,6 +37,7 @@ function useBrowserSession(open: boolean, quoteScope?: string) {
     }
   }, [open, quoteScope]);
   const selectionTicket = useRef(0);
+  const [documentSequence, setDocumentSequence] = useState(0);
   const editingRef = useRef(false);
   // A focused field follows navigation until actual input. Null owns a
   // draft started before a tab existed, undefined means no draft at all.
@@ -74,6 +75,11 @@ function useBrowserSession(open: boolean, quoteScope?: string) {
     const changed = next.active_tab_id !== current.active_tab_id || next.navigation !== current.navigation ||
       next.page_open !== current.page_open || next.url !== current.url;
     if (changed || next.loading !== current.loading) selectionTicket.current += 1;
+    // Opening site details changes the measured viewport. Keep it open on
+    // layout-only snapshots, but close on a switch away and back, even when
+    // React batches both native events into a single render.
+    if (changed || next.loading !== current.loading || next.error !== current.error ||
+        current.sequence === undefined) setDocumentSequence(next.sequence ?? 0);
     // Mark the draft at event time. React may batch A → B → A into one
     // render, even when both tabs show the same URL.
     if (changed && addressOwner.current !== undefined) setAddressReview('changed');
@@ -160,7 +166,7 @@ function useBrowserSession(open: boolean, quoteScope?: string) {
   }, [downloadsNotice]);
 
   return {
-    frames, browser, browserRef, commit, changedTabs, tabsLoaded, draft, setDraft, error, setError, selectionTicket, editingRef,
+    frames, browser, browserRef, commit, documentSequence, changedTabs, tabsLoaded, draft, setDraft, error, setError, selectionTicket, editingRef,
     addressOwner, addressReview, setAddressReview,
     downloadList, downloadListRef, commitDownloads, downloadsOpenRef, downloadsSeqRef, downloadsNotice, setDownloadsNotice,
     downloadsNoticeError, setDownloadsNoticeError,

@@ -163,6 +163,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X A / N / H", "Review, cycle or clear a connected editor selection"),
     ("Ctrl+X G", "Jump to a selected file or reviewed range in this draft"),
     ("Ctrl+X V", "Show or fold long pastes in this draft"),
+    ("Ctrl+X J", "Open or fold one long sent prompt · /settings fold prompts"),
     #[cfg(unix)]
     ("Ctrl+Z", "Suspend · return with fg"),
     ("F5 or /skills", "Search and insert a skill at the cursor"),
@@ -1006,6 +1007,12 @@ impl AppState {
                 }
                 return Vec::new();
             }
+            KeyCode::Char('j' | 'J') => {
+                if self.overlay.is_none() {
+                    self.toggle_prompt_fold();
+                }
+                return Vec::new();
+            }
             KeyCode::Char('v' | 'V') => {
                 if self.overlay.is_none() {
                     self.toggle_pastes();
@@ -1689,6 +1696,7 @@ impl AppState {
                     KeyCode::Char('r' | 'R') if key.kind == KeyEventKind::Press => {
                         self.view = Default::default();
                         self.folded_summaries.clear();
+                        self.clear_prompt_folds();
                         self.reanchor_view();
                     }
                     _ => {}

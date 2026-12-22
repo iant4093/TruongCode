@@ -1090,6 +1090,14 @@ fn transcript_layout(
         starts.push(out.len());
         index += 1;
         match entry {
+            TranscriptEntry::User { text } if state.prompt_folded(entry_index) => {
+                let prefix = if compact { "› " } else { "▌ you · " };
+                let hint = format!(
+                    "{prefix}{}",
+                    super::display::folded_prompt_label(text.len())
+                );
+                out.extend(render_text_block(&hint, width, theme.muted_style(), &[]));
+            }
             TranscriptEntry::User { text } if compact => {
                 out.extend(render_text_block(
                     text,
@@ -1124,7 +1132,11 @@ fn transcript_layout(
                         Style::new().fg(theme.user).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        "you",
+                        if state.long_prompt(entry_index) {
+                            "you · Ctrl+X J to fold"
+                        } else {
+                            "you"
+                        },
                         Style::new().fg(theme.user).add_modifier(Modifier::BOLD),
                     ),
                 ]));

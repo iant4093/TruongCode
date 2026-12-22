@@ -2,9 +2,10 @@
 //! Live terminal tabs share one workspace, MCP, LSP and snapshot manager, but
 //! the selected provider, defaults and prompts must follow each individual chat.
 use super::{
-    build_provider, render_instructions_section, resolve_agent_model_wiring, resolve_explore_model,
-    resolve_general_model, resolve_title_model, AgentMode, LoadedConfig, ModelSpec, Provider,
-    ReasoningEffort, ResolvedCustomAgent, Runtime, RuntimeError,
+    build_provider, render_instructions_section, resolve_agent_model_wiring,
+    resolve_auxiliary_model, resolve_explore_model, resolve_general_model, AgentMode,
+    CompactionRoute, LoadedConfig, ModelSpec, Provider, ReasoningEffort, ResolvedCustomAgent,
+    Runtime, RuntimeError,
 };
 use std::{path::Path, sync::Arc};
 
@@ -18,6 +19,7 @@ pub(super) struct ChatModels {
     pub(super) general_model: ModelSpec,
     pub(super) custom_agents: Vec<ResolvedCustomAgent>,
     pub(super) title_generation: Option<(Arc<dyn Provider>, ModelSpec)>,
+    pub(super) compaction_route: CompactionRoute,
 }
 
 impl ChatModels {
@@ -151,7 +153,7 @@ impl ChatModels {
         // A stale preference (unknown model/provider or missing key) must never
         // block startup: log a warning and fall back to Automatic titling.
         let title_generation = match loaded.config.title_model.as_deref() {
-            Some(model_id) => match resolve_title_model(
+            Some(model_id) => match resolve_auxiliary_model(
                 loaded,
                 workspace_root,
                 model_id,
@@ -173,6 +175,33 @@ impl ChatModels {
             None => None,
         };
 
+        // Only a trusted global preference can opt in to another provider.
+        // An unavailable custom route must not leak history to Explore, which
+        // can have its own workspace-specific model.
+        let compaction_route = match loaded.config.compaction_model.as_deref() {
+            None => CompactionRoute::Automatic,
+            Some(id) => match resolve_auxiliary_model(
+                loaded,
+                workspace_root,
+                id,
+                &provider_spec,
+                &provider,
+                &explore_provider_spec,
+                &explore_provider,
+            ) {
+                Ok((provider, model)) if model.retired_replacement.is_none() => {
+                    CompactionRoute::Custom {
+                        provider,
+                        model: Arc::new(model),
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    tracing::warn!("Configured compaction model unavailable, using the chat model for summaries");
+                    CompactionRoute::Session
+                }
+            },
+        };
+
         Ok(Self {
             provider,
             model,
@@ -183,6 +212,7 @@ impl ChatModels {
             general_model,
             custom_agents,
             title_generation,
+            compaction_route,
         })
     }
 }
@@ -229,6 +259,7 @@ impl Runtime {
         self.general_model = models.general_model;
         self.custom_agents = models.custom_agents;
         self.title_generation = models.title_generation;
+        self.compaction_route = models.compaction_route;
         Ok(self)
     }
 }

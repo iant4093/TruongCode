@@ -599,6 +599,87 @@ fn terminal_local_context_inserts_only_into_the_private_draft_after_review_and_p
 }
 
 #[test]
+fn long_sent_prompts_open_on_the_private_screen_and_fold_again_after_resize() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let prefs = mini_preferences(root.path(), 10, true);
+        fs::write(
+            prefs,
+            r#"{"mini_replay_limit":10,"mini_quiet":true,"fold_prompts":true}"#,
+        )
+        .unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &[])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let remote = root.path().join("PRIVATE_PROMPT_PROJECT");
+        fs::create_dir_all(&remote).unwrap();
+        let remote = canonicalize_workspace(&remote).unwrap();
+        let row = db
+            .create_session(
+                &NewSession::new(normalize_path(&remote), "fixture")
+                    .with_title("PRIVATE_PROMPT_TITLE"),
+            )
+            .unwrap();
+        db.append_message(&Message::text(
+            row.id,
+            Role::User,
+            "ZZZZZZZZZZZZZZZZ\n".repeat(60),
+            row.created_at,
+        ))
+        .unwrap();
+        db.append_message(&Message::text(
+            row.id,
+            Role::Assistant,
+            "QQQQQQQQQQQQQQQQ",
+            row.created_at + 1,
+        ))
+        .unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        term.send(b"\x18p");
+        term.wait("Recent projects");
+        term.send(b"\x1b[200~private_prompt_title\x1b[201~");
+        term.wait("private_prompt_title");
+        let start = term.mark;
+        term.send(b"\r");
+        term.wait_for_draft_frame("QQQQQQ");
+        term.resize(17, 64);
+        term.wait_for_draft_frame("Folded prompt");
+        assert!(!String::from_utf8_lossy(&term.bytes[start..term.mark]).contains("ZZZZZZ"));
+        term.send(b"\x18j");
+        term.wait_for_draft_frame("ZZZZZZ");
+        term.resize(28, 106);
+        term.wait_for_draft_frame("ZZZZZZ");
+        term.send(b"\x18j");
+        term.wait_for_draft_frame("QQQQQQ");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "ZZZZZZ",
+            "QQQQQQ",
+            "Folded prompt",
+            "PRIVATE_PROMPT",
+            "private_prompt_title",
+        ] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

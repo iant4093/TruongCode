@@ -297,3 +297,25 @@ async fn configured_credentials_split_across_roles_or_fragments_and_unsafe_contr
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn copy_chat_uses_only_explicitly_open_long_prompts() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.view.fold_prompts = true;
+    let body = "FOLDED_PRIVATE_BODY\n".repeat(10);
+    host.state.transcript = vec![
+        TranscriptEntry::User { text: body },
+        reply(Uuid::new_v4(), "Other message"),
+    ];
+    for show in [false, true, false] {
+        let chat = copy(&mut host, "/copy chat").await.unwrap();
+        assert_eq!(chat.contains("FOLDED_PRIVATE_BODY"), show);
+        assert!(chat.contains("Other message"));
+        assert!(!chat.contains("Ctrl+X J"));
+        workspace_shortcut(&mut host, 'j').await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

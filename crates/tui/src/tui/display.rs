@@ -9,7 +9,12 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+mod prompts;
 pub(super) mod settings;
+
+pub(super) fn folded_prompt_label(bytes: usize) -> String {
+    format!("Folded prompt · Ctrl+X J to show · {bytes} bytes")
+}
 
 const SETTINGS: &str = "tui-view.json";
 const LOCK: &str = ".tui-view.lock";
@@ -124,6 +129,7 @@ pub(super) struct TranscriptDisplay {
     pub copy_on_select: bool,
     pub output_rate: bool,
     pub new_chat_launch: bool,
+    pub fold_prompts: bool,
     separate_exploration: bool,
     summaries: Summaries,
     pub hide_thinking: bool,
@@ -173,6 +179,7 @@ impl Default for TranscriptDisplay {
             copy_on_select: false,
             output_rate: false,
             new_chat_launch: false,
+            fold_prompts: false,
             separate_exploration: false,
             summaries: Summaries::default(),
             hide_thinking: false,
@@ -229,6 +236,7 @@ pub(super) enum Setting {
     CopySelection,
     OutputRate,
     NewChatLocation,
+    FoldPrompts,
     Speed,
     Acceleration,
     Leader,
@@ -258,7 +266,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 43] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -296,6 +304,7 @@ impl Setting {
         Self::CopySelection,
         Self::OutputRate,
         Self::NewChatLocation,
+        Self::FoldPrompts,
         Self::MiniReplay,
         Self::MiniReplies,
         Self::MiniFooter,
@@ -326,6 +335,7 @@ impl Setting {
             Self::CopySelection => "Copy selection",
             Self::OutputRate => "Output rate",
             Self::NewChatLocation => "New chat location",
+            Self::FoldPrompts => "Fold prompts",
             Self::Speed => "Scroll speed",
             Self::Acceleration => "Scroll acceleration",
             Self::Leader => "Ctrl+X timeout",
@@ -379,6 +389,7 @@ impl Setting {
             Self::Tabs => "Auto shows two or more open tabs. Ctrl+X T still works with the strip hidden.",
             Self::Mouse => "Drag within a message and press Ctrl+Y to copy. Turn capture off for terminal selection. PgUp and PgDn still scroll.",
             Self::NewChatLocation => "Ctrl+N, /new and /clear start in the current project or the launch directory. Finish active work before changing projects.",
+            Self::FoldPrompts => "Hide sent prompts over 1 KiB or 8 lines. Ctrl+X J opens one. Hidden text stays out of Find, visible exports and side questions.",
             Self::OutputRate => "Estimate tokens per second for the final streamed step in /usage and the Detailed Mini footer. No reading on replay.",
             Self::CopySelection => "Manual requires Ctrl+Y after selection. On release writes to the clipboard when you finish dragging inside one prompt or reply.",
             Self::Speed => "Lines per wheel tick, from 0.25 to 10. Fractions accumulate until a full line is reached.",
@@ -496,6 +507,7 @@ impl TranscriptDisplay {
                 "copy_on_select",
                 "output_rate",
                 "new_chat_launch",
+                "fold_prompts",
                 "mini_quiet",
                 "diff_continuous",
                 "review_wrap",
@@ -667,6 +679,7 @@ impl TranscriptDisplay {
                 }
             }
             Setting::OutputRate => toggle(self.output_rate),
+            Setting::FoldPrompts => toggle(self.fold_prompts),
             Setting::CopySelection => {
                 if self.copy_on_select {
                     "On release"
@@ -801,6 +814,7 @@ impl TranscriptDisplay {
             Setting::Mouse => self.mouse_capture = !self.mouse_capture,
             Setting::NewChatLocation => self.new_chat_launch = !self.new_chat_launch,
             Setting::OutputRate => self.output_rate = !self.output_rate,
+            Setting::FoldPrompts => self.fold_prompts = !self.fold_prompts,
             Setting::CopySelection => self.copy_on_select = !self.copy_on_select,
             Setting::Speed => {
                 self.wheel_quarters = if reverse {
@@ -916,6 +930,9 @@ impl AppState {
     }
 
     fn view_changed(&mut self, option: Setting) {
+        if option == Setting::FoldPrompts {
+            self.clear_prompt_folds();
+        }
         if option == Setting::OutputRate {
             self.usage.clear_rate();
         }
@@ -935,6 +952,7 @@ impl AppState {
                 | Setting::Exploration
                 | Setting::Summaries
                 | Setting::TurnSummary
+                | Setting::FoldPrompts
                 | Setting::Thinking
                 | Setting::Tools
                 | Setting::Markdown

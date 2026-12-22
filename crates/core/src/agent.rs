@@ -177,8 +177,9 @@ pub use worker_snapshots::{snapshot_worker, WorkerSnapshots};
 
 pub use auxiliary::{AuxiliaryKind, AuxiliaryUsage, Meter as AuxiliaryMeter};
 pub use compaction::{
-    context_tokens, AutoCompaction, CompactionBudget, CompactionResult, COMPACTION_SYSTEM_PROMPT,
-    DEFAULT_COMPACTION_THRESHOLD, TODO_SECTION_HEADING,
+    context_tokens, AutoCompaction, CompactionBudget, CompactionBuffer, CompactionOptions,
+    CompactionResult, CompactionRoute, COMPACTION_SYSTEM_PROMPT, DEFAULT_COMPACTION_THRESHOLD,
+    TODO_SECTION_HEADING,
 };
 pub use continuation::provider_interruption;
 pub use error::AgentError;

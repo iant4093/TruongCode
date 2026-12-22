@@ -419,7 +419,11 @@ impl AppState {
         let mut target = None;
         for (index, entry) in self.transcript.iter().enumerate() {
             match entry {
-                TranscriptEntry::User { text } if !text.trim().is_empty() => previous_id = None,
+                TranscriptEntry::User { text }
+                    if self.prompt_folded(index) || !text.trim().is_empty() =>
+                {
+                    previous_id = None
+                }
                 TranscriptEntry::Assistant { message_id, text }
                     if !prompts_only
                         && !text.trim().is_empty()

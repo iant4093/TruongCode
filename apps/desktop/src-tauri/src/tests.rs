@@ -10015,15 +10015,32 @@ pub(crate) fn invoke_ipc(
     command: &str,
     args: Value,
 ) -> Result<Value, Value> {
+    let origin = if cfg!(any(windows, target_os = "android")) {
+        "http://tauri.localhost"
+    } else {
+        "tauri://localhost"
+    };
+    invoke_ipc_from(
+        webview,
+        command,
+        args,
+        origin.parse().expect("valid invoke url"),
+    )
+}
+
+/// Custom protocol windows may have a different origin from the workbench.
+/// Exercise both Tauri's origin checks and our per-window command scope.
+pub(crate) fn invoke_ipc_from(
+    webview: &WebviewWindow<MockRuntime>,
+    command: &str,
+    args: Value,
+    url: tauri::Url,
+) -> Result<Value, Value> {
     let request = InvokeRequest {
         cmd: command.to_owned(),
         callback: CallbackFn(0),
         error: CallbackFn(1),
-        url: if cfg!(any(windows, target_os = "android")) {
-            "http://tauri.localhost".parse().expect("valid invoke url")
-        } else {
-            "tauri://localhost".parse().expect("valid invoke url")
-        },
+        url,
         body: InvokeBody::Json(args),
         headers: Default::default(),
         invoke_key: INVOKE_KEY.to_owned(),

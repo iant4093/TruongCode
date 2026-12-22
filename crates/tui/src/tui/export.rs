@@ -101,7 +101,8 @@ impl<'a> VisibleText<'a> {
 
     pub(super) fn part(&self, index: usize) -> Option<(&'static str, &'a str)> {
         let entry = self.state.transcript.get(index)?;
-        if self.state.media_history.contains(index)
+        if self.state.prompt_folded(index)
+            || self.state.media_history.contains(index)
             || matches!(entry, TranscriptEntry::Assistant { message_id, .. } if self.hidden.contains(message_id))
         {
             return None;

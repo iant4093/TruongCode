@@ -1303,7 +1303,11 @@ async fn review_chat_in_mini_omits_hidden_fragments_media_background_and_input()
     let AgentEvent::ToolCallStarted { message_id, .. } = &start else {
         unreachable!()
     };
+    host.state.view.fold_prompts = true;
     host.state.transcript = vec![
+        TranscriptEntry::User {
+            text: "private folded prompt\n".repeat(9),
+        },
         TranscriptEntry::User {
             text: "asked query".into(),
         },

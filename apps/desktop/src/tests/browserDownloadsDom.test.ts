@@ -1482,6 +1482,112 @@ describe('per-tab responsive viewport', () => {
   });
 });
 
+describe('site information in the address bar', () => {
+  const initial = { ...stateFor(TAB_ONE, 'https://example.test/path?token=redacted#private', 'Sensitive title'),
+    sequence: 12, navigation: 6 };
+  const button = () => q('[data-browser-site-toggle]') as HTMLButtonElement;
+  const details = () => q('[data-browser-site-details]');
+
+  it('explains browser access on demand without echoing the title or address suffix', async () => {
+    const { closed } = await renderPanel(initial);
+    expect(button().getAttribute('aria-expanded')).toBe('false');
+    click(button());
+    expect(document.activeElement).toBe(details());
+    expect(button().getAttribute('aria-controls')).toBe(details()!.id);
+    expect(details()!.textContent).toContain('https://example.test');
+    expect(details()!.textContent).toContain('With browser permission');
+    expect(details()!.textContent).toContain('JavaScript');
+    expect(details()!.outerHTML + button().outerHTML).not.toMatch(/redacted|path\?|token=|private|sensitive title/i);
+    expect(details()!.querySelector('[aria-live], [role="status"]')).toBeNull();
+    press(details()!, 'Escape', { isComposing: true });
+    expect(document.activeElement).toBe(details());
+    press(details()!, 'Escape');
+    expect(details()).toBeNull();
+    expect(document.activeElement).toBe(button());
+    expect(closed()).toBe(0);
+    click(button());
+    click(button());
+    expect(details()).toBeNull();
+    expect(focusBrowser).not.toHaveBeenCalled();
+    expect(navigateBrowser).not.toHaveBeenCalled();
+    expect(openBrowserExternal).not.toHaveBeenCalled();
+  });
+
+  it('survives its own viewport resize and leaves later keyboard focus alone', async () => {
+    const viewport = { width: 390, height: 844, rendered_width: 380, rendered_height: 600 };
+    await renderPanel({ ...initial, viewport });
+    click(button());
+    act(() => lastStateHandler?.({ ...initial, sequence: 13, viewport: { ...viewport, rendered_height: 460 } }));
+    expect(document.activeElement).toBe(details());
+    expect(details()).not.toBeNull();
+    const go = q('[data-browser-go]')!;
+    act(() => go.focus());
+    act(() => lastStateHandler?.({ ...initial, sequence: 14, viewport: { ...viewport, rendered_height: 420 } }));
+    expect(details()).not.toBeNull();
+    expect(document.activeElement).toBe(go);
+  });
+
+  it('drops a disclosure immediately on stale, failed or superseded document ownership', async () => {
+    await renderPanel(initial);
+    click(button());
+    const clicked = button();
+    act(() => {
+      lastStateHandler?.({ ...stateFor(TAB_TWO, initial.url, ''), sequence: 13, navigation: 6 });
+      lastStateHandler?.({ ...initial, sequence: 14 });
+    });
+    expect(details()).toBeNull();
+    expect(clicked.isConnected).toBe(false);
+    click(button());
+    act(() => lastStateHandler?.({ ...initial, navigation: 7, sequence: 15 }));
+    expect(details()).toBeNull();
+    click(button());
+    act(() => lastStateHandler?.({ ...initial, loading: true, sequence: 16 }));
+    expect(button()).toBeNull();
+    expect(details()).toBeNull();
+    act(() => lastStateHandler?.({ ...initial, error: 'Blocked', sequence: 17 }));
+    expect(button()).toBeNull();
+    act(() => lastStateHandler?.({ ...STATE_ONE, navigation: 7, sequence: 18 }));
+    click(button());
+    expect(details()!.textContent).toContain('Loopback HTTP address');
+    expect(details()!.textContent).toContain('unencrypted');
+    expect(details()!.textContent).not.toContain('example.test');
+  });
+
+  it('retires on a draft, scope switch or covered panel without stealing focus back', async () => {
+    await renderPanel(initial, { quoteScope: 'first' });
+    const update = (scope: string, active: boolean) => act(() => {
+      root.render(createElement(BrowserPanel, { open: true, active, quoteScope: scope, onClose: () => {} }));
+    });
+    click(button());
+    update('second', true);
+    update('first', true);
+    expect(details()).toBeNull();
+    click(button());
+    update('first', false);
+    expect(button()).toBeNull();
+    update('first', true);
+    expect(details()).toBeNull();
+    click(button());
+    const field = q('[data-browser-url]') as HTMLInputElement;
+    act(() => field.focus());
+    expect(details()).toBeNull();
+    press(field, 'Tab', { shiftKey: true, isComposing: true });
+    expect(document.activeElement).toBe(field);
+    press(field, 'Tab', { shiftKey: true });
+    expect(document.activeElement).toBe(button());
+    act(() => {
+      field.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, 'https://new.test/');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(button()).toBeNull();
+    expect(details()).toBeNull();
+    expect(document.activeElement).toBe(field);
+    press(field, 'Escape');
+    expect(button().getAttribute('aria-expanded')).toBe('false');
+  });
+});
+
 describe('open in system browser', () => {
   const initial = { ...STATE_ONE, url: 'https://example.test/--flag?query=DEMO#hidden',
     sequence: 10, navigation: 8 };

@@ -113,6 +113,11 @@ subagent_depth = 2
 other = "private-experiment"
 [agents.explore]
 model = "private-agent-model"
+[agents.compaction]
+model = "private-summary-model"
+[compaction]
+buffer = "12.50%"
+keep.tokens = 5000
 [permissions]
 shell = { "private-command *" = "deny" }
 [websearch]
@@ -171,6 +176,11 @@ transport = "invalid"
     let effective = &report["effective"];
     assert_eq!(effective["default_model_configured"], true);
     assert_eq!(effective["title_model_configured"], true);
+    assert_eq!(report["trust"]["compaction_model"], "global_only");
+    assert_eq!(effective["compaction_model_configured"], true);
+    assert_eq!(effective["compaction_buffer"], "12.5%");
+    assert_eq!(effective["compaction_keep_tokens"], 5000);
+    assert!(!report.to_string().contains("private-summary-model"));
     assert_eq!(effective["agent_model_overrides"]["explore"], true);
     assert_eq!(effective["subagent_depth"], 2);
     assert_eq!(effective["max_steps_per_turn"], 7);

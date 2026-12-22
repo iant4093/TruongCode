@@ -167,6 +167,13 @@ fn agent_report(paths: &ConfigPaths) -> Result<Value, CliError> {
 
 fn config_report(loaded: &LoadedConfig) -> Value {
     let config = &loaded.config;
+    let reserve = config.compaction_buffer.map(|buffer| {
+        use opencode_core::agent::CompactionBuffer;
+        match buffer {
+            CompactionBuffer::Tokens(tokens) => json!(tokens),
+            CompactionBuffer::Percent(share) => json!(format!("{share}%")),
+        }
+    });
     let compaction_policy = match config.auto_compaction {
         AutoCompaction::Metered => "metered",
         AutoCompaction::FullContext => "full_context",
@@ -217,6 +224,7 @@ fn config_report(loaded: &LoadedConfig) -> Value {
             "openai_decisions": "global_opt_in_project_veto",
             "subagent_depth": "global_opt_in_project_veto",
             "background_compaction": "global_opt_in_project_veto",
+            "compaction_model": "global_only",
             "session_control": "global_opt_in_project_veto",
             "websearch_provider": "global_only",
             "project_permissions": "narrowing_only",
@@ -233,6 +241,9 @@ fn config_report(loaded: &LoadedConfig) -> Value {
             },
             "max_steps_per_turn": config.max_steps_per_turn,
             "compaction_threshold": config.compaction_threshold,
+            "compaction_buffer": reserve,
+            "compaction_keep_tokens": config.compaction_keep_tokens,
+            "compaction_model_configured": config.compaction_model.is_some(),
             "auto_compaction": config.auto_compaction != AutoCompaction::Manual,
             "compaction_policy": compaction_policy,
             "background_compaction": config.background_compaction,

@@ -1,7 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, type FocusEvent, type MouseEvent, type RefObject } from 'react';
-import { AlertTriangle, ArrowRight, Copy, Globe2, Lock } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState, type FocusEvent, type KeyboardEvent, type MouseEvent, type RefObject } from 'react';
+import { AlertTriangle, ArrowRight, Copy, Globe2, Info } from 'lucide-react';
 import type { BrowserState } from '../contract';
-import { browserSecurity, externalBrowserUrl } from '../lib/browser';
+import { browserSite, domOverlayOpen, externalBrowserUrl } from '../lib/browser';
+import { windowVisible } from '../lib/visibility';
 import { copyToClipboard } from '../lib/clipboard';
 import { isMacPlatform } from '../lib/contextMenu';
 import { useBrowserSuggestions } from './BrowserSuggestions';
@@ -11,6 +12,8 @@ interface BrowserAddressProps {
   input: RefObject<HTMLInputElement | null>;
   current: RefObject<BrowserState>;
   page: BrowserState;
+  documentSequence: number;
+  hasDraft: boolean;
   enabled: boolean;
   scope?: string;
   shortcut?: string;
@@ -27,7 +30,8 @@ interface BrowserAddressProps {
 }
 
 export function BrowserAddress({
-  input, current, page, enabled, scope, shortcut, value, invalid, editing, review, keep, edit, revert, notice, blocked, choose,
+  input, current, page, documentSequence, hasDraft, enabled, scope, shortcut, value, invalid, editing,
+  review, keep, edit, revert, notice, blocked, choose,
 }: BrowserAddressProps) {
   const suggestions = useBrowserSuggestions({
     input, current, page, scope, value, choose, notice, enabled: enabled && !blocked && editing && !review,
@@ -36,7 +40,12 @@ export function BrowserAddress({
   const keepButton = useRef<HTMLButtonElement>(null);
   const lease = useRef(0);
   const editingInMenu = useRef(false);
-  const security = review || (editing && value !== page.url) ? 'none' : browserSecurity(page.url);
+  const siteButton = useRef<HTMLButtonElement>(null);
+  const siteDetails = useRef<HTMLElement>(null);
+  const [expanded, setExpanded] = useState<{ sequence: number; scope?: string } | null>(null);
+  const site = enabled && !blocked && !hasDraft && !review && !invalid && value === page.url && documentSequence > 0
+    ? browserSite(page) : null;
+  const siteOpen = !!site && !editing && expanded?.sequence === documentSequence && expanded.scope === scope;
   const url = enabled && !editing && page.page_open && page.active_tab_id && page.navigation != null
     ? externalBrowserUrl(page.url) : null;
 
@@ -48,6 +57,23 @@ export function BrowserAddress({
       if (menu?.anchor === field) hideContextMenu();
     };
   }, [input, page.active_tab_id, page.navigation, page.url, page.page_open, enabled, scope]);
+
+  useLayoutEffect(() => {
+    if (!expanded) return;
+    if (siteOpen && windowVisible() && !domOverlayOpen(document)) {
+      siteDetails.current?.focus({ preventScroll: true });
+    } else {
+      setExpanded(null);
+    }
+  }, [siteOpen, expanded]);
+
+  function dismissSite(event: KeyboardEvent) {
+    if (!siteOpen || event.key !== 'Escape' || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setExpanded(null);
+    siteButton.current?.focus({ preventScroll: true });
+  }
 
   function addressMenu(event: MouseEvent) {
     // During edits, leave selection, Cut/Copy/Paste and keyboard invocation
@@ -128,10 +154,29 @@ export function BrowserAddress({
         }}
         onContextMenu={addressMenu}
       >
-        {security === 'secure' ? (
-          <Lock size={12} aria-hidden="true" className="browser-url-icon is-secure" />
-        ) : security === 'local' ? (
-          <AlertTriangle size={12} aria-hidden="true" className="browser-url-icon is-local" />
+        {site ? (
+          <button
+            key={documentSequence}
+            ref={siteButton}
+            type="button"
+            className={'icon-button browser-site-toggle' + (siteOpen ? ' is-active' : '')}
+            aria-label={'Site information, ' + site.label}
+            aria-expanded={siteOpen}
+            aria-controls={siteOpen ? 'browser-site-details' : undefined}
+            title={'Site information · ' + site.label}
+            onKeyDown={dismissSite}
+            onClick={() => {
+              if (current.current !== page || site.sequence < documentSequence || !windowVisible() || domOverlayOpen(document)) return;
+              setExpanded(siteOpen ? null : { sequence: documentSequence, scope });
+            }}
+            data-browser-site-toggle
+          >
+            {site.https ? (
+              <Info size={14} aria-hidden="true" className="browser-url-icon" />
+            ) : (
+              <AlertTriangle size={14} aria-hidden="true" className="browser-url-icon is-local" />
+            )}
+          </button>
         ) : (
           <Globe2 size={12} aria-hidden="true" className="browser-url-icon" />
         )}
@@ -146,7 +191,15 @@ export function BrowserAddress({
           onKeyDown={(event) => {
             if (suggestions.handleKey(event)) return;
             // With macOS keyboard navigation off, WebKit skips buttons on
-            // Tab. Keep review reachable without leaving and losing the draft.
+            // Tab. Reach site details from an unchanged address and the
+            // review control from an edited one without losing the draft.
+            if (event.key === 'Tab' && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
+                siteButton.current) {
+              event.preventDefault();
+              event.stopPropagation();
+              siteButton.current.focus();
+              return;
+            }
             if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
                 keepButton.current && !keepButton.current.disabled) {
               event.preventDefault();
@@ -190,6 +243,28 @@ export function BrowserAddress({
       >
         <ArrowRight size={14} aria-hidden="true" />
       </button>
+      {siteOpen && (
+        <section
+          ref={siteDetails}
+          className="browser-site-details"
+          id="browser-site-details"
+          aria-label="Site information"
+          aria-describedby="browser-site-summary"
+          tabIndex={-1}
+          onKeyDown={dismissSite}
+          data-browser-site-details
+        >
+          <div id="browser-site-summary">
+            <strong>{site.label}</strong>
+            <bdi dir="ltr">{site.origin}</bdi>
+            <p>{site.https
+              ? 'Check the address before sharing data.'
+              : 'HTTP is unencrypted. Avoid entering passwords or private information.'}</p>
+            <p>With browser permission, agents can read this page, take screenshots and run JavaScript.
+              The page has no direct access to app commands.</p>
+          </div>
+        </section>
+      )}
       {suggestions.options}
       {review && (
         <div className="browser-notice browser-address-review" data-browser-address-review>

@@ -130,7 +130,11 @@ impl Projection {
                 continue;
             };
             let reply = match state.transcript.get(index) {
-                Some(TranscriptEntry::User { .. }) if !state.media_history.contains(index) => None,
+                Some(TranscriptEntry::User { .. })
+                    if !state.prompt_folded(index) && !state.media_history.contains(index) =>
+                {
+                    None
+                }
                 Some(TranscriptEntry::Assistant { message_id, .. }) => Some(*message_id),
                 _ => continue,
             };

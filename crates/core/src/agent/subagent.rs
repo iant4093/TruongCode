@@ -387,6 +387,7 @@ pub(crate) struct SubagentRuntime {
     pub(crate) general: Option<GeneralRuntime>,
     /// Custom agents sorted by name (deterministic schema order).
     pub(crate) custom: Vec<CustomRuntime>,
+    pub(crate) compaction: super::CompactionOptions,
     pub(crate) compaction_threshold: f64,
     pub(crate) auto_compaction: super::AutoCompaction,
     pub(crate) title_timeout: Duration,
@@ -696,7 +697,7 @@ impl SubagentTool {
             // No subagent wiring exists on a child; also never auto-register.
             subagent_tool_enabled: false,
         };
-        let mut child = AgentRunner::new(child_config);
+        let mut child = AgentRunner::new_with_compaction(child_config, runtime.compaction.clone());
         child.reserve_final_step = match &self.leaf {
             Some(leaf) => leaf.reserve_final_step,
             None => self.delegation.lock().as_ref().is_some_and(|turn| {

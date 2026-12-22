@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::invoke_ipc;
+use crate::tests::invoke_ipc_from;
 use serde_json::json;
 use tauri::test::{mock_builder, mock_context, noop_assets};
 
@@ -212,6 +212,15 @@ async fn native_preview_has_no_workbench_command_grant_and_disconnect_revokes_it
     let views = app.state::<Views>();
     let label = views.0.lock().unwrap().as_ref().unwrap().label.clone();
     let window = app.get_webview_window(&label).unwrap();
+    let address = views.current(&label, |item| item.address.clone()).unwrap();
+    // The preview opts into HTTPS on WebView2. A plain HTTP workbench URL
+    // hits the framework ACL before the window-scoped dispatcher.
+    let origin = if cfg!(any(windows, target_os = "android")) {
+        Url::parse(&format!("https://{SCHEME}.localhost{}", address.path())).unwrap()
+    } else {
+        address
+    };
+    let foreign = Url::parse(&format!("http://{SCHEME}.localhost{}", origin.path())).unwrap();
     for command in [
         "bootstrap",
         "browser_open_external",
@@ -224,8 +233,17 @@ async fn native_preview_has_no_workbench_command_grant_and_disconnect_revokes_it
         "open_mcp_app_view",
     ] {
         assert_eq!(
-            invoke_ipc(&window, command, json!({})).unwrap_err(),
+            invoke_ipc_from(&window, command, json!({}), origin.clone()).unwrap_err(),
             "This command is unavailable from this window."
+        );
+        let framework_denial = if cfg!(debug_assertions) {
+            format!("{command} not allowed. Plugin not found")
+        } else {
+            format!("Command {command} not allowed by ACL")
+        };
+        assert_eq!(
+            invoke_ipc_from(&window, command, json!({}), foreign.clone()).unwrap_err(),
+            framework_denial
         );
     }
     let capabilities: Value =

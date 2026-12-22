@@ -114,6 +114,15 @@ fn entry_text<'a>(
     hidden: Option<&std::collections::HashSet<uuid::Uuid>>,
 ) -> Option<(&'static str, Cow<'a, str>)> {
     Some(match state.transcript.get(index)? {
+        TranscriptEntry::User { text } if state.prompt_folded(index) => {
+            if !prompts_only {
+                return None;
+            }
+            (
+                "You",
+                Cow::Owned(super::display::folded_prompt_label(text.len())),
+            )
+        }
         TranscriptEntry::User { text } => ("You", markdown::search_text(text, true)),
         _ if prompts_only => return None,
         TranscriptEntry::Assistant { message_id, text }

@@ -21872,8 +21872,47 @@ html[data-resolved-scheme='light'] .sound-events-hint {
   color: var(--text-secondary);
 }
 
-.browser-url-icon.is-secure {
-  color: var(--ok);
+.browser-site-toggle {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin-inline: -6px;
+  border-radius: 5px;
+}
+
+.browser-site-details {
+  flex: 1 1 100%;
+  min-width: 0;
+  max-height: min(14rem, 36vh);
+  overflow: auto;
+  margin-top: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-input);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.browser-site-details:focus-visible {
+  outline: 2px solid var(--text-muted);
+  outline-offset: -2px;
+}
+
+.browser-site-details strong {
+  color: var(--text-primary);
+}
+
+.browser-site-details bdi {
+  display: block;
+  overflow-wrap: anywhere;
+  user-select: text;
+  font-family: var(--font-mono);
+}
+
+.browser-site-details p {
+  margin: 5px 0 0;
 }
 
 .browser-url-icon.is-local {
@@ -23705,7 +23744,7 @@ html[data-resolved-scheme='light'] .question-banner {
   text-overflow: ellipsis;
 }
 
-.browser-nav:has(.browser-address-review) {
+.browser-nav:has(.browser-address-review, .browser-site-details) {
   flex-wrap: wrap;
 }
 

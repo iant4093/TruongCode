@@ -65,9 +65,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use opencode_core::agent::{
-    AgentError, AgentRunner, AgentRunnerConfig, CustomSubagentConfig, CustomSubagentTools,
-    MessageStore, SubagentConfig, TurnOutcome, WorkerSnapshots, DEFAULT_EXPLORE_SYSTEM_PROMPT,
-    DEFAULT_GENERAL_SYSTEM_PROMPT,
+    AgentError, AgentRunner, AgentRunnerConfig, CompactionOptions, CompactionRoute,
+    CustomSubagentConfig, CustomSubagentTools, MessageStore, SubagentConfig, TurnOutcome,
+    WorkerSnapshots, DEFAULT_EXPLORE_SYSTEM_PROMPT, DEFAULT_GENERAL_SYSTEM_PROMPT,
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
 use opencode_core::file_tracker::FileTracker;
@@ -561,6 +561,8 @@ pub struct Runtime {
     /// its API key cannot be resolved, startup logs a warning and this stays
     /// `None` (Automatic fallback) instead of failing.
     pub title_generation: Option<(Arc<dyn Provider>, ModelSpec)>,
+    /// Trusted summary route for the current credential and catalog snapshot.
+    compaction_route: CompactionRoute,
     /// Effective system prompt for [`Runtime::model`]: the loaded prompt
     /// (bundled or overridden) optimized for the selected model id via
     /// [`optimize_system_prompt`], followed by the concise **Available skills**
@@ -690,6 +692,7 @@ impl Runtime {
             general_model: self.general_model.clone(),
             custom_agents: self.custom_agents.clone(),
             title_generation: self.title_generation.clone(),
+            compaction_route: self.compaction_route.clone(),
             system_prompt: self.system_prompt.clone(),
             tools: self.tools.clone(),
             foreground_shells: self.foreground_shells.clone(),
@@ -750,6 +753,7 @@ impl Runtime {
             general_model,
             custom_agents,
             title_generation,
+            compaction_route,
         } = ChatModels::resolve(
             &loaded,
             &workspace_root,
@@ -980,6 +984,7 @@ impl Runtime {
             general_model,
             custom_agents,
             title_generation,
+            compaction_route,
             system_prompt,
             tools,
             foreground_shells,
@@ -1712,11 +1717,12 @@ impl Runtime {
                 config.tools.push(self.redacted_tool(lookup));
             }
         }
-        AgentRunner::new_with_child_options(
+        AgentRunner::new_with_children_and_compaction(
             config,
             Arc::new(self.repository.clone()),
             models,
             || Arc::new(InMemoryFileTracker::new()),
+            self.compaction_options(),
         )
         .with_primary_effort(reasoning_effort)
         .with_background_compaction(self.loaded.config.background_compaction)
@@ -2128,12 +2134,29 @@ impl Runtime {
             .with_compaction_threshold(self.loaded.config.compaction_threshold)
             .with_auto_compaction(self.loaded.config.auto_compaction);
         let repository = self.repository.clone();
-        Ok(AgentRunner::new(config)
-            .with_reserved_final_step()
-            .with_task_guard(self.task_guard())
-            .with_working_directory(Arc::new(move |id, root, launch| {
-                cd::current(&repository, id, root, launch)
-            })))
+        Ok(
+            AgentRunner::new_with_compaction(config, self.compaction_options())
+                .with_reserved_final_step()
+                .with_task_guard(self.task_guard())
+                .with_working_directory(Arc::new(move |id, root, launch| {
+                    cd::current(&repository, id, root, launch)
+                })),
+        )
+    }
+
+    fn compaction_options(&self) -> CompactionOptions {
+        let config = &self.loaded.config;
+        CompactionOptions {
+            route: self.compaction_route.clone(),
+            buffer: config.compaction_buffer,
+            keep_tokens: config.compaction_keep_tokens,
+        }
+    }
+
+    /// False only when an explicit preference could not be resolved. Such a
+    /// runner always uses its own chat route for summaries, including workers.
+    pub fn compaction_model_available(&self) -> bool {
+        !matches!(self.compaction_route, CompactionRoute::Session)
     }
 
     /// T91: effective model id and mode of a `subtask: true` command child for
@@ -2625,14 +2648,13 @@ fn resolve_general_model(
     .map(Some)
 }
 
-/// Resolve the optional `title_model` override to its provider instance and
-/// catalog entry.
+/// Resolve a trusted summary or title model to its provider and catalog entry.
 ///
-/// The provider is reused when the title model lives on the main or explore
+/// The provider is reused when the model lives on the main or explore
 /// provider; a model on another provider resolves that provider's API key and
 /// builds a dedicated instance. Any failure (unknown model, unknown provider,
-/// missing key) is a clean error so the caller falls back to Automatic titling.
-fn resolve_title_model(
+/// missing key) is a clean error so the caller can apply its own fallback.
+fn resolve_auxiliary_model(
     loaded: &LoadedConfig,
     workspace_root: &Path,
     model_id: &str,

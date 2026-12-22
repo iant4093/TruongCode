@@ -189,7 +189,7 @@ fn header_tokens(request: &CompletionRequest) -> u64 {
         })
 }
 
-fn messages(rows: &[Message]) -> u64 {
+pub(super) fn messages(rows: &[Message]) -> u64 {
     rows.iter()
         .flat_map(|row| &row.parts)
         .fold(0_u64, |total, part| {

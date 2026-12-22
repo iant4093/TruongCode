@@ -60,8 +60,15 @@ impl AgentRunner {
         }
 
         let view = provider_visible_messages(history);
-        let mut split = summary_prefix(&view, CompactionTrigger::Automatic, budget.window).len();
+        let keep = self.compaction.keep_tokens;
+        let mut split =
+            summary_prefix(&view, CompactionTrigger::Automatic, budget.window, keep).len();
         if split == view.len() {
+            if keep.is_some() {
+                // A configured tail cannot fit. The open call must finish
+                // before the entire turn can be included in a summary.
+                return None;
+            }
             // A long first turn can have many closed tool batches and no
             // second user row. Keep the latest assistant call and all its
             // results together. Never send an unfinished batch for summary.
@@ -126,7 +133,13 @@ impl PreparedSummary {
         mut self,
         view: &[Message],
         required: Uuid,
+        exact: bool,
     ) -> Option<(Uuid, SummarizerStop)> {
+        // A newly persisted tool result or steer can move the chosen cutoff.
+        // Discard an early summary if it no longer honors explicit retention.
+        if exact && self.cutoff != required {
+            return None;
+        }
         if let Some(boundary) = &self.early {
             let last = view.get(boundary.split.checked_sub(1)?)?;
             if last.id != self.cutoff || !boundary.fits(view) {

@@ -368,16 +368,33 @@ export function browserStatusLabel(input: {
   return 'Loaded';
 }
 
-/** Whether the URL bar is showing a secure origin (for the lock indicator). */
+/** Classify only an explicit, policy-accepted address. The URL scheme is
+ * not evidence of a valid certificate or of the site's trustworthiness. */
 export function browserSecurity(url: string): 'secure' | 'local' | 'none' {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol === 'https:') return 'secure';
-    if (parsed.protocol === 'http:') return 'local';
-  } catch {
-    // fall through
-  }
-  return 'none';
+  if (url.length > BROWSER_MAX_URL_LENGTH || /[\u0000-\u0020\u007f-\u009f\\]/.test(url) ||
+      !/^https?:\/\/[^/?#@\s\\]+(?:[/?#]|$)/i.test(url)) return 'none';
+  const address = externalBrowserUrl(url);
+  if (!address) return 'none';
+  return address.startsWith('https:') ? 'secure' : 'local';
+}
+
+/** Never derive site details from the input draft or a page-provided title.
+ * Return the parser's ASCII origin alone, excluding path, search and fragment. */
+export function browserSite(page: BrowserState) {
+  const { active_tab_id: id, navigation, sequence } = page;
+  if (!page.page_open || page.loading || page.error !== null || !id || !/^tab[_-][a-z0-9_-]{1,64}$/i.test(id) ||
+      navigation == null || !Number.isSafeInteger(navigation) || navigation < 0 ||
+      !sequence || !Number.isSafeInteger(sequence) || sequence < 1) return null;
+  const [tab, extra] = page.tabs.filter((item) => item.active || item.id === id);
+  if (extra || !tab?.active || tab.id !== id || !tab.page_open || tab.loading || tab.url !== page.url) return null;
+  const scheme = browserSecurity(page.url);
+  if (scheme === 'none') return null;
+  const { origin, hostname } = new URL(page.url);
+  if (origin.length > 320) return null;
+  const host = hostname.replace(/\.$/, '');
+  const loopback = host === 'localhost' || host.endsWith('.localhost') || host === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(host);
+  const https = scheme === 'secure';
+  return { origin, sequence, https, label: https ? 'HTTPS address' : loopback ? 'Loopback HTTP address' : 'HTTP address' };
 }
 
 /** Clean one-line error from a rejected Tauri command. */

@@ -387,3 +387,28 @@ async fn rendered_code_copy_preserves_tabs_and_source_lines_but_not_gutters_or_f
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn folded_prompt_excludes_the_marker_and_revokes_old_mouse_selection() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.view.fold_prompts = true;
+    host.state.transcript = vec![user(&"PRIVATE\n".repeat(9))];
+    for mini in [true, false] {
+        host.state.mini_replay = mini.then_some(20);
+        let point = at(&paint(&mut host, 90), "Folded prompt");
+        drag(&mut host, 90, point, (point.0 + 5, point.1)).await;
+        assert!(!host.state.selection.active());
+        assert!(copy(&mut host).await.is_none());
+        host.state.toggle_prompt_fold();
+        let point = at(&paint(&mut host, 90), "PRIVATE");
+        drag(&mut host, 90, point, (point.0 + 5, point.1)).await;
+        assert!(host.state.selection.active());
+        host.state.toggle_prompt_fold();
+        assert!(!host.state.selection.active());
+        assert!(copy(&mut host).await.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

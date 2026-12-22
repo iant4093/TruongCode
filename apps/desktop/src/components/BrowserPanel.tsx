@@ -1321,6 +1321,8 @@ export const BrowserPanel = memo(function BrowserPanel({
             shortcut={shortcuts.aria('address')}
             current={browserRef}
             page={browser}
+            documentSequence={session.documentSequence}
+            hasDraft={addressOwner.current !== undefined}
             enabled={canPoll}
             scope={quoteScope}
             value={draft}

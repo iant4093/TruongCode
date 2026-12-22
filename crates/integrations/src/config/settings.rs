@@ -84,7 +84,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use opencode_core::agent::AutoCompaction;
+use opencode_core::agent::{AutoCompaction, CompactionBuffer};
 pub use opencode_core::agent::{DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN};
 use opencode_core::permission::{
     PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
@@ -155,6 +155,13 @@ pub struct Config {
     pub default_model: Option<String>,
     /// Context-usage fraction at or above which the runner compacts. Default `0.80`.
     pub compaction_threshold: f64,
+    /// Space to reserve before a summary. None keeps the legacy threshold.
+    pub compaction_buffer: Option<CompactionBuffer>,
+    /// Approximate tokens of recent exchanges to retain beside a summary.
+    /// None preserves the existing single-exchange automatic policy.
+    pub compaction_keep_tokens: Option<u32>,
+    /// Trusted summary model override. A workspace cannot select the route.
+    pub compaction_model: Option<String>,
     /// Effective automatic summary policy after resolving both layers.
     pub auto_compaction: AutoCompaction,
     /// Allow at most one potentially billable advance summary in a primary
@@ -229,6 +236,9 @@ impl Default for Config {
         Self {
             default_model: None,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
+            compaction_buffer: None,
+            compaction_keep_tokens: None,
+            compaction_model: None,
             auto_compaction: AutoCompaction::default(),
             background_compaction: false,
             max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
@@ -386,6 +396,7 @@ pub fn load_config(paths: &ConfigPaths) -> Result<Config, ConfigError> {
 #[serde(default)]
 struct RawConfig {
     default_model: Option<String>,
+    compaction: RawCompaction,
     compaction_threshold: Option<f64>,
     auto_compaction: Option<bool>,
     background_compaction: Option<bool>,
@@ -414,6 +425,62 @@ struct RawConfig {
     /// T116: raw `[websearch]` table so a wrong type or unknown provider is
     /// tolerated as `auto` instead of failing the whole config load.
     websearch: Option<toml::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawCompaction {
+    auto: Option<bool>,
+    background: Option<bool>,
+    keep: RawKeep,
+    buffer: Option<toml::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawKeep {
+    tokens: Option<u32>,
+}
+
+fn compaction_buffer(value: toml::Value, path: &Path) -> Result<CompactionBuffer, ConfigError> {
+    let invalid = || {
+        ConfigError::Invalid {
+        path: path.to_owned(),
+        message: "compaction.buffer must be a nonnegative token count or a percentage from 1% to under 100%".to_owned(),
+    }
+    };
+    if let Some(tokens) = value.as_integer() {
+        return u32::try_from(tokens)
+            .map(CompactionBuffer::Tokens)
+            .map_err(|_| invalid());
+    }
+    let number = value
+        .as_str()
+        .and_then(|s| s.strip_suffix('%'))
+        .ok_or_else(invalid)?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let whole = match number.split_once('.') {
+        Some((whole, fraction)) if digits(fraction) => whole,
+        Some(_) => return Err(invalid()),
+        None => number,
+    };
+    if !digits(whole) || whole.len() > 2 || whole.starts_with('0') {
+        return Err(invalid());
+    }
+    number
+        .parse::<f64>()
+        .ok()
+        .filter(|n| (1.0..100.0).contains(n))
+        .map(CompactionBuffer::Percent)
+        .ok_or_else(invalid)
+}
+
+/// A legacy disable must not be undone by the equivalent nested spelling.
+fn switch(legacy: Option<bool>, nested: Option<bool>) -> Option<bool> {
+    match (legacy, nested) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        _ => legacy.or(nested),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -447,6 +514,9 @@ struct RawMcpServer {
 
 struct ConfigLayer {
     default_model: Option<String>,
+    compaction_buffer: Option<CompactionBuffer>,
+    compaction_keep_tokens: Option<u32>,
+    compaction_model: Option<String>,
     compaction_threshold: Option<f64>,
     auto_compaction: Option<bool>,
     background_compaction: Option<bool>,
@@ -479,6 +549,9 @@ fn load_layer(
         return Ok(ConfigLayer {
             default_model: None,
             compaction_threshold: None,
+            compaction_buffer: None,
+            compaction_keep_tokens: None,
+            compaction_model: None,
             auto_compaction: None,
             background_compaction: None,
             max_steps_per_turn: None,
@@ -531,6 +604,12 @@ fn parse_layer(
         .map(|value| validate_model_id(value, "title_model", path))
         .transpose()?;
 
+    let mut compaction_model = None;
+    let buffer = raw
+        .compaction
+        .buffer
+        .map(|value| compaction_buffer(value, path))
+        .transpose()?;
     let mut agents = AgentModels::default();
     for (name, agent) in raw.agents {
         match name.as_str() {
@@ -556,6 +635,12 @@ fn parse_layer(
                 agents.general = agent
                     .model
                     .map(|value| validate_model_id(value, "[agents.general] model", path))
+                    .transpose()?;
+            }
+            "compaction" if scope == PermissionScope::Global => {
+                compaction_model = agent
+                    .model
+                    .map(|value| validate_model_id(value, "[agents.compaction] model", path))
                     .transpose()?;
             }
             // Unknown agent names are ignored for forward compatibility.
@@ -626,8 +711,11 @@ fn parse_layer(
     Ok(ConfigLayer {
         default_model,
         compaction_threshold,
-        auto_compaction: raw.auto_compaction,
-        background_compaction: raw.background_compaction,
+        compaction_buffer: buffer,
+        compaction_keep_tokens: raw.compaction.keep.tokens,
+        compaction_model,
+        auto_compaction: switch(raw.auto_compaction, raw.compaction.auto),
+        background_compaction: switch(raw.background_compaction, raw.compaction.background),
         max_steps_per_turn: raw.max_steps_per_turn,
         reasoning_effort,
         title_model,
@@ -807,11 +895,18 @@ fn merge_layers(
     global_path: &Path,
 ) -> Result<Config, ConfigError> {
     let default_model = project.default_model.or(global.default_model);
+    // An explicit project threshold overrides a global reserve. Within
+    // a layer, a model-relative reserve supersedes the legacy fraction.
+    let buffer = if project.compaction_threshold.is_some() {
+        project.compaction_buffer
+    } else {
+        project.compaction_buffer.or(global.compaction_buffer)
+    };
     let threshold = project.compaction_threshold.or(global.compaction_threshold);
     let auto_compaction =
         if global.auto_compaction == Some(false) || project.auto_compaction == Some(false) {
             AutoCompaction::Manual
-        } else if threshold.is_some() {
+        } else if threshold.is_some() || buffer.is_some() {
             AutoCompaction::FullContext
         } else {
             AutoCompaction::Metered
@@ -860,6 +955,11 @@ fn merge_layers(
     Ok(Config {
         default_model,
         compaction_threshold: threshold.unwrap_or(DEFAULT_COMPACTION_THRESHOLD),
+        compaction_buffer: buffer,
+        compaction_keep_tokens: project
+            .compaction_keep_tokens
+            .or(global.compaction_keep_tokens),
+        compaction_model: global.compaction_model,
         auto_compaction,
         background_compaction: auto_compaction != AutoCompaction::Manual
             && global.background_compaction == Some(true)

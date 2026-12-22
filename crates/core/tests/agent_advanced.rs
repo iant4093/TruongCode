@@ -8584,3 +8584,197 @@ async fn task_guard_fails_closed_for_unavailable_credentials_and_malformed_repla
         .iter()
         .all(|request| !format!("{:?}", request.messages).contains("never-log-this")));
 }
+
+#[tokio::test]
+async fn compaction_options_preserve_whole_recent_exchanges_and_manual_repeats_are_free() {
+    use opencode_core::agent::{CompactionBuffer, CompactionOptions};
+    for automatic in [true, false] {
+        let mut h = harness(Options::new(vec![
+            Script::ok(vec![text("old answer"), usage(20, 1), done()]),
+            Script::ok(vec![text("answer B"), usage(50, 1), done()]),
+            Script::ok(vec![
+                text("answer C"),
+                usage(if automatic { 110_000 } else { 99 }, 1),
+                done(),
+            ]),
+            Script::ok(vec![text("early work"), done()]),
+            Script::ok(vec![text("later answer"), done()]),
+        ]));
+        let options = CompactionOptions {
+            buffer: Some(CompactionBuffer::Percent(50.0)),
+            keep_tokens: Some(30),
+            ..Default::default()
+        };
+        h.runner = AgentRunner::new_with_compaction(h.runner.config().clone(), options);
+        assert_eq!(
+            h.runner.compaction_budget().unwrap().trigger_tokens,
+            100_000
+        );
+        let older = "very old".repeat(200);
+        for prompt in [&older[..], "prompt B", "prompt C"] {
+            h.run(prompt).await.unwrap();
+        }
+        if !automatic {
+            assert_eq!(h.requests().len(), 3);
+            assert_eq!(
+                h.runner.compact_now().await.unwrap().unwrap().summary,
+                "early work"
+            );
+        }
+        assert_eq!(h.requests().len(), 4);
+        assert!(h.runner.compact_now().await.unwrap().is_none());
+        h.run("next").await.unwrap();
+        let req = h.requests();
+        assert_eq!(req.len(), 5);
+        assert!(req[3].tools.is_empty());
+        assert!(req[3].messages.iter().any(|m| text_of(m) == "old answer"));
+        assert!(!req[3].messages.iter().any(|m| text_of(m) == "prompt B"));
+        let next = &req[4].messages;
+        assert_eq!(next.len(), 6);
+        assert!(
+            matches!(next[0].parts.as_slice(),[MessagePart::Compaction{summary,..}] if summary=="early work")
+        );
+        assert_eq!(
+            next[1..].iter().map(text_of).collect::<Vec<_>>(),
+            ["prompt B", "answer B", "prompt C", "answer C", "next"]
+        );
+        assert_eq!(h.messages(h.session_id).len(), 9);
+        assert_eq!(text_of(&h.messages(h.session_id)[0]), older);
+    }
+}
+
+#[tokio::test]
+async fn zero_compaction_keep_can_fold_every_completed_turn_but_never_the_pending_overflow_request()
+{
+    use opencode_core::agent::{CompactionBuffer, CompactionOptions};
+    for overflow in [true, false] {
+        let mut scripts = vec![
+            Script::ok(vec![text("one"), done()]),
+            Script::ok(vec![
+                text("two"),
+                usage(if overflow { 11 } else { 185_000 }, 1),
+                done(),
+            ]),
+        ];
+        if overflow {
+            scripts.push(Script::launch_error(overflow_error()));
+        }
+        scripts.extend([
+            Script::ok(vec![text("summary"), done()]),
+            Script::ok(vec![text("three"), done()]),
+        ]);
+        let mut h = harness(Options::new(scripts));
+        h.runner = AgentRunner::new_with_compaction(
+            h.runner.config().clone(),
+            CompactionOptions {
+                buffer: Some(CompactionBuffer::Tokens(20_000)),
+                keep_tokens: Some(0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            h.runner.compaction_budget().unwrap().trigger_tokens,
+            180_000
+        );
+        for prompt in ["first", "second", "pending"] {
+            h.run(prompt).await.unwrap();
+        }
+        let req = h.requests();
+        let summary = &req[req.len() - 2];
+        assert!(summary.tools.is_empty());
+        assert!(summary.messages.iter().any(|m| text_of(m) == "two"));
+        assert!(!summary.messages.iter().any(|m| text_of(m) == "pending"));
+        let retry = &req.last().unwrap().messages;
+        assert_eq!(retry.len(), 2);
+        assert_eq!(text_of(&retry[1]), "pending");
+    }
+}
+
+#[tokio::test]
+async fn dedicated_compaction_route_meters_the_selected_model_and_keeps_titles_separate() {
+    use opencode_core::agent::{AuxiliaryKind, CompactionOptions, CompactionRoute};
+    let id = Uuid::new_v4();
+    let store = Arc::new(TestStore::new());
+    store.seed_session(id, "Existing name", AgentMode::Build);
+    let explore = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("Title"),
+        usage(22, 2),
+        done(),
+    ])]));
+    let summaries = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("Compact facts"),
+        usage(37, 6),
+        done(),
+    ])]));
+    let mut model = cheap_model();
+    model.id = "trusted-summary-model".into();
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("answer"), done()])])
+            .with_store(store.clone())
+            .with_session_id(id)
+            .with_subagent(SubagentConfig::new(explore.clone(), cheap_model())),
+    );
+    h.runner = AgentRunner::new_with_compaction(
+        h.runner.config().clone(),
+        CompactionOptions {
+            route: CompactionRoute::Custom {
+                provider: summaries.clone(),
+                model: Arc::new(model.clone()),
+            },
+            ..Default::default()
+        },
+    );
+    h.run("question").await.unwrap();
+    assert_eq!(
+        h.runner.suggest_title().await.unwrap().as_deref(),
+        Some("Title")
+    );
+    assert_eq!(
+        h.runner.compact_now().await.unwrap().unwrap().summary,
+        "Compact facts"
+    );
+    assert_eq!(h.requests().len(), 1);
+    assert_eq!(explore.requests().len(), 1);
+    assert_eq!(summaries.requests().len(), 1);
+    let request = &summaries.requests()[0];
+    assert_eq!(request.model_id, model.id);
+    assert!(request.tools.is_empty());
+    assert!(request.messages.iter().any(|m| text_of(m) == "answer"));
+    let state = store.state.lock().unwrap();
+    let rows = &state.auxiliary;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].kind, AuxiliaryKind::Title);
+    assert_eq!(rows[0].model_id, cheap_model().id);
+    assert_eq!(rows[1].kind, AuxiliaryKind::Compaction);
+    assert_eq!(rows[1].model_id, model.id);
+    assert_eq!(rows[1].usage.input_tokens, 37);
+    assert_eq!(rows[1].usage.output_tokens, 6);
+    assert_eq!(
+        rows[1].cost_usd,
+        opencode_core::agent::compute_cost_usd(&model, &rows[1].usage)
+    );
+}
+
+#[tokio::test]
+async fn session_compaction_route_avoids_explore_when_a_custom_model_is_missing() {
+    use opencode_core::agent::{CompactionOptions, CompactionRoute};
+    let explore = Arc::new(ScriptedProvider::new(vec![]));
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![text("answer"), usage(175_000, 2), done()]),
+            Script::ok(vec![text("Local summary"), done()]),
+        ])
+        .with_subagent(SubagentConfig::new(explore.clone(), cheap_model())),
+    );
+    h.runner = AgentRunner::new_with_compaction(
+        h.runner.config().clone(),
+        CompactionOptions {
+            route: CompactionRoute::Session,
+            ..Default::default()
+        },
+    );
+    h.run("question").await.unwrap();
+    assert_eq!(context_compacted(h.events())[0].1, "Local summary");
+    assert_eq!(h.requests().len(), 2);
+    assert!(explore.requests().is_empty());
+}
