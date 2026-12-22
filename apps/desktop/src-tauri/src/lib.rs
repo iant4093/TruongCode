@@ -599,6 +599,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             browser::browser_find,
             browser::browser_find_clear,
             browser::browser_zoom,
+            browser::browser_page_reference,
             browser::browser_selection,
             browser::browser_clear_selection,
             browser::browser_console,

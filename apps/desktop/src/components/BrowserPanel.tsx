@@ -47,6 +47,7 @@ import {
   Download,
   ExternalLink,
   Globe2,
+  Link2,
   Info,
   Loader2,
   Minus,
@@ -77,6 +78,7 @@ import {
   openBrowserTab,
   pickBrowserHarPath,
   readBrowserDownloads,
+  readBrowserPageReference,
   readBrowserSelection,
   readBrowserConsole,
   readBrowserNetwork,
@@ -95,6 +97,8 @@ import { selectionNotice } from '../lib/openIn';
 import {
   BROWSER_EMPTY_SELECTION_NOTICE,
   browserPageTitle,
+  browserPageQuote,
+  browserReferenceOrigin,
   browserSelectionQuote,
   browserStatusLabel,
   browserTabLabel,
@@ -136,7 +140,7 @@ export interface BrowserPanelProps {
   open: boolean;
   /** Whether the native page may be on screen: workbench, no App overlay. */
   active: boolean;
-  /** T53: add a selected-page-text quote card to the composer (App's
+  /** Add a page reference or selected-page-text quote card to the composer (App's
    * `handleAddQuote`: normalize/cap/dedupe/limit + focus the composer). */
   onQuote?: (draft: QuoteDraft) => void | boolean;
   /** A workspace/chat/draft change retires a pending page selection. */
@@ -160,6 +164,8 @@ export const BrowserPanel = memo(function BrowserPanel({
   const [dismissedError, setDismissedError] = useState<string | null>(null);
   const [domBlocked, setDomBlocked] = useState(false);
   const [notice, setNotice] = useState('');
+  const addingPage = useRef(false);
+  const [pagePending, setPagePending] = useState(false);
   // T76: Console/Network diagnostics sheet (docked below the native page;
   // BrowserPanel owns polling + clearing, BrowserDiagnostics is presentational).
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
@@ -234,7 +240,7 @@ export const BrowserPanel = memo(function BrowserPanel({
   useLayoutEffect(() => {
     // Invalidate even if the old chat or overlay is back before IPC settles.
     return () => { selectionTicket.current += 1; controlTicket.current += 1; };
-  }, [open, active, visible, domBlocked, quoteScope]);
+  }, [open, active, visible, domBlocked, quoteScope, !!onQuote]);
 
   // An IPC response may update the panel but must not move focus after
   // another user action (including a click back into the composer).
@@ -822,21 +828,52 @@ export const BrowserPanel = memo(function BrowserPanel({
     [beginControl, commit],
   );
 
+  const pageOrigin = onQuote && canPoll && !domBlocked && !browser.error &&
+    !addressReview && addressOwner.current === undefined
+    ? browserReferenceOrigin(browserControl(browser)) : null;
+  async function addPageReference() {
+    if (!pageOrigin || !onQuote || addingPage.current || addressOwner.current !== undefined) return;
+    const control = beginControl();
+    if (!control) return;
+    const ticket = selectionTicket.current;
+    const focus = document.activeElement;
+    const current = () => ticket === selectionTicket.current && control.active() && control.samePage() &&
+      focus === document.activeElement && !browserRef.current.error;
+    addingPage.current = true;
+    setPagePending(true);
+    setNotice('');
+    try {
+      const reference = await readBrowserPageReference(control.owner);
+      if (!current()) return;
+      const card = browserPageQuote(control.owner, reference);
+      if (!card) setNotice('The browser page changed. Try adding the current page again.');
+      else if (onQuote(card) !== false) setNotice('Page reference added to the draft.');
+    } catch {
+      if (current()) setNotice('Could not add the current page. Wait for it to load and try again.');
+    } finally {
+      addingPage.current = false;
+      setPagePending(false);
+    }
+  }
+
   // T53: quote the page's current selection. Empty → short inline notice
   // (`Select text in the page first.`); otherwise App's `handleAddQuote` adds a
   // `Browser · <host>` card, caps at 1200 chars, and focuses the composer.
   const quoteSelection = useCallback(async () => {
     const state = browserRef.current;
-    if (!onQuote || !canPollRef.current || domBlockedRef.current || !state.page_open ||
-        state.loading || !state.active_tab_id || state.navigation == null) return;
+    if (!onQuote || !canPollRef.current || domBlockedRef.current || !windowVisible() ||
+        domOverlayOpen(document) || !state.page_open || state.loading || !state.active_tab_id ||
+        state.navigation == null || state.active_tab_id !== browser.active_tab_id ||
+        state.navigation !== browser.navigation || state.url !== browser.url) return;
     const page = { tab_id: state.active_tab_id, navigation: state.navigation, url: state.url };
+    const origin = document.activeElement;
     const ticket = ++selectionTicket.current;
     const current = () => ticket === selectionTicket.current && canPollRef.current &&
-      !domBlockedRef.current;
+      windowVisible() && !domBlockedRef.current && !domOverlayOpen(document);
     setNotice('');
     try {
       const selection = await readBrowserSelection(page);
-      if (!current() || selection.url !== page.url) return;
+      if (!current() || document.activeElement !== origin || selection.url !== page.url) return;
       const draft = browserSelectionQuote(selection);
       if (draft === null) {
         setNotice(BROWSER_EMPTY_SELECTION_NOTICE);
@@ -844,12 +881,13 @@ export const BrowserPanel = memo(function BrowserPanel({
       }
       // A duplicate, rejected or stale quote must not clear a selection.
       if (onQuote(draft) !== false && current()) {
-        void clearBrowserSelection(page).catch(() => undefined);
+        const owner = selection.capture ? { ...page, capture: selection.capture } : page;
+        void clearBrowserSelection(owner).catch(() => undefined);
       }
     } catch (reason: unknown) {
       if (current()) setNotice(describeBrowserError(reason));
     }
-  }, [onQuote]);
+  }, [browser, onQuote]);
 
   const claimAddress = useCallback(() => {
     if (addressOwner.current !== undefined) return;
@@ -1340,6 +1378,27 @@ export const BrowserPanel = memo(function BrowserPanel({
               <Plus size={13} aria-hidden="true" />
             </button>
           </div>
+          <button
+            type="button"
+            className="browser-tool-button"
+            aria-label="Add page to chat"
+            title={pageOrigin
+              ? `Add ${pageOrigin} and a tab reference to the draft. The page title and full address stay private.`
+              : addressOwner.current !== undefined
+                ? 'Finish editing the address before adding the page.'
+                : 'Load a web page and open an editable chat to add a reference.'}
+            disabled={!pageOrigin}
+            aria-busy={pagePending || undefined}
+            aria-disabled={pagePending || undefined}
+            onKeyDown={(event) => {
+              if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+            }}
+            onClick={(event) => { if (event.detail <= 1) void addPageReference(); }}
+            data-browser-add-page
+          >
+            {pagePending ? <Loader2 size={13} className="spin" aria-hidden="true" /> : <Link2 size={13} aria-hidden="true" />}
+            <span>Add page</span>
+          </button>
           <button
             type="button"
             className="browser-tool-button"

@@ -37,10 +37,12 @@ import {
   readBrowserConsole,
   readBrowserNetwork,
   readBrowserSelection,
+  readBrowserPageReference,
   revealBrowserDownload,
   setBrowserBounds,
   type BrowserDownload,
   type BrowserDownloadStatus,
+  type BrowserPageReference,
   type BrowserDownloadsSnapshot,
   type BrowserState,
 } from '../contract';
@@ -73,6 +75,7 @@ vi.mock('../contract', async (importOriginal) => {
     focusBrowserTab: vi.fn(),
     openBrowserExternal: vi.fn(),
     readBrowserSelection: vi.fn(),
+    readBrowserPageReference: vi.fn(),
     clearBrowserSelection: vi.fn(),
     readBrowserConsole: vi.fn(),
     readBrowserNetwork: vi.fn(),
@@ -1281,6 +1284,107 @@ it('keeps the live browser owner if the startup snapshot completes after a tab e
   expect(readBrowserNetwork).toHaveBeenCalledExactlyOnceWith({ tabId: 'tab_live', limit: 250, includeBodies: true });
 });
 
+describe('explicit browser page notes', () => {
+  const initial = { ...STATE_ONE, url: 'https://example.test/private?query=DEMO#hidden', title: 'DEMO',
+    sequence: 10, navigation: 8 };
+  const reference = { tab_id: TAB_ONE, origin: 'https://example.test', navigation: 8 };
+  const button = () => q('[data-browser-add-page]') as HTMLButtonElement;
+
+  function pending() {
+    let release!: (ref: BrowserPageReference) => void;
+    vi.mocked(readBrowserPageReference).mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    click(button());
+    return (value = reference) => act(async () => release(value));
+  }
+
+  it('adds only the current origin and tab without navigation, selection, or duplicate activation', async () => {
+    const onQuote = vi.fn(() => true);
+    await renderPanel(initial, { onQuote, quoteScope: 'chat A' });
+    expect(readBrowserPageReference).not.toHaveBeenCalled();
+    expect(button().disabled).toBe(false);
+    expect(button().title).not.toMatch(/private\?|DEMO|hidden/);
+    const release = pending();
+    expect(button().getAttribute('aria-busy')).toBe('true');
+    click(button());
+    expect(readBrowserPageReference).toHaveBeenCalledExactlyOnceWith({
+      tab_id: TAB_ONE, url: initial.url, navigation: 8, sequence: 10, page_open: true, loading: false,
+    });
+    await release();
+    expect(onQuote).toHaveBeenCalledExactlyOnceWith({
+      role: 'browser', detail: 'example.test', turnId: '', messageId: null,
+      text: 'Page on https://example.test\nBrowser tab tab_one, navigation 8',
+    });
+    expect(q('[data-browser-notice]')?.textContent).toBe('Page reference added to the draft.');
+    expect(readBrowserSelection).not.toHaveBeenCalled();
+    expect(clearBrowserSelection).not.toHaveBeenCalled();
+    expect(navigateBrowser).not.toHaveBeenCalled();
+    expect(focusBrowser).not.toHaveBeenCalled();
+    act(() => { button().dispatchEvent(new MouseEvent('click', { detail: 2, bubbles: true })); });
+    expect(readBrowserPageReference).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects mismatched, delayed, hidden, changed chat, moved focus and reloaded page results', async () => {
+    const onQuote = vi.fn(() => true);
+    await renderPanel(initial, { onQuote, quoteScope: 'chat A' });
+    const update = (scope: string, active = true) => act(() =>
+      root.render(createElement(BrowserPanel, { open: true, active, quoteScope: scope, onQuote, onClose: () => {} })));
+    await pending()({ ...reference, tab_id: TAB_TWO });
+    await pending()({ ...reference, origin: 'https://example.test/private' });
+    const chat = pending();
+    update('chat B');
+    update('chat A');
+    await chat();
+    const modal = pending();
+    update('chat A', false);
+    update('chat A');
+    await modal();
+    const focus = pending();
+    act(() => { q('[data-browser-url]')?.focus(); });
+    await focus();
+    const stale = pending();
+    act(() => lastStateHandler?.({ ...initial, sequence: 11, navigation: 9 }));
+    await stale();
+    expect(readBrowserPageReference).toHaveBeenCalledTimes(6);
+    expect(onQuote).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(q('[data-browser-url]'));
+  });
+
+  it('does not attach an address draft or claim success when the composer rejects an addition', async () => {
+    const onQuote = vi.fn(() => false);
+    await renderPanel(initial, { onQuote });
+    await pending()();
+    expect(onQuote).toHaveBeenCalledOnce();
+    expect(q('[data-browser-notice]')).toBeNull();
+    const field = q('[data-browser-url]') as HTMLInputElement;
+    act(() => { field.focus(); });
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(field, 'https://other.test/');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(button().disabled).toBe(true);
+    click(button());
+    expect(readBrowserPageReference).toHaveBeenCalledTimes(1);
+    expect(field.value).toBe('https://other.test/');
+  });
+
+  it('disables page notes on blank, loading and failed tabs', async () => {
+    const onQuote = vi.fn(() => true);
+    await renderPanel(initial, { onQuote });
+    for (const state of [
+      { ...initial, sequence: 11, url: 'about:blank' },
+      { ...initial, sequence: 12, loading: true },
+      { ...initial, sequence: 13, error: 'load failed' },
+      { ...initial, sequence: 14, page_open: false },
+    ]) {
+      act(() => lastStateHandler?.(state));
+      expect(button().disabled).toBe(true);
+      click(button());
+    }
+    expect(readBrowserPageReference).not.toHaveBeenCalled();
+    expect(onQuote).not.toHaveBeenCalled();
+  });
+});
+
 describe('ordered native browser state and selection ownership', () => {
   const initial = { ...STATE_ONE, sequence: 10, navigation: 7 };
   const second = { ...stateFor(TAB_TWO, 'https://page.example/second', 'Second'), sequence: 13, navigation: 8 };
@@ -1342,6 +1446,27 @@ describe('ordered native browser state and selection ownership', () => {
     await release();
     expect(add).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ role: 'browser', text: quote.text }));
     expect(clearBrowserSelection).toHaveBeenCalledExactlyOnceWith(page);
+  });
+
+  it('acknowledges only the latest accepted capture and never copies its receipt to the quote', async () => {
+    const add = vi.fn(() => true);
+    await renderPanel(initial, { onQuote: add });
+    const first = waitForQuote();
+    const last = waitForQuote();
+    const old = { ...quote, capture: 'old-receipt' };
+    const current = { ...quote, capture: 'current-receipt' };
+    await last(current);
+    await first(old);
+    expect(add).toHaveBeenCalledExactlyOnceWith({
+      role: 'browser', text: quote.text, turnId: '', messageId: null, detail: '127.0.0.1',
+    });
+    expect(clearBrowserSelection).toHaveBeenCalledExactlyOnceWith({ ...page, capture: current.capture });
+    const interrupted = waitForQuote();
+    act(() => { q('[data-browser-url]')?.focus(); });
+    await interrupted(current);
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(clearBrowserSelection).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(q('[data-browser-url]'));
   });
 
   it('does not clear a rejected quote or quote a changed page, same URL reload or replaced tab', async () => {

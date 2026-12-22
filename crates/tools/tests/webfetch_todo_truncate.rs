@@ -1281,3 +1281,106 @@ async fn webfetch_deep_markup_falls_back_to_text_and_decoded_control_bytes_are_r
     assert!(!err.to_string().contains("private"));
     assert!(err.to_string().contains("binary"));
 }
+
+#[tokio::test]
+async fn todowrite_supports_omitted_and_mixed_ids_and_names_active_items() {
+    let temp = TempDir::new().unwrap();
+    let events = EventBus::default();
+    let mut receiver = events.subscribe();
+    let permissions = Permissions::denying();
+    let ctx = context(temp.path(), permissions.clone(), events);
+    let tool = TodoWriteTool::new();
+    assert_eq!(
+        tool.definition().parameters["properties"]["todos"]["items"]["required"],
+        json!(["content", "status"])
+    );
+    let input = json!({"todos":[
+       {"content":"Review \"module\"","status":"in_progress"},
+       {"content":"Run checks","id":"todo-1","status":"pending"},
+       {"content":"Review \"module\"","status":"completed"}
+    ]});
+    let output = tool.execute(input.clone(), &ctx).await.unwrap();
+    let expected = json!([
+         {"content":"Review \"module\"","status":"in_progress","id":"todo-2"},
+         {"content":"Run checks","status":"pending","id":"todo-1"},
+         {"content":"Review \"module\"","status":"completed","id":"todo-3"}
+    ]);
+    assert_eq!(output.metadata["todos"], expected);
+    assert_eq!(
+        output.content,
+        r#"Todos updated: 1/3 completed, 1 in progress, 1 pending. In progress: "Review \"module\"""#
+    );
+    let event = receiver.try_recv().unwrap();
+    assert!(
+        matches!(event,AgentEvent::TodoListUpdated{session_id,todos} if session_id==ctx.session_id && json!(todos)==expected)
+    );
+    assert_eq!(
+        tool.execute(input, &ctx).await.unwrap().metadata["todos"],
+        expected
+    );
+    assert!(permissions.requests().is_empty());
+}
+
+#[test]
+fn todowrite_normalization_preserves_the_exact_label_budget_and_bounds_stored_ids() {
+    use opencode_core::agent::parse_todo_list;
+    let mut labels = vec![json!({"content":"🦀".repeat(256),"status":"pending"}); 32];
+    let parsed = parse_todo_list(&json!({"todos":labels})).unwrap();
+    let normalized = json!({"todos":parsed});
+    assert_eq!(
+        json!(parse_todo_list(&normalized).unwrap()),
+        normalized["todos"]
+    );
+    labels.push(json!({"content":"x","status":"completed"}));
+    assert!(parse_todo_list(&json!({"todos":labels})).is_err());
+    let mut rows: Vec<_> = (0..64)
+        .map(|i| json!({"id":format!("{i:0256}"),"content":"x","status":"pending"}))
+        .collect();
+    assert!(parse_todo_list(&json!({"todos":rows})).is_ok());
+    rows.push(json!({"content":"last","status":"pending"}));
+    assert!(parse_todo_list(&json!({"todos":rows})).is_err());
+}
+
+#[tokio::test]
+async fn todowrite_rejects_invalid_ids_and_multiline_or_oversized_labels_without_events() {
+    let temp = TempDir::new().unwrap();
+    let events = EventBus::default();
+    let mut receiver = events.subscribe();
+    let permissions = Permissions::denying();
+    let ctx = context(temp.path(), permissions.clone(), events);
+    let tool = TodoWriteTool::new();
+    for id in [
+        serde_json::Value::Null,
+        json!(1),
+        json!(""),
+        json!("   "),
+        json!("break\nline"),
+        json!("x".repeat(257)),
+    ] {
+        assert!(tool
+            .execute(
+                json!({"todos":[{"id":id,"content":"task","status":"pending"}]}),
+                &ctx
+            )
+            .await
+            .is_err());
+    }
+    for label in [
+        "".to_owned(),
+        "line\nbreak".to_owned(),
+        "🦀".repeat(257),
+        "unsafe\u{202e}".to_owned(),
+    ] {
+        assert!(tool
+            .execute(
+                json!({"todos":[{"content":label,"status":"pending"}]}),
+                &ctx
+            )
+            .await
+            .is_err());
+    }
+    let too_many = vec![json!({"content":"x","status":"pending"}); 513];
+    assert!(tool.execute(json!({"todos":too_many}), &ctx).await.is_err());
+    assert!(receiver.try_recv().is_err());
+    assert!(permissions.requests().is_empty());
+}

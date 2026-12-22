@@ -22,6 +22,7 @@ import type {
 } from '../contract';
 import { toolKey, type NoticeKind, type NoticeView, type ToolStepView, type TurnView } from './ledger';
 import type { WorkbenchState } from './workbench';
+import { displaySummary, reconcileTodos } from './todos';
 import { sameProjectPath } from './projects';
 
 /** Why a background turn ended, as shown by the background-finish toast. */
@@ -197,14 +198,15 @@ function compactionSummariesOf(messages: readonly MessageDto[]): Set<string> {
   const summaries = new Set<string>();
   for (const message of messages) {
     for (const part of message.parts) {
-      if (part.type === 'compaction') summaries.add(part.summary);
+      if (part.type === 'compaction') summaries.add(displaySummary(part.summary));
     }
   }
   return summaries;
 }
 
 /** A live `TurnView`-shaped view of the hidden running session. */
-export interface LiveRunningView {
+export interface LiveRunningView extends Pick<WorkbenchState,
+  'activeSessionId' | 'activeSession' | 'workspacePath' | 'busy' | 'todoInfo'> {
   turns: readonly TurnView[];
   streamingTurnId: string | null;
   todos: readonly TodoItem[];
@@ -464,7 +466,7 @@ export function overlayLiveSessionExtras(
 ): WorkbenchState {
   return {
     ...board,
-    todos: [...live.todos],
+    ...reconcileTodos(board, board, live),
     diagnostics: { ...live.diagnostics },
     alerts: [...live.alerts],
     ledgerNotices: [...live.ledgerNotices],

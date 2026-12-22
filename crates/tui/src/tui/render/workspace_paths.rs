@@ -27,6 +27,21 @@ fn path_text(row: &WorkspaceRow) -> Option<&str> {
         .filter(|s| !s.is_empty() && !s.chars().any(hidden))
 }
 
+// Underline blanks where they could blend into row padding. Preserve
+// the actual path characters so copying still produces the same spaces.
+fn path_line(text: &str) -> Line<'static> {
+    let middle = text.trim_start();
+    let prefix = &text[..text.len() - middle.len()];
+    let body = middle.trim_end();
+    let suffix = &middle[body.len()..];
+    let mark = Style::new().add_modifier(Modifier::UNDERLINED);
+    Line::from(vec![
+        Span::styled(prefix.to_owned(), mark),
+        Span::raw(body.to_owned()),
+        Span::styled(suffix.to_owned(), mark),
+    ])
+}
+
 fn layout(area: Rect, menu: &WorkspaceMenu) -> Layout {
     let width = area.width.saturating_sub(2).min(100);
     let inner = usize::from(width.saturating_sub(2));
@@ -42,7 +57,10 @@ fn layout(area: Rect, menu: &WorkspaceMenu) -> Layout {
             } else {
                 text.to_owned()
             };
-            markdown::wrap_line(Line::raw(display), inner, WrapMode::Hard, &[])
+            markdown::wrap_ranges(&display, inner, WrapMode::Hard)
+                .into_iter()
+                .map(|part| path_line(&display[part]))
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default();
     // Reserve a query, selected label and hint around the complete path.

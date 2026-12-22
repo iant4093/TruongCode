@@ -3192,6 +3192,8 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 .todo-text {
   min-width: 0;
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
 }
 
 .diag-list {
@@ -29298,19 +29300,34 @@ html[data-resolved-scheme='light'] .browser-dl-notice.is-error {
   }
 }
 
-/* T95: adding the Downloads control can need a few extra pixels in the 520px
-   dock once its active/failed badges appear. Let the tools row wrap (Quote
-   selection right-aligns on the second line) instead of overflowing; the
-   existing ≤430px container rule still hides button text on very narrow docks.
-   The page content rect shrinks by the wrapped row height and the native
-   child webview is re-framed by BrowserPanel's rAF loop like any other row. */
+/* Keep all actions reachable if badges need an extra line. BrowserPanel
+   measures the resulting page rectangle before placing the native view. */
 .browser-tools {
   flex-wrap: wrap;
   row-gap: 3px;
 }
 
-.browser-tools > [data-browser-quote] {
+.browser-tools > [data-browser-add-page] {
   margin-left: auto;
+}
+
+/* Keep the two quote actions distinct when docked next to a chat. */
+@container browser-panel (max-width: 610px) {
+  .browser-tools :is([data-browser-diagnostics-toggle], [data-browser-downloads-toggle]) > span:not(.browser-tool-badge) {
+    display: none;
+  }
+}
+
+@container browser-panel (max-width: 475px) {
+  .browser-tools [data-browser-find-toggle] > span {
+    display: none;
+  }
+}
+
+@container browser-panel (max-width: 300px) {
+  .browser-tools .browser-tool-button {
+    padding-inline: 5px;
+  }
 }
 
 /* ---------------------------------------------------- T107 Secrets page -- */

@@ -378,6 +378,7 @@ pub(crate) struct SubagentRuntime {
     pub(super) new_tracker: Option<fn() -> Arc<dyn FileTracker>>,
     pub(super) models: Option<Arc<dyn super::ChildModelResolver>>,
     pub(super) directory: super::cwd::DirectorySource,
+    pub(super) tasks: super::task_list::TaskPolicy,
     pub(super) locks: Arc<super::dispatch::MutationLocks>,
     pub(super) shell_wait: bool,
     pub(super) shell_kill: bool,
@@ -705,6 +706,7 @@ impl SubagentTool {
         child.locks = runtime.locks.clone();
         child.active_children = self.active_children.descendant();
         child.directory = runtime.directory.clone();
+        child.tasks = runtime.tasks.clone();
         if let Some(leaf) = &self.leaf {
             child.explore_budget = Some(leaf.budget.clone());
             child.config.max_steps_per_turn = leaf.max_steps as usize;

@@ -36,7 +36,7 @@ pub(crate) enum StreamStop {
 #[derive(Debug, Default)]
 pub(crate) struct StepAccumulator {
     /// Content parts in stream order (text / reasoning; tool calls are inserted
-    /// by [`StepAccumulator::finish_pending`] once the full arguments are known).
+    /// by [`StepAccumulator::finish_with_tasks`] once the full arguments are known).
     pub(crate) parts: Vec<MessagePart>,
     // The first header fixes each tool's position, even when argument deltas
     // arrive interleaved with other calls or the next signed thinking block.
@@ -177,7 +177,16 @@ impl StepAccumulator {
     /// Used both for completed steps and for interrupted (cancelled / failed)
     /// partial messages, so every emitted call ends up in the persisted
     /// assistant message and can receive a matching tool result.
-    pub(crate) fn finish_pending(&mut self) -> Vec<ParsedCall> {
+    #[cfg(test)]
+    fn finish_pending(&mut self) -> Vec<ParsedCall> {
+        self.finish_with_tasks(&super::task_list::TaskPolicy::default())
+    }
+
+    pub(super) fn finish_with_tasks(
+        &mut self,
+        tasks: &super::task_list::TaskPolicy,
+    ) -> Vec<ParsedCall> {
+        let mut guard = tasks.guard();
         if self.pending.is_empty() {
             return Vec::new();
         }
@@ -189,7 +198,8 @@ impl StepAccumulator {
         for (at, pending_call) in pending {
             self.parts.extend(content.by_ref().take(at - cursor));
             cursor = at;
-            let call = ParsedCall::from_pending(&pending_call);
+            let mut call = ParsedCall::from_pending(&pending_call);
+            guard.check_call(&mut call);
             self.parts.push(MessagePart::tool_call(
                 call.call_id.clone(),
                 call.name.clone(),

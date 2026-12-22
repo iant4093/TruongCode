@@ -567,6 +567,36 @@ async fn repeated_folder_names_show_distinct_parents_and_the_complete_selected_p
     row.target.path = std::path::PathBuf::from("short").join("blanks  ");
     let quoted = frame(&mut host, 120, 30);
     assert!(quoted.contains("blanks  ”"), "{quoted}");
+    // Both sides of the 24-cell boundary contain intentional blanks.
+    let Overlay::Workspaces(items) = &mut host.state.overlay else {
+        panic!("folder picker missing")
+    };
+    let target = &mut items.rows[items.matches[items.selected]].target;
+    target.path = std::path::PathBuf::from(format!("{}   界-end", "x".repeat(23)));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(28, 24)).unwrap();
+    terminal
+        .draw(|f| render::draw_interactive(f, &mut host.state))
+        .unwrap();
+    let rows = terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(28)
+        .collect::<Vec<_>>();
+    let top = rows
+        .iter()
+        .position(|row| row.iter().filter(|c| c.symbol() == "x").count() == 23)
+        .unwrap();
+    let underline = ratatui::style::Modifier::UNDERLINED;
+    for blank in [&rows[top][25], &rows[top + 1][2], &rows[top + 1][3]] {
+        assert_eq!(blank.symbol(), " ");
+        assert!(blank.modifier.contains(underline));
+    }
+    assert_eq!(rows[top + 1][4].symbol(), "界");
+    assert!(menu(&host).visible_folder.is_some());
+    frame(&mut host, 28, 8);
+    assert!(menu(&host).visible_folder.is_none());
+    assert!(host.state.choose_workspace(false).is_empty());
     for hidden in ['\u{202e}', '\u{200b}', '\u{2060}', '\u{feff}'] {
         let Overlay::Workspaces(items) = &mut host.state.overlay else {
             panic!("folder picker missing")

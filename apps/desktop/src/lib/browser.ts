@@ -11,6 +11,7 @@
 // immediate inline error without a round trip; a disagreement can never widen
 // what the browser actually loads.
 
+import type { BrowserControl, BrowserPageReference } from '../contract';
 import type { QuoteDraft } from './messageQuotes';
 
 export const BROWSER_MAX_URL_LENGTH = 8192;
@@ -436,6 +437,32 @@ export function browserSelectionQuote(selection: {
     turnId: '',
     messageId: null,
     detail: browserQuoteHost(selection.url),
+  };
+}
+
+export function browserReferenceOrigin(owner: BrowserControl | null): string | null {
+  if (!owner || !owner.page_open || owner.loading || !/^tab[_-][a-z0-9_-]{1,64}$/i.test(owner.tab_id) ||
+      !Number.isSafeInteger(owner.navigation) || owner.navigation < 0 ||
+      !Number.isSafeInteger(owner.sequence) || owner.sequence < 1 ||
+      !/^https?:\/\//i.test(owner.url)) return null;
+  const checked = normalizeBrowserUrl(owner.url);
+  if (!checked.ok) return null;
+  const origin = new URL(checked.url).origin;
+  return origin.length <= 320 ? origin : null;
+}
+
+/** Build the card from the verified origin and tab identifier only. Treat
+ * extra payload fields, including titles or paths, as untrusted. */
+export function browserPageQuote(owner: BrowserControl, reference: BrowserPageReference): QuoteDraft | null {
+  const origin = browserReferenceOrigin(owner);
+  if (!origin || reference?.origin !== origin || reference.tab_id !== owner.tab_id ||
+      reference.navigation !== owner.navigation) return null;
+  return {
+    role: 'browser',
+    text: `Page on ${origin}\nBrowser tab ${owner.tab_id}, navigation ${owner.navigation}`,
+    detail: browserQuoteHost(origin),
+    turnId: '',
+    messageId: null,
   };
 }
 

@@ -102,6 +102,7 @@ pub use draft_picks::DraftSelection;
 mod move_review;
 mod session_control;
 pub(crate) mod stats;
+mod task_replay;
 mod terminal_launch;
 pub(crate) mod workers;
 mod worktree_removal;
@@ -1010,7 +1011,7 @@ fn session_detail_for(
     Ok(SessionDetail {
         context_policy: context_policy(state),
         session: local_session_row(runtime, session),
-        messages: messages.iter().map(MessageDto::from).collect(),
+        messages: task_replay::visible(runtime, Some(session.id), &messages),
         model_id: model.id,
         mode,
         agent: agent.to_owned(),
@@ -9199,7 +9200,7 @@ impl AppRuntime {
                 dto
             }),
             sessions,
-            messages: messages.iter().map(MessageDto::from).collect(),
+            messages: task_replay::visible(&runtime, session.as_ref().map(|s| s.id), &messages),
             models: models(&runtime),
             warnings,
         };

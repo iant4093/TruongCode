@@ -28,9 +28,9 @@ import type {
   ReasoningVariant,
   SessionDetail,
   SessionDto,
-  TodoItem,
   WorkspaceSnapshot,
 } from '../contract';
+import { displaySummary, projectTodos, reconcileTodos, restoreTodos, type TodoView } from './todos';
 import { rootSessionIdFor } from './accessMode';
 import { recentReceipts, validExternalPrompt, type ExternalPrompt, type PromptReceipts } from './sessionHandoff';
 import { afterCompaction, emptyContext, measureStep, restoreContext, type ContextHistory } from './contextUsage';
@@ -40,6 +40,7 @@ import {
   requestAttachments,
   collectToolExtras,
   createTurn,
+  isTimelineHiddenTool,
   turnHasTool,
   turnStopNotice,
   type LedgerBlock,
@@ -58,7 +59,7 @@ import {
 } from './sessions';
 
 /** Everything the workbench renders for the active workspace. */
-export interface WorkbenchState {
+export interface WorkbenchState extends TodoView {
   contextHistory: ContextHistory;
   workspacePath: string;
   modelId: string;
@@ -99,7 +100,6 @@ export interface WorkbenchState {
   models: ModelDto[];
   warnings: string[];
   turns: TurnView[];
-  todos: TodoItem[];
   diagnostics: Record<string, LspDiagnostic[]>;
   /** FIFO queue of permission requests; the head is the open modal. */
   permissions: PermissionRequest[];
@@ -380,6 +380,7 @@ function startToolCall(
   event: Extract<AgentEvent, { type: 'tool_call_started' }>,
   now: number,
 ): TurnView {
+  if (isTimelineHiddenTool(event.name)) event = { ...event, arguments: null };
   const existingIndex = turn.tools.findIndex((tool) =>
     tool.callId === event.call_id && (tool.messageId === event.message_id || tool.messageId === null));
   if (existingIndex >= 0) {
@@ -433,6 +434,7 @@ function completeToolCall(
   const index = turn.tools.findIndex((tool) =>
     tool.callId === event.call_id && (tool.messageId === event.message_id || tool.messageId === null));
   const previous = index >= 0 ? turn.tools[index] : null;
+  const hidden = isTimelineHiddenTool(event.name || previous?.name || '');
   const seq = previous ? previous.seq : turn.sequence;
   const completed: ToolStepView = {
     callId: event.call_id,
@@ -442,11 +444,11 @@ function completeToolCall(
     argumentsText: previous?.argumentsText ?? 'null',
     status: event.is_error ? 'error' : 'completed',
     progress: '',
-    output: event.output,
+    output: hidden ? '' : event.output,
     isError: event.is_error,
     truncated: event.truncated,
-    images: event.images !== undefined ? normalizeToolResultImages(event.images) : (previous?.images ?? []),
-    diff: event.diff ?? previous?.diff ?? null,
+    images: hidden ? [] : event.images !== undefined ? normalizeToolResultImages(event.images) : (previous?.images ?? []),
+    diff: hidden ? null : event.diff ?? previous?.diff ?? null,
     durationMs:
       previous?.startedAt !== null && previous?.startedAt !== undefined
         ? Math.max(0, now - previous.startedAt)
@@ -746,6 +748,8 @@ export function adoptSentSession(
 export interface SnapshotOptions {
   /** Drop session-scoped extras (used when switching workspace/session). */
   fresh?: boolean;
+  /** Rewinds replace the conversation even when the chat ID stays the same. */
+  resetTodos?: boolean;
 }
 
 // A send starts under a temporary turn id. Recreating its card on the first
@@ -773,7 +777,7 @@ function differentKnownRequests(a: TurnView, b: TurnView): boolean {
  *
  * For a same-session resync (`fresh` false) this carries over:
  *  * inline notices + stop status for turns that already finished,
- *  * todo list and diagnostics (not part of `WorkspaceSnapshot`),
+ *  * in-flight plan updates and diagnostics,
  *  * banner/ledger notices,
  *  * live-only tool diff text + measured duration (merged by call id).
  */
@@ -906,7 +910,12 @@ export function stateFromSnapshot(
     models: snapshot.models,
     warnings: snapshot.warnings,
     turns,
-    todos: fresh ? [] : base.todos,
+    ...reconcileTodos(
+      { workspacePath: snapshot.workspace_path, activeSessionId: displayed?.id ?? null,
+        activeSession: displayed, busy: viewingRunning, turns },
+      restoreTodos(displayed?.id ?? null, snapshot.messages),
+      fresh || options.resetTodos ? undefined : previous,
+    ),
     diagnostics: fresh ? {} : base.diagnostics,
     // T70: a resync must not drop permission prompts still pending for other
     // concurrent sessions; prompts are resolved by id through permission events.
@@ -990,7 +999,10 @@ export function stateFromSessionDetail(
     runningSessionId,
     runningSessionIds,
     turns,
-    todos: [],
+    ...reconcileTodos({
+      workspacePath: state.workspacePath, activeSessionId: session.id,
+      activeSession: session, busy: viewingRunning, turns,
+    }, restoreTodos(session.id, detail.messages), state),
     diagnostics: {},
     permissions,
     alerts: [],
@@ -1032,6 +1044,7 @@ function applySessionCreated(
     sessions,
     activeSessionId: event.session_id,
     activeSession: session,
+    ...(state.activeSession?.created_at !== session.created_at ? { todos: [], todoInfo: undefined } : {}),
     draftModelId: undefined,
     mode: event.mode,
     modelId: event.model_id,
@@ -1451,7 +1464,8 @@ export function applyAgentEvent(
     }
     case 'tool_call_progress':
       return updateToolByCallId(scoped, event.call_id, (tool) =>
-        tool.status === 'running' ? { ...tool, progress: tool.progress + event.delta } : tool,
+        tool.status === 'running' && !isTimelineHiddenTool(tool.name)
+          ? { ...tool, progress: tool.progress + event.delta } : tool,
       );
     case 'tool_call_completed': {
       if (!acceptsStreamingEvents(scoped)) {
@@ -1481,13 +1495,15 @@ export function applyAgentEvent(
           sequence: seq + 1,
           blocks: [
             ...turn.blocks,
-            { kind: 'compaction', id: `compaction-${seq}`, seq, summary: event.summary },
+            { kind: 'compaction', id: `compaction-${seq}`, seq, summary: displaySummary(event.summary) },
           ],
         };
       });
     }
     case 'todo_list_updated':
-      return { ...scoped, todos: event.todos };
+      if (!state.busy || !state.workspacePath || !sessionId ||
+          state.activeSessionId !== sessionId || state.activeSession?.id !== sessionId) return state;
+      return { ...scoped, ...projectTodos(event.todos, 'live') };
     case 'steer_injected':
       return applySteerInjected(scoped, event, now);
     case 'step_finished': {
@@ -1557,7 +1573,7 @@ export function selectedTool(state: WorkbenchState): ToolStepView | null {
   }
   for (const turn of state.turns) {
     const tool = turn.tools.find((entry) => entry.callId === state.selectedToolCallId);
-    if (tool) {
+    if (tool && !isTimelineHiddenTool(tool.name)) {
       return tool;
     }
   }

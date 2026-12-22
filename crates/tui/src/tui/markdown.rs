@@ -111,6 +111,39 @@ fn unit_width(symbol: &str) -> usize {
     }
 }
 
+/// Byte ranges for one sanitized line of code or path text. Preserve
+/// every space, including indentation and the word separator at a break.
+/// An oversized grapheme gets its own row so a caller can refuse to clip it.
+pub(super) fn wrap_ranges(text: &str, width: usize, mode: WrapMode) -> Vec<std::ops::Range<usize>> {
+    let width = width.max(1);
+    let mut ranges = Vec::new();
+    let (mut start, mut end, mut columns) = (0, 0, 0);
+    let mut word = None;
+    for grapheme in Span::raw(text).styled_graphemes(Style::new()) {
+        let cells = unit_width(grapheme.symbol);
+        if end > start && columns + cells > width {
+            if let Some((cut, used)) = word.take() {
+                ranges.push(start..cut);
+                start = cut;
+                columns -= used;
+            }
+            // A word longer than a row may still need a hard break.
+            if end > start && columns + cells > width {
+                ranges.push(start..end);
+                start = end;
+                columns = 0;
+            }
+        }
+        end += grapheme.symbol.len();
+        columns += cells;
+        if mode == WrapMode::Word && grapheme.symbol.chars().all(char::is_whitespace) {
+            word = Some((end, columns));
+        }
+    }
+    ranges.push(start..text.len());
+    ranges
+}
+
 fn is_whitespace_unit(unit: &Unit) -> bool {
     unit.symbol.chars().all(char::is_whitespace)
 }
@@ -971,6 +1004,39 @@ mod tests {
         assert_eq!(cleaned, "a[31mred[0m    b\nc");
         assert!(!cleaned.contains('\x1b'));
         assert_eq!(sanitize("\u{0007}bell"), "bell");
+    }
+
+    #[test]
+    fn exact_wrap_keeps_every_cell_and_grapheme_for_paths_and_edits() {
+        let text = sanitize("  a bc\t界e\u{301} 👩\u{200d}🔬 extra-long\t  ");
+        let mut boundaries = vec![0];
+        let mut end = 0;
+        for part in Span::raw(&text).styled_graphemes(Style::new()) {
+            end += part.symbol.len();
+            boundaries.push(end);
+        }
+        for mode in [WrapMode::Hard, WrapMode::Word] {
+            assert_eq!(wrap_ranges("", 1, mode).first(), Some(&(0..0)));
+            for width in 0..=18 {
+                let ranges = wrap_ranges(&text, width, mode);
+                let mut joined = String::new();
+                for range in ranges {
+                    assert_eq!(range.start, joined.len());
+                    assert!(range.end > range.start && boundaries.contains(&range.end));
+                    let fragment = &text[range];
+                    let span = Span::raw(fragment);
+                    assert!(
+                        span.width() <= width.max(1)
+                            || span.styled_graphemes(Style::new()).count() == 1
+                    );
+                    joined.push_str(fragment);
+                }
+                assert_eq!(joined, text);
+            }
+        }
+        let sample = "one two  ";
+        assert_eq!(wrap_ranges(sample, 5, WrapMode::Word), [0..4, 4..9]);
+        assert_eq!(wrap_ranges(sample, 5, WrapMode::Hard), [0..5, 5..9]);
     }
 
     #[test]

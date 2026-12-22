@@ -337,6 +337,7 @@ impl AgentRunner {
         let _turn = self.turn_lock.lock().await;
         let session_id = self.config().session_id;
         let mut history = self.config().store.load_messages(session_id)?;
+        self.restore_tasks(&mut history);
         match self
             .attempt_compaction(&mut history, CompactionTrigger::Explicit, None)
             .await
@@ -439,7 +440,10 @@ impl AgentRunner {
             SummarizerStop::Cancelled => return CompactionAttempt::Cancelled,
             SummarizerStop::Failed(message) => return CompactionAttempt::Failed(message),
         };
-        let todos = self.latest_todos();
+        // Credential changes may have occurred during the summarizer call.
+        let todos = self
+            .latest_todos()
+            .filter(|rows| self.tasks.guard().safe(rows));
         let summary = append_todo_section(&summary, todos.as_deref().unwrap_or(&[]));
         let message = Message::new(
             session_id,

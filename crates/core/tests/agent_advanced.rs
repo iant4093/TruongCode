@@ -8270,3 +8270,180 @@ fn check_cancelled_meter(kind: opencode_core::agent::AuxiliaryKind) {
         opencode_core::agent::compute_cost_usd(&model, &rows[1].usage)
     );
 }
+
+fn task_pair(session: Uuid, contents: &str, failed: bool) -> [Message; 2] {
+    [
+        Message::new(
+            session,
+            Role::Assistant,
+            vec![MessagePart::tool_call(
+                "batch",
+                "todowrite",
+                json!({"todos":[{"content":contents,"status":"in_progress"}]}),
+            )],
+            1,
+        ),
+        Message::new(
+            session,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "batch",
+                "todowrite",
+                format!("Updated {contents}"),
+                failed,
+                false,
+            )],
+            2,
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn task_guard_restores_latest_paired_success_for_manual_compaction_and_rechecks_after_rewind()
+{
+    let mut h = harness(Options::new(vec![
+        Script::ok(vec![text("summary after reopen"), done()]),
+        Script::ok(vec![text("after a rewind"), done()]),
+        Script::ok(vec![text("after a clear"), done()]),
+    ]));
+    h.runner = h.runner.with_task_guard(|| Some(Box::new(|_| true)));
+    let first = task_pair(h.session_id, "first item", false);
+    let mut batch = task_pair(h.session_id, "current item", false);
+    batch[0].parts.insert(
+        0,
+        MessagePart::tool_call(
+            "earlier",
+            "todowrite",
+            json!({"todos":[{"content":"earlier item","status":"pending"}]}),
+        ),
+    );
+    batch[1].parts.push(MessagePart::tool_result(
+        "earlier",
+        "todowrite",
+        "earlier",
+        false,
+        false,
+    ));
+    let mut ambiguous = task_pair(h.session_id, "ambiguous", false);
+    let duplicate = ambiguous[1].parts[0].clone();
+    ambiguous[1].parts.push(duplicate);
+    let failed = task_pair(h.session_id, "failed", true);
+    let abandoned = task_pair(h.session_id, "no reply", false);
+    let mut clipped = task_pair(h.session_id, "truncated", false);
+    clipped[1].parts[0] = MessagePart::tool_result("batch", "todowrite", "partial", false, true);
+    for msg in first
+        .iter()
+        .chain(&batch)
+        .chain(&ambiguous)
+        .chain(&failed)
+        .chain(&clipped)
+        .chain(&abandoned[..1])
+    {
+        h.store.save_message(msg).unwrap();
+    }
+    let result = h.runner.compact_now().await.unwrap().unwrap();
+    assert!(
+        result
+            .summary
+            .contains("- [in_progress] current item (id: todo-1)"),
+        "{}",
+        result.summary
+    );
+    for absent in [
+        "earlier item",
+        "first item",
+        "failed",
+        "ambiguous",
+        "no reply",
+        "truncated",
+    ] {
+        assert!(!result.summary.contains(absent));
+    }
+    h.drain_events();
+    assert!(h.events().iter().any(|event|matches!(event,AgentEvent::TodoListUpdated{session_id,todos} if *session_id==h.session_id && todos.len()==1 && todos[0].content=="current item")));
+    assert_eq!(h.runner.latest_todos().unwrap()[0].content, "current item");
+
+    h.store.state.lock().unwrap().messages = first.to_vec();
+    h.run("Continue").await.unwrap();
+    assert_eq!(h.runner.latest_todos().unwrap()[0].content, "first item");
+    let mut clear = task_pair(h.session_id, "remove", false);
+    clear[0].parts[0] = MessagePart::tool_call("batch", "todowrite", json!({"todos":[]}));
+    for msg in &clear {
+        h.store.save_message(msg).unwrap();
+    }
+    h.run("Check").await.unwrap();
+    assert_eq!(h.runner.latest_todos(), Some(vec![]));
+}
+
+#[tokio::test]
+async fn task_guard_filters_before_store_tool_start_and_dispatch_and_removes_protected_replay() {
+    let tool = TodoWriteMock::new();
+    let mut h=harness(Options::new(vec![
+        Script::ok(vec![
+           call_start("blocked","todowrite"),
+           call_args("blocked",r#"{"todos":[{"id":"one","content":"private-","status":"pending"},{"content":"value","status":"completed"}]}"#),
+           call_start("safe","todowrite"),
+           call_args("safe",r#"{"todos":[{"content":"verify coverage","status":"in_progress","extra":"private-value"}]}"#),
+           done()
+        ]),
+        Script::ok(vec![text("done"),done()]),
+        Script::ok(vec![text("compacted"),done()]),
+    ]).with_tools(vec![tool.tool()]));
+    h.runner = h
+        .runner
+        .with_task_guard(|| Some(Box::new(|text| !text.contains("private-value"))));
+    h.run("keep a plan").await.unwrap();
+    assert_eq!(
+        tool.calls(),
+        [json!({"todos":[{"content":"verify coverage","status":"in_progress","id":"todo-1"}]})]
+    );
+    assert!(!format!("{:?}", h.messages(h.session_id)).contains("private-"));
+    assert!(!format!("{:?}", h.events()).contains("private-"));
+    assert!(h.events().iter().any(|e|matches!(e,AgentEvent::ToolCallCompleted{call_id,is_error:true,..} if call_id=="blocked")));
+    let mut legacy = task_pair(h.session_id, "private-value", false);
+    legacy[0]
+        .parts
+        .push(MessagePart::text("keep visible prose"));
+    for msg in &legacy {
+        h.store.save_message(msg).unwrap();
+    }
+    let compact = h.runner.compact_now().await.unwrap().unwrap();
+    assert_eq!(compact.summary, "compacted");
+    assert!(h.runner.latest_todos().is_none());
+    let last = h.requests().pop().unwrap();
+    assert!(!format!("{:?}", last.messages).contains("private-value"));
+    assert!(format!("{:?}", last.messages).contains("keep visible prose"));
+    // No destructive edit of local chat history.
+    assert!(format!("{:?}", h.messages(h.session_id)).contains("private-value"));
+}
+
+#[tokio::test]
+async fn task_guard_fails_closed_for_unavailable_credentials_and_malformed_replacement() {
+    let tool = TodoWriteMock::new();
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("check", "todowrite"),
+                call_args(
+                    "check",
+                    r#"{"todos":[{"content":"never-log-this","status":"pending"}]}"#,
+                ),
+                done(),
+            ]),
+            Script::ok(vec![text("done"), done()]),
+        ])
+        .with_tools(vec![tool.tool()]),
+    );
+    h.runner = h.runner.with_task_guard(|| None);
+    for msg in task_pair(h.session_id, "never-log-this", false) {
+        h.store.save_message(&msg).unwrap();
+    }
+    h.run("check").await.unwrap();
+    assert!(tool.calls().is_empty());
+    assert_eq!(h.runner.latest_todos(), None);
+    assert!(!format!("{:?}", h.events()).contains("never-log-this"));
+    assert!(h
+        .requests()
+        .iter()
+        .all(|request| !format!("{:?}", request.messages).contains("never-log-this")));
+}

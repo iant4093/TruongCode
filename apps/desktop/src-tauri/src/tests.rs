@@ -4960,6 +4960,20 @@ async fn browser_find_zoom_selection_ipc_validates_inputs_and_fails_cleanly_with
         .expect_err("a partial owner must not default to the active page");
     }
 
+    let control = json!({
+        "tab_id": "tab_1", "sequence": 3, "navigation": 1, "url": "https://example.test/",
+        "page_open": true, "loading": false
+    });
+    assert_eq!(
+        invoke_ipc(&webview, "browser_page_reference", json!({"owner":control}))
+            .expect_err("a page note cannot create a tab"),
+        json!(crate::browser::NO_PAGE_ERROR),
+    );
+    for args in [json!({}), json!({"owner":{"tab_id":"tab_1"}})] {
+        invoke_ipc(&webview, "browser_page_reference", args)
+            .expect_err("a page note must identify the exact document");
+    }
+
     // Clearing is an idempotent no-op without a page.
     invoke_ipc(&webview, "browser_find_clear", json!({})).expect("clear find no page");
     invoke_ipc(&webview, "browser_clear_selection", json!({})).expect("clear selection no page");
@@ -36636,6 +36650,7 @@ mod session_control;
 mod session_effort;
 mod settings_window;
 mod stats;
+mod task_replay;
 mod worker_activity;
 mod worker_guards;
 mod worktree_draft;

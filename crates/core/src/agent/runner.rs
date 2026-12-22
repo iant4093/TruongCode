@@ -783,6 +783,7 @@ pub struct AgentRunner {
     pub(crate) config: AgentRunnerConfig,
     pub(crate) locks: Arc<MutationLocks>,
     pub(super) directory: super::cwd::DirectorySource,
+    pub(super) tasks: super::task_list::TaskPolicy,
     pub(crate) turn_lock: Arc<Mutex<()>>,
     /// Live agent mode; starts as `config.mode` and is changed by
     /// [`AgentRunner::set_mode`].
@@ -1009,6 +1010,7 @@ impl AgentRunner {
         new_tracker: Option<fn() -> Arc<dyn FileTracker>>,
     ) -> Self {
         let directory = super::cwd::DirectorySource::default();
+        let tasks = super::task_list::TaskPolicy::default();
         let locks = Arc::new(MutationLocks::new());
         let active_children = super::threads::ActiveChildren::default();
         let delegation = super::delegation::Delegation::default();
@@ -1152,6 +1154,7 @@ impl AgentRunner {
                     models,
                     locks: locks.clone(),
                     directory: directory.clone(),
+                    tasks: tasks.clone(),
                     shell_wait: config.tools.iter().any(|t| t.name() == "bash_wait"),
                     shell_kill: config.tools.iter().any(|t| t.name() == "bash_kill"),
                     explore,
@@ -1183,6 +1186,7 @@ impl AgentRunner {
             config,
             locks,
             directory,
+            tasks,
             turn_lock: Arc::new(Mutex::new(())),
             mode: Arc::new(RwLock::new(mode)),
             todos: Arc::new(std::sync::Mutex::new(None)),
@@ -1614,6 +1618,7 @@ impl AgentRunner {
             Ok(messages) => messages,
             Err(error) => return Err(self.abort_turn(0, error)),
         };
+        self.restore_tasks(&mut history);
         // Freeze the set before persisting this turn's prompt. Steers and
         // screenshots returned by tools in this turn are protected as well.
         let mut media = super::media::MediaWindow::new(&history);
@@ -2005,7 +2010,7 @@ impl AgentRunner {
                 .then_some((usage, cost_usd));
             match stop {
                 StreamStop::Cancelled => {
-                    let calls = accumulator.finish_pending();
+                    let calls = accumulator.finish_with_tasks(&self.tasks);
                     let saved = self.persist_interrupted_message(
                         assistant_id,
                         accumulator.parts,
@@ -2028,7 +2033,7 @@ impl AgentRunner {
                     }
                 }
                 StreamStop::Failed(error) => {
-                    let calls = accumulator.finish_pending();
+                    let calls = accumulator.finish_with_tasks(&self.tasks);
                     let synthetic =
                         format!("Tool not executed because the provider stream failed: {error}");
                     self.emit(AgentEvent::Error {
@@ -2054,7 +2059,7 @@ impl AgentRunner {
                     };
                 }
                 StreamStop::Done(finish) => {
-                    let calls = accumulator.finish_pending();
+                    let calls = accumulator.finish_with_tasks(&self.tasks);
                     let mut parts = accumulator.parts;
                     parts.push(step_meta_part(&config.model, usage, cost_usd));
                     let assistant = Message {

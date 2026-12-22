@@ -18,6 +18,7 @@ import type {
   TurnStopReason,
 } from '../contract';
 import { displayDocumentName } from './attachments';
+import { displaySummary } from './todos';
 import { prettyJson } from './format';
 
 export type NoticeKind = 'info' | 'success' | 'warning' | 'error';
@@ -289,7 +290,7 @@ const TIMELINE_HIDDEN_TOOLS: ReadonlySet<string> = new Set(['todowrite']);
 
 /** Whether a tool row is transcript noise rather than a visible step. */
 export function isTimelineHiddenTool(name: string): boolean {
-  return TIMELINE_HIDDEN_TOOLS.has(name.trim().toLowerCase());
+  return typeof name === 'string' && TIMELINE_HIDDEN_TOOLS.has(name.trim().toLowerCase());
 }
 
 /**
@@ -430,7 +431,7 @@ function appendBlockDraft(
   const seq = turn.sequence;
   turn.sequence += 1;
   if (block.kind === 'compaction') {
-    turn.blocks.push({ kind: 'compaction', id: `compaction-${seq}`, seq, summary: block.summary });
+    turn.blocks.push({ kind: 'compaction', id: `compaction-${seq}`, seq, summary: displaySummary(block.summary) });
   } else {
     turn.blocks.push({
       kind: block.kind,
@@ -481,6 +482,8 @@ function upsertToolCallDraft(
   results: ReadonlyMap<string, ToolResultInfo>,
   lookupPrevious: (messageId: string | null, callId: string) => ToolStepView | undefined,
 ): ToolStepView {
+  // Keep call identities for the ledger without duplicating raw plan data.
+  if (isTimelineHiddenTool(part.name)) part = { ...part, arguments: null };
   const existing = index.byOwner.get(toolKey(messageId, part.call_id));
   if (existing) {
     existing.name = part.name;
@@ -518,6 +521,7 @@ function upsertToolResultDraft(
   part: Extract<MessageDto['parts'][number], { type: 'tool_result' }>,
   lookupPrevious: (messageId: string | null, callId: string) => ToolStepView | undefined,
 ): void {
+  if (isTimelineHiddenTool(part.name)) part = { ...part, output: '', images: [] };
   const existing = index.latest.get(part.call_id);
   if (existing) {
     existing.name = part.name || existing.name;
@@ -577,12 +581,13 @@ export function buildTurnsFromMessages(
         owners.set(part.call_id, message.id);
       }
       if (part.type === 'tool_result') {
+        const hidden = isTimelineHiddenTool(part.name);
         results.set(toolKey(owners.get(part.call_id) ?? null, part.call_id), {
           name: part.name,
-          output: part.output,
+          output: hidden ? '' : part.output,
           isError: part.is_error,
           truncated: part.truncated,
-          images: normalizeToolResultImages(part.images),
+          images: hidden ? [] : normalizeToolResultImages(part.images),
         });
       }
     }

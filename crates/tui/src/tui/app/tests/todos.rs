@@ -441,3 +441,25 @@ fn todos_reducer_without_filters_keeps_only_the_requested_sessions_statuses() {
     state.apply_event(&event);
     assert!(state.current_todos().is_empty());
 }
+
+#[tokio::test]
+async fn todos_restore_missing_ids_without_exposing_server_keys_or_accepting_null() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let session = host.runtime.repository.get_session(id).unwrap().unwrap();
+    let mut messages = pair(id, "replaced", false);
+    let mut args = json!({"todos":[{"content":"Review parser","status":"in_progress"},{"id":"server-id","content":"Compile","status":"pending"}]});
+    messages[0].parts[0] = MessagePart::tool_call("a", "todowrite", args.clone());
+    host.activate_session(session.clone(), &messages).await;
+    assert_eq!(host.state.todos.len(), 2);
+    assert_eq!(host.state.todos[0].content, "Review parser");
+    assert_eq!(host.state.todos[1].id, "2");
+    args["todos"][0]["id"] = serde_json::Value::Null;
+    messages[0].parts[0] = MessagePart::tool_call("a", "todowrite", args);
+    host.activate_session(session, &messages).await;
+    assert!(host.state.todos.is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

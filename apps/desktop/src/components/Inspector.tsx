@@ -89,11 +89,12 @@ export interface InspectorProps {
   open: boolean;
   tool: ToolStepView | null;
   todos: readonly TodoItem[];
+  todoSummary?: { done: number; total: number };
   warnings: readonly string[];
   diagnostics: Record<string, LspDiagnostic[]>;
 }
 
-function InspectorImpl({ open, tool, todos, warnings, diagnostics }: InspectorProps) {
+function InspectorImpl({ open, tool, todos, todoSummary, warnings, diagnostics }: InspectorProps) {
   const [tab, setTab] = useState<InspectorTab>('output');
   const trackedCallId = useRef<string | null>(null);
   const trackedHadDiff = useRef(false);
@@ -110,7 +111,7 @@ function InspectorImpl({ open, tool, todos, warnings, diagnostics }: InspectorPr
     : '';
   const diagnosticCounts = countDiagnostics(diagnostics);
   const diagnosticEntries = Object.entries(diagnostics).filter(([, list]) => list.length > 0);
-  const plan = todoProgress(todos);
+  const plan = todoSummary ?? todoProgress(todos);
   const planPercent = plan.total > 0 ? Math.round((plan.done / plan.total) * 100) : 0;
   const effectiveTab: InspectorTab = tab === 'diff' && !hasDiff ? 'output' : tab;
 
@@ -288,13 +289,16 @@ function InspectorImpl({ open, tool, todos, warnings, diagnostics }: InspectorPr
               >
                 <div style={{ width: `${planPercent}%` }} />
               </div>
+              {plan.total > todos.length && (
+                <p className="muted inspector-note">Showing the first {todos.length} tasks.</p>
+              )}
               <ul className="todo-list">
-                {todos.map((todo) => (
-                  <li key={todo.id} className={`todo todo-${todo.status}`}>
+                {todos.map((todo, index) => (
+                  <li key={index} className={`todo todo-${todo.status}`}>
                     <span className="todo-icon">
                       <TodoIcon status={todo.status} />
                     </span>
-                    <span className="todo-text">{todo.content}</span>
+                    <bdi className="todo-text">{todo.content}</bdi>
                     <span className="sr-only">{todoStatusLabel(todo.status)}</span>
                   </li>
                 ))}

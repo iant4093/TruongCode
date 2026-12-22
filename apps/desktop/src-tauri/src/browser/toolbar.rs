@@ -4,10 +4,19 @@ use super::{
     browser_address, frame, resolve_page_index, BrowserInner, BrowserManager, BrowserPanelState,
     BrowserTarget, NO_WINDOW_ERROR,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 const CHANGED: &str = "The browser tab or page changed. Try the action again.";
+
+/// Only the site and an ephemeral tab/document handle may leave the
+/// browser as a page note. The title and path can both carry private data.
+#[derive(Debug, Serialize)]
+pub struct BrowserPageReference {
+    tab_id: String,
+    navigation: u64,
+    origin: String,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +36,27 @@ impl BrowserControl {
             return Err(CHANGED.to_owned());
         }
         Ok(())
+    }
+
+    pub(super) fn page_reference(
+        &self,
+        inner: &BrowserInner,
+    ) -> Result<BrowserPageReference, String> {
+        self.verify(inner)?;
+        let tab = inner.active_tab().ok_or(CHANGED)?;
+        if !tab.state.page_open || tab.state.loading || tab.state.error.is_some() {
+            return Err(CHANGED.to_owned());
+        }
+        let url = super::validate_browser_url(&tab.state.url).map_err(|_| CHANGED.to_owned())?;
+        let origin = url.origin().ascii_serialization();
+        if !matches!(url.scheme(), "http" | "https") || origin.len() > 320 {
+            return Err(CHANGED.to_owned());
+        }
+        Ok(BrowserPageReference {
+            tab_id: tab.id.clone(),
+            navigation: tab.nav_generation,
+            origin,
+        })
     }
 
     // A capture locks the page, but closing or leaving its tab must still work.
@@ -159,6 +189,70 @@ mod tests {
             page_open: tab.state.page_open,
             loading: tab.state.loading,
         }
+    }
+
+    #[test]
+    fn page_notes_include_only_the_verified_origin_and_live_tab_identity() {
+        let mut inner = BrowserInner::new();
+        inner.new_tab();
+        inner.visible = true;
+        inner.tabs[0].state.page_open = true;
+        inner.tabs[0].state.title = "DEMO_PRIVATE_TITLE".into();
+        inner.tabs[0].state.url =
+            "https://example.test:8443/private/path?query=hidden#token".into();
+        inner.ordered(inner.snapshot());
+        let current = owner(&inner);
+        let note = current.page_reference(&inner).unwrap();
+        assert_eq!(
+            serde_json::to_value(note).unwrap(),
+            serde_json::json!({
+                "tab_id": current.tab_id,
+                "navigation": current.navigation,
+                "origin": "https://example.test:8443"
+            })
+        );
+        inner.tabs[0].state.url = "http://[::1]:4173/app".into();
+        assert_eq!(
+            owner(&inner).page_reference(&inner).unwrap().origin,
+            "http://[::1]:4173"
+        );
+        for url in [
+            "about:blank",
+            "https://user:private@example.test/",
+            "http://example.test/",
+            "file:///private",
+        ] {
+            inner.tabs[0].state.url = url.into();
+            assert_eq!(owner(&inner).page_reference(&inner).unwrap_err(), CHANGED);
+        }
+    }
+
+    #[test]
+    fn page_notes_reject_inactive_hidden_loading_failed_and_replaced_documents() {
+        let mut inner = BrowserInner::new();
+        inner.new_tab();
+        inner.new_tab();
+        inner.visible = true;
+        inner.tabs[0].state.page_open = true;
+        inner.tabs[0].state.url = "https://example.test/".into();
+        inner.ordered(inner.snapshot());
+        let current = owner(&inner);
+        assert!(current.page_reference(&inner).is_ok());
+        inner.visible = false;
+        assert!(current.page_reference(&inner).is_err());
+        inner.visible = true;
+        inner.active = 1;
+        assert!(current.page_reference(&inner).is_err());
+        inner.active = 0;
+        inner.tabs[0].state.loading = true;
+        assert!(owner(&inner).page_reference(&inner).is_err());
+        inner.tabs[0].state.loading = false;
+        inner.tabs[0].state.error = Some("DEMO".into());
+        assert!(owner(&inner).page_reference(&inner).is_err());
+        inner.tabs[0].state.error = None;
+        inner.tabs[0].nav_generation += 1;
+        assert!(current.page_reference(&inner).is_err());
+        assert!(owner(&inner).page_reference(&inner).is_ok());
     }
 
     #[test]

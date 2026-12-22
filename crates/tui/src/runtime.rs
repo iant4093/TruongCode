@@ -1071,6 +1071,30 @@ impl Runtime {
         tools
     }
 
+    /// Create a factory which reads the trusted stores once per task batch.
+    /// Recheck on every later turn, display and compaction. Value comparisons
+    /// never leave Rust. Unreadable stores withhold the task text.
+    pub fn task_guard(
+        &self,
+    ) -> impl Fn() -> Option<opencode_core::agent::TaskTextCheck> + Send + Sync + 'static {
+        let secrets = self.env_secret_provider.clone();
+        let auth = self.loaded.auth_store();
+        move || {
+            let provider = secrets.as_ref()?;
+            let values = provider.redaction_values().ok()?;
+            let redactor = provider.credential_redactor(&values).ok()?;
+            let saved = auth.load().ok()?;
+            let check: opencode_core::agent::TaskTextCheck = Box::new(move |text| {
+                !saved.contains_saved_key(text)
+                    && values
+                        .iter()
+                        .all(|v| v.is_empty() || !text.contains(v.as_str()))
+                    && (!redactor.is_active() || redactor.redact(text) == text)
+            });
+            Some(check)
+        }
+    }
+
     /// Handoff previews and forwarded prompts must be safe to display and
     /// persist verbatim. Fail closed when either secret store cannot be read.
     pub fn can_forward_verbatim(&self, text: &str) -> bool {
@@ -1689,6 +1713,7 @@ impl Runtime {
         .with_background_compaction(self.loaded.config.background_compaction)
         .with_subagent_depth(depth)
         .with_reserved_final_step()
+        .with_task_guard(self.task_guard())
         .with_working_directory(Arc::new(move |id, root, launch| {
             cd::current(&cwd_repository, id, root, launch)
         }))
@@ -2096,6 +2121,7 @@ impl Runtime {
         let repository = self.repository.clone();
         Ok(AgentRunner::new(config)
             .with_reserved_final_step()
+            .with_task_guard(self.task_guard())
             .with_working_directory(Arc::new(move |id, root, launch| {
                 cd::current(&repository, id, root, launch)
             })))

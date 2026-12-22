@@ -9115,7 +9115,7 @@ export function App() {
         }
         return {
           ...s,
-          board: { ...stateFromSnapshot(snapshot, s.board), diagnostics: {} },
+          board: { ...stateFromSnapshot(snapshot, s.board, { resetTodos: true }), diagnostics: {} },
           rewinding: false,
           rewindTarget: null,
           rewindError: null,
@@ -17278,7 +17278,8 @@ export function App() {
   const inspectorDockActive = dockTabOpen(state.workspaceDock, 'inspector');
   const browserQuoteScope = browserQuoteOwner(state);
   const handleBrowserQuote = useCallback((draft: QuoteDraft) =>
-    browserQuoteScope === browserQuoteOwner(ref.current) && handleAddQuote(draft),
+    browserQuoteScope === browserQuoteOwner(ref.current) && !quoteCommentLocked(ref.current) &&
+      handleAddQuote(draft),
   [browserQuoteScope, handleAddQuote]);
   const dockScope = state.preferences.rememberChatPanels
     ? JSON.stringify([board.workspacePath, board.activeSessionId, board.activeSession?.id]) : undefined;
@@ -18795,7 +18796,7 @@ export function App() {
           active={browserActive}
           keymap={currentKeymap}
           quoteScope={browserQuoteScope}
-          onQuote={handleBrowserQuote}
+          onQuote={quoteCommentLocked(state, workerParent) ? undefined : handleBrowserQuote}
           onClose={onCloseBrowserStable}
         />
 
@@ -18803,6 +18804,7 @@ export function App() {
           open={inspectorDockActive}
           tool={toolSelected}
           todos={board.todos}
+          todoSummary={board.todoInfo}
           warnings={board.warnings}
           diagnostics={board.diagnostics}
         />

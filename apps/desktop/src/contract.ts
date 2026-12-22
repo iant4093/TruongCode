@@ -4268,6 +4268,17 @@ export interface BrowserControl extends BrowserSelectionPage {
   loading: boolean;
 }
 
+export interface BrowserPageReference {
+  tab_id: string;
+  navigation: number;
+  origin: string;
+}
+
+/** No DOM access or full address is needed for a page reference. */
+export function readBrowserPageReference(owner: BrowserControl): Promise<BrowserPageReference> {
+  return invoke<BrowserPageReference>('browser_page_reference', { owner });
+}
+
 /** Validate + navigate the in-app browser (creates the native view on first call). */
 export function navigateBrowser(url: string, owner: BrowserControl): Promise<BrowserState> {
   return invoke<BrowserState>('browser_navigate', { url, owner });
@@ -4333,6 +4344,8 @@ export interface BrowserFindResult {
 
 /** T53: selection read from the active page (`window.getSelection`). */
 export interface BrowserSelection {
+  /** Single-use host receipt. Never part of the composed prompt. */
+  capture?: string;
   text: string;
   url: string;
   title: string;
@@ -4376,9 +4389,11 @@ export function readBrowserSelection(page?: BrowserSelectionPage): Promise<Brows
   return page ? invoke<BrowserSelection>('browser_selection', { page }) : invoke<BrowserSelection>('browser_selection');
 }
 
-/** T53: clear the active page's text selection after a quote capture. */
-export function clearBrowserSelection(page?: BrowserSelectionPage): Promise<void> {
-  return page ? invoke<void>('browser_clear_selection', { page }) : invoke<void>('browser_clear_selection');
+/** Legacy replies have no receipt. Do not send a broad clear to that host. */
+export function clearBrowserSelection(owner?: BrowserSelectionPage & { capture?: string }): Promise<void> {
+  if (!owner?.capture) return Promise.resolve();
+  const { capture, ...page } = owner;
+  return invoke<void>('browser_clear_selection', { page, capture });
 }
 
 /** Open the current page in the system default browser via the backend's

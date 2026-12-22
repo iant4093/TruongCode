@@ -157,9 +157,16 @@ impl AppState {
         let mut ids = HashSet::new();
         let mut tasks = Vec::new();
         for row in rows.iter().take(MAX_ROWS) {
-            let Some(id) = row.get("id").and_then(Value::as_str) else {
-                return;
-            };
+            // The native tool accepts omitted IDs and creates them. IDs
+            // from stored or imported calls are never used for rendering.
+            if let Some(raw) = row.get("id") {
+                let Some(id) = raw.as_str() else {
+                    return;
+                };
+                if id.trim().is_empty() || !ids.insert(id) {
+                    return;
+                }
+            }
             let Some(content) = row.get("content").and_then(Value::as_str) else {
                 return;
             };
@@ -169,9 +176,6 @@ impl AppState {
             else {
                 return;
             };
-            if !ids.insert(id) {
-                return;
-            }
             tasks.push((content, status));
         }
         self.install_todos(session, rows.len(), tasks.into_iter(), protected);

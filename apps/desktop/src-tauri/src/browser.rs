@@ -90,12 +90,13 @@ mod capture;
 mod find;
 pub use find::BrowserFindRequest;
 mod frame;
+mod selection;
 use capture::BrowserCapture;
 mod target;
 mod toolbar;
 pub(crate) use target::BrowserTarget;
-pub use toolbar::BrowserControl;
 use toolbar::{Action as ToolbarAction, Navigation, Page};
+pub use toolbar::{BrowserControl, BrowserPageReference};
 
 /// Tauri event carrying every [`BrowserState`] change (tabs + active page) to
 /// the main webview. Deduplicated: identical consecutive states emit once.
@@ -525,6 +526,9 @@ pub struct BrowserFindResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct BrowserSelection {
+    /// One-use acknowledgement for clearing this exact DOM selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture: Option<Uuid>,
     /// Selected text, trimmed and capped at [`MAX_SELECTION_CHARS`].
     pub text: String,
     pub url: String,
@@ -1494,58 +1498,46 @@ impl BrowserManager {
             let index = resolve_page_index(&inner, None)?;
             let page =
                 expected.unwrap_or_else(|| BrowserSelectionPage::from_tab(&inner.tabs[index]));
-            if !page.current(&inner) {
+            if !page.current(&inner) || !page.focusable(&inner) {
                 return Err(CHANGED_SELECTION.to_owned());
             }
             page
         };
+        let capture = Uuid::new_v4();
         let value = self
-            .eval_json_in(Some(&page.tab_id), READ_SELECTION_SCRIPT)
+            .eval_json_in(Some(&page.tab_id), &selection::read_script(capture))
             .await
-            .map_err(|error| error.to_string())?;
-        if value.get("url").and_then(Value::as_str) != Some(page.url.as_str())
-            || !page.current(&lock_inner(&self.inner))
-        {
+            .map_err(|_| "The selected text could not be read. Select it again.".to_owned())?;
+        let inner = lock_inner(&self.inner);
+        if !page.current(&inner) || !page.focusable(&inner) {
             return Err(CHANGED_SELECTION.to_owned());
         }
-        let text = value
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        Ok(BrowserSelection {
-            text: cap_selection_text(text),
-            url: value
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            title: value
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-        })
+        selection::parse(&value, &page, capture)
     }
 
-    /// T53: clear the active page's text selection after a quote capture (or
-    /// when the user dismisses it). A no-op when no page is loaded.
+    /// Unowned dismissals cannot clear a later selection. Direct and legacy
+    /// callers without a capture receipt safely leave the selection intact.
     pub async fn clear_selection(&self) -> Result<(), String> {
-        self.clear_selection_for(None)
+        self.clear_selection_for(None, None)
     }
 
-    fn clear_selection_for(&self, expected: Option<&BrowserSelectionPage>) -> Result<(), String> {
+    fn clear_selection_for(
+        &self,
+        expected: Option<&BrowserSelectionPage>,
+        capture: Option<Uuid>,
+    ) -> Result<(), String> {
+        let (Some(page), Some(capture)) = (expected, capture) else {
+            return Ok(());
+        };
         let webview = {
             let inner = lock_inner(&self.inner);
-            if expected.is_some_and(|page| !page.current(&inner)) {
+            if !page.current(&inner) || !page.focusable(&inner) {
                 return Err(CHANGED_SELECTION.to_owned());
             }
-            match inner.active_tab() {
-                Some(tab) if tab.state.page_open => tab.webview.clone(),
-                _ => None,
-            }
+            inner.active_tab().and_then(|tab| tab.webview.clone())
         };
         if let Some(webview) = webview {
-            let _ = webview.eval(CLEAR_SELECTION_SCRIPT);
+            let _ = webview.eval(selection::clear_script(capture));
         }
         Ok(())
     }
@@ -2422,6 +2414,18 @@ pub async fn browser_zoom(
         .await
 }
 
+/// Attach a site reference without reading page content, taking focus,
+/// changing navigation or exposing the full address in a chat.
+#[tauri::command]
+pub async fn browser_page_reference(
+    manager: State<'_, Arc<BrowserManager>>,
+    owner: BrowserControl,
+) -> Result<BrowserPageReference, String> {
+    let inner = lock_inner(&manager.inner);
+    resolve_page_index(&inner, None)?;
+    owner.page_reference(&inner)
+}
+
 /// T53: read the active page's selected text (window.getSelection) plus its
 /// URL/title for the "Quote selection" composer card.
 #[tauri::command]
@@ -2440,11 +2444,9 @@ pub async fn browser_selection(
 pub async fn browser_clear_selection(
     manager: State<'_, Arc<BrowserManager>>,
     page: Option<BrowserSelectionPage>,
+    capture: Option<Uuid>,
 ) -> Result<(), String> {
-    match page {
-        Some(page) => manager.clear_selection_for(Some(&page)),
-        None => manager.clear_selection().await,
-    }
+    manager.clear_selection_for(page.as_ref(), capture)
 }
 
 /// T76: read (or clear) the active tab's bounded console diagnostics for the
@@ -2637,19 +2639,6 @@ impl std::error::Error for BrowserToolError {}
 
 /// Maximum time a page script may take before the tool gives up.
 pub const BROWSER_EVAL_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// T53: read the current page text selection + page identity for quoting.
-const READ_SELECTION_SCRIPT: &str = r#"(() => {
-  let text = '';
-  try { text = window.getSelection ? String(window.getSelection().toString()) : ''; } catch (_) {}
-  return JSON.stringify({ text: text, url: String(location.href), title: String(document.title || '') });
-})()"#;
-
-/// T53: clear the current page text selection (after a quote capture).
-const CLEAR_SELECTION_SCRIPT: &str = r#"(() => {
-  try { const sel = window.getSelection(); if (sel) sel.removeAllRanges(); } catch (_) {}
-  return 'ok';
-})()"#;
 
 impl BrowserManager {
     /// Evaluate `script` in the tab's page (`tab_id` or the active tab) and
@@ -4160,9 +4149,20 @@ mod tests {
         };
         let current = || page.current(&lock_inner(&manager.inner));
         assert!(current());
+        let capture = Uuid::new_v4();
+        assert!(manager
+            .clear_selection_for(Some(&page), Some(capture))
+            .is_err());
+        assert!(manager.clear_selection_for(Some(&page), None).is_ok());
+        lock_inner(&manager.inner).visible = true;
+        assert!(manager
+            .clear_selection_for(Some(&page), Some(capture))
+            .is_ok());
         let other = manager.open_tab(None).unwrap().active_tab_id.unwrap();
         assert!(!current());
-        assert!(manager.clear_selection_for(Some(&page)).is_err());
+        assert!(manager
+            .clear_selection_for(Some(&page), Some(Uuid::new_v4()))
+            .is_err());
         manager.close_tab(&other).unwrap();
         assert!(current());
         manager.seed_tab_state_for_test(&id, "https://example.invalid/", "renamed", true);
@@ -4173,7 +4173,9 @@ mod tests {
         assert!(current());
         lock_inner(&manager.inner).tabs[0].nav_generation += 1;
         assert!(!current());
-        assert!(manager.clear_selection_for(Some(&page)).is_err());
+        assert!(manager
+            .clear_selection_for(Some(&page), Some(Uuid::new_v4()))
+            .is_err());
         manager.close_all();
         assert!(!current());
     }
@@ -4504,12 +4506,14 @@ mod tests {
         assert_eq!(value["index"], 2);
         assert_eq!(value["limited"], true);
         let selection = BrowserSelection {
+            capture: Some(Uuid::new_v4()),
             text: "hello".to_owned(),
             url: "https://example.com/".to_owned(),
             title: "Example".to_owned(),
         };
         let value = serde_json::to_value(&selection).expect("serialize selection");
         assert_eq!(value["text"], "hello");
+        assert_eq!(value["capture"], selection.capture.unwrap().to_string());
         // Older frontend payloads without `zoom` still deserialize (default 100%).
         let legacy: BrowserState = serde_json::from_value(
             serde_json::json!({"page_open": false, "tabs": [], "active_tab_id": null}),

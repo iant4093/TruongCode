@@ -6,13 +6,10 @@
 //! `ToolOutput.metadata["todos"]` so the runner can persist the latest list
 //! across compaction.
 
-use std::collections::HashSet;
-
 use async_trait::async_trait;
 use opencode_core::{
     AgentEvent, TodoItem, TodoStatus, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
 };
-use serde::Deserialize;
 use serde_json::{json, Value};
 
 const DESCRIPTION: &str = "Create and update a todo list for the current session. The user sees it as your \
@@ -29,11 +26,6 @@ impl TodoWriteTool {
     pub fn new() -> Self {
         Self
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct TodoWriteArgs {
-    todos: Vec<TodoItem>,
 }
 
 #[async_trait]
@@ -57,7 +49,7 @@ impl Tool for TodoWriteTool {
                             "properties": {
                                 "id": {
                                     "type": "string",
-                                    "description": "Stable unique identifier for the todo item."
+                                    "description": "Optional stable identifier. Omit to generate one. Preserve supplied IDs across updates."
                                 },
                                 "content": {
                                     "type": "string",
@@ -69,7 +61,7 @@ impl Tool for TodoWriteTool {
                                     "description": "Current status of the task."
                                 }
                             },
-                            "required": ["id", "content", "status"]
+                            "required": ["content", "status"]
                         }
                     }
                 },
@@ -88,29 +80,18 @@ impl Tool for TodoWriteTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let args: TodoWriteArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+        let todos = opencode_core::agent::parse_todo_list(&args)?;
 
-        let mut seen: HashSet<&str> = HashSet::with_capacity(args.todos.len());
-        for todo in &args.todos {
-            if !seen.insert(todo.id.as_str()) {
-                return Err(ToolError::InvalidInput(format!(
-                    "duplicate todo id `{}`",
-                    todo.id
-                )));
-            }
-        }
-
-        let content = summarize(&args.todos);
+        let content = summarize(&todos);
         ctx.events.publish(AgentEvent::TodoListUpdated {
             session_id: ctx.session_id,
-            todos: args.todos.clone(),
+            todos: todos.clone(),
         });
 
         Ok(ToolOutput {
             content,
             diff: None,
-            metadata: json!({ "todos": args.todos }),
+            metadata: json!({ "todos": todos }),
             truncated: false,
             images: Vec::new(),
         })
@@ -138,5 +119,20 @@ fn summarize(todos: &[TodoItem]) -> String {
             parts.push(format!("{number} {label}"));
         }
     }
-    format!("Todos updated: {}", parts.join(", "))
+    let mut text = format!("Todos updated: {}", parts.join(", "));
+    let mut first = true;
+    for item in todos
+        .iter()
+        .filter(|row| row.status == TodoStatus::InProgress)
+    {
+        let label = Value::String(item.content.clone()).to_string();
+        if text.len() + label.len() > 2048 {
+            text.push_str(" …");
+            break;
+        }
+        text.push_str(if first { ". In progress: " } else { ", " });
+        text.push_str(&label);
+        first = false;
+    }
+    text
 }
