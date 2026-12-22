@@ -2,15 +2,16 @@
 //! including comments and permissions policy, without writing a project file.
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
 };
 
-use opencode_integrations::config::{load_config, Config, ConfigPaths, LoadedConfig};
-use tempfile::NamedTempFile;
+use opencode_integrations::config::{load_config, ConfigPaths, LoadedConfig};
 use zeroize::Zeroizing;
 
-use crate::tui::preference_store::{self, StoreLock};
+use crate::tui::{
+    global_settings::{GlobalWrite, WriteError},
+    preference_store,
+};
 
 const CHANGED: &str = "Global settings changed. Restart to review the default model again.";
 const SAVE: &str = "Cannot save the global default. Try again with “This chat only”.";
@@ -84,7 +85,7 @@ impl Offer {
         expected.default_model = Some(model.to_owned());
         let staged = GlobalWrite::stage(
             &self.path,
-            loaded,
+            &loaded.paths,
             &expected,
             &[bom, setting.as_bytes(), old],
             || self.current(loaded),
@@ -98,79 +99,6 @@ impl Offer {
             loaded,
             staged,
         })
-    }
-}
-
-/// Both terminal writers use the same user-config lock and validate the
-/// merged configuration before atomically installing the proposed bytes.
-pub(in crate::tui) struct GlobalWrite {
-    temp: NamedTempFile,
-    _lock: StoreLock,
-}
-
-pub(in crate::tui) enum WriteError {
-    Save,
-    Changed,
-}
-
-impl GlobalWrite {
-    pub(in crate::tui) fn stage(
-        path: &Path,
-        loaded: &LoadedConfig,
-        expected: &Config,
-        parts: &[&[u8]],
-        current: impl Fn() -> bool,
-    ) -> Result<Self, WriteError> {
-        if !current() {
-            return Err(WriteError::Changed);
-        }
-        let directory = path.parent().ok_or(WriteError::Save)?;
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(directory).map_err(|_| WriteError::Save)?;
-        if !current() {
-            return Err(WriteError::Changed);
-        }
-        let lock = StoreLock::acquire(&directory.join(".tui-default-model.lock"))
-            .map_err(|_| WriteError::Save)?;
-        let mut temp = NamedTempFile::new_in(directory).map_err(|_| WriteError::Save)?;
-        if !current() {
-            return Err(WriteError::Changed);
-        }
-        for part in parts {
-            temp.write_all(part).map_err(|_| WriteError::Save)?;
-        }
-        temp.as_file().sync_all().map_err(|_| WriteError::Save)?;
-        let mut proposed = loaded.paths.clone();
-        proposed.global_config = temp.path().to_owned();
-        if !current() || !load_config(&proposed).is_ok_and(|value| &value == expected) {
-            return Err(WriteError::Changed);
-        }
-        Ok(Self { temp, _lock: lock })
-    }
-
-    pub(in crate::tui) fn install(
-        self,
-        path: &Path,
-        absent: bool,
-        current: impl FnOnce() -> bool,
-    ) -> Result<(), WriteError> {
-        if !current() {
-            return Err(WriteError::Changed);
-        }
-        if absent {
-            self.temp
-                .persist_noclobber(path)
-                .map_err(|_| WriteError::Save)?;
-        } else {
-            self.temp.persist(path).map_err(|_| WriteError::Save)?;
-        }
-        Ok(())
     }
 }
 

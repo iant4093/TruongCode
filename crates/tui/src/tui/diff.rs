@@ -17,6 +17,8 @@ pub(in crate::tui) mod bases;
 pub(in crate::tui) mod chat;
 #[path = "diff/files.rs"]
 pub(in crate::tui) mod files;
+#[path = "diff/find.rs"]
+pub(in crate::tui) mod find;
 #[path = "diff/parse.rs"]
 mod parse;
 #[path = "diff/wrap.rs"]
@@ -60,6 +62,9 @@ pub(in crate::tui) enum Kind {
 pub(in crate::tui) struct Row {
     pub kind: Kind,
     pub text: String,
+    // Exact end of displayed source, before any annotation. Headers and
+    // substitutions for concealed lines contribute no searchable bytes.
+    searchable: usize,
     pub old: Option<u32>,
     pub new: Option<u32>,
     lane: usize,
@@ -118,6 +123,7 @@ pub struct Menu {
     pub(in crate::tui) flow: wrap::Flow,
     pub(in crate::tui) anchor: usize,
     pub(in crate::tui) filter: Option<files::Filter>,
+    pub(in crate::tui) find: Option<Box<find::Find>>,
     pub(in crate::tui) bases: Option<bases::Picker>,
     pub(in crate::tui) base: Option<bases::Base>,
     pub(in crate::tui) painted: files::Painted,
@@ -481,6 +487,7 @@ impl AppState {
             flow: Default::default(),
             anchor: 0,
             filter: None,
+            find: None,
             bases: None,
             base: None,
             painted: Default::default(),

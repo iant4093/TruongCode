@@ -1588,6 +1588,7 @@ export function ModelsPanel({
   onToggleModel,
   onShowAllModels,
   onSetProviderVisibility,
+  importSettings,
   summaries,
   summaryPending = false,
   titleModel,
@@ -1616,6 +1617,7 @@ export function ModelsPanel({
   onToggleModel: (modelId: string) => void;
   onShowAllModels: () => void;
   onSetProviderVisibility: (providerId: string, visible: boolean) => void;
+  importSettings?: ReactNode;
   summaries?: ReactNode;
   summaryPending?: boolean;
   /** Current global `title_model` (null = Automatic). */
@@ -1673,7 +1675,8 @@ export function ModelsPanel({
             Models
           </h3>
         </div>
-        <div className="settings-page-actions">
+        <div className="settings-page-actions settings-model-actions">
+          {importSettings}
           {counts.hidden > 0 && (
             <button type="button" className="button button-quiet" onClick={onShowAllModels}>
               Show all models ({counts.hidden} hidden)

@@ -665,6 +665,32 @@ pub async fn set_openai_decisions(
     state.inner().set_openai_decisions(enabled).await
 }
 
+/// Review only recognized preferences in one manually chosen config file.
+#[tauri::command]
+pub(crate) async fn preview_opencode_settings(
+    state: State<'_, Arc<AppRuntime>>,
+    workspace_path: String,
+    path: String,
+) -> Result<crate::app::opencode_settings::Preview, String> {
+    state
+        .inner()
+        .preview_opencode_settings(&workspace_path, path.into())
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn apply_opencode_settings(
+    state: State<'_, Arc<AppRuntime>>,
+    workspace_path: String,
+    review_id: uuid::Uuid,
+    selected: Vec<String>,
+) -> Result<SettingsOverview, String> {
+    state
+        .inner()
+        .apply_opencode_settings(&workspace_path, review_id, &selected)
+        .await
+}
+
 /// Save a reviewed, complete global summary policy in the workbench.
 #[tauri::command]
 pub(crate) async fn set_compaction(

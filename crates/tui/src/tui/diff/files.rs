@@ -11,6 +11,7 @@ use ratatui::layout::{Position, Rect};
 pub(in crate::tui) struct Painted {
     pub(in crate::tui) rows: Vec<(Rect, usize)>,
     pub(in crate::tui) selected: Option<usize>,
+    pub(in crate::tui) hit: bool,
     pub(in crate::tui) action: Option<(Rect, usize)>,
 }
 
@@ -101,7 +102,9 @@ impl Menu {
     }
 
     pub(in crate::tui) fn filter_paste(&mut self, text: &str) {
-        if let Some(picker) = &mut self.bases {
+        if self.find.is_some() {
+            self.paste_find(text);
+        } else if let Some(picker) = &mut self.bases {
             picker
                 .filter
                 .edit(text, picker.items.iter().map(|i| i.label.as_str()));
@@ -224,6 +227,9 @@ impl Menu {
 
     pub(super) fn scroll_files(&mut self, down: bool, distance: usize) -> bool {
         self.painted = Painted::default();
+        if self.find.is_some() {
+            return true;
+        }
         if let Some(picker) = &mut self.bases {
             picker.filter.step(down, distance);
             return true;

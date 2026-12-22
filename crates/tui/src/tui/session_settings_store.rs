@@ -1,20 +1,15 @@
 //! Only the top-level terminal opt-in can change. Keep the original bytes
 //! private while a review is open and verify both configuration layers again
 //! under the same lock used for the first-run model preference.
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-use opencode_integrations::config::{load_config, LoadedConfig, APP_DIR};
+use opencode_integrations::config::{load_config, LoadedConfig};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::{
-    runtime::strip_verbatim_prefix,
     tui::{
-        credentials::catalog::user_destination,
-        onboarding::default_model::{GlobalWrite, WriteError},
+        global_settings::{destination, GlobalWrite, WriteError},
         preference_store,
     },
     worktrees::WorkspaceDirectory,
@@ -81,84 +76,6 @@ fn replace(bytes: &[u8], value: bool) -> Result<Bytes, &'static str> {
     Ok(next)
 }
 
-fn trusted(meta: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid takes no arguments and reads the process identity.
-        if meta.uid() != unsafe { libc::geteuid() }
-            || meta.mode() & 0o022 != 0
-            || (meta.is_file() && meta.nlink() != 1)
-        {
-            return false;
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
-    }
-    !meta.is_symlink()
-}
-
-// Use the nearest existing user directory when setup hasn't created the
-// application directory yet. No file, lock or directory is created on open.
-fn destination(loaded: &LoadedConfig) -> Result<(PathBuf, WorkspaceDirectory), &'static str> {
-    let paths = &loaded.paths;
-    if paths.global_config_dir.file_name() != Some(APP_DIR.as_ref())
-        || paths.global_config != paths.global_config_dir.join("config.toml")
-        || paths.project_config != paths.workspace_root.join("opencode.toml")
-    {
-        return Err(INVALID);
-    }
-    // A normal Windows TEMP/profile path can use 8.3 names and casing
-    // different from the filesystem. Expand each directory independently,
-    // rejecting reparse points *before* checking the resolved destination.
-    // The filename remains the fixed application filename.
-    #[cfg(windows)]
-    let configured = crate::worktrees::checked_user_directory(&paths.global_config_dir)
-        .map_err(|_| INVALID)?
-        .join("config.toml");
-    #[cfg(not(windows))]
-    let configured = strip_verbatim_prefix(paths.global_config.clone());
-    // macOS user temp roots can have the system /var and /tmp aliases.
-    #[cfg(target_os = "macos")]
-    let configured = if configured.starts_with("/var") || configured.starts_with("/tmp") {
-        Path::new("/private").join(configured.strip_prefix("/").map_err(|_| INVALID)?)
-    } else {
-        configured
-    };
-    let path = strip_verbatim_prefix(user_destination(&paths.global_config).map_err(|_| INVALID)?);
-    if path != configured
-        || path.starts_with(
-            crate::runtime::canonicalize_workspace(&paths.workspace_root).map_err(|_| INVALID)?,
-        )
-    {
-        return Err(INVALID);
-    }
-    for candidate in path.ancestors() {
-        match fs::symlink_metadata(candidate) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Ok(meta) if trusted(&meta) && meta.is_dir() => {
-                let directory = WorkspaceDirectory::open(candidate).map_err(|_| INVALID)?;
-                return Ok((path, directory));
-            }
-            Ok(meta) if candidate == path && trusted(&meta) && meta.is_file() => {
-                #[cfg(windows)]
-                preference_store::check_private(
-                    &preference_store::open(&path, false).map_err(|_| INVALID)?,
-                )
-                .map_err(|_| INVALID)?;
-            }
-            _ => return Err(INVALID),
-        }
-    }
-    Err(INVALID)
-}
-
 fn read(path: &Path) -> Result<Option<Bytes>, &'static str> {
     preference_store::read(path, LIMIT)
         .map(|value| value.map(Zeroizing::new))
@@ -177,7 +94,7 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     pub(super) fn review(loaded: &LoadedConfig) -> Result<Self, &'static str> {
-        let (path, directory) = destination(loaded)?;
+        let (path, directory) = destination(&loaded.paths).map_err(|_| INVALID)?;
         let original = read(&path)?;
         let project = read(&loaded.paths.project_config)?;
         let global = Flags::parse(original.as_deref().map_or(&[], Vec::as_slice))?;
@@ -227,8 +144,8 @@ impl Snapshot {
             WriteError::Save => SAVE,
             WriteError::Changed => CHANGED,
         };
-        let stage =
-            GlobalWrite::stage(&self.path, loaded, &expected, &[&new], current).map_err(problem)?;
+        let stage = GlobalWrite::stage(&self.path, &loaded.paths, &expected, &[&new], current)
+            .map_err(problem)?;
         stage
             .install(&self.path, self.original.is_none(), current)
             .map_err(problem)

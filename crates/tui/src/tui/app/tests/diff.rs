@@ -1,4 +1,6 @@
 use super::*;
+#[path = "diff_find.rs"]
+mod diff_find;
 use crate::tui::state::diff::Menu;
 use opencode_core::{PermissionAction, PermissionRequest};
 

@@ -190,6 +190,7 @@ mod language_servers;
 mod loader;
 mod model;
 mod opencode_import;
+pub mod opencode_settings;
 mod paths;
 mod prompt;
 mod references;

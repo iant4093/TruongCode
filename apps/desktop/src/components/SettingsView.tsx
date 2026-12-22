@@ -62,6 +62,7 @@ import type { ContextMenuPoint } from '../lib/contextMenu';
 import type { ShellPhase } from './Sidebar';
 import { CommandsPanel } from './CommandsPanel';
 import { CompactionCard, type CompactionControls } from './CompactionCard';
+import { OpenCodeSettings, type OpenCodeSettingsControls } from './OpenCodeSettings';
 import { AgentsPanel } from './AgentsPanel';
 import { SkillsPanel } from './SkillsPanel';
 import { McpPanel, PermissionsPanel, ShortcutsPanel } from './SettingsPanels';
@@ -113,6 +114,7 @@ export function SettingsView({
   permissionPending,
   permissionError,
   compaction,
+  openCode,
   titleModelPending,
   titleModelError,
   autoResumePending,
@@ -239,6 +241,7 @@ export function SettingsView({
   permissionPending: string | null;
   permissionError: string | null;
   compaction?: CompactionControls;
+  openCode?: OpenCodeSettingsControls;
   titleModelPending: boolean;
   titleModelError: string | null;
   autoResumePending: boolean;
@@ -632,6 +635,7 @@ export function SettingsView({
               preferences={preferences}
               onToggleModel={onToggleModelVisibility}
               onShowAllModels={onShowAllModels}
+              importSettings={openCode && <OpenCodeSettings key={board.workspacePath} controls={openCode} />}
               onSetProviderVisibility={onSetProviderVisibility}
               summaries={compaction && (
                 <CompactionCard key={board.workspacePath} controls={compaction} models={board.models} />

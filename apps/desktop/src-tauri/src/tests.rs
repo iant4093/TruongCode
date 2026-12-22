@@ -36988,6 +36988,7 @@ mod markdown_export;
 mod mcp_apps;
 mod model_choice;
 mod move_review;
+mod opencode_settings;
 mod references;
 mod reload;
 mod remote_target;

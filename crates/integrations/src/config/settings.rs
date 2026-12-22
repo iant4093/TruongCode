@@ -383,11 +383,14 @@ impl Config {
 /// Missing files use defaults; see the [config module documentation](crate::config) for the
 /// merge rules, permission ordering and validation policy.
 pub fn load_config(paths: &ConfigPaths) -> Result<Config, ConfigError> {
-    let global = load_layer(
-        &paths.global_config,
-        PermissionScope::Global,
-        read_optional_text(&paths.global_config)?,
-    )?;
+    load_with_global(paths, read_optional_text(&paths.global_config)?)
+}
+
+pub(super) fn load_with_global(
+    paths: &ConfigPaths,
+    text: Option<String>,
+) -> Result<Config, ConfigError> {
+    let global = load_layer(&paths.global_config, PermissionScope::Global, text)?;
     let project = load_layer(
         &paths.project_config,
         PermissionScope::Project,

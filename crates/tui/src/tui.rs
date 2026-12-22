@@ -93,6 +93,7 @@ mod find;
 mod followups;
 mod fork;
 mod fork_picker;
+pub(crate) mod global_settings;
 mod goal;
 mod jobs_output;
 mod leader;

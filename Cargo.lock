@@ -3932,6 +3932,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "toml_edit",
  "tracing",
  "uuid",
  "windows-sys 0.101.0",

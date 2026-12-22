@@ -10792,6 +10792,76 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   gap: 8px;
 }
 
+.settings-model-actions {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.settings-import-dialog {
+  width: min(580px, calc(100vw - 32px));
+  max-height: min(680px, calc(100dvh - 32px));
+  display: flex;
+  flex-direction: column;
+  padding: clamp(12px, 3vw, 20px);
+}
+
+.settings-import-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px;
+}
+
+.settings-import-scroll p {
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+
+.settings-import-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  border-top: 1px solid var(--border-subtle);
+  padding: 10px 4px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.settings-import-row:has(:disabled) { cursor: default; }
+.settings-import-row:has(:enabled):hover { background: var(--surface-input); }
+.settings-import-row:focus-within { outline: 1px solid var(--border-strong); }
+.settings-import-row input {
+  margin: 2px 0 0;
+  accent-color: var(--text-primary);
+}
+
+.settings-import-detail {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+  gap: 4px 12px;
+  margin-top: 3px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.settings-import-detail bdi {
+  display: block;
+  color: var(--text-primary);
+  user-select: text;
+}
+
+.settings-import-detail > :nth-child(3) { grid-column: 1 / -1; }
+.settings-import-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 12px;
+}
+
 /* Keep the default template unchanged. Opt-in rendering hints apply to
    interface text and prose, preserving fixed-width code and terminal cells. */
 html[data-text-rendering='legibility'] body {

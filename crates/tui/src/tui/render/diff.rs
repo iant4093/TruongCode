@@ -46,6 +46,9 @@ pub(super) fn prepare(area: Rect, menu: &mut Menu, idle: bool) {
     } else {
         usize::from(area.width).saturating_sub(tree + 4)
     };
+    if page > 0 {
+        menu.fit_find(width, split);
+    }
     if let std::borrow::Cow::Owned(flow) = menu.reflow(width, split) {
         menu.flow = flow;
     }
@@ -56,13 +59,25 @@ pub(super) fn prepare(area: Rect, menu: &mut Menu, idle: bool) {
 
 /// Keep whole display clusters when panning through tabs or wide characters.
 fn window(text: &str, offset: usize, width: usize) -> String {
+    visible_window(text, offset, width).0
+}
+
+// Keep source byte coordinates separate from the gutter, clipping
+// ellipsis and padding. A search never highlights those decorations.
+fn visible_window(text: &str, offset: usize, width: usize) -> (String, std::ops::Range<usize>) {
     if width == 0 {
-        return String::new();
+        return (String::new(), 0..0);
     }
     let span = Span::raw(text);
     let mut output = String::new();
     let mut remaining = width;
-    let mut pieces = span.styled_graphemes(Style::new()).skip(offset).peekable();
+    let mut pieces = span.styled_graphemes(Style::new()).peekable();
+    let start = pieces
+        .by_ref()
+        .take(offset)
+        .map(|p| p.symbol.len())
+        .sum::<usize>();
+    let mut end = start;
     while let Some(piece) = pieces.next() {
         let length = Span::raw(piece.symbol).width();
         if length > remaining || length == remaining && pieces.peek().is_some() {
@@ -73,52 +88,81 @@ fn window(text: &str, offset: usize, width: usize) -> String {
         }
         remaining -= length;
         output.push_str(piece.symbol);
+        end += piece.symbol.len();
     }
-    output
+    (output, start..end)
 }
 
-fn cell(
-    row: Option<&Row>,
-    width: usize,
-    offset: usize,
-    before: bool,
-    fragment: Option<&wrap::Line>,
-    theme: &Theme,
-) -> Span<'static> {
-    let blank = || Span::raw(" ".repeat(width));
-    let Some(row) = row else {
-        return blank();
-    };
-    let style = match row.kind {
-        Kind::Hunk => Style::new().fg(theme.diff_hunk).bg(theme.diff_hunk_bg),
-        Kind::Add => Style::new().fg(theme.diff_add).bg(theme.diff_add_bg),
-        Kind::Remove => Style::new().fg(theme.diff_remove).bg(theme.diff_remove_bg),
-        Kind::Context => Style::new().fg(theme.code_fg),
-    };
-    let mut label = row.gutter(width, before);
-    if let Some(line) = fragment {
-        let part = if before { &line.before } else { &line.after };
-        let Some(part) = part else {
-            return blank();
+struct PatchCells<'a> {
+    spans: &'a mut Vec<Span<'static>>,
+    painted: &'a mut Painted,
+    theme: &'a Theme,
+    fragment: Option<&'a wrap::Line>,
+}
+
+impl PatchCells<'_> {
+    fn push(
+        &mut self,
+        row: Option<&Row>,
+        width: usize,
+        offset: usize,
+        before: bool,
+        hit: Option<&std::ops::Range<usize>>,
+    ) {
+        let theme = self.theme;
+        let blank = || Span::raw(" ".repeat(width));
+        let Some(row) = row else {
+            return self.spans.push(blank());
         };
-        let Some(text) = row.text.get(part.bytes.clone()) else {
-            return blank();
+        let style = match row.kind {
+            Kind::Hunk => Style::new().fg(theme.diff_hunk).bg(theme.diff_hunk_bg),
+            Kind::Add => Style::new().fg(theme.diff_add).bg(theme.diff_add_bg),
+            Kind::Remove => Style::new().fg(theme.diff_remove).bg(theme.diff_remove_bg),
+            Kind::Context => Style::new().fg(theme.code_fg),
         };
-        if part.bytes.start > 0 {
-            // Show each line number and edit marker exactly once.
-            label = " ".repeat(label.len());
+        let mut label = row.gutter(width, before);
+        let gutter = label.len();
+        let visible = if let Some(line) = self.fragment {
+            let part = if before { &line.before } else { &line.after };
+            let Some(part) = part else {
+                return self.spans.push(blank());
+            };
+            let Some(text) = row.text.get(part.bytes.clone()) else {
+                return self.spans.push(blank());
+            };
+            if part.bytes.start > 0 {
+                // Show each line number and edit marker exactly once.
+                label = " ".repeat(label.len());
+            }
+            label.push_str(text);
+            part.bytes.clone()
+        } else {
+            let offset = if row.kind == Kind::Hunk { 0 } else { offset };
+            let (text, range) = visible_window(&row.text, offset, width.saturating_sub(gutter));
+            label.push_str(&text);
+            range
+        };
+        label.push_str(&" ".repeat(width.saturating_sub(Span::raw(&label).width())));
+        if let Some(hit) = hit
+            .filter(|hit| hit.start < visible.end && hit.end > visible.start && !visible.is_empty())
+        {
+            self.painted.hit = true;
+            let end = gutter + hit.end.min(visible.end) - visible.start;
+            let start = gutter + hit.start.saturating_sub(visible.start);
+            let suffix = label.split_off(end);
+            let matched = label.split_off(start);
+            self.spans.extend([
+                Span::styled(label, style),
+                Span::styled(
+                    matched,
+                    style.add_modifier(Modifier::REVERSED | Modifier::BOLD | Modifier::UNDERLINED),
+                ),
+                Span::styled(suffix, style),
+            ]);
+        } else {
+            self.spans.push(Span::styled(label, style));
         }
-        label.push_str(text);
-    } else {
-        let offset = if row.kind == Kind::Hunk { 0 } else { offset };
-        label.push_str(&window(
-            &row.text,
-            offset,
-            width.saturating_sub(label.len()),
-        ));
     }
-    label.push_str(&" ".repeat(width.saturating_sub(Span::raw(&label).width())));
-    Span::styled(label, style)
 }
 
 fn marker(file: &File) -> &'static str {
@@ -324,6 +368,12 @@ fn body(
             if focus { "› " } else { "  " },
             Style::new().fg(theme.accent),
         ));
+        let mut cells = PatchCells {
+            spans: &mut spans,
+            painted,
+            theme,
+            fragment,
+        };
         if file.rows.is_empty() {
             spans.push(Span::styled(
                 if matches!(file.operation, "created" | "deleted") {
@@ -338,16 +388,22 @@ fn body(
                 let old = a.and_then(|n| file.rows.get(n));
                 let new = b.and_then(|n| file.rows.get(n));
                 if old.is_some_and(|row| row.kind == Kind::Hunk) {
-                    spans.push(cell(old, content, 0, true, fragment, theme));
+                    cells.push(old, content, 0, true, None);
                 } else {
                     let (left, right) = wrap::columns(content);
-                    spans.push(cell(old, left, offset, true, fragment, theme));
-                    spans.push(Span::styled("│", theme.muted_style()));
-                    spans.push(cell(new, right, offset, false, fragment, theme));
+                    cells.push(old, left, offset, true, menu.highlight(section, a));
+                    cells.spans.push(Span::styled("│", theme.muted_style()));
+                    cells.push(new, right, offset, false, menu.highlight(section, b));
                 }
             }
         } else if let Some(row) = file.rows.get(index) {
-            spans.push(cell(Some(row), content, offset, false, fragment, theme));
+            cells.push(
+                Some(row),
+                content,
+                offset,
+                false,
+                menu.highlight(section, Some(index)),
+            );
         }
         lines.push(Line::from(spans));
     }
@@ -374,6 +430,7 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
         "s                 Single file / all files",
         "d                 Choose source · B to compare with a branch",
         "/                 Find files · click a file to jump",
+        "Shift+F           Find text in loaded changes",
         "m                 Review · M or right-click for a menu",
         "F7                Hide tool details and close",
         "? or Esc          Back to changes",
@@ -396,7 +453,7 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
     ];
     let compact = [
         "Keys · Esc Back · f Chat",
-        "n p Files  / Find",
+        "n p File / Find F Text",
         "[ ]   Prev / next hunk",
         "m Review  M Menu",
         "v View  b List  w Wrap",
@@ -769,18 +826,43 @@ pub(super) fn draw(
         )
     };
     content.push(status);
+    if let Some(find) = &menu.find {
+        let label = if find.query.trim().is_empty() {
+            "Find text".to_owned()
+        } else if find.count() == 0 {
+            "No matches".to_owned()
+        } else {
+            format!("Find {}/{}", find.number + 1, find.count())
+        };
+        let room = width.saturating_sub(label.len() + 3);
+        let query = super::tail_display(&find.query, room);
+        content[0] = Line::styled(format!("{label} › {query}"), active);
+        let hint = if width >= 67 {
+            "Enter/F3 Next · Shift+F3 Prev · Tab Keep · Ctrl+U Clear · Esc Back"
+        } else if width >= 37 {
+            "↑↓ Next/prev  Tab Keep  Esc Restore"
+        } else {
+            "↑↓  Tab Keep  Esc Back"
+        };
+        content.push(Line::styled(hint, Style::new().fg(theme.accent_soft)));
+        painted.rows.clear();
+        frame.render_widget(Paragraph::new(content), inner);
+        return painted;
+    }
     let hint = if area.width < frame.area().width {
-        "Esc ? / Find w Wrap s One/all d Source B Base v View m Review f Full"
+        "Esc ? / Find F Text w Wrap s One/all d Source B Base v View m Review f Full"
     } else if super::review_chat::available(frame.area()) {
-        "/ Find  n p File  [ ] Hunk  s One/all  d Source  B Base  v View w Wrap m Review f Chat ? Esc"
+        "/ Find  Shift+F Text  n p File  [ ] Hunk  s One/all  d Source  B Base  v View w Wrap m Review f Chat ? Esc"
     } else if width < 29 {
-        "Esc ? / w Wrap d B"
+        "Esc ? / F Text w Wrap"
     } else if width < 46 {
-        "Esc ? / Find w Wrap d B Base"
+        "Esc ? / Find F Text w Wrap"
+    } else if width < 58 {
+        "Esc ? / Find F Text w Wrap s All d Source"
     } else if width < 85 {
-        "Esc ? / Find w Wrap s One/all d Source B Base"
+        "Esc ? / Find Shift+F Text w Wrap s One/all d Source B Base"
     } else {
-        "/ Find  n p File  [ ] Hunk  s One/all  d Source  B Base  v View w Wrap m Review ? Esc"
+        "/ Find F Text n p File [] Hunk s One/all d Source B Base v View w Wrap m Review ? Esc"
     };
     content.push(Line::styled(hint, Style::new().fg(theme.accent_soft)));
     frame.render_widget(Paragraph::new(content), inner);

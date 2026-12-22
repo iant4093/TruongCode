@@ -111,6 +111,7 @@ fn filter_rows(file: &mut File, protected: &ProtectedValues, redactor: &Redactor
             || redactor.is_active() && redactor.redact(&row.text) != row.text
         {
             row.text = "[line hidden]".to_owned();
+            row.searchable = 0;
             file.hidden += 1;
         }
     }

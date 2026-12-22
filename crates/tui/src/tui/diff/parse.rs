@@ -226,6 +226,7 @@ fn hunk(
     file.rows.push(Row {
         kind: Kind::Hunk,
         text: header.to_owned(),
+        searchable: 0,
         old: None,
         new: None,
         lane: 0,
@@ -247,7 +248,9 @@ fn hunk(
         };
         old += u32::from(before.is_some());
         new += u32::from(after.is_some());
+        let hidden = file.hidden;
         let mut text = safe_line(file, &line[1..], protected);
+        let searchable = if file.hidden == hidden { text.len() } else { 0 };
         if input.next_if_eq(&"\\ No newline at end of file").is_some() {
             text.push_str("  ⟨no newline⟩");
         }
@@ -258,6 +261,7 @@ fn hunk(
         file.rows.push(Row {
             kind,
             text,
+            searchable,
             old: before,
             new: after,
             lane: 0,

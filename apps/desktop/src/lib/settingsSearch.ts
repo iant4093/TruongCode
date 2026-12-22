@@ -64,6 +64,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
   providers: [['Providers', 'connect credentials api key setup anthropic openai']],
   models: [
     ['Models', 'visibility hide show all model picker'],
+    ['Choose OpenCode config', 'import open code settings global model preferences JSON JSONC compaction summaries'],
     ['Title generation model', 'automatic rename sessions'],
     ['Conversation summaries', 'compaction summary model automatic background reserve buffer keep tokens context window threshold native OpenAI Responses'],
     ['Explore subagent model', 'read only research'],
@@ -152,7 +153,7 @@ const displayTitles = new Map([
 
 export function settingsTarget(panel: HTMLElement, label: string): HTMLElement {
   const nodes = panel.querySelectorAll<HTMLElement>(
-    '.section-title, .settings-pref-title, .settings-card-title, .settings-page-title, .settings-section-heading, [role="group"][aria-label], [data-shortcut-row="terminalLeader"]',
+    '.section-title, .settings-pref-title, .settings-card-title, .settings-page-title, .settings-section-heading, [data-opencode-settings], [role="group"][aria-label], [data-shortcut-row="terminalLeader"]',
   );
   for (const node of nodes) {
     const title = (node.getAttribute('aria-label') ?? node.textContent)?.trim();

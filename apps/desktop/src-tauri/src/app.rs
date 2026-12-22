@@ -98,6 +98,7 @@ mod draft_picks;
 pub(crate) mod goal;
 pub(crate) mod jobs;
 pub(crate) mod markdown_export;
+pub(crate) mod opencode_settings;
 mod reload;
 pub use draft_picks::DraftSelection;
 pub(crate) mod local_context;
@@ -601,6 +602,7 @@ struct Inner {
     reference_management: Option<local_context::Management>,
     request_draft: std::sync::Weak<request_draft::Owner>,
     mcp_preview: Option<mcp_apps::Lease>,
+    settings_import: opencode_settings::Slot,
     aside: Option<aside::Slot>,
     goal_review: Option<goal::Ticket>,
     stats: Option<Box<stats::View>>,
@@ -698,6 +700,7 @@ impl Inner {
             reference_management: None,
             request_draft: std::sync::Weak::new(),
             mcp_preview: None,
+            settings_import: Default::default(),
             aside: None,
             goal_review: None,
             stats: None,

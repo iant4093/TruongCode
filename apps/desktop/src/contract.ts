@@ -2971,7 +2971,11 @@ export interface McpImportApplyResult {
  * cancels or outside Tauri. Dialog failures reject so the caller can toast
  * them; project `opencode.json` files are never scanned automatically.
  */
-export async function pickOpencodeMcpFile(): Promise<string | null> {
+export function pickOpencodeMcpFile(): Promise<string | null> {
+  return pickOpenCodeConfig('Import OpenCode MCP config');
+}
+
+async function pickOpenCodeConfig(title: string): Promise<string | null> {
   if (!isTauri()) {
     return null;
   }
@@ -2979,10 +2983,37 @@ export async function pickOpencodeMcpFile(): Promise<string | null> {
   const selected = await open({
     directory: false,
     multiple: false,
-    title: 'Import OpenCode MCP config',
+    title,
     filters: [{ name: 'OpenCode config', extensions: ['json', 'jsonc'] }],
   });
   return typeof selected === 'string' && selected.trim().length > 0 ? selected : null;
+}
+
+/** Only these global preferences may appear in a model and summary review.
+ * The picker path is used for preview only. Apply sends the native receipt. */
+export type OpenCodeSettingKey =
+  | 'default_model' | 'build_model' | 'plan_model' | 'explore_model' | 'general_model'
+  | 'title_model' | 'compaction_model' | 'automatic' | 'background' | 'buffer' | 'keep_tokens';
+
+export interface OpenCodeSettingsPreview {
+  review_id: string;
+  choices: Array<{ key: OpenCodeSettingKey; value: string; current: string | null; ready: boolean }>;
+  skipped: number;
+  unchanged: number;
+}
+
+export function pickOpenCodeSettingsFile(): Promise<string | null> {
+  return pickOpenCodeConfig('Choose OpenCode config');
+}
+
+export function previewOpenCodeSettings(workspacePath: string, path: string): Promise<OpenCodeSettingsPreview> {
+  return invoke<OpenCodeSettingsPreview>('preview_opencode_settings', { workspacePath, path });
+}
+
+export function applyOpenCodeSettings(
+  workspacePath: string, reviewId: string, selected: OpenCodeSettingKey[],
+): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('apply_opencode_settings', { workspacePath, reviewId, selected });
 }
 
 /**

@@ -1398,6 +1398,82 @@ fn status_directory_is_private_in_both_layouts_and_cd_ignores_a_replaced_source(
 }
 
 #[test]
+fn diff_text_find_is_private_and_restores_the_first_file_in_both_terminal_layouts() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--no-replay"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        let project = review_repository(root.path());
+        let first = project.join("AAA_SOURCE.rs");
+        let second = project.join("ZZZ_DESTINATION.rs");
+        let source = format!(
+            "ORIGINAL_VIEW {} ÉCHO_PRIVATE\n",
+            "sample words ".repeat(24)
+        );
+        fs::write(&first, &source).unwrap();
+        fs::write(&second, "ÉCHO_PRIVATE AT_SECOND_HIT\n").unwrap();
+        term.send(b"/diff worktree\r");
+        term.wait("Git worktree changes");
+        term.wait("ORIGINAL_VIEW");
+        term.wait("w Wrap");
+        term.wait("\x1b[?25l");
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("ÉCHO_PRIVATE"));
+        term.send(b"F");
+        term.wait("Find text");
+        term.wait("\x1b[?25l");
+        term.send("\x1b[200~écho_private\x1b[201~".as_bytes());
+        term.wait("ÉCHO_PRIVATE");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("AT_SECOND_HIT");
+        term.wait("\x1b[?25l");
+        term.resize(16, 85);
+        term.wait("Find 2/2");
+        term.wait("écho_private");
+        term.wait("ZZZ_DESTINATION.rs");
+        term.wait("AT_SECOND_HIT");
+        term.wait("Tab Keep");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("ORIGINAL_VIEW");
+        term.wait("\x1b[?25l");
+        term.send(b"q");
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "AAA_SOURCE",
+            "ZZZ_DESTINATION",
+            "Find 2/2",
+            "écho_private",
+            "ÉCHO_PRIVATE",
+            "ORIGINAL_VIEW",
+            "AT_SECOND_HIT",
+        ] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+        assert_eq!(fs::read_to_string(first).unwrap(), source);
+        assert_eq!(
+            fs::read_to_string(second).unwrap(),
+            "ÉCHO_PRIVATE AT_SECOND_HIT\n"
+        );
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

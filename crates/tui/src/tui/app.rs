@@ -1209,10 +1209,9 @@ impl Host {
                 );
             }
             Event::Paste(text)
-                if self
-                    .state
-                    .displayed_diff()
-                    .is_some_and(|menu| menu.filter.is_some() || menu.bases.is_some()) =>
+                if self.state.displayed_diff().is_some_and(|menu| {
+                    menu.filter.is_some() || menu.bases.is_some() || menu.find.is_some()
+                }) =>
             {
                 let text = zeroize::Zeroizing::new(text);
                 if !clipboard
@@ -1262,6 +1261,9 @@ impl Host {
                 if let Overlay::Diff(menu) = &mut self.state.overlay {
                     if blocked || !self.state.view.mouse_capture || !review {
                         menu.invalidate_files();
+                        return false;
+                    }
+                    if menu.find.is_some() {
                         return false;
                     }
                     if wheel && menu.chat.enabled && menu.page == 0 {

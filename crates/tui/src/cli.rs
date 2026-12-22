@@ -114,6 +114,7 @@ pub mod artifact;
 pub(crate) mod attachments;
 pub mod auth;
 mod auth_backup;
+pub mod config;
 mod context;
 pub mod debug;
 mod display;
@@ -222,6 +223,9 @@ pub enum Command {
     Agents(AgentsArgs),
     /// Inspect built-in and custom slash commands.
     Commands(CommandsArgs),
+    /// Review or selectively import local OpenCode preferences.
+    #[command(subcommand)]
+    Config(config::ConfigCommand),
     /// Inspect local paths, configuration sources and agents without starting a server.
     #[command(subcommand)]
     Debug(debug::DebugCommand),
@@ -837,6 +841,7 @@ async fn dispatch(command: Command, auto: bool) -> Result<i32, CliError> {
         Command::Mcp(args) => mcp_command(args).await,
         Command::Agents(args) => agents_command(args).await,
         Command::Commands(args) => commands_command(args).await,
+        Command::Config(args) => config::command(args),
         Command::Debug(args) => debug::command(args).await,
         Command::Doctor(args) => doctor_command(args).await,
         Command::Upgrade(args) => distribution::upgrade(args).await,

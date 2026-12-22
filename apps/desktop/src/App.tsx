@@ -50,6 +50,8 @@ import {
   answerQuestion,
   answerSecretRequest,
   applyOpencodeMcpImport,
+  applyOpenCodeSettings,
+  type OpenCodeSettingKey,
   bootstrap,
   reloadWorkspace,
   cancelTurn,
@@ -1045,6 +1047,8 @@ interface AppState {
   permissionError: string | null;
   /** Scope of the latest overview read, including project summary limits. */
   settingsWorkspace: string | null;
+  /** An exact Settings visit owns the picker and the subsequent read. */
+  openCodeImport: symbol | null;
   compactionPending: boolean;
   /** Title-generation model change in flight + inline error (T19). */
   titleModelPending: boolean;
@@ -1866,6 +1870,7 @@ function initialAppState(): AppState {
     permissionPending: null,
     permissionError: null,
     settingsWorkspace: null,
+    openCodeImport: null,
     compactionPending: false,
     titleModelPending: false,
     titleModelError: null,
@@ -2148,6 +2153,11 @@ export function App() {
     // requested. The panel disposes that project's PTYs on a workspace switch.
     if (next.terminalOpen && prior.board.workspacePath !== next.board.workspacePath) {
       next = { ...next, terminalOpen: false };
+    }
+    if (next.openCodeImport && (importBlocked(next) || prior.settingsOverview !== next.settingsOverview ||
+        prior.preferences.activeTabId !== next.preferences.activeTabId || !sameComposerOrigin(prior.board, next.board) ||
+        prior.board.activeSession?.created_at !== next.board.activeSession?.created_at)) {
+      next = { ...next, openCodeImport: null };
     }
     const selectionOwnerChanged = !sameSelectionOwner(prior.board, next.board);
     if (selectionOwnerChanged || prior.view !== next.view ||
@@ -3241,7 +3251,7 @@ export function App() {
     await syncWorkspace(preserveDisplay, false);
   }
 
-  async function syncWorkspace(preserveDisplay: boolean, reload: boolean): Promise<boolean> {
+  async function syncWorkspace(preserveDisplay: boolean, reload: boolean, safeFailure?: string): Promise<boolean> {
     if (ref.current.phase !== 'ready') return false;
     // Apply any buffered streaming deltas before bootstrap replaces the board.
     flushPendingDeltas();
@@ -3302,7 +3312,7 @@ export function App() {
         board: pushAlert(
           s.board,
           'error',
-          `Could not refresh the workspace state: ${describeError(reason)}`,
+          safeFailure ?? `Could not refresh the workspace state: ${describeError(reason)}`,
         ),
         resyncing: false,
       }));
@@ -3312,7 +3322,7 @@ export function App() {
     if (resyncQueuedRef.current) {
       resyncQueuedRef.current = false;
       const settled = await syncWorkspace(
-        preserveDisplay || handoffRevision.current !== beforeHandoff, false,
+        preserveDisplay || handoffRevision.current !== beforeHandoff, false, safeFailure,
       );
       return resyncOk && applied && settled;
     }
@@ -5434,6 +5444,50 @@ export function App() {
       !!s.sendingTurnId || s.board.cancelling;
   }
 
+  const applyingSettings = useRef(false);
+
+  function importBlocked(s: AppState): boolean {
+    return s.view !== 'settings' || s.settingsTab !== 'models' || compactionLocked(s) ||
+      s.compactionPending || s.autoResumePending || s.websearchProviderPending || s.board.busy ||
+      runningSessionIdsOf(s.board).length > 0 || s.settingsLoading || s.settingsError !== null ||
+      !s.settingsOverview || s.settingsWorkspace !== s.board.workspacePath;
+  }
+
+  function beginSettingsImport(): symbol | null {
+    const cur = ref.current;
+    if (cur.openCodeImport || applyingSettings.current || importBlocked(cur) || !isTauri() ||
+        state.settingsOverview !== cur.settingsOverview || state.board.workspacePath !== cur.board.workspacePath) return null;
+    const owner = Symbol();
+    update((s) => ({ ...s, openCodeImport: owner }));
+    return owner;
+  }
+
+  async function importSettings(owner: symbol, reviewId: string, selected: OpenCodeSettingKey[]) {
+    const cur = ref.current;
+    if (cur.openCodeImport !== owner || importBlocked(cur) || applyingSettings.current || !selected.length) return false;
+    applyingSettings.current = true;
+    const sequence = ++settingsSeqRef.current;
+    try {
+      const overview = await applyOpenCodeSettings(cur.board.workspacePath, reviewId, selected);
+      if (ref.current.openCodeImport !== owner || sequence !== settingsSeqRef.current ||
+          !overview || typeof overview.config_path !== 'string' || overview.config_path !== cur.settingsOverview?.config_path ||
+          !Array.isArray(overview.custom_agents) || !Array.isArray(overview.custom_agent_notices) ||
+          (overview.compaction !== undefined && !validCompaction(overview.compaction))) return false;
+      update((s) => ({
+        ...s, openCodeImport: null, settingsOverview: overview,
+        titleModelError: null, generalModelError: null, subagentModelError: null,
+      }));
+      pushToast('success', selected.length === 1 ? 'Updated 1 global setting.' : 'Updated ' + selected.length + ' global settings.');
+      void syncWorkspace(true, false, 'Your settings were saved. Could not refresh the workspace.');
+      return true;
+    } catch {
+      // Never forward provider, configuration or picker errors into the UI.
+      return false;
+    } finally {
+      applyingSettings.current = false;
+    }
+  }
+
   async function saveCompaction(
     workspace: string, expected: CompactionSettings, next: CompactionSettings,
   ): Promise<CompactionResult> {
@@ -6217,6 +6271,7 @@ export function App() {
   function handleWindowFocus() {
     const cur = ref.current;
     const modalOpenNow =
+      cur.openCodeImport !== null ||
       cur.secretEditor !== null ||
       cur.fast?.status === 'confirming' ||
       cur.workspaceStats !== null ||
@@ -15209,7 +15264,7 @@ export function App() {
   }
 
   function settingsWindowLocked(cur: AppState) {
-    return settingsActionLocked(cur) || !!cur.permissionPending || cur.fast?.status === 'confirming' ||
+    return !!cur.openCodeImport || settingsActionLocked(cur) || !!cur.permissionPending || cur.fast?.status === 'confirming' ||
       cur.renameOpen || !!cur.rewindTarget || !!cur.deleteTarget || !!cur.moveTarget;
   }
 
@@ -15538,7 +15593,7 @@ export function App() {
       return;
     }
 
-    if (cur.secretReview || cur.pinFolderDialog || cur.snoozeDialog || cur.tabSectionDialog ||
+    if (cur.openCodeImport || cur.secretReview || cur.pinFolderDialog || cur.snoozeDialog || cur.tabSectionDialog ||
         cur.workspaceAccessDialog || cur.usageSession || cur.workspaceStats || cur.diagnostics ||
         cur.artifactLibrary || cur.sessionJobs || cur.workerActivity ||
         cur.fast?.status === 'confirming') {
@@ -17491,6 +17546,7 @@ export function App() {
     if (!state.diagnostics) diagnosticsFocus.current = null;
   }, [state.diagnostics]);
   const modalOpen =
+    state.openCodeImport !== null ||
     state.snoozeDialog !== null ||
     state.pinFolderDialog !== null ||
     state.projectNameTarget !== null ||
@@ -19027,6 +19083,15 @@ export function App() {
         overviewError={state.settingsError}
         permissionPending={state.permissionPending}
         permissionError={state.permissionError}
+        openCode={isTauri() ? {
+          workspacePath: board.workspacePath,
+          owner: state.openCodeImport,
+          blocked: importBlocked(state),
+          begin: beginSettingsImport,
+          current: (owner) => ref.current.openCodeImport === owner,
+          close: (owner) => update((s) => s.openCodeImport === owner ? { ...s, openCodeImport: null } : s),
+          apply: importSettings,
+        } : undefined}
         compaction={{
           overview: state.settingsWorkspace === board.workspacePath ? state.settingsOverview?.compaction : undefined,
           pending: state.compactionPending,

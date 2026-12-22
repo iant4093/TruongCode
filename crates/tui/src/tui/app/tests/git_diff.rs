@@ -695,3 +695,51 @@ async fn base_picker_rejects_symlinked_metadata_before_listing_names() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn find_stays_with_the_loaded_branch_or_worktree_snapshot_and_excludes_denied_rows() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("[permissions]\nread = { '**/private' = 'deny' }\n");
+    init(&f, &f.read_workspace_file("opencode.toml"));
+    git(&f, &["checkout", "-qb", "feature"]);
+    f.write_workspace_file("committed.txt", "retained branch row\n");
+    git(&f, &["add", "committed.txt"]);
+    git(&f, &["commit", "-qm", "branch entry"]);
+    let mut host = test_host(&f).await;
+    f.write_workspace_file("private/quiet.txt", "retained hidden row\n");
+    for (command, expected) in [("/diff worktree", 1), ("/diff branch", 2)] {
+        f.write_workspace_file("marked.txt", "retained working row\ntui-test-key\n");
+        open(&mut host, command).await;
+        let shown = fork_picker::draw(&mut host, 128, 25);
+        assert!(!shown.contains("hidden row") && !shown.contains("tui-test-key"));
+        f.write_workspace_file("marked.txt", "replacement on disk\n");
+        host_key_plain(&mut host, KeyCode::Char('F')).await;
+        host.handle_terminal_event(Event::Paste("RETAINED".into()))
+            .await;
+        let found = fork_picker::draw(&mut host, 128, 25);
+        assert_eq!(
+            panel(&host).find.as_ref().unwrap().count(),
+            expected,
+            "{found}"
+        );
+        for _ in 0..expected {
+            assert!(fork_picker::draw(&mut host, 98, 20).contains("retained "));
+            host_key_plain(&mut host, KeyCode::Enter).await;
+        }
+        for query in ["tui-test", "hidden", "replacement", "committed.txt"] {
+            host_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+            host.handle_terminal_event(Event::Paste(query.into())).await;
+            assert_eq!(panel(&host).find.as_ref().unwrap().count(), 0, "{query}");
+            assert!(fork_picker::draw(&mut host, 110, 20).contains("No matches"));
+        }
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(panel(&host).selected, 0);
+        assert!(host.active_job.is_none() && host.bg_rx.try_recv().is_err());
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(f.read_workspace_file("marked.txt"), "replacement on disk\n");
+        assert!(host.state.overlay.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

@@ -1664,6 +1664,9 @@ impl AppState {
             return self.handoff_key(key);
         }
         if matches!(self.overlay, Overlay::Diff(_)) {
+            if self.diff_find_key(key) {
+                return Vec::new();
+            }
             if let Some(effects) = self.diff_base_key(key) {
                 return effects;
             }
