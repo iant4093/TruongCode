@@ -27,8 +27,7 @@ use super::stdio::StdioTransport;
 use super::tool::McpTool;
 use super::transport::RpcTransport;
 use super::{
-    sanitize_server_name, sanitize_tool_name, McpError, McpServerConfig, McpTransport,
-    DEFAULT_STARTUP_TIMEOUT,
+    sanitize_server_name, McpError, McpServerConfig, McpTransport, DEFAULT_STARTUP_TIMEOUT,
 };
 
 /// Default per-call timeout for `prompts/get`, `resources/list`, `resources/templates/list`,
@@ -204,7 +203,7 @@ struct ServerEntry {
     connection: Uuid,
     info: McpServerInfo,
     client: Arc<McpClient>,
-    tools: Vec<Arc<dyn Tool>>,
+    tools: Vec<Arc<McpTool>>,
     prompts: Vec<McpPromptInfo>,
     resources: Vec<McpResourceInfo>,
     templates: Vec<McpResourceTemplateInfo>,
@@ -216,9 +215,42 @@ struct ServerEntry {
     worker: JoinHandle<()>,
 }
 
+impl ServerEntry {
+    fn retire_tools(&self) {
+        for tool in &self.tools {
+            tool.retire();
+        }
+    }
+
+    /// A running turn can retain handles from before a catalog refresh.
+    /// Reuse the unchanged ones and permanently retire anything else,
+    /// including a name that has become app-only.
+    fn replace_tools(&mut self, mut next: Vec<Arc<McpTool>>) {
+        let mut previous: BTreeMap<_, _> =
+            self.tools.iter().map(|tool| (tool.name(), tool)).collect();
+        for tool in &mut next {
+            if let Some(old) = previous.remove(tool.name()) {
+                if old.same_binding(tool) {
+                    *tool = Arc::clone(old);
+                } else {
+                    old.retire();
+                }
+            }
+        }
+        for old in previous.into_values() {
+            old.retire();
+        }
+        self.info.tool_count = next.len();
+        self.tools = next;
+    }
+}
+
+mod names;
+
 #[derive(Default)]
 struct ManagerState {
     entries: Vec<ServerEntry>,
+    tool_names: names::ToolNames,
     // Only changes that require rebuilding a turn's tools and instructions.
     // Resource events can arrive continuously while a server is connected.
     tool_generation: u64,
@@ -281,6 +313,7 @@ impl ManagerState {
 
     fn park(&mut self, index: usize) -> ServerEntry {
         let entry = self.entries.remove(index);
+        entry.retire_tools();
         self.tool_generation = self.tool_generation.wrapping_add(1);
         // The public API also accepts duplicate display names. Retain a
         // displaced namespace until shutdown so a similarly named server
@@ -321,6 +354,7 @@ impl Drop for ManagerInner {
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         let entries = std::mem::take(&mut state.entries);
         for entry in &entries {
+            entry.retire_tools();
             entry.worker.abort();
             entry.client.close_sync();
         }
@@ -617,6 +651,7 @@ impl McpManager {
             .entries
             .iter()
             .flat_map(|entry| entry.tools.iter().cloned())
+            .map(|tool| tool as Arc<dyn Tool>)
             .collect()
     }
 
@@ -1171,8 +1206,12 @@ impl McpManager {
             let mut state = self.lock_state();
             state.reserved.clear();
             state.parked.clear();
+            state.tool_names = names::ToolNames::default();
             if !state.entries.is_empty() {
                 state.tool_generation = state.tool_generation.wrapping_add(1);
+            }
+            for entry in &state.entries {
+                entry.retire_tools();
             }
             std::mem::take(&mut state.entries)
         };
@@ -1269,7 +1308,16 @@ impl McpManager {
             .fetch_extras(&client, name, initialized.capabilities)
             .await;
 
+        if config.transport == McpTransport::Stdio && notification_rx.0.is_closed() {
+            client.close().await;
+            return Err(McpError::TransportClosed {
+                server: name.to_owned(),
+                message: "server exited during discovery".to_owned(),
+            });
+        }
+        let mut state = self.lock_state();
         let tools = build_mcp_tools(
+            &mut state.tool_names,
             &client,
             name,
             namespace,
@@ -1287,14 +1335,6 @@ impl McpManager {
             resource_template_count: extras.templates.len(),
             has_instructions: initialized.instructions.is_some(),
         };
-        if config.transport == McpTransport::Stdio && notification_rx.0.is_closed() {
-            client.close().await;
-            return Err(McpError::TransportClosed {
-                server: name.to_owned(),
-                message: "server exited during discovery".to_owned(),
-            });
-        }
-        let mut state = self.lock_state();
         // Incoming notifications have been coalescing since initialization.
         // Register and start the worker under the same lock. Even an
         // immediate EOF can now only address the installed client.
@@ -1622,22 +1662,29 @@ fn server_label(config: &McpServerConfig) -> String {
 /// `Dup/Tool`), so collisions get deterministic `_2`, `_3`, ... suffixes. Used both at connect
 /// time and by the live `tools/list_changed` refresh so tool names stay stable across refreshes.
 fn build_mcp_tools(
+    names: &mut names::ToolNames,
     client: &Arc<McpClient>,
     server: &str,
     namespace: &str,
     descriptors: &[McpToolDescriptor],
     request_timeout: Duration,
-) -> Vec<Arc<dyn Tool>> {
-    let mut seen_names = BTreeSet::new();
-    let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+) -> Vec<Arc<McpTool>> {
+    let mut tools = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut exhausted = false;
     for descriptor in descriptors {
-        let base = format!("{namespace}_{}", sanitize_tool_name(&descriptor.name));
-        let mut tool_name = base.clone();
-        let mut suffix = 2u64;
-        while !seen_names.insert(tool_name.clone()) {
-            tool_name = format!("{base}_{suffix}");
-            suffix += 1;
+        if !seen.insert(&descriptor.name) {
+            continue;
         }
+        let Some(tool_name) = names.for_tool(namespace, &descriptor.name) else {
+            // A dynamic server cannot fill memory with distinct, ever
+            // longer names or borrow a retired permission target.
+            if !exhausted {
+                tracing::warn!("MCP name budget reached. Skipping new tools.");
+                exhausted = true;
+            }
+            continue;
+        };
         let tool = McpTool::from_descriptor(
             client.clone(),
             server,
@@ -1860,21 +1907,21 @@ impl McpManager {
                 return;
             }
         };
-        let tools = build_mcp_tools(
-            &target.client,
-            server,
-            &target.namespace,
-            &descriptors,
-            timeout,
-        );
         let applied = {
             let mut state = self.lock_state();
-            match state.entries.iter_mut().find(|entry| {
+            match state.entries.iter().position(|entry| {
                 entry.info.name == server && Arc::ptr_eq(&entry.client, &target.client)
             }) {
-                Some(entry) => {
-                    entry.info.tool_count = tools.len();
-                    entry.tools = tools;
+                Some(index) => {
+                    let tools = build_mcp_tools(
+                        &mut state.tool_names,
+                        &target.client,
+                        server,
+                        &target.namespace,
+                        &descriptors,
+                        timeout,
+                    );
+                    state.entries[index].replace_tools(tools);
                     state.tool_generation = state.tool_generation.wrapping_add(1);
                     true
                 }

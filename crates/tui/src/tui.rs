@@ -81,6 +81,7 @@ mod credentials;
 mod debug;
 mod diagnostics;
 mod display;
+pub(crate) use display::{mini_defaults, DEFAULT_MINI_REPLAY};
 mod docs;
 mod editor;
 mod editor_context;

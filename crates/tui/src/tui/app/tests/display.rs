@@ -69,17 +69,19 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 36 }
+        Overlay::Transcript { selected: 38 }
     ));
-    assert_eq!(Setting::ALL[36], Setting::Colors);
+    assert_eq!(Setting::ALL[38], Setting::Colors);
     press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 35 }
+        Overlay::Transcript { selected: 37 }
     ));
-    assert_eq!(Setting::ALL[35], Setting::TurnSummary);
+    assert_eq!(Setting::ALL[37], Setting::TurnSummary);
     for (index, expected) in [
-        (34, Setting::MiniFooter),
+        (36, Setting::MiniFooter),
+        (35, Setting::MiniReplies),
+        (34, Setting::MiniReplay),
         (33, Setting::SessionImages),
         (32, Setting::TabWidth),
         (31, Setting::ReviewWrap),
@@ -130,7 +132,9 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
         (KeyCode::Down, 31, Setting::ReviewWrap, "Review wrap"),
         (KeyCode::Down, 32, Setting::TabWidth, "Tab width"),
         (KeyCode::Down, 33, Setting::SessionImages, "Session images"),
-        (KeyCode::Down, 34, Setting::MiniFooter, "Mini footer"),
+        (KeyCode::Down, 34, Setting::MiniReplay, "Mini replay"),
+        (KeyCode::Down, 35, Setting::MiniReplies, "Mini replies"),
+        (KeyCode::Down, 36, Setting::MiniFooter, "Mini footer"),
     ] {
         press(&mut host, key).await;
         let Overlay::Transcript { selected } = host.state.overlay else {
@@ -144,14 +148,14 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::Down).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 35 }
+        Overlay::Transcript { selected: 37 }
     ));
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 36 }
+        Overlay::Transcript { selected: 38 }
     ));
-    assert_eq!(Setting::ALL[36], Setting::Colors);
+    assert_eq!(Setting::ALL[38], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -223,6 +227,8 @@ async fn palette_finds_display_toggles_without_editing_or_sending_drafts() {
         Setting::ReviewWrap,
         Setting::TabWidth,
         Setting::MiniFooter,
+        Setting::MiniReplay,
+        Setting::MiniReplies,
         Setting::SessionImages,
         Setting::Bell,
         Setting::ImagePreviews,
@@ -571,6 +577,45 @@ async fn navigation_shortcuts_are_searchable_local_reversible_and_survive_restar
         crate::tui::display::TranscriptDisplay::load(&fixture.paths.data_dir),
         before
     );
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn mini_startup_preferences_only_apply_to_future_launches() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.options.mini_replay = Some(10);
+    host.state.mini_replay = Some(10);
+    host.state.composer.set_text("keep this private draft");
+    let initial = host.state.composer.clone();
+    for (query, label) in [
+        ("mini replay", "Mini replay"),
+        ("mini replies", "Mini replies"),
+    ] {
+        settings_ctrl(&mut host, 'p').await;
+        host_type(&mut host, &format!("settings {query}")).await;
+        press(&mut host, KeyCode::Enter).await;
+        assert!(settings_screen(&mut host).contains(label));
+        press(&mut host, KeyCode::Right).await;
+        press(&mut host, KeyCode::Esc).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.mini_replay, Some(10));
+        assert_eq!(host.options.mini_replay, Some(10));
+        assert!(
+            !host.state.mini_quiet && !host.options.mini_quiet && !host.options.mini_scrollback
+        );
+        assert_eq!(host.state.composer.text(), initial.text());
+        assert_eq!(host.state.composer.cursor(), initial.cursor());
+        assert_eq!(host.state.composer.history(), initial.history());
+    }
+    assert_eq!(
+        crate::tui::mini_defaults(&fixture.paths.data_dir, true),
+        (500, true)
+    );
+    let saved = std::fs::read_to_string(fixture.paths.data_dir.join("tui-view.json")).unwrap();
+    assert!(!saved.contains("private") && !saved.contains("scrollback"));
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }

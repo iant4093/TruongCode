@@ -3,7 +3,7 @@
 use super::location::Phase;
 use super::{
     find, lock_inner, validate_browser_url, BrowserInner, BrowserManager, BrowserSelectionPage,
-    BrowserState, BrowserTab, History, NO_PAGE_ERROR,
+    BrowserTab, History, Receipt, NO_PAGE_ERROR,
 };
 use tauri::{Manager, Url, Webview};
 
@@ -18,6 +18,7 @@ impl BrowserTab {
     // Only a committed top-level or a same-document native observation
     // supersedes a dispatch. A frame policy request never owns the tab.
     pub(super) fn accept_navigation(&mut self, url: String) {
+        self.commit_request();
         self.state.error = None;
         self.history.record(&url);
         self.state.url = url;
@@ -27,7 +28,7 @@ impl BrowserTab {
 }
 
 #[derive(Clone)]
-struct Pending {
+pub(super) struct Pending {
     previous_phase: Phase,
     owner: BrowserSelectionPage,
     previous: History,
@@ -38,6 +39,25 @@ struct Pending {
 }
 
 impl Pending {
+    pub(super) fn empty(tab: &BrowserTab) -> Self {
+        Self {
+            previous_phase: Phase::Idle,
+            owner: BrowserSelectionPage::from_tab(tab),
+            previous: History::default(),
+            url: String::new(),
+            title: String::new(),
+            loading: false,
+            failure: "Could not open the page.",
+        }
+    }
+
+    pub(super) fn was_showing(&self, current: Option<&str>) -> bool {
+        if self.url.is_empty() {
+            return matches!(current, None | Some("" | "about:blank"));
+        }
+        current == Some(self.url.as_str())
+    }
+
     fn begin(
         tab: &mut BrowserTab,
         destination: Destination,
@@ -47,12 +67,18 @@ impl Pending {
         }
         // Validate before changing the live cursor. Neither a missing entry
         // nor a rejected URL may consume Back/Forward or retire the page.
+        // A second request can replace an uncommitted first one. Its
+        // recovery page must still be the last real document.
+        let baseline = tab.provisional_page().cloned();
         let mut next = tab.history.clone();
         let history_url = |target: String| {
             validate_browser_url(&target).map_err(|_| "Could not restore the history entry.")
         };
         let (url, failure) = match destination {
             Destination::Address(url) => {
+                if let Some(prior) = &baseline {
+                    next = prior.previous.clone();
+                }
                 next.record(url.as_str());
                 (Some(url), "Could not navigate to the page.")
             }
@@ -77,7 +103,8 @@ impl Pending {
         let previous = std::mem::replace(&mut tab.history, next);
         let previous_url = tab.state.url.clone();
         let previous_phase = tab.load;
-        tab.load = Phase::for_request(&previous_url, url.as_ref());
+        let source = baseline.as_ref().map_or(&previous_url, |prior| &prior.url);
+        tab.load = Phase::for_request(source, url.as_ref());
         if let Some(target) = &url {
             tab.state.url = target.as_str().to_owned();
         }
@@ -85,7 +112,7 @@ impl Pending {
         tab.sync_history_flags();
         tab.nav_generation = tab.nav_generation.wrapping_add(1);
         tab.dispatching = Some(tab.nav_generation);
-        let pending = Self {
+        let mut pending = Self {
             previous_phase,
             previous,
             url: previous_url,
@@ -98,10 +125,18 @@ impl Pending {
             owner: BrowserSelectionPage::from_tab(tab),
             failure,
         };
+        if let Some(prior) = baseline {
+            pending.previous = prior.previous;
+            pending.previous_phase = prior.previous_phase;
+            pending.url = prior.url;
+            pending.title = prior.title;
+            pending.loading = prior.loading;
+        }
+        tab.issue(pending.clone());
         Ok((pending, url))
     }
 
-    fn restore(&self, tab: &mut BrowserTab) {
+    pub(super) fn restore(&self, tab: &mut BrowserTab) {
         tab.history = self.previous.clone();
         tab.load = self.previous_phase;
         tab.state.url.clone_from(&self.url);
@@ -127,6 +162,7 @@ impl Pending {
         }
         if !actual.is_some_and(|url| tab.same_document(url)) {
             self.restore(tab);
+            tab.request = None;
         }
         true
     }
@@ -166,6 +202,7 @@ impl Pending {
                 tab.dispatching = None;
                 if !succeeded && self.owner.matches(tab) {
                     self.restore(tab);
+                    tab.request = None;
                 }
             }
         }
@@ -199,7 +236,8 @@ impl Dispatch {
         })
     }
 
-    pub(super) fn send(self, manager: &BrowserManager) -> Result<BrowserState, String> {
+    pub(super) fn send(self, manager: &BrowserManager) -> Result<Receipt, String> {
+        let receipt = Receipt::for_page(&self.pending.owner);
         // A hash-only navigation can keep the outgoing document alive.
         find::retire(self.outgoing_find);
         let result = match self.url {
@@ -222,7 +260,7 @@ impl Dispatch {
         }
         manager.publish();
         status?;
-        Ok(manager.state())
+        Ok(receipt)
     }
 }
 
@@ -233,6 +271,7 @@ pub(super) fn finish_stop(
     if let Some(index) = inner.tab_index(&owner.tab_id) {
         let tab = &mut inner.tabs[index];
         if owner.matches(tab) {
+            tab.stop_request();
             tab.load = Phase::Idle;
             tab.state.loading = false;
             return Ok(());
@@ -563,5 +602,237 @@ mod tests {
             pending.finish(&mut inner, false).unwrap_err();
             assert_eq!(inner.tabs[0].load, Phase::Idle);
         }
+    }
+    fn dispatched(manager: &BrowserManager, action: Destination) -> Receipt {
+        let mut inner = lock_inner(&manager.inner);
+        let (pending, _) = Pending::begin(&mut inner.tabs[0], action).unwrap();
+        let receipt = Receipt::for_page(&pending.owner);
+        pending.finish(&mut inner, true).unwrap();
+        receipt
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_distinguishes_a_provisional_request_from_a_committed_page_still_loading() {
+        use crate::browser::NavigationReport;
+        use std::time::Duration;
+        let manager = opened();
+        let ticket = dispatched(&manager, address(D));
+        let timeout = Duration::from_millis(135);
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            manager.wait_for_navigation(&ticket, timeout).await.unwrap(),
+            NavigationReport::Waiting
+        ));
+        assert_eq!(start.elapsed(), timeout);
+        let redirect = validate_browser_url("https://redirect.invalid/final").unwrap();
+        {
+            let mut inner = lock_inner(&manager.inner);
+            inner.tabs[0].observe_start(14, D);
+            assert!(inner.tabs[0].start_document(&redirect));
+            assert!(!inner.tabs[0].observe_idle(14, Some(B), Some(false)));
+            assert!(!inner.tabs[0].observe_idle(14, Some(redirect.as_str()), Some(true)));
+            inner.new_tab();
+            inner.active = 1;
+        }
+        let NavigationReport::Committed(page) =
+            manager.wait_for_navigation(&ticket, timeout).await.unwrap()
+        else {
+            panic!("the slow document was committed");
+        };
+        assert_eq!(start.elapsed(), timeout * 2);
+        assert!(page.loading);
+        assert_eq!(page.url, redirect.as_str());
+        assert_ne!(page.active_tab_id.as_deref(), Some(ticket.tab_id.as_str()));
+        assert!(lock_inner(&manager.inner).tabs[0]
+            .finish_document(&redirect)
+            .is_some());
+        let NavigationReport::Committed(page) =
+            manager.wait_for_navigation(&ticket, timeout).await.unwrap()
+        else {
+            panic!("the document finished");
+        };
+        assert!(!page.loading);
+        assert_eq!(start.elapsed(), timeout * 2);
+        assert!(lock_inner(&manager.inner).tabs[0].start_document(&redirect));
+        let changed = manager
+            .wait_for_navigation(&ticket, timeout)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(changed.contains("replaced"));
+    }
+
+    #[tokio::test]
+    async fn no_content_or_download_restores_previous_page_and_keeps_forward_history() {
+        for action in [
+            address(D),
+            Destination::Back,
+            Destination::Forward,
+            Destination::Reload,
+        ] {
+            let manager = opened();
+            let old = manager.review_target(None);
+            let previous = lock_inner(&manager.inner).tabs[0].history.clone();
+            let ticket = dispatched(&manager, action);
+            {
+                let mut inner = lock_inner(&manager.inner);
+                let tab = &mut inner.tabs[0];
+                let expected = tab.state.url.clone();
+                tab.observe_start(9, &expected);
+                assert!(!tab.observe_idle(8, Some(B), Some(false)));
+                assert!(!tab.observe_idle(9, Some("https://other.invalid/"), Some(false)));
+                assert!(tab.state.loading);
+                assert!(tab.observe_idle(9, Some(B), Some(false)));
+                assert!(!tab.observe_idle(9, Some(B), Some(false)));
+                assert_eq!(tab.state.url, B);
+                assert_eq!(tab.state.title, "Second page");
+                assert!(tab.state.can_go_forward && !tab.state.loading);
+                assert_eq!(tab.history, previous);
+                assert!(!tab.state.error.as_ref().unwrap().contains("private"));
+            }
+            assert!(manager.confirm_document(&old).is_err());
+            let error = manager
+                .wait_for_navigation(&ticket, std::time::Duration::ZERO)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("No page opened") && error.contains("download"));
+            assert!(!error.contains("private"));
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_no_content_has_no_fabricated_location_and_preserves_the_tab_id() {
+        for current in [None, Some("about:blank")] {
+            let manager = BrowserManager::detached();
+            let ticket = {
+                let mut inner = lock_inner(&manager.inner);
+                let id = inner.new_tab();
+                let tab = &mut inner.tabs[0];
+                tab.state.page_open = true;
+                tab.state.loading = true;
+                tab.state.url = D.to_owned();
+                tab.history.reset(D);
+                tab.nav_generation = 1;
+                tab.load = Phase::AwaitingStart;
+                tab.issue(Pending::empty(tab));
+                let receipt = Receipt::new(tab);
+                assert!(tab.observe_idle(4, current, None));
+                assert_eq!(tab.id, id);
+                assert!(tab.state.url.is_empty() && tab.history.current().is_none());
+                assert!(tab.state.page_open && !tab.state.loading && !tab.state.can_go_back);
+                receipt
+            };
+            assert!(manager
+                .wait_for_navigation(&ticket, std::time::Duration::ZERO)
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn newer_requests_stops_and_close_invalidate_the_exact_waiter() {
+        let manager = opened();
+        let timeout = std::time::Duration::ZERO;
+        let first = dispatched(&manager, address(D));
+        lock_inner(&manager.inner).tabs[0].observe_start(1, D);
+        let second = dispatched(&manager, address(A));
+        let replaced = manager
+            .wait_for_navigation(&first, timeout)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(replaced.contains("replaced"));
+        {
+            let mut inner = lock_inner(&manager.inner);
+            let tab = &mut inner.tabs[0];
+            tab.observe_start(2, A);
+            assert!(!tab.observe_idle(1, Some(B), Some(false)));
+            assert_eq!(tab.state.url, A);
+            assert!(tab.observe_idle(2, Some(B), Some(false)));
+            assert_eq!(tab.state.url, B);
+            assert!(tab.state.can_go_forward);
+        }
+        assert!(manager.wait_for_navigation(&second, timeout).await.is_err());
+        let stopped = dispatched(&manager, address(D));
+        {
+            let mut inner = lock_inner(&manager.inner);
+            let owner = BrowserSelectionPage::from_tab(&inner.tabs[0]);
+            finish_stop(&mut inner, &owner).unwrap();
+            assert_eq!(inner.tabs[0].state.url, B);
+            assert!(inner.tabs[0].state.can_go_forward);
+        }
+        assert!(manager
+            .wait_for_navigation(&stopped, timeout)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("stopped"));
+        let closed = dispatched(&manager, address(C));
+        manager.close_tab(&closed.tab_id).unwrap();
+        assert!(manager
+            .wait_for_navigation(&closed, timeout)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("closed"));
+    }
+    #[tokio::test]
+    async fn webview2_completion_owns_the_final_success_or_error_even_after_load_finished() {
+        use crate::browser::NavigationReport;
+        for success in [false, true] {
+            let manager = opened();
+            let ticket = dispatched(&manager, address(D));
+            let page = validate_browser_url(D).unwrap();
+            {
+                let mut inner = lock_inner(&manager.inner);
+                let tab = &mut inner.tabs[0];
+                tab.observe_start(55, D);
+                assert!(tab.start_document(&page));
+                assert!(tab.finish_document(&page).is_some());
+                assert!(!tab.observe_idle(54, Some(D), Some(!success)));
+                assert!(!tab.observe_idle(55, Some(A), Some(!success)));
+            }
+            let timeout = std::time::Duration::ZERO;
+            let NavigationReport::Committed(loading) =
+                manager.wait_for_navigation(&ticket, timeout).await.unwrap()
+            else {
+                panic!("the document is visible")
+            };
+            assert!(loading.loading);
+            {
+                let mut inner = lock_inner(&manager.inner);
+                let tab = &mut inner.tabs[0];
+                assert_eq!(tab.observe_idle(55, Some(D), Some(success)), !success);
+                assert!(!tab.observe_idle(55, Some(D), Some(!success)));
+                assert_eq!(tab.state.error.is_none(), success);
+            }
+            let complete = manager.wait_for_navigation(&ticket, timeout).await;
+            if success {
+                let NavigationReport::Committed(page) = complete.unwrap() else {
+                    panic!("confirmed page")
+                };
+                assert!(!page.loading);
+            } else {
+                assert!(complete
+                    .unwrap_err()
+                    .to_string()
+                    .contains("error while loading"));
+            }
+        }
+    }
+    #[test]
+    fn native_progress_matches_normalized_addresses_and_rejects_private_or_missing_sources() {
+        let manager = opened();
+        dispatched(&manager, address(A));
+        let mut inner = lock_inner(&manager.inner);
+        let tab = &mut inner.tabs[0];
+        tab.observe_start(18, "https://EXAMPLE.INVALID:443/one");
+        assert!(!tab.observe_idle(18, Some("https://private@example.invalid/two"), None));
+        assert!(!tab.observe_idle(18, None, None));
+        assert!(tab.state.loading);
+        assert!(tab.observe_idle(18, Some("https://EXAMPLE.INVALID:443/two"), None));
+        assert_eq!(tab.state.url, B);
+        assert!(!tab.state.loading);
     }
 }

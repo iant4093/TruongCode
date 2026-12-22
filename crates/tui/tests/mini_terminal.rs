@@ -515,6 +515,149 @@ fn session_thumbnails_only_render_inside_the_opted_in_regular_alternate_screen()
     }
 }
 
+fn mini_preferences(root: &Path, limit: usize, quiet: bool) -> std::path::PathBuf {
+    let paths =
+        ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    let path = paths.data_dir.join("tui-view.json");
+    fs::write(
+        &path,
+        serde_json::json!({"mini_replay_limit":limit,"mini_quiet":quiet}).to_string(),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn mini_startup_profile_respects_explicit_replay_and_reply_flags_for_one_launch() {
+    for (saved, quiet, args, older, recent, shown_quiet) in [
+        (0, true, vec![], false, false, true),
+        (0, true, vec!["--replay"], true, true, true),
+        (1, true, vec!["--replay"], false, true, true),
+        (
+            1,
+            true,
+            vec!["--show-steps", "--replay-limit", "200"],
+            true,
+            true,
+            false,
+        ),
+        (
+            0,
+            false,
+            vec!["--replay-limit", "1", "--quiet"],
+            false,
+            true,
+            true,
+        ),
+        (
+            100,
+            false,
+            vec!["--no-replay", "--replay-limit", "1"],
+            false,
+            false,
+            false,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let path = mini_preferences(root.path(), saved, quiet);
+        let before = fs::read(&path).unwrap();
+        let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &args);
+        term.wait("Scrollback on");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert_eq!(public.contains("Mini quiet"), shown_quiet, "{args:?}");
+        assert_eq!(
+            public.matches("older_reply").count(),
+            usize::from(older),
+            "{args:?}"
+        );
+        assert_eq!(
+            public.matches("RECENT_REPLY").count(),
+            usize::from(recent),
+            "{args:?}"
+        );
+        for hidden in ["private_title", "private_question", "private_followup"] {
+            assert!(!public.contains(hidden));
+        }
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+}
+
+#[test]
+fn mini_startup_profile_never_enables_scrollback_or_limits_the_regular_chat() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        mini_preferences(root.path(), 1, true);
+        let mut term = Pty::launch_mode(
+            root.path(),
+            "http://127.0.0.1:1",
+            &[if mini { "mini" } else { "tui" }],
+            None,
+            None,
+        );
+        term.wait(ENTER);
+        term.wait("RECENT_REPLY");
+        term.shutdown();
+        let all = String::from_utf8_lossy(&term.bytes);
+        assert_eq!(all.contains("mini quiet"), mini);
+        assert_eq!(all.contains("older_reply"), !mini);
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "Scrollback on",
+            "RECENT_REPLY",
+            "older_reply",
+            "private_title",
+            "private_question",
+        ] {
+            assert!(!public.contains(hidden));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mini_startup_profile_hides_history_without_trimming_model_context_or_approval_review() {
+    let root = tempfile::tempdir().unwrap();
+    mini_preferences(root.path(), 0, true);
+    let cassette = root.path().join("approved.jsonl");
+    let turns = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+        .lines()
+        .collect::<Vec<_>>();
+    fs::write(&cassette, format!("{}\n{}\n", turns[0], turns[3])).unwrap();
+    let server = MockCassetteServer::start(cassette).await;
+    let mut term = Pty::launch(root.path(), server.base_url(), &[]);
+    term.wait("Mini quiet");
+    term.wait("Scrollback on");
+    term.send(b"check a local file\r");
+    term.wait(ENTER);
+    term.wait("permission required");
+    assert_eq!(server.request_count(), 1);
+    let context = server.recorded_requests()[0].json().to_string();
+    for previous in [
+        "private_question",
+        "older_reply",
+        "private_followup",
+        "RECENT_REPLY",
+    ] {
+        assert!(context.contains(previous), "{previous}");
+    }
+    term.send(b"y");
+    term.wait("All done");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert_eq!(public.matches("All done").count(), 1);
+    for hidden in [
+        "RECENT_REPLY",
+        "private tool payload",
+        "permission required",
+        "check a local file",
+    ] {
+        assert!(!public.contains(hidden));
+    }
+    assert_eq!(server.request_count(), 2);
+    server.shutdown().await;
+}
+
 #[test]
 fn compact_mini_footer_supports_review_clear_and_resize_without_replay() {
     let root = tempfile::tempdir().unwrap();

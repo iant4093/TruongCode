@@ -232,7 +232,31 @@ pub(crate) struct McpToolDescriptor {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ToolsPage {
     pub(crate) tools: Vec<McpToolDescriptor>,
+    /// A restriction applies to the original wire name across every page.
+    pub(crate) hidden: Vec<String>,
     pub(crate) next_cursor: Option<String>,
+}
+
+/// An MCP App may register actions exclusively for its own UI. An
+/// omitted audience defaults to both. Do not infer model permission
+/// from a malformed or explicitly empty audience.
+fn model_visible(tool: &Value) -> bool {
+    let Some(ui) = tool.get("_meta").and_then(|meta| meta.get("ui")) else {
+        return true;
+    };
+    let Some(ui) = ui.as_object() else {
+        return false;
+    };
+    match ui.get("visibility") {
+        None => true,
+        Some(Value::Array(audience)) => {
+            audience
+                .iter()
+                .all(|role| matches!(role.as_str(), Some("model" | "app")))
+                && audience.iter().any(|role| role == "model")
+        }
+        Some(_) => false,
+    }
 }
 
 /// Parse one `tools/list` result page.
@@ -248,6 +272,7 @@ pub(crate) fn parse_tools_page(result: &Value) -> Result<ToolsPage, McpError> {
         ));
     };
     let mut tools = Vec::new();
+    let mut hidden = Vec::new();
     for raw in raw_tools {
         let Some(name) = raw
             .get("name")
@@ -257,6 +282,10 @@ pub(crate) fn parse_tools_page(result: &Value) -> Result<ToolsPage, McpError> {
             tracing::warn!("ignoring MCP tool entry without a non-empty `name`");
             continue;
         };
+        if !model_visible(raw) {
+            hidden.push(name.to_owned());
+            continue;
+        }
         let description = raw
             .get("description")
             .and_then(Value::as_str)
@@ -277,7 +306,11 @@ pub(crate) fn parse_tools_page(result: &Value) -> Result<ToolsPage, McpError> {
         .and_then(Value::as_str)
         .filter(|cursor| !cursor.is_empty())
         .map(str::to_owned);
-    Ok(ToolsPage { tools, next_cursor })
+    Ok(ToolsPage {
+        tools,
+        hidden,
+        next_cursor,
+    })
 }
 
 /// Normalized outcome of one `tools/call` request.
@@ -354,9 +387,15 @@ fn summarize_content_item(item: &Value) -> String {
             format!("[{kind}: {mime}, {chars} base64 chars]")
         }
         "resource" => match object.get("resource") {
+            Some(resource) if resource.as_object().is_some_and(super::resources::app_part) => {
+                "[MCP App view omitted]".to_owned()
+            }
             Some(resource) => summarize_resource(resource),
             None => "[resource: <missing>]".to_owned(),
         },
+        "resource_link" if super::resources::app_part(object) => {
+            "[MCP App view omitted]".to_owned()
+        }
         "resource_link" => {
             let uri = object
                 .get("uri")

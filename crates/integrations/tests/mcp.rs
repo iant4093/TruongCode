@@ -112,7 +112,13 @@ fn run_mock_stdio_server(mode: &str) {
     // notifications right after the first `tools/call` and serve the updated lists afterwards.
     let live = matches!(
         mode,
-        "live" | "live_broken" | "live_slow" | "live_idle_exit" | "live_drop_call"
+        "live"
+            | "live_broken"
+            | "live_slow"
+            | "live_idle_exit"
+            | "live_drop_call"
+            | "live_visibility"
+            | "live_collisions"
     );
     let mut live_changed = false;
     for line in stdin.lock().lines() {
@@ -298,6 +304,37 @@ fn mock_tools(mode: &str) -> Vec<Value> {
 }
 
 fn mock_tools_list_response(id: &Value, mode: &str, params: &Value) -> Value {
+    if mode == "audiences" {
+        return match params.get("cursor").and_then(Value::as_str) {
+            None => rpc_result(
+                id,
+                json!({
+                    "tools": [
+                        live_tool("fallback"),
+                        {"name":"shared","_meta":{"ui":{"visibility":["app","model"]}}},
+                        {"name":"hidden","_meta":{"ui":{"visibility":["app"]}}},
+                        {"name":"empty","_meta":{"ui":{"visibility":[]}}},
+                        {"name":"conflict"},
+                        {"name":"reverse","_meta":{"ui":{"visibility":["app"]}}}
+                    ],
+                    "nextCursor": "next",
+                }),
+            ),
+            Some("next") => rpc_result(
+                id,
+                json!({"tools":[
+                    {"name":"missing","_meta":{"ui":{"resourceUri":"ui://example/view"}}},
+                    {"name":"model","_meta":{"ui":{"visibility":["model"]}}},
+                    {"name":"conflict","_meta":{"ui":{"visibility":["app"]}}},
+                    {"name":"reverse"},
+                    {"name":"invalid","_meta":{"ui":{"visibility":"model"}}},
+                    {"name":"malformed","_meta":{"ui":{"visibility":["model",null]}}},
+                    {"name":"private","_meta":{"ui":{"visibility":null}}},
+                ]}),
+            ),
+            Some(_) => rpc_error(id, -32602, "unexpected cursor"),
+        };
+    }
     if mode == "paged" {
         let normal = mock_tools("normal");
         return match params.get("cursor").and_then(Value::as_str) {
@@ -426,6 +463,25 @@ fn live_response(mode: &str, id: &Value, method: &str, params: &Value, changed: 
         "tools/list" => {
             if changed && mode == "live_broken" {
                 return rpc_error(id, -32000, "tools/list refresh failed");
+            }
+            if mode == "live_collisions" {
+                let mut first = live_tool("read.data");
+                if changed {
+                    first["_meta"] = json!({"ui":{"visibility":["app"]}});
+                }
+                return rpc_result(
+                    id,
+                    json!({"tools":[first, live_tool("read/data"), live_tool("ping")]}),
+                );
+            }
+            if mode == "live_visibility" {
+                let mut ping = live_tool("ping");
+                let mut changed_tool = live_tool("other");
+                if changed {
+                    ping["_meta"] = json!({"ui":{"visibility":["app"]}});
+                    changed_tool["description"] = json!("new operation");
+                }
+                return rpc_result(id, json!({"tools":[ping, live_tool("pong"), changed_tool]}));
             }
             if changed && mode == "live_slow" {
                 std::thread::sleep(Duration::from_millis(450));
@@ -4176,6 +4232,114 @@ async fn wait_for_catalog_change(
             Err(_) => panic!("timed out waiting for {what}"),
         }
     }
+}
+
+#[tokio::test]
+async fn hiding_a_tool_cannot_transfer_its_permission_name_to_a_colliding_tool() {
+    let (manager, info) =
+        connected_manager(stdio_config("live", "live_collisions", None), SMALL_TIMEOUT).await;
+    assert_eq!(info.tool_count, 3);
+    let mut changes = manager.subscribe_changes();
+    let before = manager.tools();
+    let hidden = find_tool(&before, "live_read_data");
+    let kept = find_tool(&before, "live_read_data_2");
+    assert!(hidden.definition().description.contains("read.data"));
+    assert!(kept.definition().description.contains("read/data"));
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allowing_context(&temp);
+    find_tool(&before, "live_ping")
+        .execute(json!({}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(collect_catalog_changes(&mut changes, 4).await.len(), 4);
+    let after = manager.tools();
+    assert_eq!(
+        tool_names(&after),
+        BTreeSet::from(["live_ping".to_owned(), "live_read_data_2".to_owned()])
+    );
+    assert!(Arc::ptr_eq(&kept, &find_tool(&after, "live_read_data_2")));
+    assert!(
+        matches!(hidden.execute(json!({}), &ctx).await, Err(ToolError::Other(message)) if message.contains("changed"))
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn app_only_tools_never_enter_the_model_catalog_even_across_pages() {
+    let (manager, info) =
+        connected_manager(stdio_config("scope", "audiences", None), SMALL_TIMEOUT).await;
+    assert_eq!(info.tool_count, 4);
+    assert_eq!(
+        tool_names(&manager.tools()),
+        BTreeSet::from([
+            "scope_fallback".to_owned(),
+            "scope_shared".to_owned(),
+            "scope_missing".to_owned(),
+            "scope_model".to_owned(),
+        ])
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn removed_app_only_or_redefined_handles_are_retired_even_during_approval() {
+    #[derive(Default)]
+    struct Gate {
+        shown: tokio::sync::Notify,
+        allow: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl PermissionRequester for Gate {
+        async fn request(
+            &self,
+            _: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            self.shown.notify_one();
+            self.allow.notified().await;
+            Ok(PermissionDecision::Allow)
+        }
+    }
+
+    let (manager, info) =
+        connected_manager(stdio_config("live", "live_visibility", None), SMALL_TIMEOUT).await;
+    assert_eq!(info.tool_count, 3);
+    let mut changes = manager.subscribe_changes();
+    let before = manager.tools();
+    let ping = find_tool(&before, "live_ping");
+    let pong = find_tool(&before, "live_pong");
+    let other = find_tool(&before, "live_other");
+    let temp = TempDir::new().unwrap();
+    let gate = Arc::new(Gate::default());
+    let pending = tool_context(&temp, gate.clone(), CancellationToken::new());
+    let old = ping.clone();
+    let call = tokio::spawn(async move { old.execute(json!({}), &pending).await });
+    tokio::time::timeout(SMALL_TIMEOUT, gate.shown.notified())
+        .await
+        .unwrap();
+    let (ctx, requests) = allowing_context(&temp);
+    assert_eq!(pong.execute(json!({}), &ctx).await.unwrap().content, "ping");
+    assert_eq!(collect_catalog_changes(&mut changes, 4).await.len(), 4);
+    assert_eq!(
+        tool_names(&manager.tools()),
+        BTreeSet::from(["live_pong".to_owned(), "live_other".to_owned()])
+    );
+    gate.allow.notify_one();
+    assert!(
+        matches!(call.await.unwrap(), Err(ToolError::Other(message)) if message.contains("changed"))
+    );
+    for retired in [&ping, &other] {
+        assert!(
+            matches!(retired.execute(json!({}), &ctx).await, Err(ToolError::Other(message)) if message.contains("changed"))
+        );
+    }
+    assert_eq!(requests.recorded().len(), 1);
+    assert_eq!(pong.execute(json!({}), &ctx).await.unwrap().content, "ping");
+    assert!(manager.disconnect("live").await);
+    assert!(
+        matches!(pong.execute(json!({}), &ctx).await, Err(ToolError::Other(message)) if message.contains("closed"))
+    );
+    assert_eq!(requests.recorded().len(), 2);
+    manager.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

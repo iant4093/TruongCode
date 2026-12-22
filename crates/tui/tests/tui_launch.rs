@@ -126,7 +126,10 @@ fn mini_replay_defaults_and_flags_preserve_interactive_launch_validation() {
         panic!("expected mini")
     };
     assert!(options.interactive.resume && options.interactive.fork && options.replay);
-    assert_eq!(options.replay_limit.get(), 200);
+    assert!(options.replay_limit.is_none());
+    assert_eq!(options.effective_replay_limit(None), 200);
+    assert_eq!(options.effective_replay_limit(Some(0)), 200);
+    assert_eq!(options.effective_replay_limit(Some(10)), 10);
     let parsed = Cli::try_parse_from([
         "opencode-rs",
         "mini",
@@ -141,10 +144,12 @@ fn mini_replay_defaults_and_flags_preserve_interactive_launch_validation() {
         panic!("expected mini")
     };
     assert!(options.no_replay);
-    assert_eq!(options.replay_limit.get(), 1);
+    assert_eq!(options.replay_limit.unwrap().get(), 1);
+    assert_eq!(options.effective_replay_limit(None), 0);
     assert_eq!(options.interactive.prompt.as_deref(), Some("hello"));
     for invalid in [
         vec!["--replay", "--no-replay"],
+        vec!["--quiet", "--show-steps"],
         vec!["--replay-limit", "0"],
         vec!["--replay-limit", "-1"],
         vec!["--replay-limit", "abc"],
@@ -161,6 +166,38 @@ fn mini_replay_defaults_and_flags_preserve_interactive_launch_validation() {
                 .is_err(),
             "{invalid:?}"
         );
+    }
+}
+
+#[test]
+fn mini_replay_preserves_explicit_200_and_does_not_enable_scrollback() {
+    for flags in [vec![], vec!["--show-steps"], vec!["--quiet"]] {
+        let cli = Cli::try_parse_from(
+            ["opencode-rs", "mini"]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+        .unwrap();
+        let Some(Command::Mini(args)) = cli.command else {
+            panic!("expected mini")
+        };
+        assert!(!args.scrollback);
+        assert_eq!(args.show_steps, flags.contains(&"--show-steps"));
+        assert_eq!(args.quiet, flags.contains(&"--quiet"));
+        assert_eq!(args.effective_replay_limit(None), 200);
+        assert_eq!(args.effective_replay_limit(Some(0)), 0);
+        assert_eq!(args.effective_replay_limit(Some(10)), 10);
+    }
+    for n in [1, 7, 200, 500] {
+        let cli =
+            Cli::try_parse_from(["opencode-rs", "mini", "--replay-limit", &n.to_string()]).unwrap();
+        let Some(Command::Mini(args)) = cli.command else {
+            panic!("expected mini")
+        };
+        assert_eq!(args.effective_replay_limit(None), n);
+        assert_eq!(args.effective_replay_limit(Some(0)), n);
+        assert_eq!(args.effective_replay_limit(Some(10)), n);
+        assert!(!args.scrollback);
     }
 }
 
@@ -212,7 +249,7 @@ fn mini_scrollback_requires_explicit_opt_in_and_preserves_replay_flags() {
     ])
     .unwrap();
     assert!(
-        matches!(parsed.command, Some(Command::Mini(options)) if options.scrollback && options.replay_limit.get() == 7 && options.interactive.resume)
+        matches!(parsed.command, Some(Command::Mini(options)) if options.scrollback && options.replay_limit.is_some_and(|limit|limit.get()==7) && options.interactive.resume)
     );
     for cmd in [
         vec!["--scrollback"],

@@ -1,6 +1,6 @@
 //! Typed MCP client operations on top of a JSON-RPC transport.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -192,6 +192,7 @@ impl McpClient {
     /// Fetch every tool from `tools/list`, following `nextCursor` pagination.
     pub(crate) async fn list_tools(&self) -> Result<Vec<McpToolDescriptor>, McpError> {
         let mut tools = Vec::new();
+        let mut hidden = BTreeSet::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors: Vec<String> = Vec::new();
         for _ in 0..MAX_TOOL_PAGES {
@@ -201,6 +202,7 @@ impl McpClient {
             };
             let result = self.request("tools/list", params, None).await?;
             let page = protocol::parse_tools_page(&result)?;
+            hidden.extend(page.hidden);
             tools.extend(page.tools.into_iter().filter(|tool| {
                 if !self.modern || modern::valid_schema(&tool.input_schema) {
                     return true;
@@ -219,7 +221,12 @@ impl McpClient {
                     seen_cursors.push(next.clone());
                     cursor = Some(next);
                 }
-                None => return Ok(tools),
+                None => {
+                    // tools/call carries only a name. Do not let a duplicate
+                    // public entry bypass an app-only one on another page.
+                    tools.retain(|tool| !hidden.contains(&tool.name));
+                    return Ok(tools);
+                }
             }
         }
         Err(McpError::Protocol(format!(

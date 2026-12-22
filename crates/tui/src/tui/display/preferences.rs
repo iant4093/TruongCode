@@ -555,3 +555,86 @@ fn mini_footer_options_merge_across_terminals_and_omit_the_default() {
     view.change(footer, true);
     assert_eq!(view, previous);
 }
+
+#[test]
+fn mini_startup_settings_merge_without_storing_scrollback_or_overwriting_other_terminals() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(SETTINGS);
+    let defaults = TranscriptDisplay::default();
+    assert_eq!(mini_defaults(root.path(), false), (200, false));
+    assert_eq!(mini_defaults(root.path(), true), (200, false));
+    assert_eq!(defaults.value(Setting::MiniReplies), "Normal");
+    let mut view = defaults;
+    for limit in [500, 1000, 0, 1, 10, 25, 50, 100, 200] {
+        let prior = view;
+        view.change(Setting::MiniReplay, false);
+        assert_eq!(view.mini_replay_limit, limit);
+        view.save(root.path(), Some(prior)).unwrap();
+        assert_eq!(mini_defaults(root.path(), true), (limit, false));
+        assert_eq!(TranscriptDisplay::load(root.path()), view);
+    }
+    let mut quiet = defaults;
+    quiet.change(Setting::MiniReplies, false);
+    quiet.save(root.path(), Some(defaults)).unwrap();
+    view.change(Setting::MiniReplay, true);
+    view.save(root.path(), Some(defaults)).unwrap();
+    assert_eq!(mini_defaults(root.path(), true), (100, true));
+    assert_eq!(view.value(Setting::MiniReplay), "Recent 100");
+    let merged = TranscriptDisplay::load(root.path());
+    assert_eq!(merged.value(Setting::MiniReplies), "Quiet");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("scrollback"));
+    defaults.save(root.path(), Some(merged)).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    for key in ["mini_replay_limit", "mini_quiet", "scrollback"] {
+        assert!(!saved.contains(key));
+    }
+}
+
+#[test]
+fn mini_replay_accepts_a_bounded_custom_value_between_presets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SETTINGS);
+    std::fs::write(&path, r#"{"mini_replay_limit":999}"#).unwrap();
+    let custom = TranscriptDisplay::load(dir.path());
+    assert_eq!(custom.value(Setting::MiniReplay), "Recent 999");
+    let mut changed = custom;
+    changed.change(Setting::MiniReplies, false);
+    changed.save(dir.path(), Some(custom)).unwrap();
+    assert_eq!(mini_defaults(dir.path(), true), (999, true));
+    for (reverse, want) in [(true, 500), (false, 1000)] {
+        let mut view = custom;
+        view.change(Setting::MiniReplay, reverse);
+        assert_eq!(view.mini_replay_limit, want);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_mini_startup_preferences_cannot_enable_scrollback_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    std::fs::write(&target, r#"{"mini_replay_limit":1000,"mini_quiet":true}"#).unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join(SETTINGS)).unwrap();
+    assert_eq!(mini_defaults(dir.path(), true), (0, false));
+}
+
+#[test]
+fn invalid_mini_startup_preferences_never_enable_persistent_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SETTINGS);
+    for bad in [
+        r#"{"mini_replay_limit":-1}"#,
+        r#"{"mini_replay_limit":1000000}"#,
+        r#"{"mini_replay_limit":1001}"#,
+        r#"{"mini_quiet":"false"}"#,
+        r#"{"mini_scrollback":true}"#,
+        "{",
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        assert_eq!(mini_defaults(dir.path(), true), (0, false));
+        assert_eq!(mini_defaults(dir.path(), false), (200, false));
+        assert!(TranscriptDisplay::default().save(dir.path(), None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+    }
+}

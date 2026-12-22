@@ -50,6 +50,8 @@ impl Setting {
             }
             Self::FileContext => "editor selection source references",
             Self::PasteSummary => "clipboard multiline folded text",
+            Self::MiniReplay => "mini replay startup history recent count limit hide messages",
+            Self::MiniReplies => "mini replies startup quiet normal tools show steps final answers",
             Self::MiniFooter => {
                 "mini footer compact standard detailed status context tokens cache partial replies"
             }
@@ -120,6 +122,8 @@ impl TranscriptDisplay {
             Setting::Bell => self.bell = initial.bell,
             Setting::FileContext => self.file_context = initial.file_context,
             Setting::PasteSummary => self.paste_summary = initial.paste_summary,
+            Setting::MiniReplay => self.mini_replay_limit = initial.mini_replay_limit,
+            Setting::MiniReplies => self.mini_quiet = initial.mini_quiet,
             Setting::MiniFooter => self.mini_footer = initial.mini_footer,
             Setting::TurnSummary => self.turn_summary = initial.turn_summary,
             Setting::Colors => self.colors = initial.colors,

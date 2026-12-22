@@ -7,6 +7,13 @@ use super::{
 use std::sync::{Arc, Mutex};
 use tauri::{webview::PageLoadEvent, AppHandle, Url, Webview};
 
+#[cfg(any(target_os = "macos", windows))]
+enum NativeChange {
+    Started(u64, String),
+    Ended(u64, Option<String>, Option<bool>),
+    SameDocument(String),
+}
+
 #[cfg(target_os = "macos")]
 #[path = "location_mac.rs"]
 mod platform;
@@ -50,7 +57,7 @@ impl BrowserTab {
         false
     }
 
-    fn start_document(&mut self, url: &Url) -> bool {
+    pub(super) fn start_document(&mut self, url: &Url) -> bool {
         if !is_allowed_browser_url(url) {
             return false;
         }
@@ -61,7 +68,7 @@ impl BrowserTab {
         true
     }
 
-    fn finish_document(&mut self, url: &Url) -> Option<BrowserSelectionPage> {
+    pub(super) fn finish_document(&mut self, url: &Url) -> Option<BrowserSelectionPage> {
         if self.load != Phase::Committed
             || self.state.url != url.as_str()
             || !is_allowed_browser_url(url)
@@ -209,11 +216,8 @@ mod observers {
         static WATCHES: RefCell<HashMap<String, platform::Watch>> = RefCell::new(HashMap::new());
     }
 
-    fn changed(weak: &Weak<Mutex<BrowserInner>>, id: &str, raw: &str) {
+    fn changed(weak: &Weak<Mutex<BrowserInner>>, id: &str, event: NativeChange) {
         let Some(shared) = weak.upgrade() else { return };
-        let Ok(url) = validate_browser_url(raw) else {
-            return;
-        };
         let (view, interrupted, outgoing_find) = {
             let mut inner = lock_inner(&shared);
             let Some(index) = inner.tab_index(id) else {
@@ -224,7 +228,19 @@ mod observers {
                 return;
             };
             let interrupted = tab.capturing();
-            if !tab.same_document(&url) {
+            let updated = match event {
+                NativeChange::Started(key, target) => {
+                    tab.observe_start(key, &target);
+                    false
+                }
+                NativeChange::Ended(key, actual, success) => {
+                    tab.observe_idle(key, actual.as_deref(), success)
+                }
+                NativeChange::SameDocument(raw) => {
+                    validate_browser_url(&raw).is_ok_and(|url| tab.same_document(&url))
+                }
+            };
+            if !updated {
                 return;
             }
             (view, interrupted, tab.retire_find())
@@ -253,7 +269,7 @@ mod observers {
                 return;
             }
             let Some(watch) =
-                platform::Watch::install(platform, move |url| changed(&weak, &id, &url))
+                platform::Watch::install(platform, move |event| changed(&weak, &id, event))
             else {
                 return;
             };

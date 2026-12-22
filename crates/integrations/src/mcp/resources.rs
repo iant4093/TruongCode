@@ -110,9 +110,45 @@ impl McpResourceCatalog {
     }
 }
 
+/// MCP App views are for an isolated renderer, never model text.
+pub(super) fn app_uri(uri: &str) -> bool {
+    uri.trim()
+        .split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("ui"))
+}
+
+pub(super) fn app_html(mime: &str) -> bool {
+    let mut fields = mime.split(';');
+    fields
+        .next()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/html"))
+        && fields.any(|field| {
+            field.split_once('=').is_some_and(|(key, value)| {
+                key.trim().eq_ignore_ascii_case("profile")
+                    && value
+                        .trim()
+                        .trim_matches('"')
+                        .eq_ignore_ascii_case("mcp-app")
+            })
+        })
+}
+
+pub(super) fn app_part(part: &serde_json::Map<String, Value>) -> bool {
+    ["uri", "uriTemplate"]
+        .iter()
+        .any(|key| part.get(*key).and_then(Value::as_str).is_some_and(app_uri))
+        || part
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .is_some_and(app_html)
+}
+
 /// Parse one `resources/list` entry, or `None` when malformed.
 pub(crate) fn parse_resource_definition(server: &str, raw: &Value) -> Option<McpResourceInfo> {
     let object = raw.as_object()?;
+    if app_part(object) {
+        return None;
+    }
     let uri = valid_identifier(
         object.get("uri").and_then(Value::as_str).unwrap_or(""),
         MAX_RESOURCE_URI_CHARS,
@@ -151,6 +187,9 @@ pub(crate) fn parse_resource_template(
     raw: &Value,
 ) -> Option<McpResourceTemplateInfo> {
     let object = raw.as_object()?;
+    if app_part(object) {
+        return None;
+    }
     let uri_template = valid_identifier(
         object
             .get("uriTemplate")
@@ -282,6 +321,10 @@ pub(crate) fn parse_read_result(
             truncated = true;
             continue;
         };
+        if app_part(item) || app_uri(requested_uri) {
+            truncated = true;
+            continue;
+        }
         if remaining == 0 {
             truncated = true;
             break;
@@ -391,6 +434,41 @@ pub(crate) fn render_read_for_tool(read: &McpResourceRead) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn app_documents_stay_out_of_tool_results_resources_and_prompts() {
+        for app in [
+            json!({"name":"private", "uri":" UI://example/view", "text":"hidden view"}),
+            json!({"name":"private", "uri":"file:///view.html", "mimeType":"text/HTML; charset=utf-8; Profile = \"mcp-app\"", "text":"hidden view"}),
+        ] {
+            assert!(parse_resource_definition("server", &app).is_none());
+            let read = parse_read_result("server","file:///report",&json!({"contents":[
+                app, {"uri":"file:///regular", "mimeType":"text/html", "text":"ordinary content"}
+            ]})).unwrap();
+            assert_eq!(read.contents.len(), 1);
+            assert_eq!(read.contents[0].text.as_deref(), Some("ordinary content"));
+            let mut link = app.clone();
+            link["type"] = json!("resource_link");
+            for part in [json!({"type":"resource","resource":app}), link] {
+                let outcome = super::super::protocol::parse_tool_call_result(&json!({
+                    "content":[part], "_meta":{"hidden":"private"}
+                }))
+                .unwrap();
+                assert_eq!(outcome.content, "[MCP App view omitted]");
+                assert_eq!(
+                    super::super::prompts::prompt_content_text(&part),
+                    outcome.content
+                );
+            }
+        }
+        assert!(parse_resource_template(
+            "server",
+            &json!({"name":"views","uriTemplate":"ui://example/{id}"})
+        )
+        .is_none());
+        assert!(!app_uri("ui-notes://example"));
+        assert!(!app_html("text/html;profile=mcp-app-extra"));
+    }
 
     #[test]
     fn resource_and_template_definitions_are_validated_and_bounded() {

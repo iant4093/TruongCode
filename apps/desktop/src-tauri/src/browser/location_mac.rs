@@ -1,5 +1,6 @@
 //! WKWebView omits page-load callbacks on anchor clicks and pushState.
 //! Observe both URL and loading: a native loadRequest may change URL first.
+use super::NativeChange;
 use objc2::{define_class, msg_send, rc::Retained, DefinedClass, MainThreadOnly};
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions,
@@ -9,7 +10,30 @@ use objc2_web_kit::WKWebView;
 use std::{ffi::c_void, ptr};
 use tauri::webview::PlatformWebview;
 
-struct Callback(Box<dyn Fn(String)>);
+struct Callback(Box<dyn Fn(NativeChange)>);
+
+impl Callback {
+    fn note(&self, view: &WKWebView, initial: bool) {
+        // SAFETY: Registration and callbacks borrow a retained WKWebView
+        // on the UI thread. Read both properties in that same turn.
+        let (loading, url) = unsafe { (view.isLoading(), view.URL()) };
+        let current = url
+            .and_then(|url| url.absoluteString())
+            .map(|raw| raw.to_string());
+        if loading {
+            if let Some(url) = current {
+                (self.0)(NativeChange::Started(0, url));
+            }
+        } else if !initial {
+            // A failed initial load has no URL. The active page reappears
+            // after a later provisional load returns 204 or a download.
+            (self.0)(NativeChange::Ended(0, current.clone(), None));
+            if let Some(url) = current {
+                (self.0)(NativeChange::SameDocument(url));
+            }
+        }
+    }
+}
 
 define_class!(
     // SAFETY: NSObject requires no special subclass initialization. WebKit
@@ -30,17 +54,7 @@ define_class!(
             _change: Option<&NSDictionary<NSKeyValueChangeKey, objc2::runtime::AnyObject>>,
             _context: *mut c_void,
         ) {
-            // SAFETY: The subscription retains the observed view until both
-            // registrations are removed on this thread. Ignore provisional URLs.
-            let url = unsafe {
-                if view.isLoading() {
-                    return;
-                }
-                view.URL()
-            };
-            if let Some(value) = url.and_then(|url| url.absoluteString()) {
-                (self.ivars().0)(value.to_string());
-            }
+            self.ivars().note(view, false);
         }
     }
 );
@@ -53,7 +67,7 @@ pub(super) struct Watch {
 impl Watch {
     pub(super) fn install(
         platform: PlatformWebview,
-        changed: impl Fn(String) + 'static,
+        changed: impl Fn(NativeChange) + 'static,
     ) -> Option<Self> {
         let main = MainThreadMarker::new()?;
         // SAFETY: Tauri passes the live WKWebView pointer to with_webview on
@@ -76,6 +90,7 @@ impl Watch {
                 );
             }
         }
+        observer.ivars().note(&view, true);
         Some(Self { view, observer })
     }
 }

@@ -67,7 +67,7 @@ use serde_json::{json, Value};
 
 use crate::browser::{
     browser_address, BrowserManager, BrowserState, BrowserTarget, BrowserToolError,
-    MAX_BROWSER_TABS,
+    NavigationReport, MAX_BROWSER_TABS,
 };
 use crate::browser_diag::{
     metadata_text, page_address, sanitize_url, ConsoleDiagnostics, ConsoleQuery,
@@ -617,6 +617,28 @@ fn page_notice_block(state: &BrowserState) -> String {
         "{UNTRUSTED_NOTICE}\nURL: {url}\nTitle: {title}\nLoading: {}",
         if state.loading { "yes" } else { "no" }
     )
+}
+
+fn navigation_output(
+    report: NavigationReport,
+    tab_id: &str,
+    success: &str,
+) -> Result<String, ToolError> {
+    let NavigationReport::Committed(state) = report else {
+        return Err(ToolError::Timeout(format!(
+            "No new page has opened yet in tab {tab_id}. The browser is still waiting. Check the tab and its downloads before trying again."
+        )));
+    };
+    let mut out = if state.loading {
+        format!("A document opened in tab {tab_id} and is still loading.\n")
+    } else {
+        format!("{success}\n")
+    };
+    out.push_str(&page_notice_block(&state));
+    if let Some(error) = &state.error {
+        out.push_str(&format!("\nBrowser error: {}", metadata_text(error, 300)));
+    }
+    Ok(out)
 }
 
 fn loading_note(state: &BrowserState) -> &'static str {
@@ -1260,24 +1282,24 @@ impl BrowserTool {
                 let target = self
                     .authorize(ctx, permission_target(op, ""), tab_id, true)
                     .await?;
-                let tab_id = target.id();
-                let result = match op {
+                let receipt = match op {
                     BrowserOp::Back => self.bridge.back_bound(&target),
                     BrowserOp::Forward => self.bridge.forward_bound(&target),
                     _ => self.bridge.reload_bound(&target),
-                };
-                result.map_err(|error| self.map_manager_error(error))?;
-                cancellable(
+                }
+                .map_err(|error| self.map_manager_error(error))?;
+                let report = cancellable(
                     ctx,
-                    self.bridge.wait_for_idle_in(tab_id, DEFAULT_NAVIGATE_WAIT),
+                    self.bridge
+                        .wait_for_navigation(&receipt, DEFAULT_NAVIGATE_WAIT),
                 )
-                .await?;
-                let state = self.bridge.tool_state(tab_id).map_err(tool_error)?;
-                Ok(ToolOutput::text(format!(
-                    "Browser {label} done.\n{}{}",
-                    page_notice_block(&state),
-                    loading_note(&state)
-                )))
+                .await?
+                .map_err(tool_error)?;
+                Ok(ToolOutput::text(navigation_output(
+                    report,
+                    &receipt.tab_id,
+                    &format!("Browser {label} done."),
+                )?))
             }
             BrowserOp::Snapshot => {
                 let _: serde_json::Map<String, Value> =
@@ -1639,24 +1661,22 @@ impl BrowserTool {
                 false,
             )
             .await?;
-        let target_id = self
+        let receipt = self
             .bridge
             .tool_navigate_bound(&target, url.as_str())
             .map_err(tool_error)?;
-        let tab_id = Some(target_id.as_str());
-        cancellable(
+        let report = cancellable(
             ctx,
-            self.bridge.wait_for_idle_in(tab_id, DEFAULT_NAVIGATE_WAIT),
+            self.bridge
+                .wait_for_navigation(&receipt, DEFAULT_NAVIGATE_WAIT),
         )
-        .await?;
-        let state = self.bridge.tool_state(tab_id).map_err(tool_error)?;
-        let mut out = format!("Navigated tab {target_id}.\n");
-        out.push_str(&page_notice_block(&state));
-        out.push_str(loading_note(&state));
-        if let Some(error) = &state.error {
-            out.push_str(&format!("\nBrowser error: {}", metadata_text(error, 300)));
-        }
-        Ok(ToolOutput::text(out))
+        .await?
+        .map_err(tool_error)?;
+        Ok(ToolOutput::text(navigation_output(
+            report,
+            &receipt.tab_id,
+            &format!("Navigated tab {}.", receipt.tab_id),
+        )?))
     }
 
     async fn find(
@@ -2036,22 +2056,25 @@ impl BrowserTool {
             ),
         )
         .await?;
-        let new_id = self
+        let receipt = self
             .bridge
             .tool_open_tab_id(normalized.as_ref().map(|url| url.as_str()))
             .map_err(tool_error)?;
+        let new_id = &receipt.tab_id;
         let mut out = String::new();
         if normalized.is_some() {
-            cancellable(
+            let report = cancellable(
                 ctx,
                 self.bridge
-                    .wait_for_idle_in(Some(&new_id), DEFAULT_NAVIGATE_WAIT),
+                    .wait_for_navigation(&receipt, DEFAULT_NAVIGATE_WAIT),
             )
-            .await?;
-            let viewed = self.bridge.tool_state(Some(&new_id)).map_err(tool_error)?;
-            out.push_str(&format!("Opened tab {new_id}.\n"));
-            out.push_str(&page_notice_block(&viewed));
-            out.push_str(loading_note(&viewed));
+            .await?
+            .map_err(tool_error)?;
+            out.push_str(&navigation_output(
+                report,
+                new_id,
+                &format!("Opened tab {new_id}."),
+            )?);
         } else {
             out.push_str(&format!(
                 "Opened a new blank tab {new_id} and made it active. Use browser_navigate with this tab_id (or the URL bar) to load a page.\n"
@@ -3071,6 +3094,34 @@ mod tests {
         assert!(huge.starts_with(UNTRUSTED_NOTICE));
     }
 
+    #[test]
+    fn navigation_success_requires_a_committed_document_and_idle_page() {
+        let pending =
+            navigation_output(NavigationReport::Waiting, "tab_123", "Navigated.").unwrap_err();
+        let ToolError::Timeout(reason) = pending else {
+            panic!("expected a provisional timeout")
+        };
+        assert!(reason.contains("tab_123") && reason.contains("still waiting"));
+        assert!(!reason.contains("Navigated") && !reason.contains("URL:"));
+        let mut state = BrowserState {
+            url: "https://example.invalid/".to_owned(),
+            title: "Fixture".to_owned(),
+            loading: true,
+            ..Default::default()
+        };
+        let streaming = navigation_output(
+            NavigationReport::Committed(state.clone()),
+            "tab_123",
+            "Navigated.",
+        )
+        .unwrap();
+        assert!(streaming.contains("still loading") && streaming.contains(UNTRUSTED_NOTICE));
+        assert!(!streaming.contains("Navigated"));
+        state.loading = false;
+        let done =
+            navigation_output(NavigationReport::Committed(state), "tab_123", "Navigated.").unwrap();
+        assert!(done.starts_with("Navigated.") && done.contains("Loading: no"));
+    }
     #[test]
     fn permission_targets_are_short_and_readable() {
         assert_eq!(

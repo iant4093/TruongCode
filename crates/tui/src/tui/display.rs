@@ -14,6 +14,19 @@ pub(super) mod settings;
 const SETTINGS: &str = "tui-view.json";
 const LOCK: &str = ".tui-view.lock";
 const MAX_SETTINGS_BYTES: u64 = 4096;
+pub(crate) const DEFAULT_MINI_REPLAY: usize = 200;
+const MINI_REPLAY_MAX: usize = 1000;
+const MINI_REPLAY_CHOICES: [usize; 9] = [
+    0,
+    1,
+    10,
+    25,
+    50,
+    100,
+    DEFAULT_MINI_REPLAY,
+    500,
+    MINI_REPLAY_MAX,
+];
 pub(super) const TAB_WIDTH_MIN: u16 = 5;
 pub(super) const TAB_WIDTH_MAX: u16 = 72;
 pub(super) const TAB_WIDTH_NAMES: u16 = 12;
@@ -128,6 +141,9 @@ pub(super) struct TranscriptDisplay {
     pub paste_summary: bool,
     pub colors: ColorMode,
     pub mini_footer: MiniFooter,
+    // Launch preferences only. The running chat keeps its startup limits.
+    pub mini_replay_limit: usize,
+    pub mini_quiet: bool,
     turn_summary: TurnSummaries,
     pub prompt_hints: bool,
     tab_strip: TabStrip,
@@ -171,6 +187,8 @@ impl Default for TranscriptDisplay {
             paste_summary: true,
             colors: ColorMode::Auto,
             mini_footer: MiniFooter::Standard,
+            mini_replay_limit: DEFAULT_MINI_REPLAY,
+            mini_quiet: false,
             turn_summary: TurnSummaries::Auto,
             prompt_hints: true,
             tab_strip: TabStrip::default(),
@@ -216,6 +234,8 @@ pub(super) enum Setting {
     FileContext,
     PasteSummary,
     MiniFooter,
+    MiniReplay,
+    MiniReplies,
     TurnSummary,
     Colors,
     DiffLayout,
@@ -229,7 +249,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 39] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -264,6 +284,8 @@ impl Setting {
         Self::ReviewWrap,
         Self::TabWidth,
         Self::SessionImages,
+        Self::MiniReplay,
+        Self::MiniReplies,
         Self::MiniFooter,
         // Keep the original Mini controls anchored to End and End, Up.
         Self::TurnSummary,
@@ -303,6 +325,8 @@ impl Setting {
             Self::Bell => "Terminal bell",
             Self::FileContext => "File context",
             Self::PasteSummary => "Paste summary",
+            Self::MiniReplay => "Mini replay",
+            Self::MiniReplies => "Mini replies",
             Self::MiniFooter => "Mini footer",
             Self::TurnSummary => "Mini turn summary",
             Self::Colors => "Terminal colors",
@@ -353,6 +377,8 @@ impl Setting {
             },
             Self::FileContext => "Show file references and local editor selections. Ctrl+X A reviews saved lines. Ctrl+X H clears the selection.",
             Self::PasteSummary => "Fold large pastes while editing. Ctrl+X V reveals them. The prompt keeps the full text.",
+            Self::MiniReplay => "Next Mini launch shows up to 1000 recent messages or hides history. Model context stays intact. Scrollback needs --scrollback.",
+            Self::MiniReplies => "Next Mini launch can hide tool steps until F12. Approvals and errors stay visible. --quiet or --show-steps overrides.",
             Self::MiniFooter => "Compact uses two lines and hides partial replies. Detailed adds current context and visible tokens when available.",
             Self::TurnSummary => "Mini shows time, steps, tokens and final context when reported. Auto hides at low verbosity. Existing scrollback is unchanged.",
             Self::SessionImages => "Preview sent images and expanded tool images in an idle color chat. Off in Mini. Ctrl+X I opens attachments.",
@@ -369,6 +395,16 @@ impl Setting {
     }
 }
 
+/// Resolve only trusted local defaults. A damaged or linked settings
+/// file cannot opt old messages into a persistent terminal buffer.
+pub(crate) fn mini_defaults(directory: &Path, scrollback: bool) -> (usize, bool) {
+    match TranscriptDisplay::read(directory) {
+        Ok(view) => (view.mini_replay_limit, view.mini_quiet),
+        Err(_) if scrollback => (0, false),
+        Err(_) => (DEFAULT_MINI_REPLAY, false),
+    }
+}
+
 impl TranscriptDisplay {
     fn read(directory: &Path) -> io::Result<Self> {
         let Some(bytes) = preference_store::read(&directory.join(SETTINGS), MAX_SETTINGS_BYTES)?
@@ -379,6 +415,7 @@ impl TranscriptDisplay {
         if (1..=40).contains(&view.wheel_quarters)
             && (250..=10_000).contains(&view.leader_ms)
             && view.leader_ms.is_multiple_of(250)
+            && view.mini_replay_limit <= MINI_REPLAY_MAX
             && (view.tab_width == 0 || (TAB_WIDTH_MIN..=TAB_WIDTH_MAX).contains(&view.tab_width))
         {
             Ok(view)
@@ -423,6 +460,11 @@ impl TranscriptDisplay {
             if values.get("tab_width").and_then(|v| v.as_u64()) == Some(0) {
                 values.remove("tab_width");
             }
+            if values.get("mini_replay_limit").and_then(|v| v.as_u64())
+                == Some(DEFAULT_MINI_REPLAY as u64)
+            {
+                values.remove("mini_replay_limit");
+            }
             if values.get("mini_footer").is_some_and(|v| v == "standard") {
                 values.remove("mini_footer");
             }
@@ -433,6 +475,7 @@ impl TranscriptDisplay {
                 "cursor_blink",
                 "image_previews",
                 "session_images",
+                "mini_quiet",
                 "diff_continuous",
                 "review_wrap",
                 "f11_leader",
@@ -544,6 +587,17 @@ impl TranscriptDisplay {
             },
             Setting::FileContext => toggle(self.file_context),
             Setting::PasteSummary => toggle(self.paste_summary),
+            Setting::MiniReplay => match self.mini_replay_limit {
+                0 => "Hidden",
+                n => return format!("Recent {n}"),
+            },
+            Setting::MiniReplies => {
+                if self.mini_quiet {
+                    "Quiet"
+                } else {
+                    "Normal"
+                }
+            }
             Setting::MiniFooter => match self.mini_footer {
                 MiniFooter::Standard => "Standard",
                 MiniFooter::Compact => "Compact",
@@ -668,6 +722,17 @@ impl TranscriptDisplay {
             ),
             Setting::FileContext => self.file_context = !self.file_context,
             Setting::PasteSummary => self.paste_summary = !self.paste_summary,
+            Setting::MiniReplay => {
+                // Preserve custom in-range counts between the keyboard presets.
+                let limit = self.mini_replay_limit;
+                let mut choices = MINI_REPLAY_CHOICES.into_iter();
+                self.mini_replay_limit = if reverse {
+                    choices.rfind(|&n| n < limit).unwrap_or(MINI_REPLAY_MAX)
+                } else {
+                    choices.find(|&n| n > limit).unwrap_or(0)
+                };
+            }
+            Setting::MiniReplies => self.mini_quiet = !self.mini_quiet,
             Setting::MiniFooter => cycle(
                 &mut self.mini_footer,
                 [

@@ -58,7 +58,7 @@ pub struct InteractiveArgs {
 pub struct MiniArgs {
     #[command(flatten)]
     pub interactive: InteractiveArgs,
-    /// Replay recent messages when opening a session (the default).
+    /// Replay recent messages even if the saved Mini history is hidden.
     #[arg(long, conflicts_with = "no_replay")]
     pub replay: bool,
     /// Hide prior messages without changing the model's conversation.
@@ -79,9 +79,12 @@ pub struct MiniArgs {
     /// It does not enable terminal scrollback or change saved display settings.
     #[arg(long)]
     pub quiet: bool,
-    /// Maximum number of recent messages to display when replaying.
-    #[arg(long, default_value = "200", value_name = "N")]
-    pub replay_limit: std::num::NonZeroUsize,
+    /// Restore normal Mini replies for this launch if Quiet is saved.
+    #[arg(long, conflicts_with = "quiet")]
+    pub show_steps: bool,
+    /// Display N recent messages, overriding the saved Mini limit (default 200).
+    #[arg(long, value_name = "N")]
+    pub replay_limit: Option<std::num::NonZeroUsize>,
 }
 
 pub(super) fn directory(raw: &str) -> Result<PathBuf, String> {
@@ -106,27 +109,47 @@ pub(super) async fn launch(args: InteractiveArgs, auto: bool) -> Result<i32, Cli
 
 #[derive(Clone, Copy)]
 struct MiniLayout {
-    replay: usize,
+    replay: Option<usize>,
+    enable_replay: bool,
     scrollback: bool,
-    quiet: bool,
+    quiet: Option<bool>,
+}
+
+impl From<&MiniArgs> for MiniLayout {
+    fn from(args: &MiniArgs) -> Self {
+        Self {
+            replay: if args.no_replay {
+                Some(0)
+            } else {
+                args.replay_limit.map(std::num::NonZeroUsize::get)
+            },
+            enable_replay: args.replay,
+            scrollback: args.scrollback,
+            quiet: (args.quiet || args.show_steps).then_some(args.quiet),
+        }
+    }
+}
+
+impl MiniLayout {
+    fn replay_limit(self, saved: usize) -> usize {
+        self.replay.unwrap_or(if self.enable_replay && saved == 0 {
+            tui::DEFAULT_MINI_REPLAY
+        } else {
+            saved
+        })
+    }
+}
+
+impl MiniArgs {
+    /// Visible history count after applying this launch's overrides.
+    pub fn effective_replay_limit(&self, saved: Option<usize>) -> usize {
+        MiniLayout::from(self).replay_limit(saved.unwrap_or(tui::DEFAULT_MINI_REPLAY))
+    }
 }
 
 pub(super) async fn launch_mini(args: MiniArgs) -> Result<i32, CliError> {
-    let limit = if args.no_replay {
-        0
-    } else {
-        args.replay_limit.get()
-    };
-    Box::pin(launch_with_layout(
-        args.interactive,
-        Some(MiniLayout {
-            replay: limit,
-            scrollback: args.scrollback,
-            quiet: args.quiet,
-        }),
-        false,
-    ))
-    .await
+    let layout = MiniLayout::from(&args);
+    Box::pin(launch_with_layout(args.interactive, Some(layout), false)).await
 }
 
 async fn launch_with_layout(
@@ -165,9 +188,13 @@ async fn launch_with_layout(
     } else {
         args.color
     };
-    options.mini_replay = mini.map(|layout| layout.replay);
-    options.mini_scrollback = mini.is_some_and(|layout| layout.scrollback);
-    options.mini_quiet = mini.is_some_and(|layout| layout.quiet);
+    if let Some(layout) = mini {
+        let (saved, quiet) = tui::mini_defaults(&paths.data_dir, layout.scrollback);
+        options.mini_replay = Some(layout.replay_limit(saved));
+        options.mini_quiet = layout.quiet.unwrap_or(quiet);
+        // Saving a display choice can never opt into terminal retention.
+        options.mini_scrollback = layout.scrollback;
+    }
     options.auto_approve = auto;
     let runtime_options = options.runtime_options().with_repository(repository);
     tui::terminal::install_panic_hook();

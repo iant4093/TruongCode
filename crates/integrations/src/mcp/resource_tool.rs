@@ -252,6 +252,11 @@ impl Tool for ReadMcpResourceTool {
         let args: ReadArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
         let uri = args.uri.trim();
+        if super::resources::app_uri(uri) {
+            return Err(ToolError::InvalidInput(
+                "MCP App views cannot be read as model context.".into(),
+            ));
+        }
         if uri.is_empty() {
             return Err(ToolError::InvalidInput(
                 "uri must be a non-empty resource URI".to_owned(),
@@ -347,6 +352,11 @@ impl Tool for SubscribeMcpResourceTool {
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
         let server = args.server.trim();
         let uri = args.uri.trim();
+        if super::resources::app_uri(uri) {
+            return Err(ToolError::InvalidInput(
+                "MCP App views cannot be read as model context.".into(),
+            ));
+        }
         if server.is_empty() {
             return Err(ToolError::InvalidInput(
                 "server must be a non-empty MCP server name".to_owned(),

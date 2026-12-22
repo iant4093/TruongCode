@@ -110,9 +110,15 @@ pub(crate) fn prompt_content_text(content: &Value) -> String {
             .to_owned(),
         "image" | "audio" => summarize_media(kind, object),
         "resource" => match object.get("resource").and_then(Value::as_object) {
+            Some(resource) if super::resources::app_part(resource) => {
+                "[MCP App view omitted]".to_owned()
+            }
             Some(resource) => summarize_embedded_resource(resource),
             None => "[resource: <missing>]".to_owned(),
         },
+        "resource_link" if super::resources::app_part(object) => {
+            "[MCP App view omitted]".to_owned()
+        }
         "resource_link" => {
             let uri = object
                 .get("uri")

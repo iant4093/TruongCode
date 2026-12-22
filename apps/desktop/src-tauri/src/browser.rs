@@ -92,7 +92,10 @@ pub use find::BrowserFindRequest;
 mod frame;
 mod location;
 mod navigation;
+mod progress;
 use navigation::{Destination, Dispatch};
+pub(crate) use progress::NavigationReport;
+use progress::Receipt;
 mod selection;
 use capture::BrowserCapture;
 mod target;
@@ -670,6 +673,7 @@ struct BrowserTab {
     /// snapshot an unconfirmed destination as another command's starting page.
     dispatching: Option<u64>,
     load: location::Phase,
+    request: Option<progress::Request>,
     /// A temporary full-page viewport only suppresses sizing for this document.
     capture: Option<frame::CaptureFrame>,
     find: find::FindCursor,
@@ -790,6 +794,7 @@ impl BrowserInner {
             nav_generation: 0,
             dispatching: None,
             load: location::Phase::Idle,
+            request: None,
             capture: None,
             find: find::FindCursor::default(),
             last_inactive: 0,
@@ -1224,13 +1229,14 @@ impl BrowserManager {
 
     fn open_tab_id(&self, url: Option<&str>) -> Result<String, String> {
         self.open_tab_guarded(url, None)
+            .map(|receipt| receipt.tab_id)
     }
 
     fn open_tab_guarded(
         &self,
         url: Option<&str>,
         owner: Option<&BrowserControl>,
-    ) -> Result<String, String> {
+    ) -> Result<Receipt, String> {
         let parsed = match url.map(str::trim).filter(|raw| !raw.is_empty()) {
             Some(raw) => Some(validate_browser_url(raw).map_err(|error| error.to_string())?),
             None => None,
@@ -1249,16 +1255,18 @@ impl BrowserManager {
             inner.active = inner.tabs.len() - 1;
             (id, previous_active)
         };
-        if let Some(url) = parsed {
+        let receipt = if let Some(url) = parsed {
             let url_string = url.as_str().to_owned();
-            if let Err(error) = self.navigate_tab(&tab_id, url, url_string, None) {
-                self.rollback_open(&tab_id, previous_active.as_deref());
-                return Err(error);
-            }
-        }
+            self.navigate_tab(&tab_id, url, url_string, None)
+                .inspect_err(|_| {
+                    self.rollback_open(&tab_id, previous_active.as_deref());
+                })?
+        } else {
+            Receipt::blank(tab_id)
+        };
         self.sync_webviews();
         self.publish();
-        Ok(tab_id)
+        Ok(receipt)
     }
 
     /// Only remove the tab this operation created. Another open, focus or
@@ -1512,7 +1520,7 @@ impl BrowserManager {
         tab_id: Option<&str>,
         raw: &str,
         expected: Option<Navigation<'_>>,
-    ) -> Result<String, String> {
+    ) -> Result<Receipt, String> {
         let url = validate_browser_url(raw).map_err(|error| error.to_string())?;
         let url_string = url.as_str().to_owned();
         let (id, created) = {
@@ -1532,13 +1540,12 @@ impl BrowserManager {
                 },
             }
         };
-        if let Err(error) = self.navigate_tab(&id, url, url_string, expected.filter(|_| !created)) {
-            if created {
-                self.rollback_open(&id, None);
-            }
-            return Err(error);
-        }
-        Ok(id)
+        self.navigate_tab(&id, url, url_string, expected.filter(|_| !created))
+            .inspect_err(|_| {
+                if created {
+                    self.rollback_open(&id, None);
+                }
+            })
     }
 
     /// Navigate the active tab (creating a blank tab first when none exist).
@@ -1552,7 +1559,7 @@ impl BrowserManager {
         url: Url,
         url_string: String,
         expected: Option<Navigation<'_>>,
-    ) -> Result<BrowserState, String> {
+    ) -> Result<Receipt, String> {
         // Existing page: record history, update this tab's state synchronously,
         // then ask the platform webview to load the URL.
         {
@@ -1579,7 +1586,7 @@ impl BrowserManager {
         url: Url,
         url_string: String,
         expected: Option<Navigation<'_>>,
-    ) -> Result<BrowserState, String> {
+    ) -> Result<Receipt, String> {
         let Some(app) = self.app.clone() else {
             return Err(NO_WINDOW_ERROR.to_owned());
         };
@@ -1592,7 +1599,7 @@ impl BrowserManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let (label, bounds, already_exists) = {
+        let (label, bounds, receipt) = {
             let mut inner = lock_inner(&self.inner);
             if let Some(expected) = expected {
                 expected.verify(&inner)?;
@@ -1601,7 +1608,7 @@ impl BrowserManager {
                 return Err("The browser tab was closed.".to_owned());
             };
             if inner.tabs[index].webview.is_some() {
-                (String::new(), inner.bounds, true)
+                (String::new(), inner.bounds, None)
             } else {
                 let tab = &mut inner.tabs[index];
                 tab.history.reset(&url_string);
@@ -1618,14 +1625,19 @@ impl BrowserManager {
                     zoom: 1.0,
                 };
                 tab.nav_generation = tab.nav_generation.wrapping_add(1);
-                (tab.label.clone(), inner.bounds, false)
+                tab.issue(navigation::Pending::empty(tab));
+                (
+                    tab.label.clone(),
+                    inner.bounds,
+                    Some(Receipt::new(&inner.tabs[index])),
+                )
             }
         };
-        if already_exists {
+        let Some(receipt) = receipt else {
             // Another command created the webview while we waited for the guard.
             drop(_creation);
             return self.navigate_tab(tab_id, url, url_string, expected);
-        }
+        };
 
         let app_nav = app.clone();
         let shared_nav = Arc::clone(&self.inner);
@@ -1770,6 +1782,7 @@ impl BrowserManager {
                         let tab = &mut inner.tabs[index];
                         tab.history.clear();
                         tab.load = location::Phase::Idle;
+                        tab.request = None;
                         tab.state = TabState {
                             page_open: false,
                             error: Some("Could not open the in-app browser view.".to_owned()),
@@ -1796,7 +1809,7 @@ impl BrowserManager {
         // The dock may have moved, closed or changed tabs during add_child.
         self.sync_webviews();
         self.publish();
-        Ok(self.state())
+        Ok(receipt)
     }
 
     /// Navigate one entry back in the active tab.
@@ -1817,12 +1830,12 @@ impl BrowserManager {
         self.move_history(Page::Tab(tab_id), false)
     }
 
-    pub(crate) fn back_bound(&self, target: &BrowserTarget) -> Result<BrowserState, String> {
-        self.move_history(Page::Agent(target), true)
+    pub(crate) fn back_bound(&self, target: &BrowserTarget) -> Result<Receipt, String> {
+        self.dispatch_page(Page::Agent(target), Destination::Back)
     }
 
-    pub(crate) fn forward_bound(&self, target: &BrowserTarget) -> Result<BrowserState, String> {
-        self.move_history(Page::Agent(target), false)
+    pub(crate) fn forward_bound(&self, target: &BrowserTarget) -> Result<Receipt, String> {
+        self.dispatch_page(Page::Agent(target), Destination::Forward)
     }
 
     fn move_history(&self, page: Page<'_>, going_back: bool) -> Result<BrowserState, String> {
@@ -1833,14 +1846,11 @@ impl BrowserManager {
         } else {
             Destination::Forward
         };
-        self.dispatch_page(page, destination)
+        self.dispatch_page(page, destination)?;
+        Ok(self.state())
     }
 
-    fn dispatch_page(
-        &self,
-        page: Page<'_>,
-        destination: Destination,
-    ) -> Result<BrowserState, String> {
+    fn dispatch_page(&self, page: Page<'_>, destination: Destination) -> Result<Receipt, String> {
         let dispatch = {
             let mut inner = lock_inner(&self.inner);
             let index = page.index(&inner)?;
@@ -1858,12 +1868,13 @@ impl BrowserManager {
         self.reload_page(Page::Tab(tab_id))
     }
 
-    pub(crate) fn reload_bound(&self, target: &BrowserTarget) -> Result<BrowserState, String> {
-        self.reload_page(Page::Agent(target))
+    pub(crate) fn reload_bound(&self, target: &BrowserTarget) -> Result<Receipt, String> {
+        self.dispatch_page(Page::Agent(target), Destination::Reload)
     }
 
     fn reload_page(&self, page: Page<'_>) -> Result<BrowserState, String> {
-        self.dispatch_page(page, Destination::Reload)
+        self.dispatch_page(page, Destination::Reload)?;
+        Ok(self.state())
     }
 
     /// Stop the in-flight load (`window.stop()`), leaving the page as rendered.
@@ -2608,7 +2619,7 @@ impl BrowserManager {
         &self,
         expected: &BrowserTarget,
         raw: &str,
-    ) -> Result<String, BrowserToolError> {
+    ) -> Result<Receipt, BrowserToolError> {
         self.tool_show_tab(self.navigate_bound(
             expected.id(),
             raw,
@@ -2616,7 +2627,7 @@ impl BrowserManager {
         ))
     }
 
-    fn tool_show_tab(&self, result: Result<String, String>) -> Result<String, BrowserToolError> {
+    fn tool_show_tab(&self, result: Result<Receipt, String>) -> Result<Receipt, BrowserToolError> {
         match result {
             Ok(id) => {
                 self.emit_show_panel();
@@ -2627,8 +2638,8 @@ impl BrowserManager {
         }
     }
 
-    pub(crate) fn tool_open_tab_id(&self, url: Option<&str>) -> Result<String, BrowserToolError> {
-        self.tool_show_tab(self.open_tab_id(url))
+    pub(crate) fn tool_open_tab_id(&self, url: Option<&str>) -> Result<Receipt, BrowserToolError> {
+        self.tool_show_tab(self.open_tab_guarded(url, None))
     }
 
     /// Open a tab from the agent tool (validates the optional URL first) and

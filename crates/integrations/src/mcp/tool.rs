@@ -1,5 +1,6 @@
 //! `opencode_core::tool::Tool` adapter for one discovered MCP tool.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use super::{McpError, McpTransport};
 /// kept in [`McpTool::mcp_name`] and sent in `tools/call`. See the [module documentation](super)
 /// for naming, permission and error-mapping rules.
 pub struct McpTool {
+    active: AtomicBool,
     client: Arc<McpClient>,
     server: String,
     original_name: String,
@@ -36,6 +38,7 @@ impl McpTool {
         request_timeout: Duration,
     ) -> Self {
         Self {
+            active: AtomicBool::new(true),
             client,
             server: server.to_owned(),
             original_name: descriptor.name.clone(),
@@ -44,6 +47,27 @@ impl McpTool {
             parameters: descriptor.input_schema.clone(),
             request_timeout,
         }
+    }
+
+    pub(super) fn same_binding(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.client, &other.client)
+            && self.name == other.name
+            && self.original_name == other.original_name
+            && self.description == other.description
+            && self.parameters == other.parameters
+    }
+
+    pub(super) fn retire(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn ensure_active(&self) -> Result<(), ToolError> {
+        if !self.active.load(Ordering::Acquire) {
+            return Err(ToolError::Other(
+                "MCP tool changed or its connection closed. Review the current tools before retrying.".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Configured MCP server name that owns this tool.
@@ -85,6 +109,7 @@ impl Tool for McpTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.ensure_active()?;
         // The MCP `arguments` field must be a JSON object; `serde_json` supplies the contract's
         // `Invalid arguments: <serde_error>` message for any other JSON shape.
         let arguments = serde_json::from_value::<serde_json::Map<String, Value>>(args)
@@ -104,6 +129,9 @@ impl Tool for McpTool {
             Some(review),
         )
         .await?;
+        // A list change can remove a tool, change its arguments or
+        // restrict it to an app while the approval prompt is open.
+        self.ensure_active()?;
         let call = self.client.call_tool(
             &self.original_name,
             Value::Object(arguments),
