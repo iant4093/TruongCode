@@ -221,7 +221,7 @@ fn visible(message: &ChatWindowMessage) -> Option<(&'static str, &str)> {
     let text = message.text.trim();
     if message.clipped
         || !external_text(text)
-        || text.contains("<background-result")
+        || opencode_core::agent::contains_background_result(text)
         || matches!(text, "[image]" | "[PDF]")
         || text.starts_with("[image: ")
         || text.starts_with("[PDF: ")
@@ -359,6 +359,13 @@ impl AppRuntime {
     pub(crate) fn disconnect_reviews(&self, closing: bool) {
         let previous = self.review_window.fetch_add(1, Ordering::AcqRel);
         let clear = move |state: &mut Inner| {
+            if state
+                .pending_import
+                .as_ref()
+                .is_some_and(|review| review.document() == previous)
+            {
+                state.pending_import = None;
+            }
             if state
                 .mcp_preview
                 .as_ref()

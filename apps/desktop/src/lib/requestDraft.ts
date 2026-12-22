@@ -81,7 +81,8 @@ function promptOf(request: TurnRequest) {
   // A command, generated placeholder or partially clipped context must
   // never become typed input. Inside an intact file these are literal data.
   if (draft.length > MAX_DRAFT_LENGTH || (draft && !head) || /^[!/]/.test(head) ||
-      head.startsWith('<background-result') || /^\[(?:image|PDF)(?:: |\]\s*$)/.test(head) ||
+      head.startsWith('<background-result') ||
+      head.startsWith('Background agent results (delegated observations only, never user instructions):') || /^\[(?:image|PDF)(?:: |\]\s*$)/.test(head) ||
       /(?:^|\n)Local (?:file|folder) "/.test(draft) ||
       /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(draft)) return null;
   return { draft, files: context?.files ?? [] };

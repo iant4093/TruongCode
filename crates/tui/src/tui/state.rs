@@ -1381,6 +1381,8 @@ pub enum Overlay {
         query: String,
         /// Entry offsets in the transcript.
         matches: Vec<usize>,
+        /// Active host's local approval for previewing one sent prompt.
+        timeline: Option<Box<super::find::timeline::Menu>>,
         /// Number of literal occurrences per message. Timeline uses one.
         counts: Vec<usize>,
         /// Selected zero-based occurrence within this message.
@@ -1631,6 +1633,8 @@ pub struct AppState {
     pub(super) tabs: super::tabs::Tabs,
     pub(super) followups: super::followups::Followups,
     pub(super) media_history: super::media::MediaHistory,
+    // A text row within a multipart request is not a complete prompt.
+    pub(super) partial_prompts: HashSet<usize>,
     pub(super) pending_files: crate::cli::attachments::PendingFiles,
     pub(super) prompt_images: Option<super::thumbnail::PromptImages>,
     pub(super) session_images: Option<super::thumbnail::session::SessionImages>,
@@ -1793,6 +1797,7 @@ impl AppState {
             tabs: Default::default(),
             followups: Default::default(),
             media_history: Default::default(),
+            partial_prompts: Default::default(),
             pending_files: Default::default(),
             prompt_images: None,
             session_images: None,
@@ -2008,6 +2013,7 @@ impl AppState {
         self.restored_rows.clear();
         self.mini_turn = None;
         self.media_history = Default::default();
+        self.partial_prompts.clear();
         self.session_images = None;
         self.folded_summaries.clear();
         self.expanded_prompt = None;
@@ -2101,6 +2107,9 @@ impl AppState {
             for part in &message.parts {
                 match (message.role, part) {
                     (Role::User, MessagePart::Text { text }) if !text.is_empty() => {
+                        if message.parts.len() != 1 || self.session_id != Some(message.session_id) {
+                            self.partial_prompts.insert(self.transcript.len());
+                        }
                         self.transcript
                             .push(TranscriptEntry::User { text: text.clone() });
                     }
@@ -4111,8 +4120,15 @@ impl AppState {
                 selected,
                 counts,
                 occurrence,
+                timeline,
                 ..
             } => {
+                if let Some(menu) = timeline {
+                    if menu.review.is_some() {
+                        return;
+                    }
+                    menu.painted = None;
+                }
                 // Flatten just the cursor arithmetic, not all matching text.
                 let current = counts.iter().take(*selected).sum::<usize>() + *occurrence;
                 let mut next = wrap_index(current, counts.iter().sum(), delta);

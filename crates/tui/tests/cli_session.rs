@@ -341,6 +341,100 @@ fn session_list_filters_before_count_and_keeps_global_inventory_separate() {
 }
 
 #[test]
+fn imports_reject_linked_inputs_before_creating_a_chat() {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let root = &lab.paths.workspace_root;
+    let src = root.join("original.json");
+    std::fs::write(
+        &src,
+        r#"{"info":{"id":"ses_1"},"messages":[{"id":"msg_u","type":"user","text":"private"}]}"#,
+    )
+    .unwrap();
+    let copy = root.join("link.json");
+    std::fs::hard_link(&src, &copy).unwrap();
+    let check = || {
+        let result = lab.run(&["import", "link.json", "--from-opencode", "--include-media"]);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("private"));
+        assert!(!database_path(&lab.paths).exists());
+    };
+    check();
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&copy).unwrap();
+        std::os::unix::fs::symlink(&src, &copy).unwrap();
+        check();
+    }
+}
+
+#[test]
+fn opencode_import_media_is_explicit_validated_before_storage_and_never_printed() {
+    let lab = Lab::new();
+    std::fs::remove_file(&lab.paths.project_config).unwrap();
+    let input = lab.paths.workspace_root.join("input.json");
+    let db = database_path(&lab.paths);
+    let mut payload = json!({
+        "info":{"id":"ses_source","title":"Migration"},
+        "messages":[
+            {"type":"user","id":"msg_1","text":"Visible"},
+            {"type":"user","id":"msg_2","text":"","files":[
+                {"mime":"application/pdf","data":"private-invalid","name":"path/report.pdf","source":{"type":"inline"}},
+                {"mime":"image/png","data":"iVBORw0KGgo=","source":{"type":"inline"}}
+            ]}
+        ]
+    });
+    std::fs::write(&input, payload.to_string()).unwrap();
+    let run = |prefix: &[&str]| {
+        lab.run(
+            &[
+                prefix,
+                &["input.json", "--from-opencode", "--include-media", "--json"],
+            ]
+            .concat(),
+        )
+    };
+    for prefix in [&["import"][..], &["session", "import"]] {
+        let missing = lab.run(&[prefix, &["input.json", "--include-media"]].concat());
+        assert_eq!(missing.status.code(), Some(2));
+        let bad = run(prefix);
+        assert_eq!(bad.status.code(), Some(1));
+        assert!(bad.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&bad.stderr).contains("private-invalid"));
+        assert!(!db.exists());
+    }
+    payload["messages"][1]["files"][0]["data"] = json!("JVBERi0xLjcK");
+    std::fs::write(&input, payload.to_string()).unwrap();
+    let saved = run(&["session", "import"]);
+    assert!(saved.status.success(), "{saved:?}");
+    let summary: Value = serde_json::from_slice(&saved.stdout).unwrap();
+    assert_eq!(summary["source"], "opencode_media");
+    assert_eq!(summary["parts"], 3);
+    assert!(!summary.to_string().contains("JVBER"));
+    let repo = SqliteRepository::open(&db).unwrap();
+    let sessions = repo.list_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    let messages = repo.load_messages(sessions[0].id).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].parts, vec![MessagePart::text("Visible")]);
+    assert_eq!(
+        messages[1].parts,
+        vec![
+            MessagePart::Document {
+                media_type: "application/pdf".into(),
+                data: "JVBERi0xLjcK".into(),
+                name: Some("report.pdf".into())
+            },
+            MessagePart::Image {
+                media_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+                name: None
+            },
+        ]
+    );
+}
+
+#[test]
 fn opencode_import_moves_only_visible_text_into_explicit_directory() {
     let lab = Lab::new();
     let target = lab.root.path().join("destination project");
@@ -401,4 +495,51 @@ fn opencode_import_moves_only_visible_text_into_explicit_directory() {
     assert_eq!(bad.status.code(), Some(1));
     assert!(!String::from_utf8_lossy(&bad.stderr).contains("private"));
     assert_eq!(repo.list_sessions().unwrap().len(), 1);
+}
+
+#[test]
+fn export_picker_requires_a_terminal_and_rejects_explicit_ids_without_creating_state() {
+    let lab = Lab::new();
+    let db = database_path(&lab.paths);
+    let id = Uuid::new_v4().to_string();
+    for prefix in [&["export"][..], &["session", "export"]] {
+        let run = |suffix: &[&str]| lab.run(&[prefix, suffix].concat());
+        let help = run(&["--help"]);
+        assert!(help.status.success());
+        assert!(String::from_utf8(help.stdout).unwrap().contains("--pick"));
+        for conflict in [
+            &["--pick", &id][..],
+            &["--pick", "--session", &id],
+            &["-s", &id, "--pick"],
+        ] {
+            let rejected = run(conflict);
+            assert_eq!(rejected.status.code(), Some(2));
+            assert!(rejected.stdout.is_empty());
+        }
+        let piped = run(&["--pick", "-o", "export.json", "--json", "--sanitize"]);
+        assert_eq!(piped.status.code(), Some(1));
+        assert!(piped.stdout.is_empty());
+        assert!(String::from_utf8(piped.stderr)
+            .unwrap()
+            .contains("interactive stdin and stderr"));
+        assert!(!lab.paths.workspace_root.join("export.json").exists());
+        assert!(!db.exists());
+    }
+    let repo = SqliteRepository::open(&db).unwrap();
+    let id = seed(&repo, &normalize_path(&lab.paths.workspace_root), None);
+    for prefix in [&["export"][..], &["session", "export"]] {
+        let rejected = lab.run(&[prefix, &["--pick"]].concat());
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+        assert!(!String::from_utf8(rejected.stderr)
+            .unwrap()
+            .contains("private"));
+        let explicit = lab.run(&[prefix, &["--session", &id.to_string()]].concat());
+        let latest = lab.run(prefix);
+        assert!(explicit.status.success() && latest.status.success());
+        assert_eq!(explicit.stdout, latest.stdout);
+        assert!(explicit.stderr.is_empty() && latest.stderr.is_empty());
+        assert!(String::from_utf8(latest.stdout)
+            .unwrap()
+            .contains("private prompt"));
+    }
 }

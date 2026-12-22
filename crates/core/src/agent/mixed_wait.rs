@@ -243,7 +243,14 @@ mod tests {
 
         fn worker(&self) -> watch::Sender<State> {
             self.delegation
-                .register("audit", &mut self.ctx.clone(), "explore", false, |_| Ok(()))
+                .register(
+                    "audit",
+                    &mut self.ctx.clone(),
+                    "explore",
+                    false,
+                    false,
+                    |_| Ok(()),
+                )
                 .unwrap()
                 .1
         }

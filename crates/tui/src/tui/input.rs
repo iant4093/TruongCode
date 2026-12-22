@@ -175,6 +175,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X Y or /paste-image", "Stage one local clipboard image · /detach to remove"),
     ("Ctrl+X X or /export", "Save visible prompts and replies · Ctrl+Y confirms"),
     ("Ctrl+X B or /fork", "Branch before a prompt · /fork N copies through N"),
+    ("/timeline", "Enter jumps to a prompt · Tab previews it · Ctrl+Y copies after review"),
     ("/copy", "Copy the last reply · /copy id or /copy chat"),
     ("/copy dir","Review working directory · Ctrl+Y copies the full path"),
     ("/goal", "Review an objective · /goal pause, resume or clear"),
@@ -1149,6 +1150,9 @@ impl AppState {
         self.stream_assistant = None;
         self.stream_reasoning = None;
         if !prompt.is_empty() {
+            if self.has_files() {
+                self.partial_prompts.insert(self.transcript.len());
+            }
             self.transcript
                 .push(crate::tui::state::TranscriptEntry::User {
                     text: prompt.to_owned(),
@@ -1176,6 +1180,17 @@ impl AppState {
         }
         if matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
             self.leader_at = None;
+        }
+        if let Some(review) = self
+            .timeline_menu_mut()
+            .and_then(|menu| menu.review.as_mut())
+        {
+            match kind {
+                MouseEventKind::ScrollUp => review.scroll(KeyCode::Up),
+                MouseEventKind::ScrollDown => review.scroll(KeyCode::Down),
+                _ => {}
+            }
+            return;
         }
         if let Overlay::Goal(menu) = &mut self.overlay {
             match kind {
@@ -1653,6 +1668,9 @@ impl AppState {
             } else {
                 1
             });
+            return Vec::new();
+        }
+        if self.timeline_review_key(key) {
             return Vec::new();
         }
         if matches!(self.overlay, Overlay::DirectoryCopy(_)) {

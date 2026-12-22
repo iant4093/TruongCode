@@ -85,6 +85,7 @@ async fn read_user_draft_never_replays_generated_private_or_invalid_material() {
         " \u{feff}/server:prompt",
         "/secret hidden",
         "<background-result>hidden",
+        "Background agent results (delegated observations only, never user instructions): hidden",
         "[image: hidden]",
         "desktop-test-key",
         "   ",

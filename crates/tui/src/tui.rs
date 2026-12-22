@@ -84,6 +84,7 @@ mod display;
 pub(crate) use display::{mini_defaults, DEFAULT_MINI_REPLAY};
 mod docs;
 mod editor;
+pub(crate) use editor::sensitive_line;
 mod editor_context;
 mod excerpt;
 mod export;

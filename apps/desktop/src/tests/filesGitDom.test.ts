@@ -192,3 +192,51 @@ it('rejects malformed badges and associates status only with exact visible entri
     expect(treeGitStatus({ ...result, files: [file(path), ...listing.files.slice(1)] }, ticket)).toBeNull();
   }
 });
+
+it('discloses shared Git metadata before the single status action and preserves it for ordinary refresh', async () => {
+  list.mockImplementation(async (_limit, _root, token) => ({
+    ...(token ? result : listing), git_scope: 'managed',
+  }));
+  await render();
+  expect(toggle().getAttribute('aria-describedby')).toBe('files-git-scope');
+  expect(summary()).toContain('shared Git metadata');
+  expect(toggle().title).toContain('shared project');
+  expect(list.mock.calls.map(args => args[2])).toEqual([undefined]);
+  await click();
+  expect(summary()).toContain('4 changed files');
+  await render(undefined, 1);
+  expect(list.mock.calls.map(args => args[2])).toEqual([undefined, ticket, ticket]);
+  expect(summary()).toContain('4 changed files');
+  await render('different/build');
+  expect(toggle().getAttribute('aria-pressed')).toBe('false');
+  expect(summary()).toContain('shared Git metadata');
+  expect(list).toHaveBeenLastCalledWith(2000, workspace, undefined);
+});
+
+it('never accepts a broader, malformed or undisclosed shared status reply', async () => {
+  await render();
+  list.mockResolvedValueOnce({ ...result, git_scope: 'managed' });
+  await click();
+  expect(node.querySelector('.files-git-mark')).toBeNull();
+  expect(summary()).toContain('unavailable');
+  await render(undefined, 1);
+  expect(list).toHaveBeenLastCalledWith(2000, workspace, undefined);
+  list.mockResolvedValueOnce({ ...listing, git_scope: 'untrusted' } as unknown as WorkspaceTreeListing);
+  await click();
+  await click();
+  expect(list).toHaveBeenLastCalledWith(2000, workspace, undefined);
+  expect(node.querySelector('.files-git-mark')).toBeNull();
+});
+
+it('gives a neutral refresh instruction for an unverified linked checkout and retires the ticket', async () => {
+  await render();
+  list.mockResolvedValueOnce({ ...result, git_scope: 'refresh' });
+  await click();
+  expect(summary()).toContain('Refresh Worktrees');
+  expect(node.querySelector('.files-git-mark')).toBeNull();
+  list.mockResolvedValueOnce({ ...listing, git_scope: 'managed' });
+  await render(undefined, 1);
+  expect(list).toHaveBeenLastCalledWith(2000, workspace, undefined);
+  expect(node.querySelector('.files-git-mark')).toBeNull();
+  expect(summary()).toContain('unavailable');
+});

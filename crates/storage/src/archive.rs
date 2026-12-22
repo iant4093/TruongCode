@@ -19,7 +19,7 @@ pub(crate) fn ensure_table(db: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn unarchived_filter(db: &Connection) -> Result<&'static str, StorageError> {
+pub(crate) fn unarchived_filter(db: &Connection) -> Result<&'static str, StorageError> {
     if db.is_readonly(rusqlite::MAIN_DB)? && !db.table_exists(None, "session_archives")? {
         Ok("")
     } else {

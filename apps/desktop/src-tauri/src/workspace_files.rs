@@ -42,6 +42,13 @@ use opencode_tui::tui::completions::{list_workspace_files, search_workspace_file
 
 use crate::attachments::encode_base64;
 
+mod managed;
+pub(crate) use managed::Inventory;
+
+pub(crate) fn managed_location(runtime: &Runtime) -> bool {
+    managed::active_base(runtime).is_some()
+}
+
 mod office;
 pub use office::{OfficeBlock, OfficeKind, OfficePreview, OfficeSection};
 
@@ -76,6 +83,14 @@ pub struct WorkspaceFileMatch {
     pub dir: String,
 }
 
+/// Worktrees share Git metadata with a separately identified project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TreeGitScope {
+    Managed,
+    Refresh,
+}
+
 /// T32 workspace Files tree payload: a bounded, sorted, `.gitignore`-aware file
 /// list (directories are derived from the paths on the frontend).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +107,9 @@ pub struct WorkspaceTreeListing {
     /// Missing on plain listings and when the active checkout cannot be verified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_status: Option<ListedGitStatus>,
+    /// Only a disclosure or a refresh instruction, never the shared paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_scope: Option<TreeGitScope>,
 }
 
 /// Read-only file viewer payload. `content` is empty when `binary` is true.
@@ -212,6 +230,7 @@ pub fn list_tree_files(root: &Path, limit: Option<usize>) -> WorkspaceTreeListin
         truncated,
         git_ticket: None,
         git_status: None,
+        git_scope: None,
     }
 }
 
@@ -248,6 +267,7 @@ impl TreeOwner {
         runtime: &Arc<Runtime>,
         agent: Option<Arc<dyn PermissionRequester>>,
         files: &[WorkspaceFileMatch],
+        inventory: Option<&Inventory>,
         active: impl Fn() -> bool,
     ) -> Option<ListedGitStatus> {
         use crate::worktrees::WorkspaceDirectory;
@@ -261,20 +281,74 @@ impl TreeOwner {
         if !active() || !self.current(runtime) {
             return None;
         }
-        let project = WorkspaceDirectory::open(root).ok()?;
-        // A new denial takes effect even before the display rebuilds.
-        // Removing a rule cannot lift a denial in the running project.
-        let config = load_config(&runtime.loaded.paths).ok()?;
-        let rules = config.permission_rules();
-        let configured = PermissionEngine::new(
-            runtime.events.clone(),
-            rules.to_vec(),
-            PermissionMode::NonInteractive,
-        )
-        .ok()?;
+        let pins = if let Some(inventory) = inventory {
+            inventory.pin(runtime)?
+        } else {
+            let marker = root.join(".git");
+            let stamp = crate::file_identity::stamp(&marker, true, true)?;
+            if *self.checkout.get_or_init(|| stamp.clone()) != stamp {
+                return None;
+            }
+            vec![
+                WorkspaceDirectory::open(root).ok()?,
+                WorkspaceDirectory::open(&marker).ok()?,
+            ]
+        };
+        let current = || {
+            active()
+                && pins.iter().all(WorkspaceDirectory::is_current)
+                && self.current(runtime)
+                && inventory.is_none_or(|i| i.marker_matches(runtime))
+        };
+        // Apply live denials and fresh policy from both checkouts. Never
+        // import another project's grant or relax a running agent's rules.
+        let mut settings = vec![runtime.loaded.paths.clone()];
+        if let Some(inventory) = inventory {
+            settings.push(crate::app::relocated_paths(
+                &runtime.loaded.paths,
+                inventory.primary(),
+            ));
+        }
         let mut policies: Vec<Arc<dyn PermissionRequester>> =
-            vec![Arc::new(configured), runtime.permission_engine.clone()];
+            vec![runtime.permission_engine.clone()];
         policies.extend(agent);
+        let mut roots = Vec::new();
+        let mut rules = Vec::new();
+        for paths in &settings {
+            let physical = paths.workspace_root.canonicalize().ok()?;
+            if inventory.is_some() {
+                if paths
+                    .project_config
+                    .symlink_metadata()
+                    .is_ok_and(|meta| !meta.is_file())
+                {
+                    return None;
+                }
+                for policy in &policies {
+                    if policy.is_explicitly_denied(PermissionAction::Read, "opencode.toml")
+                        || DenyFilter::for_workspace(policy.clone(), PermissionAction::Glob, root)
+                            .ok()?
+                            .selection_blocked(
+                                &paths.project_config,
+                                &physical.join("opencode.toml"),
+                            )
+                    {
+                        return None;
+                    }
+                }
+            }
+            let loaded = load_config(paths).ok()?;
+            let fresh = loaded.permission_rules();
+            let configured = PermissionEngine::new(
+                runtime.events.clone(),
+                fresh.to_vec(),
+                PermissionMode::NonInteractive,
+            )
+            .ok()?;
+            rules.push(fresh.to_vec());
+            policies.push(Arc::new(configured));
+            roots.push((&paths.workspace_root, physical));
+        }
         let filters: Vec<_> = policies
             .iter()
             .map(|p| DenyFilter::for_workspace(p.clone(), PermissionAction::Glob, root))
@@ -285,7 +359,6 @@ impl TreeOwner {
                 .iter()
                 .all(|p| !p.is_explicitly_denied(action, target))
         };
-        let physical = root.canonicalize().ok()?;
         let path_allowed = |name: &str| {
             if !name.starts_with(".git") && name.split('/').any(protected_component) {
                 return false;
@@ -296,30 +369,40 @@ impl TreeOwner {
                         || (permitted(PermissionAction::Read, s)
                             && permitted(PermissionAction::Glob, s))
                 })
-            }) && filters
-                .iter()
-                .all(|filter| !filter.selection_blocked(&root.join(name), &physical.join(name)))
+            }) && roots.iter().all(|(logical, physical)| {
+                let logical = logical.join(name);
+                let physical = physical.join(name);
+                filters
+                    .iter()
+                    .all(|filter| !filter.selection_blocked(&logical, &physical))
+            })
         };
         if !path_allowed(".") || !path_allowed(".git") {
             return None;
         }
-        let marker = root.join(".git");
-        let git = WorkspaceDirectory::open(&marker).ok()?;
-        let stamp = crate::file_identity::stamp(&marker, true, true)?;
-        if *self.checkout.get_or_init(|| stamp.clone()) != stamp {
+        let paths: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
+        let allowed = |path: &str| (path != "." || current()) && path_allowed(path);
+        let shell = |cmd: &str| permitted(PermissionAction::Shell, cmd);
+        let status = match inventory {
+            Some(i) => opencode_storage::git_review::listed_worktree_status(
+                root,
+                i.primary(),
+                &paths,
+                allowed,
+                shell,
+            ),
+            None => opencode_storage::git_review::listed_git_status(root, &paths, allowed, shell),
+        }
+        .ok()?;
+        if !current() {
             return None;
         }
-        let current =
-            || active() && project.is_current() && git.is_current() && self.current(runtime);
-        let paths: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
-        let status = opencode_storage::git_review::listed_git_status(
-            root,
-            &paths,
-            |path| (path != "." || current()) && path_allowed(path),
-            |cmd| permitted(PermissionAction::Shell, cmd),
-        )
-        .ok()?;
-        if !current() || load_config(&runtime.loaded.paths).ok()?.permission_rules() != rules {
+        for (config, earlier) in settings.iter().zip(rules) {
+            if load_config(config).ok()?.permission_rules() != earlier {
+                return None;
+            }
+        }
+        if !current() {
             return None;
         }
         Some(status)

@@ -865,6 +865,8 @@ struct SubagentArgs {
     #[serde(default)]
     background: bool,
     #[serde(default)]
+    notify_parent: bool,
+    #[serde(default)]
     allow_writes: bool,
     #[serde(default)]
     include_shells: bool,
@@ -944,7 +946,8 @@ impl Tool for SubagentTool {
                     "provider":{"type":"string","maxLength":256,"description":"For action=models only, filter by exact serving provider ID, independent of model vendor or case."},
                     "limit":{"type":"integer","minimum":1,"maximum":50,"description":"Model list page size (default 20)."},
                     "offset":{"type":"integer","minimum":1,"description":"1-based model list position."},
-                    "background":{"type":"boolean","description":"Run a named worker concurrently during this turn. Up to four outstanding. Work independently, then wait before finishing."},
+                    "background":{"type":"boolean","description":"Run a named worker concurrently during this turn. Up to four outstanding. Keep working independently."},
+                    "notify_parent":{"type":"boolean","description":"With background=true, deliver the summary once before your next step after completion. Work independently. Wait only when blocked, and do not wait again for a delivered result."},
                     "allow_writes":{"type":"boolean","description":"Required with background=true for general or other write-capable roles in Build. Assign disjoint paths. The normal tool permission checks still apply."},
                     "model":{"type":"string","description":"Only when explicitly requested by the user. Choose a catalog ID from action=models, optionally with #variant. Repeat the same model on resume."},
                     "include_shells":{"type":"boolean","description":"With action=wait and no thread, wait for the first background shell or worker in this session. Requires Build and bash_wait."},
@@ -1031,6 +1034,11 @@ impl Tool for SubagentTool {
             return Err(ToolError::Cancelled);
         }
         let exact = self.route_session(&mut args, ctx)?;
+        if args.notify_parent && (args.action != Action::Run || !args.background) {
+            return Err(ToolError::InvalidArguments(
+                "Use notify_parent only when starting or resuming a background worker.".into(),
+            ));
+        }
         if args.thread.as_ref().is_some_and(|label| {
             !(1..=48).contains(&label.len())
                 || !label
@@ -1179,18 +1187,23 @@ impl Tool for SubagentTool {
         if args.background {
             let mut owned = ctx.clone();
             let role = task.agent.name();
-            let (claim, progress, launch) =
-                self.delegation
-                    .register(&label, &mut owned, role, write_capable, |context| {
-                        self.reserve(
-                            context,
-                            &label,
-                            &task,
-                            args.resume,
-                            args.session_id,
-                            review.as_ref(),
-                        )
-                    })?;
+            let (claim, progress, launch) = self.delegation.register(
+                &label,
+                &mut owned,
+                role,
+                write_capable,
+                args.notify_parent,
+                |context| {
+                    self.reserve(
+                        context,
+                        &label,
+                        &task,
+                        args.resume,
+                        args.session_id,
+                        review.as_ref(),
+                    )
+                },
+            )?;
             let tool = self.clone();
             let display = if role == EXPLORE_AGENT {
                 "Explore"
@@ -1198,8 +1211,13 @@ impl Tool for SubagentTool {
                 role
             };
             let mut ready = launch.subscribe();
-            let mut reply=ToolOutput::text(format!(
-                "Started background {display} thread {label}. Work independently, then collect its summary with action=wait and thread={label}."
+            let guidance = if args.notify_parent {
+                "You will receive its summary automatically when ready. Continue independent work. Wait only if blocked.".to_owned()
+            } else {
+                format!("Work independently, then collect its summary with action=wait and thread={label}.")
+            };
+            let mut reply = ToolOutput::text(format!(
+                "Started background {display} thread {label}. {guidance}"
             ));
             reply.metadata = json!({"thread":label,"agent":role});
             tokio::spawn(async move {

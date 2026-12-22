@@ -145,6 +145,7 @@ pub use cwd::{mutation_base, WorkingDirectoryResolver};
 mod compaction;
 mod continuation;
 mod delegation;
+pub use delegation::{contains_background_result, starts_with_background_result};
 mod dispatch;
 mod error;
 mod goal;

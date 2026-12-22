@@ -2,11 +2,15 @@
 //! patch or return a path from Git. Only the caller's row numbers cross back.
 
 use super::{
-    validate_relative_path, worktree_status, GitRecords, GitRunner, GitWorktreePath, SnapshotError,
+    validate_relative_path, worktree_status, GitRecords, GitRunner, GitWorktreePath, Metadata,
+    SnapshotError,
 };
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+mod managed;
+pub use managed::listed_worktree_status;
 
 const MAX_FILES: usize = 2000;
 // Leave room for quoting, the executable path and Git's fixed options on Windows.
@@ -115,7 +119,21 @@ pub fn listed_git_status(
     allow: impl Fn(&str) -> bool,
     shell: impl Fn(&str) -> bool,
 ) -> Result<ListedGitStatus, SnapshotError> {
+    read_status(workspace, None, listed, allow, shell)
+}
+
+fn read_status(
+    workspace: &Path,
+    managed: Option<&managed::Link>,
+    listed: &[&str],
+    allow: impl Fn(&str) -> bool,
+    shell: impl Fn(&str) -> bool,
+) -> Result<ListedGitStatus, SnapshotError> {
     let deadline = Instant::now() + Duration::from_secs(2);
+    let trusted = || match managed {
+        Some(link) => link.verify(workspace, &allow),
+        None => local_metadata(workspace, &allow),
+    };
     if listed.len() > MAX_FILES
         || ![
             "git",
@@ -127,7 +145,7 @@ pub fn listed_git_status(
         .into_iter()
         .all(&shell)
         || !direct(workspace, true)
-        || !local_metadata(workspace, &allow)
+        || !trusted()
     {
         return Err(unavailable());
     }
@@ -136,7 +154,7 @@ pub fn listed_git_status(
         checkout: GitWorktreePath::new(&root).map_err(|_| unavailable())?,
         prefix: String::new(),
         deadline,
-        direct_root: true,
+        metadata: managed.map_or(Ok(Metadata::Direct), managed::Link::metadata)?,
     };
     let mut changes = Vec::new();
     let mut partial = false;
@@ -172,11 +190,17 @@ pub fn listed_git_status(
         if indices.is_empty() {
             break;
         }
-        if !local_metadata(&root, &allow) || !shell(&format!("git {}", batch.join(" "))) {
+        if !shell(&format!("git {}", batch.join(" "))) || !trusted() {
+            return Err(unavailable());
+        }
+        // Config inspection is a separate child. Recheck ownership and
+        // both metadata links after it exits, before dispatching status.
+        runner.check_config().map_err(|_| unavailable())?;
+        if !trusted() {
             return Err(unavailable());
         }
         let output = runner
-            .run_output(&batch, 64 * 1024)
+            .run_command(&batch, 64 * 1024)
             .map_err(|_| unavailable())?;
         if !output.success || output.truncated || !output.stderr.is_empty() {
             return Err(unavailable());
@@ -201,7 +225,7 @@ pub fn listed_git_status(
             break;
         }
     }
-    if Instant::now() >= deadline || !local_metadata(&root, &allow) {
+    if Instant::now() >= deadline || !trusted() {
         return Err(unavailable());
     }
     partial |= remaining.peek().is_some();

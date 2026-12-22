@@ -43,7 +43,7 @@ async fn commit(host: &mut Host, key: KeyEvent, id: Uuid) -> Option<String> {
     text
 }
 
-fn draw(host: &mut Host, width: u16, height: u16) -> String {
+pub(super) fn draw(host: &mut Host, width: u16, height: u16) -> String {
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
     terminal

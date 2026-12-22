@@ -283,7 +283,7 @@ impl PromptEditor {
 
 // Also suppress common credential-bearing lines from tools which print
 // keys, authentication headers or URLs unknown to the configured stores.
-pub(super) fn sensitive_line(line: &str) -> bool {
+pub(crate) fn sensitive_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     [
         "authorization",

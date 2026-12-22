@@ -87,7 +87,7 @@ fn eligible(text: &str) -> bool {
     let head = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     !head.is_empty()
         && !head.starts_with(['/', '!'])
-        && !head.starts_with("<background-result")
+        && !opencode_core::agent::starts_with_background_result(head)
         && !matches!(head.trim_end(), "[image]" | "[PDF]")
         && !head.starts_with("[image: ")
         && !head.starts_with("[PDF: ")

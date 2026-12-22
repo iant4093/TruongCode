@@ -45,7 +45,7 @@ impl SessionDeleteReview {
         &self.ancestors
     }
 
-    fn read(db: &Connection, id: Uuid, workspace: &str) -> Result<Self, StorageError> {
+    pub(super) fn read(db: &Connection, id: Uuid, workspace: &str) -> Result<Self, StorageError> {
         let changed = || StorageError::SessionDeleteChanged(id);
         let root = select_session(db, id)?.ok_or(StorageError::SessionNotFound(id))?;
         if workspace.trim().is_empty() || root.workspace_path != workspace {

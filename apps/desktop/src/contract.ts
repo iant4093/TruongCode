@@ -4183,6 +4183,8 @@ export interface WorkspaceTreeListing {
   truncated: boolean;
   /** Opaque owner of this listing. A plain listing never invokes Git. */
   git_ticket?: string;
+  /** Shared metadata must be disclosed before opting in on this ticket. */
+  git_scope?: 'managed' | 'refresh';
   /** Literal indices in this response, paired with porcelain v1 status codes. */
   git_status?: { changes: Array<[number, string]>; partial: boolean };
 }

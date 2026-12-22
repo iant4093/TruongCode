@@ -52,6 +52,10 @@ pub(super) struct Owner {
 }
 
 impl Owner {
+    pub(super) fn document(&self) -> u64 {
+        self.document
+    }
+
     pub(super) fn invalidate(&self) {
         self.valid.store(false, Ordering::Release);
     }
@@ -71,7 +75,7 @@ impl Owner {
             && state.session.as_ref().map(|s| (s.id, s.created_at)) == self.session
     }
 
-    fn check(&self, state: &Inner, app: &AppRuntime) -> Result<(), String> {
+    pub(super) fn check(&self, state: &Inner, app: &AppRuntime) -> Result<(), String> {
         if !self.owns(state) || self.document != app.review_window.load(Ordering::Acquire) {
             return Err(STALE.into());
         }
@@ -96,7 +100,7 @@ impl Owner {
 pub(crate) type PickReply = Box<dyn FnOnce(Option<FilePath>) + Send>;
 
 impl AppRuntime {
-    async fn claim_picker(
+    pub(super) async fn claim_picker(
         &self,
         workspace_path: &str,
         session_id: Option<Uuid>,

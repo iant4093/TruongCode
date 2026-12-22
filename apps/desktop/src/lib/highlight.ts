@@ -24,7 +24,7 @@
 // `houston`). `MarkdownView` listens for appearance changes and re-highlights
 // without a reload.
 
-import type { createHighlighterCore } from 'shiki/core';
+import type { createHighlighterCore, GrammarState } from 'shiki/core';
 import { currentShikiTheme, type CodeThemeId } from './themes';
 
 /** Default Codex Dark Shiki theme (`houston`: amber keywords, mint strings). */
@@ -241,6 +241,24 @@ export function highlightCode(code: string, rawLang: string): string | null {
     console.warn(`TruongCode: could not highlight \`${lang}\` code; using plain text.`, error);
     return null;
   }
+}
+
+/** Continue a single grammar through successive groups of whole lines.
+ * Keep only the grammar state. The caller owns the original selectable text. */
+export function pageTokenizer(rawLang: string, theme: CodeThemeId) {
+  const lang = normalizeLanguage(rawLang);
+  let grammarState: GrammarState | undefined;
+  return (code: string) => {
+    if (!highlighter || !isHighlighterReady(lang, theme)) return null;
+    try {
+      const result = highlighter.codeToTokens(code, { lang, theme, grammarState });
+      if (!result.grammarState) return null;
+      grammarState = result.grammarState;
+      return result;
+    } catch {
+      return null;
+    }
+  };
 }
 
 /**

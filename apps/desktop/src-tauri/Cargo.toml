@@ -38,6 +38,7 @@ opencode-tools = { path = "../../../crates/tools" }
 portable-pty.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+blake3.workspace = true
 tempfile.workspace = true
 # T95: resolve the user's Downloads folder for the managed browser download
 # directory (`~/Downloads/TruongCode`); pinned in the workspace dependencies.

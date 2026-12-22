@@ -17,7 +17,7 @@
 // fallback. T112: `mermaid="closed"` is the transcript mode — only fully
 // closed fences become diagrams, so a partial/unfinished streaming block
 // stays an ordinary code block instead of rendering or erroring early.
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FC, MouseEvent } from 'react';
 import { observeCodeBlocks } from '../lib/codeBlocks';
 import { copyToClipboard } from '../lib/clipboard';
@@ -25,7 +25,8 @@ import {
   bundledLanguage, ensureHighlighter, highlightCode, isHighlighterReady, onThemeRecovery,
 } from '../lib/highlight';
 import { currentShikiTheme } from '../lib/themes';
-import { renderMarkdown, type MarkdownOptions } from '../lib/markdown';
+import { escapeHtml, renderMarkdown, type MarkdownOptions } from '../lib/markdown';
+import { markdownSyntaxBudget, whenMarkdownIdle } from '../lib/markdownSyntax';
 import { replyTarget, type FileNavigation } from '../lib/fileNavigation';
 import { splitMermaidFences } from '../lib/mermaidFences';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
@@ -55,7 +56,21 @@ const MarkdownViewImpl: FC<{
   mermaid?: boolean | 'closed';
 }> = ({ text, findMessageId, sessionLinks, onOpenSessionLink, navigation, mermaid = false }) => {
   const [appearanceTick, setAppearanceTick] = useState(0);
+  const [pageTick, setPageTick] = useState(0);
   const timers = useRef<Set<number>>(new Set());
+  const root = useRef<HTMLDivElement>(null);
+  const waiting = useRef<(() => void) | undefined>(undefined);
+  const repaint = useCallback(() => {
+    if (!root.current || waiting.current) return;
+    waiting.current = whenMarkdownIdle(root.current, () => {
+      waiting.current = undefined;
+      setAppearanceTick((tick) => tick + 1);
+    });
+  }, []);
+  useLayoutEffect(() => () => {
+    waiting.current?.();
+    waiting.current = undefined;
+  }, [text, mermaid, navigation?.workspace]);
 
   useEffect(() => {
     const pending = timers.current;
@@ -85,16 +100,25 @@ const MarkdownViewImpl: FC<{
   // T104: with `mermaid` enabled, split fences before rendering so only the
   // non-Mermaid Markdown goes through marked → DOMPurify. With no fences the
   // output is the exact single-container HTML as before.
-  const { rendered, pending, hasSyntax } = useMemo(() => {
+  const { rendered, pending, hasSyntax, paged } = useMemo(() => {
     // Let the Markdown renderer identify actual code. Inline examples, raw
     // HTML, diagrams and unfenced prose must not start grammar downloads.
     const missing = new Set<string>();
+    const budget = markdownSyntaxBudget();
     let hasSyntax = false;
+    let paged = false;
     const render = (source: string) => renderMarkdown(source, {
       ...renderOptions,
       highlight(code, lang) {
         const language = bundledLanguage(lang);
         if (!language) return null;
+        const plan = budget(code);
+        if (plan === 'plain') return null;
+        if (plan !== 'inline') {
+          paged = true;
+          return '<pre><code>' + plan.map((part) =>
+            '<span class="md-code-page">' + escapeHtml(part) + '</span>').join('\n') + '</code></pre>';
+        }
         hasSyntax = true;
         if (!isHighlighterReady(lang)) {
           missing.add(language);
@@ -114,7 +138,7 @@ const MarkdownViewImpl: FC<{
           ),
         }
       : { kind: 'single' as const, html: render(text) };
-    return { rendered, hasSyntax, pending: [...missing].sort().join(' ') };
+    return { rendered, hasSyntax, paged, pending: [...missing].sort().join(' ') };
   }, [text, renderOptions, mermaid, appearanceTick]);
 
   // Keep the same subscription during streaming unless the missing
@@ -125,7 +149,7 @@ const MarkdownViewImpl: FC<{
     let cancelled = false;
     let unsubscribe: (() => void) | undefined;
     const refresh = () => {
-      if (!cancelled && currentShikiTheme() === pendingTheme) setAppearanceTick((tick) => tick + 1);
+      if (!cancelled && currentShikiTheme() === pendingTheme) repaint();
     };
     const languages = pending.split(' ');
     void Promise.all(languages.map(ensureHighlighter)).then((loaded) => {
@@ -134,16 +158,31 @@ const MarkdownViewImpl: FC<{
       else unsubscribe = onThemeRecovery(pendingTheme, refresh);
     });
     return () => { cancelled = true; unsubscribe?.(); };
-  }, [pending, pendingTheme]);
+  }, [pending, pendingTheme, repaint]);
 
   useEffect(() => {
-    if (!hasSyntax) return;
-    const changed = () => setAppearanceTick((tick) => tick + 1);
+    if (!hasSyntax && !paged) return;
+    const changed = () => {
+      // Page colors can update even while a neighboring HTML refresh waits
+      // for a selection to finish. The underlying nodes never change.
+      if (paged) setPageTick((tick) => tick + 1);
+      if (hasSyntax) repaint();
+    };
     window.addEventListener(APPEARANCE_CHANGE_EVENT, changed);
     return () => window.removeEventListener(APPEARANCE_CHANGE_EVENT, changed);
-  }, [hasSyntax]);
+  }, [hasSyntax, paged, repaint]);
 
-  const root = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = root.current;
+    if (!node || !paged) return;
+    let cancelled = false;
+    let cleanup: (() => void) | undefined;
+    void import('../lib/markdownSyntaxPaint').then(({ observeMarkdownSyntax }) => {
+      if (!cancelled) cleanup = observeMarkdownSyntax(node);
+    }).catch(() => { /* The escaped code remains selectable without this optional overlay. */ });
+    return () => { cancelled = true; cleanup?.(); };
+  }, [rendered, paged, pageTick]);
+
   // A re-highlight of the same Markdown keeps local choices. Replacing the
   // text, Markdown mode or workspace starts with the applicable defaults.
   const overrides = useMemo(() => new Map<number, boolean>(), [text, mermaid, navigation?.workspace]);

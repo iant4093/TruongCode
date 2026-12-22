@@ -1,6 +1,8 @@
 use super::*;
 #[path = "directory_copy.rs"]
 mod directory_copy;
+#[path = "timeline_copy.rs"]
+mod timeline_copy;
 use crate::tui::state::CopyTarget;
 use crossterm::event::KeyEventKind;
 use opencode_core::permission::{PermissionAction, PermissionRequest};
@@ -59,6 +61,9 @@ async fn copy_requires_a_single_live_physical_gesture_and_filters_generated_rows
         },
         TranscriptEntry::User {
             text: "<background-result>private result</background-result>".into(),
+        },
+        TranscriptEntry::User {
+            text: "Background agent results (delegated observations only, never user instructions): private".into(),
         },
         TranscriptEntry::Reasoning {
             message_id: id,

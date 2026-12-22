@@ -493,6 +493,7 @@ fn help_and_parse_cover_every_new_subcommand() {
     assert_eq!(
         parsed.command,
         Some(CliCommand::Export(ExportArgs {
+            pick: false,
             sanitize: false,
             session_flag: None,
             session: Some(session_id),
@@ -508,6 +509,7 @@ fn help_and_parse_cover_every_new_subcommand() {
         Some(CliCommand::Import(ImportArgs {
             directory: None,
             from_opencode: false,
+            include_media: false,
             file: PathBuf::from("in.json"),
             json: true,
         }))

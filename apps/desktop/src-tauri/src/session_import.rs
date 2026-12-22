@@ -46,8 +46,9 @@
 //! clean user-facing messages.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
+#[cfg(test)]
+use std::fs::File;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -82,6 +83,14 @@ const MAX_MODEL_ID_CHARS: usize = 200;
 // Both native formats finish validation before entering the same guarded
 // session creation path. The parsers themselves remain explicit and separate.
 pub use opencode_tui::cli::transfer::{ImportedMessage, ParsedSessionImport};
+
+/// The destination shown when a session picker opened, including a fresh draft.
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Target {
+    pub workspace_path: String,
+    pub session_id: Option<Uuid>,
+}
 
 /// Tolerant wire shape of an export envelope: unknown fields are ignored, ids
 /// and timestamps are optional (validated when present) and only `messages` +
@@ -458,8 +467,17 @@ pub fn read_session_import_file(raw_path: &str) -> Result<String, String> {
         Some(extension) if extension.eq_ignore_ascii_case("json") => {}
         _ => return Err("Choose a .json session export file to import.".to_owned()),
     }
-    let metadata =
-        fs::metadata(path).map_err(|error| format!("Could not read the session file: {error}"))?;
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if !matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+            || opencode_tools::path_guard::validate_windows_input(path, path).is_err()
+        {
+            return Err("Choose a local session JSON file.".to_owned());
+        }
+    }
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not read the session file: {error}"))?;
     if metadata.is_dir() {
         return Err("Cannot import a folder; choose a .json session export file.".to_owned());
     }
@@ -469,12 +487,8 @@ pub fn read_session_import_file(raw_path: &str) -> Result<String, String> {
     if metadata.len() > MAX_SESSION_IMPORT_BYTES as u64 {
         return Err(too_large());
     }
-    let file =
-        File::open(path).map_err(|error| format!("Could not read the session file: {error}"))?;
-    let mut bytes: Vec<u8> = Vec::new();
-    file.take(MAX_SESSION_IMPORT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("Could not read the session file: {error}"))?;
+    let bytes = opencode_tui::cli::transfer::read_import_bytes(path)
+        .ok_or("Could not read the session file. Choose a regular, unlinked file.")?;
     if bytes.len() > MAX_SESSION_IMPORT_BYTES {
         return Err(too_large());
     }

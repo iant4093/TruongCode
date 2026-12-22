@@ -30,7 +30,7 @@ minisign-verify.workspace = true
 ratatui.workspace = true
 reqwest.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 syntect.workspace = true
 tar.workspace = true
 tempfile.workspace = true

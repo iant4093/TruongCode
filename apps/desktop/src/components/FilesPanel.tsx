@@ -153,10 +153,13 @@ function WorkspaceFiles({
   const scope = useMemo(() => ({}), [statusScope]);
   const [enabledFor, setEnabledFor] = useState<object | null>(null);
   const showGit = enabledFor === scope;
-  const ticket = useRef<{ owner: object; value: string } | null>(null);
+  const ticket = useRef<{ owner: object; value: string; shared: boolean } | null>(null);
   const pendingGit = useRef<Promise<void> | null>(null);
   const request = useMemo(() => ({}), [scope, showGit, open, workspacePath, watchTick, refreshTick]);
-  const [answer, setAnswer] = useState<{ request: object; git: TreeGitStatus | null } | null>(null);
+  const [answer, setAnswer] = useState<{
+    request: object; git: TreeGitStatus | null; shared?: boolean; review?: boolean;
+  } | null>(null);
+  const disclose = open && !showGit && answer?.request === request && answer.shared && !error;
   const git = open && showGit && answer?.request === request ? answer.git : null;
 
   // Clear markers synchronously through the request identity, including
@@ -171,19 +174,27 @@ function WorkspaceFiles({
     async function load() {
       if (prior) await prior;
       if (id !== requestRef.current) return;
-      const token = showGit && ticket.current?.owner === scope ? ticket.current.value : undefined;
+      const priorTicket = showGit && ticket.current?.owner === scope ? ticket.current : null;
+      const token = priorTicket?.value;
       try {
         const listing = await listWorkspaceTree(2000, workspacePath, token);
         if (id !== requestRef.current) return;
         const received = gitTicket(listing.git_ticket);
         // A rejected ticket can only be replaced by a new ordinary listing.
         // A later watcher update cannot silently resume a different checkout.
-        ticket.current = received && (!showGit || received === token)
-          ? { owner: scope, value: received } : null;
+        const shared = listing.git_scope === 'managed';
+        const review = listing.git_scope === 'refresh';
+        const validScope = (shared || listing.git_scope === undefined) &&
+          (!showGit || (received === token && priorTicket?.shared === shared));
+        ticket.current = received && validScope
+          ? { owner: scope, value: received, shared } : null;
         setFiles(listing.files.map((file) => file.path));
         setLimit(listing.limit);
         setTruncated(listing.truncated);
-        setAnswer({ request, git: treeGitStatus(listing, token) });
+        setAnswer({
+          request, shared: shared && !!ticket.current, review,
+          git: validScope ? treeGitStatus(listing, token) : null,
+        });
       } catch (reason: unknown) {
         if (id !== requestRef.current) return;
         setFiles([]);
@@ -412,8 +423,11 @@ function WorkspaceFiles({
           className="icon-button files-action files-git-toggle"
           aria-label="Show Git status"
           aria-pressed={showGit}
-          disabled={loading && !showGit}
-          title={showGit ? 'Hide Git status' : 'Show Git status for listed files'}
+          aria-describedby={disclose ? 'files-git-scope' : undefined}
+          disabled={!showGit && (loading || answer?.request !== request)}
+          title={showGit ? 'Hide Git status' : disclose
+            ? 'Show Git status using shared project Git metadata'
+            : 'Show Git status for listed files'}
           onClick={() => setEnabledFor(showGit ? null : scope)}
         >
           <GitBranch size={14} strokeWidth={1.7} aria-hidden="true" />
@@ -433,13 +447,19 @@ function WorkspaceFiles({
           />
         </button>
       </div>
+      {disclose && (
+        <div className="files-git-summary muted" id="files-git-scope">
+          Git status reads this worktree and the project’s shared Git metadata.
+        </div>
+      )}
       {showGit && open && !error && (
         <div className="files-git-summary muted" role="status">
           {answer?.request !== request ? 'Checking Git status…'
-            : !git ? 'Git status unavailable for this project'
-              : git.partial ? `Partial Git status · ${pluralize(git.files.size, 'change')} shown`
-                : git.files.size ? `Git · ${pluralize(git.files.size, 'changed file')}`
-                  : 'No Git changes in listed files'}
+            : answer.review ? 'Refresh Worktrees, then turn Git status off and on again.'
+              : !git ? 'Git status unavailable for this project'
+                : git.partial ? `Partial Git status · ${pluralize(git.files.size, 'change')} shown`
+                  : git.files.size ? `Git · ${pluralize(git.files.size, 'changed file')}`
+                    : 'No Git changes in listed files'}
         </div>
       )}
       <FileTreeFilter

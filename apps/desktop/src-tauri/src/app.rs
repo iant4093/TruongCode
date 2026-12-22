@@ -107,6 +107,7 @@ mod move_review;
 pub(crate) mod request_draft;
 mod session_control;
 mod session_delete;
+pub(crate) mod session_imports;
 pub(crate) use session_delete::SessionDeleteRequest;
 pub(crate) mod stats;
 mod task_replay;
@@ -599,6 +600,7 @@ impl DesktopOptions {
 
 struct FilesScope {
     listing: Arc<crate::workspace_files::TreeOwner>,
+    inventory: Option<Arc<crate::workspace_files::Inventory>>,
     session: Option<Uuid>,
     agent: String,
 }
@@ -612,11 +614,14 @@ impl FilesScope {
 /// Mutable state guarded by one short-lived Tokio mutex.
 struct Inner {
     tree_owner: Option<FilesScope>,
+    tree_inventory: Option<Arc<crate::workspace_files::Inventory>>,
+    tree_inventory_request: Uuid,
     context_picker: std::sync::Weak<local_context::Owner>,
     reference_management: Option<local_context::Management>,
     request_draft: std::sync::Weak<request_draft::Owner>,
     mcp_preview: Option<mcp_apps::Lease>,
     settings_import: opencode_settings::Slot,
+    pending_import: Option<session_imports::Review>,
     aside: Option<aside::Slot>,
     goal_review: Option<goal::Ticket>,
     stats: Option<Box<stats::View>>,
@@ -711,11 +716,14 @@ impl Inner {
     fn new(mode: AgentMode) -> Self {
         Self {
             tree_owner: None,
+            tree_inventory: None,
+            tree_inventory_request: Uuid::nil(),
             context_picker: std::sync::Weak::new(),
             reference_management: None,
             request_draft: std::sync::Weak::new(),
             mcp_preview: None,
             settings_import: Default::default(),
+            pending_import: None,
             aside: None,
             goal_review: None,
             stats: None,
@@ -767,10 +775,14 @@ impl Inner {
                 .runtime
                 .as_ref()
                 .is_some_and(|r| Arc::ptr_eq(r, display))
-            && self
-                .tree_owner
-                .as_ref()
-                .is_some_and(|scope| scope.listing.ticket == ticket && scope.owns(self))
+            && self.tree_owner.as_ref().is_some_and(|scope| {
+                scope.listing.ticket == ticket
+                    && scope.owns(self)
+                    && scope
+                        .inventory
+                        .as_ref()
+                        .is_none_or(|i| i.matches(self.tree_inventory.as_deref(), display))
+            })
             && self
                 .session
                 .as_ref()
@@ -801,6 +813,13 @@ impl Inner {
             .is_some_and(|read| !read.owns(self))
         {
             self.request_draft = std::sync::Weak::new();
+        }
+        if self
+            .pending_import
+            .as_ref()
+            .is_some_and(|review| !review.current(self))
+        {
+            self.pending_import = None;
         }
         if let Some(owner) = self.context_picker.upgrade() {
             if !owner.owns(self) {
@@ -4177,6 +4196,7 @@ impl AppRuntime {
                 owner.invalidate();
             }
             state.reference_management = None;
+            state.pending_import = None;
             state.goal_review = None;
             // Only the displayed identity is cleared. `state.mode` (Build on desktop) and the
             // runtime model are kept so the composer shows the same model.
@@ -5127,21 +5147,28 @@ impl AppRuntime {
     /// import only appends a new session row/messages (and may rebuild the
     /// display runtime for the imported model), never workspace files or the
     /// running turns' runtimes. A concurrent lifecycle transition is refused
-    /// as usual. Invalid payloads are clean errors; a failure while appending
-    /// history or activating the session deletes the partial session so no
-    /// half-imported thread is left behind. The source file (for
+    /// as usual. History and the session are committed together. If opening
+    /// fails, the imported session can be removed only while another client
+    /// has left that exact history untouched. The source file (for
     /// [`Self::import_session_file`]) is only read, never written.
     pub async fn import_session_json(&self, json: &str) -> Result<WorkspaceSnapshot, String> {
         let parsed = crate::session_import::parse_session_import(json)?;
-        self.import_parsed_session(parsed).await
+        self.import_parsed_session(parsed, None).await
     }
 
     async fn import_parsed_session(
         &self,
         parsed: crate::session_import::ParsedSessionImport,
+        owner: Option<&session_imports::Binding>,
     ) -> Result<WorkspaceSnapshot, String> {
-        self.begin_scoped_idle_transition(&[], "Turn is running. Stop it first, then import.")
-            .await?;
+        {
+            let mut state = self.inner.lock().await;
+            if let Some(binding) = owner {
+                binding.check(self, &state)?;
+            }
+            Self::claim_idle_transition(&mut state, &[], session_imports::BUSY)?;
+            state.pending_import = None;
+        }
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
             let current_mode = self.inner.lock().await.mode;
@@ -5150,49 +5177,27 @@ impl AppRuntime {
             let new_session = NewSession::new(runtime.workspace_key.clone(), model_id)
                 .with_mode(mode)
                 .with_title(parsed.title.clone());
-            let session = runtime
-                .repository
-                .create_session(&new_session)
-                .map_err(|error| format!("failed to create the imported session: {error}"))?;
-            for imported in &parsed.messages {
-                let message = Message {
-                    id: imported.id,
-                    session_id: session.id,
-                    role: imported.role,
-                    parts: opencode_tui::cli::transfer::imported_parts_for_storage(&imported.parts),
-                    created_at: imported.created_at,
-                };
-                if let Err(error) = runtime.repository.append_message(&message) {
-                    let _ = runtime.repository.delete_session(session.id);
-                    return Err(format!("failed to import the session history: {error}"));
-                }
-            }
+            let repository=runtime.repository.clone();
+            let receipt=tokio::task::spawn_blocking(move || parsed.persist(&repository,&new_session))
+                .await.map_err(|_|"Could not finish the session import.")?
+                .map_err(|error|format!("failed to import the session history: {error}"))?;
+            let session=receipt.root();
             if let Err(error) = self.activate_session(session.id).await {
-                let _ = runtime.repository.delete_session(session.id);
+                if runtime.repository.delete_session_if_current(&receipt,None).is_err() {
+                    return Err("Could not open the imported session. Refresh the session list before trying again.".to_owned());
+                }
                 return Err(error);
             }
             // Announce on the effective runtime (activate_session may have
             // rebuilt it for the imported model).
             let active = self.require_runtime().await?;
-            active.announce_session(&session);
+            active.announce_session(session);
             Ok(())
         }
         .await;
         self.end_transition().await;
         result?;
         self.snapshot().await
-    }
-
-    /// Explicit local OpenCode migration. Use the current workspace, model and
-    /// mode, with only visible user and assistant text from the source.
-    pub(crate) async fn import_opencode_text_file(
-        &self,
-        path: &str,
-    ) -> Result<WorkspaceSnapshot, String> {
-        let json = crate::session_import::read_session_import_file(path)?;
-        let parsed = opencode_tui::cli::transfer::parse_opencode_text(&json)
-            .map_err(|error| error.to_string())?;
-        self.import_parsed_session(parsed).await
     }
 
     /// T58: read a user-selected session export file (absolute, existing
@@ -5692,22 +5697,23 @@ impl AppRuntime {
             {
                 return Err(STALE.into());
             }
-            let owner = if let Some(ticket) = requested {
-                state
-                    .tree_owner
-                    .as_ref()
-                    .filter(|scope| scope.listing.ticket == ticket && scope.owns(&state))
-                    .map(|scope| scope.listing.clone())
-            } else if expected_workspace.is_some() {
-                state.tree_owner = fresh.clone().map(|listing| FilesScope {
+            if expected_workspace.is_some() && requested.is_none() {
+                state.tree_owner = fresh.map(|listing| FilesScope {
                     listing,
+                    inventory: state.tree_inventory.clone().filter(|i| i.fresh(&runtime)),
                     session: state.session.as_ref().map(|s| s.id),
                     agent: state.agent.clone(),
                 });
-                fresh
-            } else {
-                None
-            };
+            }
+            let owner = state
+                .tree_owner
+                .as_ref()
+                .filter(|scope| {
+                    expected_workspace.is_some()
+                        && requested.is_none_or(|ticket| scope.listing.ticket == ticket)
+                        && scope.owns(&state)
+                })
+                .map(|scope| (scope.listing.clone(), scope.inventory.clone()));
             (owner, state.runner.clone())
         };
         let display = runtime.clone();
@@ -5716,10 +5722,18 @@ impl AppRuntime {
         let mut result = tokio::task::spawn_blocking(move || {
             let mut listing =
                 crate::workspace_files::list_tree_files(&display.workspace_root, limit);
-            let Some(owner) = owner.filter(|o| o.current(&display)) else {
+            let Some((owner, inventory)) = owner.filter(|(o, _)| o.current(&display)) else {
                 return listing;
             };
             listing.git_ticket = Some(owner.ticket);
+            if inventory.is_some() {
+                // Disclose the additional scope on the ordinary listing, before
+                // the user can enable it. A ticket never expands its scope.
+                listing.git_scope = Some(crate::workspace_files::TreeGitScope::Managed);
+            } else if requested.is_some() && crate::workspace_files::managed_location(&display) {
+                listing.git_scope = Some(crate::workspace_files::TreeGitScope::Refresh);
+                return listing;
+            }
             if requested.is_some() {
                 let active = || {
                     inner.try_lock().is_ok_and(|state| {
@@ -5732,6 +5746,7 @@ impl AppRuntime {
                         .as_ref()
                         .map(|r| r.config().permission_requester.clone()),
                     &listing.files,
+                    inventory.as_deref(),
                     active,
                 );
             }
@@ -5753,6 +5768,9 @@ impl AppRuntime {
         }) {
             result.git_ticket = None;
             result.git_status = None;
+            result.git_scope = result
+                .git_scope
+                .map(|_| crate::workspace_files::TreeGitScope::Refresh);
         }
         Ok(result)
     }
@@ -7974,11 +7992,38 @@ impl AppRuntime {
         let runtime = self.require_runtime().await?;
         let workspace = runtime.workspace_root.clone();
         let data_dir = self.paths_for(&workspace)?.data_dir;
-        let list =
-            run_worktree_task(move || crate::worktrees::list_worktrees(&workspace, &data_dir))
-                .await?;
+        let request = Uuid::new_v4();
+        {
+            let mut state = self.inner.lock().await;
+            if !state
+                .runtime
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &runtime))
+            {
+                return Err("The active project changed. Refresh Worktrees.".into());
+            }
+            state.tree_inventory_request = request;
+            state.tree_inventory = None;
+        }
+        let display = runtime.clone();
+        let (list, inventory) = run_worktree_task(move || {
+            let list = crate::worktrees::list_worktrees(&workspace, &data_dir)?;
+            let inventory = crate::workspace_files::Inventory::capture(&display, &list);
+            Ok((list, inventory))
+        })
+        .await?;
         self.remember_worktrees(&runtime, &list.worktrees, true)
             .await;
+        let mut state = self.inner.lock().await;
+        if !state.retired
+            && request == state.tree_inventory_request
+            && state
+                .runtime
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &runtime))
+        {
+            state.tree_inventory = inventory;
+        }
         Ok(list)
     }
 
@@ -9251,6 +9296,7 @@ impl AppRuntime {
             state.running_session_id = None;
             state.aside = None;
             state.goal_review = None;
+            state.pending_import = None;
             state.runner = None;
             state.busy = false;
             state.draft_effort = None;
@@ -10459,7 +10505,7 @@ async fn build_runtime(
 
 /// Point the project-scoped paths of an injected [`ConfigPaths`] at
 /// `workspace_root`, keeping global config, auth and model catalog locations.
-fn relocated_paths(base: &ConfigPaths, workspace_root: &Path) -> ConfigPaths {
+pub(crate) fn relocated_paths(base: &ConfigPaths, workspace_root: &Path) -> ConfigPaths {
     let mut paths = base.clone();
     let project_dir = workspace_root.join(".opencode");
     paths.workspace_root = workspace_root.to_path_buf();

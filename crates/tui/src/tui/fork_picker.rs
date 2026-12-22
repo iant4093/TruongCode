@@ -103,7 +103,7 @@ pub(super) fn prompt_text(
         || text.lines().count() > 1000
         || text.chars().any(unsafe_character)
         || text.trim_start().starts_with(['/', '!'])
-        || text.contains("<background-result")
+        || opencode_core::agent::contains_background_result(&text)
         || protected.contains(&text)
     {
         return Err(INVALID);

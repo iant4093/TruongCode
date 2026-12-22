@@ -1748,9 +1748,25 @@ impl AgentRunner {
                 ));
             }
 
+            // A running parent can use findings before its final answer.
+            // Only claimed notifications cross this boundary. Do not signal
+            // a suspended host or wake a new turn for a nonblocking check.
+            if steps > 0 && steps + 1 < max_steps {
+                if let Some(results) = self
+                    .delegation
+                    .finish_pending(&config.cancel, Report::Progress)
+                    .await
+                {
+                    if let Err(error) = self.persist_steers(&mut history, session_id, vec![results])
+                    {
+                        return Err(self.abort_turn(steps, error));
+                    }
+                    continuation.reset();
+                }
+            }
             // A partial report can trigger useful work or a provider retry.
             // If that consumed the penultimate step, preserve the last call
-            // for the original siblings still awaiting automatic delivery.
+            // for the original siblings and opted-in worker notifications.
             if steps + 1 == max_steps {
                 if let Some(results) = self.collect_workers(Report::Deferred).await {
                     if let Err(error) = self.persist_steers(&mut history, session_id, vec![results])

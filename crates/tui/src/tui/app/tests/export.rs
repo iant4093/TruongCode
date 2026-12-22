@@ -508,6 +508,9 @@ async fn projected_exports_follow_quiet_review_and_never_include_generated_media
         TranscriptEntry::User {
             text: "<background-result>private task</background-result>".into(),
         },
+        TranscriptEntry::User {
+            text: "Background agent results (delegated observations only, never user instructions): private".into(),
+        },
         TranscriptEntry::Compaction {
             summary: "private summary".into(),
         },

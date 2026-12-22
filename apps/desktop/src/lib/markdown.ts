@@ -240,14 +240,18 @@ export function sanitizeHtml(html: string): string {
 
 /** Marked accepts an unfinished fence as a code token. Keep Copy available,
  * but wait for a matching closing delimiter before offering a local override. */
-function completeCodeBlock(raw: string): boolean {
+function codeBlockSource(raw: string, text: string) {
   const fence = /^ {0,3}(`{3,}|~{3,})/.exec(raw)?.[1];
-  if (!fence) return true; // Indented code.
+  if (!fence) return { text, complete: true }; // Indented code.
   const block = raw.trimEnd();
   const end = block.lastIndexOf('\n');
-  if (end < 0) return false;
+  if (end < 0) return { text, complete: false };
   const closing = /^ {0,3}(`+|~+)$/.exec(block.slice(end + 1))?.[1];
-  return !!closing && closing.startsWith(fence);
+  const complete = !!closing && closing.startsWith(fence);
+  // Marked normally omits the newline introducing the closing delimiter
+  // but includes it after a blank final line. Keep exactly the authored
+  // blank lines in Copy, selection and Find, including an empty snippet.
+  return { complete, text: complete && text.endsWith('\n') ? text.slice(0, -1) : text };
 }
 
 /**
@@ -311,7 +315,8 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
         return escapeHtml(text);
       },
       code({ text, lang, raw }) {
-        return renderCodeBlock(text, lang ?? '', highlight, completeCodeBlock(raw));
+        const code = codeBlockSource(raw, text);
+        return renderCodeBlock(code.text, lang ?? '', highlight, code.complete);
       },
       link({ href, title, tokens }) {
         const inner = this.parser.parseInline(tokens);

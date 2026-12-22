@@ -1,20 +1,27 @@
-//! Text-only migration from local OpenCode session exports. Source permissions,
-//! system prompts, workspace locations, tool state, files, and native metadata
-//! never enter the destination conversation. No path or URL is dereferenced.
+//! Import visible conversation content from local OpenCode exports. Only
+//! explicit media migration accepts embedded user attachments. Source paths,
+//! tool state, permissions and provider data never enter the new session.
+mod media;
+
 use std::collections::HashSet;
 
-use serde::Deserialize;
+use serde::{
+    de::{SeqAccess, Visitor},
+    Deserialize, Deserializer,
+};
+use serde_json::value::RawValue;
 
 use super::{
-    invalid, now_millis, sanitize_import_title, too_large, ImportedMessage, MessagePart,
-    ParsedSessionImport, Role, TransferError, Uuid, MAX_IMPORT_MESSAGES,
+    invalid, now_millis, sanitize_import_title, too_large, validate_parts, ImportedMessage,
+    MessagePart, ParsedSessionImport, Role, TransferError, Uuid, MAX_IMPORT_MESSAGES,
     MAX_IMPORT_PARTS_PER_MESSAGE, MAX_IMPORT_TOTAL_PARTS, MAX_SESSION_IMPORT_BYTES,
 };
 
 #[derive(Deserialize)]
-struct Export {
+struct Export<'a> {
     info: Info,
-    messages: Vec<Entry>,
+    #[serde(borrow)]
+    messages: &'a RawValue,
 }
 
 #[derive(Deserialize)]
@@ -24,16 +31,26 @@ struct Info {
 }
 
 #[derive(Deserialize)]
-struct Entry {
+struct Entry<'a> {
     id: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
     text: Option<String>,
     time: Option<Time>,
-    content: Option<Vec<Part>>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+    #[serde(borrow)]
+    files: Option<&'a RawValue>,
     // Earlier exports paired a message header with a separate parts array.
     info: Option<Header>,
-    parts: Option<Vec<Part>>,
+    #[serde(borrow)]
+    parts: Option<&'a RawValue>,
+    #[serde(default)]
+    synthetic: bool,
+    #[serde(default)]
+    ignored: bool,
+    #[serde(default)]
+    hidden: bool,
 }
 
 #[derive(Deserialize)]
@@ -59,15 +76,65 @@ struct Part {
     synthetic: bool,
     #[serde(default)]
     ignored: bool,
+    #[serde(default)]
+    hidden: bool,
+}
+
+// Reject long arrays before allocating their contents. Borrow slices so
+// omitted files, tool inputs and provider metadata are never materialized.
+struct Rows(usize);
+
+impl<'de> Visitor<'de> for Rows {
+    type Value = Vec<&'de RawValue>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a bounded OpenCode array")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut rows = Vec::new();
+        while let Some(row) = seq.next_element()? {
+            if rows.len() == self.0 {
+                return Err(serde::de::Error::custom("too many rows"));
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+}
+
+fn rows(value: &RawValue, max: usize) -> Result<Vec<&RawValue>, TransferError> {
+    serde_json::Deserializer::from_str(value.get())
+        .deserialize_seq(Rows(max))
+        .map_err(|_| {
+            invalid(format!(
+                "expected an OpenCode array with at most {max} entries"
+            ))
+        })
 }
 
 fn malformed() -> TransferError {
     invalid("expected an OpenCode session export with info and messages")
 }
 
-/// Extract only visible user and assistant text. All session and message IDs
-/// are regenerated, including when importing the same export multiple times.
+fn text_part(text: Option<String>, parts: &mut Vec<MessagePart>) -> Result<(), TransferError> {
+    let text = text.ok_or_else(malformed)?;
+    if !text.trim().is_empty() {
+        parts.push(MessagePart::text(text));
+    }
+    Ok(())
+}
+
+/// Import only visible user and assistant text, ignoring all attachment data.
 pub fn parse_opencode_text(json: &str) -> Result<ParsedSessionImport, TransferError> {
+    parse(json, false)
+}
+
+/// Import visible text plus supported user images and PDFs whose bytes are
+/// present in this export. No path or URL in the JSON is dereferenced.
+pub fn parse_opencode_media(json: &str) -> Result<ParsedSessionImport, TransferError> {
+    parse(json, true)
+}
+
+fn parse(json: &str, include_media: bool) -> Result<ParsedSessionImport, TransferError> {
     if json.len() > MAX_SESSION_IMPORT_BYTES {
         return Err(too_large());
     }
@@ -75,25 +142,21 @@ pub fn parse_opencode_text(json: &str) -> Result<ParsedSessionImport, TransferEr
     if !info.id.starts_with("ses_") || info.id.len() <= 4 {
         return Err(malformed());
     }
-    if messages.len() > MAX_IMPORT_MESSAGES {
-        return Err(invalid("too many messages in the OpenCode export"));
-    }
-
     let mut seen = HashSet::new();
     let mut imported = Vec::new();
     let mut total = 0usize;
     let now = now_millis();
-    for entry in messages {
+    for (index, row) in rows(messages, MAX_IMPORT_MESSAGES)?.into_iter().enumerate() {
+        let entry: Entry<'_> = serde_json::from_str(row.get()).map_err(|_| malformed())?;
+        if entry.synthetic || entry.hidden || entry.ignored {
+            continue;
+        }
+        let legacy = entry.info.is_some();
         let (id, role, time, content) = match (entry.kind, entry.info) {
             (Some(kind), None) => {
                 let content = match kind.as_str() {
-                    "user" => vec![Part {
-                        kind: "text".into(),
-                        text: entry.text,
-                        synthetic: false,
-                        ignored: false,
-                    }],
-                    "assistant" => entry.content.ok_or_else(malformed)?,
+                    "user" => None,
+                    "assistant" => Some(entry.content.ok_or_else(malformed)?),
                     _ => continue,
                 };
                 (entry.id.ok_or_else(malformed)?, kind, entry.time, content)
@@ -106,7 +169,7 @@ pub fn parse_opencode_text(json: &str) -> Result<ParsedSessionImport, TransferEr
                     header.id,
                     header.role,
                     header.time,
-                    entry.parts.ok_or_else(malformed)?,
+                    Some(entry.parts.ok_or_else(malformed)?),
                 )
             }
             _ => return Err(malformed()),
@@ -116,27 +179,46 @@ pub fn parse_opencode_text(json: &str) -> Result<ParsedSessionImport, TransferEr
             "assistant" => Role::Assistant,
             _ => continue,
         };
-        if !id.starts_with("msg_") || id.len() <= 4 || !seen.insert(id) {
+        if !id.starts_with("msg_") || id.len() <= 4 || seen.contains(&id) {
             return Err(invalid("invalid or repeated OpenCode message ID"));
         }
         let created_at = time.map_or(now, |time| time.created);
         if created_at < 0 {
             return Err(invalid("invalid OpenCode message timestamp"));
         }
-        total += content.len();
-        if content.len() > MAX_IMPORT_PARTS_PER_MESSAGE || total > MAX_IMPORT_TOTAL_PARTS {
-            return Err(invalid("too many message parts in the OpenCode export"));
-        }
         let mut parts = Vec::new();
-        for part in content {
-            if part.kind == "text" && !part.synthetic && !part.ignored {
-                let text = part.text.ok_or_else(malformed)?;
-                if !text.trim().is_empty() {
-                    parts.push(MessagePart::text(text));
+        let limit = MAX_IMPORT_PARTS_PER_MESSAGE.min(MAX_IMPORT_TOTAL_PARTS - total);
+        if let Some(content) = content {
+            let items = rows(content, limit)?;
+            total += items.len();
+            for item in items {
+                let part: Part = serde_json::from_str(item.get()).map_err(|_| malformed())?;
+                if part.synthetic || part.ignored || part.hidden {
+                    continue;
+                }
+                if part.kind == "text" {
+                    text_part(part.text, &mut parts)?;
+                } else if include_media && legacy && role == Role::User && part.kind == "file" {
+                    parts.extend(media::legacy(item, &info.id, &id)?);
+                }
+            }
+        } else {
+            let remaining = limit
+                .checked_sub(1)
+                .ok_or_else(|| invalid("too many message parts in the OpenCode export"))?;
+            total += 1;
+            text_part(entry.text, &mut parts)?;
+            if let Some(files) = entry.files.filter(|_| include_media) {
+                let files = rows(files, remaining)?;
+                total += files.len();
+                for file in files {
+                    parts.extend(media::current(file)?);
                 }
             }
         }
+        seen.insert(id);
         if !parts.is_empty() {
+            validate_parts(index + 1, role, &mut parts, &Default::default())?;
             imported.push(ImportedMessage {
                 id: Uuid::new_v4(),
                 role,
@@ -146,9 +228,11 @@ pub fn parse_opencode_text(json: &str) -> Result<ParsedSessionImport, TransferEr
         }
     }
     if imported.is_empty() {
-        return Err(invalid(
-            "no visible user or assistant text in the OpenCode export",
-        ));
+        return Err(invalid(if include_media {
+            "no visible text or supported embedded user attachments in the OpenCode export"
+        } else {
+            "no visible user or assistant text in the OpenCode export"
+        }));
     }
     Ok(ParsedSessionImport {
         title: sanitize_import_title(info.title.as_deref().unwrap_or_default()),
@@ -192,5 +276,128 @@ mod tests {
             let payload = json!({"info":{"id":"ses_1"},"messages":messages});
             assert!(parse_opencode_text(&payload.to_string()).is_err());
         }
+    }
+
+    fn export(messages: serde_json::Value) -> String {
+        json!({"info":{"id":"ses_1"},"messages":messages}).to_string()
+    }
+
+    #[test]
+    fn embedded_files_use_only_known_user_bytes_and_drop_remote_and_hidden_metadata() {
+        let payload = export(json!([
+            {"id":"msg_1","type":"user","text":"","files":[
+                {"mime":"image/png","source":{"type":"inline"},"name":"dir/picture.png","data":"iVBORw0KGgo="},
+                {"mime":"application/pdf","source":{"type":"uri","uri":"file:///never"},"name":"C:\\never\\design.pdf","data":"JVBERi0xLjcK","description":"never"},
+                {"mime":"image/png","uri":"media:never","source":{"type":"inline"}},
+                {"mime":"image/png","source":{"type":"uri","uri":"https://never/"},"data":""},
+                {"mime":"image/png","hidden":true,"data":"never"},
+                {"mime":"application/pdf","ignored":true,"data":"never"},
+                {"mime":"image/png","synthetic":true,"data":"never"},
+                {"mime":"text/plain","data":"never"}
+            ]},
+            {"id":"msg_2","type":"assistant","content":[
+                {"type":"file","mime":"image/png","url":"data:image/png;base64,never"},
+                {"type":"tool","output":{"files":[{"data":"never"}]}},
+                {"type":"text","text":"answer"}
+            ]},
+            {"id":"msg_3","type":"user","text":"never","hidden":true},
+            {"id":"msg_4","type":"synthetic","text":"never"}
+        ]));
+        let parsed = parse_opencode_media(&payload).unwrap();
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(
+            parsed.messages[0].parts,
+            vec![
+                MessagePart::Image {
+                    media_type: "image/png".into(),
+                    data: "iVBORw0KGgo=".into(),
+                    name: Some("picture.png".into())
+                },
+                MessagePart::Document {
+                    media_type: "application/pdf".into(),
+                    data: "JVBERi0xLjcK".into(),
+                    name: Some("design.pdf".into())
+                },
+            ]
+        );
+        assert_eq!(parsed.messages[1].parts, vec![MessagePart::text("answer")]);
+        assert!(!format!("{parsed:?}").contains("never"));
+        let text = parse_opencode_text(&payload).unwrap();
+        assert_eq!(text.messages.len(), 1);
+        assert_eq!(text.messages[0].role, Role::Assistant);
+    }
+
+    #[test]
+    fn legacy_data_urls_require_matching_media_type_message_and_session() {
+        let mut legacy = json!({"info":{"id":"msg_1","role":"user","sessionID":"ses_1"},"parts":[
+            {"type":"text","text":"first"},
+            {"type":"file","mime":"image/png","url":"data:image/png;base64,iVBORw0KGgo=","sessionID":"ses_1","messageID":"msg_1","filename":"https://never/file.png?token=never"},
+            {"type":"file","mime":"image/png","url":"file:///never"},
+            {"type":"file","mime":"application/pdf","url":"https://never"},
+            {"type":"file","mime":"image/png","url":"data:broken","synthetic":true},
+            {"type":"file","mime":"application/pdf","url":"data:broken","hidden":true},
+            {"type":"text","text":"last"}
+        ]});
+        let parsed = parse_opencode_media(&export(json!([legacy]))).unwrap();
+        assert_eq!(
+            parsed.messages[0].parts,
+            vec![
+                MessagePart::text("first"),
+                MessagePart::Image {
+                    media_type: "image/png".into(),
+                    data: "iVBORw0KGgo=".into(),
+                    name: None
+                },
+                MessagePart::text("last"),
+            ]
+        );
+        for (key, value) in [
+            ("url", "data:image/jpeg;base64,iVBORw0KGgo="),
+            ("url", "data:image/png,never"),
+            ("messageID", "msg_never"),
+            ("sessionID", "ses_never"),
+        ] {
+            let saved = legacy["parts"][1][key].take();
+            legacy["parts"][1][key] = json!(value);
+            let payload = export(json!([legacy]));
+            assert!(!parse_opencode_media(&payload)
+                .unwrap_err()
+                .to_string()
+                .contains("never"));
+            assert_eq!(
+                parse_opencode_text(&payload).unwrap().messages[0]
+                    .parts
+                    .len(),
+                2
+            );
+            legacy["parts"][1][key] = saved;
+        }
+    }
+
+    #[test]
+    fn media_reuses_native_caps_and_validation_and_text_import_never_parses_files() {
+        let image = json!({"mime":"image/png","source":{"type":"inline"},"data":"iVBORw0KGgo="});
+        let pdf =
+            json!({"mime":"application/pdf","source":{"type":"inline"},"data":"JVBERi0xLjcK"});
+        for files in [
+            json!({"invalid":"never"}),
+            json!(vec![image; super::super::MAX_USER_IMAGES + 1]),
+            json!(vec![pdf; super::super::MAX_USER_ATTACHMENTS + 1]),
+            json!(vec![json!({}); MAX_IMPORT_PARTS_PER_MESSAGE]),
+            json!([{"mime":"image/png","source":{"type":"inline"},"data":"never"}]),
+            json!([{"mime":"image/png","source":{"type":"inline"},"data":"JVBERi0xLjcK"}]),
+            json!([{"mime":"application/pdf","source":{"type":"inline"},"data":"iVBORw0KGgo="}]),
+            json!([{"mime":"image/png","source":{"type":"never"},"data":"iVBORw0KGgo="}]),
+        ] {
+            let payload = export(json!([{"id":"msg_1","type":"user","text":"keep","files":files}]));
+            let err = parse_opencode_media(&payload).unwrap_err().to_string();
+            assert!(!err.contains("never"));
+            assert_eq!(
+                parse_opencode_text(&payload).unwrap().messages[0].parts,
+                vec![MessagePart::text("keep")]
+            );
+        }
+        let giant = export(json!(vec![json!({}); MAX_IMPORT_MESSAGES + 1]));
+        assert!(parse_opencode_media(&giant).is_err());
     }
 }

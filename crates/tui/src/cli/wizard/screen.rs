@@ -15,9 +15,47 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Wrap},
     Frame, Terminal,
 };
-use std::io;
+use std::{io, ops::ControlFlow};
 
 pub(super) fn run(wizard: &mut Wizard<'_>) -> io::Result<Option<Cli>> {
+    interact(wizard, draw, |wizard, event| match wizard.handle(event) {
+        Step::Stay => ControlFlow::Continue(()),
+        Step::Cancel => ControlFlow::Break(None),
+        Step::Execute => ControlFlow::Break(wizard.approved.take().map(|cli| *cli)),
+    })
+}
+
+// A caller can pipe stdout to another process without a controlling tty.
+// Measure the actual UI descriptor rather than assuming stdout is a tty.
+#[cfg(unix)]
+fn stderr_area() -> io::Result<Rect> {
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCGWINSZ writes one initialized winsize to this live
+    // pointer and does not take ownership of the stderr descriptor.
+    if unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Rect::new(0, 0, size.ws_col, size.ws_row))
+}
+
+#[cfg(not(unix))]
+fn stderr_area() -> io::Result<Rect> {
+    let (width, height) = terminal::size()?;
+    Ok(Rect::new(0, 0, width, height))
+}
+
+pub(in crate::cli) fn interact<S, T>(
+    state: &mut S,
+    draw: impl Fn(&mut Frame<'_>, &mut S, bool),
+    handle: impl Fn(&mut S, event::Event) -> ControlFlow<T>,
+) -> io::Result<T> {
+    use ratatui::{TerminalOptions, Viewport};
+
     terminal::enable_raw_mode()?;
     let _restore = TerminalGuard::new(|| {
         let _ = execute!(
@@ -35,14 +73,36 @@ pub(super) fn run(wizard: &mut Wizard<'_>) -> io::Result<Option<Cli>> {
         EnableBracketedPaste,
         Hide
     )?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr()))?;
+    let measure = || {
+        let size = stderr_area()?;
+        // Keep absurd geometry from allocating unbounded terminal buffers.
+        Ok::<_, io::Error>(Rect::new(0, 0, size.width.min(1024), size.height.min(512)))
+    };
+    let mut area = measure()?;
+    let mut terminal = Terminal::with_options(
+        CrosstermBackend::new(io::stderr()),
+        TerminalOptions {
+            viewport: Viewport::Fixed(area),
+        },
+    )?;
     let mono = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
     loop {
-        terminal.draw(|frame| draw(frame, wizard, mono))?;
-        match wizard.handle(event::read()?) {
-            Step::Stay => {}
-            Step::Cancel => return Ok(None),
-            Step::Execute => return Ok(wizard.approved.take().map(|cli| *cli)),
+        terminal.draw(|frame| draw(frame, state, mono))?;
+        let event = event::read();
+        let actual = measure()?;
+        if actual != area {
+            area = actual;
+            terminal.resize(area)?;
+            // A queued confirmation can predate the new layout. Require a
+            // complete draw of the new geometry before acting on it.
+            let cancel = matches!(&event, Ok(event::Event::Key(key)) if key.code == event::KeyCode::Esc
+                || key.modifiers == event::KeyModifiers::CONTROL && matches!(key.code, event::KeyCode::Char('c' | 'C')));
+            if !cancel {
+                continue;
+            }
+        }
+        if let ControlFlow::Break(result) = handle(state, event?) {
+            return Ok(result);
         }
     }
 }

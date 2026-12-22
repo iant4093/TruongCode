@@ -13,6 +13,14 @@ impl AppState {
     /// request, invoke a shortcut, or submit a turn.
     pub fn handle_paste(&mut self, text: &str) {
         self.reset_interrupt();
+        if let Some(review) = self
+            .timeline_menu_mut()
+            .and_then(|menu| menu.review.as_mut())
+        {
+            review.reset();
+            review.paste_blocked = true;
+            return;
+        }
         if let super::state::Overlay::DirectoryCopy(menu) = &mut self.overlay {
             menu.paste_blocked = true;
             menu.disarm();

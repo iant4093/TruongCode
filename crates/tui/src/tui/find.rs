@@ -2,6 +2,8 @@
 //! consult older Mini pages, the draft, tool payloads or provider state.
 use std::{borrow::Cow, ops::Range};
 
+pub(super) mod timeline;
+
 use super::{
     markdown, mini, render,
     state::{AppState, Overlay, TranscriptEntry},
@@ -114,6 +116,16 @@ fn entry_text<'a>(
     hidden: Option<&std::collections::HashSet<uuid::Uuid>>,
 ) -> Option<(&'static str, Cow<'a, str>)> {
     Some(match state.transcript.get(index)? {
+        TranscriptEntry::User { text }
+            if prompts_only
+                && (opencode_core::agent::contains_background_result(text)
+                    || state.media_history.contains(index)
+                    || state
+                        .timeline_menu()
+                        .is_some_and(|menu| !menu.allowed.contains(&index))) =>
+        {
+            return None
+        }
         TranscriptEntry::User { text } if state.prompt_folded(index) => {
             if !prompts_only {
                 return None;
@@ -179,6 +191,7 @@ pub(super) struct Selection {
     pub selected: usize,
     pub counts: Vec<usize>,
     pub occurrence: usize,
+    pub timeline_painted: bool,
 }
 
 impl Selection {
@@ -193,6 +206,7 @@ impl Selection {
             counts,
             selected,
             occurrence: 0,
+            timeline_painted: false,
         }
     }
 
@@ -209,6 +223,9 @@ impl Selection {
             *selected = self.selected;
             *counts = self.counts;
             *occurrence = self.occurrence;
+        }
+        if self.timeline_painted {
+            state.paint_timeline_row();
         }
     }
 }

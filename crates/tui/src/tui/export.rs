@@ -120,7 +120,7 @@ fn text_part(entry: &TranscriptEntry) -> Option<(&'static str, &str)> {
             let attachment = matches!(value, "[image]" | "[PDF]")
                 || ((value.starts_with("[image: ") || value.starts_with("[PDF: "))
                     && value.ends_with(']'));
-            if attachment || value.contains("<background-result") {
+            if attachment || opencode_core::agent::contains_background_result(value) {
                 return None;
             }
             Some(("user", text))
@@ -196,7 +196,9 @@ pub(super) fn saved_markdown(
     let lines = history.messages.iter().filter_map(|message| {
         let role = match message.role {
             Role::Assistant => "assistant",
-            Role::User if !message.text.contains("<background-result") => "user",
+            Role::User if !opencode_core::agent::contains_background_result(&message.text) => {
+                "user"
+            }
             _ => return None,
         };
         Some((role, message.text.as_str()))

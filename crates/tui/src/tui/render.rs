@@ -76,6 +76,7 @@ mod sidebar;
 mod stash;
 mod stats;
 pub(super) mod tab_strip;
+mod timeline;
 mod todos;
 mod usage;
 mod workers;
@@ -88,7 +89,9 @@ const MAX_COMPACTION_LINES: usize = 16;
 
 /// Render one complete frame of the TUI.
 pub fn draw(frame: &mut Frame, state: &AppState) {
-    if let Some(menu) = state.displayed_directory_copy() {
+    if let Some(review) = state.visible_timeline_review() {
+        timeline::draw(frame, review);
+    } else if let Some(menu) = state.displayed_directory_copy() {
         directory_copy(frame, menu);
     } else if let Some(menu) = state.displayed_goal() {
         goal::draw(frame, menu);
@@ -118,6 +121,31 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     }
     if !state.accepts_scrollbar() {
         state.scrollbar_input = None;
+    }
+    let timeline = state
+        .visible_timeline_review()
+        .map(|review| timeline::draw(frame, review));
+    if let Some(menu) = state.timeline_menu_mut() {
+        menu.painted = None;
+        if let Some(review) = &mut menu.review {
+            match timeline.as_ref() {
+                Some(Some(page)) => {
+                    review.page = page.clone();
+                    review.visible = true;
+                }
+                Some(None) => review.reset(),
+                None => {
+                    menu.review = None;
+                    menu.revision = None;
+                    menu.allowed.clear();
+                }
+            }
+        }
+    }
+    if timeline.is_some() {
+        super::theme::colors::finish(frame, state.monochrome());
+        state.debug.painted(start.elapsed());
+        return;
     }
     let directory = state
         .displayed_directory_copy()
@@ -2446,6 +2474,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 "jump"
             };
             add_key_hint(&mut spans, "Enter", action, theme);
+            if state.timeline_can_preview() {
+                add_key_hint(&mut spans, "Tab", "preview", theme);
+            }
             add_key_hint(&mut spans, "↑↓", "choose", theme);
             add_key_hint(&mut spans, "type", "filter", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
@@ -4640,8 +4671,13 @@ fn render_navigation(
                 &hits,
                 matches.get(*selected).copied(),
             ));
+            let suffix = if state.timeline_can_preview() {
+                "Tab Preview"
+            } else {
+                "newest first"
+            };
             (
-                format!("{name} · {} results · newest first", current.matches.len()),
+                format!("{name} · {} results · {suffix}", current.matches.len()),
                 query,
                 &current.matches,
                 &current.selected,
@@ -4703,6 +4739,13 @@ fn render_navigation(
         }
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+    if let Some(current) = &mut projection {
+        current.timeline_painted = width >= 40
+            && rows != 0
+            && current.selected >= start
+            && current.selected < start + rows
+            && current.matches.get(current.selected).is_some();
+    }
     projection
 }
 

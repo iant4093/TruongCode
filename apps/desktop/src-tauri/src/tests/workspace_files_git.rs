@@ -1,7 +1,11 @@
 use super::*;
 
+// The status service intentionally refuses overlapping work rather than queueing.
+static STATUS_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_files_git_status_requires_the_displayed_listing_and_current_policy() {
+    let _serial = STATUS_TEST.lock().await;
     let provider = MockProvider::start(vec![]).await;
     let fixture = WorkspaceFixture::new(&provider.base_url);
     fixture.write_workspace_file("alpha.txt", "before");
@@ -136,6 +140,111 @@ async fn workspace_files_git_status_requires_the_displayed_listing_and_current_p
         .expect("stale runtime")
         .get("git_status")
         .is_none());
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_files_git_managed_requires_an_inventory_and_both_policies() {
+    let _serial = STATUS_TEST.lock().await;
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("one.txt", "before");
+    fixture.write_workspace_file("two.txt", "before");
+    init_git_workspace(&fixture.workspace);
+    let (runtime, _) = start_runtime(&fixture).await;
+    let linked = runtime
+        .create_worktree("linked-watch", Some("main"))
+        .await
+        .expect("create")
+        .worktree;
+    runtime.list_worktrees().await.expect("primary inventory");
+    let active = runtime.open_workspace(&linked.path).await.expect("switch");
+    assert_eq!(active.workspace_path, linked.path);
+    let linked_root = Path::new(&linked.path);
+    let primary_config = &fixture.paths.project_config;
+    let current_config = linked_root.join("opencode.toml");
+    let primary = std::fs::read_to_string(primary_config).expect("main settings");
+    let current = std::fs::read_to_string(&current_config).expect("worktree settings");
+    fixture.write_workspace_file("two.txt", "changed only in main");
+    std::fs::write(linked_root.join("one.txt"), "changed in active checkout").expect("change");
+    let service = &runtime;
+    let workspace = &linked.path;
+    let list = |ticket: Option<uuid::Uuid>| async move {
+        let key = ticket.map(|ticket| ticket.to_string());
+        service
+            .list_workspace_tree(Some(2000), Some(workspace), key.as_deref())
+            .await
+            .expect("listing")
+    };
+    let plain = list(None).await;
+    assert!(plain.git_status.is_none());
+    assert!(plain.git_scope.is_none());
+    let unavailable = list(plain.git_ticket).await;
+    assert_eq!(json!(unavailable.git_scope), "refresh");
+    assert!(unavailable.git_status.is_none());
+
+    runtime.list_worktrees().await.expect("linked inventory");
+    let previous = list(plain.git_ticket).await;
+    assert!(
+        previous.git_status.is_none(),
+        "a direct-only ticket cannot gain shared access"
+    );
+    let reviewed = list(None).await;
+    assert_eq!(json!(reviewed.git_scope), "managed");
+    assert!(reviewed.git_status.is_none());
+    let request = || list(reviewed.git_ticket);
+    let result = request().await;
+    let status = result.git_status.as_ref().expect("shared status");
+    assert!(!status.partial);
+    assert_eq!(status.changes.len(), 1);
+    assert_eq!(result.files[status.changes[0].0].path, "one.txt");
+    assert_eq!(status.changes[0].1, " M");
+    let wire = json!(result).to_string();
+    for secret in [
+        linked.path.as_str(),
+        ".git/",
+        "truongcode/",
+        "linked-watch",
+        "changed in active",
+    ] {
+        assert!(!wire.contains(secret));
+    }
+    runtime.list_worktrees().await.expect("routine refresh");
+    assert_eq!(request().await.git_status, result.git_status);
+    for (config, original) in [(primary_config, &primary), (&current_config, &current)] {
+        for action in ["shell", "read", "glob"] {
+            std::fs::write(
+                config,
+                format!("{original}\n[permissions]\n{action} = 'deny'\n"),
+            )
+            .expect("deny");
+            assert!(request().await.git_status.is_none());
+        }
+        std::fs::write(config, original).expect("restore");
+        assert_eq!(request().await.git_status, result.git_status);
+    }
+
+    let marker = linked_root.join(".git");
+    let original = linked_root.join(".original-marker");
+    std::fs::rename(&marker, &original).expect("hold active marker");
+    std::fs::copy(&original, &marker).expect("replace with the same path");
+    assert!(request().await.git_status.is_none(), "replacement marker");
+    std::fs::remove_file(&marker).expect("remove replacement");
+    std::fs::rename(&original, &marker).expect("restore active marker");
+    assert_eq!(request().await.git_status, result.git_status);
+
+    let admin = fixture.workspace.join(".git/worktrees/linked-watch");
+    let old = fixture.workspace.join(".git/worktrees/retired");
+    std::fs::rename(&admin, &old).expect("replace admin directory");
+    std::fs::create_dir(&admin).expect("replacement");
+    for name in ["HEAD", "index", "gitdir", "commondir"] {
+        std::fs::copy(old.join(name), admin.join(name)).expect("same metadata in replacement");
+    }
+    assert!(
+        request().await.git_status.is_none(),
+        "replaced metadata identity"
+    );
     assert_eq!(provider.request_count(), 0);
     runtime.shutdown().await;
 }

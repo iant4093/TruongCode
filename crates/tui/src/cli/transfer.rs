@@ -51,11 +51,10 @@
 //! the export is ever written to disk.
 
 mod opencode;
-pub use opencode::parse_opencode_text;
+pub use opencode::{parse_opencode_media, parse_opencode_text};
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -74,7 +73,9 @@ use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
 use opencode_core::now_millis;
 use opencode_integrations::config::LoadedConfig;
-use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository, StorageError};
+use opencode_storage::repository::{
+    NewSession, SessionDeleteReview, SessionRecord, SqliteRepository, StorageError,
+};
 
 /// Maximum accepted import payload (32 MiB), aligned with the T20 export cap.
 pub const MAX_SESSION_IMPORT_BYTES: usize = 32 * 1024 * 1024;
@@ -461,7 +462,9 @@ pub fn read_import_file(path: &Path) -> Result<String, TransferError> {
             )))
         }
     }
-    let metadata = match std::fs::metadata(path) {
+    crate::local_context::validate_user_path(path)
+        .map_err(|_| invalid("choose a local session JSON file"))?;
+    let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(invalid(format!(
@@ -489,21 +492,36 @@ pub fn read_import_file(path: &Path) -> Result<String, TransferError> {
     if length > MAX_SESSION_IMPORT_BYTES {
         return Err(too_large());
     }
-    let file = File::open(path).map_err(|source| TransferError::Read {
-        path: display.clone(),
-        source,
-    })?;
-    let mut bytes = Vec::with_capacity(length.min(1024 * 1024));
-    file.take(MAX_SESSION_IMPORT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|source| TransferError::Read {
-            path: display.clone(),
-            source,
-        })?;
+    let bytes = read_import_bytes(path)
+        .ok_or_else(|| invalid("could not read a stable, unlinked session file"))?;
     if bytes.len() > MAX_SESSION_IMPORT_BYTES {
         return Err(too_large());
     }
     String::from_utf8(bytes).map_err(|_| invalid("the session file is not valid UTF-8"))
+}
+
+/// Read a user-selected JSON file through the same bounded, no-follow
+/// handle checks on both hosts. The extra byte lets the caller distinguish
+/// growth past the limit from a valid file of exactly the maximum size.
+pub fn read_import_bytes(path: &Path) -> Option<Vec<u8>> {
+    crate::local_context::validate_user_path(path).ok()?;
+    if !path.extension()?.eq_ignore_ascii_case("json") {
+        return None;
+    }
+    let dir = path.parent()?;
+    let parent = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    }
+    .canonicalize()
+    .ok()?;
+    crate::local_context::validate_user_path(&parent).ok()?;
+    opencode_storage::guarded_file::read_regular_prefix(
+        &parent,
+        Path::new(path.file_name()?),
+        MAX_SESSION_IMPORT_BYTES + 1,
+    )
 }
 
 /// Validate and normalize an exported session JSON payload.
@@ -854,8 +872,11 @@ pub struct ImportResult {
 /// makes the native adapters skip legacy unscoped reasoning replay and is
 /// stripped from all public views. It carries no provider payload.
 pub fn imported_parts_for_storage(parts: &[MessagePart]) -> Vec<MessagePart> {
-    let mut stored = parts.to_vec();
-    if parts
+    marked_import(parts.to_vec())
+}
+
+fn marked_import(mut stored: Vec<MessagePart>) -> Vec<MessagePart> {
+    if stored
         .iter()
         .any(|part| matches!(part, MessagePart::Reasoning { .. }))
     {
@@ -867,6 +888,30 @@ pub fn imported_parts_for_storage(parts: &[MessagePart]) -> Vec<MessagePart> {
     stored
 }
 
+impl ParsedSessionImport {
+    /// Commit the already validated messages in their original order. The
+    /// caller selects the effective project, mode and model. Move large
+    /// attachment buffers directly into storage without cloning them.
+    pub fn persist(
+        self,
+        repository: &SqliteRepository,
+        new: &NewSession,
+    ) -> Result<SessionDeleteReview, StorageError> {
+        repository.import_session_history(new, |session_id| {
+            self.messages
+                .into_iter()
+                .map(|entry| Message {
+                    id: entry.id,
+                    session_id,
+                    role: entry.role,
+                    parts: marked_import(entry.parts),
+                    created_at: entry.created_at,
+                })
+                .collect()
+        })
+    }
+}
+
 /// Import a validated payload as a new session in the current workspace.
 ///
 /// The effective model mirrors the desktop T58 rule: the exported `model_id`
@@ -875,9 +920,8 @@ pub fn imported_parts_for_storage(parts: &[MessagePart]) -> Vec<MessagePart> {
 /// the first catalog model) is used. The effective mode is the exported valid
 /// mode, else `build`.
 ///
-/// Everything is validated before the session row is created. If writing any
-/// message fails, the partial session is deleted (cascade) and a clean error is
-/// returned, so no half-imported thread is left behind.
+/// Commit the new session and its messages atomically. A failure while
+/// writing any part rolls back the entire conversation.
 pub fn import_into_workspace(
     repository: &SqliteRepository,
     workspace_key: &str,
@@ -895,31 +939,12 @@ pub fn import_into_workspace(
     let new_session = NewSession::new(workspace_key, model_id)
         .with_mode(mode)
         .with_title(parsed.title.clone());
-    let session = repository.create_session(&new_session)?;
-
-    let mut part_count = 0usize;
-    for (index, imported) in parsed.messages.iter().enumerate() {
-        let message = Message {
-            id: imported.id,
-            session_id: session.id,
-            role: imported.role,
-            parts: imported_parts_for_storage(&imported.parts),
-            created_at: imported.created_at,
-        };
-        part_count = part_count.saturating_add(imported.parts.len());
-        if let Err(error) = repository.append_message(&message) {
-            let _ = repository.delete_session(session.id);
-            return Err(invalid(format!(
-                "failed to import message {} of {}: {error}",
-                index + 1,
-                parsed.messages.len()
-            )));
-        }
-    }
-
+    let message_count = parsed.messages.len();
+    let part_count = parsed.messages.iter().map(|entry| entry.parts.len()).sum();
+    let receipt = parsed.persist(repository, &new_session)?;
     Ok(ImportResult {
-        session,
-        message_count: parsed.messages.len(),
+        session: receipt.root().clone(),
+        message_count,
         part_count,
     })
 }

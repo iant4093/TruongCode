@@ -45,6 +45,7 @@ async fn reviewed_aside_ipc_sends_only_the_displayed_body_once_and_records_no_ch
         (Role::Tool, "private"),
         (Role::User, "[image: private]"),
         (Role::User, "<background-result>private"),
+        (Role::User, "Background agent results (delegated observations only, never user instructions): private"),
         (Role::Assistant, "authorization: private"),
         (Role::User, "/secret private"),
     ] {

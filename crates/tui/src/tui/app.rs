@@ -1094,7 +1094,9 @@ impl Host {
             self.state.scrollbar_input = None;
         }
         if matches!(event, Event::FocusLost) {
-            if matches!(self.state.overlay, Overlay::DirectoryCopy(_)) {
+            if matches!(self.state.overlay, Overlay::DirectoryCopy(_))
+                || self.state.timeline_menu().is_some()
+            {
                 self.state.close_overlay();
             }
             self.suspend_directory_view();
@@ -1149,6 +1151,11 @@ impl Host {
         }
         match event {
             Event::Key(key) => {
+                if self.state.timeline_menu().is_some()
+                    && Box::pin(self.timeline_from_key(key, super::clipboard::send_reviewed)).await
+                {
+                    return true;
+                }
                 let prior_view = self.state.view;
                 let viewing_tasks = matches!(self.state.overlay, Overlay::Todos(_));
                 let reset = matches!(self.state.overlay, Overlay::Transcript { .. })
@@ -1309,6 +1316,12 @@ impl Host {
             }
             Event::Resize(_, _) => {
                 self.state.invalidate_permission_frame();
+                if let Some(menu) = self.state.timeline_menu_mut() {
+                    menu.painted = None;
+                    if let Some(review) = &mut menu.review {
+                        review.reset();
+                    }
+                }
                 if let Overlay::DirectoryCopy(menu) = &mut self.state.overlay {
                     menu.disarm();
                 }
@@ -1343,6 +1356,7 @@ impl Host {
             }
             _ => {}
         }
+        self.bind_timeline();
         self.sync_file_search();
         self.sync_workers();
         self.sync_jobs();

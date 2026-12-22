@@ -157,6 +157,30 @@ impl Pty {
             .unwrap();
         }
         drop(db);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_opencode-rs"));
+        cmd.current_dir(project)
+            .env_clear()
+            .env("HOME", root)
+            .env("TMPDIR", root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("TERM", "xterm-256color")
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("OPENCODE_RS_MODELS", models)
+            .env("PTY_TEST_KEY", KEY)
+            .args(args)
+            .args(["-s", &session.id.to_string()]);
+        if let Some(editor) = editor {
+            cmd.env("VISUAL", editor);
+        }
+        if let Some(no_color) = no_color {
+            cmd.env("NO_COLOR", no_color);
+        }
+        Self::attach(cmd, false)
+    }
+
+    fn attach(mut cmd: Command, capture_stdout: bool) -> Self {
         let (mut a, mut b) = (-1, -1);
         // SAFETY: valid descriptor outputs, no name buffer, default modes
         // and a live winsize. Each returned fd is transferred exactly once.
@@ -181,28 +205,12 @@ impl Pty {
             );
         }
         let initial = flags(&slave);
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_opencode-rs"));
-        cmd.current_dir(project)
-            .env_clear()
-            .env("HOME", root)
-            .env("TMPDIR", root)
-            .env("PATH", "/usr/bin:/bin")
-            .env("TERM", "xterm-256color")
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("XDG_DATA_HOME", root.join("data"))
-            .env("XDG_STATE_HOME", root.join("state"))
-            .env("OPENCODE_RS_MODELS", models)
-            .env("PTY_TEST_KEY", KEY)
-            .args(args)
-            .args(["-s", &session.id.to_string()])
-            .stdin(slave.try_clone().unwrap())
-            .stdout(slave.try_clone().unwrap())
+        cmd.stdin(slave.try_clone().unwrap())
             .stderr(slave.try_clone().unwrap());
-        if let Some(editor) = editor {
-            cmd.env("VISUAL", editor);
-        }
-        if let Some(no_color) = no_color {
-            cmd.env("NO_COLOR", no_color);
+        if capture_stdout {
+            cmd.stdout(std::process::Stdio::piped());
+        } else {
+            cmd.stdout(slave.try_clone().unwrap());
         }
         // SAFETY: setsid is async-signal-safe. Detach from the invoking
         // terminal and pass only the new slave as standard I/O. Keeping the
@@ -1554,6 +1562,90 @@ fn directory_copy_previews_are_private_in_both_layouts_and_require_a_full_frame(
 }
 
 #[test]
+fn timeline_previews_keep_chat_privacy_and_filter_on_both_terminals() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "2"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        term.send(b"/timeline followup\r");
+        term.wait("Timeline");
+        term.wait("Tab Preview");
+        term.wait("\x1b[?25l");
+        term.send(b"\t");
+        term.wait("Prompt");
+        term.wait("Ctrl+Y Copy");
+        term.wait("Esc Back");
+        term.wait("\x1b[?25l");
+        let start = term.mark;
+        term.resize(6, 38);
+        term.wait("Enlarge for preview");
+        term.wait("\x1b[?25l");
+        let narrow = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        assert!(
+            !narrow.contains("private_followup") && !narrow.contains("Ctrl+Y"),
+            "{narrow}"
+        );
+        let start = term.mark;
+        term.resize(19, 101);
+        term.wait("Timeline · Prompt");
+        term.wait("private_followup");
+        term.wait("Other apps can read the clipboard");
+        term.wait("Ctrl+Y Copy");
+        term.wait("Esc Back");
+        term.wait("\x1b[?25l");
+        let review = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        for hidden in [
+            "RECENT_REPLY",
+            "private_question",
+            "older_reply",
+            "private_title",
+        ] {
+            assert!(!review.contains(hidden), "{review}");
+        }
+        // A mock transport exercises the copy shortcut in host tests.
+        // A PTY must never write through the actual system clipboard.
+        term.send(b"\x1b");
+        term.wait("1 results");
+        term.wait("Tab Preview");
+        term.wait("followup");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25h");
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        term.shutdown();
+        let all = String::from_utf8_lossy(&term.bytes);
+        assert!(!all.contains("\x1b]52;") && !all.contains("Copied to clipboard"));
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "private_question",
+            "private_followup",
+            "/timeline",
+            "Timeline",
+            "Tab Preview",
+            "Ctrl+Y Copy",
+        ] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -2846,6 +2938,318 @@ TRUONGCODE_TEST_PROMPT="test-peer-pta"
     ] {
         assert!(!public.contains(private));
     }
+}
+
+fn launch_export(root: &Path, project: &Path, args: &[&str]) -> Pty {
+    Pty::attach(export_command(root, project, args), true)
+}
+
+fn export_command(root: &Path, project: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_opencode-rs"));
+    cmd.current_dir(project)
+        .env_clear()
+        .env("HOME", root)
+        .env("TMPDIR", root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("TERM", "xterm-256color")
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("PICKER_TEST_API_KEY", KEY)
+        .args(args);
+    cmd
+}
+
+fn wait_for_export_exit(term: &mut Pty, expected: i32) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        term.pump();
+        if let Some(code) = term.child.try_wait().unwrap() {
+            assert_eq!(
+                code.code(),
+                Some(expected),
+                "{:?}",
+                String::from_utf8_lossy(&term.bytes)
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "export selection did not terminate"
+        );
+    }
+    while term.pump() {}
+    assert_eq!(flags(&term.slave), term.initial);
+}
+
+fn finish_export(term: &mut Pty, expected: i32) -> Vec<u8> {
+    wait_for_export_exit(term, expected);
+    let mut out = Vec::new();
+    term.child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut out)
+        .unwrap();
+    out
+}
+
+fn export_workspace(root: &Path) -> ConfigPaths {
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    ConfigPaths::from_roots(
+        root.join("config"),
+        root.join("data"),
+        canonicalize_workspace(&project).unwrap(),
+    )
+}
+
+#[test]
+fn terminal_export_picker_filters_private_rows_and_keeps_json_on_its_own_pipe() {
+    for sanitize in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let output = root.path().join("summary.json");
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let workspace = normalize_path(&paths.workspace_root);
+        let seed = |title: &str| {
+            db.create_session(&NewSession::new(&workspace, "test").with_title(title))
+                .unwrap()
+        };
+        let target = seed("ÉLAN FIRST_CHOICE");
+        db.append_message(&Message::text(
+            target.id,
+            Role::User,
+            "selected_body",
+            target.created_at,
+        ))
+        .unwrap();
+        let target = db.get_session(target.id).unwrap().unwrap();
+        seed("ÉLAN SECOND_CHOICE");
+        seed(&format!("Protected {KEY}"));
+        seed("Evade\u{1b}]0;BAD_TERMINAL_TITLE\u{7}");
+        let archived = seed("HIDDEN_ARCHIVED");
+        db.set_session_archived(archived.id, true).unwrap();
+        db.create_session(
+            &NewSession::new(&workspace, "test")
+                .with_title("HIDDEN_WORKER")
+                .with_parent_id(target.id),
+        )
+        .unwrap();
+        db.create_session(&NewSession::new("foreign", "test").with_title("HIDDEN_OTHER"))
+            .unwrap();
+        let args = if sanitize {
+            vec![
+                "session",
+                "export",
+                "--pick",
+                "--json",
+                "--sanitize",
+                "-o",
+                output.to_str().unwrap(),
+            ]
+        } else {
+            vec!["export", "--pick"]
+        };
+        let mut term = launch_export(root.path(), &paths.workspace_root, &args);
+        term.wait("Export session");
+        term.wait(if sanitize {
+            "Summary without text"
+        } else {
+            "Full JSON"
+        });
+        term.wait("(private title)");
+        term.wait("FIRST_CHOICE");
+        term.wait("Enter Export");
+        term.wait("\x1b[?25h");
+        term.send("\x1b[200~élan\x1b[201~".as_bytes());
+        term.wait("élan");
+        term.wait("\x1b[?25h");
+        term.send(b"\x1b[B");
+        term.wait("\x1b[?25h");
+        term.resize(7, 43);
+        term.wait("Enlarge");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25l");
+        assert!(!output.exists());
+        term.resize(18, 94);
+        term.wait("Export session");
+        term.wait("2/2");
+        term.wait(&target.id.to_string());
+        term.wait("Enter Export");
+        term.wait("\x1b[?25h");
+        assert!(!output.exists());
+        term.send(b"\r");
+        let stdout = finish_export(&mut term, 0);
+        let primary = Pty::primary(&term.bytes);
+        assert!(primary.trim().is_empty(), "{primary:?}");
+        let shown = String::from_utf8_lossy(&term.bytes);
+        for marker in [
+            KEY,
+            "BAD_TERMINAL_TITLE",
+            "HIDDEN_ARCHIVED",
+            "HIDDEN_WORKER",
+            "HIDDEN_OTHER",
+            "selected_body",
+        ] {
+            assert!(!shown.contains(marker), "exposed {marker}");
+        }
+        if sanitize {
+            let result: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(result["messages"], 1);
+            assert_eq!(result["sanitized"], true);
+            let data = fs::read_to_string(output).unwrap();
+            let (expected, count) =
+                opencode_tui::cli::transfer::export_sanitized_session_json(&db, &target).unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(data, expected);
+            assert!(!data.contains("selected_body"));
+        } else {
+            assert_eq!(
+                String::from_utf8(stdout).unwrap(),
+                opencode_tui::cli::transfer::export_session_json(&db, &target).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn terminal_export_picker_never_substitutes_a_chat_after_cancellation_or_change() {
+    for case in [
+        "escape",
+        "ctrl-c",
+        "archived",
+        "renamed",
+        "credential",
+        "missing",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let output = root.path().join("never-written.json");
+        let args = [
+            "session",
+            "export",
+            "--pick",
+            "-o",
+            output.to_str().unwrap(),
+            "--json",
+        ];
+        if case == "missing" {
+            let mut term = launch_export(root.path(), &paths.workspace_root, &args);
+            assert!(finish_export(&mut term, 1).is_empty());
+            assert!(!database_path(&paths).exists() && !output.exists());
+            continue;
+        }
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let workspace = normalize_path(&paths.workspace_root);
+        db.create_session(&NewSession::new(&workspace, "test").with_title("OTHER_ROW"))
+            .unwrap();
+        let target = db
+            .create_session(&NewSession::new(&workspace, "test").with_title("ORIGINAL_CHOICE"))
+            .unwrap();
+        let mut term = launch_export(root.path(), &paths.workspace_root, &args);
+        term.wait("ORIGINAL_CHOICE");
+        term.wait(&target.id.to_string());
+        term.wait("Esc Cancel");
+        term.wait("\x1b[?25h");
+        let changed = match case {
+            "escape" => {
+                term.send(b"\x1b");
+                false
+            }
+            "ctrl-c" => {
+                term.send(b"\x03");
+                false
+            }
+            "archived" => {
+                db.set_session_archived(target.id, true).unwrap();
+                true
+            }
+            "credential" => {
+                use opencode_integrations::env_secrets::{EnvSecretScope, EnvSecretStore};
+                EnvSecretStore::from_paths(&paths)
+                    .set(
+                        &paths.workspace_root,
+                        "EXTRA_API_KEY",
+                        "ORIGINAL_CHOICE",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+                true
+            }
+            _ => {
+                db.update_session_title(target.id, "RENAMED").unwrap();
+                true
+            }
+        };
+        if changed {
+            term.send(b"\r");
+        }
+        assert!(finish_export(&mut term, if changed { 1 } else { 130 }).is_empty());
+        assert!(!output.exists());
+        let public = Pty::primary(&term.bytes);
+        assert_eq!(
+            public.contains("workspace changed"),
+            changed,
+            "{case}: {public:?}"
+        );
+        for marker in [
+            "OTHER_ROW",
+            "ORIGINAL_CHOICE",
+            "RENAMED",
+            KEY,
+            "Export session",
+        ] {
+            assert!(!public.contains(marker), "exposed {marker}");
+        }
+    }
+}
+
+#[test]
+fn terminal_export_picker_keeps_a_protected_title_out_of_the_terminal_and_file_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    let output = root.path().join("private.json");
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let row = db
+        .create_session(
+            &NewSession::new(normalize_path(&paths.workspace_root), "test")
+                .with_title(format!("Working on {KEY}")),
+        )
+        .unwrap();
+    // A full export to an interactive stdout would print a known value.
+    let mut term = Pty::attach(
+        export_command(root.path(), &paths.workspace_root, &["export", "--pick"]),
+        false,
+    );
+    term.wait("(private title)");
+    term.wait("Esc Cancel");
+    term.wait("\x1b[?25h");
+    term.send(b"\r");
+    wait_for_export_exit(&mut term, 1);
+    assert!(!String::from_utf8_lossy(&term.bytes).contains(KEY));
+    assert!(Pty::primary(&term.bytes).contains("Private title"));
+    // With an explicit file destination, preserve the original archive
+    // bytes but keep the JSON receipt safe on the terminal.
+    let mut term = launch_export(
+        root.path(),
+        &paths.workspace_root,
+        &["export", "--pick", "--json", "-o", output.to_str().unwrap()],
+    );
+    term.wait("(private title)");
+    term.wait("Esc Cancel");
+    term.wait("\x1b[?25h");
+    term.send(b"\r");
+    let receipt = finish_export(&mut term, 0);
+    assert!(!String::from_utf8_lossy(&term.bytes).contains(KEY));
+    assert!(!String::from_utf8_lossy(&receipt).contains(KEY));
+    let receipt: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+    assert_eq!(receipt["title"], "(private title)");
+    assert_eq!(
+        fs::read_to_string(output).unwrap(),
+        opencode_tui::cli::transfer::export_session_json(&db, &row).unwrap()
+    );
 }
 
 #[test]

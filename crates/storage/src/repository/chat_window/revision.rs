@@ -2,7 +2,7 @@
 //! (including attachments and messages before the visible slice) without
 //! reading payloads or duplicating them into the window process.
 //!
-//! Only a client preparing an idle primary for input creates a row. The
+//! A client reviewing an idle primary can request a row. The
 //! first change removes it. Other sessions never acquire a revision here.
 
 use super::{SqliteRepository, StorageError};
@@ -88,6 +88,36 @@ pub(super) fn review(db: &Connection, id: Uuid) -> Result<Option<Uuid>, StorageE
 }
 
 impl SqliteRepository {
+    /// Start a review of an already displayed transcript without loading its
+    /// history or its attachments. Only a matching active primary can qualify.
+    pub fn review_chat_revision(
+        &self,
+        session_id: Uuid,
+        workspace: &str,
+        created_at: i64,
+    ) -> Result<Option<Uuid>, StorageError> {
+        let mut db = self.lock()?;
+        if workspace.trim().is_empty() || db.is_readonly(rusqlite::MAIN_DB)? {
+            return Ok(None);
+        }
+        let tx = db.transaction()?;
+        let active = crate::archive::unarchived_filter(&tx)?;
+        let owned = tx.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=?1 AND s.parent_id IS NULL
+               AND s.workspace_path=?2 AND s.created_at=?3 {active})"
+            ),
+            rusqlite::params![session_id.to_string(), workspace, created_at],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !owned {
+            return Ok(None);
+        }
+        let revision = review(&tx, session_id)?;
+        tx.commit()?;
+        Ok(revision)
+    }
+
     /// Check the same idle snapshot again without loading any history.
     pub fn chat_window_review_matches(
         &self,
@@ -107,6 +137,47 @@ mod tests {
     use super::*;
     use crate::repository::NewSession;
     use opencode_core::{Message, Role};
+
+    #[test]
+    fn displayed_review_requires_a_current_unarchived_primary_without_loading_history() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let row = db
+            .create_session(&NewSession::new("/here", "model"))
+            .unwrap();
+        let child = db
+            .create_session(&NewSession::new("/here", "model").with_parent_id(row.id))
+            .unwrap();
+        assert!(db
+            .review_chat_revision(row.id, "/away", row.created_at)
+            .unwrap()
+            .is_none());
+        assert!(db
+            .review_chat_revision(row.id, "/here", row.created_at + 1)
+            .unwrap()
+            .is_none());
+        assert!(db
+            .review_chat_revision(child.id, "/here", child.created_at)
+            .unwrap()
+            .is_none());
+        let review = || {
+            db.review_chat_revision(row.id, "/here", row.created_at)
+                .unwrap()
+        };
+        let initial = review().unwrap();
+        assert_eq!(review(), Some(initial));
+        db.set_session_archived(row.id, true).unwrap();
+        assert!(review().is_none());
+        db.set_session_archived(row.id, false).unwrap();
+        assert!(!db.chat_window_review_matches(row.id, initial).unwrap());
+        let next = review().unwrap();
+        assert_ne!(next, initial);
+        let message = Message::text(row.id, Role::User, "loaded once", row.created_at);
+        db.append_message(&message).unwrap();
+        assert!(!db.chat_window_review_matches(row.id, next).unwrap());
+        let latest = review().unwrap();
+        db.save_message(&message).unwrap();
+        assert!(!db.chat_window_review_matches(row.id, latest).unwrap());
+    }
 
     #[test]
     fn review_changes_on_committed_rewrites_even_when_ids_and_timestamps_repeat() {

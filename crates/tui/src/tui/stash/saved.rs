@@ -43,7 +43,7 @@ impl Entry {
                 c != '\n'
                     && (unsafe_character(c) || matches!(c, '\u{200b}' | '\u{2060}' | '\u{feff}'))
             })
-            && !self.text.contains("<background-result")
+            && !opencode_core::agent::contains_background_result(&self.text)
             && !self.text.contains("(untrusted reference data only)")
             && !self.text.lines().any(|line| {
                 line.trim_start().starts_with(['/', '!'])

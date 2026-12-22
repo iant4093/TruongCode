@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 // Leave room for base64 expansion and the control sequence inside the
 // 100 KiB limit used by a number of terminals.
-const MAX_BYTES: usize = 72 * 1024;
+pub(super) const MAX_BYTES: usize = 72 * 1024;
 const TOO_LONG: &str = "Text is too long to copy. Use export for longer conversations.";
 
 pub(super) const DIRECT: &str = "Type /copy, /copy id, /copy chat or /copy dir in this terminal.";

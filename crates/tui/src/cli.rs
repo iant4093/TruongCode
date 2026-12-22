@@ -14,13 +14,13 @@
 //! opencode-rs session archive <uuid> [--json]
 //! opencode-rs session unarchive <uuid> [--json]
 //! opencode-rs session delete <uuid> --yes [--json]
-//! opencode-rs session export [session] [-o <file>] [--json]
+//! opencode-rs session export [session | --pick] [-o <file>] [--json]
 //! opencode-rs session import <file> [--json]
 //! opencode-rs worktree list [--json]
 //! opencode-rs stats [--days <n> | --year <yyyy> | --all] [--all-projects] [--full] [--json]
 //! opencode-rs undo [--session <uuid>] [--json]
 //! opencode-rs redo [--session <uuid>] [--json]
-//! opencode-rs export [session] [-o <file>] [--json]
+//! opencode-rs export [session | --pick] [-o <file>] [--json]
 //! opencode-rs import <file> [--json]
 //! opencode-rs review [session] [--source session|uncommitted|branch] [--base <ref>] [--json]
 //! opencode-rs mcp list [--json]
@@ -119,6 +119,7 @@ mod context;
 pub mod debug;
 mod display;
 pub mod distribution;
+mod export_pick;
 mod interactive;
 mod references;
 pub use interactive::{InteractiveArgs, MiniArgs};
@@ -404,7 +405,7 @@ pub struct UndoArgs {
     pub json: bool,
 }
 
-/// `opencode-rs export [session] [-o <file>] [--json]`.
+/// `opencode-rs export [session | --pick] [-o <file>] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ExportArgs {
     /// Session UUID to export (default: the most recently updated session in
@@ -414,6 +415,10 @@ pub struct ExportArgs {
     /// Explicit alternative to a positional session UUID.
     #[arg(long = "session", short = 's', value_name = "UUID")]
     pub session_flag: Option<Uuid>,
+    /// Choose from up to 50 recent active chats in this workspace.
+    /// Uses interactive stdin and stderr. Stdout remains available for JSON.
+    #[arg(long, conflicts_with_all = ["session", "session_flag"])]
+    pub pick: bool,
     /// Export a structural summary without transcript text, files or identifying metadata.
     /// This summary cannot be imported as a conversation.
     #[arg(long)]
@@ -435,10 +440,14 @@ pub struct ImportArgs {
     /// Existing workspace to import into. The input file remains relative to the invoking directory.
     #[arg(long, value_parser = interactive::directory, value_name = "PATH")]
     pub directory: Option<PathBuf>,
-    /// Import only visible user and assistant text from a local OpenCode session export.
-    /// Files, tools, reasoning, model choice and permissions are excluded.
+    /// Import visible conversation text from a local OpenCode export.
+    /// Excludes files by default. Tools, reasoning and settings are always omitted.
     #[arg(long)]
     pub from_opencode: bool,
+    /// Include embedded user images and PDFs. Links are never opened.
+    /// Continuing this chat may send these files to the selected model.
+    #[arg(long, requires = "from_opencode")]
+    pub include_media: bool,
     /// Emit the imported session metadata as one JSON object.
     #[arg(long)]
     pub json: bool,
@@ -2116,11 +2125,12 @@ struct ExportJson<'a> {
     bytes: usize,
 }
 
-async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
-    let workspace_root = runtime::current_workspace_root()?;
-    let workspace_key = opencode_core::normalize_path(&workspace_root);
-    let paths = runtime::config_paths(&workspace_root)?;
-    let repository = SqliteRepository::open(runtime::database_path(&paths))?;
+fn explicit_or_latest_export(
+    args: &ExportArgs,
+    paths: &ConfigPaths,
+    workspace_key: &str,
+) -> Result<(SqliteRepository, SessionRecord), CliError> {
+    let repository = SqliteRepository::open(runtime::database_path(paths))?;
     let session = match args.session.or(args.session_flag) {
         Some(id) => repository
             .get_session(id)?
@@ -2141,12 +2151,35 @@ async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
             })?
         }
     };
+    Ok((repository, session))
+}
+
+async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
+    let workspace_root = runtime::current_workspace_root()?;
+    let workspace_key = opencode_core::normalize_path(&workspace_root);
+    let paths = runtime::config_paths(&workspace_root)?;
+    let (repository, session) = if args.pick {
+        let Some(chosen) = export_pick::choose(&paths, &workspace_key, &args)? else {
+            return Ok(130);
+        };
+        chosen
+    } else {
+        explicit_or_latest_export(&args, &paths, &workspace_key)?
+    };
     let (payload, sanitized_count) = if args.sanitize {
         let (summary, count) = transfer::export_sanitized_session_json(&repository, &session)?;
         (summary, Some(count))
     } else {
         (transfer::export_session_json(&repository, &session)?, None)
     };
+    // A picker keeps one SQLite read snapshot through the final read.
+    // Release it before writing, in case a downstream process is slow.
+    let file_count = if args.output.is_some() && sanitized_count.is_none() {
+        repository.load_messages(session.id)?.len()
+    } else {
+        0
+    };
+    drop(repository);
     match &args.output {
         None => {
             // stdout exports are always the T20 JSON payload, with or without --json.
@@ -2166,11 +2199,17 @@ async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
                 }
                 return Ok(EXIT_SUCCESS);
             }
-            let message_count = repository.load_messages(session.id)?.len();
-            if args.json {
+            let message_count = file_count;
+            if args.pick && !args.json {
+                println!("Exported the selected session ({message_count} messages).");
+            } else if args.json {
                 let summary = ExportJson {
                     session_id: session.id,
-                    title: &session.title,
+                    title: if args.pick {
+                        export_pick::label(&paths, &session.title)
+                    } else {
+                        &session.title
+                    },
                     path: path.display().to_string(),
                     messages: message_count,
                     bytes: payload.len(),
@@ -2220,10 +2259,15 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
     // Validate the file before opening SQLite or loading any other state, so a
     // bad import is a pure read error and never leaves a database row behind.
     let json = transfer::read_import_file(&args.file)?;
-    let parsed = if args.from_opencode {
-        transfer::parse_opencode_text(&json)?
+    let (parsed, source) = if args.include_media {
+        (
+            transfer::parse_opencode_media(&json)?,
+            Some("opencode_media"),
+        )
+    } else if args.from_opencode {
+        (transfer::parse_opencode_text(&json)?, Some("opencode_text"))
     } else {
-        transfer::parse_session_import(&json)?
+        (transfer::parse_session_import(&json)?, None)
     };
     let paths = runtime::config_paths(&workspace_root)?;
     let loaded = ConfigLoader::new(paths).load()?;
@@ -2231,7 +2275,7 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
     let result = transfer::import_into_workspace(&repository, &workspace_key, &loaded, parsed)?;
     if args.json {
         let payload = ImportJson {
-            source: args.from_opencode.then_some("opencode_text"),
+            source,
             session_id: result.session.id,
             title: &result.session.title,
             mode: result.session.mode.as_str(),
@@ -2242,7 +2286,9 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
         };
         println!("{}", serde_json::to_string(&payload)?);
     } else {
-        if args.from_opencode {
+        if args.include_media {
+            println!("Imported visible OpenCode text and any embedded user images and PDFs. Links, tools, reasoning and settings were omitted.");
+        } else if args.from_opencode {
             println!("Imported visible OpenCode conversation text only. Files, tools, reasoning and settings were omitted.");
         }
         println!("Imported session {}", result.session.id);

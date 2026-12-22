@@ -2,7 +2,7 @@
 //! No provider, shell, workspace runtime or credential store is opened by
 //! the wizard. Its terminal is entirely on stderr, even for JSON commands.
 mod form;
-mod screen;
+pub(super) mod screen;
 
 use super::{Cli, BIN_NAME};
 use clap::{Command, CommandFactory, Parser};

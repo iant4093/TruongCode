@@ -6471,6 +6471,114 @@ mod background_explore {
     }
 
     #[tokio::test]
+    async fn notified_findings_reach_an_active_parent_before_its_next_tool_step() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("hold", "gate", json!({})),
+            answer("worker signal"),
+        ]));
+        let h=harness(Options::new(vec![
+            call("launch","subagent",json!({"thread":"scan","background":true,"notify_parent":true,"prompt":"inspect"})),
+            call("unrelated","gate",json!({"park":true})),
+            call("more","subagent",json!({"action":"list","include_session_ids":true})),
+            answer("parent answer"),
+        ]).with_tools(vec![gate.clone()]).with_subagent(SubagentConfig::new(child,cheap_model())));
+        let tool = h
+            .runner
+            .config()
+            .tools
+            .iter()
+            .find(|t| t.name() == SUBAGENT_TOOL_NAME)
+            .unwrap();
+        assert_eq!(
+            tool.definition().parameters["properties"]["notify_parent"]["type"],
+            "boolean"
+        );
+        let ctx = direct_context(
+            h.session_id,
+            h.workspace.clone(),
+            AgentMode::Build,
+            h.cancel.clone(),
+            Arc::new(Permissions::default()),
+        );
+        let controls = async {
+            gate.started.notified().await;
+            gate.parked.notified().await;
+            // The active parent has dispatched another tool while the
+            // child remains blocked. Finish it before committing that step.
+            assert_eq!(h.requests().len(), 2);
+            gate.release.notify_one();
+            loop {
+                let list = tool
+                    .execute(json!({"action":"list","include_session_ids":true}), &ctx)
+                    .await
+                    .unwrap();
+                if list.content.contains("ready to collect") {
+                    let id = list
+                        .content
+                        .split("sessionID=")
+                        .nth(1)
+                        .unwrap()
+                        .trim()
+                        .to_owned();
+                    gate.resume.notify_one();
+                    break id;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let (outcome, id) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(h.runner.run_turn("coordinate"), controls)
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.unwrap().reason, TurnStopReason::Completed);
+        let requests = h.requests();
+        assert_eq!(requests.len(), 4);
+        let note = requests[2].messages.last().unwrap();
+        assert_eq!(note.role, Role::User);
+        assert!(text_of(note).contains("worker signal") && text_of(note).contains(&id));
+        let saved = h.messages(h.session_id);
+        assert_eq!(
+            saved
+                .iter()
+                .filter(|msg| text_of(msg).contains("worker signal"))
+                .count(),
+            1
+        );
+        let results = collect_tool_results(&saved);
+        assert!(results[0].output.contains("automatically"));
+        assert!(results[2].output.contains("resumable") && results[2].output.contains(&id));
+    }
+
+    #[tokio::test]
+    async fn notifications_require_a_background_launch_and_never_create_a_worker_on_bad_input() {
+        let child = Arc::new(ScriptedProvider::new(vec![]));
+        let mut h = harness(
+            Options::new(vec![
+                call(
+                    "no",
+                    "subagent",
+                    json!({"prompt":"inspect","notify_parent":true}),
+                ),
+                call(
+                    "wrong",
+                    "subagent",
+                    json!({"action":"list","notify_parent":true}),
+                ),
+                answer("parent answer"),
+            ])
+            .with_subagent(SubagentConfig::new(child.clone(), cheap_model())),
+        );
+        let results = finish(&mut h).await;
+        assert_eq!(results.len(), 2);
+        assert!(results
+            .iter()
+            .all(|r| r.is_error && r.output.contains("notify_parent")));
+        assert!(child.requests().is_empty() && h.store.created_sessions().is_empty());
+    }
+
+    #[tokio::test]
     async fn unclaimed_summary_reaches_the_parent_once_before_final_answer() {
         let child = Arc::new(ScriptedProvider::new(vec![answer("worker finding")]));
         let mut h = harness(

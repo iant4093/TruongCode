@@ -1,0 +1,103 @@
+//! Review the exact loaded prompt, not its clipped Timeline snippet.
+//! A page counts only when all its rows and the action footer fit.
+use super::{markdown, modal_block, workspace_paths, Theme, WrapMode};
+use crate::tui::find::timeline::{Page, Review};
+use ratatui::{
+    style::Style,
+    text::{Line, Span},
+    widgets::{Block, Clear, Paragraph, Wrap},
+    Frame,
+};
+use std::borrow::Cow;
+
+pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
+    let area = frame.area();
+    let theme = Theme::default();
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::new().style(theme.base()), area);
+    let small = |frame: &mut Frame| {
+        frame.render_widget(
+            Paragraph::new("Enlarge for preview · Esc Back")
+                .wrap(Wrap { trim: true })
+                .style(theme.muted_style()),
+            area,
+        );
+        None
+    };
+    if area.width < 44 || area.height < 8 {
+        return small(frame);
+    }
+    let width = usize::from(area.width - 2);
+    let size = usize::from(area.height - 6);
+    let mut rows = Vec::new();
+    let mut lines = review.source.text.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        let text = if line.contains('\t') {
+            Cow::Owned(line.replace('\t', "⇥"))
+        } else {
+            Cow::Borrowed(line)
+        };
+        for range in markdown::wrap_ranges(&text, width - 1, WrapMode::Hard) {
+            let end = range.end == text.len();
+            let mut shown = workspace_paths::path_line(&text[range]);
+            if end && lines.peek().is_some() {
+                shown.spans.push(Span::styled("↵", theme.muted_style()));
+            }
+            if shown.width() > width {
+                return small(frame);
+            }
+            rows.push(shown);
+        }
+    }
+    let mut page = if review.page.width == width
+        && review.page.size == size
+        && review.page.total == rows.len()
+    {
+        review.page.clone()
+    } else {
+        Page {
+            width,
+            size,
+            total: rows.len(),
+            ..Default::default()
+        }
+    };
+    page.top = page.top.min(page.total.saturating_sub(size));
+    let end = (page.top + size).min(page.total);
+    if page.top <= page.seen {
+        page.seen = page.seen.max(end);
+    }
+    let title = format!("Timeline · Prompt {}", review.source.index + 1);
+    let block = modal_block(title, theme.accent, &theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut body = Vec::with_capacity(size + 4);
+    body.push(Line::styled(
+        format!("Rows {}–{} of {}", page.top + 1, end, page.total),
+        theme.muted_style(),
+    ));
+    body.extend(rows.into_iter().skip(page.top).take(size));
+    body.resize(size + 1, Line::default());
+    body.push(Line::styled(
+        if review.paste_blocked {
+            "Paste ignored"
+        } else {
+            "⇥ Tab · ↵ Line break"
+        },
+        theme.muted_style(),
+    ));
+    body.push(Line::styled(
+        "Other apps can read the clipboard",
+        Style::new().fg(theme.warning),
+    ));
+    let hint = if page.complete() {
+        "PgUp/PgDn · Ctrl+Y Copy · Esc Back"
+    } else if end == page.total && page.seen < end {
+        "Home to review skipped pages · Esc Back"
+    } else {
+        "PgDn to review more · Esc Back"
+    };
+    body.push(Line::styled(hint, Style::new().fg(theme.accent_soft)));
+    frame.render_widget(Paragraph::new(body), inner);
+    Some(page)
+}

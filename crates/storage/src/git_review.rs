@@ -41,7 +41,7 @@
 //! output-capped as well; a cut list sets `totals.truncated`.
 
 mod files;
-pub use files::{listed_git_status, ListedGitStatus};
+pub use files::{listed_git_status, listed_worktree_status, ListedGitStatus};
 mod guarded;
 pub use guarded::{
     git_base_commands_allowed, review_git_bases_guarded, review_git_changes_guarded, GitReviewBase,
@@ -136,6 +136,16 @@ struct GitOutput {
     truncated: bool,
 }
 
+#[derive(Debug, Clone)]
+enum Metadata {
+    Discover,
+    Direct,
+    Managed {
+        checkout: GitWorktreePath,
+        common: GitWorktreePath,
+    },
+}
+
 /// Run Git at the checkout root, keeping any short Windows alias alive.
 #[derive(Debug, Clone)]
 struct GitRunner {
@@ -144,17 +154,22 @@ struct GitRunner {
     prefix: String,
     deadline: Instant,
     /// The opt-in Files listing cannot discover a repository above its root.
-    direct_root: bool,
+    metadata: Metadata,
 }
 
 impl GitRunner {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = git_process(Some(self.checkout.as_path()));
         isolation::harden(&mut command);
-        if self.direct_root {
+        let explicit = match &self.metadata {
+            Metadata::Discover => None,
+            Metadata::Direct => Some((Path::new(".git"), Path::new(".git"))),
+            Metadata::Managed { checkout, common } => Some((checkout.as_path(), common.as_path())),
+        };
+        if let Some((checkout, common)) = explicit {
             command
-                .env("GIT_DIR", ".git")
-                .env("GIT_COMMON_DIR", ".git")
+                .env("GIT_DIR", checkout)
+                .env("GIT_COMMON_DIR", common)
                 .env("GIT_WORK_TREE", ".")
                 .arg("--no-optional-locks");
         }
@@ -379,7 +394,7 @@ fn detect_repo(
         checkout: GitWorktreePath::new(anchor)?,
         prefix: String::new(),
         deadline,
-        direct_root: false,
+        metadata: Metadata::Discover,
     };
     let top = runner.run_output(&["rev-parse", "--show-toplevel"], 64 * 1024)?;
     if !top.success || top.truncated {
@@ -1578,6 +1593,130 @@ mod tests {
             )
             .expect("review succeeds")
         }
+    }
+
+    fn managed_status_fixture() -> (RepoFixture, PathBuf, PathBuf) {
+        let fixture = RepoFixture::new();
+        fixture.write("visible", "original\n");
+        fixture.write("private", "original\n");
+        fixture.commit("base");
+        let canonical = fixture.workspace.canonicalize().expect("canonical project");
+        let primary = GitWorktreePath::new(&canonical).expect("project");
+        let main = primary.as_path().to_path_buf();
+        let root = main
+            .parent()
+            .expect("home")
+            .join("worktrees")
+            .join(crate::snapshots::workspace_hash(&main))
+            .join("fix-1");
+        std::fs::create_dir_all(root.parent().expect("managed parent")).expect("directory");
+        fixture.git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "truongcode/fix-1",
+            &root.to_string_lossy(),
+            "main",
+        ]);
+        write_bytes(&root, "visible", b"modified\n");
+        (fixture, root, main)
+    }
+
+    #[test]
+    fn listed_status_managed_uses_only_the_requested_worktree_index() {
+        let (fixture, root, main) = managed_status_fixture();
+        fixture.write("private", "modified in main\n");
+        write_bytes(&root, "added", b"new\n");
+        git_in(&root, &["add", "--", "added"]);
+        write_bytes(&root, "another", b"unlisted\n");
+        let before = dir_digest(&fixture.root);
+        let status = listed_worktree_status(
+            &root,
+            &main,
+            &["added", "visible", "private"],
+            |_| true,
+            |_| true,
+        )
+        .expect("verified status");
+        assert_eq!(status.changes, [(0, "A ".to_owned()), (1, " M".to_owned())]);
+        assert!(!status.partial);
+        assert_eq!(before, dir_digest(&fixture.root));
+        assert!(listed_git_status(&root, &["visible"], |_| true, |_| true).is_err());
+        assert!(
+            listed_worktree_status(&root, &fixture.root, &["visible"], |_| true, |_| true).is_err()
+        );
+        for path in [
+            ".git/worktrees",
+            ".git/worktrees/fix-1/index",
+            ".git/worktrees/fix-1/gitdir",
+            ".git/worktrees/fix-1/HEAD",
+            ".git/refs/heads/truongcode/fix-1",
+            ".git/config",
+            ".git",
+        ] {
+            assert!(
+                listed_worktree_status(&root, &main, &["visible"], |p| p != path, |_| true)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn listed_status_managed_never_follows_replaced_or_forged_links() {
+        let (_fixture, root, main) = managed_status_fixture();
+        let admin = main.join(".git/worktrees/fix-1");
+        let check = || listed_worktree_status(&root, &main, &["visible"], |_| true, |_| true);
+        assert!(check().is_ok());
+        for (file, replacement) in [
+            (admin.join("HEAD"), "ref: refs/heads/main\n"),
+            (admin.join("commondir"), "../other\n"),
+            (admin.join("gitdir"), "../sibling/.git\n"),
+            (root.join(".git"), "gitdir: ../sibling/admin\n"),
+        ] {
+            let old = std::fs::read(&file).expect("metadata");
+            std::fs::write(&file, replacement).expect("bad metadata");
+            assert!(check().is_err(), "mismatch accepted");
+            std::fs::write(&file, old).expect("restore");
+        }
+        let redirected = listed_worktree_status(
+            &root,
+            &main,
+            &["visible"],
+            |_| true,
+            |command| {
+                if command.contains(" -- visible") {
+                    std::fs::write(admin.join("gitdir"), "changed\n").expect("changed on dispatch");
+                }
+                true
+            },
+        );
+        assert!(redirected.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listed_status_managed_refuses_metadata_symlinks_with_matching_contents() {
+        let (fixture, root, main) = managed_status_fixture();
+        let admin = main.join(".git/worktrees/fix-1");
+        let check = || listed_worktree_status(&root, &main, &["visible"], |_| true, |_| true);
+        let saved = fixture.root.join("original");
+        for file in [
+            root.join(".git"),
+            admin.join("gitdir"),
+            admin.join("index"),
+            admin.join("commondir"),
+            admin.join("HEAD"),
+            main.join(".git/config"),
+            admin,
+        ] {
+            std::fs::rename(&file, &saved).expect("move metadata");
+            std::os::unix::fs::symlink(&saved, &file).expect("link");
+            assert!(check().is_err(), "link to original metadata must fail");
+            std::fs::remove_file(&file).expect("unlink");
+            std::fs::rename(&saved, &file).expect("restore untouched metadata");
+        }
+        assert!(check().is_ok());
     }
 
     #[test]

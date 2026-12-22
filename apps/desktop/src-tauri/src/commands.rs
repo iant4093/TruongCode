@@ -1142,11 +1142,55 @@ pub async fn import_session_file(
     state: State<'_, Arc<AppRuntime>>,
     path: String,
     from_opencode: Option<bool>,
+    owner: Option<crate::session_import::Target>,
 ) -> Result<WorkspaceSnapshot, String> {
-    if from_opencode == Some(true) {
-        return state.inner().import_opencode_text_file(&path).await;
-    }
-    state.inner().import_session_file(&path).await
+    state
+        .inner()
+        .import_selected_session(path, from_opencode.unwrap_or(false), owner)
+        .await
+}
+
+/// Only the native picker can supply a file for a media review. IPC gets
+/// counts and a one-shot ticket, never the export or its path.
+#[tauri::command]
+pub(crate) async fn review_opencode_import<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    owner: crate::session_import::Target,
+) -> Result<Option<crate::app::session_imports::Preview>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let main = app
+        .get_webview_window("main")
+        .ok_or("The main window is unavailable.")?;
+    state
+        .inner()
+        .review_opencode_import_with(owner, |reply| {
+            app.dialog()
+                .file()
+                .set_parent(&main)
+                .set_title("Review OpenCode conversation with images and PDFs")
+                .add_filter("OpenCode session", &["json"])
+                .pick_file(reply);
+        })
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn confirm_opencode_import(
+    state: State<'_, Arc<AppRuntime>>,
+    owner: crate::session_import::Target,
+    ticket: uuid::Uuid,
+) -> Result<WorkspaceSnapshot, String> {
+    state.inner().confirm_opencode_import(owner, ticket).await
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_opencode_import(
+    state: State<'_, Arc<AppRuntime>>,
+    ticket: uuid::Uuid,
+) -> Result<(), String> {
+    state.inner().cancel_opencode_import(ticket).await;
+    Ok(())
 }
 
 /// Home overview: used projects plus recent top-level sessions across workspaces.

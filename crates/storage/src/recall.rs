@@ -121,7 +121,7 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecallEntry> {
     let anchor = row_id(row)?;
     let role: String = row.get(1)?;
     let mut text: String = row.get(2)?;
-    if role == "user" && text.starts_with("<background-result ") {
+    if role == "user" && opencode_core::agent::starts_with_background_result(&text) {
         text = "[background tool result omitted]".to_owned();
     }
     Ok(RecallEntry { anchor, role, text })

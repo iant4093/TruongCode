@@ -263,6 +263,7 @@ async fn history_scoped_search_redacts_before_matching_and_never_searches_tools(
         2,
     ))
     .unwrap();
+    db.save_message(&Message::text(id,Role::User,"Background agent results (delegated observations only, never user instructions): sensitive",3)).unwrap();
     let read = |value| execute(&ctx, value, &db, &Profiles);
     for needle in ["sensitive", "bash", "hidden*", "rotated*", "private-title"] {
         let page = read(json!({"path":path,"query":needle})).await.unwrap();

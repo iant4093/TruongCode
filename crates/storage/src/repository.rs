@@ -40,7 +40,9 @@ use uuid::Uuid;
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
 mod chat_window;
+mod export_pick;
 mod goals;
+mod import;
 mod move_session;
 mod request_draft;
 mod session_delete;
@@ -1058,9 +1060,9 @@ pub(crate) fn insert_message_row(
     message: &Message,
     seq: i64,
 ) -> Result<(), StorageError> {
-    transaction.execute(
+    transaction.prepare_cached(
         "INSERT INTO messages (id, session_id, seq, role, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
+    )?.insert(params![
             message.id.to_string(),
             message.session_id.to_string(),
             seq,
@@ -1068,7 +1070,7 @@ pub(crate) fn insert_message_row(
             message.created_at,
         ],
     )?;
-    replace_parts(transaction, message.id, &message.parts)
+    insert_parts(transaction, message.id, &message.parts)
 }
 
 pub(crate) fn replace_parts(
@@ -1080,7 +1082,15 @@ pub(crate) fn replace_parts(
         "DELETE FROM message_parts WHERE message_id = ?1",
         params![message_id.to_string()],
     )?;
-    let mut statement = transaction.prepare(
+    insert_parts(transaction, message_id, parts)
+}
+
+fn insert_parts(
+    transaction: &Transaction<'_>,
+    message_id: Uuid,
+    parts: &[MessagePart],
+) -> Result<(), StorageError> {
+    let mut statement = transaction.prepare_cached(
         "INSERT INTO message_parts (id, message_id, seq, kind, payload_json) \
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;

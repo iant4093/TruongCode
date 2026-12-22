@@ -296,7 +296,7 @@ mod tests {
             let mut ctx = self.ctx.clone();
             let (_, state, _) = self
                 .controller
-                .register(label, &mut ctx, "explore", false, |_| Ok(()))
+                .register(label, &mut ctx, "explore", false, false, |_| Ok(()))
                 .unwrap();
             (ctx.cancel, state)
         }

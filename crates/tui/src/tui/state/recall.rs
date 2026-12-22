@@ -180,7 +180,7 @@ impl AppState {
             local
                 && !text.trim_start().starts_with(['/', '!'])
                 && !text.chars().any(unsafe_character)
-                && !text.contains("<background-result")
+                && !opencode_core::agent::contains_background_result(text)
                 && !text.lines().any(credentials::reserved)
                 && !protected.contains(text)
                 && (!redactor.is_active() || redactor.redact(text) == text)

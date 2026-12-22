@@ -7,6 +7,10 @@ use crate::{
     runtime::aside::Guard,
     tui::{
         clipboard::{checked, selection::Action, DirectoryCopy, Intent, DIRECT},
+        find::{
+            self,
+            timeline::{Menu, Review, Source},
+        },
         state::{CopyTarget, Overlay},
         workspace::DirectoryId,
     },
@@ -55,8 +59,140 @@ impl Host {
         Ok(intent)
     }
 
+    /// Capture the review marker only as the Timeline opens. Subsequent
+    /// filtering and redraws must not silently renew a stale review.
+    pub(super) fn bind_timeline(&mut self) {
+        let Overlay::Navigation {
+            owner,
+            prompts_only: true,
+            timeline: None,
+            query,
+            ..
+        } = &self.state.overlay
+        else {
+            return;
+        };
+        if *owner != (self.state.session_id, self.state.transcript_epoch)
+            || self.state.session_id != Some(self.session_id)
+            || self.state.workspace_root != self.runtime.workspace_root
+        {
+            self.state.close_overlay();
+            return;
+        }
+        let query = query.clone();
+        let revision = self.timeline_revision();
+        let guard = Guard::new(&self.runtime, &self.secret_store).ok();
+        let menu = Menu::new(&self.state, revision, guard.as_ref());
+        if let Overlay::Navigation { timeline, .. } = &mut self.state.overlay {
+            *timeline = Some(Box::new(menu));
+        }
+        let hits = find::search(&self.state, true, &query, self.state.transcript_width);
+        find::Selection::new(&hits, None).apply(&mut self.state);
+    }
+
+    fn timeline_revision(&self) -> Option<Uuid> {
+        if !self.directory_owner()
+            || !self.state.tabs.running.is_empty()
+            || !self.live_tabs.is_empty()
+            || self.active_clipboard.is_some()
+        {
+            return None;
+        }
+        let row = self.prompt_owner(self.session_id)?;
+        self.runtime
+            .repository
+            .review_chat_revision(row.id, &self.runtime.workspace_key, row.created_at)
+            .ok()?
+    }
+
+    fn timeline_authorized(&self, source: &Source) -> bool {
+        let Some(revision) = self.state.timeline_menu().and_then(|m| m.revision) else {
+            return false;
+        };
+        source.current(&self.state)
+            && self.directory_owner()
+            && self.directory_policy_current()
+            && self
+                .copy_guard_for(true)
+                .is_ok_and(|guard| guard.automatic(&source.text))
+            && self
+                .runtime
+                .repository
+                .chat_window_review_matches(self.session_id, revision)
+                .is_ok_and(|valid| valid)
+    }
+
+    /// Only the physical gestures in the foreground menu arrive here.
+    /// A selected list row alone is never a clipboard approval.
+    pub(super) async fn timeline_from_key(
+        &mut self,
+        key: KeyEvent,
+        send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
+    ) -> bool {
+        let Some(menu) = self.state.timeline_menu() else {
+            return false;
+        };
+        if !self.state.prompt_available() {
+            return false;
+        }
+        let open = menu.review.is_none() && key.code == KeyCode::Tab && key.modifiers.is_empty();
+        let copy = menu.review.is_some() && DirectoryCopy::confirms(key);
+        if !open && !copy {
+            return false;
+        }
+        if key.kind != KeyEventKind::Press {
+            return true;
+        }
+        let source = if open {
+            menu.painted.as_ref()
+        } else {
+            menu.review
+                .as_ref()
+                .filter(|r| r.visible && r.page.complete())
+                .map(|r| &r.source)
+        };
+        let Some(source) = source else {
+            return true;
+        };
+        if !self.timeline_authorized(source) {
+            self.state.close_overlay();
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Timeline changed or unavailable. Nothing copied.",
+            );
+            return true;
+        }
+        self.state.suppress_repeat = true;
+        let Some(menu) = self.state.timeline_menu_mut() else {
+            return true;
+        };
+        if open {
+            menu.review = menu.painted.take().map(Review::new);
+            return true;
+        }
+        let Some(review) = menu.review.take() else {
+            return true;
+        };
+        self.state.close_overlay();
+        let (kind, note) = match send(&review.source.text).await {
+            Ok(note) => (NoticeKind::Info, note),
+            Err(_) => (NoticeKind::Error, "Clipboard unavailable."),
+        };
+        self.state.push_notice(kind, note);
+        true
+    }
+
     fn copy_guard(&self) -> Result<Guard, &'static str> {
+        self.copy_guard_for(false)
+    }
+
+    fn copy_guard_for(&self, timeline: bool) -> Result<Guard, &'static str> {
         let state = &self.state;
+        let foreground = if timeline {
+            state.timeline_menu().is_some()
+        } else {
+            state.overlay.is_none()
+        };
         const STALE: &str = "Copy requires an idle, visible chat. Your draft was kept.";
         if self.quitting
             || self.active_job.is_some()
@@ -65,7 +201,7 @@ impl Host {
             || self.active_clipboard.is_some()
             || self.terminal_action.is_some()
             || !state.tab_idle()
-            || !state.overlay.is_none()
+            || !foreground
             || !state.tabs.running.is_empty()
             || state.session_id != Some(self.session_id)
             || state.workspace_root != self.runtime.workspace_root
