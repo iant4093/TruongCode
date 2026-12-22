@@ -824,6 +824,81 @@ fn long_path_preview_distinguishes_file_choices_without_printing_them_to_scrollb
 }
 
 #[test]
+fn named_reference_preview_is_private_and_insert_only_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        let source = paths.workspace_root.join("private_notes");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("Guide.md"), "REFERENCE_PAYLOAD").unwrap();
+        let original = fs::read_to_string(&paths.project_config).unwrap();
+        fs::write(
+            &paths.project_config,
+            format!("{original}\n[references]\nPROJECTALIAS='./private_notes'\n"),
+        )
+        .unwrap();
+        let start = term.mark;
+        term.send(b"/reference PROJECTALIAS/Guide.md\r");
+        term.wait("Read");
+        term.wait("PROJECTALIAS");
+        term.wait("\x1b[?25l");
+        term.resize(7, 35);
+        term.wait("Enlarge");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25l");
+        term.resize(25, 108);
+        term.wait("Read this file?");
+        term.wait("Project file");
+        term.wait("PROJECTALIAS");
+        term.wait("\x1b[?25l");
+        assert!(
+            !String::from_utf8_lossy(&term.bytes[start..term.mark]).contains("permission required")
+        );
+        term.send(b"\r");
+        term.wait("permission required");
+        assert!(
+            !String::from_utf8_lossy(&term.bytes[start..term.mark]).contains("REFERENCE_PAYLOAD")
+        );
+        term.send(b"y");
+        term.wait("REFERENCE_PAYLOAD");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19");
+        term.wait_for_draft_frame("REFERENCE_PAYLOAD");
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "/reference",
+            "PROJECTALIAS",
+            "private_notes",
+            "Guide.md",
+            "REFERENCE_PAYLOAD",
+            "permission required",
+        ] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

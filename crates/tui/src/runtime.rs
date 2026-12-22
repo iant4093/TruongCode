@@ -218,6 +218,33 @@ impl EnvSecretProvider for StoreEnvSecretProvider {
     }
 }
 
+/// Check explicit user reference data without building an agent runtime.
+/// No provider requests or project code are needed to inspect the stores.
+pub(crate) fn reference_text_check(
+    paths: &ConfigPaths,
+) -> Option<opencode_core::agent::TaskTextCheck> {
+    let catalog = opencode_integrations::config::catalog_for(paths).ok()?;
+    let provider = StoreEnvSecretProvider::new(paths, &paths.workspace_root, &catalog.providers);
+    text_check(&provider, &provider.auth)
+}
+
+fn text_check(
+    provider: &dyn EnvSecretProvider,
+    auth: &opencode_integrations::config::AuthStore,
+) -> Option<opencode_core::agent::TaskTextCheck> {
+    let values = provider.redaction_values().ok()?;
+    let redactor = provider.credential_redactor(&values).ok()?;
+    let saved = auth.load().ok()?;
+    let check: opencode_core::agent::TaskTextCheck = Box::new(move |text| {
+        !saved.contains_saved_key(text)
+            && values
+                .iter()
+                .all(|v| v.is_empty() || !text.contains(v.as_str()))
+            && (!redactor.is_active() || redactor.redact(text) == text)
+    });
+    Some(check)
+}
+
 /// Environment variable naming an alternate model catalog TOML file.
 ///
 /// When set (and non-empty), the path replaces the bundled `config/models.toml`
@@ -1088,20 +1115,7 @@ impl Runtime {
     ) -> impl Fn() -> Option<opencode_core::agent::TaskTextCheck> + Send + Sync + 'static {
         let secrets = self.env_secret_provider.clone();
         let auth = self.loaded.auth_store();
-        move || {
-            let provider = secrets.as_ref()?;
-            let values = provider.redaction_values().ok()?;
-            let redactor = provider.credential_redactor(&values).ok()?;
-            let saved = auth.load().ok()?;
-            let check: opencode_core::agent::TaskTextCheck = Box::new(move |text| {
-                !saved.contains_saved_key(text)
-                    && values
-                        .iter()
-                        .all(|v| v.is_empty() || !text.contains(v.as_str()))
-                    && (!redactor.is_active() || redactor.redact(text) == text)
-            });
-            Some(check)
-        }
+        move || text_check(secrets.as_deref()?, &auth)
     }
 
     /// Handoff previews and forwarded prompts must be safe to display and

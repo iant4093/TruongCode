@@ -10,7 +10,11 @@ use crate::tui::{
     excerpt::{file, Action, Phase, Snippet, Ticket, STALE},
 };
 
+#[path = "reference_host.rs"]
+mod reference;
+
 pub(super) enum Update {
+    Reference(Box<reference::Ready>),
     Allowed(file::Stamp),
     Loaded(Snippet),
 }
@@ -116,8 +120,12 @@ impl Host {
         if !ticket.source.context() {
             return self.check_excerpt_text(&values);
         }
+        self.validate_context_text(&values)
+    }
+
+    fn validate_context_text(&self, values: &[&str]) -> Result<(), &'static str> {
         let secrets = reference_protection(&self.runtime, &self.secret_store)?;
-        for text in values {
+        for &text in values {
             // Validate CRLF text as displayed. Keep the approved UTF-8 source
             // and its original line endings for the actual insertion.
             let rendered = zeroize::Zeroizing::new(text.replace("\r\n", "\n"));
@@ -142,6 +150,12 @@ impl Host {
         }
         if let Overlay::Excerpt(review) = &mut self.state.overlay {
             if review.ticket.id == id {
+                let error = if review.ticket.named() && error == STALE {
+                    "Reference, workspace or chat changed. Run /reference again."
+                } else {
+                    error
+                };
+                review.ticket.reference = None;
                 review.phase = Phase::Failed(error);
                 review.visible = false;
                 review.armed = None;
@@ -170,6 +184,9 @@ impl Host {
             return;
         }
         let ticket = review.ticket.clone();
+        if ticket.named() {
+            return self.reference_action(ticket, action);
+        }
         let snippet = match (&review.phase, action) {
             (Phase::Confirm, Action::Read) => None,
             (Phase::Preview(snippet), Action::Insert) => Some(snippet.clone()),
@@ -241,6 +258,13 @@ impl Host {
         }
         match update {
             Err(error) => self.fail_excerpt(id, error),
+            Ok(Update::Reference(ready)) if ticket.named() => {
+                if let Err(error) = self.reference_update(&ticket, *ready) {
+                    self.fail_excerpt(id, error);
+                }
+            }
+            Ok(Update::Reference(_)) => self.fail_excerpt(id, STALE),
+            Ok(_) if ticket.named() => self.fail_excerpt(id, STALE),
             Ok(Update::Allowed(stamp)) => {
                 let Some(active) = &mut self.active_excerpt else {
                     return;

@@ -85,6 +85,7 @@ import {
   type ComposerSkill,
   type HomeSession,
   type ModelDto,
+  type ReadLocalContext,
   type ReasoningEffort,
   type ReasoningVariant,
 } from '../contract';
@@ -95,6 +96,7 @@ import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { AttachmentHistory, type MediaSelection } from '../lib/attachmentHistory';
 import { canReadTextDrop, contextPickError } from '../lib/localContext';
 import { AttachmentContext } from './AttachmentContext';
+import { ReferencePicker } from './ReferencePicker';
 import {
   ATTACHMENT_ERRORS,
   IMAGE_ACCEPT,
@@ -494,6 +496,8 @@ function ComposerImpl({
   const plusRef = useRef<HTMLButtonElement>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   const [plusBusy, setPlusBusy] = useState<PlusMenuAction | null>(null);
+  const [referenceRead, setReferenceRead] = useState<AttachmentRead | null>(null);
+  const referenceFocus = useRef<'plus' | 'editor' | null>(null);
   const [attachmentBusy, setAttachmentBusy] = useState<'image' | 'document' | 'context' | null>(null);
   const previewId = useId();
   const [preview, setPreview] = useState<{ id: string; button: HTMLButtonElement } | null>(null);
@@ -1297,6 +1301,15 @@ function ComposerImpl({
       applyInsert(start, end, `${spaceBefore(base, start)}@`, base);
       return;
     }
+    if (action === 'attach-reference') {
+      if (!contextEnabled || !isTauri()) return;
+      const read = startRead(true);
+      if (!read) return;
+      setReferenceRead(read);
+      setPlusBusy(action);
+      setAttachmentBusy('context');
+      return;
+    }
     if (action === 'attach-text' || action === 'attach-folder') {
       void pickContext(action === 'attach-folder');
       return;
@@ -1316,6 +1329,8 @@ function ComposerImpl({
   // A native file picker can return after the user switched chats or projects.
   const reader = useRef<AttachmentRead | null>(null);
   useLayoutEffect(() => {
+    referenceFocus.current = null;
+    setReferenceRead(null);
     setAttachmentBusy(null);
     setPlusBusy(null);
     setPreview(null);
@@ -1413,6 +1428,34 @@ function ComposerImpl({
     } finally {
       finishRead(read);
     }
+  }
+
+  // The same attachment token covers the metadata list and the explicit
+  // native choice. Any change of owner invalidates both phases.
+  useLayoutEffect(() => {
+    if (referenceRead) {
+      if (!stillReading(referenceRead) || locked || !isTauri()) {
+        setReferenceRead(null);
+        finishRead(referenceRead);
+      }
+      return;
+    }
+    const restore = referenceFocus.current;
+    referenceFocus.current = null;
+    if (!restore || document.hidden || document.activeElement !== document.body ||
+        document.querySelector('[aria-modal="true"], [data-question-dock]')) return;
+    const target = restore === 'plus' ? plusRef.current : textareaRef.current;
+    if (target?.isConnected && !target.closest('[inert]')) target.focus({ preventScroll: true });
+  });
+
+  function finishReference(read: AttachmentRead, file: ReadLocalContext | null, directory: boolean) {
+    if (reader.current !== read) return;
+    if (stillReading(read)) {
+      if (file) applyAttachmentResult(stageLocalContext(attachmentsRef.current, file, directory, nextAttachmentId));
+      referenceFocus.current = file ? 'editor' : 'plus';
+    }
+    setReferenceRead(null);
+    finishRead(read);
   }
 
   async function pickContext(directory: boolean) {
@@ -2126,6 +2169,14 @@ function ComposerImpl({
 
   return (
     <div className="composer-wrap" ref={wrapRef}>
+      {referenceRead && (
+        <ReferencePicker
+          workspacePath={workspacePath}
+          sessionId={sessionId ?? null}
+          read={referenceRead}
+          finish={(file, directory) => finishReference(referenceRead, file, directory)}
+        />
+      )}
       {plusOpen && plusRef.current && (
         <PlusMenu
           anchor={plusRef.current}

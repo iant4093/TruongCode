@@ -23,48 +23,6 @@ pub(super) fn validate_id(id: &str) -> Result<(), ToolError> {
     }
 }
 
-fn protected(component: &str) -> bool {
-    let lower = component.to_ascii_lowercase();
-    let base = lower.split('.').next().unwrap_or_default().trim_end();
-    matches!(
-        base,
-        "con"
-            | "prn"
-            | "aux"
-            | "nul"
-            | "node_modules"
-            | "credentials"
-            | "secrets"
-            | "secret"
-            | "id_rsa"
-            | "id_ed25519"
-            | "id_dsa"
-            | "id_ecdsa"
-            | "env"
-    ) || base
-        .strip_prefix("com")
-        .or_else(|| base.strip_prefix("lpt"))
-        .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
-        || matches!(
-            lower.as_str(),
-            "artifact.json"
-                | "authorized_keys"
-                | "known_hosts"
-                | "desktop.ini"
-                | "auth.toml"
-                | "auth.json"
-                | "auth.yaml"
-                | "auth.yml"
-                | "auth.ini"
-        )
-        || lower.split('.').any(|part| {
-            matches!(
-                part,
-                "env" | "key" | "pem" | "p12" | "pfx" | "jks" | "kdbx" | "credentials" | "secrets"
-            )
-        })
-}
-
 /// File names are virtual keys, never host paths. Use the same portable
 /// subset on every OS so a future explicit export cannot create aliases.
 pub(super) fn validate_path(path: &str) -> Result<(), ToolError> {
@@ -77,7 +35,7 @@ pub(super) fn validate_path(path: &str) -> Result<(), ToolError> {
                 || !component
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"-_ .+@()".contains(&c))
-                || protected(component)
+                || crate::path_guard::protected_component(component)
         })
     {
         return Err(invalid(

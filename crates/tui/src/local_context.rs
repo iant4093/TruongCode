@@ -1,6 +1,8 @@
 //! Explicit text and directory attachments. The file picker and headless
 //! flags are user actions. Agent tools must keep their ordinary workspace
 //! guards and permissions and must never resolve a path through this API.
+pub(crate) mod file;
+
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::Path;
@@ -11,7 +13,7 @@ use opencode_core::image::{image_mime_for_bytes, sanitize_image_name};
 pub const MAX_CONTEXT_BYTES: usize = 1024 * 1024;
 /// Larger folders must be narrowed explicitly, never silently truncated.
 pub const MAX_LISTED_ENTRIES: usize = 1000;
-const MAX_SCANNED: usize = 8192;
+pub(crate) const MAX_SCANNED: usize = 8192;
 const EMPTY: &str = "(no visible entries)";
 
 /// A user-selected text file. No HTML or markup processing is needed.
@@ -20,6 +22,7 @@ pub const FILE_TYPE: &str = "text/plain";
 pub const DIRECTORY_TYPE: &str = "text/x-directory-list";
 
 /// Validated immutable contents. No path or debugging representation.
+#[derive(Clone)]
 pub struct LocalContext {
     directory: bool,
     name: String,

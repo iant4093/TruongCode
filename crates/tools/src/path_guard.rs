@@ -108,11 +108,25 @@ impl DenyFilter {
     /// Bind pruning to this workspace and requester. Glob and grep also
     /// honor read denials, including on parent directories and aliases.
     pub fn new(ctx: &ToolContext, action: PermissionAction) -> Result<Self, ToolError> {
-        Ok(Self {
-            requester: Arc::clone(&ctx.permission_requester),
+        Self::for_workspace(
+            ctx.permission_requester.clone(),
             action,
-            workspace: ctx.workspace_root.clone(),
-            physical: fs::canonicalize(&ctx.workspace_root)?,
+            &ctx.workspace_root,
+        )
+    }
+
+    /// Bind deny checks for an explicit user selection before there is a
+    /// tool session. This filter does not resolve paths or grant permission.
+    pub fn for_workspace(
+        requester: Arc<dyn PermissionRequester>,
+        action: PermissionAction,
+        workspace: &Path,
+    ) -> Result<Self, ToolError> {
+        Ok(Self {
+            requester,
+            action,
+            workspace: workspace.to_owned(),
+            physical: fs::canonicalize(workspace)?,
         })
     }
 
@@ -210,6 +224,64 @@ impl DenyFilter {
     pub fn blocked(&self, target: &GuardedPath) -> bool {
         self.denial(&target.logical, &target.canonical).is_some()
     }
+
+    /// A user can explicitly select files outside the agent workspace. Honor
+    /// denied parents there too. Never use this as a tool containment guard.
+    pub fn selection_blocked(&self, logical: &Path, canonical: &Path) -> bool {
+        self.denial(logical, canonical).is_some()
+            || [logical, canonical].into_iter().any(|path| {
+                !path.starts_with(&self.workspace)
+                    && !path.starts_with(&self.physical)
+                    && path
+                        .ancestors()
+                        .skip(1)
+                        .any(|parent| self.denied_path(parent).is_some())
+            })
+    }
+}
+
+/// Deny sensitive and device names in user-shareable paths, including
+/// artifacts and reference attachments. Not a general workspace allowlist.
+pub fn protected_component(component: &str) -> bool {
+    let lower = component.to_ascii_lowercase();
+    let base = lower.split('.').next().unwrap_or_default().trim_end();
+    matches!(
+        base,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "node_modules"
+            | "credentials"
+            | "secrets"
+            | "secret"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_dsa"
+            | "id_ecdsa"
+            | "env"
+    ) || base
+        .strip_prefix("com")
+        .or_else(|| base.strip_prefix("lpt"))
+        .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+        || matches!(
+            lower.as_str(),
+            "artifact.json"
+                | "authorized_keys"
+                | "known_hosts"
+                | "desktop.ini"
+                | "auth.toml"
+                | "auth.json"
+                | "auth.yaml"
+                | "auth.yml"
+                | "auth.ini"
+        )
+        || lower.split('.').any(|part| {
+            matches!(
+                part,
+                "env" | "key" | "pem" | "p12" | "pfx" | "jks" | "kdbx" | "credentials" | "secrets"
+            )
+        })
 }
 
 /// Windows interprets these components as device names, alternate streams or

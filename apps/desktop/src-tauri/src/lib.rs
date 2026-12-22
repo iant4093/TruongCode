@@ -554,6 +554,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             complete_setup,
             get_composer_menu,
             commands::pick_local_context,
+            commands::list_local_references,
+            commands::pick_local_reference,
             commands::read_user_draft,
             commands::screen_reader_active,
             commands::list_mcp_app_views,

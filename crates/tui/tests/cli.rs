@@ -507,6 +507,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             worktree: None,
             stdin: false,
             context_files: Vec::new(),
+            references: Vec::new(),
             continue_session: false,
             fork: false,
             archived: false,
@@ -533,6 +534,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             worktree: None,
             stdin: false,
             context_files: Vec::new(),
+            references:Vec::new(),
             continue_session: false,
             fork: false,
             archived: false,
@@ -568,6 +570,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             worktree: None,
             stdin: false,
             context_files: Vec::new(),
+            references: Vec::new(),
             continue_session: true,
             fork: false,
             archived: false,
@@ -593,6 +596,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             worktree: None,
             stdin: false,
             context_files: Vec::new(),
+            references: Vec::new(),
             continue_session: true,
             fork: false,
             archived: false,
@@ -628,6 +632,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             worktree: None,
             stdin: false,
             context_files: Vec::new(),
+            references: Vec::new(),
             continue_session: false,
             fork: false,
             archived: false,
@@ -789,8 +794,21 @@ fn clap_parses_every_subcommand_and_run_flags() {
     let help = command.render_help().to_string();
     command.debug_assert();
     for subcommand in [
-        "tui", "run", "sessions", "undo", "redo", "export", "import", "review", "mcp", "agents",
-        "commands", "doctor", "models", "auth",
+        "tui",
+        "run",
+        "sessions",
+        "undo",
+        "redo",
+        "export",
+        "import",
+        "review",
+        "mcp",
+        "agents",
+        "commands",
+        "doctor",
+        "models",
+        "auth",
+        "references",
     ] {
         assert!(
             help.contains(subcommand),
@@ -803,6 +821,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
         .expect("run subcommand exists");
     let run_help = run_subcommand.render_long_help().to_string();
     assert!(run_help.contains("--context-file <PATH>"));
+    assert!(run_help.contains("--reference <NAME[/PATH]>"));
     assert!(run_help.contains("1 MiB of text across all context files"));
     for needle in [
         "--continue",

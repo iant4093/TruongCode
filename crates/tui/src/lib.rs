@@ -29,6 +29,7 @@ pub mod cli;
 pub mod local_context;
 pub mod model_prompt;
 pub mod questions;
+pub mod reference;
 pub mod runtime;
 pub mod secrets;
 pub mod skills;

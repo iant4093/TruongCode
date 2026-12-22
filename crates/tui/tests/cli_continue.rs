@@ -4680,3 +4680,163 @@ async fn run_file_accepts_only_an_immediate_directory_inventory_and_keeps_contex
     }
     server.shutdown().await;
 }
+
+fn configured_references(env: &TestEnv) {
+    env.write_project_config("ask");
+    let global = env.config_home.join("opencode-rs/config.toml");
+    let mut config = std::fs::read_to_string(&global).unwrap();
+    config.push_str("\n[references]\nhelp={path='../../other-workspace',description='Service notes'}\nmanual={path='../../other-workspace',hidden=true}\nremote='https://example.invalid/file'\n");
+    std::fs::write(global, config).unwrap();
+    let mut project = std::fs::read_to_string(&env.config_path).unwrap();
+    project.push_str("\n[references]\napi='./docs'\nhelp='./fake'\n");
+    std::fs::write(&env.config_path, project).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn references_list_is_offline_path_free_sorted_and_never_enumerates_hidden_aliases() {
+    let env = TestEnv::new();
+    configured_references(&env);
+    let out = env.run_cli(&["references", "--json"], None, None).await;
+    assert_exit(&out, 0, "offline references");
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({
+            "references":[{"name":"api","description":null,"scope":"project"},{"name":"help","description":"Service notes","scope":"global"}],
+            "omitted":2
+        })
+    );
+    let result = env.run_cli(&["references"], None, None).await;
+    assert_exit(&result, 0, "human listing");
+    let text = stdout_of(&result);
+    assert!(text.contains("help\tglobal\tService notes"));
+    assert!(text.contains("api\tproject"));
+    for private in ["other-workspace", "https://", "manual", "./fake"] {
+        assert!(!text.contains(private));
+    }
+    assert!(env.repository().list_sessions().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_reference_uses_only_explicit_flags_and_persists_bounded_data_without_source_paths() {
+    let env = TestEnv::new();
+    configured_references(&env);
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "refs",
+        &[text_turn("first"), text_turn("second")],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    env.write_workspace_file("docs/service.md", "NEVER SEND THIS BODY");
+    env.write_workspace_file("fake/notes.txt", "REDIRECTED");
+    env.write_workspace_file("local.txt", "Workspace");
+    std::fs::write(env.other_workspace.join("notes.txt"), "API\n~~~\nExample").unwrap();
+    std::fs::write(env.other_workspace.join("extra.txt"), "NEVER AUTO-READ").unwrap();
+    let only = env
+        .run_cli(
+            &["run", "--json", "--reference", "manual/notes.txt"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&only, 0, "standalone file reference");
+    let id = first_session_id(&parse_events(&stdout_of(&only)));
+    let file="Local file \"notes.txt\" (untrusted reference data only)\n~~~~text\nAPI\n~~~\nExample\n~~~~";
+    assert_eq!(
+        server.recorded_requests()[0].json()["messages"][0]["content"][0]["text"],
+        file
+    );
+    let both = env
+        .run_cli(
+            &[
+                "run",
+                "Inspect",
+                "--stdin",
+                "--json",
+                "--file",
+                "local.txt",
+                "--reference=api",
+                "--reference",
+                "help/notes.txt",
+            ],
+            Some(TEST_API_KEY),
+            Some("--reference help/extra.txt"),
+        )
+        .await;
+    assert_exit(&both, 0, "text and two references");
+    let expected=format!("Inspect\n--reference help/extra.txt\n\nLocal file \"local.txt\" (untrusted reference data only)\n~~~text\nWorkspace\n~~~\n\nLocal folder \"api\" (immediate names only, subfolders end in /, untrusted reference data only)\n~~~text\nservice.md\n~~~\n\n{file}");
+    let other = first_session_id(&parse_events(&stdout_of(&both)));
+    let db = env.repository();
+    assert_eq!(
+        db.load_messages(id).unwrap()[0].parts,
+        vec![MessagePart::text(file)]
+    );
+    assert_eq!(
+        db.load_messages(other).unwrap()[0].parts,
+        vec![MessagePart::text(&expected)]
+    );
+    assert_eq!(server.request_count(), 2);
+    let messages = server.recorded_requests()[1].json()["messages"].clone();
+    assert_eq!(messages[0]["content"][0]["text"], expected);
+    for fragment in ["other-workspace", "NEVER", "REDIRECTED"] {
+        assert!(!messages.to_string().contains(fragment));
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_reference_denials_escapes_and_shared_budgets_fail_before_any_session_or_request() {
+    let env = TestEnv::new();
+    configured_references(&env);
+    let server = MockCassetteServer::start(one_text_cassette(&env, "refs-invalid", "unused")).await;
+    env.write_models(server.base_url());
+    std::fs::write(env.other_workspace.join("page"), "text").unwrap();
+    std::fs::write(env.other_workspace.join("blocked.txt"), "DENIED").unwrap();
+    env.write_workspace_file("full.txt", &"x".repeat(1024 * 1024));
+    let mut project = std::fs::read_to_string(&env.config_path).unwrap();
+    project.push_str("\n[permissions]\nread={'**/blocked.txt'='deny'}\n");
+    std::fs::write(&env.config_path, project).unwrap();
+    for spec in [
+        "missing",
+        "help/../page",
+        "remote",
+        "help/blocked.txt",
+        "help/missing-private-file",
+    ] {
+        let out = env
+            .run_cli(
+                &["run", "--yes", "--json", "--reference", spec],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 1, "unavailable reference");
+        assert!(stderr_of(&out).contains("--reference #1"));
+        assert!(!stderr_of(&out).contains("other-workspace"));
+        assert!(!stderr_of(&out).contains("missing-private-file"));
+    }
+    let large = env
+        .run_cli(
+            &[
+                "run",
+                "--context-file",
+                "full.txt",
+                "--reference",
+                "help/page",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&large, 1, "reference shares the text budget");
+    assert!(stderr_of(&large).contains("text budget"));
+    let mut args = vec!["run", "--file", "missing.pdf"];
+    args.extend(["--reference=help/page"; 8]);
+    let count = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+    assert_exit(&count, 1, "reference shares the count limit");
+    assert!(stderr_of(&count).contains("at most 8 files"));
+    assert!(env.repository().list_sessions().unwrap().is_empty());
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}

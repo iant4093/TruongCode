@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import * as tabStrip from '../components/TopTabsBar';
 import { enqueuePrompt, loadQueueStore, queueForSession, saveQueueStore } from '../lib/followups';
 import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import type { AgentEvent, ComposerCommand, WorkspaceSnapshot } from '../contract';
@@ -839,6 +840,183 @@ it('never accepts a stale picker on a round trip through another tab of the same
   expect(input().value).toBe('Working draft');
   expect(count()).toBe(0);
   expect(send().disabled).toBe(false);
+  expect(sent).toHaveLength(0);
+});
+
+const referenceDialog = () => document.querySelector<HTMLDialogElement>('.reference-picker');
+const referenceInput = () => referenceDialog()!.querySelector<HTMLInputElement>('input')!;
+const referenceAction = (directory = false) =>
+  referenceDialog()!.querySelector<HTMLButtonElement>(directory ? '.reference-actions button' : '.button-primary')!;
+const referenceList = {
+  references: [
+    { name: 'local', scope: 'project', description: 'Reference docs' },
+    { name: 'shared', scope: 'global', description: '/private/should-not-appear' },
+  ],
+  omitted: 1,
+};
+
+async function openReference() {
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  await click('.composer-plus');
+  const item = [...document.querySelectorAll<HTMLButtonElement>('.plus-menu-item')]
+    .find((button) => button.textContent?.includes('Attach from reference'))!;
+  expect(item.disabled).toBe(false);
+  await act(async () => item.click());
+  expect(referenceDialog()?.open).toBe(true);
+  expect(document.activeElement).toBe(referenceInput());
+}
+
+function referenceQuery(value: string) {
+  return act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(referenceInput(), value);
+    referenceInput().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function referenceKey(key: string, options: KeyboardEventInit = {}) {
+  return act(async () => {
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', {
+      key, bubbles: true, cancelable: true, ...options,
+    }));
+  });
+}
+
+it('opens named references only in the main desktop composer and stages a reviewed selection', async () => {
+  const original = bridge.invoke;
+  const listed: unknown[] = [];
+  const picked: unknown[] = [];
+  let uploaded = false;
+  bridge.invoke = async (name, args) => {
+    if (name === 'list_local_references') { listed.push(args); return referenceList; }
+    if (name === 'pick_local_reference') { picked.push(args); return textFile('Private attachment'); }
+    if (name === 'send_prompt') {
+      const { attachments } = args as { attachments: ReturnType<typeof textFile>[] };
+      const file = attachments[0];
+      uploaded = attachments.length === 1 && file?.name === 'notes.md' && file.data === 'Private attachment' &&
+        file.media_type === 'text/plain' && Object.keys(file).length === 3;
+    }
+    return original(name, args);
+  };
+  await mount();
+  await type('Review');
+  await click('.composer-plus');
+  expect(document.querySelector('.plus-menu')?.textContent).not.toContain('Attach from reference');
+  await referenceKey('Escape');
+  expect(listed).toEqual([]);
+  await openReference();
+  const owner = { workspacePath: displayed.workspace_path, sessionId: SESSION_ID };
+  expect(listed).toEqual([owner]);
+  expect(referenceDialog()?.textContent).not.toContain('/private/');
+  expect(send().disabled).toBe(true);
+  await referenceKey('ArrowDown');
+  expect(referenceDialog()?.querySelector('[aria-selected="true"]')?.textContent).toContain('shared');
+  await referenceKey('Enter', { isComposing: true });
+  expect(document.activeElement).toBe(referenceInput());
+  await referenceKey('Enter');
+  expect(document.activeElement).toBe(referenceAction());
+  expect(picked).toEqual([]);
+  await act(async () => referenceAction().click());
+  expect(picked).toEqual([{ ...owner, name: 'shared', expectedScope: 'global', directory: false }]);
+  expect(referenceDialog()).toBeNull();
+  expect(document.activeElement).toBe(input());
+  expect(input().value).toBe('Review');
+  expect(count()).toBe(1);
+  expect(sent).toHaveLength(0);
+  await click('.composer-context-button');
+  expect(container.querySelector('.composer-context-preview pre')?.textContent).toBe('Private attachment');
+  expect(JSON.stringify(localStorage)).not.toMatch(/Reference docs|Private attachment/);
+  await click('[aria-label="Close preview"]');
+  await enter();
+  expect(uploaded).toBe(true);
+});
+
+it('requires explicit exact names for hidden references and never forwards paths or UI errors', async () => {
+  const original = bridge.invoke;
+  const picked: unknown[] = [];
+  bridge.invoke = async (name, args) => {
+    if (name === 'list_local_references') return referenceList;
+    if (name === 'pick_local_reference') {
+      picked.push(args);
+      if (picked.length === 1) throw new Error('C:/private/root/raw-error');
+      return textFile('file.ts\nsubfolder/', true);
+    }
+    return original(name, args);
+  };
+  await mount();
+  await openReference();
+  await referenceQuery('HiddenSource');
+  expect(referenceAction().disabled).toBe(true);
+  await click('.reference-picker .palette-search button');
+  expect(referenceInput().value).toBe('');
+  await referenceQuery('../HiddenSource');
+  expect(referenceAction().disabled).toBe(true);
+  await referenceQuery('HiddenSource');
+  expect(referenceDialog()?.querySelector('[role="option"]')).toBeNull();
+  expect(picked).toEqual([]);
+  await act(async () => referenceAction(true).click());
+  expect(referenceDialog()?.textContent).not.toMatch(/private|raw-error/);
+  expect(referenceDialog()?.querySelector('[role="alert"]')).toBeTruthy();
+  await referenceQuery('local');
+  await act(async () => referenceAction(true).click());
+  const owner = { workspacePath: displayed.workspace_path, sessionId: SESSION_ID, directory: true };
+  expect(picked).toEqual([
+    { ...owner, name: 'HiddenSource', expectedScope: null },
+    { ...owner, name: 'local', expectedScope: 'project' },
+  ]);
+  expect(count()).toBe(1);
+  expect(sent).toHaveLength(0);
+  expect(JSON.stringify(localStorage)).not.toMatch(/HiddenSource|file\.ts|subfolder/);
+});
+
+it.each(['list', 'pick'])('revokes a pending reference %s on a duplicate tab round trip', async (phase) => {
+  savePreferences({
+    ...DEFAULT_PREFERENCES, interfaceLayout: 'top',
+    openTabs: [{ id: 'original', sessionId: SESSION_ID }, { id: 'duplicate', sessionId: SESSION_ID }],
+    activeTabId: 'original',
+  });
+  const original = bridge.invoke;
+  let release!: () => void;
+  let picks = 0;
+  const wait = (value: unknown) => new Promise((resolve) => { release = () => resolve(value); });
+  bridge.invoke = async (name, args) => {
+    if (name === 'list_local_references') return phase === 'list' ? wait(referenceList) : referenceList;
+    if (name === 'pick_local_reference') { picks++; return wait(textFile('Stale data')); }
+    return original(name, args);
+  };
+  const strip = vi.spyOn(tabStrip, 'TopTabsBar');
+  let activate: (id: string) => void;
+  try {
+    await mount();
+    await type('Keep this draft');
+    activate = strip.mock.calls.at(-1)![0].onSelectTab;
+  } finally {
+    strip.mockRestore();
+  }
+  await openReference();
+  if (phase === 'pick') {
+    await act(async () => { referenceAction().click(); referenceAction().click(); });
+  }
+  // The modal blocks new pointer and keyboard commands. A tab change
+  // already admitted before opening the picker can still commit later.
+  const duplicate = '[role=tab][data-tab-id="duplicate"]';
+  await click(duplicate);
+  expect(document.querySelector(duplicate)?.getAttribute('aria-selected')).toBe('false');
+  await act(async () => {
+    document.querySelector(duplicate)!.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', bubbles: true, cancelable: true,
+    }));
+  });
+  expect(document.querySelector(duplicate)?.getAttribute('aria-selected')).toBe('false');
+  for (const tab of ['duplicate', 'original']) {
+    await act(async () => activate(tab));
+    expect(document.querySelector('[role=tab][data-tab-id="' + tab + '"]')?.getAttribute('aria-selected')).toBe('true');
+  }
+  await act(async () => release());
+  expect(picks).toBe(phase === 'pick' ? 1 : 0);
+  expect(referenceDialog()).toBeNull();
+  expect(input().value).toBe('Keep this draft');
+  expect(send().disabled).toBe(false);
+  expect(count()).toBe(0);
   expect(sent).toHaveLength(0);
 });
 

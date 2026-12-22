@@ -1799,6 +1799,59 @@ pub(crate) async fn read_user_draft<R: tauri::Runtime>(
     state.read_user_draft(target).await
 }
 
+/// List only public alias metadata for the live, primary composer.
+#[tauri::command]
+pub(crate) async fn list_local_references(
+    state: State<'_, Arc<AppRuntime>>,
+    workspace_path: String,
+    session_id: Option<uuid::Uuid>,
+) -> Result<opencode_integrations::config::ReferenceList, String> {
+    state
+        .inner()
+        .list_local_references(&workspace_path, session_id)
+        .await
+}
+
+/// A bare alias can set the starting directory. Only the native chooser can
+/// identify the file or directory to attach. No WebView path is accepted.
+#[tauri::command]
+pub(crate) async fn pick_local_reference<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    workspace_path: String,
+    session_id: Option<uuid::Uuid>,
+    name: String,
+    expected_scope: Option<opencode_integrations::config::ConfigScope>,
+    directory: bool,
+) -> Result<Option<crate::app::local_context::PickedContext>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let main = app
+        .get_webview_window("main")
+        .ok_or("The main window is unavailable.")?;
+    state
+        .inner()
+        .pick_local_reference_with(
+            &workspace_path,
+            session_id,
+            name,
+            expected_scope,
+            directory,
+            move |root, reply| {
+                let picker = app.dialog().file().set_parent(&main).set_directory(root);
+                if directory {
+                    picker
+                        .set_title("Attach a reference folder listing")
+                        .pick_folder(reply);
+                } else {
+                    picker
+                        .set_title("Attach a reference text file")
+                        .pick_file(reply);
+                }
+            },
+        )
+        .await
+}
+
 /// Choose one UTF-8 file or a shallow folder listing for review. This
 /// command intentionally has no path argument for the chosen resource.
 #[tauri::command]

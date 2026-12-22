@@ -496,6 +496,8 @@ mod tests {
                 "list_mcp_app_views",
                 "open_mcp_app_view",
                 "pick_local_context",
+                "list_local_references",
+                "pick_local_reference",
                 "read_user_draft",
                 "screen_reader_active",
             ] {

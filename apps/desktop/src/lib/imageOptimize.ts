@@ -7,7 +7,8 @@
 // re-encoded as WebP before they ever enter the composer's staged state.
 //
 // Policy (pure helpers below, covered by Vitest):
-//   * GIFs are never re-encoded — animation would be lost.
+//   * GIFs, APNG and animated WebP are never re-encoded. Canvas would
+//     silently discard all but a single frame.
 //   * Images whose long edge is ≤ 2048 px and whose raw size is ≤ 2 MiB are
 //     staged byte-identically (no needless quality loss, no re-encode cost).
 //   * Anything larger is tried at three quality/dimension steps:
@@ -26,8 +27,8 @@
 // The functions here never touch the DOM at module load time, so the pure
 // policy can be imported by the node-environment Vitest suite.
 
-/** Image MIME types the host accepts (mirrors `ALLOWED_IMAGE_TYPES` in attachments). */
-export type OptimizedImageMime = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+import { nativeBase64Decoder, sniffImageBytes, staticImageSize, type OptimizedImageMime } from './imageContainer';
+export { sniffImageBytes, type OptimizedImageMime };
 
 /** Tunable policy constants (also used by the tests and README). */
 export const IMAGE_OPTIMIZE_POLICY = {
@@ -221,36 +222,6 @@ export function base64FromDataUrl(dataUrl: string): string | null {
   return data.length > 0 ? data : null;
 }
 
-const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-const GIF_SIGNATURES = ['GIF87a', 'GIF89a'];
-
-/**
- * Sniff the image type from the first bytes of a base64 payload (same magic
- * signatures as the Rust host) so dropped/pasted files with a lying MIME type
- * are rejected before staging. Returns null when the prefix is unreadable or
- * not one of the allowed image formats.
- */
-export function sniffImageBytes(bytes: Uint8Array): OptimizedImageMime | null {
-  if (bytes.length >= 8 && PNG_SIGNATURE.every((byte, index) => bytes[index] === byte)) {
-    return 'image/png';
-  }
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return 'image/jpeg';
-  }
-  if (bytes.length >= 6) {
-    const head = String.fromCharCode(...bytes.slice(0, 6));
-    if (GIF_SIGNATURES.includes(head)) return 'image/gif';
-  }
-  if (
-    bytes.length >= 12 &&
-    String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF' &&
-    String.fromCharCode(...bytes.slice(8, 12)) === 'WEBP'
-  ) {
-    return 'image/webp';
-  }
-  return null;
-}
-
 export function sniffBase64ImageMime(data: string): OptimizedImageMime | null {
   if (typeof data !== 'string' || data.length < 8 || typeof atob !== 'function') return null;
   let bytes: Uint8Array;
@@ -276,16 +247,37 @@ async function sniffBlobMime(blob: Blob): Promise<OptimizedImageMime | null> {
   }
 }
 
+function base64Bytes(data: string): Uint8Array<ArrayBuffer> {
+  const decode = nativeBase64Decoder();
+  if (decode) return decode(data);
+  const binary = atob(data);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
 /** Decode raw base64 into a Blob with the given MIME type (for canvas/picker paths). */
 export function base64ToBlob(data: string, mediaType: string): Blob | null {
-  if (typeof atob !== 'function' || typeof Blob === 'undefined') return null;
   try {
-    const binary = atob(data);
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index += 1) {
-      bytes[index] = binary.charCodeAt(index);
-    }
-    return new Blob([bytes], { type: mediaType });
+    return new Blob([base64Bytes(data)], { type: mediaType });
+  } catch {
+    return null;
+  }
+}
+
+// Canvas only encodes a single frame. Before decoding a potentially animated
+// container, require an unambiguous still image. A failed read, a malformed
+// length or an unsupported container keeps the original payload untouched.
+async function stillImageBlob(input: OptimizeImageInput): Promise<Blob | null> {
+  const { blob, data, mediaType } = input;
+  if (blob && blob.size > OPTIMIZED_MAX_BYTES) return null;
+  if (!blob && (typeof data !== 'string' || data.length > Math.ceil(OPTIMIZED_MAX_BYTES / 3) * 4)) return null;
+  try {
+    const bytes = blob ? new Uint8Array(await blob.arrayBuffer()) : base64Bytes(data);
+    // The full-size decoder uses imageOrientation: from-image. Thumbnails
+    // crop before drawing and therefore leave EXIF images to the browser.
+    if (bytes.length > OPTIMIZED_MAX_BYTES || !staticImageSize(bytes, mediaType, { allowExif: true })) return null;
+    return blob ?? new Blob([bytes], { type: mediaType });
   } catch {
     return null;
   }
@@ -448,7 +440,7 @@ export async function optimizeImageData(input: OptimizeImageInput): Promise<Opti
   if (typeof createImageBitmap !== 'function') return original;
   if (!Number.isFinite(input.size) || input.size <= 0) return original;
 
-  const blob = input.blob ?? base64ToBlob(input.data, input.mediaType);
+  const blob = await stillImageBlob(input);
   if (!blob) return original;
 
   let bitmap: ImageBitmap | null = null;

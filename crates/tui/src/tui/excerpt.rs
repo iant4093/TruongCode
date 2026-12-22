@@ -11,11 +11,14 @@ use super::state::{AppState, Effect, NoticeKind, Overlay};
 #[path = "local_context.rs"]
 mod context;
 pub(super) mod file;
-pub(super) use context::{command, Intent, DIRECT, USAGE};
+use crate::reference::{ReferenceRequest, Reviewed};
+pub(super) use context::{command, Intent, Typed, DIRECT, REFERENCE_USAGE, USAGE};
+use opencode_integrations::config::ConfigScope;
+use zeroize::Zeroizing;
 
 const MAX_LINES: usize = 200;
 const SNIPPET_LIMIT: usize = 16 * 1024;
-const DRAFT_LIMIT: usize = 64 * 1024;
+pub(super) const DRAFT_LIMIT: usize = 64 * 1024;
 const INVALID: &str = "Use @file#7, @file#7-12 or @file#7- with up to 200 lines.";
 pub(super) const STALE: &str = "File, draft or chat changed. Select the lines again.";
 pub(super) const UNSUPPORTED: &str = "Choose an indexed workspace text file without links.";
@@ -23,6 +26,7 @@ pub(super) const TOO_LONG: &str = "Choose up to 200 lines and 16 KiB from a file
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Resolve,
     Read,
     Insert,
     Cancel,
@@ -129,6 +133,7 @@ pub(super) struct Ticket {
     pub(super) session: Uuid,
     pub(super) path: String,
     pub(super) source: Source,
+    pub(super) reference: Option<ReferenceRequest>,
     pub(super) model: String,
     workspace: PathBuf,
     agent: Option<String>,
@@ -139,8 +144,38 @@ pub(super) struct Ticket {
     selected: usize,
 }
 
+pub(super) fn scope_label(scope: ConfigScope) -> &'static str {
+    match scope {
+        ConfigScope::Global => "Global",
+        ConfigScope::Project => "Project",
+    }
+}
+
 impl Ticket {
+    pub(super) fn named(&self) -> bool {
+        self.source.context() && context::reference(&self.draft)
+    }
+
     pub(super) fn label(&self) -> String {
+        if self.named() {
+            if let Some(request) = &self.reference {
+                let kind = if request.directory() {
+                    "folder"
+                } else {
+                    "file"
+                };
+                return format!(
+                    "{} {kind} · {}",
+                    scope_label(request.scope()),
+                    request.spec()
+                );
+            }
+            return if self.path.is_empty() {
+                "Use /reference NAME/file or /reference NAME/dir/".into()
+            } else {
+                "Named local reference".into()
+            };
+        }
         match self.source {
             Source::Range(lines) => format!("{}{}", self.path, lines.label()),
             Source::Context {
@@ -238,12 +273,38 @@ pub(super) fn format_lines(
     Ok((content, plain))
 }
 
+/// Equality ties the preview to the authorized object that produced it.
+/// Identical text from a different source cannot replace that review.
+#[derive(Clone)]
+pub(super) struct ReferencePreview {
+    pub(super) value: Arc<Reviewed>,
+    pub(super) content: Arc<Zeroizing<String>>,
+}
+impl PartialEq for ReferencePreview {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.value, &other.value) && Arc::ptr_eq(&self.content, &other.content)
+    }
+}
+impl Eq for ReferencePreview {}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Phase {
     Confirm,
     Reading,
     Preview(Snippet),
+    Catalog(Arc<str>),
+    Reference(ReferencePreview),
     Failed(&'static str),
+}
+impl Phase {
+    pub(super) fn text(&self) -> Option<&str> {
+        match self {
+            Self::Preview(value) => Some(&value.content),
+            Self::Catalog(names) => Some(names),
+            Self::Reference(value) => Some(&value.content),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -360,6 +421,7 @@ impl AppState {
             session,
             path: path.to_owned(),
             source,
+            reference: None,
             model: self.displayed_model().to_owned(),
             workspace: self.workspace_root.clone(),
             agent: self.active_agent.clone(),
@@ -451,7 +513,9 @@ impl AppState {
         if key.kind == KeyEventKind::Press && review.visible {
             let action = match review.phase {
                 Phase::Confirm if plain && key.code == KeyCode::Enter => Some(Action::Read),
-                Phase::Preview(_) if ctrl && matches!(key.code, KeyCode::Char('y' | 'Y')) => {
+                Phase::Preview(_) | Phase::Reference(_)
+                    if ctrl && matches!(key.code, KeyCode::Char('y' | 'Y')) =>
+                {
                     Some(Action::Insert)
                 }
                 _ => None,
@@ -463,7 +527,7 @@ impl AppState {
                 return vec![Effect::Excerpt { request, action }];
             }
         }
-        if plain && matches!(review.phase, Phase::Preview(_)) {
+        if plain && review.phase.text().is_some() {
             let max = review.total.saturating_sub(review.page);
             let offset = review.offset.min(max);
             review.offset = match key.code {

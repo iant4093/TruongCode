@@ -177,6 +177,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("/copy", "Copy the last reply · /copy id or /copy chat"),
     ("/goal", "Review an objective · /goal pause, resume or clear"),
     ("/context", "File text or folder names · . lists the project"),
+    ("/reference", "List aliases or preview NAME/path · / ends folders"),
     ("/lineage", "Open a fork’s source or a direct copy"),
     ("Ctrl+X L or /problems", "Filter live diagnostics · Tab by severity"),
     ("Ctrl+X . or Ctrl+F2", "Next favorite model"),
@@ -673,7 +674,7 @@ impl AppState {
             }
             if super::excerpt::command(&self.composer.text()) {
                 if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
-                    self.request_context();
+                    return self.request_context();
                 }
                 return Vec::new();
             }

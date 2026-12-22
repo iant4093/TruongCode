@@ -6779,6 +6779,96 @@ html[data-resolved-scheme='light'] .move-target-glyph {
   align-items: center;
 }
 
+.palette-panel.reference-picker {
+  margin: auto;
+  width: min(480px, calc(100vw - 24px));
+  max-height: calc(100dvh - 88px);
+  padding: 0;
+  color: var(--text-primary);
+  overflow: auto;
+}
+
+.reference-picker::backdrop { background: rgb(0 0 0 / 65%); }
+
+.reference-head,
+.reference-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+}
+
+.reference-head { border-bottom: 1px solid var(--border-subtle); }
+.reference-head strong { font-weight: 500; }
+.reference-picker .palette-search { height: 48px; }
+.reference-picker .palette-search .button { flex: none; }
+
+.reference-list {
+  max-height: min(320px, 36dvh);
+  min-height: 60px;
+  padding: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.reference-list:empty { min-height: 0; padding: 0; }
+
+.reference-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.reference-option:hover { background: var(--surface-input); }
+.reference-option[aria-selected="true"] {
+  background: color-mix(in srgb, var(--text-primary) 11%, transparent);
+  box-shadow: inset 2px 0 var(--text-secondary);
+}
+.reference-option > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.reference-option bdi { display: block; }
+
+.reference-description,
+.reference-info {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.reference-description {
+  margin-top: 2px;
+  max-height: 3em;
+  overflow: hidden;
+}
+
+.reference-info {
+  padding: 10px 14px 4px;
+  overflow-wrap: anywhere;
+}
+
+.reference-info pre {
+  margin: 6px 0;
+  padding: 6px 8px;
+  background: var(--surface-input);
+  border-radius: 6px;
+}
+
+.reference-info [role="alert"] {
+  margin-top: 4px;
+  color: var(--danger-text);
+}
+
+.reference-actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  padding-bottom: 14px;
+}
+
 .plus-menu-hint {
   flex: none;
   margin-left: auto;

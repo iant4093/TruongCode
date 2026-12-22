@@ -1094,6 +1094,11 @@ impl Host {
             if matches!(self.state.overlay, Overlay::Files { .. }) {
                 self.state.file_menu.invalidate_view();
             }
+            if let Overlay::Excerpt(review) = &mut self.state.overlay {
+                review.visible = false;
+                review.grant_visible = None;
+                review.armed = None;
+            }
             if let Overlay::Workspaces(menu) = &mut self.state.overlay {
                 menu.invalidate();
             }

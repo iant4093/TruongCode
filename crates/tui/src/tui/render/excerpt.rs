@@ -4,8 +4,20 @@ use super::{
 };
 use crate::tui::excerpt::{Phase, Review};
 
-fn confirmation(directory: bool) -> &'static str {
-    if directory {
+fn confirmation(review: &Review) -> &'static str {
+    if review
+        .ticket
+        .reference
+        .as_ref()
+        .is_some_and(|target| target.scope() == opencode_integrations::config::ConfigScope::Global)
+    {
+        return if review.ticket.source.directory() {
+            "This global folder may be outside the project. Enter previews names only. Ctrl+Y adds the listing to your draft. Nothing is sent."
+        } else {
+            "This global file may be outside the project. Enter previews text. Ctrl+Y adds it to your draft. Nothing is sent."
+        };
+    }
+    if review.ticket.source.directory() {
         "Enter previews visible names only. Ctrl+Y adds the listing to your draft. Nothing is sent."
     } else {
         "Enter previews text. Ctrl+Y adds the full preview to your draft. Nothing is sent."
@@ -13,27 +25,35 @@ fn confirmation(directory: bool) -> &'static str {
 }
 
 fn layout(area: Rect, review: &Review) -> (Rect, Vec<Line<'static>>, usize) {
+    // Use extra space for long alias-relative names. The entire source
+    // and confirmation must fit before Enter can authorize a read.
+    let (columns, rows) = if review.ticket.reference.is_some() && review.ticket.path.len() > 200 {
+        (180, 42)
+    } else {
+        (102, 24)
+    };
     let rect = centered_rect(
         area,
-        area.width.saturating_sub(2).min(102),
-        area.height.saturating_sub(2).min(24),
+        area.width.saturating_sub(2).min(columns),
+        area.height.saturating_sub(2).min(rows),
     );
     let width = usize::from(rect.width.saturating_sub(2));
     if width < 36 {
         return (rect, Vec::new(), 0);
     }
-    let path = render_text_block(&review.ticket.label(), width, Style::new(), &[]);
+    let label = review.ticket.label();
+    let path = if review.ticket.named() {
+        super::markdown::wrap_ranges(&label, width, super::WrapMode::Hard)
+            .into_iter()
+            .map(|range| super::workspace_paths::path_line(&label[range]))
+            .collect()
+    } else {
+        render_text_block(&label, width, Style::new(), &[])
+    };
     let page = usize::from(rect.height.saturating_sub(5)).saturating_sub(path.len());
     if review.ticket.source.context()
         && matches!(review.phase, Phase::Confirm)
-        && page
-            < render_text_block(
-                confirmation(review.ticket.source.directory()),
-                width,
-                Style::new(),
-                &[],
-            )
-            .len()
+        && page < render_text_block(confirmation(review), width, Style::new(), &[]).len()
     {
         return (rect, path, 0);
     }
@@ -45,10 +65,10 @@ pub(super) fn prepare(area: Rect, review: &mut Review, unobscured: bool) {
     review.visible = unobscured && page >= 3;
     review.armed = None;
     review.page = page;
-    if let Phase::Preview(snippet) = &review.phase {
+    if let Some(text) = review.phase.text() {
         if review.visible {
             let width = usize::from(rect.width.saturating_sub(2));
-            review.total = render_text_block(&snippet.content, width, Style::new(), &[]).len();
+            review.total = render_text_block(text, width, Style::new(), &[]).len();
             review.offset = review.offset.min(review.total.saturating_sub(page));
         }
     }
@@ -61,7 +81,10 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, review: &Review, theme: &Theme
         Phase::Confirm if source.directory() => "List this folder?",
         Phase::Confirm if source.context() => "Read this file?",
         Phase::Confirm => "Read file lines?",
+        Phase::Reading if review.ticket.named() => "Checking local reference",
         Phase::Reading if source.directory() => "Checking folder access",
+        Phase::Catalog(_) => "Named references",
+        Phase::Reference(_) => "Preview reference",
         Phase::Reading => "Checking file access",
         Phase::Preview(_) if source.context() => "Preview local context",
         Phase::Preview(_) => "Preview selected lines",
@@ -88,14 +111,16 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, review: &Review, theme: &Theme
     let normal = Style::new().fg(theme.text);
     match &review.phase {
         Phase::Confirm if source.context() => {
-            let message = confirmation(source.directory());
+            let message = confirmation(review);
             lines.extend(render_text_block(message, width, normal, &[]));
         }
         Phase::Confirm => {
             lines.extend(render_text_block("Read the selected lines for a local preview. Nothing is sent. Use Ctrl+Y on the preview to add the text to your draft.",width,normal,&[]));
         }
         Phase::Reading => {
-            let what = if source.directory() {
+            let what = if review.ticket.named() {
+                "Checking reference…"
+            } else if source.directory() {
                 "Checking folder access…"
             } else {
                 "Waiting for the file…"
@@ -110,12 +135,21 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, review: &Review, theme: &Theme
                 &[],
             ));
         }
-        Phase::Preview(snippet) => {
-            let body = render_text_block(&snippet.content, width, normal, &[]);
+        Phase::Preview(_) | Phase::Reference(_) | Phase::Catalog(_) => {
+            let Some(text) = review.phase.text() else {
+                return;
+            };
+            let body = render_text_block(text, width, normal, &[]);
             let count = body.len();
             let start = review.offset.min(count.saturating_sub(page));
             lines.extend(body.into_iter().skip(start).take(page));
-            let status = if count > page {
+            let status = if matches!(review.phase, Phase::Catalog(_)) {
+                if count > page {
+                    format!("Rows {}–{} of {count} · PgUp/PgDn", start + 1, start + page)
+                } else {
+                    "Esc to return to your draft".to_owned()
+                }
+            } else if count > page {
                 format!(
                     "Rows {}–{} of {count} · insert all",
                     start + 1,

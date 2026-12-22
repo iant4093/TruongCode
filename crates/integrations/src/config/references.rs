@@ -1,0 +1,271 @@
+//! User-initiated local references. Loading metadata never visits a reference
+//! directory, contacts a remote, reads instructions or changes agent access.
+//! Resolving a name is not authority to open its target.
+
+use super::{fs_util, ConfigPaths, ConfigScope};
+use opencode_core::resolve_path;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+const MAX_ENTRIES: usize = 256;
+
+/// Failure to inspect the config. Keep TOML excerpts and paths out of UI
+/// errors because the rest of a config can contain credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum ReferenceError {
+    #[error("Could not read local references. Check your configuration.")]
+    Unavailable,
+    #[error("Too many references. Use at most 256 aliases per configuration file.")]
+    TooMany,
+}
+
+/// A local alias. Never log, serialize or pass its source path to the model.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalReference {
+    pub name: String,
+    pub description: Option<String>,
+    pub scope: ConfigScope,
+    pub hidden: bool,
+    directory: PathBuf,
+}
+
+impl LocalReference {
+    /// Lexical path only. The user-facing attachment picker must recheck
+    /// ancestry, permissions and file identity before reading any data.
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+}
+
+/// A snapshot of the two config layers. Hidden aliases require an exact
+/// user spelling. Neither hidden nor unsupported suggestions are enumerated.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ReferenceCatalog {
+    entries: BTreeMap<String, LocalReference>,
+    omitted: usize,
+}
+
+/// Path-free view for a user-facing picker or offline CLI. No serialization
+/// is implemented for the underlying catalog, which knows private paths.
+#[derive(Clone, Serialize)]
+pub struct ReferenceList {
+    pub references: Vec<ReferenceInfo>,
+    pub omitted: usize,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ReferenceInfo {
+    pub name: String,
+    pub description: Option<String>,
+    pub scope: ConfigScope,
+}
+
+impl ReferenceCatalog {
+    pub fn listing(&self) -> ReferenceList {
+        ReferenceList {
+            references: self
+                .visible()
+                .map(|entry| ReferenceInfo {
+                    name: entry.name.clone(),
+                    description: entry.description.clone(),
+                    scope: entry.scope,
+                })
+                .collect(),
+            omitted: self.omitted(),
+        }
+    }
+    pub fn get(&self, name: &str) -> Option<&LocalReference> {
+        self.entries.get(name)
+    }
+    pub fn visible(&self) -> impl Iterator<Item = &LocalReference> {
+        self.entries.values().filter(|row| !row.hidden)
+    }
+    /// Invalid, unsupported and shadowed entries without disclosing values.
+    pub fn omitted(&self) -> usize {
+        self.omitted
+    }
+}
+
+#[derive(Deserialize)]
+struct Document {
+    reference: Option<toml::Value>,
+    references: Option<toml::Value>,
+}
+
+pub fn load_references(paths: &ConfigPaths) -> Result<ReferenceCatalog, ReferenceError> {
+    let home = directories::BaseDirs::new();
+    load(paths, home.as_ref().map(|base| base.home_dir()))
+}
+
+fn load(paths: &ConfigPaths, home: Option<&Path>) -> Result<ReferenceCatalog, ReferenceError> {
+    let mut catalog = ReferenceCatalog::default();
+    let mut reserved = HashSet::new();
+    for (scope, path) in [
+        (ConfigScope::Global, &paths.global_config),
+        (ConfigScope::Project, &paths.project_config),
+    ] {
+        let text = match scope {
+            ConfigScope::Global => fs_util::read_optional_text(path),
+            ConfigScope::Project => fs_util::read_project_text(&paths.workspace_root, path),
+        }
+        .map_err(|_| ReferenceError::Unavailable)?;
+        let Some(text) = text.map(Zeroizing::new) else {
+            continue;
+        };
+        let base = path.parent().ok_or(ReferenceError::Unavailable)?;
+        let doc: Document = toml::from_str(&text).map_err(|_| ReferenceError::Unavailable)?;
+        let mut rows = BTreeMap::new();
+        for section in [doc.reference, doc.references].into_iter().flatten() {
+            let toml::Value::Table(table) = section else {
+                return Err(ReferenceError::Unavailable);
+            };
+            rows.extend(table);
+            if rows.len() > MAX_ENTRIES {
+                return Err(ReferenceError::TooMany);
+            }
+        }
+        for (name, value) in rows {
+            // Even a missing, invalid or unsupported global target reserves
+            // its name. A checkout cannot redirect an existing attachment.
+            let key = name.to_lowercase();
+            if scope == ConfigScope::Global {
+                reserved.insert(key);
+            } else if reserved.contains(&key) {
+                catalog.omitted += 1;
+                continue;
+            }
+            if let Some(row) = parse(&name, &value, scope, base, &paths.workspace_root, home) {
+                catalog.entries.insert(name, row);
+            } else {
+                catalog.omitted += 1;
+            }
+        }
+    }
+    Ok(catalog)
+}
+
+fn unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
+}
+
+fn parse(
+    name: &str,
+    value: &toml::Value,
+    scope: ConfigScope,
+    base: &Path,
+    workspace: &Path,
+    home: Option<&Path>,
+) -> Option<LocalReference> {
+    if name.is_empty()
+        || name.len() > 80
+        || name.starts_with(['.', '-'])
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return None;
+    }
+    let (path, description, hidden) = match value {
+        toml::Value::String(path)
+            if path.starts_with(['.', '/', '~']) || Path::new(path).is_absolute() =>
+        {
+            (path.as_str(), None, false)
+        }
+        toml::Value::Table(table)
+            if !table.contains_key("repository") && !table.contains_key("branch") =>
+        {
+            let description = match table.get("description") {
+                Some(value) => Some(value.as_str()?.trim())
+                    .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(unsafe_char))
+                    .map(str::to_owned),
+                None => None,
+            };
+            let hidden = match table.get("hidden") {
+                Some(value) => value.as_bool()?,
+                None => false,
+            };
+            (table.get("path")?.as_str()?, description, hidden)
+        }
+        _ => return None,
+    };
+    if path.trim().is_empty()
+        || path.len() > 4096
+        || path.chars().any(unsafe_char)
+        || path.starts_with("//")
+        || path.starts_with("\\\\")
+        || path.contains("://")
+    {
+        return None;
+    }
+    #[cfg(not(windows))]
+    if path.contains(['\\', ':']) {
+        return None;
+    }
+    #[cfg(windows)]
+    if path.bytes().filter(|c| *c == b':').count() > 1
+        || (path.contains(':')
+            && !matches!(Path::new(path).components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_))))
+        || (Path::new(path).has_root() && !Path::new(path).is_absolute())
+        || (path.contains(':') && !Path::new(path).is_absolute())
+    {
+        return None;
+    }
+    let directory = if let Some(relative) = path.strip_prefix("~/") {
+        if scope != ConfigScope::Global
+            || relative.is_empty()
+            || relative.starts_with(['/', '\\'])
+            || Path::new(relative).is_absolute()
+        {
+            return None;
+        }
+        resolve_path(home?, Path::new(relative))
+    } else {
+        if path.starts_with('~') {
+            return None;
+        }
+        resolve_path(base, Path::new(path))
+    };
+    if !directory.is_absolute() || directory.parent().is_none() {
+        return None;
+    }
+    if scope == ConfigScope::Project {
+        let inside = directory.strip_prefix(workspace).ok()?;
+        if inside
+            .iter()
+            .any(|part| part.to_string_lossy().starts_with('.'))
+        {
+            return None;
+        }
+    }
+    Some(LocalReference {
+        name: name.to_owned(),
+        description,
+        scope,
+        hidden,
+        directory,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tilde_resolves_only_with_an_explicit_home_under_global_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let value = toml::Value::String("~/docs".into());
+        let parse_for = |scope, home| parse("docs", &value, scope, base, base, home);
+        assert_eq!(
+            parse_for(ConfigScope::Global, Some(base))
+                .unwrap()
+                .directory(),
+            base.join("docs")
+        );
+        assert!(parse_for(ConfigScope::Global, None).is_none());
+        assert!(parse_for(ConfigScope::Project, Some(base)).is_none());
+    }
+}

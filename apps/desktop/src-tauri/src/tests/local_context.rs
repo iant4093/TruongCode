@@ -326,3 +326,189 @@ async fn local_context_review_freezes_user_selection_then_sends_and_persists_bef
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+fn reference_fixture(fixture: &WorkspaceFixture) -> std::path::PathBuf {
+    let root = fixture._root.path().join("private-source-folder");
+    std::fs::create_dir_all(root.join("nested")).unwrap();
+    std::fs::write(root.join("sample.txt"), "content\n").unwrap();
+    std::fs::write(root.join("nested/private.txt"), "NEVER ATTACHED").unwrap();
+    std::fs::write(root.join(".env"), "NEVER ATTACHED").unwrap();
+    std::fs::create_dir_all(&fixture.paths.global_config_dir).unwrap();
+    std::fs::write(&fixture.paths.global_config,"[references]\nguide={path='../../private-source-folder',description='Notes'}\nquiet={path='../../private-source-folder',hidden=true}\n").unwrap();
+    root
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_reference_commands_expose_only_visible_metadata_and_ignore_webview_file_paths() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let root = reference_fixture(&fixture);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let key = runtime.begin_new_thread().await.unwrap().workspace_path;
+    let listed = invoke_ipc(
+        &webview,
+        "list_local_references",
+        json!({"workspacePath":key,"sessionId":null}),
+    )
+    .unwrap();
+    assert_eq!(
+        listed,
+        json!({"references":[{"name":"guide","description":"Notes","scope":"global"}],"omitted":0})
+    );
+    assert!(invoke_ipc(
+        &webview,
+        "list_local_references",
+        json!({"workspacePath":"wrong","sessionId":null})
+    )
+    .is_err());
+    for (name, scope) in [
+        ("guide/sample.txt", "global"),
+        ("guide", "project"),
+        ("quiet", "global"),
+        ("../guide", "project"),
+    ] {
+        let error=invoke_ipc(&webview,"pick_local_reference",json!({
+            "workspacePath":key,"sessionId":null,"name":name,"expectedScope":scope,"directory":false,
+            "path":root.join("sample.txt")
+        })).unwrap_err();
+        assert_eq!(
+            error,
+            "This reference is unavailable. Check its configuration and permissions."
+        );
+    }
+    assert!(provider.requests().is_empty());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_reference_selection_stays_in_the_reviewed_folder_and_never_sends_by_itself() {
+    use opencode_integrations::config::ConfigScope;
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let root = reference_fixture(&fixture);
+    let (app, _) = start_runtime(&fixture).await;
+    let key = app.begin_new_thread().await.unwrap().workspace_path;
+    let scope = Some(ConfigScope::Global);
+    let folder = app
+        .pick_local_reference_with(&key, None, "guide".into(), scope, true, |dir, reply| {
+            assert_eq!(dir.canonicalize().unwrap(), root.canonicalize().unwrap());
+            reply(Some(FilePath::Path(dir.to_owned())));
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let names = "nested/\nsample.txt";
+    assert_eq!(
+        serde_json::to_value(&folder).unwrap(),
+        json!({"media_type":DIRECTORY_TYPE,"name":"guide","data":names,"size":names.len()})
+    );
+    let file = app
+        .pick_local_reference_with(&key, None, "quiet".into(), None, false, |dir, reply| {
+            reply(Some(FilePath::Path(dir.join("sample.txt"))));
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&file).unwrap(),
+        json!({"media_type":FILE_TYPE,"name":"sample.txt","data":"content\n","size":8})
+    );
+    for choice in [
+        FilePath::Path(root.clone()),
+        FilePath::Path(root.join(".env")),
+        FilePath::Path(fixture.paths.project_config.clone()),
+        FilePath::Path("sample.txt".into()),
+        FilePath::Url(tauri::Url::from_file_path(root.join("sample.txt")).unwrap()),
+    ] {
+        let error = app
+            .pick_local_reference_with(&key, None, "guide".into(), scope, false, |_, reply| {
+                reply(Some(choice))
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            "Choose a readable file or folder inside the reference."
+        );
+    }
+    assert!(app
+        .pick_local_reference_with(&key, None, "guide".into(), scope, false, |_, reply| reply(
+            None
+        ))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(provider.requests().is_empty());
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reference_dialog_shares_picker_ownership_and_revokes_on_reload_chat_switch_and_config_changes(
+) {
+    use opencode_integrations::config::ConfigScope;
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let root = reference_fixture(&fixture);
+    let (app, _) = start_runtime(&fixture).await;
+    let key = app.begin_new_thread().await.unwrap().workspace_path;
+    let id = app.new_session().await.unwrap().session.id;
+    for action in 0..3 {
+        let (open, opened) = tokio::sync::oneshot::channel();
+        let (picker, workspace) = (app.clone(), key.clone());
+        let task = tokio::spawn(async move {
+            picker
+                .pick_local_reference_with(
+                    &workspace,
+                    Some(id),
+                    "guide".into(),
+                    Some(ConfigScope::Global),
+                    false,
+                    move |_, reply| {
+                        let _ = open.send(reply);
+                    },
+                )
+                .await
+        });
+        let reply = opened.await.unwrap();
+        let duplicate = app
+            .pick_local_context_with(&key, Some(id), false, |_| panic!("two dialogs open"))
+            .await;
+        assert!(duplicate.err().unwrap().contains("already open"));
+        match action {
+            0 => {
+                app.new_session().await.unwrap();
+                app.load_session(&id.to_string()).await.unwrap();
+            }
+            1 => app.disconnect_reviews(false),
+            _ => std::fs::write(
+                &fixture.paths.global_config,
+                "[references]\nguide='./different'\n",
+            )
+            .unwrap(),
+        }
+        reply(Some(FilePath::Path(root.join("sample.txt"))));
+        let error = task.await.unwrap().err().unwrap();
+        if action < 2 {
+            assert!(error.contains("active chat changed"));
+        } else {
+            assert_eq!(
+                error,
+                "Choose a readable file or folder inside the reference."
+            );
+        }
+    }
+    assert!(provider.requests().is_empty());
+    app.shutdown().await;
+    provider.shutdown().await;
+}

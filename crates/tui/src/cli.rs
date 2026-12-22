@@ -119,6 +119,7 @@ pub mod debug;
 mod display;
 pub mod distribution;
 mod interactive;
+mod references;
 pub use interactive::{InteractiveArgs, MiniArgs};
 pub mod doctor;
 pub mod history;
@@ -187,6 +188,12 @@ pub enum Command {
     Mini(MiniArgs),
     /// Run one prompt headlessly and exit with a status code.
     Run(RunArgs),
+    /// List visible local references without reading their contents.
+    References {
+        /// Print names, descriptions and scope as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect the current Git repository and its worktrees.
     #[command(subcommand)]
     Worktree(worktree::WorktreeCommand),
@@ -247,8 +254,8 @@ pub enum RunFormat {
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 #[command(group(clap::ArgGroup::new("run_source").args(["continue_session","session"])))]
 pub struct RunArgs {
-    /// Prompt to send to the agent. Optional with --stdin, --context-file or --file.
-    #[arg(required_unless_present_any = ["files", "stdin", "context_files"])]
+    /// Prompt to send to the agent. Optional with --stdin, --context-file, --reference or --file.
+    #[arg(required_unless_present_any = ["files", "stdin", "context_files","references"])]
     pub prompt: Vec<String>,
     /// Start a new Build chat in a fresh Git worktree based on HEAD.
     /// Use --worktree=name or let the CLI generate a name. Files supplied as
@@ -270,6 +277,14 @@ pub struct RunArgs {
     /// contents after the prompt and stdin. Session history stores this text.
     #[arg(long = "context-file", value_name = "PATH")]
     pub context_files: Vec<PathBuf>,
+    /// Attach a named local reference as text or a shallow folder listing.
+    ///
+    /// Use NAME or NAME/dir/ to send names only, or NAME/file.txt for text.
+    /// Repeat to attach more items. Shares the --context-file limits and
+    /// history. Resolves in the invoking workspace, even with --worktree.
+    /// Run opencode-rs references to list configured names.
+    #[arg(long = "reference", value_name = "NAME[/PATH]")]
+    pub references: Vec<String>,
     /// Attach UTF-8 text, PNG, JPEG, WebP, GIF or PDF files. May be repeated.
     /// A directory attaches only its immediate, non-hidden file and folder
     /// names. Text and lists share the --context-file budget and precede media.
@@ -807,6 +822,7 @@ async fn dispatch(command: Command, auto: bool) -> Result<i32, CliError> {
         Command::Mini(args) => Box::pin(interactive::launch_mini(args)).await,
         Command::Worktree(operation) => worktree::command(operation).await,
         Command::Run(args) => Box::pin(run_command(args)).await,
+        Command::References { json } => references::list(json),
         Command::Sessions(args) => sessions_command(args, false).await,
         Command::Session(args) => session::command(args).await,
         Command::Artifact(args) => artifact::command(args),
@@ -921,17 +937,18 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
         }
     });
     let mut context_bytes = 0;
-    if args.stdin || !args.context_files.is_empty() {
+    if args.stdin || !args.context_files.is_empty() || !args.references.is_empty() {
         let mut text = (!args.prompt.is_empty()).then(|| args.prompt.join(" "));
         if args.stdin {
             text = Some(stdin::read_prompt(text)?);
         }
-        if !args.context_files.is_empty() {
+        if !args.context_files.is_empty() || !args.references.is_empty() {
             let (with_context, bytes) = context::append(
                 text,
                 &args.context_files,
                 explicit_text_count,
                 args.files.len(),
+                &args.references,
             )?;
             context_bytes = bytes;
             text = Some(with_context);

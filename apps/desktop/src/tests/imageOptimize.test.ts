@@ -40,7 +40,18 @@ function magicBlob(type: 'image/webp' | 'image/jpeg' | 'image/png', size: number
   return new Blob([bytes], { type });
 }
 
-const PNG_B64 = b64([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+// The canvas mocks control decoded dimensions. Actual 1×1 still containers
+// allow the separate frame and length checks to run before decode.
+const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOYysDwHwADWAGV+ErUsAAAAABJRU5ErkJggg==';
+const JPEG_B64 =
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDREN' +
+  'Dg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ' +
+  'EBAQEBAQEBAQEBAQEBD/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAn/xAAUEAEAAAAAAAAAAAAA' +
+  'AAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAAP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AJVAA//Z';
+
+function stillBlob(base64: string, type: string) {
+  return new Blob([Uint8Array.from(atob(base64), (c) => c.charCodeAt(0))], { type });
+}
 
 interface FakeEncodeCall {
   type: string;
@@ -375,7 +386,7 @@ describe('T63 optimizeImageData (canvas pipeline, stubbed)', () => {
       mediaType: 'image/png',
       data: PNG_B64,
       size: 100_000,
-      blob: new Blob([new Uint8Array(16)], { type: 'image/png' }),
+      blob: stillBlob(PNG_B64, 'image/png'),
     });
     expect(smallOriginal.optimization).toBeUndefined();
     expect(smallOriginal.data).toBe(PNG_B64);
@@ -391,7 +402,7 @@ describe('T63 optimizeImageData (canvas pipeline, stubbed)', () => {
       mediaType: 'image/png',
       data: PNG_B64,
       size: 100_000,
-      blob: new Blob([new Uint8Array(16)], { type: 'image/png' }),
+      blob: stillBlob(PNG_B64, 'image/png'),
     });
     expect(bogus.optimization).toBeUndefined();
     expect(bogus.data).toBe(PNG_B64);
@@ -413,9 +424,9 @@ describe('T63 optimizeImageData (canvas pipeline, stubbed)', () => {
     installFakeCanvas(opaque);
     const jpeg = await optimizeImageData({
       mediaType: 'image/jpeg',
-      data: PNG_B64,
+      data: JPEG_B64,
       size: 100_000,
-      blob: new Blob([new Uint8Array(16)], { type: 'image/jpeg' }),
+      blob: stillBlob(JPEG_B64, 'image/jpeg'),
     });
     expect(opaque.calls.map((call) => call.type)).toEqual(['image/webp', 'image/jpeg']);
     expect(jpeg.media_type).toBe('image/jpeg');
@@ -436,7 +447,7 @@ describe('T63 optimizeImageData (canvas pipeline, stubbed)', () => {
       mediaType: 'image/png',
       data: PNG_B64,
       size: 100_000,
-      blob: new Blob([new Uint8Array(16)], { type: 'image/png' }),
+      blob: stillBlob(PNG_B64, 'image/png'),
     });
     expect(transparent.calls.map((call) => call.type)).toEqual(['image/webp', 'image/png']);
     expect(png.media_type).toBe('image/png');

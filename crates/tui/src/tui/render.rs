@@ -2022,7 +2022,8 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             use super::excerpt::Phase;
             match review.phase {
                 Phase::Confirm => add_key_hint(&mut spans, "Enter", "read for preview", theme),
-                Phase::Preview(_) => {
+                Phase::Catalog(_) => add_key_hint(&mut spans, "PgUp/Dn", "read", theme),
+                Phase::Preview(_) | Phase::Reference(_) => {
                     add_key_hint(&mut spans, "Ctrl+Y", "insert text", theme);
                     add_key_hint(&mut spans, "PgUp/Dn", "read", theme);
                 }
@@ -4645,11 +4646,6 @@ fn render_help(
                 .filter(|(key, _)| named_command(key))
                 .map(binding),
         );
-        content.push(Line::from(Span::styled(
-            "Editing a draft",
-            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-        )));
-        append_help_rows(&mut content, inner_width, EDIT_BINDINGS.iter().map(binding));
     }
     content.push(Line::from(Span::styled(
         if leader {
@@ -4660,6 +4656,13 @@ fn render_help(
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
     )));
     append_help_rows(&mut content, inner_width, keys(true));
+    if !leader {
+        content.push(Line::from(Span::styled(
+            "Editing a draft",
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        )));
+        append_help_rows(&mut content, inner_width, EDIT_BINDINGS.iter().map(binding));
+    }
     let wrapped: Vec<Line<'static>> = content
         .into_iter()
         .flat_map(|line| {

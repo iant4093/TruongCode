@@ -26,7 +26,6 @@ import {
   CornerDownRight,
   FileText,
   GitFork,
-  ImageOff,
   Minimize2,
   Quote as QuoteIcon,
   RotateCcw,
@@ -35,8 +34,8 @@ import {
   TextSelect,
   X,
 } from 'lucide-react';
-import type { ImageAttachmentInput, McpAppLink } from '../contract';
-import { imageAltText, imageDataUrl } from '../lib/attachments';
+import type { McpAppLink } from '../contract';
+import { ImageThumbnail } from './ImageThumbnail';
 import { ImageLightbox, type PreviewImage } from './ImageLightbox';
 import { StoredPrompt } from './AttachmentContext';
 import { historyContext } from '../lib/localContextHistory';
@@ -266,59 +265,6 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, messageId
         </button>
       )}
     </>
-  );
-}
-
-/**
- * One user image attachment in the transcript: a constrained thumbnail button
- * that opens the lightbox. `loading` shows a quiet shimmer until the data URL
- * decodes; `error` swaps in an icon + filename fallback so a corrupt payload
- * never leaves a broken-image glyph.
- */
-function AttachmentThumb({
-  image,
-  onOpen,
-}: {
-  image: ImageAttachmentInput;
-  onOpen: (preview: PreviewImage, trigger: HTMLElement) => void;
-}) {
-  const [state, setState] = useState<'loading' | 'loaded' | 'error'>('loading');
-  const alt = imageAltText(image.name);
-  if (state === 'error') {
-    return (
-      <span
-        className="turn-attachment turn-attachment-fallback"
-        role="img"
-        aria-label={`${alt} — preview unavailable`}
-        title={alt}
-      >
-        <ImageOff size={16} aria-hidden="true" />
-        <span className="turn-attachment-fallback-name">{alt}</span>
-      </span>
-    );
-  }
-  const src = imageDataUrl(image.media_type, image.data);
-  return (
-    <button
-      type="button"
-      className={`turn-attachment${state === 'loading' ? ' is-loading' : ''}${
-        state === 'loaded' ? ' is-loaded' : ''
-      }`}
-      aria-label={`Preview image: ${alt}`}
-      title={`${alt} — click to preview`}
-      data-testid="turn-attachment"
-      onClick={(event) => onOpen({ src, alt }, event.currentTarget)}
-    >
-      <img
-        className="turn-attachment-image"
-        src={src}
-        alt={alt}
-        draggable={false}
-        onLoad={() => setState('loaded')}
-        onError={() => setState('error')}
-      />
-      {state === 'loading' && <span className="turn-attachment-loading" aria-hidden="true" />}
-    </button>
   );
 }
 
@@ -645,7 +591,7 @@ function TurnCardImpl({
                     <strong>{image.kind === 'pdf' ? 'PDF' : image.kind === 'text' ? 'Text' : 'Folder'}</strong>
                   </span>
                 ) : (
-                  <AttachmentThumb
+                  <ImageThumbnail
                     key={`${index}:${image.name ?? ''}:${image.data.slice(0, 16)}`}
                     image={image}
                     onOpen={openPreview}

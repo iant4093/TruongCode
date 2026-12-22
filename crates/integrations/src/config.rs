@@ -192,6 +192,7 @@ mod model;
 mod opencode_import;
 mod paths;
 mod prompt;
+mod references;
 mod settings;
 mod skills;
 mod worktree;
@@ -242,6 +243,9 @@ pub use paths::{ConfigPaths, APP_DIR};
 pub use prompt::{
     bundled_system_prompt, load_system_prompt, SystemPrompt, SystemPromptSource,
     BUNDLED_SYSTEM_PROMPT,
+};
+pub use references::{
+    load_references, LocalReference, ReferenceCatalog, ReferenceError, ReferenceInfo, ReferenceList,
 };
 pub use settings::{
     apply_websearch_provider, load_config, read_websearch_provider,

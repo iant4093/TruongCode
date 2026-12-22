@@ -94,6 +94,7 @@ impl Row {
             Skills => ("Insert a skill", "Prompt", "F5"),
             Attach => ("Attach an image or PDF", "Prompt", ""),
             Context => ("Preview workspace file or folder", "Prompt", ""),
+            Reference => ("Browse named local references", "Prompt", ""),
             PasteImage => ("Paste image from clipboard", "Prompt", "Ctrl+X Y"),
             Detach => ("Remove an attachment", "Prompt", ""),
             Media => ("Browse images and PDFs", "Prompt", "Ctrl+X I"),
@@ -133,6 +134,7 @@ impl Row {
                         | Build
                         | Attach
                         | Context
+                        | Reference
                         | PasteImage
                         | Detach
                         | Cd
@@ -304,7 +306,7 @@ impl Row {
                 || state.has_files()
                     && !matches!(
                         self.action,
-                        Action::Native(Attach | Context | PasteImage | Detach)
+                        Action::Native(Attach | Context | Reference | PasteImage | Detach)
                     ))
         {
             return Some("Draft kept. Finish editing or use F9 to stash first.");
@@ -322,6 +324,7 @@ impl Row {
             Action::OpenChats => "Search recent primary chats by title, ID or folder.",
             Action::McpPrompts => "Browse connected servers. Fetch and send require separate confirmation.",
             Action::Native(Builtin::Context) => super::excerpt::USAGE,
+            Action::Native(Builtin::Reference) => super::excerpt::REFERENCE_USAGE,
             Action::Native(Builtin::PasteImage) => {
                 "Press Enter again to read the local clipboard. Ctrl+X Y keeps your draft."
             }
@@ -696,6 +699,10 @@ impl AppState {
         let session = menu.session;
         self.close_overlay();
         self.suppress_repeat = true;
+        if row.action == Action::Native(Reference) {
+            self.prepare_reference();
+            return Vec::new();
+        }
         if row.action == Action::Native(Copy) {
             self.prepare_copy();
             self.refresh_completion_overlay();

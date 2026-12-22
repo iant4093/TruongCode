@@ -342,6 +342,31 @@ export function pickLocalContext(
   return invoke<ReadLocalContext | null>('pick_local_context', { workspacePath, sessionId, directory });
 }
 
+/** Local references expose names only. Native code owns roots and paths. */
+export interface LocalReference {
+  name: string;
+  scope: 'global' | 'project';
+  description: string | null;
+}
+
+export interface LocalReferenceList {
+  references: LocalReference[];
+  omitted: number;
+}
+
+export function listLocalReferences(workspacePath: string, sessionId: string | null): Promise<LocalReferenceList> {
+  return invoke<LocalReferenceList>('list_local_references', { workspacePath, sessionId });
+}
+
+export function pickLocalReference(
+  workspacePath: string, sessionId: string | null, name: string,
+  expectedScope: LocalReference['scope'] | null, directory: boolean,
+): Promise<ReadLocalContext | null> {
+  return invoke<ReadLocalContext | null>('pick_local_reference', {
+    workspacePath, sessionId, name, expectedScope, directory,
+  });
+}
+
 /**
  * Result of `read_pdf_attachment` for a dialog-selected PDF file: already
  * validated by the host (PDF signature, regular file, size cap) and ready to

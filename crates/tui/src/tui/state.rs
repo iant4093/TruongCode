@@ -721,7 +721,7 @@ pub(super) mod workers;
 pub struct Composer {
     pub(super) rejected_setup: bool,
     pub(super) typed_goal: Option<Box<super::goal::Typed>>,
-    pub(super) typed_context: Option<super::excerpt::Intent>,
+    pub(super) typed_context: Option<Box<super::excerpt::Typed>>,
     pub(super) copy_intent: Option<Box<super::clipboard::Intent>>,
     marks: marks::Marks,
     draft_marks: marks::Marks,
@@ -4509,6 +4509,10 @@ impl AppState {
                         self.composer.set_text("/cd ");
                         self.refresh_completion_overlay();
                         self.suppress_repeat = true;
+                        Vec::new()
+                    }
+                    BuiltinCommand::Reference => {
+                        self.prepare_reference();
                         Vec::new()
                     }
                     BuiltinCommand::Rename

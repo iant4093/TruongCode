@@ -1,17 +1,29 @@
 //! One direct local command. A slash completion only prepares the verb.
 //! The named path, including spaces, is never expanded or run as shell text.
-use super::{valid_relative, AppState, NoticeKind, Overlay, Source};
+use super::{valid_relative, Action, AppState, Effect, NoticeKind, Overlay, Phase, Source};
+use std::fmt;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 pub(in crate::tui) const USAGE: &str =
     "Preview /context file PATH or /context dir PATH. Use . for the project folder.";
+pub(in crate::tui) const REFERENCE_USAGE:&str=
+    "Use /reference to list aliases, /reference NAME/file for text or /reference NAME/dir/ for a folder.";
 pub(in crate::tui) const DIRECT: &str =
-    "Type /context file PATH or /context dir PATH directly in an idle primary chat.";
+    "Type /context or /reference directly in an idle primary chat.";
 
-pub(in crate::tui) fn command(text: &str) -> bool {
+const VERB: &str = "/reference";
+
+pub(super) fn reference(text: &str) -> bool {
     text.split_whitespace()
         .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case("/context"))
+        .is_some_and(|name| name.eq_ignore_ascii_case(VERB))
+}
+
+pub(in crate::tui) fn command(text: &str) -> bool {
+    text.split_whitespace().next().is_some_and(|name| {
+        name.eq_ignore_ascii_case("/context") || name.eq_ignore_ascii_case(VERB)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,10 +33,54 @@ pub(in crate::tui) struct Intent {
     epoch: u64,
 }
 
+/// Keep a private copy of the typed command. A paste, history replacement
+/// or restored edit must not inherit approval from a previous command.
+#[derive(Clone)]
+pub(in crate::tui) struct Typed {
+    intent: Intent,
+    text: Zeroizing<String>,
+}
+impl fmt::Debug for Typed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalCommand").finish_non_exhaustive()
+    }
+}
+impl Typed {
+    fn continues(&self, state: &AppState) -> bool {
+        if state.session_id != Some(self.intent.session)
+            || state.transcript_epoch != self.intent.epoch
+        {
+            return false;
+        }
+        let text = state.composer.chars();
+        let cursor = state.composer.cursor();
+        let previous = self.text.chars().count();
+        match text.len().cmp(&previous) {
+            std::cmp::Ordering::Greater if cursor > 0 && cursor <= text.len() => text[..cursor - 1]
+                .iter()
+                .chain(&text[cursor..])
+                .copied()
+                .eq(self.text.chars()),
+            std::cmp::Ordering::Less if cursor <= text.len() && previous == text.len() + 1 => self
+                .text
+                .chars()
+                .take(cursor)
+                .chain(self.text.chars().skip(cursor + 1))
+                .eq(text.iter().copied()),
+            _ => false,
+        }
+    }
+}
+
 impl Intent {
     pub(super) fn matches(self, state: &AppState) -> bool {
-        state.composer.typed_context == Some(self)
-            && state.session_id == Some(self.session)
+        state.composer.typed_context.as_ref().is_some_and(|typed| {
+            typed.intent == self
+                && typed
+                    .text
+                    .chars()
+                    .eq(state.composer.chars().iter().copied())
+        }) && state.session_id == Some(self.session)
             && state.transcript_epoch == self.epoch
             && state.composer.copy_origin()
     }
@@ -59,48 +115,90 @@ fn arguments(line: &str) -> Option<(bool, String)> {
 }
 
 impl AppState {
-    pub(in crate::tui) fn record_context_edit(&mut self, pressed: bool) {
-        let prior = self.composer.typed_context.take();
-        let chars = self.composer.chars();
-        // A paste, history item or replacement from another action cannot
-        // qualify just because its last character was edited manually.
-        if !pressed
-            || chars.first() != Some(&'/')
-            || chars.len() > 2080
-            || prior.is_none() && chars.len() > "/context ".len() + 1
-        {
-            return;
-        }
-        let Some(session) = self.session_id else {
-            return;
-        };
-        if command(&self.composer.text()) {
-            self.composer.typed_context = Some(Intent {
-                id: Uuid::new_v4(),
-                session,
-                epoch: self.transcript_epoch,
-            });
+    fn mark_local_command(&mut self, text: String) {
+        if let Some(session) = self.session_id {
+            self.composer.typed_context = Some(Box::new(Typed {
+                text: Zeroizing::new(text),
+                intent: Intent {
+                    id: Uuid::new_v4(),
+                    session,
+                    epoch: self.transcript_epoch,
+                },
+            }));
         }
     }
 
-    pub(in crate::tui) fn request_context(&mut self) {
+    pub(in crate::tui) fn prepare_reference(&mut self) {
+        // An explicit completion can seed the literal verb, never an alias.
+        self.composer.set_text("/reference ");
+        self.mark_local_command(self.composer.text());
+        self.suppress_repeat = true;
+    }
+
+    pub(in crate::tui) fn record_context_edit(&mut self, pressed: bool) {
+        let prior = self.composer.typed_context.take();
+        let chars = self.composer.chars();
+        if !pressed || chars.first() != Some(&'/') || chars.len() > 2080 {
+            return;
+        }
+        let text = self.composer.text();
+        let prefix = VERB
+            .get(..text.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&text));
+        if prefix || reference(&text) {
+            if text != "/" && !prior.is_some_and(|prev| prev.continues(self)) {
+                return;
+            }
+        } else if !command(&text) || prior.is_none() && chars.len() > "/context ".len() + 1 {
+            return;
+        }
+        self.mark_local_command(text);
+    }
+
+    pub(in crate::tui) fn request_context(&mut self) -> Vec<Effect> {
         self.suppress_repeat = true;
         let Some(intent) = self
             .composer
             .typed_context
+            .as_ref()
+            .map(|typed| typed.intent)
             .filter(|intent| intent.matches(self) && self.workspace_idle(intent.session))
         else {
             self.push_notice(NoticeKind::Warning, DIRECT);
-            return;
+            return Vec::new();
         };
         let draft = self.composer.text();
         self.overlay = Overlay::None;
+        if reference(&draft) {
+            let Some(spec) = reference_spec(&draft) else {
+                self.push_notice(NoticeKind::Info, REFERENCE_USAGE);
+                return Vec::new();
+            };
+            let directory = !spec.is_empty() && (!spec.contains('/') || spec.ends_with('/'));
+            self.show_excerpt(
+                intent.session,
+                &spec,
+                Source::Context { intent, directory },
+                0,
+                0,
+                draft,
+            );
+            if let Overlay::Excerpt(review) = &mut self.overlay {
+                review.phase = Phase::Reading;
+                review.armed = Some(Action::Resolve);
+                return vec![Effect::Excerpt {
+                    request: review.ticket.id,
+                    action: Action::Resolve,
+                }];
+            }
+            return Vec::new();
+        }
         let Some((directory, path)) = arguments(&draft) else {
             if draft.eq_ignore_ascii_case("/context") {
                 self.composer.set_text("/context ");
             }
             self.push_notice(NoticeKind::Info, USAGE);
-            return;
+            return Vec::new();
         };
         self.show_excerpt(
             intent.session,
@@ -110,5 +208,31 @@ impl AppState {
             0,
             draft,
         );
+        Vec::new()
     }
+}
+
+fn reference_spec(line: &str) -> Option<String> {
+    if line.chars().any(char::is_control) {
+        return None;
+    }
+    let (verb, spec) = line.split_once(' ').unwrap_or((line, ""));
+    if !verb.eq_ignore_ascii_case(VERB) {
+        return None;
+    }
+    let spec = spec.trim_start_matches(' ');
+    if spec.is_empty() {
+        return Some(String::new());
+    }
+    let spec = if spec.starts_with('"') || spec.ends_with('"') {
+        spec.strip_prefix('"')?.strip_suffix('"')?
+    } else {
+        spec
+    };
+    #[cfg(windows)]
+    let spec = &spec.replace('\\', "/");
+    if spec.len() > 2048 || !valid_relative(spec.strip_suffix('/').unwrap_or(spec)) {
+        return None;
+    }
+    Some(spec.to_owned())
 }
