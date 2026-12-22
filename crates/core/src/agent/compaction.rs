@@ -36,6 +36,7 @@
 mod budget;
 mod early;
 mod native;
+mod reduce;
 mod retention;
 pub use budget::CompactionBuffer;
 
@@ -660,24 +661,46 @@ async fn summarize(
     if let Some(message) = model.retirement_notice() {
         return SummarizerStop::Failed(message);
     }
+    let mut reductions = reduce::Reductions::new(view);
     let mut messages = summary_messages(view);
-    messages.push(Message::text(
-        session_id,
-        Role::User,
-        COMPACTION_REQUEST_PROMPT,
-        now_millis(),
-    ));
-    let mut request = CompletionRequest {
-        model_id: model.id.clone(),
-        system_prompt: COMPACTION_SYSTEM_PROMPT.to_owned(),
-        messages,
-        tools: Vec::new(),
-        max_tokens: model.max_output,
-        temperature: None,
-        reasoning_effort: None,
-        prompt_cache_breakpoints: Vec::new(),
+    let mut stream = loop {
+        messages.push(Message::text(
+            session_id,
+            Role::User,
+            COMPACTION_REQUEST_PROMPT,
+            now_millis(),
+        ));
+        let mut request = CompletionRequest {
+            model_id: model.id.clone(),
+            system_prompt: COMPACTION_SYSTEM_PROMPT.to_owned(),
+            messages,
+            tools: Vec::new(),
+            max_tokens: model.max_output,
+            temperature: None,
+            reasoning_effort: None,
+            prompt_cache_breakpoints: Vec::new(),
+        };
+        super::budget::fit_summary(&mut request, model);
+
+        match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return SummarizerStop::Cancelled,
+            result = provider.stream(request) => result,
+        } {
+            Ok(stream) => break stream,
+            Err(error) => {
+                if cancel.is_cancelled() {
+                    return SummarizerStop::Cancelled;
+                }
+                let Some(shorter) = reductions.next(&error) else {
+                    return SummarizerStop::Failed(format!(
+                        "compaction summarizer failed to start: {error}"
+                    ));
+                };
+                messages = shorter;
+            }
+        }
     };
-    super::budget::fit_summary(&mut request, model);
 
     let mut meter = super::auxiliary::Meter::new(
         session_id,
@@ -687,20 +710,6 @@ async fn summarize(
         store,
         events,
     );
-    let stream_result = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return SummarizerStop::Cancelled,
-        result = provider.stream(request) => result,
-    };
-    let mut stream = match stream_result {
-        Ok(stream) => stream,
-        Err(error) => {
-            return SummarizerStop::Failed(format!(
-                "compaction summarizer failed to start: {error}"
-            ))
-        }
-    };
-
     let mut summary = String::new();
     loop {
         tokio::select! {
@@ -734,6 +743,9 @@ async fn summarize(
         return SummarizerStop::Failed(
             "compaction summarizer returned an empty summary".to_owned(),
         );
+    }
+    if reductions.reduced() {
+        return SummarizerStop::Done(format!("{}\n\n{summary}", reduce::NOTICE));
     }
     SummarizerStop::Done(summary)
 }

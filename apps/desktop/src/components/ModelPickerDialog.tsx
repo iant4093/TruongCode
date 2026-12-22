@@ -16,6 +16,8 @@ import type { ModelDto, ReasoningEffort } from '../contract';
 import { truncate } from '../lib/format';
 import { providerLabel } from '../lib/view';
 import { ModelDetails } from './ModelDetails';
+import { useModelPickerRows } from './ModelPickerRows';
+import { MODEL_WINDOW_THRESHOLD } from '../lib/modelWindow';
 import { mediaConflict, mediaLabel, type StagedMedia } from '../lib/inputMedia';
 import {
   browseModelGroups,
@@ -44,6 +46,7 @@ function focusableIn(root: HTMLElement): HTMLElement[] {
 
 export function ModelPickerDialog({
   models,
+  readingKeys = false,
   staged,
   currentModelId,
   currentEffort,
@@ -59,6 +62,8 @@ export function ModelPickerDialog({
   presets,
 }: {
   models: readonly ModelDto[];
+  /** Reading mode keeps the complete list available to assistive technology. */
+  readingKeys?: boolean;
   staged?: StagedMedia;
   currentModelId: string;
   currentEffort?: ReasoningEffort | null;
@@ -128,9 +133,23 @@ export function ModelPickerDialog({
   // Freeze both parts of the cursor after the first match. A disappearing
   // route or a provider change must never redirect Enter to another row.
   const initial = result.query ? result.preferred : currentModelId;
-  const activeIndex = cursor
-    ? rows.findIndex((row) => row.id === cursor.id && row.provider === cursor.provider)
+  function routeIndex(route: NonNullable<typeof cursor>) {
+    const index = rowIndexById.get(route.id);
+    return index !== undefined && rows[index].provider === route.provider ? index : -1;
+  }
+  const activeIndex = cursor ? routeIndex(cursor)
     : (initial ? rowIndexById.get(initial) : undefined) ?? (rows.length ? 0 : -1);
+  const [focusedStar, setFocusedStar] = useState<typeof cursor>(null);
+  const focusedIndex = focusedStar ? routeIndex(focusedStar) : -1;
+  const windowed = !readingKeys && !showPresets && rows.length > MODEL_WINDOW_THRESHOLD;
+  const picker = useModelPickerRows(listRef, groups, windowed, staged);
+  useLayoutEffect(() => {
+    if (!focusedStar || focusedIndex >= 0) return;
+    setFocusedStar(null);
+    if (document.activeElement === document.body || document.activeElement?.hasAttribute('data-favourite-for')) {
+      inputRef.current?.focus({ preventScroll: true });
+    }
+  }, [focusedStar, focusedIndex]);
   const activeRow = rows[activeIndex];
   useLayoutEffect(() => {
     if (!cursor && activeRow) setCursor({ id: activeRow.id, provider: activeRow.provider });
@@ -172,13 +191,15 @@ export function ModelPickerDialog({
 
   // Keep the active row visible while arrowing, typing, or jumping to the
   // current model on open (the initial cursor starts on the current row).
-  useEffect(() => {
+  // A metadata refresh remeasures the viewport without undoing manual scrolling.
+  useLayoutEffect(() => {
     const movedByPointer = cursor && cursor === hovered.current;
     hovered.current = null;
     if (movedByPointer || activeOptionId === undefined || document.activeElement?.hasAttribute('data-model-fold')) return;
     const element = listRef.current?.querySelector('#' + activeOptionId);
     element?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-  }, [activeOptionId, providerFilter, query, favouriteSignature, recentModels, showPresets]);
+    picker.measure?.();
+  }, [activeOptionId, providerFilter, query, favouriteSignature, recentModels, showPresets, windowed]);
 
   useEffect(() => {
     if (showPresets) presetBack.current?.focus();
@@ -333,9 +354,14 @@ export function ModelPickerDialog({
     }
     if (plain && (event.key === 'PageDown' || event.key === 'PageUp') && rows.length) {
       event.preventDefault();
-      const height = listRef.current?.querySelector<HTMLElement>('.model-picker-row')?.offsetHeight || 44;
-      const count = Math.max(1, Math.floor((listRef.current?.clientHeight ?? 0) / height) - 1);
-      focusRow(Math.min(rows.length - 1, Math.max(0, activeIndex + (event.key === 'PageDown' ? count : -count))));
+      const direction = event.key === 'PageDown' ? 1 : -1;
+      const next = picker.page(activeIndex, direction);
+      if (next !== undefined) focusRow(next);
+      else {
+        const height = listRef.current?.querySelector<HTMLElement>('.model-picker-row')?.offsetHeight || 44;
+        const count = Math.max(1, Math.floor((listRef.current?.clientHeight ?? 0) / height) - 1);
+        focusRow(Math.min(rows.length - 1, Math.max(0, activeIndex + direction * count)));
+      }
       inputRef.current?.focus();
       return;
     }
@@ -562,6 +588,8 @@ export function ModelPickerDialog({
         <div className="model-picker-content">
           <div
             ref={listRef}
+            data-windowed={windowed || undefined}
+            onScroll={picker.measure}
             className="model-picker-list"
             id={MODEL_PICKER_LIST_ID}
             role="listbox"
@@ -611,6 +639,7 @@ export function ModelPickerDialog({
               </div>
             ) : (
               groups.map((group, groupIndex) => {
+                const section = picker.group(groupIndex, activeIndex, focusedIndex);
                 const headingId = `model-picker-group-${groupIndex}`;
                 const heading = (
                   <>
@@ -648,8 +677,10 @@ export function ModelPickerDialog({
                     ) : (
                       <div className="model-picker-group-title">{heading}</div>
                     )}
-                    <div id={headingId + '-models'} hidden={group.folded}>
-                      {!group.folded && group.models.map((row) => {
+                    <div id={headingId + '-models'} hidden={group.folded}
+                      className={windowed ? 'model-picker-window' : undefined}
+                      style={windowed ? { height: section.height } : undefined}>
+                      {!group.folded && section.models.map((row) => {
                         const index = rowIndexById.get(row.id) ?? -1;
                         const active = index === activeIndex;
                         const optionId = optionDomId(index);
@@ -658,9 +689,12 @@ export function ModelPickerDialog({
                         const description = conflict ? 'Incompatible files · ' + conflict : media;
                         return (
                           <div
-                            key={row.id}
+                            key={JSON.stringify([row.provider, row.id])}
                             id={optionId}
                             role="option"
+                            style={section.position?.(index)}
+                            aria-posinset={windowed ? index + 1 : undefined}
+                            aria-setsize={windowed ? rows.length : undefined}
                             aria-selected={active}
                             aria-label={`${row.name} — ${providerLabel(row.provider)} — ${row.id}${row.free ? ' — Free' : ''}${
                               row.current ? ' — current model' : ''
@@ -718,6 +752,8 @@ export function ModelPickerDialog({
                                     : 'Add to favourites'
                                 }
                                 data-favourite-for={row.id}
+                                onFocus={() => setFocusedStar({ id: row.id, provider: row.provider })}
+                                onBlur={() => setFocusedStar(null)}
                                 onClick={(event) => {
                                   event.stopPropagation();
                                   focusRow(index);

@@ -84,6 +84,11 @@ impl<'a> Meter<'a> {
             _ => {}
         }
     }
+
+    /// An input-size recovery is safe only before any billing event.
+    pub(super) fn reported_usage(&self) -> bool {
+        self.tokens.is_some() || self.charge.is_some()
+    }
 }
 
 impl Drop for Meter<'_> {

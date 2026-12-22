@@ -3041,6 +3041,7 @@ impl AppRuntime {
             });
             state.turn_tasks.insert(child_session.id, handle);
             return Ok(SendPromptResult {
+                turn_id: None,
                 session_id: session.id,
                 created_workspace: created_new.then_some(session.workspace_path),
                 created_session_at: created_new.then_some(session.created_at),
@@ -3228,12 +3229,13 @@ impl AppRuntime {
             }
         }
         let finish = turn_bridge.defer_finish(session.id);
+        let turn_id = Uuid::new_v4();
         state.running.insert(
             session.id,
             RunningTurn {
                 document: self.review_window.load(Ordering::Acquire),
                 goal: goal.as_ref().map(|turn| Arc::clone(&turn.marker)),
-                id: Uuid::new_v4(),
+                id: turn_id,
                 queued_review: Default::default(),
                 _directory: directory,
                 session_id: session.id,
@@ -3274,6 +3276,7 @@ impl AppRuntime {
         let paired = paired.is_some();
         let created_root = created_new || first_goal.is_some();
         let result = SendPromptResult {
+            turn_id: Some(turn_id),
             session_id: session.id,
             created_workspace: created_root.then(|| session.workspace_path.clone()),
             created_session_at: created_root.then_some(session.created_at),
@@ -3462,20 +3465,37 @@ impl AppRuntime {
     /// This is safe while a display transition is in progress: it only touches
     /// the target turn's own runner/bridge/runtime.
     pub async fn cancel_session_turn(&self, session_id: &str) -> Result<bool, String> {
+        self.cancel_registered_turn(session_id, None).await
+    }
+
+    /// A Stop made before the send receipt arrived may outlive its run, or
+    /// even the project that was displayed. Match and signal under one lock.
+    pub(crate) async fn cancel_registered_turn(
+        &self,
+        session_id: &str,
+        expected_turn: Option<Uuid>,
+    ) -> Result<bool, String> {
         let id = parse_session_id(session_id)?;
-        let subtree = {
-            let state = self.inner.lock().await;
-            if state.retired {
-                return Err("the TruongCode runtime has been shut down".to_owned());
-            }
-            match state.running.get(&id) {
-                Some(turn) => {
-                    turn.runner.cancel();
-                    subtree_session_ids(&state, turn)
-                }
-                None => return Err("No turn is running in this session.".to_owned()),
-            }
+        let state = self.inner.lock().await;
+        if state.retired {
+            return Err("the TruongCode runtime has been shut down".to_owned());
+        }
+        let Some(turn) = state.running.get(&id) else {
+            return if expected_turn.is_some() {
+                Ok(false)
+            } else {
+                Err("No turn is running in this session.".to_owned())
+            };
         };
+        if expected_turn.is_some_and(|expected| turn.id != expected) {
+            return Ok(false);
+        }
+        turn.runner.cancel();
+        let subtree = subtree_session_ids(&state, turn);
+        // A later run cannot reserve this session during receipt-bound cleanup.
+        if expected_turn.is_none() {
+            drop(state);
+        }
         // T43/T70/T78: clear only the target turn's waiting questions (its
         // subagent subtree); pending questions of other concurrent turns stay.
         self.questions.cancel_for_sessions(&subtree);

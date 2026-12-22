@@ -228,6 +228,7 @@ impl RemoteBackend for MockBackend {
             state.snapshot["busy"] = json!(true);
             state.snapshot["active_turn_id"] = json!(Uuid::new_v4());
             let receipt = SendPromptResult {
+                turn_id: None,
                 session_id: owner.session_id.unwrap_or_else(Uuid::new_v4),
                 created_workspace: owner.session_id.is_none().then_some(owner.workspace),
                 created_session_at: owner.session_id.is_none().then_some(1234),

@@ -159,6 +159,27 @@ describe('parseUnifiedDiff', () => {
     expect(diffFileKind(file)).toBe('modified');
   });
 
+  it('distinguishes an EOF terminator from a real empty context row in an incomplete hunk', () => {
+    for (const eol of ['\n', '\r\n']) {
+      const changes = ['@@ -10,2 +8,2 @@', '-first', '+second'];
+      const lines = (tail: string[]) =>
+        parseUnifiedDiff([...changes, ...tail].join(eol))[0]!.hunks[0]!.lines;
+      const expected = [
+        { kind: 'remove', text: 'first', oldLine: 10, newLine: null, noNewline: false },
+        { kind: 'add', text: 'second', oldLine: null, newLine: 8, noNewline: false },
+      ];
+      const blank = { kind: 'context', text: '', oldLine: 11, newLine: 9, noNewline: false };
+      expect(lines([])).toEqual(expected);
+      expect(lines([''])).toEqual(expected);
+      expect(lines(['', ''])).toEqual([...expected, blank]);
+      expect(lines([' ', ''])).toEqual([...expected, blank]);
+      expect(lines([' '])).toEqual([...expected, blank]);
+      expect(lines(['\\ No newline at end of file', ''])).toEqual([
+        expected[0], { ...expected[1], noNewline: true },
+      ]);
+    }
+  });
+
   it('accepts headerless hunks and unmarked empty context lines', () => {
     const diff = ['@@ -1,4 +1,4 @@', ' first', '', '-middle', '+changed', ' last', ''].join('\n');
     const [file] = parseUnifiedDiff(diff);

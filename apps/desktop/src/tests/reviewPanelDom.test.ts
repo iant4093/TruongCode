@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { ReviewPanel, type ReviewPanelProps } from '../components/ReviewPanel';
 import type { ReviewFile, SessionReview } from '../contract';
+import { effectiveKeymap } from '../lib/keymap';
 import { normalizeQuoteDetail, type QuoteDraft } from '../lib/messageQuotes';
 
 vi.mock('../contract', async (importOriginal) => {
@@ -180,6 +181,206 @@ afterEach(() => {
   container.remove();
   window.getSelection()?.removeAllRanges();
   vi.clearAllMocks();
+});
+
+describe('ReviewPanel diff navigation', () => {
+  const pane = () => container.querySelector<HTMLElement>('.review-diff-pane')!;
+  const current = () => pane().dataset.reviewPath;
+
+  function arrow(key: string, target = pane(), extra: KeyboardEventInit = {}, altGraph = false) {
+    const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...extra });
+    if (altGraph) Object.defineProperty(event, 'getModifierState', { value: (mod: string) => mod === 'AltGraph' });
+    act(() => { target.dispatchEvent(event); });
+    return event.defaultPrevented;
+  }
+
+  it('wraps in displayed order, keeps focus and reveals a new diff from its start', async () => {
+    await renderPanel();
+    const diff = pane();
+    diff.focus();
+    diff.scrollTop = 80;
+    expect(diff.getAttribute('aria-keyshortcuts')).toBe('ArrowLeft ArrowRight [ ]');
+    expect(arrow('ArrowRight')).toBe(true);
+    expect(current()).toBe(FILES[1]!.path);
+    expect(document.activeElement).toBe(diff);
+    expect(diff.scrollTop).toBe(0);
+    expect(arrow('ArrowLeft')).toBe(true);
+    expect(current()).toBe(LONG_PATH);
+    expect(arrow('ArrowLeft')).toBe(true);
+    expect(current()).toBe(FILES.at(-1)!.path);
+    expect(arrow('ArrowRight')).toBe(true);
+    expect(current()).toBe(LONG_PATH);
+    diff.style.direction = 'rtl';
+    expect(arrow('ArrowLeft')).toBe(true);
+    expect(current()).toBe(FILES[1]!.path);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    expect(onQuote).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('changes even horizontally scrolled diffs using literal brackets in displayed order', async () => {
+    await renderPanel();
+    const diff = pane();
+    diff.focus();
+    diff.scrollTop = 90;
+    diff.scrollLeft = 32;
+    expect(arrow('ArrowRight')).toBe(false);
+    expect(diff.scrollLeft).toBe(32);
+    expect(arrow(']', diff, { code: 'BracketRight' })).toBe(true);
+    expect(current()).toBe(FILES[1]!.path);
+    expect(diff.scrollTop).toBe(0);
+    expect(diff.scrollLeft).toBe(0);
+    diff.style.direction = 'rtl';
+    expect(arrow('[')).toBe(true);
+    expect(current()).toBe(LONG_PATH);
+    expect(arrow('[')).toBe(true);
+    expect(current()).toBe(FILES.at(-1)!.path);
+    expect(arrow(']')).toBe(true);
+    expect(current()).toBe(LONG_PATH);
+    expect(document.activeElement).toBe(diff);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    expect(onQuote).not.toHaveBeenCalled();
+  });
+
+  it('respects literal characters, held keys, IME, system chords and effective key bindings', async () => {
+    const keymap = effectiveKeymap({}, false);
+    await renderPanel({ keymap });
+    const diff = pane();
+    diff.focus();
+    expect(arrow('ä', diff, { code: 'BracketLeft' })).toBe(false);
+    for (const extra of [
+      { shiftKey: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true }, { repeat: true },
+      { isComposing: true }, { keyCode: 229 },
+    ]) expect(arrow(']', diff, extra)).toBe(false);
+    expect(arrow('[', diff, {}, true)).toBe(false);
+    for (const name of ['OS', 'Super', 'Hyper']) {
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: '[' });
+      Object.defineProperty(event, 'getModifierState', { value: (mod: string) => mod === name });
+      act(() => { diff.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(false);
+    }
+    // The global editor currently reserves bare printable keys. Exercise
+    // the final effective binding check as well, including OS layout codes.
+    keymap.byChord[']'] = 'commandPalette';
+    expect(arrow(']', diff, { code: 'BracketRight' })).toBe(false);
+    expect(current()).toBe(LONG_PATH);
+    keymap.byChord['['] = 'findInSession';
+    expect(arrow('[', diff, { code: 'BracketLeft' })).toBe(true);
+    expect(current()).toBe(LONG_PATH);
+    expect(container.querySelector('.review-find-bar input')).not.toBeNull();
+  });
+
+  it('keeps IME, modifiers, editing, selections, overlays and list controls in their original context', async () => {
+    await renderPanel({ workspacePath: '/project' });
+    const diff = pane();
+    const list = container.querySelector<HTMLElement>('.review-groups')!;
+    list.focus();
+    expect(arrow('ArrowRight', list)).toBe(false);
+    expect(arrow(']', list)).toBe(false);
+    expect(arrow('[')).toBe(false);
+    expect(arrow('ArrowRight', diff)).toBe(false);
+    const control = action('Copy patch');
+    control.focus();
+    expect(arrow('ArrowLeft', control)).toBe(false);
+    diff.focus();
+    for (const extra of [
+      { shiftKey: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true },
+      { keyCode: 229 },
+    ]) expect(arrow('ArrowLeft', diff, extra)).toBe(false);
+    expect(arrow('ArrowLeft', diff, {}, true)).toBe(false);
+    diff.addEventListener('keydown', (event) => event.preventDefault(), { once: true });
+    expect(arrow('ArrowRight')).toBe(true);
+    expect(current()).toBe(LONG_PATH);
+    selectDiffLine(container.querySelector('.diff-text')!);
+    expect(arrow('ArrowRight')).toBe(false);
+    expect(arrow(']')).toBe(false);
+    expect(window.getSelection()?.isCollapsed).toBe(false);
+    window.getSelection()?.removeAllRanges();
+    const dialog = document.createElement('div');
+    dialog.setAttribute('aria-modal', 'true');
+    container.append(dialog);
+    expect(arrow('ArrowRight')).toBe(false);
+    expect(arrow('[')).toBe(false);
+    dialog.remove();
+    act(() => action('Find in changes').click());
+    expect(arrow('ArrowRight', container.querySelector('.review-find-bar input')!)).toBe(false);
+    expect(arrow(']', container.querySelector('.review-find-bar input')!)).toBe(false);
+    diff.focus();
+    expect(arrow('ArrowRight')).toBe(false);
+    act(() => action('Find in changes').click());
+    act(() => container.querySelector<HTMLButtonElement>('[data-review-comment-button="new:2"]')!.click());
+    const comment = container.querySelector<HTMLTextAreaElement>('[data-review-composer] textarea')!;
+    expect(arrow('ArrowLeft', comment)).toBe(false);
+    expect(arrow('[', comment)).toBe(false);
+    diff.focus();
+    expect(arrow('ArrowRight')).toBe(false);
+    expect(arrow(']')).toBe(false);
+    expect(comment.isConnected).toBe(true);
+    expect(current()).toBe(LONG_PATH);
+  });
+
+  it('does not intercept horizontal scrolling, even at the edge of the hunk or pane', async () => {
+    await renderPanel();
+    const diff = pane();
+    diff.focus();
+    for (const element of [diff, ...diff.querySelectorAll<HTMLElement>('.diff-lines, .diff-hunk-head')]) {
+      Object.defineProperty(element, 'clientWidth', { configurable: true, value: 300 });
+      Object.defineProperty(element, 'scrollWidth', { configurable: true, value: 500 });
+      element.scrollLeft = 200;
+      expect(arrow('ArrowRight')).toBe(false);
+      expect(arrow('ArrowLeft')).toBe(false);
+      expect(current()).toBe(LONG_PATH);
+      element.scrollLeft = 0;
+      Object.defineProperty(element, 'scrollWidth', { configurable: true, value: 300 });
+    }
+    expect(arrow('ArrowRight')).toBe(true);
+  });
+
+  it('allows only a single rounding pixel at fractional zoom when the pane is at rest', async () => {
+    await renderPanel();
+    const diff = pane();
+    diff.focus();
+    const { dataset } = document.documentElement;
+    const prior = dataset.zoom;
+    try {
+      Object.defineProperty(diff, 'clientWidth', { configurable: true, value: 519 });
+      Object.defineProperty(diff, 'scrollWidth', { configurable: true, value: 520 });
+      dataset.zoom = '100';
+      expect(arrow('ArrowRight')).toBe(false);
+      dataset.zoom = '120';
+      diff.scrollLeft = 1;
+      expect(arrow('ArrowRight')).toBe(false);
+      diff.scrollLeft = 0;
+      Object.defineProperty(diff, 'scrollWidth', { configurable: true, value: 521 });
+      expect(arrow('ArrowLeft')).toBe(false);
+      Object.defineProperty(diff, 'scrollWidth', { configurable: true, value: 520 });
+      expect(arrow('ArrowRight')).toBe(true);
+    } finally {
+      if (prior === undefined) delete dataset.zoom;
+      else dataset.zoom = prior;
+    }
+  });
+
+  it('does not advertise or consume arrows for one file, ambiguous identities or reading mode', async () => {
+    await renderPanel({ readingKeys: true });
+    const blocked = () => {
+      pane().focus();
+      expect(pane().hasAttribute('aria-keyshortcuts')).toBe(false);
+      expect(arrow('[')).toBe(false);
+      expect(arrow(']')).toBe(false);
+      expect(arrow('ArrowRight')).toBe(false);
+      expect(arrow('ArrowLeft')).toBe(false);
+    };
+    blocked();
+    expect(arrow('ArrowDown')).toBe(false);
+    expect(arrow('End')).toBe(false);
+    expect(current()).toBe(LONG_PATH);
+    for (const [index, files] of [[FILES[0]!], [FILES[0]!, FILES[0]!]].entries()) {
+      vi.mocked(reviewChanges).mockResolvedValue({ ...REVIEW, files });
+      await rerender({ refreshKey: index + 1, readingKeys: false });
+      blocked();
+    }
+  });
 });
 
 describe('ReviewPanel — contained drawer + Expand / Restore (T61)', () => {

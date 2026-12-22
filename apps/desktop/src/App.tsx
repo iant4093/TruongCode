@@ -53,6 +53,7 @@ import {
   bootstrap,
   reloadWorkspace,
   cancelTurn,
+  cancelReceivedTurn,
   checkPermissionPending,
   checkUpdateFeed,
   closeAllBrowserTabs,
@@ -250,6 +251,7 @@ import {
 } from './lib/sessionJobs';
 import { RecordingIndicator } from './components/RecordingIndicator';
 import { DiagnosticHistory } from './lib/diagnosticHistory';
+import { PendingStop } from './lib/pendingStop';
 import { GoalDialog, GoalIndicator, useGoalStatus } from './components/GoalDialog';
 import { goalIntent, goalTarget, sameGoalTarget, type GoalSession } from './lib/goal';
 import { SideQuestionDialog } from './components/SideQuestionDialog';
@@ -2097,6 +2099,16 @@ export function App() {
   // Session creation is broadcast to every listener. Only the reply to
   // this invocation can identify which root actually received the draft.
   const firstSendRef = useRef<FirstSend | null>(null);
+  const pendingStop = useRef<PendingStop | null>(null);
+  const stopConfirmations = useRef(new Set<number>());
+  useEffect(() => {
+    const timers = stopConfirmations.current;
+    return () => {
+      pendingStop.current?.discard();
+      for (const timer of timers) window.clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
   // History rows are plain text, even when identical to the parked draft.
   // Keep offsets only, never a second copy of staged files.
   const historyMarks = useRef<SavedMarks>(new Map());
@@ -2784,14 +2796,35 @@ export function App() {
 
   /** All displayed sends, including queued commands, use this same ownership check. */
   async function sendDisplayed(board: WorkbenchState, ...args: Parameters<typeof sendPrompt>) {
-    if (board.activeSessionId !== null) {
-      const result = await sendPrompt(...args);
-      // A late reply for an existing session must not adopt a newer empty draft.
-      update((s) => s.board.activeSessionId === null ? s
-        : { ...s, board: adoptSentSession(s.board, result.session_id) });
-      return { ...result, migrated: 0 };
+    // Child commands have no optimistic parent run. Steers, paired chat
+    // sends and background drains also never enter this admission window.
+    const ticket = args[2]?.subtask ? null : new PendingStop(ref.current.board);
+    if (ticket) pendingStop.current = ticket;
+    try {
+      const first = board.activeSessionId === null;
+      const result = first
+        ? await sendFirst(board, () => sendPrompt(...args))
+        : { ...await sendPrompt(...args), migrated: 0, confirmed: true };
+      if (!first) {
+        // A late reply for an existing session must not adopt a newer empty draft.
+        update((s) => s.board.activeSessionId === null ? s
+          : { ...s, board: adoptSentSession(s.board, result.session_id) });
+      }
+      if (ticket?.requested) {
+        const id = result.session_id;
+        const owned = first ? result.confirmed : id === ticket.session;
+        if (owned) heldQueuesRef.current.add(queueStorageKey(id));
+        if (ticket.consume() && owned && result.turn_id) {
+          void stopAccepted(ticket, id, result.turn_id);
+        } else {
+          releasePendingStop(ticket, owned ? id : ticket.session);
+        }
+      }
+      return { ...result, stopped: ticket?.requested === true };
+    } finally {
+      ticket?.discard();
+      if (pendingStop.current === ticket) pendingStop.current = null;
     }
-    return sendFirst(board, () => sendPrompt(...args));
   }
 
   /** Only the host receipt can attach the early stream and parked draft to a new root. */
@@ -2818,7 +2851,7 @@ export function App() {
         // An old host, a stale displayed session or a conflicting child id
         // cannot authorize moving the draft's permissions. Refresh from disk.
         void resync();
-        return { ...result, migrated: 0 };
+        return { ...result, migrated: 0, confirmed: false };
       }
       if (first.replaced) {
         if (first.mode && ref.current.accessModes[id] === undefined) applyAccessMode(id, first.mode);
@@ -2835,10 +2868,10 @@ export function App() {
           }
           rememberDraft({ text: undefined, choice: undefined, queue: undefined, access: undefined }, first.workspace);
         }
-        return { ...result, migrated: 0 };
+        return { ...result, migrated: 0, confirmed: true };
       }
       if (goal && !sameGoalTarget(goal.entry.target, goalTarget(ref.current.board))) {
-        return { ...result, migrated: 0 };
+        return { ...result, migrated: 0, confirmed: true };
       }
       // Review and cancellation leave the composer and chat untouched. A goal
       // receives its local turn only after the native transaction succeeds.
@@ -2864,7 +2897,7 @@ export function App() {
         if ('session_id' in event && event.session_id === id) handleAgentEvent(event);
       }
       if (first.needsSync) void resync();
-      return { ...result, migrated };
+      return { ...result, migrated, confirmed: true };
     } finally {
       if (firstSendRef.current === first) firstSendRef.current = null;
     }
@@ -3613,7 +3646,7 @@ export function App() {
           promptHistoryRef.current = nextHistory;
           savePromptHistory(nextHistory);
           lastResyncAtRef.current = Date.now();
-          afterSessionAdopted(result.session_id, result.migrated);
+          if (!result.stopped) afterSessionAdopted(result.session_id, result.migrated);
           pushToast(
             'info',
             'Subtask started — its result will appear in this chat when it finishes.',
@@ -3653,7 +3686,7 @@ export function App() {
         lastResyncAtRef.current = Date.now();
         // A held queue is resumed by an explicit queued send; a rare
         // first-turn-finished race settles once the session is adopted.
-        afterSessionAdopted(result.session_id, result.migrated);
+        if (!result.stopped) afterSessionAdopted(result.session_id, result.migrated);
       } catch (reason) {
         if (handleHiddenFailure(turnId)) return;
         const message = describeError(reason);
@@ -7619,7 +7652,7 @@ export function App() {
         promptHistoryRef.current = nextHistory;
         savePromptHistory(nextHistory);
         heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
-        afterSessionAdopted(result.session_id, result.migrated);
+        if (!result.stopped) afterSessionAdopted(result.session_id, result.migrated);
         lastResyncAtRef.current = Date.now();
         pushToast(
           'info',
@@ -7668,8 +7701,10 @@ export function App() {
       const nextHistory = recordPrompt(promptHistoryRef.current, prompt);
       promptHistoryRef.current = nextHistory;
       savePromptHistory(nextHistory);
-      heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
-      afterSessionAdopted(result.session_id, result.migrated);
+      if (!result.stopped) {
+        heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
+        afterSessionAdopted(result.session_id, result.migrated);
+      }
       lastResyncAtRef.current = Date.now();
     } catch (reason) {
       rejectSubmission(submitted, clearedRevision, turnId, reason);
@@ -7707,6 +7742,40 @@ export function App() {
     }
   }
 
+  function releasePendingStop(ticket: PendingStop, session: string | null) {
+    const board = ref.current.board;
+    if (!ticket.visible(board, session) || !board.cancelling) return;
+    update((s) => ({ ...s, board: setCancelling(s.board, false) }));
+    pushToast('warning', 'Could not confirm Stop. Try again if the chat is still running.');
+  }
+
+  async function stopAccepted(ticket: PendingStop, id: string, turn: string) {
+    // A lost completion event or IPC reply must not permanently disable
+    // the composer. Refresh once, and never resend Stop on a timer.
+    const timer = window.setTimeout(() => {
+      stopConfirmations.current.delete(timer);
+      if (ticket.visible(ref.current.board, id) && ref.current.board.cancelling) {
+        releasePendingStop(ticket, id);
+        void resync();
+      }
+    }, 5_000);
+    stopConfirmations.current.add(timer);
+    try {
+      if (await cancelReceivedTurn(id, turn)) return;
+      if (!stopConfirmations.current.delete(timer)) return;
+      window.clearTimeout(timer);
+      // It may already have finished. A second Stop could hit its successor.
+      const board = ref.current.board;
+      if (!ticket.visible(board, id) || !board.cancelling) return;
+      update((s) => ({ ...s, board: setCancelling(s.board, false) }));
+      void resync();
+    } catch {
+      if (!stopConfirmations.current.delete(timer)) return;
+      window.clearTimeout(timer);
+      releasePendingStop(ticket, id);
+    }
+  }
+
   async function handleCancel() {
     flushPendingDeltas();
     const cur = ref.current;
@@ -7715,7 +7784,9 @@ export function App() {
     // another session is displayed the composer offers no Stop and Esc must
     // not silently cancel the background turn (use Go to running session).
     const running = runningSessionIdFor(cur.board);
-    if (running === null || running !== cur.board.activeSessionId) return;
+    const ticket = pendingStop.current;
+    const waiting = ticket?.visible(cur.board) && !firstSendRef.current?.replaced;
+    if (!waiting && (running === null || running !== cur.board.activeSessionId)) return;
     // T23: an explicit Stop (composer Stop, Esc, Ctrl+G) suspends auto-drain
     // for this session's queue. Queued prompts stay in the strip so the user
     // can Send next / Alt+Enter to resume, or remove/clear them.
@@ -7723,9 +7794,16 @@ export function App() {
     pendingDrainRef.current = null;
     clearDrainTimer();
     update((s) => ({ ...s, board: setCancelling(s.board, true) }));
+    if (ticket && waiting) {
+      ticket.hold(() => releasePendingStop(ticket, ticket.session));
+      return;
+    }
+    const stillHere = () => ref.current.board.activeSessionId === running &&
+      ref.current.board.workspacePath === cur.board.workspacePath &&
+      ref.current.board.streamingTurnId === cur.board.streamingTurnId && ref.current.board.cancelling;
     try {
-      const signalled = await cancelTurn();
-      if (!signalled) {
+      const signalled = await cancelTurn(running ?? undefined);
+      if (!signalled && stillHere()) {
         let next = setCancelling(ref.current.board, false);
         next = pushAlert(
           next,
@@ -7736,6 +7814,7 @@ export function App() {
         void resync();
       }
     } catch (reason) {
+      if (!stillHere()) return;
       let next = setCancelling(ref.current.board, false);
       next = commandFailed(next, `Could not stop the turn: ${describeError(reason)}`);
       update((s) => ({ ...s, board: next }));
@@ -7765,6 +7844,10 @@ export function App() {
     }
     if (cur.stoppingSessionIds.includes(sessionId)) return;
     const displayed = sessionId === cur.board.activeSessionId;
+    if (displayed && pendingStop.current?.visible(cur.board)) {
+      await handleCancel();
+      return;
+    }
     if (displayed) {
       // Same explicit-Stop queue hold as handleCancel/composer Stop: queued
       // follow-ups stay in the strip for manual resume instead of auto-draining.
@@ -15755,10 +15838,12 @@ export function App() {
         cur.worktreeMenuAnchor !== null ||
         cur.sessionMenu !== null ||
         cur.setupReconfigure ||
+        // An inline queue can stay visible while editing the main prompt.
+        (event.target instanceof Element && !!event.target.closest('.followup-queue')) ||
         // Composer popovers/dropdowns own their keys locally; never stop the
         // running turn out from under an open overlay.
         document.querySelector(
-          '.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, .followup-queue',
+          '.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, .followup-queue-edit-input',
         )
       ) {
         return;
@@ -19558,6 +19643,7 @@ export function App() {
           open={reviewDockActive}
           prepareMention={prepareFileMention}
           keymap={currentKeymap}
+          readingKeys={readingKeys}
           navigation={fileNavigation}
           sessionId={board.activeSessionId}
           workspacePath={board.workspacePath}
@@ -20399,6 +20485,7 @@ export function App() {
 
       {state.modelPickerOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <ModelPickerDialog
+          readingKeys={readingKeys}
           models={board.models}
           currentEffort={board.reasoningEffort}
           staged={state.pendingAttachments.length && !media.command ? staged : undefined}

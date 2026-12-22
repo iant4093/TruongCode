@@ -178,6 +178,27 @@ pub(super) fn restore_input(
     Ok((input, 1))
 }
 
+fn native_input_limit(status: u16, body: &str) -> Option<ProviderError> {
+    // The standalone endpoint returns JSON errors. Outside of an empty
+    // payload rejection, reject incomplete, ambiguous or billed responses.
+    if !body.trim().is_empty() {
+        let detail = serde_json::from_str::<Value>(body).ok()?;
+        let error = detail.get("error")?.as_object()?;
+        if ["usage", "output", "cost", "response"]
+            .iter()
+            .any(|key| !detail[*key].is_null() || error.get(*key).is_some_and(|v| !v.is_null()))
+        {
+            return None;
+        }
+    }
+    let limit = crate::response_error::input_limit(status, body)?;
+    Some(ProviderError::Http {
+        status,
+        message: limit.diagnostic().to_owned(),
+        retry_after: None,
+    })
+}
+
 impl OpenAiCompatProvider {
     pub(super) fn compaction_available(&self, model: &str) -> bool {
         eligible(&self.provider_id, &self.config.base_url, model)
@@ -246,13 +267,28 @@ impl OpenAiCompatProvider {
                         .into(),
                 })?;
         if !response.status().is_success() {
-            return Err(ProviderError::Http {
-                status: response.status().as_u16(),
-                message:
-                    "The provider declined native compaction. The saved conversation is unchanged."
-                        .into(),
-                retry_after: None,
-            });
+            let status = response.status().as_u16();
+            // Keep the provider's text private, including reflected input.
+            // A generic HTTP 413 would trigger recovery even when the provider
+            // explicitly vetoed a retry, so expose only confirmed input limits.
+            let headers = response.headers();
+            if matches!(status, 400 | 413 | 422)
+                && !crate::timeout::retry_veto(headers)
+                && !headers.contains_key(reqwest::header::RETRY_AFTER)
+                && !headers.contains_key("retry-after-ms")
+            {
+                let body = self
+                    .timeouts
+                    .read_error(Self::read_error_body(response))
+                    .await;
+                if let Some(error) = native_input_limit(status, &body) {
+                    return Err(error);
+                }
+            }
+            return Err(ProviderError::Other(
+                "The provider declined native compaction. The saved conversation is unchanged."
+                    .into(),
+            ));
         }
         if response
             .content_length()

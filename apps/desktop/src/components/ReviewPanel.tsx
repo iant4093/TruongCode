@@ -181,11 +181,11 @@ import {
 import { resolveToolChange, type ToolChangeRequest } from '../lib/toolChange';
 import { ReviewDiff } from './ReviewDiff';
 import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
-import type { EffectiveKeymap } from '../lib/keymap';
+import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { useReviewLayout } from '../lib/reviewLayoutView';
 import { firstFileIndices, type PrepareFileMention } from '../lib/fileMention';
 import { useFileMention } from './FileMention';
-import { showContextMenu } from './ContextMenu';
+import { getContextMenuRequest, showContextMenu } from './ContextMenu';
 import { fileTargetLabel, reviewFileTarget, type FileNavigation } from '../lib/fileNavigation';
 import { NoticeBanner } from './Notice';
 import { Spinner } from './ui';
@@ -203,6 +203,8 @@ export interface ReviewPanelProps {
   navigation?: FileNavigation;
   prepareMention?: PrepareFileMention;
   keymap?: EffectiveKeymap;
+  /** Preserve unmodified reading/navigation keys in screen reader mode. */
+  readingKeys?: boolean;
   change?: ToolChangeRequest & { anchor: HTMLElement };
   /** Bumped by the shell after undo / a finished turn so an open review refreshes. */
   refreshKey: number;
@@ -251,6 +253,22 @@ const GROUP_ICONS: Record<ReviewFileStatus, typeof FilePen> = {
   renamed: FilePen,
 };
 
+// Preserve arrow scrolling at either edge of a wide diff. A held key used
+// to read code must never carry through to a different file.
+function horizontallyScrollable(pane: HTMLElement): boolean {
+  // WebKit can round a fitted 519px pane to a 520px scrollWidth at
+  // fractional app zoom. A real scroll offset always takes priority.
+  const zoom = pane.ownerDocument.documentElement.dataset.zoom;
+  const rounding = zoom && zoom !== '100' ? 1 : 0;
+  const scrolls = (box: HTMLElement) =>
+    box.scrollLeft !== 0 || box.scrollWidth > box.clientWidth + rounding;
+  if (scrolls(pane)) return true;
+  for (const box of pane.querySelectorAll<HTMLElement>('.diff-lines, .diff-hunk-head, .diff-raw')) {
+    if (scrolls(box)) return true;
+  }
+  return false;
+}
+
 export function ReviewPanel({
   open,
   sessionId,
@@ -258,6 +276,7 @@ export function ReviewPanel({
   navigation,
   prepareMention,
   keymap,
+  readingKeys = false,
   change,
   refreshKey,
   onClose,
@@ -1299,8 +1318,13 @@ export function ReviewPanel({
     }
   };
 
+  const paneKeysEnabled = canOpenFile && !readingKeys && !find.open && !composer && !confirmDeleteId && !patchBusy;
+  const cycleDiffFiles = paneKeysEnabled && activeIndex >= 0 && flat.length > 1 && indices.size === flat.length;
+
   const onPanelKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
     if (find.handleKey(event)) return;
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 ||
+        event.getModifierState?.('AltGraph')) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
     if (
       target &&
@@ -1335,8 +1359,36 @@ export function ReviewPanel({
     // T77: arrow/Home/End/Enter inside the comment thread/composer are ordinary
     // control navigation, never changed-file selection.
     if (target !== null && target.closest('[data-review-comment-ui]') !== null) return;
-    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
     if (files.length === 0) return;
+    if (target === diffRef.current && !paneKeysEnabled) return;
+    const bracket = event.key === '[' || event.key === ']';
+    if (bracket || event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      const pane = diffRef.current;
+      if (!cycleDiffFiles || !pane || target !== pane || document.activeElement !== pane ||
+          (bracket && event.repeat) || event.nativeEvent.getModifierState?.('OS') ||
+          event.nativeEvent.getModifierState?.('Super') || event.nativeEvent.getModifierState?.('Hyper') ||
+          !pane.isConnected || pane.closest('[hidden], [inert], [aria-hidden="true"]') ||
+          getContextMenuRequest() || document.querySelector('[aria-modal="true"], dialog[open]') ||
+          (keymap && resolveKeymapAction(event, keymap))) return;
+      const selection = pane.ownerDocument.getSelection();
+      if (selection && !selection.isCollapsed) return;
+      if (!bracket && horizontallyScrollable(pane)) return;
+      // Brackets are literal previous/next commands. Only physical arrows
+      // follow the reading direction of the pane.
+      const forward = bracket
+        ? event.key === ']'
+        : (event.key === 'ArrowRight') !== (getComputedStyle(pane).direction === 'rtl');
+      const step = forward ? 1 : -1;
+      const next = flat[(activeIndex + step + flat.length) % flat.length];
+      if (!next || next.path === selectedPath) return;
+      event.preventDefault();
+      event.stopPropagation();
+      pane.scrollTop = 0;
+      pane.scrollLeft = 0;
+      chooseFile(next.path);
+      return;
+    }
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       const next = nextReviewPath(files, selectedPath, 1);
@@ -2321,7 +2373,10 @@ export function ReviewPanel({
               data-review-path={selected?.path ?? undefined}
               data-review-truncated={selected?.truncated || undefined}
               tabIndex={0}
+              role="group"
               aria-label={selected ? `Diff for ${selected.path}` : 'Diff'}
+              aria-keyshortcuts={cycleDiffFiles ? 'ArrowLeft ArrowRight [ ]' : undefined}
+              aria-description={cycleDiffFiles ? 'Use the left or right square bracket key for the previous or next file. Left and Right Arrow also work when the diff fits horizontally.' : undefined}
             >
               {selected !== null ? (
                 <>

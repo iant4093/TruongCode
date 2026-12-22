@@ -792,6 +792,8 @@ export interface SessionDetail {
 
 /** Returned by `send_prompt`; the turn runs in the background and streams over `agent-event`. */
 export interface SendPromptResult {
+  /** In-memory run identity. Absent on older hosts and child commands. */
+  turn_id?: string;
   session_id: string;
   /** Present only when this send created the root chat in this workspace. */
   created_workspace?: string;
@@ -1468,6 +1470,11 @@ export function steerSessionPrompt(
   prompt: string,
 ): Promise<SteerPromptResult> {
   return invoke<SteerPromptResult>('steer_session_prompt', { sessionId, prompt });
+}
+
+/** Cancel only the run accepted by a particular send_prompt invocation. */
+export function cancelReceivedTurn(sessionId: string, expectedTurn: string): Promise<boolean> {
+  return invoke<boolean>('cancel_turn', { sessionId, expectedTurn });
 }
 
 /**

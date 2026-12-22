@@ -13556,6 +13556,17 @@ html[data-resolved-scheme='light'] .remote-troubleshoot-warn {
   }
 }
 
+.model-picker-list[data-windowed],
+.model-picker-window {
+  position: relative;
+  overflow-anchor: none;
+}
+
+.model-picker-window > .model-picker-row {
+  position: absolute;
+  inset-inline: 0;
+}
+
 .model-picker-group + .model-picker-group {
   margin-top: 4px;
   padding-top: 4px;

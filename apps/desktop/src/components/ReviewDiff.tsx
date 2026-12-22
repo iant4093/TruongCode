@@ -48,6 +48,7 @@ import { Fragment, useEffect, useMemo, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { Check, MessageSquare, MessageSquarePlus } from 'lucide-react';
 import { parseUnifiedDiff } from '../lib/diff';
+import { diffFileHeading, diffLineLabel, numberedHunks } from '../lib/diffAccessibility';
 import type { ReviewFindMark, ReviewFindMarks } from '../lib/reviewFind';
 import { reviewQuotePaths } from '../lib/reviewQuoteRange';
 import { reviewSplitRows } from '../lib/reviewLayout';
@@ -247,6 +248,7 @@ export function ReviewDiff({
   renderCommentSlot,
 }: ReviewDiffProps) {
   const files = useMemo(() => parseUnifiedDiff(diff), [diff]);
+  const numbered = useMemo(() => numberedHunks(files), [files]);
   const quotePaths = useMemo(() => reviewQuotePaths(diff, files, path, oldPath), [diff, files, path, oldPath]);
   const grouped = useMemo(() => groupThreadsByAnchor(threads), [threads]);
   const grid = useMemo(() => split ? files.map((file) => file.hunks.map(reviewSplitRows)) : null, [files, split]);
@@ -316,6 +318,7 @@ export function ReviewDiff({
     <div
       className="diff-view review-diff-view"
       ref={view}
+      role="group"
       aria-label={split ? 'Side-by-side diff' : 'Unified diff'}
       data-review-layout={split ? 'split' : 'unified'}
       data-review-old-path={quotePaths?.old}
@@ -336,12 +339,14 @@ export function ReviewDiff({
       {files.map((file, fileIndex) => (
         <section
           className="diff-file"
+          role={files.length > 1 ? 'group' : undefined}
+          aria-label={files.length > 1 ? diffFileHeading(file, fileIndex) : undefined}
           key={`${file.oldPath ?? ''}:${file.newPath ?? ''}:${fileIndex}`}
         >
           {file.hunks.map((hunk, hunkIndex) => (
             <div className="diff-hunk" key={`${hunk.header}:${hunkIndex}`}>
               <div className="diff-hunk-head mono">
-                {hunk.header}
+                <span aria-hidden="true">{hunk.header}</span>
               </div>
               <div className="diff-lines" role="group" aria-label={hunk.header}>
                 {hunk.lines.map((line, lineIndex) => {
@@ -368,16 +373,7 @@ export function ReviewDiff({
                   const label = `Comment on line ${anchor.line}${sideSuffix}`;
                   const countLabel = reviewCommentCountLabel(count);
                   const showSlot = active || (showComments && hasComments);
-                  // T92: accessible code-row label (kind + line number); the
-                  // code text itself stays the visible/selectable `.diff-text`.
-                  const rowLabel =
-                    line.kind === 'add'
-                      ? `Added line ${anchor.line}`
-                      : line.kind === 'remove'
-                        ? `Removed old line ${anchor.line}`
-                        : split
-                          ? `Context old line ${line.oldLine}, new line ${anchor.line}`
-                          : `Context line ${anchor.line}`;
+                  const rowLabel = diffLineLabel(line, numbered.has(hunk), split);
                   const lineKey = reviewHighlightKey(fileIndex, hunkIndex, lineIndex);
                   const segments = highlight?.get(lineKey);
                   const marks = findMarks?.get(lineKey);

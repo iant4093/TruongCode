@@ -230,6 +230,33 @@ async fn compact_is_one_json_post_without_redirects_retries_or_reflected_errors(
         ("307 Temporary Redirect", PRIVATE.to_owned(), None),
         ("429 Too Many Requests", PRIVATE.to_owned(), None),
         ("503 Service Unavailable", PRIVATE.to_owned(), None),
+        (
+            "400 Bad Request",
+            json!({"error":{"message":PRIVATE,"code":"context_length_exceeded"}}).to_string(),
+            None,
+        ),
+        ("413 Payload Too Large", String::new(), None),
+        (
+            "413 Payload Too Large\r\nx-should-retry: false",
+            String::new(),
+            None,
+        ),
+        (
+            "413 Payload Too Large\r\nRetry-After: 3",
+            String::new(),
+            None,
+        ),
+        (
+            "413 Payload Too Large\r\nretry-after-ms: 250",
+            String::new(),
+            None,
+        ),
+        (
+            "422 Unprocessable Entity",
+            json!({"usage":{"input_tokens":10},"error":{"message":"context_length_exceeded"}})
+                .to_string(),
+            None,
+        ),
         ("200 OK", PRIVATE.to_owned(), None),
         ("200 OK", String::new(), Some(MAX_CHECKPOINT_BYTES + 1)),
     ] {
@@ -274,7 +301,12 @@ async fn compact_is_one_json_post_without_redirects_retries_or_reflected_errors(
         if success {
             assert_eq!(result.unwrap(), response);
         } else {
-            let diagnostic = result.unwrap_err().to_string();
+            let error = result.unwrap_err();
+            assert_eq!(
+                matches!(error, ProviderError::Http { .. }),
+                matches!(status, "400 Bad Request" | "413 Payload Too Large")
+            );
+            let diagnostic = error.to_string();
             assert!(!diagnostic.contains(PRIVATE));
             assert!(!diagnostic.contains("fake-key"));
         }

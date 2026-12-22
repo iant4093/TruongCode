@@ -11,6 +11,7 @@ import {
   parseUnifiedDiff,
   type DiffLineKind,
 } from '../lib/diff';
+import { diffFileHeading, diffLineLabel, numberedHunks } from '../lib/diffAccessibility';
 
 const SIGN: Record<DiffLineKind, string> = {
   context: ' ',
@@ -29,6 +30,7 @@ const DiffViewImpl: FC<{ diff: string; hideFileHeader?: boolean }> = ({
   hideFileHeader = false,
 }) => {
   const files = useMemo(() => parseUnifiedDiff(diff), [diff]);
+  const numbered = useMemo(() => numberedHunks(files), [files]);
 
   if (files.length === 0) {
     return (
@@ -39,36 +41,41 @@ const DiffViewImpl: FC<{ diff: string; hideFileHeader?: boolean }> = ({
   }
 
   return (
-    <div className="diff-view" aria-label="Unified diff">
+    <div className="diff-view" role="group" aria-label="Unified diff">
       {files.map((file, fileIndex) => {
         const kind = diffFileKind(file);
         const label = diffFileLabel(file);
         return (
           <section className="diff-file" key={`${label}:${fileIndex}`}>
             {!hideFileHeader && (
-              <header className="diff-file-head">
-                <span className="diff-path-row">
+              <div className="diff-file-head" role="heading" aria-level={4}
+                aria-label={diffFileHeading(file, fileIndex)}>
+                <span className="diff-path-row" aria-hidden="true">
                   <FileText size={13} aria-hidden="true" />
                   <span className="mono diff-path" title={label}>
                     {label}
                   </span>
                 </span>
-                <span className="diff-file-stats">
+                <span className="diff-file-stats" aria-hidden="true">
                   <span className={KIND_TONE[kind]}>{kind}</span>
                   <span className="diff-stat-add tabular">+{file.additions}</span>
                   <span className="diff-stat-del tabular">−{file.deletions}</span>
                 </span>
-              </header>
+              </div>
             )}
             {file.hunks.map((hunk, hunkIndex) => (
               <div className="diff-hunk" key={`${hunk.header}:${hunkIndex}`}>
                 <div className="diff-hunk-head mono">
-                  {hunk.header}
+                  <span aria-hidden="true">{hunk.header}</span>
                 </div>
                 <div className="diff-lines" role="group" aria-label={hunk.header}>
                   {hunk.lines.map((line, lineIndex) => (
                     <Fragment key={lineIndex}>
-                      <div className={`diff-line diff-line-${line.kind}`}>
+                      <div
+                        className={`diff-line diff-line-${line.kind}`}
+                        role="group"
+                        aria-label={diffLineLabel(line, numbered.has(hunk))}
+                      >
                         <span className="diff-ln" aria-hidden="true">
                           {line.oldLine ?? ''}
                         </span>

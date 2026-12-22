@@ -59,6 +59,9 @@ struct Adapter {
     bad: AtomicBool,
     inactive: AtomicBool,
     cancel: Option<CancellationToken>,
+    requests_to_reject: Mutex<Vec<ProviderError>>,
+    billed_rejection: AtomicBool,
+    reject_in_stream: AtomicBool,
 }
 #[async_trait]
 impl Provider for Adapter {
@@ -70,6 +73,18 @@ impl Provider for Adapter {
     }
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
         self.main.lock().unwrap().push(request);
+        if let Some(error) = self.requests_to_reject.lock().unwrap().pop() {
+            return Err(error);
+        }
+        if self.reject_in_stream.swap(false, Ordering::SeqCst) {
+            return Ok(Box::pin(futures::stream::iter([
+                Ok(StreamChunk::Usage(TokenUsage {
+                    input_tokens: 10,
+                    ..Default::default()
+                })),
+                Err(oversize()),
+            ])));
+        }
         if self.reject.swap(false, Ordering::SeqCst) {
             return Err(ProviderError::Http {
                 status: 400,
@@ -100,6 +115,12 @@ impl NativeCompactor for Adapter {
         meter: &mut AuxiliaryMeter<'_>,
     ) -> Result<ProviderReplay, ProviderError> {
         self.native.lock().unwrap().push(request);
+        if let Some(error) = self.requests_to_reject.lock().unwrap().pop() {
+            if self.billed_rejection.load(Ordering::SeqCst) {
+                meter.observe(StreamChunk::ProviderCharge { usd: 0.25 });
+            }
+            return Err(error);
+        }
         assert!(canonical
             .iter()
             .all(|row| row.session_id == boundary.session_id && !window(row)));
@@ -336,5 +357,242 @@ async fn prestream_rejection_retires_only_the_rejected_window_and_respects_the_s
         }
         assert!(store.native_checkpoint(id).unwrap().is_none());
         assert_eq!(provider.native.lock().unwrap().len(), 1);
+    }
+}
+
+fn oversize() -> ProviderError {
+    ProviderError::Http {
+        status: 400,
+        message: "context_length_exceeded".into(),
+        retry_after: None,
+    }
+}
+
+fn oversized_tool(store: &Store, id: Uuid) -> Vec<Message> {
+    let user = Message::text(id, Role::User, "exact latest task", 10);
+    let call = Message::new(
+        id,
+        Role::Assistant,
+        vec![
+            MessagePart::reasoning("inspect first", Some("keep signature".into())),
+            MessagePart::tool_call("a", "read", json!({"path":"demo.rs"})),
+            MessagePart::tool_call("b", "list", json!({})),
+        ],
+        11,
+    );
+    let result = Message::new(
+        id,
+        Role::Tool,
+        vec![
+            MessagePart::tool_result(
+                "a",
+                "read",
+                format!("START{}END", "世界🦀".repeat(1600)),
+                false,
+                false,
+            ),
+            MessagePart::tool_result("b", "list", "demo.rs", false, false),
+        ],
+        12,
+    );
+    let rows = vec![user, call, result];
+    for row in &rows {
+        store.save_message(row).unwrap();
+    }
+    rows
+}
+
+fn assert_pair(rows: &[Message], source: &[Message], cap: usize) {
+    assert_eq!(rows[..2], source[..2]);
+    assert_eq!(rows[2].id, source[2].id);
+    assert_eq!(rows[2].parts[1], source[2].parts[1]);
+    let MessagePart::ToolResult {
+        call_id, output, ..
+    } = &rows[2].parts[0]
+    else {
+        panic!("missing tool result")
+    };
+    assert_eq!(call_id, "a");
+    assert!(output.len() <= cap && output.starts_with("START") && output.ends_with("END"));
+    assert!(output.contains("shortened for this summary"));
+}
+
+#[tokio::test]
+async fn native_reduction_preserves_the_previous_private_window_pairs_and_canonical_history() {
+    let id = Uuid::new_v4();
+    let provider = Arc::new(Adapter::default());
+    let store = Arc::new(Store::default());
+    let mut original = seed(&store, id);
+    let settings = config(id, &provider, &store);
+    runner(settings.clone(), None)
+        .compact_now()
+        .await
+        .unwrap()
+        .unwrap();
+    let older = store.native_checkpoint(id).unwrap().unwrap();
+    let recent = oversized_tool(&store, id);
+    original.extend_from_slice(&recent);
+    *provider.requests_to_reject.lock().unwrap() = vec![
+        oversize(),
+        ProviderError::Http {
+            status: 413,
+            message: String::new(),
+            retry_after: None,
+        },
+    ];
+    let result = runner(settings, None).compact_now().await.unwrap().unwrap();
+    assert!(result.summary.contains("shortened"));
+    assert!(!result.summary.contains(PRIVATE));
+    assert_eq!(result.compacted_up_to_message_id, recent[2].id);
+    let calls = provider.native.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    for call in &calls[1..] {
+        let checkpoint = &call.messages[0];
+        assert!(window(checkpoint));
+        assert_eq!(checkpoint.id, older.boundary.id);
+        assert_eq!(
+            checkpoint.parts[1],
+            MessagePart::ProviderReplay(older.state.clone())
+        );
+    }
+    assert_eq!(calls[1].messages[1..], recent);
+    assert_pair(&calls[2].messages[1..], &recent, 8192);
+    assert_pair(&calls[3].messages[1..], &recent, 4096);
+    assert_eq!(store.load_messages(id).unwrap(), original);
+    assert_eq!(store.usage.lock().unwrap().len(), 2);
+    assert!(provider.main.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn custom_text_summary_recovers_with_whole_exchanges_and_keeps_a_verbatim_final_request() {
+    use opencode_core::agent::CompactionRoute;
+    let id = Uuid::new_v4();
+    let provider = Arc::new(Adapter::default());
+    let summary = Arc::new(Adapter::default());
+    let store = Arc::new(Store::default());
+    let mut original = Vec::new();
+    for time in 1..=9 {
+        let row = Message::text(
+            id,
+            Role::User,
+            format!("task {time} {}", "x".repeat(400)),
+            time,
+        );
+        store.save_message(&row).unwrap();
+        original.push(row);
+    }
+    *summary.requests_to_reject.lock().unwrap() = vec![oversize(), oversize()];
+    let settings = config(id, &provider, &store);
+    let mut model = settings.model.clone();
+    model.id = "smaller".into();
+    let agent = AgentRunner::new_with_compaction(
+        settings,
+        CompactionOptions {
+            route: CompactionRoute::Custom {
+                provider: summary.clone(),
+                model: Arc::new(model),
+            },
+            ..Default::default()
+        },
+    );
+    let result = agent.compact_now().await.unwrap().unwrap();
+    assert!(result.summary.contains("shortened") && result.summary.ends_with("answer"));
+    let calls = summary.main.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    for pair in calls.windows(2) {
+        let rows = &pair[1].messages;
+        assert!(rows.len() < pair[0].messages.len());
+        assert_eq!(pair[1].model_id, "smaller");
+        assert!(pair[1].tools.is_empty());
+        assert!(
+            matches!(&rows[0].parts[0],MessagePart::Text{text} if text.contains("older exchanges omitted"))
+        );
+        assert_eq!(
+            rows[1..rows.len() - 1],
+            original[original.len() - (rows.len() - 2)..]
+        );
+        assert_eq!(rows[rows.len() - 2], original[8]);
+    }
+    assert_eq!(store.usage.lock().unwrap().len(), 1);
+    assert!(provider.main.lock().unwrap().is_empty());
+    assert_eq!(store.load_messages(id).unwrap()[..original.len()], original);
+}
+
+#[tokio::test]
+async fn repeated_oversize_rejections_have_a_fixed_budget_and_no_partial_checkpoint() {
+    for native in [false, true] {
+        let id = Uuid::new_v4();
+        let provider = Arc::new(Adapter::default());
+        let store = Arc::new(Store::default());
+        let original = oversized_tool(&store, id);
+        *provider.requests_to_reject.lock().unwrap() = (0..10).map(|_| oversize()).collect();
+        let settings = config(id, &provider, &store);
+        let agent = if native {
+            runner(settings, None)
+        } else {
+            AgentRunner::new(settings)
+        };
+        assert!(agent.compact_now().await.is_err());
+        let calls = if native {
+            provider.native.lock().unwrap()
+        } else {
+            provider.main.lock().unwrap()
+        };
+        assert_eq!(calls.len(), 5);
+        for (call, cap) in calls[1..].iter().zip([8192, 4096, 1024, 256]) {
+            assert_pair(&call.messages, &original, cap);
+        }
+        assert_eq!(store.load_messages(id).unwrap(), original);
+        assert!(store.native_checkpoint(id).unwrap().is_none());
+        assert!(store.usage.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn compaction_never_resends_billed_streaming_delayed_or_unrelated_failures() {
+    for case in 0..6 {
+        let id = Uuid::new_v4();
+        let provider = Arc::new(Adapter::default());
+        let store = Arc::new(Store::default());
+        let original = oversized_tool(&store, id);
+        if case == 0 {
+            provider.reject_in_stream.store(true, Ordering::SeqCst);
+        } else {
+            provider.billed_rejection.store(case == 1, Ordering::SeqCst);
+            let error = match case {
+                2 => ProviderError::Http {
+                    status: 413,
+                    message: String::new(),
+                    retry_after: Some(std::time::Duration::from_secs(4)),
+                },
+                3 => ProviderError::Http {
+                    status: 400,
+                    message: "invalid api key".into(),
+                    retry_after: None,
+                },
+                4 => ProviderError::Other("HTTP 413: The provider disabled retries.".into()),
+                5 => ProviderError::Http {
+                    status: 422,
+                    message: "too many images".into(),
+                    retry_after: None,
+                },
+                _ => oversize(),
+            };
+            provider.requests_to_reject.lock().unwrap().push(error);
+        }
+        let settings = config(id, &provider, &store);
+        let agent = if case == 1 {
+            runner(settings, None)
+        } else {
+            AgentRunner::new(settings)
+        };
+        assert!(agent.compact_now().await.is_err());
+        assert_eq!(
+            provider.main.lock().unwrap().len() + provider.native.lock().unwrap().len(),
+            1
+        );
+        assert_eq!(store.load_messages(id).unwrap(), original);
+        assert_eq!(store.usage.lock().unwrap().len(), usize::from(case <= 1));
+        assert!(store.native_checkpoint(id).unwrap().is_none());
     }
 }

@@ -231,11 +231,11 @@ export function parseUnifiedDiff(diff: string): DiffFile[] {
           index += 1;
           continue;
         }
-        if (lineText.length === 0 && oldSeen < hunk.oldCount && newSeen < hunk.newCount) {
+        if (lineText.length === 0 && index + 1 < lines.length && oldSeen < hunk.oldCount && newSeen < hunk.newCount) {
           // Some diff producers (and hand-written patches) omit the leading
-          // space of an empty context line. Only treat it as context while the
-          // hunk still expects lines on both sides; a trailing EOF newline
-          // must not invent a line.
+          // space of an empty context line. The final empty split token is
+          // just a terminator, even if a truncated hunk expects more context.
+          // A real unmarked blank has its own newline.
           hunk.lines.push({
             kind: 'context',
             text: '',

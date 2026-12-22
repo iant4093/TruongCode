@@ -136,41 +136,54 @@ impl AgentRunner {
             tail,
             created_at: now_millis(),
         };
-        let request = CompletionRequest {
-            model_id: config.model.id.clone(),
-            system_prompt: config.system_prompt.clone(),
-            messages: view::pair_interrupted_calls(summary_messages(prefix)),
-            tools: self
-                .tools_for_mode(self.mode())
-                .iter()
-                .map(|tool| tool.definition())
-                .collect(),
-            max_tokens: config.model.max_output,
-            temperature: None,
-            reasoning_effort: None,
-            prompt_cache_breakpoints: Vec::new(),
-        };
-        let mut meter = AuxiliaryMeter::new(
-            config.session_id,
-            AuxiliaryKind::Compaction,
-            &config.model,
-            config.provider.as_ref(),
-            config.store.as_ref(),
-            &config.events,
-        );
-        let result = tokio::select! {
-            biased;
-            _=config.cancel.cancelled()=>return CompactionAttempt::Cancelled,
-            result=compactor.compact_window(request,boundary,&rows,&mut meter)=>result,
-        };
-        drop(meter);
-        if config.cancel.is_cancelled() {
-            return CompactionAttempt::Cancelled;
-        }
-        let state=match result {
-            Ok(state)=>state,
-            Err(ProviderError::Cancelled)=>return CompactionAttempt::Cancelled,
-            Err(_) =>return CompactionAttempt::Failed("Native compaction failed. The saved conversation is unchanged. Check the model or switch to text summaries.".into()),
+        let mut reductions = super::reduce::Reductions::new(prefix);
+        let mut messages = summary_messages(prefix);
+        let state = loop {
+            let request = CompletionRequest {
+                model_id: config.model.id.clone(),
+                system_prompt: config.system_prompt.clone(),
+                messages: view::pair_interrupted_calls(messages),
+                tools: self
+                    .tools_for_mode(self.mode())
+                    .iter()
+                    .map(|tool| tool.definition())
+                    .collect(),
+                max_tokens: config.model.max_output,
+                temperature: None,
+                reasoning_effort: None,
+                prompt_cache_breakpoints: Vec::new(),
+            };
+            let mut meter = AuxiliaryMeter::new(
+                config.session_id,
+                AuxiliaryKind::Compaction,
+                &config.model,
+                config.provider.as_ref(),
+                config.store.as_ref(),
+                &config.events,
+            );
+            let result = tokio::select! {
+                biased;
+                _=config.cancel.cancelled()=>return CompactionAttempt::Cancelled,
+                result=compactor.compact_window(request,boundary,&rows,&mut meter)=>result,
+            };
+            let billed = meter.reported_usage();
+            drop(meter);
+            if config.cancel.is_cancelled() {
+                return CompactionAttempt::Cancelled;
+            }
+            match result {
+                Ok(state) => break state,
+                Err(ProviderError::Cancelled) => return CompactionAttempt::Cancelled,
+                Err(error) => {
+                    if !billed {
+                        if let Some(shorter) = reductions.next(&error) {
+                            messages = shorter;
+                            continue;
+                        }
+                    }
+                    return CompactionAttempt::Failed("Native compaction failed. The saved conversation is unchanged. Check the model or switch to text summaries.".into());
+                }
+            }
         };
         let checkpoint = NativeCheckpoint { boundary, state };
         if !compactor.accepts_checkpoint(&config.model.id, &checkpoint, &rows) {
@@ -190,6 +203,11 @@ impl AgentRunner {
             .latest_todos()
             .filter(|rows| self.tasks.guard().safe(rows));
         let message = marker(checkpoint, todos.as_deref().unwrap_or_default());
-        self.publish_compaction(history, message, LABEL.into(), cutoff, todos)
+        let label = if reductions.reduced() {
+            super::reduce::NOTICE
+        } else {
+            LABEL
+        };
+        self.publish_compaction(history, message, label.into(), cutoff, todos)
     }
 }

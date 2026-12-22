@@ -151,10 +151,17 @@ pub async fn read_pdf_attachment(path: String) -> Result<ReadPdfAttachment, Stri
 pub async fn cancel_turn(
     state: State<'_, Arc<AppRuntime>>,
     session_id: Option<String>,
+    expected_turn: Option<uuid::Uuid>,
 ) -> Result<bool, String> {
-    match session_id {
-        Some(session_id) => state.inner().cancel_session_turn(&session_id).await,
-        None => state.inner().cancel_turn().await,
+    match (session_id, expected_turn) {
+        (Some(session_id), expected) => {
+            state
+                .inner()
+                .cancel_registered_turn(&session_id, expected)
+                .await
+        }
+        (None, Some(_)) => Err("Stopping an accepted turn requires its session.".into()),
+        (None, None) => state.inner().cancel_turn().await,
     }
 }
 

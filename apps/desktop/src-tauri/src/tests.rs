@@ -2615,6 +2615,81 @@ async fn permission_prompt_can_be_answered_through_reply_permission() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_by_send_receipt_survives_navigation_but_never_targets_a_successor() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::delayed(
+            text_turn("stopped after navigation"),
+            Duration::from_secs(10),
+        ),
+        ScriptedTurn::delayed(
+            text_turn("stopped with fresh receipt"),
+            Duration::from_secs(10),
+        ),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&runtime));
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    runtime.begin_new_thread().await.unwrap();
+    let send = || invoke_ipc(&view, "send_prompt", json!({"prompt":"long job"})).unwrap();
+    let cancel = |session: Uuid, token: Uuid| {
+        invoke_ipc(
+            &view,
+            "cancel_turn",
+            json!({"sessionId":session, "expectedTurn":token}),
+        )
+        .unwrap()
+    };
+    let first = send();
+    let id: Uuid = serde_json::from_value(first["session_id"].clone()).unwrap();
+    let token: Uuid = serde_json::from_value(first["turn_id"].clone()).unwrap();
+    assert!(first["created_workspace"].is_string());
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+    assert!(invoke_ipc(&view, "cancel_turn", json!({"expectedTurn":token})).is_err());
+    assert!(invoke_ipc(
+        &view,
+        "cancel_turn",
+        json!({"sessionId":id, "expectedTurn":"invalid"})
+    )
+    .is_err());
+    assert_eq!(cancel(id, Uuid::new_v4()), false);
+    let other = runtime.new_session().await.unwrap().session.id;
+    assert_ne!(other, id);
+    assert_eq!(cancel(other, token), false);
+    assert_eq!(cancel(id, token), true);
+    assert!(matches!(
+        wait_for_turn_finished(&sink, id, EVENT_TIMEOUT).await,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Cancelled,
+            ..
+        }
+    ));
+    assert_eq!(cancel(id, token), false);
+    runtime.load_session(&id.to_string()).await.unwrap();
+    let from = sink.events().len();
+    let second = send();
+    assert_eq!(second["session_id"], first["session_id"]);
+    let current: Uuid = serde_json::from_value(second["turn_id"].clone()).unwrap();
+    assert_ne!(token, current);
+    wait_for_requests(&provider, 2, EVENT_TIMEOUT).await;
+    assert_eq!(cancel(id, token), false);
+    assert_eq!(cancel(id, current), true);
+    assert!(matches!(
+        wait_for_turn_finished_from(&sink, id, from, EVENT_TIMEOUT).await,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Cancelled,
+            ..
+        }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_turn_interrupts_the_active_turn_and_the_next_prompt_still_runs() {
     let provider = MockProvider::start(vec![
         ScriptedTurn::delayed(text_turn("never delivered"), Duration::from_secs(2)),

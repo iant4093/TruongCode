@@ -1233,6 +1233,10 @@ pub struct SessionDetail {
 /// `"agent-event"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendPromptResult {
+    /// In-memory identity of the accepted parent run. Never set for child
+    /// commands, which return their idle parent's session id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<Uuid>,
     /// Session the prompt was persisted to.
     pub session_id: Uuid,
     /// Only present when this invocation created the root chat. A concurrent
@@ -1667,6 +1671,7 @@ mod tests {
     #[test]
     fn command_results_serialize_as_documented() {
         let send = SendPromptResult {
+            turn_id: None,
             session_id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").expect("uuid"),
             created_workspace: None,
             created_session_at: None,
@@ -1681,6 +1686,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy.created_session_at, None);
+        assert_eq!(legacy.turn_id, None);
         let first = SendPromptResult {
             created_session_at: Some(1234),
             ..legacy

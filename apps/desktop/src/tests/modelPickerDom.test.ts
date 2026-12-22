@@ -495,3 +495,120 @@ it('keeps a preset unavailable when its old provider reappears behind a differen
   act(() => button(slot(3)).click());
   expect(apply).toHaveBeenCalledExactlyOnceWith(3);
 });
+
+const bigCatalog = (n = 1200) => Array.from({ length: n }, (_, i) => model({
+  provider: 'local', id: 'model-' + String(i).padStart(4, '0'),
+  input_media: i % 2 ? { images: ['image/png'], pdf: 'native' } : undefined,
+}));
+const modelList = () => host.querySelector<HTMLDivElement>('.model-picker-list')!;
+const option = (id: string) => host.querySelector<HTMLElement>('[data-model-id="' + id + '"]')!;
+const mounted = () => modelList().querySelectorAll('[role=option]').length;
+const scrollModels = (top: number) => act(() => {
+  modelList().scrollTop = top;
+  modelList().dispatchEvent(new Event('scroll'));
+});
+
+it('mounts a bounded large list and keeps the active descendant through scroll, filter, End and Home', () => {
+  const all = bigCatalog();
+  show({ models: all, currentModelId: all[0].id, favouriteIds: [] });
+  Object.defineProperty(modelList(), 'clientHeight', { value: 350 });
+  scrollModels(0);
+  expect(mounted()).toBeLessThan(30);
+  expect(option(all[0].id).style.height).toBe('44px');
+  expect(option(all[1].id).style.height).toBe('60px');
+  expect(option(all[1].id).querySelector('.model-media-label')?.textContent).toContain('Native PDF');
+  key('PageDown');
+  expect(active()).toBe(all[5].id);
+  key('PageUp');
+  expect(active()).toBe(all[0].id);
+  scrollModels(52_000);
+  expect(mounted()).toBeLessThan(30);
+  expect(option(all[1000].id).style.top).toBe('52000px');
+  expect(option(all[1000].id).getAttribute('aria-posinset')).toBe('1001');
+  expect(option(all[1000].id).getAttribute('aria-setsize')).toBe('1200');
+  expect(option(all[0].id).id).toBe(search().getAttribute('aria-activedescendant'));
+  expect(option(all[12].id)).toBeNull();
+  scroll.mockClear();
+  show({ models: all.map((item) => ({ ...item })), currentModelId: all[0].id, favouriteIds: [] });
+  expect(scroll).not.toHaveBeenCalled();
+  expect(option(all[1000].id).style.top).toBe('52000px');
+  expect(key('End').defaultPrevented).toBe(true);
+  expect(active()).toBe(all[1199].id);
+  expect(option(all[1199].id).id).toBe(search().getAttribute('aria-activedescendant'));
+  expect(option(all[1199].id).style.top).toBe('62340px');
+  key('Enter', { isComposing: true });
+  expect(select).not.toHaveBeenCalled();
+  type('model-0576');
+  expect(mounted()).toBe(1);
+  expect(modelList().hasAttribute('data-windowed')).toBe(false);
+  expect(active()).toBe('model-0576');
+  type('');
+  expect(active()).toBe(all[1199].id);
+  key('Home');
+  expect(active()).toBe(all[0].id);
+  key('Enter');
+  expect(select).toHaveBeenCalledWith(all[0].id);
+});
+
+it('keeps the focused star across scrolling and retires a reassigned catalog route before activation', () => {
+  const all = bigCatalog();
+  const selected = all[3].id;
+  const props = { models: all, currentModelId: selected, favouriteIds: [selected] };
+  show(props);
+  const control = button('[data-favourite-for="' + selected + '"]');
+  act(() => control.focus());
+  scrollModels(52_000);
+  hover('[data-model-id="model-1000"]', 42);
+  expect(active()).toBe('model-1000');
+  expect(control.isConnected).toBe(true);
+  expect(document.activeElement).toBe(control);
+  expect(mounted()).toBeLessThan(35);
+  act(() => control.click());
+  expect(star).toHaveBeenCalledExactlyOnceWith(selected);
+  expect(select).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(search());
+  act(() => control.focus());
+  const replaced = all.map((row) => row.id === selected ? { ...row, provider: 'other' } : row);
+  show({ ...props, models: replaced });
+  expect(document.activeElement).toBe(search());
+  expect(control.isConnected).toBe(false);
+  expect(active()).toBeUndefined();
+  expect(search().hasAttribute('aria-activedescendant')).toBe(false);
+  key('Enter');
+  expect(select).not.toHaveBeenCalled();
+  key('ArrowDown');
+  expect(active()).toBe(selected);
+  key('Enter');
+  expect(select).toHaveBeenCalledExactlyOnceWith(selected);
+});
+
+it('keeps the full list in reading mode and restores the cursor across model folds and mode changes', () => {
+  const all = bigCatalog(192);
+  const props = { models: all, currentModelId: all[191].id, favouriteIds: [] };
+  show({ ...props, readingKeys: true });
+  expect(mounted()).toBe(192);
+  expect(modelList().hasAttribute('data-windowed')).toBe(false);
+  expect(active()).toBe(all[191].id);
+  show(props);
+  expect(mounted()).toBeLessThan(20);
+  expect(active()).toBe(all[191].id);
+  act(() => fold('local').focus());
+  key('ArrowLeft');
+  expect(mounted()).toBe(0);
+  expect(search().hasAttribute('aria-activedescendant')).toBe(false);
+  expect(document.activeElement).toBe(fold('local'));
+  key('ArrowRight');
+  expect(mounted()).toBeLessThan(20);
+  expect(active()).toBe(all[191].id);
+  key('ArrowRight');
+  expect(document.activeElement).toBe(search());
+  expect(active()).toBe(all[0].id);
+  show({ ...props, readingKeys: true });
+  expect(mounted()).toBe(192);
+  expect(active()).toBe(all[0].id);
+  show({ ...props, models: all.slice(0, 128) });
+  expect(mounted()).toBe(128);
+  expect(option(all[0].id).style.height).toBe('');
+  expect(star).not.toHaveBeenCalled();
+  expect(select).not.toHaveBeenCalled();
+});
