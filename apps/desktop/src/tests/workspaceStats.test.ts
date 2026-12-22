@@ -13,6 +13,48 @@ const sample: WorkspaceStats = {
 const checked = (changes: Partial<WorkspaceStats>) => checkedStats({ ...sample, ...changes }, id, 4, 'seven_days');
 
 describe('Workspace usage reports', () => {
+  it('only projects complete tool outcomes matching the row and period totals', () => {
+    const totals = { succeeded: 4, failed: 1, unfinished: 3 };
+    const outcomes = { succeeded: 3, failed: 1, unfinished: 0 };
+    const other = { succeeded: 1, failed: 0, unfinished: 3 };
+    const raw = {
+      tool_outcomes: { ...totals, by_tool: { mcp_secret: outcomes } },
+      tools: [
+        { name: 'read', calls: 4, outcomes: { ...outcomes, request: 'private' } },
+        { name: 'Other tools', calls: 4, outcomes: { ...other, source: 'private' } },
+      ],
+    };
+    const result = checked(raw);
+    expect(result.tool_outcomes).toEqual(totals);
+    expect(result.tools).toEqual([{ name: 'read', calls: 4, outcomes },
+      { name: 'Other tools', calls: 4, outcomes: other }]);
+    expect(JSON.stringify(result)).not.toMatch(/private|mcp_secret|by_tool/);
+    expect(checked({})).not.toHaveProperty('tool_outcomes');
+    expect(checked({}).tools[0]).not.toHaveProperty('outcomes');
+    const none = { succeeded: 0, failed: 0, unfinished: 0 };
+    expect(checked({ tool_calls: 0, tools: [], tool_outcomes: none }).tool_outcomes).toEqual(none);
+    const rows = raw.tools;
+    const bad = [
+      { tool_outcomes: totals }, { tools: rows }, { ...raw, tool_outcomes: undefined },
+      { ...raw, tool_outcomes: null }, { ...raw, tool_outcomes: { succeeded: 4, failed: 4 } },
+      { ...raw, tool_outcomes: { ...totals, failed: 0, unfinished: 4 } },
+      { ...raw, tools: [rows[1], rows[0]] },
+      { ...raw, tools: [{ name: 'read', calls: 4 }, rows[1]] },
+      { ...raw, tools: [{ ...rows[0], name: 'mcp_secret' }, rows[1]] },
+      { ...raw, tools: [{ ...rows[0], calls: 3 }, { ...rows[1], calls: 5 }] },
+      { ...raw, tools: [{ ...rows[0], outcomes: undefined }, rows[1]] },
+      { ...raw, tools: [{ ...rows[0], outcomes: null }, rows[1]] },
+      { tool_calls: 0, tools: [{ name: 'read', calls: 0, outcomes: none }], tool_outcomes: none },
+      { tool_calls: 13, tools: Array.from({ length: 13 }, (_, i) => ({ name: 'tool-' + i, calls: 1 })) },
+    ];
+    for (const invalid of bad) expect(() => checked(invalid as Partial<WorkspaceStats>)).toThrow();
+    for (const failed of [NaN, -1, 0.5, Number.MAX_SAFE_INTEGER + 1, '1', null]) {
+      const invalid = { ...outcomes, failed } as typeof outcomes;
+      expect(() => checked({ ...raw, tools: [{ ...rows[0], outcomes: invalid }, rows[1]] })).toThrow();
+      expect(() => checked({ ...raw, tool_outcomes: { ...totals, failed } as typeof totals })).toThrow();
+    }
+  });
+
   it('checks optional goal counts and safe request totals on summary and model rows', () => {
     expect(checked({}).usage.goal_checks).toBe(0);
     const extra = { ...usage, asides: 1, goal_checks: 2 };

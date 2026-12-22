@@ -49,7 +49,7 @@ impl Provider for Local {
         }
         Ok(self
             .adapter
-            .response_stream(response, protocol, Media::None))
+            .response_stream(response, protocol, Media::None, !request.tools.is_empty()))
     }
 }
 

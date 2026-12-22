@@ -16,6 +16,7 @@ pub(super) struct Active {
     mode: AgentMode,
     agent: Option<String>,
     snapshot: WorkerInventory,
+    observed_children: usize,
     cancel: HashMap<Uuid, Cancel>,
 }
 
@@ -80,16 +81,35 @@ impl Host {
             .ok_or(STALE)
     }
 
-    fn worker_running(&self, id: Uuid) -> bool {
-        self.active_job.is_some()
-            && (self
+    // A child's TurnFinished can precede its delegated job settling. Use
+    // only the owning runner's live registration, never terminal events,
+    // to decide whether a worker is still running.
+    fn worker_activity(&self, record: &WorkerRecord) -> (bool, bool) {
+        if self.active_job.is_none() {
+            return (false, false);
+        }
+        let direct = record.parent_id == self.session_id;
+        if direct
+            && self
                 .subtask
                 .as_ref()
-                .is_some_and(|task| task.child_session_id == id)
-                || self
-                    .turn_runner
-                    .as_ref()
-                    .is_some_and(|runner| runner.is_active_child(id)))
+                .is_some_and(|task| task.child_session_id == record.id)
+        {
+            return (true, false);
+        }
+        let running = self.turn_runner.as_ref().is_some_and(|runner| {
+            runner.config().workspace_root == self.runtime.workspace_root
+                && runner.session_id()
+                    == self
+                        .subtask
+                        .as_ref()
+                        .map_or(self.session_id, |task| task.child_session_id)
+                && runner.is_active_child(record.id)
+        });
+        // A registered nested Explore helper is visible at its root.
+        // Other descendants can belong to a private child registry, so
+        // absence here is not proof they have stopped.
+        (running, !running && !direct)
     }
 
     fn can_stop_worker(&self, record: &WorkerRecord) -> bool {
@@ -115,7 +135,7 @@ impl Host {
         let mut cancel: HashMap<Uuid, Cancel> = HashMap::new();
         let mut rows = Vec::with_capacity(snapshot.rows.len());
         for record in &snapshot.rows {
-            let active = self.worker_running(record.id);
+            let (active, unknown) = self.worker_activity(record);
             if active && self.can_stop_worker(record) {
                 if let Some(stop) = self
                     .turn_runner
@@ -129,6 +149,8 @@ impl Host {
                 id: record.id,
                 parent: (record.parent_id != parent).then_some(record.parent_id),
                 mode: record.mode,
+                created_at: record.created_at,
+                unknown,
                 active,
                 cancel: cancel.contains_key(&record.id),
                 requested: false,
@@ -147,6 +169,7 @@ impl Host {
             mode: self.state.mode,
             agent: self.active_agent.clone(),
             snapshot,
+            observed_children: self.turn_children.len(),
             cancel,
         }));
     }
@@ -252,6 +275,33 @@ impl Host {
         Ok(())
     }
 
+    fn refreshed_workers(
+        &mut self,
+        snapshot: WorkerInventory,
+        inspect: Option<Uuid>,
+    ) -> Result<(), &'static str> {
+        let Overlay::Workers(menu) = &self.state.overlay else {
+            return Err(STALE);
+        };
+        let offset = menu.details.as_ref().map_or(0, |details| details.offset);
+        let requested = menu.row().filter(|row| row.requested).map(|row| row.id);
+        self.install_workers(snapshot);
+        let Overlay::Workers(menu) = &mut self.state.overlay else {
+            return Err(STALE);
+        };
+        if let Some(id) = inspect {
+            menu.inspect(id, offset)?;
+        }
+        if let Some(id) = requested {
+            if let Some(row) = menu.rows.iter_mut().find(|row| row.id == id) {
+                row.requested = row.active;
+                row.cancel = false;
+                menu.notice = Some("Stop requested. F5 checks the status.");
+            }
+        }
+        Ok(())
+    }
+
     async fn run_worker_action(
         &mut self,
         parent: Uuid,
@@ -263,11 +313,14 @@ impl Host {
                 self.install_workers(snapshot);
                 return Ok(());
             }
-            Action::Stop(id) | Action::Open(id) => id,
+            Action::Stop(id) | Action::Open(id) | Action::Inspect(id) => id,
         };
         let review = self.worker_review.as_ref().ok_or(STALE)?;
         if !self.worker_review_current(review, target, &snapshot) {
             return Err(STALE);
+        }
+        if matches!(action, Action::Inspect(_)) {
+            return self.refreshed_workers(snapshot, Some(target));
         }
         if matches!(action, Action::Stop(_)) {
             return self.request_worker_stop(target, &snapshot);
@@ -304,6 +357,36 @@ impl Host {
         }
     }
 
+    fn refresh_worker_activity(&mut self) -> Result<(), &'static str> {
+        let review = self.worker_review.as_ref().ok_or(STALE)?;
+        let Overlay::Workers(menu) = &self.state.overlay else {
+            return Err(STALE);
+        };
+        // Child-session announcements only tell us when to look again.
+        // Unchanged frames never open the database or re-arm controls.
+        if menu.pending.is_some()
+            || (review.observed_children == self.turn_children.len()
+                && !review
+                    .snapshot
+                    .rows
+                    .iter()
+                    .zip(&menu.rows)
+                    .any(|(record, row)| self.worker_activity(record) != (row.active, row.unknown)))
+        {
+            return Ok(());
+        }
+        let snapshot = self.worker_snapshot(review.parent)?;
+        if review.snapshot.root_created_at != snapshot.root_created_at
+            || menu
+                .row()
+                .is_some_and(|row| !self.worker_review_current(review, row.id, &snapshot))
+        {
+            return Err(STALE);
+        }
+        let inspect = menu.details.as_ref().map(|details| details.id);
+        self.refreshed_workers(snapshot, inspect)
+    }
+
     pub(super) fn sync_workers(&mut self) {
         let Some(review) = &self.worker_review else {
             return;
@@ -311,10 +394,15 @@ impl Host {
         if !matches!(&self.state.overlay, Overlay::Workers(menu) if menu.ticket == review.ticket) {
             self.worker_review = None;
         } else if self.session_id != review.parent
+            || self.state.session_id != Some(review.parent)
+            || self.runtime.workspace_root != review.workspace
+            || self.state.worker_parent.is_some()
             || self.active_job != review.job
             || self.state.mode != review.mode
             || self.active_agent != review.agent
-            || self.state.cancelling
+            || self.state.active_agent != review.agent
+            || !self.state.prompt_available()
+            || self.refresh_worker_activity().is_err()
         {
             self.worker_review = None;
             if let Overlay::Workers(menu) = &mut self.state.overlay {

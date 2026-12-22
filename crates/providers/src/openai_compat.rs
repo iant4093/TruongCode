@@ -231,6 +231,7 @@ pub struct OpenAiCompatProvider {
     timeouts: ProviderTimeouts,
     config: OpenAiCompatConfig,
     provider_id: String,
+    model_aliases: BTreeMap<String, String>,
     cache_workspace: Option<blake3::Hash>,
     retry: RetryPolicy,
 }
@@ -243,6 +244,7 @@ impl OpenAiCompatProvider {
             timeouts: ProviderTimeouts::default(),
             config,
             provider_id: "openai_compat".to_owned(),
+            model_aliases: BTreeMap::new(),
             cache_workspace: None,
             retry: RetryPolicy::default(),
         }
@@ -252,6 +254,13 @@ impl OpenAiCompatProvider {
     /// route the same model through one compatible endpoint.
     pub fn with_provider_id(mut self, id: &str) -> Self {
         self.provider_id = id.to_owned();
+        self
+    }
+
+    /// Use explicit gateway aliases for this provider only. An unmapped
+    /// model containing a slash is a literal ID, not an implicit alias.
+    pub fn with_model_aliases(mut self, aliases: &BTreeMap<String, String>) -> Self {
+        self.model_aliases.clone_from(aliases);
         self
     }
 
@@ -488,6 +497,7 @@ impl OpenAiCompatProvider {
         response: reqwest::Response,
         protocol: Protocol,
         media: Media,
+        tools_requested: bool,
     ) -> ProviderStream {
         // `bytes_stream` yields `bytes::Bytes`, which is not a direct dependency
         // of this crate; convert each chunk to `Vec<u8>` without naming it.
@@ -496,6 +506,7 @@ impl OpenAiCompatProvider {
             .map(|item| item.map(|chunk| chunk.to_vec()));
         let mut state = ResponseState::new(Box::pin(body), self.config.api_key.clone());
         state.configure(self, protocol);
+        state.tools_requested = tools_requested;
         state.private_errors |= media != Media::None;
         Box::pin(futures::stream::unfold(state, |mut state| async move {
             let item = state.next_item().await?;
@@ -532,12 +543,13 @@ impl Provider for OpenAiCompatProvider {
     }
 
     fn supports_fast_mode(&self, model: &str) -> bool {
-        crate::fast::eligible(
-            opencode_core::ProviderKind::OpenAiCompat,
-            &self.provider_id,
-            &self.config.base_url,
-            model,
-        )
+        !self.model_aliases.contains_key(model)
+            && crate::fast::eligible(
+                opencode_core::ProviderKind::OpenAiCompat,
+                &self.provider_id,
+                &self.config.base_url,
+                model,
+            )
     }
 
     async fn stream_fast(
@@ -633,7 +645,29 @@ impl OpenAiCompatProvider {
         fast: bool,
         on_retry: Option<&RetryObserver>,
     ) -> Result<ProviderStream, ProviderError> {
-        let (url, protocol, body) = self.prepare(&request, fast)?;
+        // Retain the selected local route for eligibility, replay and
+        // caching. Change only the serialized wire field, exactly once.
+        let remote = self.model_aliases.get(&request.model_id);
+        if let Some(wire) = remote {
+            if fast {
+                crate::fast::require_eligible(false)?;
+            }
+            if self.provider_id.is_empty()
+                || wire.is_empty()
+                || request.model_id.split_once('/')
+                    != Some((self.provider_id.as_str(), wire.as_str()))
+                || usage::direct(&self.provider_id, &self.config.base_url)
+                || self.config.base_url.trim_end_matches('/') == interactions::ENDPOINT
+            {
+                return Err(ProviderError::Unsupported {
+                    message: "Invalid model alias for this gateway.".to_owned(),
+                });
+            }
+        }
+        let (url, protocol, mut body) = self.prepare(&request, fast)?;
+        if let Some(wire) = remote {
+            body["model"] = Value::String(wire.clone());
+        }
         let client = self.client.as_ref().map_err(Clone::clone)?;
         let media = Media::in_request(&request);
         let may_parse_pdf = media.may_parse_pdf(&self.provider_id, &url);
@@ -648,7 +682,8 @@ impl OpenAiCompatProvider {
                 .await
             {
                 Ok(Ok(response)) if response.status().is_success() => {
-                    let stream = self.response_stream(response, protocol, media);
+                    let stream =
+                        self.response_stream(response, protocol, media, !request.tools.is_empty());
                     return Ok(self.timeouts.guard_stream(stream));
                 }
                 Ok(Ok(response)) => {
@@ -1302,6 +1337,9 @@ struct ResponseState {
     usage: usage::Accumulator,
     chat_billing: Option<charge::Source>,
     direct_chat: Option<routes::ChatArguments>,
+    // The agent uses the same tool registry for definitions and dispatch.
+    // Do not infer that a pending operation succeeded from a bare [DONE].
+    tools_requested: bool,
     malformed_tool_delta: bool,
     finish_reason: Option<String>,
     conflicting_finish: bool,
@@ -1339,6 +1377,7 @@ impl ResponseState {
             usage: usage::Accumulator::default(),
             chat_billing: None,
             direct_chat: None,
+            tools_requested: false,
             malformed_tool_delta: false,
             finish_reason: None,
             conflicting_finish: false,
@@ -1690,16 +1729,19 @@ impl ResponseState {
         // Account for trailing usage even after a failure, but do not add
         // content or accept a new tool after a terminal marker.
         if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
-            if self
-                .direct_chat
-                .zip(delta.get("tool_calls"))
-                .is_some_and(|(format, calls)| malformed_tool_batch(calls, format))
-            {
-                self.malformed_tool_delta = true;
-                self.private_errors = true;
-                self.capture = None;
-                self.google = None;
-                return;
+            if let Some(calls) = delta.get("tool_calls") {
+                // A compatible relay can use an unrelated extension of the
+                // same name when it has not started any operation.
+                let strict =
+                    self.direct_chat.is_some() || calls.is_array() || !self.tools.is_empty();
+                if strict
+                    && self
+                        .argument_format()
+                        .is_some_and(|kind| malformed_tool_batch(calls, kind))
+                {
+                    self.reject_tool_delta();
+                    return;
+                }
             }
             if let Some(reason) = self.finish_reason.as_deref() {
                 self.late_content |=
@@ -1857,7 +1899,7 @@ impl ResponseState {
             let start = self.queue.len();
             for (position, item) in tool_calls.iter().enumerate() {
                 self.handle_tool_call_delta(item, position, batch_len);
-                if self.terminal {
+                if self.terminal || self.malformed_tool_delta {
                     return;
                 }
             }
@@ -1877,6 +1919,23 @@ impl ResponseState {
         }
     }
 
+    fn argument_format(&self) -> Option<routes::ChatArguments> {
+        // A direct provider's dialect is fixed. Generic gateways with an
+        // advertised tool registry may send full objects instead of strings.
+        // Keep unsolicited extensions out of text-only compatibility streams.
+        self.direct_chat.or_else(|| {
+            self.tools_requested
+                .then_some(routes::ChatArguments::StringOrObject)
+        })
+    }
+
+    fn reject_tool_delta(&mut self) {
+        self.malformed_tool_delta = true;
+        self.private_errors = true;
+        self.capture = None;
+        self.google = None;
+    }
+
     fn handle_tool_call_delta(&mut self, item: &Value, position: usize, batch_len: usize) {
         let Some(object) = item.as_object() else {
             return;
@@ -1892,11 +1951,12 @@ impl ResponseState {
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty());
         let raw = function.and_then(|function| function.get("arguments"));
-        // Mistral may send the whole input as an object instead of JSON
-        // fragments. Never silently execute such a call with empty input.
+        // Mistral and some compatible gateways send one whole object.
+        // Never silently execute such a call with empty input.
         let object = raw
             .filter(|value| {
-                value.is_object() && self.direct_chat == Some(routes::ChatArguments::StringOrObject)
+                value.is_object()
+                    && self.argument_format() == Some(routes::ChatArguments::StringOrObject)
             })
             .map(Value::to_string);
         let arguments = raw.and_then(Value::as_str).or(object.as_deref());
@@ -1925,6 +1985,16 @@ impl ResponseState {
         self.last_tool_index = Some(slot);
         let index = slot.wire;
         let call = self.tools.entry(slot).or_default();
+        if arguments.is_some_and(|part| !part.trim().is_empty()) {
+            let whole = object.is_some();
+            // Never blend an object with fragments or let a subsequent
+            // object replace an earlier complete input for the same call.
+            if call.whole_input.is_some_and(|previous| previous || whole) {
+                self.reject_tool_delta();
+                return;
+            }
+            call.whole_input = Some(whole);
+        }
         if call.started_call_id.is_some()
             && (id.is_some_and(|value| call.id.as_deref() != Some(value))
                 || name.is_some_and(|value| call.name.as_deref() != Some(value)))
@@ -2014,7 +2084,11 @@ impl ResponseState {
         }
         // [DONE] closes the SSE connection. It cannot confirm a pending
         // tool call or authorize replay of an unfinished assistant turn.
-        if (self.direct_chat.is_some() || self.native_chat == Some(PrivateHistory::Mistral))
+        let pending_operation =
+            self.tools_requested && self.tools.values().any(PendingToolCall::has_payload);
+        if (self.direct_chat.is_some()
+            || self.native_chat == Some(PrivateHistory::Mistral)
+            || pending_operation)
             && self.finish_reason.is_none()
         {
             let reason = if self.native_chat == Some(PrivateHistory::Mistral) {
@@ -2126,6 +2200,9 @@ struct PendingToolCall {
     name: Option<String>,
     started_call_id: Option<String>,
     pending_args: String,
+    /// None until the first non-whitespace fragment. A whole JSON object
+    /// is a single value, whereas text may be delivered over many deltas.
+    whole_input: Option<bool>,
 }
 
 impl PendingToolCall {
@@ -2153,6 +2230,9 @@ fn malformed_tool_batch(calls: &Value, format: routes::ChatArguments) -> bool {
                 .get("index")
                 .is_some_and(|i| !i.is_null() && !i.is_u64())
             || call.get("id").is_some_and(invalid_identity)
+            || call
+                .get("type")
+                .is_some_and(|value| !value.is_null() && value != "function")
         {
             return true;
         }

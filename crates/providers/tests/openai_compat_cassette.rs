@@ -2698,3 +2698,207 @@ async fn local_strict_templates_coalesce_users_and_bridge_finished_batches_in_or
         }
     }
 }
+
+#[tokio::test]
+async fn gateway_aliases_change_only_explicit_wire_names_and_keep_literal_slashes() {
+    for (local, remote) in [
+        ("lan/org/model:v1", "org/model:v1"),
+        ("lan/lan/org/model:v1", "lan/org/model:v1"),
+        ("lan/unchanged", "lan/unchanged"),
+    ] {
+        let server = MockServer::from_cassette("basic_text.jsonl").await;
+        let client = provider(&format!("{}/v1", server.base_url))
+            .with_provider_id("lan")
+            .with_model_aliases(
+                &[
+                    ("lan/org/model:v1".to_owned(), "org/model:v1".to_owned()),
+                    (
+                        "lan/lan/org/model:v1".to_owned(),
+                        "lan/org/model:v1".to_owned(),
+                    ),
+                ]
+                .into(),
+            );
+        let mut request = base_request();
+        request.model_id = local.into();
+        assert!(!client.supports_fast_mode(local));
+        assert!(client.native_compactor(local).is_none());
+        assert!(!client.uses_direct_pricing("lan"));
+        assert!(matches!(
+            client.stream_fast(request.clone()).await,
+            Err(ProviderError::Unsupported { .. })
+        ));
+        assert_eq!(ok_chunks(&collect_chunks(&client, request).await).len(), 5);
+        let calls = server.requests();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].body["model"], remote);
+        assert!(calls[0].body.get("service_tier").is_none());
+        assert_eq!(calls[0].headers["authorization"], "Bearer test-key");
+    }
+}
+
+#[tokio::test]
+async fn gateway_aliases_cannot_enable_a_native_route_or_rebind_a_different_provider() {
+    let server = MockServer::from_cassette("basic_text.jsonl").await;
+    for (id, local, remote) in [("lan", "other/foo", "foo"), ("lan", "lan/foo", "bar")] {
+        let client = provider(&server.base_url)
+            .with_provider_id(id)
+            .with_model_aliases(&[(local.into(), remote.into())].into());
+        let mut request = base_request();
+        request.model_id = local.into();
+        assert!(matches!(
+            client.stream(request).await,
+            Err(ProviderError::Unsupported { .. })
+        ));
+    }
+    assert!(server.requests().is_empty());
+}
+
+// A configured compatible gateway may finish ordinary text with the SSE
+// sentinel alone. It is not sufficient to authorize a requested action.
+mod gateway_dispatch {
+    use super::*;
+    use opencode_core::agent::{
+        AgentError, AgentRunner, AgentRunnerConfig, InMemoryMessageStore, MessageStore,
+    };
+    use opencode_core::{ModelSpec, PermissionAction, Tool, ToolContext, ToolError, ToolOutput};
+
+    #[derive(Default)]
+    struct Record(Mutex<Vec<Value>>);
+
+    #[async_trait::async_trait]
+    impl Tool for Record {
+        fn name(&self) -> &str {
+            "record"
+        }
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(
+                "record",
+                "Remember the exact argument",
+                json!({"type":"object","properties":{"n":{"type":"integer"}}}),
+            )
+        }
+        fn permission_action(&self) -> Option<PermissionAction> {
+            None
+        }
+        async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+            ctx.ensure_writable()?;
+            self.0.lock().unwrap().push(args);
+            Ok(ToolOutput::text("observed"))
+        }
+    }
+
+    async fn check(arguments: Value, extra: Option<Value>, finish: Value, expected: Option<Value>) {
+        let start = json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0, "type":"function","id":"c","function":{"name":"record","arguments":arguments}
+        }]}}]});
+        let mut frames = vec![format!("data: {start}\n\n")];
+        if let Some(tool_calls) = extra {
+            let continuation = json!({"choices":[{"delta":{"tool_calls":tool_calls}}]});
+            frames.push(format!("data: {continuation}\n\n"));
+        }
+        let end = json!({"choices":[{"delta":{},"finish_reason":finish}]});
+        let usage = json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":7}});
+        frames.extend([
+            format!("data: {end}\n\n"),
+            format!("data: {usage}\n\n"),
+            "data: [DONE]\n\n".into(),
+        ]);
+        let mut turns = vec![CassetteTurn {
+            status: 200,
+            headers: HashMap::from([("content-type".into(), "text/event-stream".into())]),
+            sse_frames: frames,
+        }];
+        turns.extend(load_cassette("basic_text.jsonl"));
+        let server = MockServer::start(turns).await;
+        let adapter = provider(&server.base_url).with_provider_id("lab");
+        let session = Uuid::new_v4();
+        let store = Arc::new(InMemoryMessageStore::new());
+        let recorder = Arc::new(Record::default());
+        let model: ModelSpec = serde_json::from_value(json!({
+            "id":"local","provider":"lab","context_window":100000,"max_output":1024
+        }))
+        .unwrap();
+        let runner = AgentRunner::new(
+            AgentRunnerConfig::new(session, Arc::new(adapter), model, "test", store.clone())
+                .with_tools(vec![recorder.clone()])
+                .with_max_steps_per_turn(2),
+        );
+        let result = runner.run_turn("record once").await;
+        let valid = expected.is_some();
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            expected.into_iter().collect::<Vec<_>>()
+        );
+        if valid {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(
+                result,
+                Err(AgentError::Provider(ProviderError::Stream { .. }))
+            ));
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1 + usize::from(valid));
+        assert_eq!(requests[0].body["tools"][0]["function"]["name"], "record");
+        let messages = store.load_messages(session).unwrap();
+        assert!(messages.iter().flat_map(|m| &m.parts).any(|p| matches!(
+            p,
+            MessagePart::StepMeta {
+                input_tokens: 9,
+                output_tokens: 7,
+                ..
+            }
+        )));
+        assert!(messages.iter().flat_map(|m| &m.parts).any(|p| matches!(p,
+            MessagePart::ToolResult {call_id,is_error,..} if call_id=="c" && *is_error!=valid)));
+    }
+
+    #[tokio::test]
+    async fn staged_calls_cannot_run_from_just_a_sentinel_or_an_ignored_continuation() {
+        for reason in [Value::Null, json!(" "), json!("indeterminate")] {
+            check(json!("{\"n\":2}"), None, reason, None).await;
+        }
+        for args in [json!(true), json!(41), json!([]), json!({"n":3})] {
+            check(
+                json!("{\"n\":2}"),
+                Some(json!([{"index":0,"function":{"arguments":args}}])),
+                json!("tool_calls"),
+                None,
+            )
+            .await;
+        }
+        check(
+            json!({"n":2}),
+            Some(json!([{"index":0,"function":{"arguments":"{}"}}])),
+            json!("stop"),
+            None,
+        )
+        .await;
+        check(
+            json!("{\"n\":2}"),
+            Some(json!({"extension":"private"})),
+            json!("stop"),
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn explicit_success_keeps_whole_objects_and_fragmented_json_exact() {
+        check(
+            json!({"n":2}),
+            None,
+            json!("tool_calls"),
+            Some(json!({"n":2})),
+        )
+        .await;
+        check(
+            json!("{\"n\":"),
+            Some(json!([{"index":0,"function":{"arguments":"7}"}}])),
+            json!("stop"),
+            Some(json!({"n":7})),
+        )
+        .await;
+    }
+}

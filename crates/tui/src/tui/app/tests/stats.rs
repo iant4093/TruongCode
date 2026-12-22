@@ -78,6 +78,8 @@ async fn workspace_statistics_cover_workers_and_activity_but_hide_messages_and_f
         "Active days 2",
         "Best streak 2 days",
         "Tool calls 2",
+        "Tool outcomes · 2 unfinished",
+        "read · 2 · 2 unfinished",
         "Reported input 20",
         "Cache 8 read · 2 written",
         "Recorded estimate $0.02000",
@@ -114,6 +116,66 @@ async fn workspace_statistics_cover_workers_and_activity_but_hide_messages_and_f
     host_key_plain(&mut host, KeyCode::Esc).await;
     assert!(host.state.overlay.is_none() && host.state.composer.is_empty());
     assert!(db.load_messages(host.session_id).unwrap().is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn tool_reliability_uses_completed_calls_and_groups_unrecognized_tool_names() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let db = host.runtime.repository.clone();
+    let now = opencode_core::now_millis();
+    for (name, failed) in [
+        ("read", false),
+        ("read", true),
+        ("private-tool", false),
+        ("private-another", true),
+    ] {
+        db.save_message(&Message::new(
+            session,
+            Role::Assistant,
+            vec![MessagePart::tool_call(
+                "private-id",
+                name,
+                json!({"file":"private-input"}),
+            )],
+            now,
+        ))
+        .unwrap();
+        db.save_message(&Message::new(
+            session,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "private-id",
+                name,
+                "private-result",
+                failed,
+                false,
+            )],
+            now,
+        ))
+        .unwrap();
+    }
+    submit_draft(&mut host, "/stats all").await;
+    let event = next_stats(&mut host).await;
+    host.handle_background(event).await;
+    let screen = render_at(&mut host, 120, 48);
+    assert!(
+        screen.contains("Tool outcomes · 2 succeeded · 2 failed · 0 unfinished · 50.0% success"),
+        "{screen}"
+    );
+    for label in ["read", "Other tools"] {
+        assert!(
+            screen.contains(&format!(
+                "{label} · 2 · 1 succeeded · 1 failed · 0 unfinished · 50.0% success"
+            )),
+            "{screen}"
+        );
+    }
+    assert!(!screen.contains("private-"));
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }

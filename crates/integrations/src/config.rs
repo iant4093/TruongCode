@@ -181,6 +181,7 @@
 mod agents;
 mod auth;
 mod commands;
+pub mod discovery;
 mod error;
 mod formatter;
 mod frontmatter;

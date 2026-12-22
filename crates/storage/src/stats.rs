@@ -1,5 +1,5 @@
 //! Read-only local usage. Query message metadata, step accounting and tool
-//! names only. No transcript rehydration, attachment decoding or migrations.
+//! outcomes only. No transcript rehydration, attachment decoding or migrations.
 //! A known fork copy belongs to chat history, never to new local activity.
 //! History predating explicit copy markers retains the original accounting.
 use std::{
@@ -15,6 +15,9 @@ use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
 
 use crate::repository::StorageError;
+
+mod outcomes;
+pub use outcomes::{ToolCounts, ToolOutcomes};
 
 fn zero(n: &u64) -> bool {
     *n == 0
@@ -75,6 +78,8 @@ pub struct Stats {
     pub tool_calls: u64,
     pub models: Vec<ModelUsage>,
     pub tools: Vec<ToolUsage>,
+    /// Outcomes of the same calls counted in tools, including later completions.
+    pub tool_outcomes: ToolOutcomes,
 }
 
 // Imported IDs can be arbitrary user data. Keep terminal escape sequences,
@@ -300,24 +305,7 @@ fn read(
     }
 
     scan.check()?;
-    let mut query = tx.prepare(
-        &format!("SELECT json_extract(p.payload_json,'$.name') AS tool,count(*)
-         FROM sessions s JOIN messages m ON s.id=m.session_id JOIN message_parts p ON p.message_id=m.id
-         WHERE (?1 IS NULL OR s.workspace_path=?1) AND m.created_at>=?2 AND m.created_at<?3
-         AND m.role='assistant' AND p.kind='tool_call' {original}
-         GROUP BY tool ORDER BY count(*) DESC,tool"))?;
-    let rows = query.query_map(window, |row| {
-        Ok(ToolUsage {
-            name: identifier(row.get(0)?),
-            calls: count(row, 1)?,
-        })
-    })?;
-    for row in rows {
-        scan.check()?;
-        let tool = row?;
-        stats.tool_calls += tool.calls;
-        stats.tools.push(tool);
-    }
+    outcomes::read(scan, &tx, window, original, &mut stats)?;
     scan.check()?;
     Ok(stats)
 }

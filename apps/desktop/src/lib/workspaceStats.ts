@@ -1,4 +1,4 @@
-import type { RecordedUsage, WorkspacePeriod, WorkspaceStats } from '../contract';
+import type { RecordedUsage, WorkspacePeriod, WorkspaceStats, WorkspaceToolOutcomes } from '../contract';
 
 export const statsPeriods: readonly [WorkspacePeriod, string][] = [
   ['today', 'Today'], ['seven_days', 'Last 7 days'], ['thirty_days', 'Last 30 days'],
@@ -20,6 +20,14 @@ function checkedUsage(usage: RecordedUsage): RecordedUsage {
       !count(steps + titles + compactions + asides + goal_checks) ||
       !Number.isFinite(cost_usd) || cost_usd < 0) throw new Error();
   return { steps, titles, compactions, asides, goal_checks, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd };
+}
+
+function checkedOutcomes(raw: WorkspaceToolOutcomes | undefined, calls: number): WorkspaceToolOutcomes {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
+      !['succeeded', 'failed', 'unfinished'].every((key) => Object.hasOwn(raw, key))) throw new Error();
+  const { succeeded, failed, unfinished } = raw;
+  if (![succeeded, failed, unfinished].every(count) || succeeded + failed + unfinished !== calls) throw new Error();
+  return { succeeded, failed, unfinished };
 }
 
 function label(name: string, other: string) {
@@ -50,10 +58,23 @@ export function checkedStats(raw: WorkspaceStats, id: string, revision: number, 
     if (!label(name, 'Other models') || !count(tokens)) throw new Error();
     return { name, tokens, usage: checkedUsage(usage) };
   });
-  const tools = raw.tools.map(({ name, calls }) => {
-    if (!label(name, 'Other tools') || !count(calls)) throw new Error();
-    return { name, calls };
+  const totals = Object.hasOwn(raw, 'tool_outcomes') ? checkedOutcomes(raw.tool_outcomes, tool_calls) : null;
+  const sums = { succeeded: 0, failed: 0, unfinished: 0 };
+  const tools = raw.tools.map((row, index) => {
+    const { name, calls } = row;
+    if (!label(name, 'Other tools') || !count(calls) ||
+        (name === 'Other tools' ? index !== raw.tools.length - 1 : index >= 12) ||
+        Object.hasOwn(row, 'outcomes') !== (totals !== null)) throw new Error();
+    if (!totals) return { name, calls };
+    if (calls === 0) throw new Error();
+    const outcomes = checkedOutcomes(row.outcomes, calls);
+    sums.succeeded += outcomes.succeeded;
+    sums.failed += outcomes.failed;
+    sums.unfinished += outcomes.unfinished;
+    return { name, calls, outcomes };
   });
+  if (totals && (sums.succeeded !== totals.succeeded || sums.failed !== totals.failed ||
+      sums.unfinished !== totals.unfinished)) throw new Error();
   if (new Set(models.map((m) => m.name)).size !== models.length ||
       new Set(tools.map((t) => t.name)).size !== tools.length ||
       tools.reduce((sum, row) => sum + row.calls, 0) !== tool_calls ||
@@ -62,7 +83,7 @@ export function checkedStats(raw: WorkspaceStats, id: string, revision: number, 
         activity.reduce((sum, pair) => sum + pair[1], 0) !== assistant_messages))) throw new Error();
   return { id, revision, period, first_day, last_day, active_days, longest_streak, sessions, subagents,
     user_messages, assistant_messages, tool_calls, tokens, history_limited, unknown_cache, activity,
-    models, tools, usage: checkedUsage(raw.usage) };
+    models, tools, ...(totals ? { tool_outcomes: totals } : {}), usage: checkedUsage(raw.usage) };
 }
 
 export function replyBuckets(report: Pick<WorkspaceStats, 'first_day' | 'last_day' | 'activity'>) {

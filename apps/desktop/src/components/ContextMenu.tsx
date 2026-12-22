@@ -120,6 +120,8 @@ export interface ContextMenuRequest {
   anchor?: HTMLElement | null;
   /** Fallback focus target (composer) when the anchor is not focusable. */
   fallbackFocus?: HTMLElement | null;
+  /** Read-only previews can preserve a selection during synchronous menu focus. */
+  focusItem?: (item: HTMLElement, options?: FocusOptions) => void;
   /** Custom focus restore (editable fields restore their selection range). */
   restoreFocus?: () => void;
   /** Extra data attribute for QA (`data-context-menu`). */
@@ -233,6 +235,36 @@ function sameStyle(left: CSSProperties, right: CSSProperties): boolean {
   );
 }
 
+// A right click can move the reading viewport before opening a menu.
+// Chromium queues the corresponding scroll event until the next frame.
+// Capture the position once per menu, before transferring keyboard focus.
+function transcriptAnchor(anchor?: HTMLElement | null) {
+  const scroller = anchor?.closest<HTMLElement>('.workbench-scroll');
+  if (!anchor?.isConnected || !scroller || anchor === scroller) return null;
+  const { left, top, width, height } = anchor.getBoundingClientRect();
+  if (width <= 0 || height <= 0) return null;
+  const turn = anchor.closest<HTMLElement>('[data-turn-id]');
+  return {
+    anchor, scroller, turn, id: turn?.dataset.turnId, left, top, width, height,
+    scrollTop: scroller.scrollTop, scrollLeft: scroller.scrollLeft,
+  };
+}
+
+function sameTranscriptPosition(
+  opening: NonNullable<ReturnType<typeof transcriptAnchor>>,
+  anchor: HTMLElement | null | undefined, menu: HTMLElement | null,
+) {
+  if (anchor !== opening.anchor || !anchor.isConnected || !menu?.contains(document.activeElement) ||
+      anchor.closest('[hidden], [inert], [aria-hidden="true"]') ||
+      document.querySelector('[aria-modal="true"], dialog[open]') ||
+      anchor.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false ||
+      getComputedStyle(anchor).visibility !== 'visible') return false;
+  const now = transcriptAnchor(anchor);
+  return now && now.scroller === opening.scroller && now.turn === opening.turn && now.id === opening.id &&
+    now.scrollTop === opening.scrollTop && now.scrollLeft === opening.scrollLeft &&
+    now.left === opening.left && now.top === opening.top && now.width === opening.width && now.height === opening.height;
+}
+
 /** Programmatic transcript follow and resize anchoring must not close a
  * menu in the Files panel or sidebar. A wheel outside the menu, a detached
  * trigger, and movement of the trigger's own scroller still dismiss it. */
@@ -248,6 +280,11 @@ export function dismissOnMenuScroll(event: Event, menu: HTMLElement | null, anch
     !anchor?.isConnected || target.contains(anchor);
 }
 
+function focusItem(request: ContextMenuRequest, item: HTMLElement, options?: FocusOptions) {
+  if (request.focusItem) request.focusItem(item, options);
+  else item.focus(options);
+}
+
 /** The visual menu: portal, pointer placement, roving focus + dismissals. */
 export function ContextMenu({
   request,
@@ -257,6 +294,11 @@ export function ContextMenu({
   onDismiss: () => void;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
+  const opening = useRef<ReturnType<typeof transcriptAnchor>>(null);
+  useLayoutEffect(() => {
+    opening.current = request.applicationMenu ? null : transcriptAnchor(request.anchor);
+    // Updating an open menu must not adopt a replacement anchor.
+  }, [request.id]);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const callbacksRef = useRef({ onDismiss, restoreFocus: () => undefined as void });
   const [position, setPosition] = useState<CSSProperties>(() => ({
@@ -320,9 +362,7 @@ export function ContextMenu({
     const activeDisabled =
       active instanceof HTMLButtonElement && active.disabled && menu.contains(active);
     if (menu.contains(active) && !activeDisabled) return;
-    const first = enabledItems()[0];
-    if (first) first.focus({ preventScroll: true });
-    else menu.focus({ preventScroll: true });
+    focusItem(request, enabledItems()[0] ?? menu, { preventScroll: true });
   }, [request, enabledItems, position]);
 
   const restoreFocus = useCallback(() => {
@@ -388,6 +428,11 @@ export function ContextMenu({
     };
     const onResize = () => dismiss(false);
     const onScroll = (event: Event) => {
+      const start = opening.current;
+      if (event.type === 'scroll' && start && event.target === start.scroller && !request.applicationMenu) {
+        if (!sameTranscriptPosition(start, request.anchor, menuRef.current)) dismiss(false);
+        return;
+      }
       if (dismissOnMenuScroll(event, menuRef.current, request.anchor)) dismiss(false);
     };
     const onBlur = () => dismiss(false);
@@ -461,7 +506,7 @@ export function ContextMenu({
           : -1;
       const step = event.key === 'ArrowDown' ? 1 : -1;
       const next = active < 0 ? (step === 1 ? 0 : items.length - 1) : (active + step + items.length) % items.length;
-      items[next]?.focus();
+      focusItem(request, items[next]);
       return;
     }
     if (event.key === 'Home' || event.key === 'End') {
@@ -469,7 +514,7 @@ export function ContextMenu({
       event.stopPropagation();
       const items = enabledItems();
       if (items.length === 0) return;
-      (event.key === 'Home' ? items[0] : items[items.length - 1])?.focus();
+      focusItem(request, event.key === 'Home' ? items[0] : items[items.length - 1]);
     }
   }
 
@@ -744,6 +789,7 @@ function openLinkContextMenu(
 
 export function openGenericContextMenu(
   point: ContextMenuPoint, target: Element, selectionAction?: ContextMenuItem,
+  focusItem?: ContextMenuRequest['focusItem'],
 ): number {
   const selectionText = window.getSelection()?.toString() ?? '';
   const specs = genericMenuSections({ selectionText });
@@ -767,6 +813,7 @@ export function openGenericContextMenu(
     y: point.y,
     label: 'Page actions',
     menuId: 'page-context-menu',
+    focusItem,
     testId: 'context-menu-page',
     width: selectionAction ? 250 : 190,
     estimatedHeight: selectionAction ? 132 : 88,

@@ -48,12 +48,38 @@ export function MarkdownFilePreview({ file, text, mermaid, context, revision, bl
   }
 
   function showMenu(point: { x: number; y: number }, target: Element, captured: MarkdownSelection) {
-    menu.current = openGenericContextMenu(point, target, {
+    menu.current = openGenericContextMenu(point, root.current ?? target, {
       id: 'markdown-quote',
       label: 'Quote selection',
       icon: Quote,
       shortcut: latest.current.context?.shortcut,
       onSelect: () => quote(captured),
+    }, function focusPreviewItem(item, options) {
+      // WebKit clears a read-only selection synchronously on focus. Only
+      // carry this exact live range through that one focus call. The action
+      // still revalidates the selection (including after keyboard movement).
+      const region = root.current;
+      const selection = region?.ownerDocument.getSelection();
+      const opening = getContextMenuRequest();
+      // ready() intentionally excludes any open menu. This guard is only
+      // for preserving the range. quote() checks ready() after dismissal.
+      if (!region || !selection || !active || live.current !== owner ||
+          opening?.focusItem !== focusPreviewItem || !sameMarkdownSelection(selectedMarkdown(region), captured)) {
+        item.focus(options);
+        return;
+      }
+      const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+      const changes = new MutationObserver(() => {});
+      changes.observe(region, { subtree: true, attributes: true, childList: true, characterData: true });
+      item.focus(options);
+      const changed = changes.takeRecords().length > 0;
+      changes.disconnect();
+      if (!changed && !selection.rangeCount && item === region.ownerDocument.activeElement &&
+          opening === getContextMenuRequest() && region === root.current && region.isConnected &&
+          live.current === owner && !region.closest('[hidden], [inert]') && anchorNode && focusNode &&
+          region.contains(anchorNode) && region.contains(focusNode)) {
+        selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+      }
     });
   }
 

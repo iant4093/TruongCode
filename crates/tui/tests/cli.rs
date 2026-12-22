@@ -702,6 +702,8 @@ fn clap_parses_every_subcommand_and_run_flags() {
         Some(CliCommand::Models(ModelsArgs {
             json: false,
             ids: false,
+            discover: None,
+            anonymous: false,
             provider: None
         }))
     );

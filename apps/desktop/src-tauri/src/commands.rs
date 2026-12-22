@@ -1,8 +1,7 @@
 //! Thin Tauri invoke commands.
 //!
-//! Every command is a one-line wrapper around an [`AppRuntime`] method; all
-//! logic (and all clean `String` error messages) lives in
-//! [`crate::app`]. Argument names are `snake_case` in Rust and become
+//! Commands delegate to [`AppRuntime`] or a dedicated service.
+//! Argument names are `snake_case` in Rust and become
 //! `camelCase` JS keys under Tauri's default command renaming
 //! (`session_id` → `sessionId`, `request_id` → `requestId`, `model_id` →
 //! `modelId`). Returned DTO fields stay `snake_case`.
@@ -13,6 +12,7 @@ use std::sync::Arc;
 
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::PermissionDecision;
+use opencode_integrations::config::discovery;
 use tauri::{Manager, State};
 
 use crate::app::AppRuntime;
@@ -1721,6 +1721,19 @@ pub async fn set_worktree_startup(
 #[tauri::command]
 pub async fn get_setup_info(state: State<'_, Arc<AppRuntime>>) -> Result<SetupInfo, String> {
     state.inner().setup_info().await
+}
+
+/// Explicit, read-only setup preview. Never look up credentials for
+/// an address supplied by the webview, even if a provider ID matches.
+#[tauri::command]
+pub async fn discover_custom_models(
+    base_url: String,
+    format: discovery::Format,
+    api_key: Option<String>,
+) -> Result<discovery::Preview, String> {
+    discovery::discover(&base_url, format, api_key.as_deref())
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Save the chosen key (when pasted) and global config, then open the chosen

@@ -1,0 +1,182 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { MarkdownView } from '../components/MarkdownView';
+import { StreamingText } from '../components/StreamingText';
+import { searchFile } from '../lib/fileSearch';
+import { indexMarkdown } from '../lib/markdownFind';
+import { selectedMarkdown } from '../lib/markdownQuote';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const grid = '| Platform | Result |\n|---|---|\n| [macOS](https://example.invalid) | success |';
+const text = 'Before\n\n' + grid + '\n\nAfter';
+const observe = vi.fn();
+const disconnect = vi.fn();
+let resize: () => void;
+let host: HTMLDivElement;
+let root: Root;
+beforeEach(() => {
+  observe.mockClear();
+  disconnect.mockClear();
+  vi.stubGlobal('ResizeObserver', class {
+    observe = observe;
+    disconnect = disconnect;
+    constructor(notify: () => void) { resize = notify; }
+  });
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+});
+afterEach(() => {
+  act(() => root.unmount());
+  document.getSelection()?.removeAllRanges();
+  host.remove();
+  vi.unstubAllGlobals();
+});
+
+function render(source = text) {
+  act(() => root.render(createElement(MarkdownView, { text: source, mermaid: 'closed' })));
+  return host.querySelector('table')!;
+}
+
+function dimensions(table: HTMLTableElement, width = 400, content = 1280) {
+  const size = { width, content };
+  const read = vi.fn(() => size.content);
+  Object.defineProperties(table, {
+    clientWidth: { get: () => size.width },
+    scrollWidth: { get: read },
+  });
+  return { size, read };
+}
+
+function key(target: HTMLElement, key: string, options: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...options });
+  target.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+it('keeps the table and its headings native, making only genuine overflows keyboard stops', () => {
+  const table = render(text + '\n\n' + grid);
+  const other = host.querySelectorAll('table')[1];
+  const { size } = dimensions(table);
+  dimensions(other, 400, 401);
+  expect(observe).toHaveBeenCalledWith(table.tHead);
+  resize();
+  expect(table.tabIndex).toBe(0);
+  expect(table.getAttribute('aria-keyshortcuts')).toBe('ArrowLeft ArrowRight Home End');
+  expect(table.getAttribute('aria-description')).toContain('first and last columns');
+  expect(table.hasAttribute('role')).toBe(false);
+  expect(table.querySelectorAll('th')).toHaveLength(2);
+  expect(other.hasAttribute('tabindex')).toBe(false);
+  expect(other.dataset.tableFade).toBeUndefined();
+  table.focus();
+  size.width = 1280;
+  resize();
+  expect(document.activeElement).toBe(table);
+  expect(table.tabIndex).toBe(-1);
+  expect(table.hasAttribute('aria-keyshortcuts')).toBe(false);
+  expect(table.dataset.tableFade).toBeUndefined();
+  expect(key(table, 'End')).toBe(false);
+  table.blur();
+  expect(table.hasAttribute('tabindex')).toBe(false);
+  size.width = 0;
+  resize();
+  expect(table.hasAttribute('tabindex')).toBe(false);
+  size.width = 320;
+  resize();
+  expect(table.tabIndex).toBe(0);
+  expect(document.activeElement).toBe(document.body);
+});
+
+it('keeps directional edges current without rereading dimensions on scroll, and disconnects on replacement', () => {
+  const table = render();
+  const { read } = dimensions(table);
+  resize();
+  expect(table.dataset.tableFade).toBe('right');
+  table.focus();
+  for (const [action, x, edge] of [
+    ['ArrowRight', 300, 'both'], ['End', 880, 'left'], ['ArrowLeft', 580, 'both'], ['Home', 0, 'right'],
+  ] as const) {
+    expect(key(table, action)).toBe(true);
+    expect(table.scrollLeft).toBe(x);
+    table.dispatchEvent(new Event('scroll'));
+    expect(table.dataset.tableFade).toBe(edge);
+  }
+  table.scrollLeft = 900; // overscroll
+  table.dispatchEvent(new Event('scroll'));
+  expect(table.dataset.tableFade).toBe('left');
+  render('Only prose');
+  expect(disconnect).toHaveBeenCalledTimes(1);
+  resize();
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+it('pans RTL columns in visual order and leaves composition, link activation and app shortcuts alone', () => {
+  const table = render();
+  table.style.direction = 'rtl';
+  dimensions(table);
+  resize();
+  expect(table.dataset.tableFade).toBe('left');
+  expect(key(table, 'End')).toBe(false);
+  table.focus();
+  for (const options of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }, { shiftKey: true },
+    { keyCode: 229 }, { isComposing: true }]) {
+    expect(key(table, 'ArrowLeft', options)).toBe(false);
+  }
+  expect(key(table, 'Tab')).toBe(false);
+  expect(key(table, 'ArrowDown')).toBe(false);
+  expect(key(table, 'ArrowLeft')).toBe(true);
+  expect(table.scrollLeft).toBe(-300);
+  expect(key(table, 'End')).toBe(true);
+  expect(table.scrollLeft).toBe(-880);
+  table.dispatchEvent(new Event('scroll'));
+  expect(table.dataset.tableFade).toBe('right');
+  const link = table.querySelector('a')!;
+  link.focus();
+  expect(key(link, 'Home')).toBe(false);
+  expect(table.scrollLeft).toBe(-880);
+});
+
+it('preserves selections across blocks, exact Find ranges and quotes without injected control text', () => {
+  const table = render();
+  const { size } = dimensions(table);
+  resize();
+  table.focus();
+  const index = indexMarkdown(host);
+  const hit = searchFile(index.lines, 'success').at(0)!;
+  const selection = document.getSelection()!;
+  selection.selectAllChildren(host);
+  const before = selection.toString();
+  expect(key(table, 'ArrowRight')).toBe(false);
+  expect(key(table, 'F10', { shiftKey: true })).toBe(false);
+  expect(key(table, 'c', { ctrlKey: true })).toBe(false);
+  size.width = 300;
+  resize();
+  expect(table.scrollLeft).toBe(0);
+  expect(index.range(hit)?.toString()).toBe('success');
+  expect(selection.toString()).toBe(before);
+  expect(selectedMarkdown(host)?.text).toBe('Before\nPlatform\tResult\nmacOS\tsuccess\nAfter');
+});
+
+it('defers all table observation during streaming and until the reader releases a retained selection', () => {
+  render('Plain prose | no grid');
+  const stream = (body: string, streaming: boolean) =>
+    act(() => root.render(createElement(StreamingText, { text: body, streaming })));
+  for (let n = 1; n <= text.length; n++) stream(text.slice(0, n), true);
+  const selection = document.getSelection()!;
+  selection.selectAllChildren(host.querySelector('.md-streaming')!);
+  stream(text, false);
+  expect(selection.toString()).toContain('success');
+  expect(host.querySelector('table')).toBeNull();
+  expect(observe).not.toHaveBeenCalled();
+  act(() => {
+    selection.removeAllRanges();
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+  const table = host.querySelector('table')!;
+  expect(observe).toHaveBeenCalledWith(table);
+  expect(observe).toHaveBeenCalledTimes(2);
+  stream(text, false);
+  expect(observe).toHaveBeenCalledTimes(2);
+});

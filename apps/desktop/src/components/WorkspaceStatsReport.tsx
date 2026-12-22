@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import {
   closeWorkspaceStats, openWorkspaceStats, readWorkspaceStats,
-  type RecordedUsage, type WorkspacePeriod, type WorkspaceStats, type WorkspaceStatsTarget,
+  type RecordedUsage, type WorkspacePeriod, type WorkspaceStats, type WorkspaceStatsTarget, type WorkspaceToolOutcomes,
 } from '../contract';
 import { checkedStats, replyBuckets, statsPeriods, validStatsId } from '../lib/workspaceStats';
 
@@ -51,9 +51,48 @@ function Activity({ report }: { report: WorkspaceStats }) {
   </section>;
 }
 
+function OutcomeCells({ counts }: { counts: WorkspaceToolOutcomes }) {
+  return <>
+    <td>{exact.format(counts.succeeded)}</td>
+    <td>{exact.format(counts.failed)}</td>
+    <td>{exact.format(counts.unfinished)}</td>
+  </>;
+}
+
+function Tools({ report }: { report: WorkspaceStats }) {
+  const { tools, tool_outcomes } = report;
+  if (!tools.length) return null;
+  if (!tool_outcomes) return <>
+    <h4>Tools</h4>
+    <dl className="workspace-stats-breakdown">
+      {tools.map((item) => <div key={item.name}><dt className="mono">{item.name}</dt><dd>{exact.format(item.calls)}</dd></div>)}
+    </dl>
+  </>;
+  return <>
+    <table className="workspace-tool-outcomes">
+      <caption>Tool outcomes</caption>
+      <thead><tr>
+        <th scope="col">Tool</th><th scope="col">Calls</th><th scope="col">Succeeded</th>
+        <th scope="col">Failed</th><th scope="col">Unfinished</th>
+      </tr></thead>
+      <tbody>{tools.map(({ name, calls, outcomes }) => <tr key={name}>
+        <th scope="row" className="mono">{name}</th>
+        <td>{exact.format(calls)}</td>
+        {outcomes && <OutcomeCells counts={outcomes} />}
+      </tr>)}</tbody>
+      <tfoot><tr>
+        <th scope="row">All tools</th>
+        <td>{exact.format(report.tool_calls)}</td>
+        <OutcomeCells counts={tool_outcomes} />
+      </tr></tfoot>
+    </table>
+    <p>Unfinished means the saved history has no clear result. Later results count toward the date of the call.</p>
+  </>;
+}
+
 function Totals({ report }: { report: WorkspaceStats }) {
-  const { usage, models, tools } = report;
-  if (!report.sessions && !report.subagents && !requests(usage)) {
+  const { usage, models } = report;
+  if (!report.sessions && !report.subagents && !report.tool_calls && !requests(usage)) {
     return <p role="status" className="workspace-stats-message">No recorded activity for this period.</p>;
   }
   const metrics = [
@@ -85,12 +124,7 @@ function Totals({ report }: { report: WorkspaceStats }) {
         <td>{cost.format(item.usage.cost_usd)}</td>
       </tr>)}</tbody>
     </table>}
-    {tools.length > 0 && <>
-      <h4>Tools</h4>
-      <dl className="workspace-stats-breakdown">
-        {tools.map((item) => <div key={item.name}><dt className="mono">{item.name}</dt><dd>{exact.format(item.calls)}</dd></div>)}
-      </dl>
-    </>}
+    <Tools report={report} />
     {report.unknown_cache && <p>Totals omit separate cache counts for unrecognized models.</p>}
     <p>Active days and streaks count days with replies. Requests include chat steps, titles, compactions, side questions and goal checks.
       Imported history is included. Known fork copies are excluded. Some requests may have no recorded price.</p>

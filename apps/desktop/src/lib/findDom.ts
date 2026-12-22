@@ -110,11 +110,41 @@ function pieceAt(pieces: Piece[], offset: number): Piece {
   return pieces[lo]!;
 }
 
+function selectMatch(range: Range, { offsets, pieces, first }: Matches, index: number) {
+  const offset = (index - first) * 2;
+  const start = offsets[offset]!;
+  const end = offsets[offset + 1]!;
+  const left = pieceAt(pieces, start);
+  const right = pieceAt(pieces, end - 1);
+  range.setStart(left.node, start - left.from);
+  range.setEnd(right.node, end - right.from);
+  return { start, end, node: left.node };
+}
+
+function revealMatch(port: HTMLElement, box: DOMRect, range: Range, zoom: number) {
+  // Inline emphasis can put the same match in several pieces.
+  const pieces = range.getClientRects?.();
+  if (!pieces) return;
+  let left = Infinity;
+  let right = -Infinity;
+  for (let i = 0; i < pieces.length && i < 24; i++) {
+    const piece = pieces[i]!;
+    if (piece.width <= 0.5 || piece.height <= 0.5) continue;
+    left = Math.min(left, piece.left);
+    right = Math.max(right, piece.right);
+  }
+  if (left < box.left || right > box.right) {
+    const margin = Math.max(0, (box.width - (right - left)) / 2);
+    port.scrollLeft += (left - box.left - margin) / zoom;
+  }
+}
+
 export function createTranscriptScanner(query: string) {
   const needle = query.trim();
   const find = compileLiteralSearch(needle);
   const cache = new WeakMap<Text, { text: string; offsets: number[] }>();
   let index: Index | undefined;
+  let revealed: { port: HTMLElement; ordinal: number } | undefined;
 
   function collect(root: HTMLElement): Index {
     const blocks: Matches[] = [];
@@ -148,7 +178,10 @@ export function createTranscriptScanner(query: string) {
     if (mode !== 'navigate' || index?.root !== content) index = collect(content);
     const { blocks, total } = index;
     results.total = total;
-    if (!results.total) return results;
+    if (!results.total) {
+      revealed = undefined;
+      return results;
+    }
 
     // A broad search can have hundreds of thousands of matches. The total and
     // navigation stay exact while layout and preview work follow a small window.
@@ -167,30 +200,50 @@ export function createTranscriptScanner(query: string) {
     const scale = scroller.clientWidth > 0 ? bounds.width / scroller.clientWidth : 1;
     const zoom = scale > 0.1 ? scale : 1;
     const range = document.createRange();
-    for (const { pieces, text, offsets, first: base } of blocks) {
+    const clips = new Map<HTMLElement, DOMRect | null>();
+    function clip(block: Matches) {
+      const port = block.pieces[0]!.node.parentElement?.closest<HTMLElement>('.md-body table, .md-body pre');
+      if (!port) return;
+      if (!clips.has(port)) {
+        const width = port.clientWidth;
+        clips.set(port, width && port.scrollWidth > width + 1 ? port.getBoundingClientRect() : null);
+      }
+      const box = clips.get(port);
+      if (box?.width) return { port, box };
+    }
+    // Pan before measuring any highlights, so earlier hits in the same
+    // table use the final coordinates. Passive rescans (including a reader
+    // panning away) only clip to the current scrollport.
+    const target = blocks.find((block) => block.first + block.offsets.length / 2 > active);
+    const nested = target && clip(target);
+    if (nested && (targetMessage || nested.port !== revealed?.port || active !== revealed.ordinal)) {
+      selectMatch(range, target, active);
+      revealMatch(nested.port, nested.box, range, zoom);
+    }
+    revealed = nested && { port: nested.port, ordinal: active };
+    for (const block of blocks) {
+      const { text, offsets, first: base } = block;
       if (base >= markFrom + FIND_HIGHLIGHT_LIMIT) break;
       const through = Math.min(base + offsets.length / 2, markFrom + FIND_HIGHLIGHT_LIMIT);
+      if (through <= markFrom) continue;
+      const box = clip(block)?.box;
       for (let index = Math.max(markFrom, base); index < through; index++) {
-        const offset = (index - base) * 2;
-        const start = offsets[offset]!;
-        const end = offsets[offset + 1]!;
-        const left = pieceAt(pieces, start);
-        const right = pieceAt(pieces, end - 1);
+        const { node, start, end } = selectMatch(range, block, index);
         if (preview && index >= previewFrom && index < previewFrom + FIND_PREVIEW_LIMIT) {
-          results.previews.push({ index, source: sourceFor(left.node), ...findSnippet(text, start, end) });
+          results.previews.push({ index, source: sourceFor(node), ...findSnippet(text, start, end) });
         }
-        range.setStart(left.node, start - left.from);
-        range.setEnd(right.node, end - right.from);
         const boxes = range.getClientRects?.();
         if (!boxes) continue;
         const limit = index === active ? 24 : 4;
         for (let i = 0; i < boxes.length && i < limit; i++) {
           const rect = boxes[i]!;
-          if (rect.width <= 0.5 || rect.height <= 0.5) continue;
+          const left = box ? Math.max(rect.left, box.left) : rect.left;
+          const width = box ? Math.min(rect.right, box.right) - left : rect.width;
+          if (width <= 0.5 || rect.height <= 0.5) continue;
           results.rects.push({
-            left: (rect.left - bounds.left) / zoom + scroller.scrollLeft,
+            left: (left - bounds.left) / zoom + scroller.scrollLeft,
             top: (rect.top - bounds.top) / zoom + scroller.scrollTop,
-            width: rect.width / zoom, height: rect.height / zoom, index,
+            width: width / zoom, height: rect.height / zoom, index,
           });
         }
       }

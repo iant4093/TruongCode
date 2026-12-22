@@ -146,6 +146,16 @@ fn stats_scope_includes_worker_usage_without_any_transcript_or_arguments() {
         stats["tools"],
         json!([{"name":"read","calls":2},{"name":"grep","calls":1}])
     );
+    assert_eq!(
+        stats["tool_outcomes"],
+        json!({
+            "totals": {"succeeded":3,"failed":0,"unfinished":0},
+            "by_tool": {
+                "read": {"succeeded":2,"failed":0,"unfinished":0},
+                "grep": {"succeeded":1,"failed":0,"unfinished":0},
+            }
+        })
+    );
     assert_eq!(stats["models"][0]["model_id"], "base");
     assert_eq!(stats["models"][0]["input_tokens"], 2 * u64::from(u32::MAX));
     assert_eq!(stats["models"][1]["model_id"], "other");
@@ -185,6 +195,60 @@ fn stats_utc_year_boundaries_and_text_detail_limits_are_deterministic() {
     assert!(text.contains("read · 2"));
     assert!(!text.contains("grep"));
     assert!(!text.contains("private-"));
+}
+
+#[test]
+fn stats_completed_outcomes_stay_with_the_call_year_even_for_delayed_batches() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let session = repo
+        .create_session(&NewSession::new(
+            normalize_path(&lab.paths.workspace_root),
+            "base",
+        ))
+        .unwrap();
+    let cutoff = 978_307_200_000;
+    let calls = ["private-a", "private-b", "private-c"]
+        .into_iter()
+        .map(|id| MessagePart::tool_call(id, "read", json!({"path":"private-file"})))
+        .collect();
+    repo.append_message(&Message::new(
+        session.id,
+        Role::Assistant,
+        calls,
+        cutoff - 1,
+    ))
+    .unwrap();
+    repo.append_message(&Message::new(
+        session.id,
+        Role::Tool,
+        vec![
+            MessagePart::tool_result("private-b", "read", "private-error", true, false),
+            MessagePart::tool_result("private-a", "read", "private-success", false, false),
+        ],
+        cutoff,
+    ))
+    .unwrap();
+    let report = lab.json(&["--year", "2000"]);
+    let counts = json!({"succeeded":1,"failed":1,"unfinished":1});
+    assert_eq!(report["tool_calls"], 3);
+    assert_eq!(report["tools"], json!([{"name":"read","calls":3}]));
+    assert_eq!(report["tool_outcomes"]["totals"], counts);
+    assert_eq!(report["tool_outcomes"]["by_tool"]["read"], counts);
+    assert!(!report.to_string().contains("private-"));
+    let output = lab.run(&["--tools", "--year", "2000"]);
+    assert!(output.status.success() && output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("read · 3 · 1 succeeded · 1 failed · 1 unfinished · 50.0% success"));
+    assert!(!text.contains("private-"));
+    let next = lab.json(&["--year", "2001"]);
+    assert_eq!(next["tool_calls"], 0);
+    assert_eq!(
+        next["tool_outcomes"],
+        json!({
+            "totals":{"succeeded":0,"failed":0,"unfinished":0}, "by_tool":{}
+        })
+    );
 }
 
 #[test]

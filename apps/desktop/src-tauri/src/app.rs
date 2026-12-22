@@ -8419,6 +8419,12 @@ impl AppRuntime {
             None => catalog_for(&paths)
                 .map_err(|error| format!("Could not load the model catalog: {error}"))?,
         };
+        // Setup receives the remote name the user entered or selected.
+        // Resolve it in the reviewed provider before validating or saving.
+        let model = prepared_custom
+            .as_ref()
+            .filter(|prepared| prepared.id == provider.trim())
+            .map_or(model, |prepared| prepared.selected_model(model));
         let (provider_spec, model_spec) = validate_provider_model(&catalog, provider, model)?;
         if let Some(prepared) = &prepared_custom {
             if provider_spec.id != prepared.id {
@@ -8471,13 +8477,17 @@ impl AppRuntime {
         apply_onboarding_config(&mut global_config, &model_id);
         let serialized = serialize_global_config(&global_config)?;
         let reviewed_profile = if pasted_key.is_some() || custom_active {
-            paths
-                .auth_store()
+            let auth = paths.auth_store();
+            let accounts = auth
                 .load()
-                .map_err(|_| "Cannot review the saved provider profile.")?
-                .providers
-                .get(&provider_id)
-                .map(|profile| profile.revision())
+                .map_err(|_| "Cannot review the saved provider profile.")?;
+            let saved = accounts.providers.get(&provider_id);
+            if let Some(custom) = &prepared_custom {
+                custom.check_key_binding(&auth, provider_spec, saved, |name| {
+                    std::env::var(name).ok()
+                })?;
+            }
+            saved.map(|profile| profile.revision())
         } else {
             None
         };
@@ -8495,10 +8505,13 @@ impl AppRuntime {
                 let key = if let Some(value) = pasted_key.as_deref() {
                     Some(value)
                 } else if custom_active
-                    && !auth
-                        .has_api_key(provider_spec)
-                        .map_err(|_| "Could not read your saved API key.")?
+                    && (prepared_custom.as_ref().is_some_and(|p| p.new_endpoint)
+                        || !auth
+                            .has_api_key(provider_spec)
+                            .map_err(|_| "Could not read your saved API key.")?)
                 {
+                    // Always perform the revision-checked write for a new
+                    // binding, even if a previous local server used no key.
                     Some(CUSTOM_LOCAL_KEY_PLACEHOLDER)
                 } else {
                     None

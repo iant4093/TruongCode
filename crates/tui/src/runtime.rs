@@ -2781,6 +2781,7 @@ fn build_provider(
                 api_key: api_key.to_owned(),
             })
             .with_provider_id(&provider.id)
+            .with_model_aliases(&provider.model_aliases)
             .with_cache_workspace(workspace_root),
         ),
     }

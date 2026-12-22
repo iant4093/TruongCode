@@ -60,6 +60,7 @@ impl AppState {
                     && menu.visible
                     && menu.confirm.is_none()
                     && menu.pending.is_none()
+                    && menu.details.is_none()
                     && self.activity_has_jobs()
             }
             Overlay::Jobs(menu) => {

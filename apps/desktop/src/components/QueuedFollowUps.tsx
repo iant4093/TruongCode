@@ -44,15 +44,22 @@ export interface QueuedFollowUpsProps {
 }
 
 const QueueLabel = memo(function QueueLabel({ item }: { item: QueuedPrompt }) {
-  const preview = queuePreview(item.text);
+  const context = item.quotePreview;
+  const preview = queuePreview(context ? item.text.slice(context.offset) : item.text);
   const summary = commandOverrideSummary(item.overrides);
   return (
     <span
-      className="followup-queue-text"
+      className={'followup-queue-text' + (context ? ' has-context' : '')}
       title={item.text}
       data-queue-text={preview}
     >
-      {preview}
+      {context ? <>
+        <span className="followup-queue-question">{preview}</span>
+        <span className="followup-queue-context">
+          <span>{context.source}</span>
+          {context.count > 1 && <span>+{context.count - 1} more</span>}
+        </span>
+      </> : preview}
       {summary !== null && (
         <span
           className="followup-queue-override"

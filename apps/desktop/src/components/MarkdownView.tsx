@@ -26,6 +26,7 @@ import {
 } from '../lib/highlight';
 import { currentShikiTheme } from '../lib/themes';
 import { escapeHtml, renderMarkdown, type MarkdownOptions } from '../lib/markdown';
+import { observeMarkdownTables } from '../lib/markdownTables';
 import { markdownSyntaxBudget, whenMarkdownIdle } from '../lib/markdownSyntax';
 import { replyTarget, type FileNavigation } from '../lib/fileNavigation';
 import { splitMermaidFences } from '../lib/mermaidFences';
@@ -193,6 +194,12 @@ const MarkdownViewImpl: FC<{
   useLayoutEffect(() => {
     if (root.current) return observeCodeBlocks(root.current, overrides);
   }, [rendered, overrides]);
+
+  useLayoutEffect(() => {
+    const hasTables = rendered.kind === 'single' ? rendered.html.includes('<table>')
+      : rendered.segments.some((part) => part.kind === 'markdown' && part.html.includes('<table>'));
+    if (root.current && hasTables) return observeMarkdownTables(root.current);
+  }, [rendered]);
 
   async function handleClick(event: MouseEvent<HTMLDivElement>) {
     const target = event.target instanceof Element ? event.target : null;

@@ -1,5 +1,5 @@
-// Textarea offsets are UTF-16 code units. Only picker/chip insertions create
-// marks. Ordinary typing, paste and history text can never create a link.
+// Textarea offsets are UTF-16 code units. Only a picker/chip and an exact
+// local copy of its span can create marks. Plain text never creates a link.
 import type { PendingAttachment } from './attachments';
 import { isContextType } from './localContext';
 
@@ -164,6 +164,40 @@ export function moveAttachmentMarks(
     }
     return withMarks(file, marks);
   });
+}
+
+/** Save offsets within a copied selection, never substrings of a mention.
+ * File IDs refer only to this live tray. A name on its own is never a link. */
+export function selectedAttachmentMarks(value: string, files: Files, selection: Range): SavedMarks {
+  const saved: SavedMarks = new Map();
+  for (const file of files) {
+    const marks = file.mentions?.filter((mark) => selection.start <= mark.start &&
+      endOf(mark) <= selection.end && intact(value, mark));
+    if (marks?.length) saved.set(file.id, marks.map((m) => ({ ...m, start: m.start - selection.start })));
+  }
+  return saved;
+}
+
+/** Insert the entire copied text in one edit, retaining only whole tokens
+ * which still have the original boundaries in the resulting draft. */
+export function pasteAttachmentMarks(
+  value: string, files: Files, replace: Range, text: string, saved: SavedMarks,
+): MediaEdit | null {
+  const { start, end } = replace;
+  if (start < 0 || end < start || end > value.length || !text) return null;
+  const next = value.slice(0, start) + text + value.slice(end);
+  let restored = false;
+  const moved = moveAttachmentMarks(files, value, next, replace);
+  const attachments = moved.map((file) => {
+    const marks = saved.get(file.id)?.filter((mark) => intact(text, mark))
+      .map((mark) => ({ ...mark, start: mark.start + start }))
+      .filter((mark) => intact(next, mark));
+    if (!marks?.length) return file;
+    restored = true;
+    return withMarks(file, [...(file.mentions ?? []), ...marks].sort((a, b) => a.start - b.start));
+  });
+  const caret = start + text.length;
+  return restored ? { value: next, attachments, replace, text, selection: { start: caret, end: caret } } : null;
 }
 
 export function insertAttachmentMention(

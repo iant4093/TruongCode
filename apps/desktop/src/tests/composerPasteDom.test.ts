@@ -1,0 +1,273 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { App } from '../App';
+import { pasteIntoField, setFieldValue } from '../lib/fieldEdit';
+import { loadQueueStore, queueForSession } from '../lib/followups';
+import { draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
+import { snapshot, SESSION_ID } from './fixtures';
+
+const bridge = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => bridge);
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
+
+let host: HTMLElement;
+let root: Root;
+const originalScroll = Element.prototype.scrollIntoView;
+const get = (selector: string) => host.querySelector<HTMLElement>(selector)!;
+const field = () => get('.composer-input') as HTMLTextAreaElement;
+const card = () => get('[data-testid="composer-local-context"]');
+const click = (selector: string) => act(async () => get(selector).click());
+const key = (key: string, init: KeyboardEventInit = {}) => act(async () => {
+  field().dispatchEvent(new KeyboardEvent('keydown', { key, code: key, cancelable: true, bubbles: true, ...init }));
+});
+const send = () => bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt' || name === 'steer_prompt');
+const edit = (text: string) => act(async () => {
+  field().focus();
+  setFieldValue(field(), text, text.length);
+});
+const medium = ('line 🪴 starts\n').repeat(1500) + 'finish';
+const large = 'actual clipboard body\r\n'.repeat(3100) + 'literal @session:unknown';
+const draft = () => loadDrafts()[draftStorageKey(SESSION_ID)];
+
+function clipboard(text = '') {
+  const values = new Map([['text/plain', text]]);
+  return { files: [], types: ['text/plain'],
+    getData: (type: string) => values.get(type) ?? '',
+    setData: (type: string, value: string) => values.set(type, value),
+  };
+}
+async function dispatch(type: 'paste' | 'copy' | 'cut', data: ReturnType<typeof clipboard>) {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'clipboardData', { value: data });
+  await act(async () => { field().dispatchEvent(event); });
+  if (type === 'paste' && !event.defaultPrevented) {
+    // Simulate the browser's one native edit, preserving the original range.
+    await act(async () => {
+      const el = field();
+      el.setRangeText(data.getData('text/plain'), el.selectionStart, el.selectionEnd, 'end');
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
+    });
+  }
+  return event.defaultPrevented;
+}
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  localStorage.clear();
+  Element.prototype.scrollIntoView = vi.fn();
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+async function mount(busy = false, reject = false) {
+  bridge.invoke.mockReset().mockImplementation(async (name) => {
+    switch (name) {
+      case 'bootstrap': return snapshot({ busy, running_session_id: busy ? SESSION_ID : null,
+        running_session_ids: busy ? [SESSION_ID] : [] });
+      case 'send_prompt':
+        if (reject) throw new Error('untrusted native rejection');
+        return { session_id: SESSION_ID };
+      case 'steer_prompt': return { session_id: SESSION_ID, message_id: 'steer' };
+      case 'get_home_overview': return { workspace_path: '/work/demo', sessions: [], projects: [] };
+      case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+      case 'list_empty_sessions':
+      case 'list_projects':
+      case 'pending_questions':
+      case 'pending_secret_requests': return [];
+      default: throw new Error('Unexpected host command');
+    }
+  });
+  await act(async () => root.render(createElement(App)));
+}
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  Element.prototype.scrollIntoView = originalScroll;
+  localStorage.clear();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+it.each(['send', 'steer', 'queue'])('keeps a native large edit and exact %s text while compact', async (mode) => {
+  await mount(mode !== 'send');
+  await edit('left ✂️ right');
+  field().setSelectionRange(5, 7);
+  expect(await dispatch('paste', clipboard(medium))).toBe(false);
+  const expected = 'left ' + medium + ' right';
+  expect(draft()).toBe(expected);
+  expect(field().value).toBe(expected);
+  expect(field().dataset.compact).toBe('true');
+  expect(card()).toBeNull();
+  expect(send()).toHaveLength(0);
+  await key('Enter', { altKey: mode === 'queue' });
+  if (mode === 'queue') {
+    expect(queueForSession(loadQueueStore(), SESSION_ID)[0]?.text).toBe(expected);
+    expect(send()).toHaveLength(0);
+  } else {
+    expect(send()).toHaveLength(1);
+    expect(send()[0][0]).toBe(mode + '_prompt');
+    expect(send()[0][1].prompt).toBe(expected);
+  }
+});
+
+it('restores a compact draft, expands and copies every character without moving the selection', async () => {
+  const copy = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText: copy }, userAgent: 'Windows', platform: 'Win32' });
+  saveDrafts({ [draftStorageKey(SESSION_ID)]: medium });
+  await mount();
+  const toggle = '.composer-text-tools button[aria-expanded]';
+  expect(field().value).toBe(medium);
+  expect(get(toggle).getAttribute('aria-controls')).toBe(field().id);
+  expect(get(toggle).getAttribute('aria-expanded')).toBe('false');
+  field().setSelectionRange(5, 19, 'backward');
+  await click(toggle);
+  expect(get(toggle).getAttribute('aria-expanded')).toBe('true');
+  expect(document.activeElement).toBe(field());
+  await click('.composer-text-tools [aria-label="Copy full text"]');
+  expect(copy).toHaveBeenCalledWith(medium);
+  await click(toggle);
+  expect([field().selectionStart, field().selectionEnd, field().selectionDirection]).toEqual([5, 19, 'backward']);
+  expect(field().value).toBe(medium);
+  expect(send()).toHaveLength(0);
+});
+
+it.each([[0, 0], [5, 9], [12, 12]])('reviews and reverses oversized paste at [%i,%i]', async (start, end) => {
+  await mount();
+  const value = 'left KEEP 🪴';
+  await edit(value);
+  field().setSelectionRange(start, end, 'backward');
+  expect(await dispatch('paste', clipboard(large))).toBe(true);
+  expect(card().textContent).toContain('Pasted text');
+  expect(field().value).toBe(value);
+  expect([field().selectionStart, field().selectionEnd]).toEqual([start, end]);
+  expect(JSON.stringify(localStorage)).not.toContain('actual clipboard body');
+  await click('.composer-context-button');
+  expect(get('.composer-context-preview pre').textContent).toBe(large.slice(0, 16384));
+  await click('.composer-context-preview .composer-text-tools button:last-child');
+  expect(card()).toBeNull();
+  expect(field().value).toBe(value.slice(0, start) + large.replaceAll('\r\n', '\n') + value.slice(end));
+  expect(get('.composer-text-tools').textContent).toContain('won’t be saved');
+  expect(draft()).toBe(value);
+  await key('z', { ctrlKey: true });
+  expect(card()).not.toBeNull();
+  expect(field().value).toBe(value);
+  expect([field().selectionStart, field().selectionEnd]).toEqual([start, end]);
+  await key('z', { ctrlKey: true });
+  expect(card()).toBeNull();
+  await key('y', { ctrlKey: true });
+  expect(card()).not.toBeNull();
+  await key('Enter');
+  expect(send()).toHaveLength(1);
+  expect(send()[0][1].prompt).toBe(value);
+  expect(send()[0][1].attachments).toEqual([{ name: 'pasted-text-1.txt', media_type: 'text/plain', data: large }]);
+  expect(JSON.stringify(localStorage)).not.toContain('actual clipboard body');
+});
+
+it('restores an exact staged paste and its inline controls after rejection without exposing the body', async () => {
+  await mount(false, true);
+  await edit('Please check');
+  await dispatch('paste', clipboard(large));
+  await key('Enter');
+  expect(send()).toHaveLength(1);
+  expect(field().value).toBe('Please check');
+  expect(card().textContent).toContain('Pasted text');
+  expect(host.textContent).not.toContain('untrusted native rejection');
+  expect(host.textContent).not.toContain('actual clipboard body');
+  expect(JSON.stringify(localStorage)).not.toContain('actual clipboard body');
+  await click('.composer-context-button');
+  expect(get('.composer-context-preview .composer-text-tools').textContent).toContain('Insert inline');
+  expect(get('.composer-context-preview pre').textContent).toBe(large.slice(0, 16384));
+});
+
+it('uses the context-menu route for massive text and keeps the entire draft on a blocked steer or queue', async () => {
+  await mount(true);
+  await edit('ask');
+  await act(async () => {
+    expect(await pasteIntoField(field(), { start: 1, end: 2 }, large)).toBe('ok');
+  });
+  expect(card()).not.toBeNull();
+  await key('Enter');
+  await key('Enter', { altKey: true });
+  expect(field().value).toBe('ask');
+  expect(card()).not.toBeNull();
+  expect(send()).toHaveLength(0);
+  expect(loadQueueStore()).toEqual({});
+});
+
+it('refuses excessive, unsafe or private text as an attachment without clearing or sending the selection', async () => {
+  await mount();
+  await edit('kept');
+  field().setSelectionRange(0, 4);
+  for (const data of ['x'.repeat(1048577), '/secret KEY ' + large, large + '\u0002']) {
+    expect(await dispatch('paste', clipboard(data))).toBe(true);
+    expect(field().value).toBe('kept');
+    expect(field().selectionEnd).toBe(4);
+    expect(draft()).toBe('kept');
+    expect(card()).toBeNull();
+  }
+  expect(send()).toHaveLength(0);
+});
+
+it('restores exact local links while identical clipboard text and re-added files stay unlinked', async () => {
+  await mount();
+  await edit('Compare ');
+  await dispatch('paste', clipboard(large));
+  await click('.composer-attachment-name');
+  const token = '@pasted-text-1.txt ';
+  expect(field().value).toBe('Compare ' + token);
+  await click('.composer-context-button');
+  expect(get('.composer-context-preview .composer-text-tools').textContent).toContain('Remove its @ mentions');
+  expect(get('.composer-context-preview .composer-text-tools button:last-child').hasAttribute('disabled')).toBe(true);
+  await click('.composer-context-button');
+  field().setSelectionRange(8, field().value.length);
+  const local = clipboard();
+  expect(await dispatch('copy', local)).toBe(true);
+  expect(local.getData('text/plain')).toBe(token);
+  field().setSelectionRange(field().value.length, field().value.length);
+  expect(await dispatch('paste', local)).toBe(true);
+  expect(await dispatch('paste', clipboard(token))).toBe(false);
+  expect(field().value).toBe('Compare ' + token.repeat(3));
+  await click('.composer-attachment-remove');
+  expect(field().value).toBe('Compare ' + token);
+  await dispatch('paste', clipboard(large));
+  expect(await dispatch('paste', local)).toBe(false);
+  await click('.composer-attachment-remove');
+  expect(field().value).toBe('Compare ' + token.repeat(2));
+});
+
+it('retains the same copied link on a cut and paste within this live composer', async () => {
+  await mount();
+  await edit('Compare ');
+  await dispatch('paste', clipboard(large));
+  await click('.composer-attachment-name');
+  field().setSelectionRange(8, field().value.length);
+  const cut = clipboard();
+  expect(await dispatch('cut', cut)).toBe(true);
+  expect(cut.getData('text/plain')).toBe('@pasted-text-1.txt ');
+  expect(field().value).toBe('Compare ');
+  expect(await dispatch('paste', cut)).toBe(true);
+  await click('.composer-attachment-remove');
+  expect(field().value).toBe('Compare ');
+  expect(send()).toHaveLength(0);
+});
+
+it('uses original Office text without reading its RTF or image rendition', async () => {
+  await mount();
+  const data = clipboard(large);
+  Object.assign(data, { files: [new File(['preview'], 'preview.png', { type: 'image/png' })],
+    types: ['Files', 'application/rtf', 'text/plain'] });
+  const read = vi.spyOn(data, 'getData');
+  expect(await dispatch('paste', data)).toBe(true);
+  expect(read.mock.calls).toEqual([['text/plain']]);
+  expect(card().textContent).toContain('Pasted text');
+  expect(get('[data-kind="image"]')).toBeNull();
+  await key('Enter');
+  expect(send()[0][1].attachments).toEqual([{ name: 'pasted-text-1.txt', media_type: 'text/plain', data: large }]);
+});

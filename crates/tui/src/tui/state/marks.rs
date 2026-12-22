@@ -8,6 +8,7 @@ use super::{AppState, Composer, NoticeKind, UserShell};
 enum Kind {
     Paste {
         lines: usize,
+        folded: bool,
     },
     File {
         label: std::sync::Arc<str>,
@@ -31,7 +32,7 @@ pub(super) struct Marks {
     // remain. Keep file excerpts and MCP arguments out of saved copies.
     pub(super) memory_only: bool,
     entries: Vec<Mark>,
-    expanded: bool,
+    expand_new_pastes: bool,
 }
 
 impl fmt::Debug for Marks {
@@ -67,7 +68,22 @@ impl Marks {
             true
         });
         if self.entries.is_empty() {
-            self.expanded = false;
+            self.expand_new_pastes = false;
+        }
+    }
+
+    fn has_folded_paste(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|m| matches!(m.kind, Kind::Paste { folded: true, .. }))
+    }
+
+    fn toggle_pastes(&mut self) {
+        self.expand_new_pastes = self.has_folded_paste();
+        for mark in &mut self.entries {
+            if let Kind::Paste { folded, .. } = &mut mark.kind {
+                *folded = !self.expand_new_pastes;
+            }
         }
     }
 
@@ -116,8 +132,46 @@ impl Composer {
         self.insert_str(text);
         let lines = text.split('\n').count();
         if lines >= 3 || self.cursor - start > 150 {
-            self.marks.add(start..self.cursor, Kind::Paste { lines });
+            self.marks.add(
+                start..self.cursor,
+                Kind::Paste {
+                    lines,
+                    folded: !self.marks.expand_new_pastes,
+                },
+            );
         }
+    }
+
+    /// A second paste at the exact trailing edge reveals just this block.
+    /// Keep the mark for undo, whitespace preservation and command guards.
+    pub(in crate::tui) fn reveal_matching_paste(&mut self, text: &str) -> bool {
+        if self.edit.selection.anchor.is_some()
+            || self.history_pos.is_some()
+            || self.command_prefix()
+        {
+            return false;
+        }
+        let Some(Mark {
+            span,
+            kind: Kind::Paste { folded, .. },
+        }) = self
+            .marks
+            .entries
+            .iter_mut()
+            .find(|m| m.span.end == self.cursor)
+        else {
+            return false;
+        };
+        if !*folded
+            || !self
+                .chars
+                .get(span.clone())
+                .is_some_and(|chars| chars.iter().copied().eq(text.chars()))
+        {
+            return false;
+        }
+        *folded = false;
+        true
     }
 
     pub(in crate::tui) fn note_file(&mut self, start: usize, label: &str, included: bool) {
@@ -161,13 +215,17 @@ impl Composer {
             selected: self.selection(),
             folds: Vec::new(),
         };
-        if !fold || self.marks.expanded || !self.marks.has_paste() || self.command_prefix() {
+        if !fold || !self.marks.has_folded_paste() || self.command_prefix() {
             return preview;
         }
         let mut chars = Vec::new();
         let mut start = 0;
         for mark in &self.marks.entries {
-            let Kind::Paste { lines } = mark.kind else {
+            let Kind::Paste {
+                lines,
+                folded: true,
+            } = mark.kind
+            else {
                 continue;
             };
             let span = &mark.span;
@@ -242,10 +300,10 @@ impl AppState {
             }
         }
         if self.view.paste_summary && composer.marks.has_paste() {
-            let action = if composer.marks.expanded {
-                "fold"
-            } else {
+            let action = if composer.marks.has_folded_paste() {
                 "show"
+            } else {
+                "fold"
             };
             hints.push(format!("Ctrl+X V {action} paste"));
         }
@@ -260,7 +318,7 @@ impl AppState {
                 "Paste summary is off. Press F3 to enable it.",
             );
         } else if self.composer.marks.has_paste() && !self.composer.command_prefix() {
-            self.composer.marks.expanded = !self.composer.marks.expanded;
+            self.composer.marks.toggle_pastes();
         } else {
             self.push_notice(NoticeKind::Info, "No long pastes in this draft.");
         }
@@ -300,6 +358,123 @@ mod tests {
         let (chars, cursor) = state.composer_preview();
         assert!(cursor <= chars.len());
         (chars.iter().collect(), cursor)
+    }
+
+    #[test]
+    fn repeating_an_exact_fold_reveals_only_that_block_and_keeps_the_original_edit() {
+        let mut state = AppState::new(".");
+        let long = "λ".repeat(151);
+        let block = "界 🦀\r\nx\tb\r끝  \n";
+        let normalized = "界 🦀\nx    b\n끝  \n";
+        state.handle_paste(&long);
+        state.composer.insert_str(" — ");
+        state.handle_paste(block);
+        let original = format!("{long} — {normalized}");
+        let first = "[Pasted 151 chars] — ";
+        assert_eq!(preview(&state).0, format!("{first}[Pasted 4 lines]"));
+        let saved_cursor = state.composer.cursor();
+        state.handle_paste(normalized);
+        assert_eq!(state.composer.text(), original);
+        assert_eq!(state.composer.cursor(), saved_cursor);
+        let shown = format!("{first}{normalized}");
+        assert_eq!(preview(&state), (shown.clone(), shown.chars().count()));
+        assert!(state.context_hint().unwrap().contains("show paste"));
+        state.composer.undo_edit(false);
+        assert_eq!(state.composer.text(), format!("{long} — "));
+        state.composer.undo_edit(true);
+        assert_eq!(preview(&state).0, shown);
+        state.toggle_pastes();
+        assert_eq!(preview(&state).0, original);
+        state.toggle_pastes();
+        assert_eq!(preview(&state).0, format!("{first}[Pasted 4 lines]"));
+        state.handle_paste(block);
+        assert_eq!(
+            state.composer.take_prompt().as_deref(),
+            Some(original.as_str())
+        );
+    }
+
+    #[test]
+    fn copy_of_a_visible_paste_is_an_edit_and_toggle_still_folds_revealed_blocks() {
+        let mut state = AppState::new(".");
+        let repeated = "  heading\nmiddle\nend ";
+        state.handle_paste(repeated);
+        state.handle_paste(repeated);
+        assert_eq!(preview(&state).0, repeated);
+        assert!(state.context_hint().unwrap().contains("fold paste"));
+        assert!(!state.composer.copy_origin());
+        state.toggle_pastes();
+        assert_eq!(preview(&state).0, "[Pasted 3 lines]");
+        state.handle_paste(repeated);
+        state.handle_paste(repeated);
+        assert_eq!(state.composer.text(), repeated.repeat(2));
+        assert_eq!(preview(&state).0, format!("{repeated}[Pasted 3 lines]"));
+        state.toggle_pastes();
+        state.handle_paste(repeated);
+        assert_eq!(preview(&state).0, repeated.repeat(3));
+        assert_eq!(state.composer.take_prompt().unwrap(), repeated.repeat(3));
+    }
+
+    #[test]
+    fn paste_repeat_does_not_guess_from_labels_history_or_similar_text() {
+        let mut state = AppState::new(".");
+        let block = "a\nb\nc";
+        for prefix in ["!", "/edit ", "  /cmd "] {
+            state.composer.set_text(prefix);
+            state.handle_paste(block);
+            state.handle_paste(block);
+            assert_eq!(preview(&state).0, format!("{prefix}{block}{block}"));
+        }
+        state.composer.clear();
+        state.user_shell = UserShell::Editing;
+        state.handle_paste(block);
+        state.handle_paste(block);
+        assert_eq!(preview(&state).0, block.repeat(2));
+        state.user_shell = UserShell::Off;
+        state.composer.clear();
+        state.view.paste_summary = false;
+        state.handle_paste(block);
+        state.handle_paste(block);
+        assert_eq!(preview(&state).0, block.repeat(2));
+        state.view.paste_summary = true;
+        state.composer.set_text("[Pasted 3 lines]");
+        state.handle_paste(block);
+        state.handle_paste(&format!("{block} "));
+        assert_eq!(
+            state.composer.text(),
+            format!("[Pasted 3 lines]{block}{block} ")
+        );
+        state.composer.clear();
+        state.handle_paste(block);
+        state.composer.insert_char(' ');
+        state.handle_paste(block);
+        assert_eq!(state.composer.text(), format!("{block} {block}"));
+        state.composer.take_prompt().unwrap();
+        assert!(state.composer.history_prev());
+        state.handle_paste(block);
+        assert_eq!(state.composer.text(), format!("{block} {block}{block}"));
+    }
+
+    #[test]
+    fn paste_repeat_preserves_selection_replacement_and_requires_a_current_untouched_mark() {
+        let mut state = AppState::new(".");
+        let block = "a\nb\nc";
+        state.handle_paste(block);
+        state.composer.select_all();
+        state.handle_paste(block);
+        assert!(state.composer.selection().is_none());
+        assert_eq!(preview(&state).0, "[Pasted 3 lines]");
+        state.composer.replace_token(1, 2, "\n");
+        state.composer.place(block.len(), false);
+        assert_eq!(preview(&state).0, block);
+        state.handle_paste(block);
+        assert_eq!(state.composer.text(), block.repeat(2));
+        state.composer.move_left();
+        let cursor = state.composer.cursor();
+        state.handle_paste(block);
+        let mut expected = block.repeat(2);
+        expected.insert_str(cursor, block);
+        assert_eq!(state.composer.text(), expected);
     }
 
     #[test]

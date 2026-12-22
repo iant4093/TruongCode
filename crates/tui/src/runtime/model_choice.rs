@@ -18,6 +18,19 @@ impl From<ConfigError> for SelectionError {
     }
 }
 
+/// A generated gateway ID already includes its provider. A slash in a
+/// literal upstream ID is not sufficient evidence to strip a prefix.
+pub(crate) fn qualified_id(catalog: &ModelCatalog, model: &ModelSpec) -> String {
+    if catalog
+        .provider(&model.provider)
+        .is_some_and(|p| p.model_aliases.contains_key(&model.id))
+    {
+        model.id.clone()
+    } else {
+        format!("{}/{}", model.provider, model.id)
+    }
+}
+
 pub(crate) fn resolve(
     catalog: &ModelCatalog,
     requested: &str,

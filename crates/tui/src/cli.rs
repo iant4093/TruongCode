@@ -117,6 +117,8 @@ mod auth_backup;
 pub mod config;
 mod context;
 pub mod debug;
+mod discovery;
+pub use discovery::DiscoveryFormat;
 mod display;
 pub mod distribution;
 mod export_pick;
@@ -595,6 +597,12 @@ pub struct ModelsArgs {
     /// Print one reusable provider/model ID per line.
     #[arg(long, conflicts_with = "json")]
     pub ids: bool,
+    /// Preview a gateway model list without saving changes. Uses this provider's key.
+    #[arg(long, value_enum, num_args=0..=1, default_missing_value="openai", requires="provider")]
+    pub discover: Option<DiscoveryFormat>,
+    /// Fetch the model list without a saved key or environment credentials.
+    #[arg(long, requires = "discover")]
+    pub anonymous: bool,
     /// Limit the listing to one configured provider.
     #[arg(long, value_name = "ID")]
     pub provider: Option<String>,
@@ -1971,6 +1979,9 @@ async fn models_command(args: ModelsArgs) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
     let paths = runtime::config_paths(&workspace_root)?;
     let mut catalog = catalog_for(&paths)?;
+    if let Some(format) = args.discover {
+        return discovery::preview(&paths, &catalog, &args, format).await;
+    }
     if let Some(provider) = args.provider.as_deref() {
         if catalog.provider(provider).is_none() {
             return Err(CliError::Message(format!(
@@ -1984,7 +1995,7 @@ async fn models_command(args: ModelsArgs) -> Result<i32, CliError> {
         let mut names: Vec<_> = catalog
             .models
             .iter()
-            .map(|m| format!("{}/{}", m.provider, m.id))
+            .map(|m| crate::runtime::model_choice::qualified_id(&catalog, m))
             .collect();
         names.sort_unstable();
         return print_listing(|out| {

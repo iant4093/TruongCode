@@ -4,7 +4,93 @@ use super::{
     centered_rect, modal_block, truncate_display, Clear, Frame, Line, Modifier, Paragraph, Rect,
     Style, Theme,
 };
-use crate::tui::state::workers::Menu;
+use crate::tui::state::workers::{Details, Menu, Row};
+
+const DETAIL_FIXED_LINES: u16 = 8;
+
+fn status(row: &Row) -> &'static str {
+    if row.requested {
+        "requested"
+    } else if row.active {
+        "running"
+    } else if row.unknown {
+        "unknown"
+    } else {
+        "inactive"
+    }
+}
+
+fn detail_lines(
+    menu: &Menu,
+    details: &Details,
+    row: &Row,
+    title: Style,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let start = details.offset;
+    let end = start.saturating_add(menu.page).min(details.parents.len());
+    let stop = if row.cancel {
+        "Ctrl+D  Review stop for this background worker"
+    } else if let Some(notice) = menu.notice {
+        notice
+    } else if row.unknown {
+        "Nested activity unavailable. Stop unavailable."
+    } else {
+        "Stop unavailable for this worker."
+    };
+    let mut lines = vec![
+        Line::styled(format!("Worker    {}", row.id), title),
+        Line::from(format!(
+            "Mode      {}    Status  {}",
+            row.mode.as_str(),
+            status(row)
+        )),
+        Line::from(format!(
+            "Started   {}",
+            crate::cli::format_utc_millis(row.created_at)
+        )),
+        Line::from(match &row.cost {
+            Some(cost) => format!("Recorded  {cost} (may include estimates)"),
+            None => "Recorded  Cost unavailable".into(),
+        }),
+        Line::styled(
+            stop,
+            if row.cancel {
+                title
+            } else {
+                theme.muted_style()
+            },
+        ),
+        Line::from(format!(
+            "Direct {}  Descendants {}  Running {}  Unknown {}",
+            details.children, details.descendants, details.running, details.unknown,
+        )),
+        Line::styled(
+            format!(
+                "Parent chain  {}–{} of {} · nearest first",
+                start + 1,
+                end,
+                details.parents.len()
+            ),
+            title,
+        ),
+    ];
+    for (index, id) in details.parents.iter().enumerate().take(end).skip(start) {
+        let label = if index == 0 {
+            "Parent"
+        } else if *id == menu.session {
+            "Chat"
+        } else {
+            "Ancestor"
+        };
+        lines.push(Line::from(format!("{label:<10}{id}")));
+    }
+    lines.push(Line::styled(
+        "↑↓ PgUp/Dn  Parents    F5  Refresh    Tab/Esc  Back",
+        theme.muted_style(),
+    ));
+    lines
+}
 
 fn rect(area: Rect) -> Option<Rect> {
     (area.width >= 64 && area.height >= 14).then(|| {
@@ -21,7 +107,14 @@ pub(super) fn prepare(area: Rect, menu: &mut Menu, clear: bool) {
         menu.disarm();
         return;
     };
-    menu.page = usize::from(rect.height.saturating_sub(8)).max(1);
+    if let Some(details) = &mut menu.details {
+        menu.page = usize::from(rect.height.saturating_sub(2 + DETAIL_FIXED_LINES)).max(1);
+        details.offset = details
+            .offset
+            .min(details.parents.len().saturating_sub(menu.page));
+    } else {
+        menu.page = usize::from(rect.height.saturating_sub(8)).max(1);
+    }
     menu.visible = menu.pending.is_none();
 }
 
@@ -35,7 +128,16 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
         return;
     };
     frame.render_widget(Clear, rect);
-    let block = modal_block("Workers · current chat".into(), theme.accent, theme);
+    let heading = if menu.details.is_some() && menu.confirm.is_none() {
+        if menu.truncated {
+            "Worker details · read-only · counts limited"
+        } else {
+            "Worker details · read-only"
+        }
+    } else {
+        "Workers · current chat"
+    };
+    let block = modal_block(heading.into(), theme.accent, theme);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let width = usize::from(inner.width);
@@ -52,10 +154,23 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
         ));
         lines.push(Line::from(""));
         lines.push(Line::styled("Ctrl+Y  Request stop    Esc  Back", warn));
+    } else if let Some(details) = &menu.details {
+        if let Some(row) = menu.row().filter(|row| row.id == details.id) {
+            lines = detail_lines(menu, details, row, title, theme);
+        }
     } else {
         let running = menu.rows.iter().filter(|row| row.active).count();
-        let label = if menu.active { "Active" } else { "Inactive" };
-        let other = if menu.active { "inactive" } else { "active" };
+        let (recorded, other_recorded) = if menu.has_unknown() {
+            ("Recorded", "recorded")
+        } else {
+            ("Inactive", "inactive")
+        };
+        let label = if menu.active { "Active" } else { recorded };
+        let other = if menu.active {
+            other_recorded
+        } else {
+            "active"
+        };
         let count = if menu.active {
             running
         } else {
@@ -87,13 +202,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
             } else {
                 (" ", theme.base())
             };
-            let status = if row.requested {
-                "requested"
-            } else if row.active {
-                "running"
-            } else {
-                "inactive"
-            };
+            let status = status(row);
             let parent = row
                 .parent
                 .map_or_else(|| "here".to_string(), |p| p.to_string()[..8].into());
@@ -107,17 +216,14 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
         }
         if let Some(row) = menu.row() {
             lines.push(Line::from(format!("Selected  {}", row.id)));
-            if row.cancel {
-                lines.push(Line::styled(
-                    "Ctrl+D  Review stop for this background worker",
-                    title,
-                ));
-            } else if !row.active {
-                lines.push(Line::styled(
-                    "Enter  Open read-only after the turn finishes",
-                    title,
-                ));
-            }
+            let hint = if row.cancel {
+                "Enter/Tab  Details    Ctrl+D  Review stop"
+            } else if row.active || row.unknown {
+                "Enter/Tab  Details"
+            } else {
+                "Tab  Details    Enter  Open read-only when idle"
+            };
+            lines.push(Line::styled(hint, title));
         } else if menu.notice.is_none() {
             lines.push(Line::from(format!(
                 "No {} workers in this chat.",
@@ -128,7 +234,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Menu, theme: &Theme) {
             lines.push(Line::styled(truncate_display(notice, width), warn));
         }
         lines.push(Line::styled(
-            "Snapshot · ↑↓  Select    F5  Refresh    Esc  Close",
+            "↑↓  Select    F5  Refresh    Esc  Close",
             theme.muted_style(),
         ));
     }

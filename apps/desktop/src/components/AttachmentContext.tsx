@@ -17,8 +17,9 @@ export function contextPageOffsets(text: string) {
   return offsets;
 }
 
-export function AttachmentContext({ file, id, close, stored = false }: {
+export function AttachmentContext({ file, id, close, stored = false, controls }: {
   file: LocalContextInput;
+  controls?: ReactNode;
   stored?: boolean;
   id: string;
   close: () => void;
@@ -101,10 +102,10 @@ export function AttachmentContext({ file, id, close, stored = false }: {
       <button type="button" className="icon-button" aria-label="Close preview" onClick={close}><X size={14} /></button>
     </div>
     {find.bar}
-    <small className={stored && find.open ? 'sr-only' : undefined} data-quote-ignore="true">{stored
+    {controls ?? <small className={stored && find.open ? 'sr-only' : undefined} data-quote-ignore="true">{stored
       ? directory ? 'Saved listing. Folders end in /.' : 'Saved text from this message.'
       : directory ? 'Sends immediate names only. Folders end in /.' :
-        'Sends the full text with your next message.'}</small>
+        'Sends the full text with your next message.'}</small>}
     <pre ref={preview} tabIndex={0} aria-label={directory ? 'Folder listing' : 'Text file contents'}>
       {match ? <>{file.data.slice(start, match.start)}<mark>
         {file.data.slice(match.start, Math.min(match.end, end))}

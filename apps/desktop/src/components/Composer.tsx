@@ -94,8 +94,13 @@ import type { MediaReview } from '../lib/inputMedia';
 import { composerKey, composerKeyHints, defaultComposerKeys, type DirectSubmit, type QueueIntent } from '../lib/composerKeys';
 import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { AttachmentHistory, type MediaSelection } from '../lib/attachmentHistory';
-import { canReadTextDrop, contextPickError } from '../lib/localContext';
+import { canReadTextDrop, contextPickError, CONTEXT_ERRORS, MAX_CONTEXT_BYTES } from '../lib/localContext';
 import { AttachmentContext } from './AttachmentContext';
+import { ComposerDraftSize, PastedTextTools } from './ComposerTextTools';
+import {
+  composerClipboard, copyLinkedText, inlineText, longDraft, pasteAsContext, pastedContext, pasteLinkedText,
+  type LocalCopy,
+} from '../lib/composerPaste';
 import { fileMentionEdit, type FileMentionTarget } from '../lib/fileMention';
 import { ReferencePicker } from './ReferencePicker';
 import {
@@ -129,7 +134,7 @@ import {
   moveAttachmentMarks, removeAttachmentMentions,
   type AttachmentChoice, type MediaChange, type MediaEdit,
 } from '../lib/attachmentMentions';
-import { deleteFieldRange, insertFieldText } from '../lib/fieldEdit';
+import { bindFieldPaste, deleteFieldRange, insertFieldText } from '../lib/fieldEdit';
 import {
   COMPOSER_PLACEHOLDER,
   COMPOSER_QUEUE_PLACEHOLDER,
@@ -163,7 +168,7 @@ import {
 } from '../lib/accessMode';
 import { caretOnFirstLine, caretOnLastLine, type HistoryDirection } from '../lib/drafts';
 import { describeError } from '../lib/format';
-import { goalCommand, setupCommand, sideCommand } from '../lib/secretCommands';
+import { goalCommand, isPrivateCommand, isPrivatePrefix, setupCommand, sideCommand } from '../lib/secretCommands';
 import { MAX_QUEUE_ITEMS, resolveComposerSubmitAction } from '../lib/followups';
 import { homeSessionTitle } from '../lib/home';
 import {
@@ -805,6 +810,14 @@ function ComposerImpl({
   const goal = goalCommand(value) !== null;
   const review = goal ? 'Manage goal' : aside ? 'Review side question' : null;
   const local = !!setup || !!review;
+  const draftInfo = useMemo(() => local ? null : longDraft(value), [value, local]);
+  const sizeId = useId();
+  const pasteOwner = useMemo(() => ({}), [fileMentionOwner, workspacePath, sessionId]);
+  const [expandedOwner, setExpandedOwner] = useState<object | null>(null);
+  const compact = !!draftInfo && expandedOwner !== pasteOwner;
+  useLayoutEffect(() => {
+    if (!draftInfo || expandedOwner !== pasteOwner) setExpandedOwner(null);
+  }, [!!draftInfo, expandedOwner, pasteOwner]);
   const contextEnabled = localContextEnabled && !!workspacePath && !locked && !composing && !editingComment &&
     !local && !attachmentBusy && !plusBusy && attachments.length < MAX_ATTACHMENT_COUNT;
   const trigger = useMemo(() => {
@@ -1619,18 +1632,147 @@ function ComposerImpl({
     void addAttachmentFiles(files);
   }
 
-  // Paste: only hijack the clipboard when it actually carries image/PDF files.
-  // Plain-text paste keeps its native behavior; a clipboard with both text and
-  // an image/PDF attaches the file(s) (and suppresses the text paste).
+  // A copy is valid only in the same live tray. It holds UTF-16 offsets
+  // and an opaque clipboard token, never an attachment body or a path.
+  const copied = useRef<LocalCopy | null>(null);
+  useLayoutEffect(() => () => { copied.current = null; }, [pasteOwner]);
+  useLayoutEffect(() => {
+    const copy = copied.current;
+    if (copy && [...copy.marks.keys()].some((id) => !attachments.some((file) => file.id === id))) {
+      copied.current = null;
+    }
+  }, [attachments]);
+
+  function copyMentions(event: ReactClipboardEvent<HTMLTextAreaElement>) {
+    copied.current = null;
+    const field = event.currentTarget;
+    if (!event.cancelable || event.defaultPrevented || !hasMarks || local || composing || locked ||
+        field.value !== value) return;
+    const range = { start: field.selectionStart, end: field.selectionEnd };
+    copied.current = copyLinkedText(value, range, attachments, event.clipboardData);
+    if (!copied.current) return;
+    event.preventDefault();
+    if (event.type === 'cut') {
+      const next = value.slice(0, range.start) + value.slice(range.end);
+      applyMediaEdit(field, { replace: range, text: '', value: next,
+        attachments: moveAttachmentMarks(attachments, value, next, range),
+        selection: { start: range.start, end: range.start } });
+    }
+  }
+
+  function pasteReady(field: HTMLTextAreaElement | null): field is HTMLTextAreaElement {
+    return editablePrompt(field) && field.isConnected && !locked && !composing && !local &&
+      !editingComment && !attachmentBusy && !plusBusy && !dictation.recording && !reader.current &&
+      !field.closest('[inert]') && !field.dataset.composing && field.value === value &&
+      attachmentsRef.current === attachments && !isPrivatePrefix(value);
+  }
+
+  // Inserting thousands of lines through execCommand can block the renderer
+  // for seconds. Keep the controlled draft, tray and selection as one undo
+  // unit, without inserting labels or hidden delimiters into the prompt.
+  function commitPaste(field: HTMLTextAreaElement, edit: MediaEdit) {
+    field.focus({ preventScroll: true });
+    if (!pasteReady(field) || document.activeElement !== field || document.querySelector('[aria-modal="true"]')) return;
+    const before = { ...edit.replace, direction: field.selectionDirection };
+    const selection = { ...edit.selection, direction: field.selectionDirection };
+    if (historyCursor === null) {
+      attachmentHistory.record({ text: value, files: attachments, selection: before },
+        { text: edit.value, files: edit.attachments, selection }, 'paste');
+    }
+    setDismissed(true);
+    beforeInput.current = null;
+    restoreSelection.current = { text: edit.value, files: edit.attachments, selection };
+    onChange(edit.value, { draft: value, source: attachments, next: edit.attachments });
+  }
+
+  function insertPaste(field: HTMLTextAreaElement, text: string, range: { start: number; end: number },
+    source?: PendingAttachment) {
+    const normalized = inlineText(text);
+    const next = value.slice(0, range.start) + normalized + value.slice(range.end);
+    if (isPrivateCommand(next) || isPrivatePrefix(next)) {
+      onAttachError('A large paste can’t replace a local command.');
+      return;
+    }
+    const files = source ? attachments.filter((file) => file !== source) : attachments;
+    const end = range.start + normalized.length;
+    commitPaste(field, {
+      text: normalized, replace: range, value: next, selection: { start: end, end },
+      attachments: moveAttachmentMarks(files, value, next, range),
+    });
+    setPreview(null);
+  }
+
+  function pasteText(text: string, range: { start: number; end: number }, transfer: DataTransfer | null,
+    native = false) {
+    const field = textareaRef.current;
+    if (!text) return false;
+    if (text.length > MAX_CONTEXT_BYTES) {
+      onAttachError(CONTEXT_ERRORS.size);
+      return true;
+    }
+    const stage = pasteAsContext(value, range, text);
+    if (!pasteReady(field)) {
+      if (!stage && (native || !longDraft(text))) return false;
+      onAttachError('Finish the current action before pasting a large block of text.');
+      return true;
+    }
+    const linked = pasteLinkedText(copied.current, transfer, text, value, range, attachments);
+    if (linked) {
+      if (linked.value === value || longDraft(linked.text)) commitPaste(field, linked);
+      else applyMediaEdit(field, linked);
+      return true;
+    }
+    if (stage) {
+      if (isPrivateCommand(text) || isPrivatePrefix(text)) {
+        onAttachError('A local command can’t be attached as pasted text.');
+        return true;
+      }
+      if (!contextEnabled || historyCursor !== null) {
+        onAttachError(attachments.length >= MAX_ATTACHMENT_COUNT ? ATTACHMENT_ERRORS.tooMany :
+          'Large text can’t be attached here. Return to an editable draft and paste again.');
+        return true;
+      }
+      const result = pastedContext(attachments, text, nextAttachmentId);
+      if (result.errors.length) {
+        onAttachError(result.errors[0]);
+        return true;
+      }
+      commitPaste(field, {
+        value, replace: range, text: '', selection: range, attachments: result.attachments,
+      });
+      return true;
+    }
+    // Retain real platform paste and its undo stack for ordinary editable
+    // text. Only synthetic insertions (menu and transcript) need the bulk path.
+    if (native || !longDraft(text)) return false;
+    insertPaste(field, text, range);
+    return true;
+  }
+
+  useLayoutEffect(() => {
+    const field = textareaRef.current;
+    if (field) return bindFieldPaste(field, { owner: pasteOwner, handle: pasteText });
+  });
+
   function handleComposerPaste(event: ReactClipboardEvent<HTMLFormElement>): void {
+    if (event.defaultPrevented) return;
     if (locked) {
       if (keepFocusWhileLocked) event.preventDefault();
       return;
     }
-    const files = clipboardAttachmentFiles(event.clipboardData);
-    if (files.length === 0) return;
-    event.preventDefault();
-    void addAttachmentFiles(files);
+    const field = textareaRef.current;
+    const inEditor = field && event.target === field;
+    const { files, text } = inEditor ? composerClipboard(event.clipboardData, true)
+      : { files: clipboardAttachmentFiles(event.clipboardData), text: '' };
+    if (files.length) {
+      event.preventDefault();
+      void addAttachmentFiles(files);
+      return;
+    }
+    if (!inEditor || !text || !event.cancelable) return;
+    if (pasteText(text, { start: field.selectionStart, end: field.selectionEnd }, event.clipboardData, true)) {
+      event.preventDefault();
+    }
   }
 
   // Drag/drop: only file drags are intercepted; text/URL drags keep native
@@ -2453,6 +2595,7 @@ function ComposerImpl({
                   key={attachment.id}
                   data-testid={isPendingContext(attachment) ? 'composer-local-context' : 'composer-document'}
                   data-kind={isPendingContext(attachment) ? 'context' : 'document'}
+                  data-pasted={isPendingContext(attachment) && attachment.pasted || undefined}
                 >
                   {isPendingContext(attachment) ? (
                     <button type="button" className="composer-context-button"
@@ -2472,7 +2615,8 @@ function ComposerImpl({
                   <span className="composer-attachment-meta">
                     {attachmentButton(choices[position - 1])}
                     <span className="composer-attachment-size">
-                      {attachmentKind(attachment)} · {formatImageSize(attachment.size)}
+                      {isPendingContext(attachment) && attachment.pasted ? 'Pasted text' : attachmentKind(attachment)}
+                      {' · '}{formatImageSize(attachment.size)}
                     </span>
                   </span>
                   <button
@@ -2543,7 +2687,15 @@ function ComposerImpl({
           </div>
         )}
         {previewFile && isPendingContext(previewFile) &&
-          <AttachmentContext key={previewFile.id} file={previewFile} id={previewId} close={closePreview} />}
+          <AttachmentContext key={previewFile.id} file={previewFile} id={previewId} close={closePreview}
+            controls={previewFile.pasted ? <PastedTextTools text={previewFile.data}
+              disabled={locked || composing || !!attachmentBusy || !!plusBusy || local || editingComment || dictation.recording}
+              linked={!!previewFile.mentions?.length}
+              insert={() => {
+                const field = textareaRef.current;
+                if (!pasteReady(field) || !attachments.includes(previewFile) || previewFile.mentions?.length) return;
+                insertPaste(field, previewFile.data, { start: field.selectionStart, end: field.selectionEnd }, previewFile);
+              }} /> : undefined} />}
         {media && (media.blocked || media.warning) && (
           <div id={mediaId} className="composer-media-review" role={media.blocked ? 'alert' : 'status'}>
             <div>
@@ -2559,11 +2711,21 @@ function ComposerImpl({
             )}
           </div>
         )}
+        {draftInfo && <ComposerDraftSize id={sizeId} info={draftInfo} value={value} expanded={!compact}
+          toggle={() => {
+            setExpandedOwner(compact ? pasteOwner : null);
+            textareaRef.current?.focus({ preventScroll: true });
+          }} />}
         <textarea
           ref={bindEditor}
+          id={sizeId + '-field'}
           className="composer-input"
+          data-compact={compact || undefined}
+          onCopy={copyMentions}
+          onCut={copyMentions}
           data-native-size={nativeSize || undefined}
           aria-describedby={[
+            draftInfo ? sizeId : null,
             media?.blocked || media?.warning ? mediaId : null,
             mentionEmpty ? listId + '-empty' : null,
           ].filter(Boolean).join(' ') || undefined}

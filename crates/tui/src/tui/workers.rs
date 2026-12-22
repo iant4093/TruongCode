@@ -12,6 +12,7 @@ pub(in crate::tui) const STALE: &str = "Worker changed. Press F5 to refresh.";
 pub(in crate::tui) enum Action {
     List,
     Open(Uuid),
+    Inspect(Uuid),
     Stop(Uuid),
 }
 
@@ -20,10 +21,23 @@ pub(in crate::tui) struct Row {
     pub(in crate::tui) id: Uuid,
     pub(in crate::tui) parent: Option<Uuid>,
     pub(in crate::tui) mode: AgentMode,
+    pub(in crate::tui) created_at: i64,
+    pub(in crate::tui) unknown: bool,
     pub(in crate::tui) active: bool,
     pub(in crate::tui) cancel: bool,
     pub(in crate::tui) requested: bool,
     pub(in crate::tui) cost: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct Details {
+    pub(in crate::tui) id: Uuid,
+    pub(in crate::tui) parents: Vec<Uuid>,
+    pub(in crate::tui) offset: usize,
+    pub(in crate::tui) children: usize,
+    pub(in crate::tui) descendants: usize,
+    pub(in crate::tui) running: usize,
+    pub(in crate::tui) unknown: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +52,7 @@ pub struct Menu {
     pub(in crate::tui) page: usize,
     pub(in crate::tui) pending: Option<(Uuid, Action)>,
     pub(in crate::tui) confirm: Option<Uuid>,
+    pub(in crate::tui) details: Option<Details>,
     pub(in crate::tui) visible: bool,
     pub(in crate::tui) notice: Option<&'static str>,
 }
@@ -55,7 +70,11 @@ impl Menu {
     }
     pub(in crate::tui) fn update(&mut self, rows: Vec<Row>, truncated: bool) {
         let selected = self.row().map(|r| r.id);
-        if self.rows.is_empty() {
+        // A settled worker moves filters. Follow the same verified session,
+        // never whichever row now occupies its old position.
+        if let Some(previous) = rows.iter().find(|r| Some(r.id) == selected) {
+            self.active = previous.active;
+        } else if self.rows.is_empty() {
             self.active = rows.is_empty() || rows.iter().any(|r| r.active);
         }
         self.rows = rows;
@@ -66,16 +85,57 @@ impl Menu {
             .unwrap_or(0);
         self.selected = next;
         self.disarm();
+        self.details = None;
         self.notice = None;
         self.ticket = Uuid::new_v4();
     }
     pub(in crate::tui) fn invalidate(&mut self, message: &'static str) {
         self.disarm();
         self.pending = None;
+        self.details = None;
         self.rows.clear();
         self.selected = 0;
         self.truncated = false;
         self.notice = Some(message);
+    }
+    pub(in crate::tui) fn inspect(&mut self, id: Uuid, offset: usize) -> Result<(), &'static str> {
+        let row = self.row().filter(|r| r.id == id).ok_or(STALE)?;
+        let mut parents = Vec::new();
+        let mut current = row;
+        while let Some(parent) = current.parent {
+            if parents.len() >= self.rows.len() {
+                return Err(STALE);
+            }
+            parents.push(parent);
+            current = self.rows.iter().find(|r| r.id == parent).ok_or(STALE)?;
+        }
+        parents.push(self.session);
+        let mut details = Details {
+            id,
+            parents,
+            offset,
+            children: 0,
+            descendants: 0,
+            running: 0,
+            unknown: 0,
+        };
+        // Inventory guarantees parent-first order, including a truncated
+        // prefix. Count only verified descendants, not siblings or events.
+        let mut family = std::collections::HashSet::from([id]);
+        for row in &self.rows {
+            if let Some(parent) = row.parent.filter(|parent| family.contains(parent)) {
+                family.insert(row.id);
+                details.children += usize::from(parent == id);
+                details.descendants += 1;
+                details.running += usize::from(row.active);
+                details.unknown += usize::from(row.unknown);
+            }
+        }
+        self.details = Some(details);
+        Ok(())
+    }
+    pub(in crate::tui) fn has_unknown(&self) -> bool {
+        self.rows.iter().any(|row| row.unknown)
     }
     fn action(&mut self, action: Action) -> Vec<Effect> {
         self.disarm();
@@ -86,6 +146,17 @@ impl Menu {
     pub(in crate::tui) fn step(&mut self, down: bool, page: bool) {
         self.disarm();
         let delta = if page { self.page.max(1) } else { 1 };
+        if let Some(details) = &mut self.details {
+            details.offset = if down {
+                details
+                    .offset
+                    .saturating_add(delta)
+                    .min(details.parents.len().saturating_sub(self.page))
+            } else {
+                details.offset.saturating_sub(delta)
+            };
+            return;
+        }
         self.selected = if down {
             self.selected
                 .saturating_add(delta)
@@ -160,6 +231,7 @@ impl AppState {
             page: 1,
             pending: None,
             confirm: None,
+            details: None,
             visible: false,
             notice: None,
         });
@@ -192,6 +264,11 @@ impl AppState {
             return Vec::new();
         }
         if press && (plain && key.code == KeyCode::Esc || cancel) {
+            if !cancel && menu.details.take().is_some() {
+                menu.pending = None;
+                menu.disarm();
+                return Vec::new();
+            }
             self.close_overlay();
             self.refresh_completion_overlay();
             return Vec::new();
@@ -215,25 +292,39 @@ impl AppState {
         if !press || !menu.visible {
             return Vec::new();
         }
-        if ctrl && matches!(key.code, KeyCode::Char('a' | 'A')) {
+        if menu.details.is_none() && ctrl && matches!(key.code, KeyCode::Char('a' | 'A')) {
             menu.active = !menu.active;
             menu.selected = 0;
             menu.disarm();
             return Vec::new();
         }
         if plain && key.code == KeyCode::F(5) {
-            return menu.action(Action::List);
+            let action = menu
+                .details
+                .as_ref()
+                .map_or(Action::List, |d| Action::Inspect(d.id));
+            return menu.action(action);
         }
         let Some(row) = menu.row() else {
             return Vec::new();
         };
-        if plain && key.code == KeyCode::Enter {
-            if row.active || self.busy {
-                menu.notice = Some("Open a worker after the current turn finishes.");
-            } else {
-                return menu.action(Action::Open(row.id));
+        if plain && key.code == KeyCode::Tab {
+            if menu.details.is_none() {
+                return menu.action(Action::Inspect(row.id));
             }
-        } else if ctrl && matches!(key.code, KeyCode::Char('d' | 'D')) && row.active && row.cancel {
+            menu.details = None;
+            menu.disarm();
+            return Vec::new();
+        }
+        if menu.details.is_none() && plain && key.code == KeyCode::Enter {
+            let action = if row.active || self.busy {
+                Action::Inspect(row.id)
+            } else {
+                Action::Open(row.id)
+            };
+            return menu.action(action);
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('d' | 'D')) && row.active && row.cancel {
             menu.confirm = Some(row.id);
             menu.visible = false;
         }

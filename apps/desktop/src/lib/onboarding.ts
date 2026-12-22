@@ -434,16 +434,34 @@ export function slugifyProviderId(raw: string): string {
     .replace(/^[-_]+|[-_]+$/g, '');
 }
 
+const utf8 = new TextEncoder();
+export const CUSTOM_MODEL_LIMIT = 64;
+
+/** A gateway may live on a LAN. Discovery additionally requires HTTPS or
+ * loopback HTTP. Credentials belong only in the separate key field. */
+export function customBaseUrl(value: string): URL | null {
+  const raw = value.trim();
+  if (!/^https?:\/\/[^/]/.test(raw) || raw.length > 2048 || utf8.encode(raw).length > 2048 ||
+      /[\\?#@%\s\p{C}]/u.test(raw) || raw.split('://').length !== 2 ||
+      raw.split('/').some((part) => part === '.' || part === '..') || raw.split('/')[2].endsWith(':')) {
+    return null;
+  }
+  try {
+    const url = new URL(raw);
+    return url.hostname && url.port !== '0' ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Parse comma/newline separated model IDs into a trimmed, de-duplicated list. */
 export function parseModelIds(text: string): string[] {
-  const ids: string[] = [];
+  const ids = new Set<string>();
   for (const part of text.split(/[\n,]+/)) {
     const id = part.trim();
-    if (id.length > 0 && !ids.includes(id)) {
-      ids.push(id);
-    }
+    if (id.length > 0) ids.add(id);
   }
-  return ids;
+  return [...ids];
 }
 
 /**
@@ -472,28 +490,17 @@ export function validateCustomProvider(
     errors.baseUrl = 'Enter a base URL (e.g. http://localhost:11434/v1).';
   } else if (/\s/.test(baseUrl) || !/^https?:\/\//i.test(baseUrl)) {
     errors.baseUrl = 'Base URL must start with http:// or https:// and contain no spaces.';
-  } else {
-    try {
-      const parsed = new URL(baseUrl);
-      const host = parsed.hostname;
-      const hostOk =
-        host === 'localhost' || host.includes('.') || host.startsWith('[') || /^\d+\.\d+\.\d+\.\d+$/.test(host);
-      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !hostOk) {
-        errors.baseUrl = 'Enter a full base URL (e.g. http://localhost:11434/v1).';
-      }
-    } catch {
-      errors.baseUrl = 'Enter a valid base URL (e.g. http://localhost:11434/v1).';
-    }
+  } else if (!customBaseUrl(draft.baseUrl)) {
+    errors.baseUrl = 'Enter a valid API base URL without credentials, query parameters or fragments.';
   }
 
   if (modelIds.length === 0) {
     errors.modelIds = 'Enter at least one model ID (e.g. llama3.1:8b).';
-  } else if (modelIds.length > 64) {
-    errors.modelIds = 'Add at most 64 models per custom provider.';
+  } else if (modelIds.length > CUSTOM_MODEL_LIMIT) {
+    errors.modelIds = `Add at most ${CUSTOM_MODEL_LIMIT} models per custom provider.`;
   } else {
-    const bad = modelIds.find((id) => id.length > 200 || /[\s,]/.test(id));
-    if (bad !== undefined) {
-      errors.modelIds = `Model ID \`${bad.slice(0, 40)}\` cannot contain spaces, commas or control characters.`;
+    if (modelIds.some((id) => id.length > 200 || utf8.encode(id).length > 200 || /[\s,\p{Cc}]/u.test(id))) {
+      errors.modelIds = 'Model IDs cannot contain spaces, commas or control characters. Each ID can use up to 200 UTF-8 bytes.';
     }
   }
 

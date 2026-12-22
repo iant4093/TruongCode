@@ -5,7 +5,10 @@
 
 use crate::provider::ReasoningEffort;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 /// Provider implementation kind for a `[[providers]]` catalog entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -23,6 +26,11 @@ pub struct ProviderSpec {
     pub kind: ProviderKind,
     pub base_url: String,
     pub api_key_env: String,
+    /// Explicit local catalog ID to wire model ID for compatible gateways.
+    /// Session history keeps the local ID, even when a different provider
+    /// serves the very same upstream name. An empty map preserves legacy IDs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_aliases: BTreeMap<String, String>,
 }
 
 /// Allowed image formats on one exact model route.

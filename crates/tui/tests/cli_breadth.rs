@@ -579,6 +579,8 @@ fn help_and_parse_cover_every_new_subcommand() {
             CliCommand::Models(ModelsArgs {
                 json: true,
                 ids: false,
+                discover: None,
+                anonymous: false,
                 provider: None,
             }),
         ),
@@ -3074,4 +3076,201 @@ async fn session_transfer_aliases_preserve_json_and_validation() {
     assert!(bad.stdout.is_empty());
     assert_eq!(bad.stderr, direct_bad.stderr);
     assert_eq!(repository.list_sessions().unwrap(), before);
+}
+
+async fn discovery_oracle(
+    args: &[&str],
+    status: u16,
+    body: &str,
+    base_suffix: &str,
+) -> (Output, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = CliEnv::new();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let catalog = format!(
+        r#"models = []
+
+[[providers]]
+id="proxy"
+kind="openai_compat"
+base_url="http://{address}/org/v1{base_suffix}"
+api_key_env="TEST_API_KEY"
+"#
+    );
+    std::fs::write(&env.models_path, &catalog).unwrap();
+    let response=format!("HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+    let serve = tokio::spawn(async move {
+        let (mut socket, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(15), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let mut buf = Vec::new();
+        while !buf.ends_with(b"\r\n\r\n") {
+            let mut bytes = [0; 2048];
+            let n = socket.read(&mut bytes).await.unwrap();
+            assert_ne!(n, 0);
+            buf.extend_from_slice(&bytes[..n]);
+            assert!(buf.len() < 8192);
+        }
+        socket.write_all(response.as_bytes()).await.unwrap();
+        String::from_utf8(buf).unwrap()
+    });
+    let output = env
+        .run(args, &[("TEST_API_KEY", "local-test-credential")])
+        .await;
+    for text in [stdout_of(&output), stderr_of(&output)] {
+        assert!(!text.contains("local-test-credential") && !text.contains("raw-proxy-secret"));
+    }
+    assert_eq!(std::fs::read_to_string(&env.models_path).unwrap(), catalog);
+    assert!(!env.db_path().exists());
+    (output, serve.await.unwrap())
+}
+
+#[tokio::test]
+async fn model_discovery_uses_only_the_configured_origin_and_never_saves_remote_aliases() {
+    let (output,request)=discovery_oracle(
+        &["models","--provider","proxy","--discover","litellm","--json"],200,
+        r#"{"data":[{"model_name":"fast","litellm_params":{"api_key":"raw-proxy-secret","model":"upstream/code"},"model_info":{"max_input_tokens":64000,"supports_function_calling":true}},{"model_name":"embed","model_info":{"mode":"embedding"}}]}"#,
+        "/chat/completions"
+    ).await;
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let listing: Value = serde_json::from_str(&stdout_of(&output)).unwrap();
+    assert_eq!(listing["provider"], "proxy");
+    assert_eq!(listing["source"], "model_info");
+    assert_eq!(listing["omitted"], 1);
+    assert_eq!(listing["models"][0]["id"], "fast");
+    assert_eq!(listing["models"][0]["contextWindow"], 64000);
+    assert_eq!(listing["models"][0]["upstream"], "upstream/code");
+    assert!(request.starts_with("GET /org/v1/model/info HTTP/1.1"));
+    assert!(request
+        .to_lowercase()
+        .contains("authorization: bearer local-test-credential\r\n"));
+}
+
+#[tokio::test]
+async fn model_discovery_supports_anonymous_ids_safe_errors_and_readable_table() {
+    let (ids, request) = discovery_oracle(
+        &[
+            "models",
+            "--provider",
+            "proxy",
+            "--discover",
+            "--ids",
+            "--anonymous",
+        ],
+        200,
+        r#"{"data":[{"id":"test/small"},{"id":"beta"},{"id":"beta"}]}"#,
+        "/responses",
+    )
+    .await;
+    assert!(ids.status.success(), "{}", stderr_of(&ids));
+    assert_eq!(stdout_of(&ids), "proxy/beta\nproxy/test/small\n");
+    assert!(request.starts_with("GET /org/v1/models HTTP/1.1"));
+    assert!(!request.to_lowercase().contains("authorization:"));
+    let (table,_)=discovery_oracle(
+        &["models","--provider","proxy","--discover","openai"],200,
+        r#"{"data":[{"id":"team","model":"vendor/large","supports_function_calling":false,"context_length":4096}]}"#,
+        ""
+    ).await;
+    assert!(table.status.success(), "{}", stderr_of(&table));
+    for text in [
+        "preview only",
+        "proxy/team",
+        "vendor/large",
+        "no tools",
+        "context 4096",
+    ] {
+        assert!(stdout_of(&table).contains(text));
+    }
+    let (denied, _) = discovery_oracle(
+        &["models", "--provider", "proxy", "--discover"],
+        401,
+        "raw-proxy-secret local-test-credential",
+        "",
+    )
+    .await;
+    assert!(!denied.status.success());
+    assert!(stdout_of(&denied).is_empty());
+    assert!(stderr_of(&denied).contains("401"));
+}
+
+#[tokio::test]
+async fn model_discovery_never_happens_from_a_normal_listing_or_an_unselected_provider() {
+    let env = CliEnv::new();
+    let output = env.run(&["models", "--ids"], &[]).await;
+    assert!(output.status.success());
+    assert!(stdout_of(&output).contains("test/test-model"));
+    for args in [
+        vec!["models", "--discover"],
+        vec!["models", "--anonymous", "--provider", "test"],
+        vec!["models", "--discover", "--provider", "unknown"],
+        vec!["models", "--discover", "--provider", "test"],
+        vec![
+            "models",
+            "--discover",
+            "openai",
+            "--provider",
+            "test",
+            "--url",
+            "http://example.com",
+        ],
+    ] {
+        let output = env.run(&args, &[]).await;
+        assert!(!output.status.success(), "{args:?}");
+        assert!(stdout_of(&output).is_empty());
+        assert!(!stderr_of(&output).contains("Could not reach"));
+    }
+    assert!(!env.db_path().exists());
+}
+
+#[tokio::test]
+async fn gateway_aliases_list_once_and_invalid_config_never_falls_back() {
+    let env = CliEnv::new();
+    let catalog = r#"
+[[providers]]
+id="local"
+kind="openai_compat"
+base_url="http://localhost:1/v1"
+api_key_env="TEST_API_KEY"
+model_aliases={"local/meta/muse"="meta/muse"}
+[[models]]
+id="local/meta/muse"
+provider="local"
+context_window=4096
+max_output=512
+[[models]]
+id="local/literal"
+provider="local"
+context_window=4096
+max_output=512
+"#;
+    std::fs::write(&env.models_path, catalog).unwrap();
+    let ids = env.run(&["models", "--ids"], &[]).await;
+    assert!(ids.status.success(), "{ids:?}");
+    assert_eq!(
+        String::from_utf8(ids.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["local/local/literal", "local/meta/muse"]
+    );
+    for broken in [
+        catalog.replace(r#"="meta/muse""#, r#"="other""#),
+        catalog.replace("openai_compat", "anthropic"),
+        catalog.replace(r#"id="local/meta/muse""#, r#"id="other""#),
+        catalog.replace(r#"provider="local""#, r#"provider="other""#),
+    ] {
+        std::fs::write(&env.models_path, broken).unwrap();
+        let ids = env.run(&["models", "--ids"], &[]).await;
+        assert!(!ids.status.success());
+        assert!(ids.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&ids.stderr).contains("Invalid gateway model mapping"),
+            "{ids:?}"
+        );
+    }
 }

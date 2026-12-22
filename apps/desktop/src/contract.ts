@@ -1129,6 +1129,33 @@ export interface CustomProviderInput {
   contextWindow?: number | null;
 }
 
+/** One read-only gateway lookup. The host only uses a key supplied here. */
+export interface DiscoveryRequest {
+  baseUrl: string;
+  format: 'openai' | 'litellm';
+  apiKey: string | null;
+}
+
+export interface DiscoveredModel {
+  id: string;
+  upstream: string | null;
+  contextWindow: number | null;
+  maxOutput: number | null;
+  tools: boolean | null;
+  vision: boolean | null;
+  pdf: boolean | null;
+  reasoning: boolean | null;
+  efforts: ReasoningEffort[] | null;
+  inputCostPerMtok: number | null;
+  outputCostPerMtok: number | null;
+}
+
+export interface DiscoveryPreview {
+  source: 'models' | 'model_info' | 'fallback';
+  models: DiscoveredModel[];
+  omitted: number;
+}
+
 /** Arguments for `complete_setup` (Tauri camelCase JS keys; responses stay snake_case). */
 export interface CompleteSetupArgs {
   provider: string;
@@ -1637,6 +1664,12 @@ export interface RecordedUsage extends TokenUsage {
   cost_usd: number;
 }
 
+export interface WorkspaceToolOutcomes {
+  succeeded: number;
+  failed: number;
+  unfinished: number;
+}
+
 export interface WorkspaceStats {
   id: string;
   revision: number;
@@ -1656,7 +1689,9 @@ export interface WorkspaceStats {
   tokens: number;
   unknown_cache: boolean;
   models: { name: string; tokens: number; usage: RecordedUsage }[];
-  tools: { name: string; calls: number }[];
+  /** Older hosts only report calls. New hosts include both totals and all row outcomes. */
+  tool_outcomes?: WorkspaceToolOutcomes;
+  tools: { name: string; calls: number; outcomes?: WorkspaceToolOutcomes }[];
 }
 
 export function openWorkspaceStats(target: WorkspaceStatsTarget): Promise<string> {
@@ -3488,6 +3523,14 @@ export function setWorktreeStartup(script: string): Promise<WorktreeSettings> {
 /** Providers/models, workspace to prefill and key detection for onboarding. */
 export function getSetupInfo(): Promise<SetupInfo> {
   return invoke<SetupInfo>('get_setup_info');
+}
+
+export function discoverCustomModels(request: DiscoveryRequest): Promise<DiscoveryPreview> {
+  return invoke<DiscoveryPreview>('discover_custom_models', {
+    baseUrl: request.baseUrl,
+    format: request.format,
+    apiKey: request.apiKey,
+  });
 }
 
 /**

@@ -2,6 +2,7 @@
 // persistence, new-thread migration, auto-drain / Stop decisions, Alt+Enter
 // submit semantics and drafts/history interactions.
 import { describe, expect, it } from 'vitest';
+import { composePromptWithQuotes } from '../lib/messageQuotes';
 import {
   AUTO_DRAIN_STOP_REASONS,
   FOLLOWUPS_STORAGE_KEY,
@@ -59,6 +60,30 @@ function memoryStorage(
     },
   };
 }
+
+it('preserves live quote and note hints until an edit or persistence, with the same send payload', () => {
+  const storage = memoryStorage();
+  const prompt = '   🖊️ Revisit\nthis issue  ';
+  const quote = { role: 'browser' as const, detail: 'docs.example', id: 'b', turnId: '',
+    messageId: null, text: 'Evidence'.repeat(100), comment: 'A precise note' };
+  const queued = enqueuePrompt({}, null, prompt, { quotes: [quote], id: 'q', now: 123 });
+  if (!queued.ok) throw new Error('Expected queue admission.');
+  expect(queued.item.text).toBe(composePromptWithQuotes(prompt, [quote]).trim());
+  expect(queued.item.quotePreview).toMatchObject({ source: 'Browser · docs.example · A precise note', count: 1 });
+  expect(queued.item.text.slice(queued.item.quotePreview!.offset)).toBe(prompt.trim());
+  const moved = migrateNewThreadQueue(queued.store, 's1');
+  expect(queueForSession(moved.store, 's1')[0].quotePreview).toEqual(queued.item.quotePreview);
+  const edited = updateQueuedPrompt(moved.store, 's1', 'q', 'New text');
+  expect(queueForSession(edited.store, 's1')[0]).toEqual(item('q', 'New text', 123));
+  expect(saveQueueStore(moved.store, storage)).toBe(true);
+  expect(storage.getItem(FOLLOWUPS_STORAGE_KEY)).not.toContain('quotePreview');
+  expect(queueForSession(loadQueueStore(storage), 's1')[0]).toEqual(item('q', queued.item.text, 123));
+  const typed = enqueuePrompt({}, null, queued.item.text);
+  expect(typed.ok && typed.item.quotePreview).toBeUndefined();
+  const imported = parseQueueStore({ version: 1, queues: { new: [queued.item] } });
+  expect(imported.new[0].quotePreview).toBeUndefined();
+  expect(enqueuePrompt({}, null, '/secret A', { quotes: [quote] }).ok).toBe(false);
+});
 
 function item(id: string, text: string, createdAt = 1000): QueuedPrompt {
   return { id, text, createdAt };

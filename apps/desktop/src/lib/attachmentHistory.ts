@@ -3,6 +3,7 @@
 // text or use a filename, a label or a matching string to look one up.
 import { MAX_ATTACHMENT_COUNT, MAX_TOTAL_ATTACHMENT_BYTES, type PendingAttachment } from './attachments';
 import { isPrivatePrefix, isPrivateCommand } from './secretCommands';
+import { MAX_CONTEXT_BYTES } from './localContext';
 
 type Files = readonly PendingAttachment[];
 export interface MediaSelection {
@@ -15,13 +16,13 @@ interface Position {
   files: Files;
   selection?: MediaSelection;
 }
-type Kind = 'native' | 'card' | 'typing' | 'path';
+type Kind = 'native' | 'card' | 'typing' | 'path' | 'paste';
 interface Step { before: Position; after: Position; kind: Kind; split?: symbol }
 const STEPS = 64;
 const TEXT_UNITS = 256 * 1024;
 
-function valid(position: Position) {
-  return position.text.length <= TEXT_UNITS &&
+function valid(position: Position, maxUnits = TEXT_UNITS) {
+  return position.text.length <= maxUnits &&
     !isPrivatePrefix(position.text) && !isPrivateCommand(position.text) &&
     position.files.length <= MAX_ATTACHMENT_COUNT &&
     position.files.reduce((n, file) => n + file.size, 0) <= MAX_TOTAL_ATTACHMENT_BYTES;
@@ -50,8 +51,16 @@ export class AttachmentHistory {
     this.crossedPath = undefined;
     this.check(before.text, before.files);
     if (!this.expected && kind === 'typing') return;
-    if (!valid(before) || !valid(after) ||
-        after.files.some((file) => !before.files.some((prior) =>
+    // A newly staged paste is the only reversible card addition. Require
+    // the unchanged draft and exact existing tray, with one item appended.
+    const last = after.files.at(-1);
+    const appended = kind === 'paste' && before.text === after.text &&
+      last?.media_type === 'text/plain' && last.pasted && last.size <= MAX_CONTEXT_BYTES &&
+      before.files.length + 1 === after.files.length && before.files.every((file, i) =>
+        file === after.files[i] && file.id !== last.id);
+    const maxUnits = kind === 'paste' ? MAX_CONTEXT_BYTES + TEXT_UNITS : TEXT_UNITS;
+    if (!valid(before, maxUnits) || !valid(after, maxUnits) ||
+        !appended && after.files.some((file) => !before.files.some((prior) =>
           prior.id === file.id && prior.data === file.data))) {
       this.clear();
       return;
@@ -59,9 +68,21 @@ export class AttachmentHistory {
     this.steps.length = this.cursor;
     this.steps.push({ before, after, kind });
     let units = 0;
+    let pastedBytes = 0;
+    const seen = new Set<string>();
     for (let i = this.steps.length - 1; i >= 0; i--) {
-      units += this.steps[i].before.text.length + this.steps[i].after.text.length;
-      if (units > TEXT_UNITS || this.steps.length - i > STEPS) {
+      const step = this.steps[i];
+      units += step.before.text.length + step.after.text.length;
+      // Undo must never turn repeated independent clipboard edits into a
+      // second, unbounded file cache.
+      for (const files of [step.before.files, step.after.files]) {
+        for (const file of files) {
+          if (file.media_type !== 'text/plain' || !file.pasted || seen.has(file.id)) continue;
+          seen.add(file.id);
+          pastedBytes += file.size;
+        }
+      }
+      if (units > maxUnits || pastedBytes > MAX_CONTEXT_BYTES || this.steps.length - i > STEPS) {
         this.steps.splice(0, i + 1);
         break;
       }
@@ -70,9 +91,10 @@ export class AttachmentHistory {
     this.expected = this.cursor ? after : undefined;
   }
 
-  /** A removed card without a linked token produces no native text edit. */
+  /** Card-only and bounded programmatic edits have no native undo entry. */
   hasCard(redo: boolean) {
-    return this.steps[redo ? this.cursor : this.cursor - 1]?.kind === 'card';
+    const kind = this.steps[redo ? this.cursor : this.cursor - 1]?.kind;
+    return kind === 'card' || kind === 'paste';
   }
 
   /** Read only the newest, unreplayed native edit of this exact live draft.
@@ -142,7 +164,7 @@ export class AttachmentHistory {
       const step = this.steps[index];
       const target = redo ? step.after : step.before;
       if (typing && step.kind !== 'typing') break;
-      if (split || target.text === (nativeText ?? text)) {
+      if (split || (step.kind === 'paste' && nativeText === undefined) || target.text === (nativeText ?? text)) {
         this.cursor = redo ? index + 1 : index;
         const after = { ...target, files: [...target.files] };
         this.expected = after;

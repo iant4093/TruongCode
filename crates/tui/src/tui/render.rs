@@ -2292,8 +2292,17 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         Overlay::Workers(menu) => {
             if menu.confirm.is_some() {
                 add_key_hint(&mut spans, "Ctrl+Y", "request stop", theme);
+            } else if menu.details.is_some() {
+                add_key_hint(&mut spans, "↑↓", "parents", theme);
+                add_key_hint(&mut spans, "F5", "refresh", theme);
+                if menu.row().is_some_and(|row| row.cancel) {
+                    add_key_hint(&mut spans, "Ctrl+D", "review stop", theme);
+                }
             } else {
                 add_key_hint(&mut spans, "↑↓", "select", theme);
+                if menu.row().is_some() {
+                    add_key_hint(&mut spans, "Tab", "details", theme);
+                }
                 if state.activity_switch_available() {
                     add_key_hint(&mut spans, "← →", "jobs", theme);
                 }

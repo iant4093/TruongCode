@@ -233,7 +233,9 @@ impl AppState {
                 self.composer.typed_goal = None;
                 self.composer.typed_context = None;
                 self.composer.copy_intent = None;
-                self.composer.insert_paste(&text);
+                if !self.view.paste_summary || !self.composer.reveal_matching_paste(&text) {
+                    self.composer.insert_paste(&text);
+                }
                 self.discard_inline_credentials();
             }
         } else {

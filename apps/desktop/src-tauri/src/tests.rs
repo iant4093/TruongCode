@@ -16807,6 +16807,203 @@ async fn complete_setup_with_custom_provider_saves_user_catalog_and_runs_the_cus
     provider.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_aliases_retain_the_local_session_and_send_exact_model_to_the_selected_endpoint() {
+    let server =
+        MockProvider::start(vec![ScriptedTurn::new(openai_text_turn("Local result."))]).await;
+    let fixture = CustomSetupFixture::new();
+    let runtime = AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await;
+    let base = format!("{}/v1", server.base_url.trim_end_matches('/'));
+    let wire = "gpt-6.3-astra";
+    let local = "lab-route/gpt-6.3-astra";
+    let input = fixture.custom_input(&base, "lab-route", &["unrelated", wire], None);
+    let snapshot = runtime
+        .complete_setup_with_custom(
+            "lab-route",
+            wire,
+            Some("lab-test-key"),
+            &fixture.workspace_arg(),
+            Some(input),
+        )
+        .await
+        .expect("choose gateway on setup");
+    assert_eq!(snapshot.model_id, local);
+    assert!(snapshot.models.iter().any(|m| m.id == wire));
+    assert!(snapshot.models.iter().any(|m| m.id == local));
+    runtime.shutdown().await;
+    let restarted = AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await;
+    assert_eq!(restarted.bootstrap().await.unwrap().model_id, local);
+    restarted.new_session().await.unwrap();
+    restarted
+        .send_prompt("Use my local endpoint")
+        .await
+        .unwrap();
+    let finished = wait_until_idle(&restarted, EVENT_TIMEOUT).await;
+    assert_eq!(finished.model_id, local);
+    let requests = non_title_requests(&server);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(request_model(&requests[0]), wire);
+    assert!(server
+        .request_heads()
+        .iter()
+        .any(|head| head.contains("Bearer lab-test-key")));
+    assert!(finished
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .any(|p| matches!(p,MessagePart::Text{text} if text.contains("Local result."))));
+    restarted.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_setup_ipc_previews_only_explicit_keys_and_never_commits_a_model_list() {
+    let fixture = CustomSetupFixture::new();
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let runtime = AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await;
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for payload in [
+            json!({"data":[{"model_name":"lab/chat","litellm_params":{"model":"vendor/a", "api_key":"hidden-parameter"},"model_info":{"mode":"chat","max_input_tokens":4096,"supports_vision":true}},{"model_name":"echo-private-key"}]}),
+            json!({"data":[{"id":"anonymous/model"}]}),
+        ] {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let (head, body) = read_request(&mut stream).await.unwrap().unwrap();
+            assert!(body.is_empty());
+            requests.push(head);
+            let raw = payload.to_string();
+            let response=format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",raw.len(),raw);
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+    let preview = invoke_ipc(
+        &webview,
+        "discover_custom_models",
+        json!({
+            "baseUrl":base,"apiKey":"private-key","format":"litellm"
+        }),
+    )
+    .unwrap();
+    assert_eq!(preview["source"], "model_info");
+    assert_eq!(preview["models"][0]["id"], "lab/chat");
+    assert_eq!(preview["models"][0]["contextWindow"], 4096);
+    assert_eq!(preview["models"][0]["vision"], true);
+    assert_eq!(preview["omitted"], 1);
+    let serialized = preview.to_string();
+    for secret in ["private-key", "hidden-parameter", "api_key"] {
+        assert!(!serialized.contains(secret));
+    }
+    let anon = invoke_ipc(
+        &webview,
+        "discover_custom_models",
+        json!({
+           "baseUrl":base,"apiKey":null,"format":"openai"
+        }),
+    )
+    .unwrap();
+    assert_eq!(anon["source"], "models");
+    assert_eq!(anon["models"][0]["id"], "anonymous/model");
+    let requests = server.await.unwrap();
+    assert!(requests[0].starts_with("GET /api/v1/model/info HTTP/1.1"));
+    assert!(requests[0]
+        .to_ascii_lowercase()
+        .contains("authorization: bearer private-key\r\n"));
+    assert!(requests[1].starts_with("GET /api/v1/models HTTP/1.1"));
+    assert!(!requests[1].to_ascii_lowercase().contains("authorization:"));
+    let error = invoke_ipc(
+        &webview,
+        "discover_custom_models",
+        json!({
+            "baseUrl":"http://private-key@localhost","apiKey":"private-key","format":"openai"
+        }),
+    )
+    .unwrap_err();
+    assert!(!error.to_string().contains("private-key"));
+    assert!(!fixture.paths.auth_file.exists());
+    assert!(!fixture.paths.user_model_catalog().exists());
+    assert!(!fixture.paths.global_config.exists());
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn gateway_setup_refuses_to_move_credentials_and_rolls_forward_only_same_endpoint_edits() {
+    let fixture = CustomSetupFixture::new();
+    let runtime = AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await;
+    let workspace = fixture.workspace_arg();
+    let original = "http://localhost:11434/v1";
+    let provider = "fixture-gateway";
+    let setup = |base: &str, model: &str| fixture.custom_input(base, provider, &[model], None);
+    runtime
+        .complete_setup_with_custom(
+            provider,
+            "first",
+            Some("saved-only"),
+            &workspace,
+            Some(setup(original, "first")),
+        )
+        .await
+        .unwrap();
+    let files = [
+        fixture.paths.user_model_catalog(),
+        fixture.paths.auth_file.clone(),
+        fixture.paths.global_config.clone(),
+    ];
+    let capture = || files.each_ref().map(|path| std::fs::read(path).unwrap());
+    let before = capture();
+    for key in [None, Some("new-key")] {
+        let failure = runtime
+            .complete_setup_with_custom(
+                provider,
+                "next",
+                key,
+                &workspace,
+                Some(setup("http://localhost:11435/v1", "next")),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            failure.contains("new provider ID")
+                && !failure.contains("saved-only")
+                && !failure.contains("new-key")
+        );
+        assert_eq!(capture(), before);
+        assert_eq!(runtime.bootstrap().await.unwrap().model_id, "first");
+    }
+    let updated = runtime
+        .complete_setup_with_custom(
+            provider,
+            "next",
+            None,
+            &workspace,
+            Some(setup(original, "next")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.model_id, "next");
+    assert_eq!(
+        fixture
+            .paths
+            .auth_store()
+            .stored_api_key(provider)
+            .unwrap()
+            .as_deref(),
+        Some("saved-only")
+    );
+    runtime.shutdown().await;
+}
+
 #[tokio::test]
 async fn complete_setup_ipc_accepts_the_camel_case_custom_provider_payload() {
     let provider = MockProvider::start(Vec::new()).await;

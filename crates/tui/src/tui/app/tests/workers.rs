@@ -208,6 +208,11 @@ async fn workers_request_stops_only_a_visible_background_child_and_parent_collec
     assert!(screen(&mut host).contains(&id.to_string()));
     key(&mut host, KeyCode::Enter).await;
     assert_eq!(host.session_id, parent);
+    let details = screen(&mut host);
+    assert!(details.contains("Worker details") && details.contains("Review stop"));
+    assert!(details.contains(&parent.to_string()) && details.contains(&id.to_string()));
+    assert!(!details.contains("private-thread") && !details.contains("secret-task"));
+    assert_eq!(panel(&host).details.as_ref().unwrap().id, id);
     for mode in 0..4 {
         screen(&mut host);
         ctrl(&mut host, 'd').await;
@@ -306,3 +311,6 @@ async fn workers_never_cancel_a_foreground_command_or_reopen_it_while_running() 
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[path = "workers_detail.rs"]
+mod workers_detail;

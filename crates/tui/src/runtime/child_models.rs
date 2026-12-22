@@ -45,7 +45,9 @@ fn routes(catalog: &ModelCatalog) -> BTreeMap<String, Option<usize>> {
         if !safe_id(&model.provider) || model.provider.contains('/') || !safe_id(&model.id) {
             continue;
         }
-        for name in [model.id.clone(), format!("{}/{}", model.provider, model.id)] {
+        let qualified = super::model_choice::qualified_id(catalog, model);
+        let literal = (model.id != qualified).then(|| model.id.clone());
+        for name in std::iter::once(qualified).chain(literal) {
             names
                 .entry(name)
                 .and_modify(|slot| *slot = None)
@@ -189,7 +191,7 @@ impl ChildModelResolver for CatalogModels {
             .filter(|(_, model)| model.retired_replacement.is_none())
             .filter_map(|(index, model)| {
                 let provider = self.catalog.provider(&model.provider)?;
-                let qualified = format!("{}/{}", model.provider, model.id);
+                let qualified = super::model_choice::qualified_id(&self.catalog, model);
                 let choice = [qualified, model.id.clone()]
                     .into_iter()
                     .find(|name| self.routes.get(name) == Some(&Some(index)))?;

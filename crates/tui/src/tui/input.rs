@@ -163,7 +163,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X A / N / H", "Review, cycle or clear a connected editor selection"),
     ("Ctrl+X @", "Choose a named file or folder for this draft"),
     ("Ctrl+X G", "Jump to a selected file or reviewed range in this draft"),
-    ("Ctrl+X V", "Show or fold long pastes in this draft"),
+    ("Ctrl+X V", "Show or fold long pastes · repeat a folded paste to show it"),
     ("Ctrl+X J", "Open or fold one long sent prompt · /settings fold prompts"),
     #[cfg(unix)]
     ("Ctrl+Z", "Suspend · return with fg"),

@@ -171,3 +171,78 @@ it('refuses to redirect an absent or hidden result to unrelated visible text', (
   }
   expect(scan(content, scroller, 0, true).rects[0]?.index).toBe(0);
 });
+
+it.each(['table', 'pre'])('reveals only the active %s match at zoom, clips other hits and respects manual panning', (tag) => {
+  const cells = ['hit', '<strong>hi</strong>t'].map((html, index) =>
+    tag === 'table' ? '<td data-col="' + index + '">' + html + '</td>'
+      : '<span data-col="' + index + '">' + html + '</span>');
+  content.innerHTML = '<div class="md-body" data-find-message-id="target">' + (tag === 'table'
+    ? '<table><tr>' + cells.join('') + '</tr></table>' : '<pre>' + cells.join(' ') + '</pre>') + '</div>';
+  const port = content.querySelector(tag)!;
+  Object.defineProperties(port, { clientWidth: { value: 100 }, scrollWidth: { value: 500 } });
+  port.getBoundingClientRect = () => new DOMRect(60, 64, 200, 110);
+  Object.defineProperty(Range.prototype, 'getClientRects', {
+    configurable: true,
+    value(this: Range) {
+      const second = !!this.startContainer.parentElement!.closest('[data-col="1"]');
+      const x = (second ? 458 : 78) - 2 * port.scrollLeft;
+      return second ? [new DOMRect(x, 80, 16, 24), new DOMRect(x + 16, 80, 8, 24)]
+        : [new DOMRect(x, 80, 24, 24)];
+    },
+  });
+  const scan = createTranscriptScanner('hit');
+  const selected = document.getSelection()!;
+  selected.selectAllChildren(port);
+  const before = selected.toString();
+  const first = scan(content, scroller, 0, true);
+  expect(first.total).toBe(2);
+  expect(first.previews.map((p) => p.match)).toEqual(['hit', 'hit']);
+  expect(first.rects).toEqual([{ index: 0, left: 32, top: 30, width: 12, height: 12 }]);
+  const next = scan(content, scroller, 1, true, 'navigate');
+  expect(port.scrollLeft).toBe(155);
+  expect(next.rects).toEqual([
+    { index: 1, left: 67, top: 30, width: 8, height: 12 },
+    { index: 1, left: 75, top: 30, width: 4, height: 12 },
+  ]);
+  port.scrollLeft = 205;
+  expect(scan(content, scroller, 1, false).rects).toEqual([
+    { index: 1, left: 23, top: 30, width: 2, height: 12 },
+    { index: 1, left: 25, top: 30, width: 4, height: 12 },
+  ]);
+  expect(port.scrollLeft).toBe(205);
+  port.scrollLeft = 0;
+  expect(scan(content, scroller, 1, false).rects).toEqual(first.rects);
+  expect(port.scrollLeft).toBe(0);
+  expect(scan(content, scroller, 0, false).rects).toEqual(first.rects);
+  expect(scan(content, scroller, 1, false).rects).toEqual(next.rects);
+  expect(scroller.scrollLeft).toBe(3);
+  expect(selected.toString()).toBe(before);
+});
+
+it('pans to a specific message once and releases a removed scrollport on the same result index', () => {
+  const scan = createTranscriptScanner('needle');
+  const replace = () => {
+    content.innerHTML = '<div class="md-body" data-find-message-id="wanted">' +
+      '<table><tr><td>needle</td></tr></table></div>';
+    const table = content.querySelector('table')!;
+    Object.defineProperties(table, { clientWidth: { value: 120 }, scrollWidth: { value: 480 } });
+    table.getBoundingClientRect = () => new DOMRect(80, 40, 240, 80);
+    return table;
+  };
+  Object.defineProperty(Range.prototype, 'getClientRects', {
+    configurable: true,
+    value(this: Range) {
+      const table = this.startContainer.parentElement!.closest('table')!;
+      return [new DOMRect(600 - table.scrollLeft * 2, 70, 40, 20)];
+    },
+  });
+  const first = replace();
+  expect(scan(content, scroller, 0, false, 'refresh', 'wanted').targetIndex).toBe(0);
+  expect(first.scrollLeft).toBe(210);
+  first.scrollLeft = 1;
+  expect(scan(content, scroller, 0, false).rects).toEqual([]);
+  const next = replace();
+  expect(scan(content, scroller, 0, false).rects).toHaveLength(1);
+  expect(next.scrollLeft).toBe(210);
+  expect(first.scrollLeft).toBe(1);
+});

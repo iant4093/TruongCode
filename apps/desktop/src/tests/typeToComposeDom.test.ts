@@ -239,6 +239,45 @@ function deferredReader() {
   };
 }
 
+it('stages oversized transcript pastes once without exposing them to drafts or the prompt text', async () => {
+  await mount(true);
+  await focusBody();
+  await key('X');
+  await focusBody();
+  const result = await paste('private clipboard body  \r\n'.repeat(3000));
+  expect(result.handled).toBe(true);
+  expect(result.read).toHaveBeenCalledTimes(1);
+  expect(get('[data-testid="composer-local-context"]').textContent).toContain('Pasted text');
+  expect(input().value).toBe('X');
+  expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBe('X');
+  expect(document.activeElement).toBe(input());
+  expect(JSON.stringify(localStorage)).not.toContain('private clipboard body');
+});
+
+it('appends a large editable selection without invoking slow per-line execCommand insertion', async () => {
+  await mount();
+  const before = Object.getOwnPropertyDescriptor(document, 'execCommand');
+  const slow = vi.fn(() => false);
+  Object.defineProperty(document, 'execCommand', { configurable: true, value: slow });
+  try {
+    await focusBody();
+    const raw = 'line\r\n'.repeat(3000);
+    const normalized = 'line\n'.repeat(3000);
+    expect((await paste(raw)).handled).toBe(true);
+    expect(input().value).toBe(normalized);
+    expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBe(normalized);
+    expect(input().dataset.compact).toBe('true');
+    expect(slow).not.toHaveBeenCalled();
+    expect(await key('z', { ctrlKey: true }, input())).toBe(true);
+    expect(input().value).toBe('');
+    expect(await key('y', { ctrlKey: true }, input())).toBe(true);
+    expect(input().value).toBe(normalized);
+  } finally {
+    if (before) Object.defineProperty(document, 'execCommand', before);
+    else Reflect.deleteProperty(document, 'execCommand');
+  }
+});
+
 it('pastes media exactly once via the existing attachment pipeline and preserves the draft', async () => {
   await mount();
   await key('m');

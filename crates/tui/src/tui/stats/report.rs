@@ -1,10 +1,10 @@
 //! Transform untrusted, aggregate database rows into bounded display data.
 //! Unknown IDs may contain imported user text, even if they look printable.
 use opencode_core::ProviderKind;
-use opencode_storage::stats::{Stats, Usage};
+use opencode_storage::stats::{Stats, ToolCounts, Usage};
 use std::collections::{HashMap, HashSet};
 
-use crate::cli::stats::DAY;
+use crate::cli::stats::{outcome_text, tool_line, DAY};
 use crate::runtime::Runtime;
 
 pub(super) struct Labels {
@@ -154,15 +154,23 @@ impl Labels {
         }
 
         let mut other_calls = 0_u64;
+        let mut other_counts = ToolCounts::default();
         for tool in &stats.tools {
+            let counts = stats
+                .tool_outcomes
+                .by_tool
+                .get(&tool.name)
+                .copied()
+                .unwrap_or_default();
             if self.tools.contains(&tool.name) && tools.len() < LIMIT {
-                tools.push(format!("{} · {}", tool.name, tool.calls));
+                tools.push(tool_line(&tool.name, tool.calls, counts));
             } else {
                 other_calls = other_calls.saturating_add(tool.calls);
+                other_counts.include(counts);
             }
         }
         if other_calls > 0 {
-            tools.push(format!("Other tools · {other_calls}"));
+            tools.push(tool_line("Other tools", other_calls, other_counts));
         }
 
         let totals = stats.usage;
@@ -195,6 +203,12 @@ impl Labels {
                 money(totals.cost_usd)
             ),
         ];
+        if stats.tool_outcomes.totals.calls() > 0 {
+            summary.push(format!(
+                "Tool outcomes · {}",
+                outcome_text(stats.tool_outcomes.totals)
+            ));
+        }
         if totals.titles > 0
             || totals.compactions > 0
             || totals.asides > 0

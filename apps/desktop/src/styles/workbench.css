@@ -1538,6 +1538,44 @@
   font-size: 12px;
 }
 
+/* Give top-level replies room to use both gutters. Leave nested cards and
+   file previews inside their own column, with the table as the scrollport. */
+.workbench-shell .turn-feed > .md-body > table :is(th, td),
+.workbench-shell .turn-feed > .md-body > .md-segment > table :is(th, td) {
+  min-width: 10ch;
+}
+
+@supports (width: 1cqi) {
+  .workbench-shell .turn-feed > .md-body > table,
+  .workbench-shell .turn-feed > .md-body > .md-segment > table {
+    width: max-content;
+    min-width: 100%;
+    /* WebKit includes app zoom in cqi. Bound the bleed in both engines. */
+    max-width: max(100%, min(1120px, 100cqi / max(1, var(--ui-zoom, 1)) - 72px));
+    margin-left: 50%;
+    transform: translateX(-50%);
+  }
+}
+
+.md-body table:focus-visible {
+  outline-offset: -2px;
+}
+
+@media (forced-colors: none) {
+  .md-body table[data-table-fade] {
+    mask-image: linear-gradient(to right, var(--fade-left, black), black 16px,
+      black calc(100% - 16px), var(--fade-right, black));
+  }
+
+  .md-body table:is([data-table-fade="left"], [data-table-fade="both"]) {
+    --fade-left: #0003;
+  }
+
+  .md-body table:is([data-table-fade="right"], [data-table-fade="both"]) {
+    --fade-right: #0003;
+  }
+}
+
 .md-body th,
 .md-body td {
   padding: 6px 9px;
@@ -2499,6 +2537,41 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   overflow-y: auto;
 }
 
+/* Keep long editable drafts small without replacing their text, caret or
+   accessible value. The same native field scrolls in both sizes. */
+.composer-input[data-compact] {
+  max-height: 58px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.composer-text-tools {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 4px;
+  flex: none;
+}
+
+.composer-card .composer-text-tools > small {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: 1.3;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.composer-text-tools .button {
+  flex: none;
+  padding: 3px 5px;
+  min-height: 24px;
+  gap: 4px;
+  font-size: 11px;
+}
+
 .composer-input:focus,
 .composer-input:focus-visible {
   outline: none;
@@ -2803,6 +2876,8 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 
 .followup-queue-row {
   display: flex;
+  flex: none;
+  min-width: 0;
   align-items: center;
   gap: 7px;
   min-height: 28px;
@@ -2835,6 +2910,34 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   color: var(--text-primary);
   font-size: 12px;
   line-height: 1.35;
+}
+
+/* Give the question and the quote source separate lines. Long file paths
+   and comments should never displace the action buttons or remaining count. */
+.followup-queue-text.has-context {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.followup-queue-question,
+.followup-queue-context > span:first-child,
+.followup-queue-text.has-context .followup-queue-override {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.followup-queue-context {
+  display: flex;
+  gap: 5px;
+  align-items: baseline;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.followup-queue-context > span + span {
+  flex: none;
+  white-space: nowrap;
 }
 
 /* T91: queued custom-command overrides stay visible before the item drains. */
@@ -9160,6 +9263,71 @@ html[data-resolved-scheme='light'] .move-target-glyph {
   line-height: 1.5;
 }
 
+.gateway-discovery,
+.gateway-selection {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.gateway-bar,
+.gateway-page {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.gateway-page {
+  justify-content: flex-end;
+  margin-left: auto;
+}
+
+.gateway-page .button[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.gateway-models {
+  display: block;
+}
+
+.gateway-model {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.gateway-model + .gateway-model {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.gateway-model:hover,
+.gateway-model:focus-within {
+  background: var(--surface-hover, var(--border-subtle));
+}
+
+.gateway-model > input {
+  margin: 2px 0;
+}
+
+.gateway-model > span {
+  min-width: 0;
+}
+
+.gateway-model small {
+  display: block;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
 .onboarding-custom-context {
   max-width: 200px;
 }
@@ -9731,7 +9899,8 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   overflow: auto;
   overscroll-behavior: contain;
   user-select: text;
-  padding: 16px;
+  --report-padding: 16px;
+  padding: var(--report-padding);
   overflow-wrap: anywhere;
 }
 .workspace-stats-body:focus-visible, .workspace-stats-bars:focus-visible {
@@ -9802,10 +9971,30 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
 .workspace-stats-body :is(td, th) { text-align: right; padding-left: 4px; font-weight: 400; }
 .workspace-stats-body tr th:first-child { width: 35%; text-align: left; padding-left: 0; }
 .workspace-stats .workspace-stats-body p { margin: 14px 0 0; line-height: 1.5; }
+.workspace-tool-outcomes thead th {
+  position: sticky;
+  top: calc(-1 * var(--report-padding));
+  background: var(--surface-card);
+  box-shadow: inset 0 -1px var(--border-strong);
+}
+.workspace-tool-outcomes tfoot :is(td, th) { font-weight: 550; }
+@media (max-width: 520px) {
+  .workspace-stats-body .workspace-tool-outcomes thead { font-size: 11px; }
+  .workspace-stats-body .workspace-tool-outcomes tr th:first-child { width: 25%; }
+  .workspace-tool-outcomes thead th:nth-child(2) { width: 14%; }
+  .workspace-tool-outcomes thead th:nth-child(4) { width: 15%; }
+}
+@media (max-width: 370px) {
+  .workspace-stats-range button { padding-inline: 5px; }
+  .workspace-stats-body .workspace-tool-outcomes tr th:first-child { width: 22%; }
+  .workspace-stats-body .workspace-tool-outcomes :is(td, th) { padding-left: 2px; }
+  .workspace-tool-outcomes thead th:nth-child(2) { width: 15%; }
+  .workspace-tool-outcomes thead th:nth-child(4) { width: 14%; }
+}
 @media (max-width: 520px), (max-height: 430px) {
   .workspace-stats > header { padding: 6px 10px; }
   .workspace-stats-range { gap: 6px; padding: 0 10px 8px; }
-  .workspace-stats-body { padding: 10px; }
+  .workspace-stats-body { --report-padding: 10px; }
   .workspace-stats-totals { column-gap: 8px; }
   .workspace-stats-totals > div { padding: 8px; }
   .workspace-stats-totals dd { font-size: 17px; }
@@ -20697,7 +20886,7 @@ html[data-resolved-scheme='light'] .settings-worktree-startup-output > pre {
     gap: 4px;
   }
 
-  .composer-card .composer-attachment-size,
+  .composer-card .composer-attachment:not([data-pasted]) .composer-attachment-size,
   .composer-card .composer-attachment-note {
     display: none;
   }

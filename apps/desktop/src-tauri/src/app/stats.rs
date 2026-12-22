@@ -6,7 +6,7 @@ use super::{
 };
 use opencode_core::{now_millis, ProviderKind};
 use opencode_storage::repository::SqliteRepository;
-use opencode_storage::stats::{Stats, StatsScan, ToolUsage, Usage};
+use opencode_storage::stats::{Stats, StatsScan, ToolCounts, ToolOutcomes, ToolUsage, Usage};
 use opencode_tui::{
     cli::stats::{window, DAY},
     runtime::database_path,
@@ -214,7 +214,7 @@ impl AppRuntime {
             if !matches() {
                 return None;
             }
-            Some(labels.summarize(stats, id, revision, period, from, to))
+            labels.summarize(stats, id, revision, period, from, to)
         })
         .await;
         let mut state = self.inner.lock().await;
@@ -247,11 +247,65 @@ pub(crate) struct Report {
     user_messages: u64,
     assistant_messages: u64,
     tool_calls: u64,
+    tool_outcomes: ToolCounts,
     usage: Usage,
     tokens: u64,
     unknown_cache: bool,
     models: Vec<Model>,
-    tools: Vec<ToolUsage>,
+    tools: Vec<ReportTool>,
+}
+
+#[derive(Serialize)]
+struct ReportTool {
+    name: String,
+    calls: u64,
+    outcomes: ToolCounts,
+}
+
+// Never send the storage map over IPC. Private and overflow names must stay
+// in the same anonymous bucket for calls and for each outcome.
+fn tool_rows(
+    known: &HashSet<String>,
+    rows: Vec<ToolUsage>,
+    mut outcomes: ToolOutcomes,
+    calls: u64,
+) -> Option<Vec<ReportTool>> {
+    let mut tools = Vec::new();
+    let mut other = ToolCounts::default();
+    let mut totals = ToolCounts::default();
+    let mut accounted = 0_u64;
+    for row in rows {
+        let counts = outcomes.by_tool.remove(&row.name)?;
+        let n = counts
+            .succeeded
+            .checked_add(counts.failed)?
+            .checked_add(counts.unfinished)?;
+        if n == 0 || n != row.calls {
+            return None;
+        }
+        accounted = accounted.checked_add(n)?;
+        totals.include(counts);
+        if known.contains(&row.name) && tools.len() < ROW_LIMIT && safe_label(&row.name) {
+            tools.push(ReportTool {
+                name: row.name,
+                calls: n,
+                outcomes: counts,
+            });
+        } else {
+            other.include(counts);
+        }
+    }
+    if !outcomes.by_tool.is_empty() || totals != outcomes.totals || accounted != calls {
+        return None;
+    }
+    if other.calls() > 0 {
+        tools.push(ReportTool {
+            name: "Other tools".into(),
+            calls: other.calls(),
+            outcomes: other,
+        });
+    }
+    Some(tools)
 }
 
 #[derive(Serialize)]
@@ -328,7 +382,7 @@ impl Labels {
         period: Period,
         from: i64,
         to: i64,
-    ) -> Report {
+    ) -> Option<Report> {
         let mut models = Vec::new();
         let mut other = Model {
             name: "Other models".into(),
@@ -375,22 +429,13 @@ impl Labels {
         {
             models.push(other);
         }
-        let mut tools = Vec::new();
-        let mut calls = 0_u64;
-        for tool in stats.tools {
-            if self.tools.contains(&tool.name) && tools.len() < ROW_LIMIT && safe_label(&tool.name)
-            {
-                tools.push(tool);
-            } else {
-                calls = calls.saturating_add(tool.calls);
-            }
-        }
-        if calls > 0 {
-            tools.push(ToolUsage {
-                name: "Other tools".into(),
-                calls,
-            });
-        }
+        let tool_outcomes = stats.tool_outcomes.totals;
+        let tools = tool_rows(
+            &self.tools,
+            stats.tools,
+            stats.tool_outcomes,
+            stats.tool_calls,
+        )?;
 
         let mut longest_streak = 0;
         let mut streak = 0;
@@ -412,7 +457,7 @@ impl Labels {
             from / DAY
         };
         let first_day = start.max(last_day - HISTORY_DAYS + 1);
-        Report {
+        Some(Report {
             id,
             revision,
             period,
@@ -435,8 +480,9 @@ impl Labels {
             user_messages: stats.user_messages,
             assistant_messages: stats.assistant_messages,
             tool_calls: stats.tool_calls,
+            tool_outcomes,
             usage: stats.usage,
-        }
+        })
     }
 }
 
@@ -444,6 +490,21 @@ impl Labels {
 mod tests {
     use super::*;
     use opencode_storage::stats::ModelUsage;
+
+    fn record_tool(stats: &mut Stats, name: &str, succeeded: u64, failed: u64, unfinished: u64) {
+        let counts = ToolCounts {
+            succeeded,
+            failed,
+            unfinished,
+        };
+        stats.tool_outcomes.by_tool.insert(name.to_owned(), counts);
+        stats.tool_outcomes.totals.include(counts);
+        stats.tools.push(ToolUsage {
+            name: name.to_owned(),
+            calls: counts.calls(),
+        });
+        stats.tool_calls += counts.calls();
+    }
 
     #[test]
     fn workspace_stats_bounds_labels_streaks_and_cache_accounting() {
@@ -467,13 +528,11 @@ mod tests {
                     ..Usage::default()
                 },
             });
-            source.tools.push(ToolUsage {
-                name: format!("tool-{n}"),
-                calls: 2,
-            });
+            record_tool(&mut source, &format!("tool-{n}"), 1, 1, 0);
         }
-        let report =
-            Labels { models, tools }.summarize(source, Uuid::new_v4(), 1, Period::All, 0, 6 * DAY);
+        let report = Labels { models, tools }
+            .summarize(source, Uuid::new_v4(), 1, Period::All, 0, 6 * DAY)
+            .unwrap();
         assert_eq!(report.longest_streak, 3);
         assert_eq!(report.models.len(), ROW_LIMIT + 1);
         assert_eq!(report.tools.len(), ROW_LIMIT + 1);
@@ -486,6 +545,11 @@ mod tests {
             report.tools.last().unwrap().calls,
             2 * (30 - ROW_LIMIT as u64)
         );
+        assert_eq!(report.tool_outcomes.succeeded, 30);
+        let other = report.tools.last().unwrap();
+        assert_eq!(other.name, "Other tools");
+        assert_eq!(other.outcomes.succeeded, 30 - ROW_LIMIT as u64);
+        assert_eq!(other.outcomes.failed, 30 - ROW_LIMIT as u64);
         for name in [
             "../config",
             "C:/directory",
@@ -495,6 +559,105 @@ mod tests {
         ] {
             assert!(!safe_label(name));
         }
+    }
+
+    #[test]
+    fn workspace_stats_outcomes_hide_private_names_and_only_emit_reviewed_totals() {
+        let mut source = Stats::default();
+        record_tool(&mut source, "read", 5, 1, 3);
+        record_tool(&mut source, "unregistered", 2, 4, 1);
+        record_tool(&mut source, "MCP_private_name", 3, 1, 0);
+        record_tool(&mut source, "[other]", 0, 0, 2);
+        record_tool(&mut source, "folder/private", 1, 1, 0);
+        let labels = Labels {
+            models: HashMap::new(),
+            tools: ["read", "MCP_private_name", "folder/private"]
+                .map(String::from)
+                .into(),
+        };
+        let report = labels
+            .summarize(source, Uuid::new_v4(), 2, Period::All, 0, DAY)
+            .unwrap();
+        let wire = serde_json::to_value(report).unwrap();
+        assert_eq!(wire["tool_calls"], 24);
+        assert_eq!(
+            wire["tool_outcomes"],
+            serde_json::json!({
+                "succeeded": 11, "failed": 7, "unfinished": 6,
+            })
+        );
+        assert_eq!(
+            wire["tools"],
+            serde_json::json!([
+                { "name":"read", "calls":9, "outcomes":{"succeeded":5,"failed":1,"unfinished":3} },
+                { "name":"Other tools", "calls":15, "outcomes":{"succeeded":6,"failed":6,"unfinished":3} },
+            ])
+        );
+        let text = wire.to_string();
+        for hidden in [
+            "unregistered",
+            "MCP_private_name",
+            "folder/private",
+            "[other]",
+            "by_tool",
+        ] {
+            assert!(!text.contains(hidden));
+        }
+    }
+
+    #[test]
+    fn workspace_stats_outcomes_require_exact_unique_rows_totals_and_checked_arithmetic() {
+        let rows = || {
+            let mut stats = Stats::default();
+            record_tool(&mut stats, "read", 1, 2, 3);
+            record_tool(&mut stats, "edit", 1, 2, 3);
+            stats
+        };
+        let reject = |stats: Stats| {
+            assert!(tool_rows(
+                &HashSet::new(),
+                stats.tools,
+                stats.tool_outcomes,
+                stats.tool_calls
+            )
+            .is_none());
+        };
+        let mut wrong = rows();
+        wrong.tool_calls -= 1;
+        reject(wrong);
+        let mut mismatch = rows();
+        mismatch.tool_outcomes.totals.failed -= 1;
+        mismatch.tool_outcomes.totals.succeeded += 1;
+        reject(mismatch);
+        let mut duplicate = rows();
+        duplicate.tools[1].name = "read".to_owned();
+        reject(duplicate);
+        let mut missing = rows();
+        missing.tool_outcomes.by_tool.remove("edit");
+        reject(missing);
+        let mut extra = rows();
+        extra
+            .tool_outcomes
+            .by_tool
+            .insert("private".to_owned(), ToolCounts::default());
+        reject(extra);
+        let mut swapped = rows();
+        swapped.tools[0].calls += 1;
+        swapped.tools[1].calls -= 1;
+        reject(swapped);
+        let mut overflow = rows();
+        overflow
+            .tool_outcomes
+            .by_tool
+            .get_mut("read")
+            .unwrap()
+            .failed = u64::MAX;
+        reject(overflow);
+        assert!(
+            tool_rows(&HashSet::new(), Vec::new(), ToolOutcomes::default(), 0)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -174,6 +174,8 @@ export interface PendingDocument {
 
 export interface PendingContext extends ReadLocalContext {
   id: string;
+  /** Live tray only. No filename or IPC value can imply clipboard origin. */
+  pasted?: true;
   mentions?: readonly AttachmentMark[];
 }
 

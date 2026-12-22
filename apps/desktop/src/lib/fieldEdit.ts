@@ -221,6 +221,25 @@ export { readClipboardText } from './clipboard';
 
 export type PasteOutcome = 'ok' | 'empty' | 'failed';
 
+// Native paste events carry the original DataTransfer. Context-menu Paste
+// reads only text, and must never imply trusted clipboard metadata.
+type PasteTarget = {
+  owner: object;
+  handle: (text: string, range: TextRange, transfer: DataTransfer | null) => boolean;
+};
+const pasteTargets = new WeakMap<EditableField, PasteTarget>();
+
+export function bindFieldPaste(field: EditableField, target: PasteTarget) {
+  pasteTargets.set(field, target);
+  return () => { if (pasteTargets.get(field) === target) pasteTargets.delete(field); };
+}
+
+export function handleFieldPaste(
+  field: EditableField, text: string, range: TextRange, transfer: DataTransfer | null,
+) {
+  return pasteTargets.get(field)?.handle(text, range, transfer) ?? false;
+}
+
 /**
  * Paste `cachedText` (when already read) or the live clipboard at `[start,end)`.
  * When the async Clipboard API is unavailable, tries the native `paste`
@@ -232,12 +251,19 @@ export async function pasteIntoField(
   range: TextRange,
   cachedText: string | null = null,
 ): Promise<PasteOutcome> {
+  const owner = pasteTargets.get(el)?.owner;
+  const value = el.value;
   let text = cachedText;
   if (text === null) {
     text = await readClipboardText();
   }
+  // The menu and clipboard read can outlive a composer or tab. Never
+  // fall back to a plain insertion into a replacement field or draft.
+  if (owner !== pasteTargets.get(el)?.owner || (owner && (!el.isConnected || el.value !== value ||
+      el.readOnly || el.disabled || el.closest('[inert]') || el.dataset.composing))) return 'failed';
   if (text !== null) {
     if (text.length === 0) return 'empty';
+    if (handleFieldPaste(el, text, range, null)) return 'ok';
     insertFieldText(el, range, text);
     return 'ok';
   }

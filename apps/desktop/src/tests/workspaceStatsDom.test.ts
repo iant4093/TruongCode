@@ -115,6 +115,56 @@ async function show() {
   await settled();
 }
 
+it('shows period and per-tool outcome counts, clears them on range changes and keeps legacy totals', async () => {
+  read.mockImplementationOnce((args: ReadArgs) => ({
+    ...report(args),
+    tool_outcomes: { succeeded: 2, failed: 1, unfinished: 1, by_tool: { mcp_private: 2 } },
+    tools: [
+      { name: 'read', calls: 3, outcomes: { succeeded: 2, failed: 1, unfinished: 0 } },
+      { name: 'Other tools', calls: 1, outcomes: { succeeded: 0, failed: 0, unfinished: 1 } },
+    ],
+  }));
+  await mount();
+  await show();
+  const table = get('.workspace-tool-outcomes');
+  expect(table.querySelector('caption')?.textContent).toBe('Tool outcomes');
+  expect([...table.querySelectorAll('tr')].map((row) => [...row.children].map((cell) => cell.textContent))).toEqual([
+    ['Tool', 'Calls', 'Succeeded', 'Failed', 'Unfinished'],
+    ['read', '3', '2', '1', '0'],
+    ['Other tools', '1', '0', '0', '1'],
+    ['All tools', '4', '2', '1', '1'],
+  ]);
+  expect(table.querySelectorAll('th[scope=col]')).toHaveLength(5);
+  expect(table.querySelectorAll('th[scope=row]')).toHaveLength(3);
+  expect(stats().innerHTML).not.toContain('mcp_private');
+  expect(stats().textContent).toContain('no clear result');
+  await select('today');
+  expect(get('.workspace-tool-outcomes')).toBeNull();
+  expect(stats().textContent).toContain('read4');
+  expect(stats().textContent).not.toContain('Unfinished');
+  expect(closeCalls()).toHaveLength(0);
+});
+
+it('discards inconsistent outcomes and distinguishes no clear result from failure on retry', async () => {
+  const unfinished = { succeeded: 0, failed: 0, unfinished: 4 };
+  read.mockImplementationOnce((args: ReadArgs) => ({
+    ...report(args), tool_outcomes: unfinished,
+    tools: [{ name: 'read', calls: 4, outcomes: { ...unfinished, failed: 1, unfinished: 3, body: 'private' } }],
+  }));
+  await mount();
+  await show();
+  expect(get('.workspace-stats [role=alert]').textContent).toContain('Could not verify');
+  expect(stats().innerHTML).not.toMatch(/private|Tool outcomes/);
+  expect(closeCalls()).toEqual([['close_workspace_stats', { id }]]);
+  read.mockImplementationOnce((args: ReadArgs) => ({
+    ...report(args), tool_outcomes: unfinished,
+    tools: [{ name: 'read', calls: 4, outcomes: unfinished }],
+  }));
+  await click(refresh());
+  expect(get('.workspace-tool-outcomes tfoot').textContent).toBe('All tools4004');
+  expect(stats().textContent).not.toContain('%');
+});
+
 it('counts goal checks separately from side questions and steps in model requests', async () => {
   read.mockImplementationOnce((args: ReadArgs) => {
     const current = report(args);

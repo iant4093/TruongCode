@@ -11,6 +11,7 @@
 // and opens the workspace in one call, without a restart.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import { GatewayModels } from './GatewayModels';
 import { mediaLabel } from '../lib/inputMedia';
 import {
   ArrowLeft,
@@ -155,7 +156,7 @@ function Footer({
       <div className="onboarding-footer">
         <span className="onboarding-assurance muted">
           <ShieldCheck size={13} aria-hidden="true" />
-          Keys stay on this device.
+          Keys are stored locally.
         </span>
         {onCancel ? (
           <button type="button" className="button button-quiet onboarding-settings-link" onClick={onCancel}>
@@ -329,6 +330,7 @@ export function SetupView({
   const [customErrors, setCustomErrors] = useState<CustomProviderErrors>({});
   const [customInput, setCustomInput] = useState<CustomProviderInput | null>(null);
   const [customActive, setCustomActive] = useState(false);
+  const [customKeyCleared, setCustomKeyCleared] = useState(false);
 
   const [keyError, setKeyError] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
@@ -369,6 +371,7 @@ export function SetupView({
         setShowAllProviders(false);
         setModelQuery('');
         setCustomDraft(EMPTY_CUSTOM_PROVIDER_DRAFT);
+        setCustomKeyCleared(false);
         setCustomErrors({});
         setCustomInput(null);
         setCustomActive(false);
@@ -383,7 +386,7 @@ export function SetupView({
     return () => {
       cancelled = true;
     };
-  }, [attempt, fromProject]);
+  }, [attempt, fromProject, reconfigure]);
 
   const provider = info === null ? null : providerById(info, providerId);
   const preferredProviderId = info === null ? null : initialProviderId(info);
@@ -440,6 +443,7 @@ export function SetupView({
 
   function openCustomForm() {
     if (busy) return;
+    setShowKey(false);
     setCustomActive(false);
     setCustomErrors({});
     setSubmitError(null);
@@ -449,6 +453,11 @@ export function SetupView({
 
   function backToProviders() {
     if (busy) return;
+    setCustomInput(null);
+    if (customDraft.apiKey) {
+      setCustomKeyCleared(true);
+      setCustomDraft((draft) => ({ ...draft, apiKey: '' }));
+    }
     setStep('provider');
     setCustomActive(false);
     setApiKey('');
@@ -537,7 +546,17 @@ export function SetupView({
   }
 
   function patchCustom(field: keyof CustomProviderDraft, value: string) {
-    setCustomDraft((draft) => ({ ...draft, [field]: value }));
+    // Do not silently forward a previously typed key to an edited endpoint.
+    const clearKey = field === 'baseUrl' && customDraft.apiKey !== '' &&
+      customDraft.baseUrl.trim() !== value.trim();
+    if (clearKey) {
+      setShowKey(false);
+      setCustomKeyCleared(true);
+    } else if (field === 'apiKey') {
+      setCustomKeyCleared(false);
+    }
+    setCustomInput(null);
+    setCustomDraft((draft) => ({ ...draft, ...(clearKey ? { apiKey: '' } : {}), [field]: value }));
     const errorField: keyof CustomProviderErrors | null =
       field === 'id'
         ? 'id'
@@ -586,7 +605,10 @@ export function SetupView({
       const snapshot = await completeSetup(request);
       onReady(snapshot);
     } catch (reason) {
-      setSubmitError(describeError(reason));
+      const message = describeError(reason);
+      setSubmitError(request.apiKey && message.includes(request.apiKey)
+        ? 'Setup failed. Check the provider details and try again.'
+        : message);
       setBusy(false);
       if (!customActive) void refreshInfo();
     }
@@ -904,7 +926,7 @@ export function SetupView({
                 {normalizedId && normalizedId !== customDraft.id.trim() && (
                   <> Saved as <code>{normalizedId}</code>.</>
                 )}{' '}
-                Reusing an ID replaces it.
+                Reusing an ID replaces it. Use a new ID when switching a saved key to another gateway.
                 {existingCustom && (
                   <> <strong>This updates your existing custom provider `{normalizedId}`.</strong></>
                 )}
@@ -980,7 +1002,8 @@ export function SetupView({
                 </button>
               </div>
               <p id="onboarding-custom-key-hint" className="muted onboarding-hint">
-                Optional for local servers. Blank uses a local placeholder key.
+                {customKeyCleared && <strong role="status">Key cleared. Re-enter it if needed. </strong>}
+                Leave blank for local servers. Setup uses a placeholder when no key is required.
               </p>
             </section>
 
@@ -1012,6 +1035,15 @@ export function SetupView({
                   {customErrors.modelIds}
                 </p>
               )}
+              <GatewayModels
+                key={JSON.stringify([fromProject, reconfigure])}
+                draft={customDraft}
+                disabled={busy}
+                onAdd={(text) => {
+                  patchCustom('modelIdsText', text);
+                  customModelsRef.current?.focus();
+                }}
+              />
             </section>
 
             <section className="onboarding-section">
@@ -1211,7 +1243,7 @@ export function SetupView({
                       {changing
                         ? 'Paste a new key to replace the saved one.'
                         : keyRequired
-                          ? 'Saved locally; never leaves this device.'
+                          ? 'Stored locally and sent to the provider for authentication.'
                           : selected.id === 'opencode'
                             ? 'Optional. Blank uses the free public gateway; a saved key stays local.'
                             : 'Optional. Blank uses a local placeholder key.'}

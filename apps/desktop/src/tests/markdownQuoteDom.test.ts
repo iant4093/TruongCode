@@ -233,3 +233,60 @@ it('blocks truncated files and an in-flight manual refresh, including a prior me
   expect(quote().disabled).toBe(true);
   expect(onAdd).not.toHaveBeenCalled();
 });
+
+it('retains the exact backwards preview selection through WebKit menu focus and rechecks it after dismissal', async () => {
+  render();
+  const selection = document.getSelection()!;
+  const from = paragraph().querySelector('strong')!.firstChild!;
+  const to = paragraph().querySelector('a')!.firstChild!;
+  selection.setBaseAndExtent(to, 5, from, 1);
+  menu();
+  const request = getContextMenuRequest()!;
+  const action = menuItem()!;
+  expect(request.anchor).toBe(preview());
+  for (let i = 0; i < 2; i++) {
+    const item = document.createElement('button');
+    container.append(item);
+    item.addEventListener('focus', () => selection.removeAllRanges());
+    act(() => request.focusItem!(item, { preventScroll: true }));
+    expect(document.activeElement).toBe(item);
+    expect(selection.anchorNode).toBe(to);
+    expect(selection.anchorOffset).toBe(5);
+    expect(selection.focusNode).toBe(from);
+    expect(selection.focusOffset).toBe(1);
+  }
+  hideContextMenu();
+  await act(async () => action.onSelect());
+  expect(onAdd).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: 'old words and visib' }));
+});
+
+it.each(['before', 'outside', 'new range', 'changed text', 'replaced', 'hidden', 'closed', 'new menu', 'after'])(
+  'never revives a preview selection after a change during menu focus (%s)', async (reason) => {
+    render();
+    select(paragraph());
+    menu();
+    const request = getContextMenuRequest()!;
+    const action = menuItem()!;
+    const item = document.createElement('button');
+    item.textContent = 'Outside the preview';
+    container.append(item);
+    const selection = document.getSelection()!;
+    if (reason === 'before') selection.removeAllRanges();
+    if (reason === 'outside') selection.selectAllChildren(item);
+    item.addEventListener('focus', () => {
+      selection.removeAllRanges();
+      if (reason === 'new range') selection.selectAllChildren(preview().querySelector('h2')!);
+      if (reason === 'changed text') paragraph().firstChild!.nodeValue = 'Revised';
+      if (reason === 'replaced') paragraph().replaceWith(paragraph().cloneNode(true));
+      if (reason === 'hidden') preview().hidden = true;
+      if (reason === 'closed') hideContextMenu();
+      if (reason === 'new menu') openGenericContextMenu({ x: 5, y: 7 }, document.body);
+    });
+    act(() => request.focusItem!(item));
+    if (reason === 'after') selection.removeAllRanges();
+    expect(selection.toString()).toBe(reason === 'new range' ? 'Next' : '');
+    hideContextMenu();
+    await act(async () => action.onSelect());
+    expect(onAdd).not.toHaveBeenCalled();
+  },
+);

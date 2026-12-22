@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { QueuedFollowUps, type QueuedFollowUpsProps } from '../components/QueuedFollowUps';
+import { enqueuePrompt } from '../lib/followups';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -125,6 +126,26 @@ it('keeps a rejected edit open, cancels from its buttons, and drops an auto-drai
   expect(button('send-next').disabled).toBe(true);
   expect(props.onEdit).toHaveBeenCalledTimes(1);
   expect(props.onSendNext).not.toHaveBeenCalled();
+});
+
+it('keeps a file comment and count beside the question, with all original context still editable', () => {
+  const comment = { role: 'file-comment' as const, detail: 'src/main.ts:2-9', id: 'f', turnId: '',
+    messageId: null, text: 'local code '.repeat(800) + '\nComment: Please fix this.' };
+  const second = { ...comment, id: 'b', role: 'browser' as const, text: 'Browser note', detail: 'site' };
+  const result = enqueuePrompt({}, 'session', 'Where should I begin?', { quotes: [comment, second] });
+  if (!result.ok) throw new Error('Expected a queued prompt.');
+  render({ items: [result.item] });
+  click('toggle');
+  const row = host.querySelector<HTMLElement>('.followup-queue-text')!;
+  expect(row.dataset.queueText).toBe('Where should I begin?');
+  expect(row.textContent).toContain('File comment · src/main.ts:2-9');
+  expect(row.textContent).toContain('+1 more');
+  expect(row.textContent).not.toContain('local code');
+  expect(row.title).toBe(result.item.text);
+  click('edit');
+  expect(editor().value).toBe(result.item.text);
+  expect(editor().value).toBe('Quoted context:\n> [File comment · src/main.ts:2-9] ' +
+    comment.text.replace('\n', '\n> ') + '\n\n> [Browser · site] Browser note\n\nWhere should I begin?');
 });
 
 it('does not project hidden prompt bodies or rescan other rows on parent and editor changes', () => {

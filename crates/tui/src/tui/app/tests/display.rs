@@ -319,6 +319,40 @@ async fn folded_paste_sends_exact_text_directly_and_from_the_followup_queue() {
 }
 
 #[tokio::test]
+async fn repeating_a_folded_paste_sends_one_exact_copy_directly_and_from_the_queue() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.rename_session(host.session_id, "Named".into());
+    let direct = "  direct λ\n    code\n    end  ";
+    let queued = "  queued 🦀\n    code\n    end  ";
+    for (index, block) in [direct, queued].into_iter().enumerate() {
+        host.handle_terminal_event(Event::Paste(block.into())).await;
+        assert!(rendered_screen(&host.state).contains("[Pasted 3 lines]"));
+        host.handle_terminal_event(Event::Paste(block.into())).await;
+        let screen = rendered_screen(&host.state);
+        assert!(!screen.contains("[Pasted 3 lines]") && screen.contains("Ctrl+X V fold paste"));
+        assert_eq!(host.state.composer.text(), block);
+        assert_eq!(host.state.composer.cursor(), block.chars().count());
+        if index == 0 {
+            assert!(provider.turn_requests().is_empty());
+            press(&mut host, KeyCode::Enter).await;
+        } else {
+            host_key(&mut host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;
+        }
+    }
+    for _ in 0..2 {
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    }
+    let requests = provider.turn_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(last_user_text(&request_json(&requests[0])), direct);
+    assert_eq!(last_user_text(&request_json(&requests[1])), queued);
+    assert_eq!(host.state.composer.history(), [direct, queued]);
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn docs_is_offline_until_a_deliberate_key_and_honors_custom_commands() {
     use crossterm::event::KeyEventKind;
     let provider = MockAnthropic::start().await;

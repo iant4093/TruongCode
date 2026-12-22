@@ -165,6 +165,28 @@ pub fn catalog_for(paths: &ConfigPaths) -> Result<ModelCatalog, ConfigError> {
             None => bundled,
         }
     };
+    // A stale or malformed mapping must never silently send the local
+    // selection to a different route. Validate after merging both layers.
+    for provider in &catalog.providers {
+        for (local, remote) in &provider.model_aliases {
+            if provider.kind != opencode_core::ProviderKind::OpenAiCompat
+                || remote.is_empty()
+                || remote.len() > 200
+                || remote
+                    .chars()
+                    .any(|ch| ch.is_control() || ch.is_whitespace() || ch == ',')
+                || local.split_once('/') != Some((provider.id.as_str(), remote.as_str()))
+                || catalog
+                    .model(local)
+                    .is_none_or(|m| m.provider != provider.id)
+            {
+                return Err(ConfigError::Parse {
+                    path: paths.model_catalog.clone().unwrap_or_else(|| paths.user_model_catalog()),
+                    message: "Invalid gateway model mapping. Use a provider-qualified local ID and a matching model on that provider.".to_owned(),
+                });
+            }
+        }
+    }
     // Honor explicit support from a user catalog only on a Responses
     // transport. A provider override may have changed the wire protocol.
     let providers = providers_by_id(&catalog.providers);
@@ -308,6 +330,7 @@ mod media_tests {
                 kind: ProviderKind::OpenAiCompat,
                 base_url: endpoint.into(),
                 api_key_env: "TEST_ONLY".into(),
+                model_aliases: Default::default(),
             };
             let mut model: ModelSpec = serde_json::from_value(serde_json::json!({
                 "id":"custom","provider":"alias","context_window":1024,"max_output":128

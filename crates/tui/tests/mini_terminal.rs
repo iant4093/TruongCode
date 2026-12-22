@@ -1807,6 +1807,164 @@ fn file_line_edit_uses_the_last_selected_path_and_current_lines_in_both_layouts(
 }
 
 #[test]
+fn worker_details_keep_exact_ancestry_and_history_private_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let chat = db.list_sessions().unwrap().remove(0);
+        let worker = db
+            .create_session(
+                &NewSession::new(chat.workspace_path, "fixture")
+                    .with_parent_id(chat.id)
+                    .with_title("HIDDEN_WORKER_TITLE"),
+            )
+            .unwrap();
+        db.append_message(&Message::new(
+            worker.id,
+            Role::Assistant,
+            vec![opencode_core::MessagePart::text("HIDDEN_WORKER_REPLY")],
+            1000,
+        ))
+        .unwrap();
+        term.send(b"/workers\r");
+        term.wait("Selected");
+        term.wait("\x1b[?25l");
+        term.send(b"\t");
+        term.wait("Direct");
+        term.wait("\x1b[?25l");
+        term.resize(14, 64);
+        term.wait("Worker details");
+        term.wait(&worker.id.to_string());
+        term.wait(&chat.id.to_string());
+        term.wait("Tab/Esc");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        // On row 6, “Recorded” already supplies the e and the final ed
+        // of “Selected”. Verify the delta and the repainted full row.
+        term.wait("S\x1b[6;6Hlect\x1b[6;14H");
+        // Even a random UUID nibble may match a previous cost cell.
+        let mut delta = String::new();
+        let mut column = 14;
+        for (index, glyph) in worker.id.to_string().bytes().enumerate() {
+            if b"Cost unavailable".get(index) == Some(&glyph) {
+                continue;
+            }
+            if column != 14 + index {
+                use std::fmt::Write as _;
+                write!(delta, "\x1b[6;{}H", 14 + index).unwrap();
+            }
+            delta.push(char::from(glyph));
+            column = 15 + index;
+        }
+        term.wait(&delta);
+        term.wait("Open read-only when idle");
+        term.wait("\x1b[?25l");
+        term.resize(22, 86);
+        term.wait(&format!("Selected  {}", worker.id));
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        if mini {
+            term.wait(LEAVE);
+            term.wait("\x1b[?25l");
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        let before_shutdown = term.bytes.len();
+        term.shutdown();
+        assert!(String::from_utf8_lossy(&term.bytes[before_shutdown..]).contains("\x1b[?25h"));
+        let rendered = String::from_utf8_lossy(&term.bytes);
+        assert!(!rendered.contains("HIDDEN_WORKER"));
+        let public = Pty::primary(&term.bytes);
+        assert!(public.contains("\x1b[?25h"));
+        for private in [
+            "/workers",
+            "Worker details",
+            "Selected",
+            &worker.id.to_string(),
+            &chat.id.to_string(),
+        ] {
+            assert!(!public.contains(private), "released {private}");
+        }
+        assert_eq!(db.list_sessions().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn repeating_folded_paste_once_reveals_one_private_block_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paste = "\x1b[200~FIRST_PRIVATE_ROW\nINSIDE_PRIVATE_ROW\n東京_END\x1b[201~".as_bytes();
+        term.send(paste);
+        term.wait_for_draft_frame("Pasted 3 lines");
+        assert!(!String::from_utf8_lossy(&term.bytes[..term.mark]).contains("INSIDE_PRIVATE_ROW"));
+        term.send(paste);
+        term.wait_for_draft_frame("INSIDE_PRIVATE_ROW");
+        // A fresh frame must have exactly one copy, including the Unicode tail.
+        let start = term.mark;
+        term.resize(31, 104);
+        term.wait("FIRST_PRIVATE_ROW");
+        term.wait("INSIDE_PRIVATE_ROW");
+        // Ratatui explicitly positions the cursor after each wide glyph.
+        let tail = if mini {
+            "東\x1b[30;5H京\x1b[30;7H_END"
+        } else {
+            "東\x1b[29;4H京\x1b[29;6H_END"
+        };
+        term.wait_for_draft_frame(tail);
+        let frame =
+            String::from_utf8_lossy(&term.bytes[start..term.mark]).replace(tail, "東京_END");
+        for row in ["FIRST_PRIVATE_ROW", "INSIDE_PRIVATE_ROW", "東京_END"] {
+            assert_eq!(frame.matches(row).count(), 1, "{frame:?}");
+        }
+        assert!(!frame.contains("Pasted 3 lines"));
+        term.send(b"\x18v");
+        term.wait("Pasted");
+        term.wait_for_draft_frame("lines]");
+        term.resize(30, 120);
+        term.wait_for_draft_frame("[Pasted 3 lines]");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "Pasted 3 lines",
+            "FIRST_PRIVATE_ROW",
+            "INSIDE_PRIVATE_ROW",
+            "東京_END",
+            "東",
+            "京",
+            "_END",
+        ] {
+            assert!(!public.contains(private), "released {private}");
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

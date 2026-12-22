@@ -132,9 +132,17 @@ async fn workspace_stats_ipc_is_scoped_redacted_and_includes_auxiliary_costs_onc
     assert_eq!(report["unknown_cache"], true);
     assert_eq!(report["models"][0]["name"], TEST_MODEL);
     assert_eq!(report["models"][1]["name"], "Other models");
+    assert_eq!(report["tool_calls"], 2);
+    assert_eq!(
+        report["tool_outcomes"],
+        json!({"succeeded": 0, "failed": 0, "unfinished": 2})
+    );
     assert_eq!(
         report["tools"],
-        json!([{"name":"read","calls":1},{"name":"Other tools","calls":1}])
+        json!([
+            {"name": "read", "calls": 1, "outcomes": {"succeeded": 0, "failed": 0, "unfinished": 1}},
+            {"name": "Other tools", "calls": 1, "outcomes": {"succeeded": 0, "failed": 0, "unfinished": 1}}
+        ])
     );
     assert!(!report.to_string().contains("private"));
     assert!(!report.to_string().contains(&owner.workspace_path));
@@ -144,6 +152,8 @@ async fn workspace_stats_ipc_is_scoped_redacted_and_includes_auxiliary_costs_onc
     assert_eq!(all["active_days"], 2);
     assert_eq!(all["history_limited"], true);
     assert_eq!(all["activity"], report["activity"]);
+    assert_eq!(all["tools"], report["tools"]);
+    assert_eq!(all["tool_outcomes"], report["tool_outcomes"]);
     assert!(read(1, "today").is_err());
     assert!(read(2, "all").is_err());
     repo.record_auxiliary_usage(&AuxiliaryUsage {

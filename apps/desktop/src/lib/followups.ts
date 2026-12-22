@@ -26,6 +26,9 @@
 import { isPrivateCommand } from './secretCommands';
 import type { CommandOverrides } from '../contract';
 import { cleanCommandOverrides } from './commands';
+import {
+  composePromptWithQuotes, MAX_QUOTES, quoteSourceName, validQuoteComment, type MessageQuote,
+} from './messageQuotes';
 
 export interface FollowUpStorage {
   getItem: (key: string) => string | null;
@@ -45,6 +48,9 @@ export interface QueuedPrompt {
   /** Only this request should leave the current reader in place. Ephemeral,
    * like the scroll position. Stripped from storage by cleanItem. */
   inPlace?: true;
+  /** Display hints from live quote cards only. Edits and disk round-trips
+   * discard them. Never recognize an apparent quote by parsing user text. */
+  quotePreview?: { offset: number; source: string; count: number };
 }
 
 /** Bucket key (`new` or `session:<id>`) → ordered prompts, oldest first. */
@@ -73,6 +79,8 @@ export interface EnqueueOptions {
   /** Insert ahead of other queued messages. Does not interrupt a turn. */
   position?: 'first' | 'last';
   inPlace?: boolean;
+  /** Explicit live cards, before their text is flattened into the prompt. */
+  quotes?: readonly MessageQuote[];
   /** Deterministic id (tests / callers that already own an id). */
   id?: string;
   /** Injectable clock for deterministic createdAt values. */
@@ -273,8 +281,10 @@ export function enqueuePrompt(
   options: EnqueueOptions = {},
 ): EnqueueResult {
   const key = queueStorageKey(sessionId);
-  const text = typeof rawText === 'string' ? rawText.trim() : '';
-  if (isPrivateCommand(text)) return { ok: false, reason: 'local-command', store };
+  const prompt = typeof rawText === 'string' ? rawText : '';
+  const quotes = options.quotes?.slice(0, MAX_QUOTES).filter((quote) => quote.text.trim());
+  const text = quotes?.length ? composePromptWithQuotes(prompt, quotes).trim() : prompt.trim();
+  if (isPrivateCommand(prompt) || isPrivateCommand(text)) return { ok: false, reason: 'local-command', store };
   if (text.length === 0) return { ok: false, reason: 'empty', store };
   if (text.length > MAX_QUEUE_PROMPT_LENGTH) {
     return { ok: false, reason: 'too-long', store };
@@ -293,6 +303,16 @@ export function enqueuePrompt(
     ...(overrides !== null ? { overrides } : {}),
     ...(options.inPlace ? { inPlace: true as const } : {}),
   };
+  if (quotes?.length && prompt.trim() && text !== prompt.trim()) {
+    const first = quotes[0];
+    const note = first.comment && validQuoteComment(first.comment) ? queuePreview(first.comment) : '';
+    const source = quoteSourceName(first.role, first.detail);
+    item.quotePreview = {
+      offset: text.length - prompt.trim().length,
+      source: note ? source + ' · ' + note : source,
+      count: quotes.length,
+    };
+  }
   const items = options.position === 'first' ? [item, ...current] : [...current, item];
   return { ok: true, store: setBucket(store, key, items), item };
 }
@@ -333,7 +353,8 @@ export function updateQueuedPrompt(
   const existing = current[index];
   if (existing === undefined || existing.text === text) return { ok: true, store };
   const next = current.slice();
-  next[index] = { ...existing, text };
+  const { quotePreview: _discarded, ...preserved } = existing;
+  next[index] = { ...preserved, text };
   return { ok: true, store: setBucket(store, key, next) };
 }
 

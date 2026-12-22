@@ -3,7 +3,7 @@ use std::io::{self, Write};
 
 use clap::Args;
 use opencode_core::{normalize_path, now_millis};
-use opencode_storage::stats::{read_stats, Stats};
+use opencode_storage::stats::{read_stats, Stats, ToolCounts};
 use serde::Serialize;
 
 use super::{print_json_listing, print_listing, runtime, CliError};
@@ -32,7 +32,8 @@ pub struct StatsArgs {
     /// Show per-model token, step, title and compaction counts.
     #[arg(long)]
     models: bool,
-    /// Show tool invocation counts.
+    /// Show calls and outcomes per tool. Success rates exclude unfinished calls.
+    /// Known results belong to the date the tool was called.
     #[arg(long)]
     tools: bool,
     /// Show the recorded cost for each model.
@@ -123,6 +124,32 @@ pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
     }
 }
 
+pub(crate) fn outcome_text(counts: ToolCounts) -> String {
+    let completed = counts.succeeded.saturating_add(counts.failed);
+    if completed == 0 {
+        return format!("{} unfinished", counts.unfinished);
+    }
+    let percent = 100.0 * counts.succeeded as f64 / completed as f64;
+    let rate = if counts.succeeded != 0 && percent < 0.1 {
+        "<0.1".into()
+    } else if counts.failed != 0 && percent > 99.9 {
+        ">99.9".into()
+    } else {
+        format!("{percent:.1}")
+    };
+    format!(
+        "{} succeeded · {} failed · {} unfinished · {rate}% success",
+        counts.succeeded, counts.failed, counts.unfinished,
+    )
+}
+
+pub(crate) fn tool_line(name: &str, calls: u64, counts: ToolCounts) -> String {
+    if calls == 0 || counts.calls() != calls {
+        return format!("{name} · {calls}");
+    }
+    format!("{name} · {calls} · {}", outcome_text(counts))
+}
+
 fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result<()> {
     let stats = &report.stats;
     let limit = usize::from(args.limit);
@@ -139,6 +166,13 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
         "User messages {} · Assistant messages {} · Steps {} · Tool calls {}",
         stats.user_messages, stats.assistant_messages, stats.usage.steps, stats.tool_calls
     )?;
+    if stats.tool_calls > 0 {
+        writeln!(
+            out,
+            "Tool outcomes · {}",
+            outcome_text(stats.tool_outcomes.totals)
+        )?;
+    }
     if stats.usage.titles > 0
         || stats.usage.compactions > 0
         || stats.usage.asides > 0
@@ -204,7 +238,13 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
             stats.tools.len()
         )?;
         for tool in stats.tools.iter().take(limit) {
-            writeln!(out, "  {} · {}", tool.name, tool.calls)?;
+            let counts = stats
+                .tool_outcomes
+                .by_tool
+                .get(&tool.name)
+                .copied()
+                .unwrap_or_default();
+            writeln!(out, "  {}", tool_line(&tool.name, tool.calls, counts))?;
         }
     }
     Ok(())
@@ -213,6 +253,23 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn success_rates_exclude_unfinished_and_never_round_a_mixed_result_to_all_or_none() {
+        let rate = |succeeded, failed| {
+            outcome_text(ToolCounts {
+                succeeded,
+                failed,
+                unfinished: 10,
+            })
+        };
+        assert_eq!(rate(0, 0), "10 unfinished");
+        assert!(rate(1, 1).ends_with("50.0% success"));
+        assert!(rate(1, 9999).ends_with("<0.1% success"));
+        assert!(rate(9999, 1).ends_with(">99.9% success"));
+        assert!(rate(0, 2).ends_with("0.0% success"));
+        assert!(rate(2, 0).ends_with("100.0% success"));
+    }
 
     #[test]
     fn auxiliary_counts_are_distinct_from_steps_in_cli_details_and_json() {

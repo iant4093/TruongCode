@@ -1,8 +1,8 @@
 // Receive only otherwise-unhandled input. Paste uses the WebView's own single
 // paste event (including Shift+Insert), never a second clipboard read on keydown.
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
-import { clipboardAttachmentFiles } from './attachments';
-import { insertFieldText } from './fieldEdit';
+import { composerClipboard, inlineText } from './composerPaste';
+import { handleFieldPaste, insertFieldText } from './fieldEdit';
 
 interface Draft {
   composerOwner: number;
@@ -63,8 +63,7 @@ export function useTypeToCompose(rendered: Draft, current: () => Draft | null) {
       const data = event.clipboardData;
       if (!data) return;
       try {
-        files = clipboardAttachmentFiles(data);
-        text = files.length ? '' : data.getData('text/plain').replace(/\r\n?/g, '\n');
+        ({ files, text } = composerClipboard(data));
       } catch {
         return;
       }
@@ -86,7 +85,13 @@ export function useTypeToCompose(rendered: Draft, current: () => Draft | null) {
       field.setSelectionRange(end, end);
       void surface.addFiles(files, allowed);
     } else {
-      insertFieldText(field, { start: end, end }, text);
+      const range = { start: end, end };
+      if (!('key' in event)) {
+        field.setSelectionRange(end, end);
+        if (handleFieldPaste(field, text, range, event.clipboardData)) return;
+        text = inlineText(text);
+      }
+      insertFieldText(field, range, text);
     }
   }, []);
 

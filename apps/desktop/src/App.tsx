@@ -295,6 +295,7 @@ import {
 } from './lib/modelSelection';
 import { clearRecentModels, loadRecentModels, recordRecentModel, RECENT_MODELS_KEY } from './lib/modelRecents';
 import { fastTarget, sameFastTarget, type FastChoice } from './lib/fast';
+import { panelOrigin, panelTarget, releasePanelFocus, type Panel, type PanelOrigin } from './lib/panelFocus';
 import { ApplicationMenu } from './components/ApplicationMenu';
 import { focusHeaderAction, HeaderActions, HEADER_MENU_ID } from './components/HeaderActions';
 import { BrowserPanel } from './components/BrowserHost';
@@ -499,7 +500,6 @@ import {
   restoreChatDock,
   setWorkspaceDockExpanded,
   toggleWorkspaceDock,
-  toggleWorkspaceDockTab,
   writeChatDocks,
   writeWorkspaceDockTab,
   type ChatDock,
@@ -1739,9 +1739,9 @@ function ownsWorkspaceStats(s: AppState, review: NonNullable<AppState['workspace
     created_at === (s.board.activeSession?.created_at ?? null);
 }
 
-function workspacePanelOwner(s: AppState) {
+function workspacePanelOwner(s: AppState, view = s.view) {
   return JSON.stringify([s.composerOwner, s.preferences.activeTabId, s.board.workspacePath,
-    s.board.activeSessionId, s.board.activeSession?.created_at, s.pendingSessionId, s.view]);
+    s.board.activeSessionId, s.board.activeSession?.created_at, s.pendingSessionId, view]);
 }
 
 function showWorkerActivity(s: AppState) {
@@ -3033,9 +3033,8 @@ export function App() {
   const findReturnFocusRef = useRef<HTMLElement | null>(null);
   const quickOpenReturnFocusRef = useRef<HTMLElement | null>(null);
   const fileViewerReturnFocusRef = useRef<HTMLElement | null>(null);
-  const reviewReturnFocusRef = useRef<HTMLElement | null>(null);
+  const panelOrigins = useRef<Partial<Record<Panel, PanelOrigin>>>({});
   const reviewTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const browserReturnFocusRef = useRef<HTMLElement | null>(null);
   const browserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const reviewWasBusyRef = useRef(false);
   const fileViewerRequestRef = useRef(0);
@@ -3870,11 +3869,11 @@ export function App() {
     // queued item and the eventual `send_prompt` carry the quotes exactly
     // once. Cards are cleared only after a successful enqueue; a rejected
     // enqueue (full / too long) leaves the draft, quotes and queue untouched.
-    const composed = composePromptWithQuotes(expanded?.text ?? cur.draft, cur.quotes);
     // T91: a typed custom command keeps its per-invocation overrides with the
     // queued item (agent/model/subtask/title); ordinary prompts pass null.
     const overrides = expanded?.overrides ?? null;
-    const result = enqueuePrompt(queuesRef.current, sessionId, composed, {
+    const result = enqueuePrompt(queuesRef.current, sessionId, expanded?.text ?? cur.draft, {
+      quotes: cur.quotes,
       now: Date.now(),
       overrides,
       position: first ? 'first' : 'last',
@@ -13708,31 +13707,23 @@ export function App() {
         void handleRedo();
         return;
       case 'toggle-inspector':
-        update((s) => ({
-          ...s,
-          view: 'workbench',
-          workspaceDock: toggleWorkspaceDockTab(s.workspaceDock, 'inspector'),
-        }));
+        toggleInspector(paletteAnchor);
         return;
       case 'browser':
         openBrowser(paletteAnchor);
         return;
       case 'toggle-files':
-        update((s) => ({
-          ...s,
-          view: 'workbench',
-          workspaceDock: toggleWorkspaceDockTab(s.workspaceDock, 'files'),
-        }));
+        toggleFilesPanel(paletteAnchor);
         return;
       case 'review': {
         openReview(paletteAnchor);
         return;
       }
       case 'toggle-terminal':
-        toggleTerminalPanel();
+        toggleTerminalPanel(paletteAnchor);
         return;
       case 'new-terminal':
-        if (cur.paletteOpen && sameComposerOrigin(state.board, cur.board)) newTerminalPanel();
+        if (cur.paletteOpen && sameComposerOrigin(state.board, cur.board)) newTerminalPanel(paletteAnchor);
         return;
       case 'compact':
         update((s) => ({ ...s, view: 'workbench' }));
@@ -14435,6 +14426,52 @@ export function App() {
     return { ok: true };
   }
 
+  // Capture once per opening, independently of which tab ultimately closes
+  // the dock. A palette or compact header menu passes its original control.
+  function rememberPanel(panel: Panel, anchor?: HTMLElement | null) {
+    const cur = ref.current;
+    if (cur.view === 'workbench' && (panel === 'dock' ? cur.workspaceDock.open : cur.terminalOpen)) return;
+    focusReturnTicket.current += 1;
+    panelOrigins.current[panel] = panelOrigin(workspacePanelOwner(cur, 'workbench'), anchor ?? document.activeElement);
+  }
+
+  function returnFromPanel(panel: Panel, trigger: HTMLElement | null, restore: boolean, jump?: HTMLElement | null) {
+    const owner = workspacePanelOwner(ref.current);
+    const origin = jump ? panelOrigin(owner, jump) : panelOrigins.current[panel];
+    delete panelOrigins.current[panel];
+    // A pending terminal can also close itself when its original chat goes away.
+    if (!restore || (origin && origin.owner !== owner) || !releasePanelFocus(panel)) return;
+    const allowed = shellFocusGuard(trigger);
+    // Let React hide the panel before measuring which header controls fit.
+    // A new chat, reopened panel, modal or later focus always takes priority.
+    window.setTimeout(() => {
+      const cur = ref.current;
+      if (!allowed() || !windowFocusedRef.current || cur.view !== 'workbench' ||
+          workspacePanelOwner(cur) !== owner || (panel === 'dock' ? cur.workspaceDock.open : cur.terminalOpen) ||
+          document.querySelector('[role="menu"], .dropdown-menu, .composer-popup')) return;
+      const target = panelTarget(origin);
+      if (panel === 'terminal' && cur.workspaceDock.open && cur.workspaceDock.tab) {
+        // A terminal can be opened from the dock itself. In narrow windows
+        // and expanded Review the dock covers the entire chat and header.
+        const covered = cur.workspaceDock.expanded ||
+          window.matchMedia?.('(max-width: ' + WORKSPACE_DOCK_OVERLAY_BREAKPOINT + 'px)').matches;
+        if (!target || (covered && target.closest('.workbench-shell'))) {
+          const tab = document.getElementById('dock-tab-' + cur.workspaceDock.tab);
+          if (tab && !tab.closest('[inert], [hidden]')) {
+            tab.focus({ preventScroll: true });
+            if (document.activeElement === tab) return;
+          }
+        }
+      }
+      focusHeaderAction(target ?? trigger, trigger);
+      if (document.activeElement !== document.body) return;
+      if (target && trigger) focusHeaderAction(trigger);
+      if (document.activeElement !== document.body) return;
+      const fallback = readingNow.current ? '[data-session-heading], .new-thread-stage' : '.composer-input';
+      document.querySelector<HTMLElement>(fallback)?.focus({ preventScroll: true });
+    }, 0);
+  }
+
   // --- T72 unified Workspace dock: selection / Inspector --------------------
   // Stable identity: `TurnCard` is memoized and receives this callback, so a
   // new closure per App render would defeat the memo check on every card.
@@ -14443,6 +14480,7 @@ export function App() {
   // selection is kept when the dock closes, so reopening the Inspector always
   // shows the newest diff the user was looking at.
   const handleSelectTool = useCallback((callId: string) => {
+    rememberPanel('dock');
     update((s) => ({
       ...s,
       board: selectTool(s.board, callId),
@@ -14503,6 +14541,7 @@ export function App() {
       },
     };
     if (consume) persistDraftForSession(cur.board.activeSessionId, '');
+    rememberPanel('dock', anchor);
     update((s) => ({
       ...s,
       ...(consume ? { draft: '', historyCursor: null, historyDraft: '' } : {}),
@@ -14518,13 +14557,18 @@ export function App() {
     });
   }, [update]);
 
-  const toggleInspector = useCallback(() => {
+  function toggleInspector(anchor?: HTMLElement | null) {
+    if (dockTabOpen(ref.current.workspaceDock, 'inspector')) {
+      closeDock();
+      return;
+    }
+    rememberPanel('dock', anchor);
     update((s) => ({
       ...s,
       view: 'workbench',
-      workspaceDock: toggleWorkspaceDockTab(s.workspaceDock, 'inspector'),
+      workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'inspector'),
     }));
-  }, [update]);
+  }
 
   // --- T30 Review tab -------------------------------------------------------
   // A focused, read-only workbench tool. Opening it (from any tab or from the
@@ -14536,12 +14580,7 @@ export function App() {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
     if (dockTabOpen(cur.workspaceDock, 'review')) return;
-    const active = document.activeElement;
-    reviewReturnFocusRef.current =
-      returnFocus ??
-      (active instanceof HTMLElement && active !== document.body
-        ? active
-        : reviewTriggerRef.current);
+    rememberPanel('dock', returnFocus);
     update((s) => ({
       ...s,
       view: 'workbench',
@@ -14557,18 +14596,12 @@ export function App() {
       pushToast('info', 'Save or cancel the comment first');
       return;
     }
-    const remembered = reviewReturnFocusRef.current;
-    const anchor =
-      remembered !== null && remembered.isConnected ? remembered : reviewTriggerRef.current;
-    reviewReturnFocusRef.current = null;
+    const jump = ref.current.reviewChange?.anchor;
     update((s) => {
       const next = closeWorkspaceDockTab(s.workspaceDock, 'review');
       return next === s.workspaceDock ? s : { ...s, workspaceDock: next };
     });
-    if (restoreFocus && anchor) {
-      // One tick so the tabpanel is hidden before focusing.
-      window.setTimeout(() => focusHeaderAction(anchor, reviewTriggerRef.current), 0);
-    }
+    returnFromPanel('dock', reviewTriggerRef.current, restoreFocus, jump);
   }
 
   function reviewCommentBlocksFiles() {
@@ -14581,7 +14614,6 @@ export function App() {
   function returnToFiles(file: NonNullable<AppState['reviewFile']>) {
     if (ref.current.reviewFile !== file || reviewCommentBlocksFiles()) return;
     const active = document.activeElement;
-    reviewReturnFocusRef.current = null;
     update((s) => ({ ...s, workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files') }));
     window.requestAnimationFrame(() => {
       const cur = ref.current;
@@ -14595,9 +14627,9 @@ export function App() {
     });
   }
 
-  function toggleReview() {
+  function toggleReview(anchor?: HTMLElement | null) {
     if (dockTabOpen(ref.current.workspaceDock, 'review')) closeReview();
-    else openReview();
+    else openReview(anchor);
   }
 
   /** T61: Esc leaves the full-width Review state before it closes the dock. */
@@ -14641,12 +14673,7 @@ export function App() {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
     if (dockTabOpen(cur.workspaceDock, 'browser') && cur.view === 'workbench') return;
-    const active = document.activeElement;
-    browserReturnFocusRef.current =
-      returnFocus ??
-      (active instanceof HTMLElement && active !== document.body
-        ? active
-        : browserTriggerRef.current);
+    rememberPanel('dock', returnFocus);
     update((s) => ({
       ...s,
       view: 'workbench',
@@ -14658,22 +14685,16 @@ export function App() {
 
   function closeBrowser(restoreFocus = true) {
     if (!dockTabOpen(ref.current.workspaceDock, 'browser')) return;
-    const remembered = browserReturnFocusRef.current;
-    const anchor =
-      remembered !== null && remembered.isConnected ? remembered : browserTriggerRef.current;
-    browserReturnFocusRef.current = null;
     update((s) => {
       const next = closeWorkspaceDockTab(s.workspaceDock, 'browser');
       return next === s.workspaceDock ? s : { ...s, workspaceDock: next };
     });
-    if (restoreFocus && anchor) {
-      window.setTimeout(() => focusHeaderAction(anchor, browserTriggerRef.current), 0);
-    }
+    returnFromPanel('dock', browserTriggerRef.current, restoreFocus);
   }
 
-  function toggleBrowser() {
+  function toggleBrowser(anchor?: HTMLElement | null) {
     if (dockTabOpen(ref.current.workspaceDock, 'browser')) closeBrowser();
-    else openBrowser();
+    else openBrowser(anchor);
   }
 
   /**
@@ -14697,14 +14718,7 @@ export function App() {
       case 'inspector': {
         const jump = ref.current.planJump;
         closeInspector();
-        if (restoreFocus) {
-          if (jump) {
-            const active = document.activeElement;
-            if (active instanceof HTMLElement && active.closest('.workspace-dock')) active.blur();
-            const closed = ref.current.workspaceDock;
-            restoreShellFocus(jump.anchor, () => ref.current.workspaceDock === closed);
-          } else window.requestAnimationFrame(() => focusHeaderAction(inspectorTriggerRef.current));
-        }
+        returnFromPanel('dock', inspectorTriggerRef.current, restoreFocus, jump?.anchor);
         return;
       }
       default:
@@ -14717,13 +14731,14 @@ export function App() {
    * active tab's own close; reopening returns to the remembered tab (Files
    * before any tab was ever shown) and brings the workbench forward.
    */
-  function toggleDock() {
+  function toggleDock(anchor?: HTMLElement | null) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
     if (cur.workspaceDock.open) {
       closeDock(true);
       return;
     }
+    rememberPanel('dock', anchor);
     update((s) => ({
       ...s,
       view: 'workbench',
@@ -15577,7 +15592,7 @@ export function App() {
   // (including the new-thread stage); from Home/Search/Settings the toggle
   // brings the workbench forward and opens the terminal, matching the way
   // OpenCode's bottom panel belongs to the active tab.
-  function newTerminalPanel() {
+  function newTerminalPanel(anchor?: HTMLElement | null) {
     const cur = ref.current;
     const workspace = cur.board.workspacePath;
     if (!workspace.trim() || settingsActionLocked(cur) || cur.worktreeBusy || cur.pendingSessionId !== null ||
@@ -15586,18 +15601,29 @@ export function App() {
         cur.worktreeMenuAnchor || getContextMenuRequest()) return;
     // A cold panel already starts exactly one PTY when ready. Never queue
     // an extra spawn to run after a late import, close or project switch.
+    rememberPanel('terminal', anchor);
     createTerminalRef.current?.(workspace);
     update((s) => ({ ...s, view: 'workbench', terminalOpen: true }));
   }
 
-  function toggleTerminalPanel() {
+  function closeTerminalPanel() {
+    if (!ref.current.terminalOpen) return;
+    // DeferredPanels also cancels stale cold loads after unmounting the
+    // placeholder. Such cleanup is not a user dismissal.
+    const visible = !!document.querySelector('.terminal-panel:not(.is-hidden):not([hidden])');
+    update((s) => ({ ...s, terminalOpen: false }));
+    returnFromPanel('terminal', document.querySelector('[data-terminal-toggle]'), visible);
+  }
+
+  function toggleTerminalPanel(anchor?: HTMLElement | null) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
-    if (cur.view !== 'workbench') {
-      update((s) => ({ ...s, view: 'workbench', terminalOpen: true }));
+    if (cur.view === 'workbench' && cur.terminalOpen) {
+      closeTerminalPanel();
       return;
     }
-    update((s) => ({ ...s, terminalOpen: !s.terminalOpen }));
+    rememberPanel('terminal', anchor);
+    update((s) => ({ ...s, view: 'workbench', terminalOpen: true }));
   }
 
   /** Explicit reload is bound to the chat that requested it. Ordinary event
@@ -15628,37 +15654,29 @@ export function App() {
     pushToast('success', 'Workspace settings reloaded.');
   }
 
-  /** T32/T72: close the Files tab and return focus to its header toggle. */
+  /** T32/T72: close the Files tab, preserving a successful edit when requested. */
   function closeFilesPanel(restoreFocus = true) {
     if (!dockTabOpen(ref.current.workspaceDock, 'files')) return;
     update((s) => {
       const next = closeWorkspaceDockTab(s.workspaceDock, 'files');
       return next === s.workspaceDock ? s : { ...s, workspaceDock: next };
     });
-    if (restoreFocus) {
-      window.requestAnimationFrame(() => focusHeaderAction(filesButtonRef.current));
-    }
+    returnFromPanel('dock', filesButtonRef.current, restoreFocus);
   }
 
   /** T32/T72: toggle the Files tab (header button, ⌘\, palette). */
-  function toggleFilesPanel() {
+  function toggleFilesPanel(anchor?: HTMLElement | null) {
     if (reviewCommentBlocksFiles()) return;
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
-    if (cur.view !== 'workbench') {
-      update((s) => ({
-        ...s,
-        view: 'workbench',
-        workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files'),
-      }));
-      return;
-    }
-    if (dockTabOpen(cur.workspaceDock, 'files')) {
+    if (cur.view === 'workbench' && dockTabOpen(cur.workspaceDock, 'files')) {
       closeFilesPanel(true);
       return;
     }
+    rememberPanel('dock', anchor);
     update((s) => ({
       ...s,
+      view: 'workbench',
       workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files'),
     }));
   }
@@ -15955,7 +15973,7 @@ export function App() {
     if (terminalFocus) {
       if (action === 'toggleTerminal') {
         event.preventDefault();
-        toggleTerminalPanel();
+        if (!event.repeat) toggleTerminalPanel();
         return;
       }
       // Swallow suspended app chords so the WebView cannot reload/print/find
@@ -16175,7 +16193,7 @@ export function App() {
     if (action === 'toggleReview') {
       if (busyGuard) return;
       event.preventDefault();
-      toggleReview();
+      if (!event.repeat) toggleReview();
       return;
     }
 
@@ -16250,7 +16268,7 @@ export function App() {
         // Available from any shell view (brings the workbench forward), with
         // no busyGuard — the terminal stays reachable during a running turn.
         event.preventDefault();
-        toggleTerminalPanel();
+        if (!event.repeat) toggleTerminalPanel();
         return;
       }
       case 'goBack':
@@ -16312,7 +16330,7 @@ export function App() {
       case 'toggleBrowser': {
         if (busyGuard) return;
         event.preventDefault();
-        toggleBrowser();
+        if (!event.repeat) toggleBrowser();
         return;
       }
       case 'commandPalette':
@@ -16418,7 +16436,7 @@ export function App() {
       }
       case 'toggleFiles': {
         event.preventDefault();
-        toggleFilesPanel();
+        if (!event.repeat) toggleFilesPanel();
         return;
       }
       case 'pickModel': {
@@ -16554,7 +16572,6 @@ export function App() {
         agent: cur.board.agent, tab: cur.preferences.activeTabId, owner: cur.composerOwner };
       // Unlike the Files row, the tab stays connected while Review loads.
       anchor.focus({ preventScroll: true });
-      reviewReturnFocusRef.current = filesButtonRef.current;
       update(s => ({ ...s, reviewFile: file, reviewChange: undefined,
         workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'review') }));
     },
@@ -16636,9 +16653,7 @@ export function App() {
   const onOpenModelPickerStable = useCallback(() => {
     if (ref.current.selectionRevision === state.selectionRevision) openModelPicker();
   }, [state.selectionRevision]);
-  const onCloseTerminalPanelStable = useCallback(() => {
-    update((s) => (s.terminalOpen ? { ...s, terminalOpen: false } : s));
-  }, [update]);
+  const onCloseTerminalPanelStable = useCallback(closeTerminalPanel, [update]);
   const onHistoryNavigateStable = useCallback((direction: HistoryDirection) => {
     handleHistoryNavigate(direction);
   }, []);
@@ -16704,7 +16719,6 @@ export function App() {
   // (Browser tabs are still destroyed when leaving the workbench, T45/T64).
   useEffect(() => {
     if (dockTabOpen(state.workspaceDock, 'review') && state.view !== 'workbench') {
-      reviewReturnFocusRef.current = null;
       update((s) => {
         const next = closeWorkspaceDockTab(s.workspaceDock, 'review');
         return next === s.workspaceDock ? s : { ...s, workspaceDock: next };
@@ -17481,7 +17495,7 @@ export function App() {
             return;
           }
           anchor.focus({ preventScroll: true });
-          reviewReturnFocusRef.current = anchor;
+          rememberPanel('dock', anchor);
           update((s) => ({
             ...s,
             workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'review'),
@@ -18336,11 +18350,11 @@ export function App() {
   [panelScope, handleAddQuote]);
   const dockScope = state.preferences.rememberChatPanels
     ? JSON.stringify([board.workspacePath, board.activeSessionId, board.activeSession?.id]) : undefined;
-  useEffect(() => {
-    if (dockScope === undefined) return;
-    reviewReturnFocusRef.current = null;
-    browserReturnFocusRef.current = null;
-  }, [dockScope]);
+  useLayoutEffect(() => {
+    const origins = panelOrigins.current;
+    if (!state.workspaceDock.open || origins.dock?.owner !== panelScope) delete origins.dock;
+    if (!state.terminalOpen || origins.terminal?.owner !== panelScope) delete origins.terminal;
+  }, [panelScope, state.workspaceDock.open, state.terminalOpen]);
   const workbenchActionsVisible =
     state.phase === 'ready' && state.view === 'workbench' && !state.setupReconfigure;
 
@@ -18897,15 +18911,15 @@ export function App() {
     if (folded('.dock-trigger-group')) {
       panels.push(
         { id: 'files', label: dockTriggerLabel('files', filesDockActive), icon: FolderTree,
-          shortcut: shortcuts.files, onSelect: toggleFilesPanel },
+          shortcut: shortcuts.files, onSelect: () => toggleFilesPanel(anchor) },
         { id: 'review', label: dockTriggerLabel('review', reviewDockActive), icon: FileDiff,
           shortcut: shortcuts.review, onSelect: () => reviewDockActive ? closeReview() : openReview(anchor) },
         { id: 'browser', label: dockTriggerLabel('browser', browserDockActive), icon: Globe2,
           shortcut: shortcuts.browser, onSelect: () => browserDockActive ? closeBrowser() : openBrowser(anchor) },
         { id: 'inspector', label: dockTriggerLabel('inspector', inspectorDockActive), icon: Wrench,
-          onSelect: toggleInspector },
+          onSelect: () => toggleInspector(anchor) },
         { id: 'dock', label: dockToggleLabel(state.workspaceDock.open, state.workspaceDock.tab),
-          icon: PanelRight, onSelect: toggleDock },
+          icon: PanelRight, onSelect: () => toggleDock(anchor) },
       );
     }
     const history: ContextMenuItem[] = [
@@ -19084,7 +19098,7 @@ export function App() {
                 aria-pressed={state.workspaceDock.open}
                 aria-expanded={state.workspaceDock.open}
                 title={dockToggleLabel(state.workspaceDock.open, state.workspaceDock.tab)}
-                onClick={toggleDock}
+                onClick={(event) => toggleDock(event.currentTarget)}
                 data-dock-toggle
               >
                 <PanelRight size={15} aria-hidden="true" />
@@ -19102,7 +19116,7 @@ export function App() {
                   filesDockActive ? 'Close Files tab' : 'Open Files tab — workspace tree',
                   shortcuts.files,
                 )}
-                onClick={toggleFilesPanel}
+                onClick={(event) => toggleFilesPanel(event.currentTarget)}
                 data-files-toggle
                 data-dock-trigger="files"
               >
@@ -19123,7 +19137,7 @@ export function App() {
                     : 'Open Review tab — changed files and diffs',
                   shortcuts.review,
                 )}
-                onClick={toggleReview}
+                onClick={(event) => toggleReview(event.currentTarget)}
                 data-dock-trigger="review"
               >
                 <FileDiff size={15} aria-hidden="true" />
@@ -19143,7 +19157,7 @@ export function App() {
                     : 'Open Browser tab — in-app web view',
                   shortcuts.browser,
                 )}
-                onClick={toggleBrowser}
+                onClick={(event) => toggleBrowser(event.currentTarget)}
                 data-browser-toggle
                 data-dock-trigger="browser"
               >
@@ -19164,7 +19178,7 @@ export function App() {
                       ? 'Open Inspector tab — latest diff ready'
                       : 'Open Inspector tab — selected tool, plan and diagnostics'
                 }
-                onClick={toggleInspector}
+                onClick={(event) => toggleInspector(event.currentTarget)}
                 data-inspector-toggle
                 data-dock-trigger="inspector"
               >
@@ -19217,7 +19231,7 @@ export function App() {
               open={state.terminalOpen}
               shortcut={shortcuts.terminal}
               ariaShortcut={shortcutAriaMap?.toggleTerminal}
-              onToggle={toggleTerminalPanel}
+              onToggle={() => toggleTerminalPanel(document.querySelector('[data-terminal-toggle]'))}
             />
             <HeaderActions
               owner={state.composerOwner}

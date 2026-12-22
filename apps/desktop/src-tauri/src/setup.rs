@@ -15,6 +15,8 @@
 //! providers this build does not know.
 
 use std::collections::{HashMap, HashSet};
+
+mod gateway;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -826,6 +828,9 @@ pub struct PreparedCustomProvider {
     pub api_key_env: String,
     pub model_ids: Vec<String>,
     pub context_window: u32,
+    /// A new or changed address must not silently inherit another
+    /// endpoint's active or inactive credentials.
+    pub(crate) new_endpoint: bool,
     /// Serialized user `models.toml` (existing custom entries preserved).
     pub serialized: String,
     /// Bundled catalog + the updated user overlay (includes the new provider).
@@ -862,40 +867,10 @@ fn validate_custom_id(raw: &str, bundled: &ModelCatalog) -> Result<String, Strin
 }
 
 fn validate_custom_base_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().trim_end_matches('/').to_owned();
-    if trimmed.is_empty() {
-        return Err(
-            "Enter the provider's base URL, for example `http://localhost:11434/v1`.".to_owned(),
-        );
-    }
-    if trimmed
-        .chars()
-        .any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return Err("The base URL cannot contain spaces or control characters.".to_owned());
-    }
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or_else(|| "The base URL must start with `http://` or `https://`.".to_owned())?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = match authority.rsplit_once('@') {
-        Some((_, host)) => host,
-        None => authority,
-    };
-    let host_only = host.split(':').next().unwrap_or("");
-    if host_only.is_empty()
-        || (!host_only.contains('.') && host_only != "localhost" && !host_only.starts_with('['))
-    {
-        return Err(
-            "Enter a full base URL with a host, for example `http://localhost:11434/v1` or `https://api.example.com/v1`."
-                .to_owned(),
-        );
-    }
-    if trimmed.contains(' ') || trimmed.matches("://").count() != 1 {
-        return Err("Enter a valid base URL such as `http://localhost:11434/v1`.".to_owned());
-    }
-    Ok(trimmed)
+    let base = raw.trim();
+    opencode_integrations::config::discovery::parse_gateway_base(base)
+        .map_err(|_| "Enter an http:// or https:// base URL with a valid host. Leave out credentials, query parameters and fragments.".to_owned())?;
+    Ok(base.trim_end_matches('/').to_owned())
 }
 
 fn validate_custom_model_ids(raw: &[String]) -> Result<Vec<String>, String> {
@@ -960,31 +935,6 @@ pub fn prepare_custom_provider(
         "{}_API_KEY",
         id.to_ascii_uppercase().replace(['-', '.'], "_")
     );
-    let spec = ProviderSpec {
-        id: id.clone(),
-        kind: ProviderKind::OpenAiCompat,
-        base_url: base_url.clone(),
-        api_key_env: api_key_env.clone(),
-    };
-    let max_output = (context_window / 4).clamp(1024, 32_768);
-    let specs: Vec<ModelSpec> = model_ids
-        .iter()
-        .map(|model_id| ModelSpec {
-            id: model_id.clone(),
-            provider: id.clone(),
-            context_window,
-            max_output,
-            supports_thinking: false,
-            reasoning_efforts: None,
-            retired_replacement: None,
-            input_media: None,
-            edit_tools: None,
-            supports_caching: false,
-            input_cost_per_mtok: 0.0,
-            output_cost_per_mtok: 0.0,
-        })
-        .collect();
-
     // Read the existing user overlay (if any) without creating it; preserve
     // every unrelated custom provider/model and replace only this provider id.
     let user_path = paths.user_model_catalog();
@@ -1003,6 +953,39 @@ pub fn prepare_custom_provider(
             ))
         }
     };
+    let (model_aliases, catalog_ids) =
+        gateway::resolve_ids(bundled, &user, &id, &api_key_env, &model_ids)?;
+    let spec = ProviderSpec {
+        model_aliases,
+        id: id.clone(),
+        kind: ProviderKind::OpenAiCompat,
+        base_url: base_url.clone(),
+        api_key_env: api_key_env.clone(),
+    };
+    let max_output = (context_window / 4).clamp(1024, 32_768);
+    let specs: Vec<ModelSpec> = catalog_ids
+        .into_iter()
+        .map(|model_id| ModelSpec {
+            id: model_id,
+            provider: id.clone(),
+            context_window,
+            max_output,
+            supports_thinking: false,
+            reasoning_efforts: None,
+            retired_replacement: None,
+            input_media: None,
+            edit_tools: None,
+            supports_caching: false,
+            input_cost_per_mtok: 0.0,
+            output_cost_per_mtok: 0.0,
+        })
+        .collect();
+
+    let new_endpoint = user.provider(&id).is_none_or(|previous| {
+        previous.kind != spec.kind
+            || previous.api_key_env != spec.api_key_env
+            || previous.base_url.trim_end_matches('/') != base_url
+    });
     user.providers.retain(|provider| provider.id != id);
     user.providers.push(spec);
     user.models.retain(|model| model.provider != id);
@@ -1011,6 +994,7 @@ pub fn prepare_custom_provider(
         .map_err(|error| format!("Could not serialize your user model catalog: {error}"))?;
     let catalog = merge_model_catalogs(bundled, &user);
     Ok(PreparedCustomProvider {
+        new_endpoint,
         id,
         base_url,
         api_key_env,
@@ -1834,6 +1818,99 @@ shell = "deny"
     }
 
     #[test]
+    fn gateway_setup_keeps_manual_lan_and_rejects_credential_bearing_or_ambiguous_urls() {
+        for url in [
+            "http://buildbox:8000/v1",
+            "https://gateway/api",
+            "http://[::1]:11434/v1",
+            "http://192.168.0.14:8080",
+        ] {
+            assert_eq!(validate_custom_base_url(&format!(" {url}/ ")).unwrap(), url);
+        }
+        for url in [
+            "https://user:secret@site.example/v1",
+            "https://site.example/v1?key=secret",
+            "http://site.example/v1#secret",
+            "https://site.example/./secret",
+            "http://site.example/../a",
+            "http://site.example:0",
+            "https://site.example:",
+            "https://site.example:99999",
+            "https://site.example/path%2fsecret",
+            "https:///site.example",
+            "https://site.example\\path",
+            "http://[bad-ip]",
+        ] {
+            let error = validate_custom_base_url(url).unwrap_err();
+            assert!(
+                !error.contains("secret") && !error.contains("site.example"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_setup_held_credentials_never_follow_an_unreviewed_binding() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).unwrap();
+        let auth = paths.auth_store();
+        let first = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("gateway", "http://localhost:1234/v1", &["custom"]),
+        )
+        .unwrap();
+        let provider = first.catalog.provider("gateway").unwrap();
+        first
+            .check_key_binding(&auth, provider, None, |_| None)
+            .unwrap();
+        let environment =
+            |name: &str| (name == "GATEWAY_API_KEY").then(|| "sensitive-value".to_owned());
+        let error = first
+            .check_key_binding(&auth, provider, None, environment)
+            .unwrap_err();
+        assert!(!error.contains("sensitive-value"));
+        auth.save_api_key("gateway", CUSTOM_LOCAL_KEY_PLACEHOLDER)
+            .unwrap();
+        let saved = auth.load().unwrap();
+        first
+            .check_key_binding(&auth, provider, saved.providers.get("gateway"), |_| None)
+            .unwrap();
+        auth.save_profile("gateway", "personal", "different-value")
+            .unwrap();
+        auth.save_profile("gateway", "local", CUSTOM_LOCAL_KEY_PLACEHOLDER)
+            .unwrap();
+        let saved = auth.load().unwrap();
+        assert!(first
+            .check_key_binding(&auth, provider, saved.providers.get("gateway"), |_| None)
+            .is_err());
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        fs::write(paths.user_model_catalog(), &first.serialized).unwrap();
+        let same = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("gateway", "http://localhost:1234/v1/", &["changed"]),
+        )
+        .unwrap();
+        same.check_key_binding(&auth, provider, saved.providers.get("gateway"), environment)
+            .unwrap();
+        let other = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("gateway", "http://localhost:1234/v2", &["changed"]),
+        )
+        .unwrap();
+        assert!(other
+            .check_key_binding(
+                &auth,
+                other.catalog.provider("gateway").unwrap(),
+                saved.providers.get("gateway"),
+                |_| None
+            )
+            .is_err());
+    }
+
+    #[test]
     fn custom_provider_validation_normalizes_fields_and_rejects_bad_input() {
         let (_root, _workspace, paths) = workspace_fixture();
         let bundled = load_model_catalog(None).expect("bundled catalog");
@@ -1943,6 +2020,140 @@ shell = "deny"
         assert!(error.contains("1,024"), "{error}");
         // Validation never writes the overlay.
         assert!(!paths.user_model_catalog().exists());
+    }
+
+    #[test]
+    fn gateway_aliases_preserve_bundled_and_custom_routes_across_reload_and_edits() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).unwrap();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        let base = "http://localhost:1234/v1";
+        let model = "gpt-6.3-astra";
+        let first = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input(
+                "first",
+                base,
+                &[model, "custom", "vendor/literal", "openai/gpt-6.3-astra"],
+            ),
+        )
+        .unwrap();
+        assert_eq!(first.selected_model(model), "first/gpt-6.3-astra");
+        assert_eq!(
+            first.selected_model("openai/gpt-6.3-astra"),
+            "first/openai/gpt-6.3-astra"
+        );
+        assert_eq!(first.selected_model("vendor/literal"), "vendor/literal");
+        fs::write(paths.user_model_catalog(), &first.serialized).unwrap();
+        let second = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("second", base, &[model, "custom", "vendor/literal"]),
+        )
+        .unwrap();
+        assert_eq!(second.selected_model(" custom "), "second/custom");
+        fs::write(paths.user_model_catalog(), &second.serialized).unwrap();
+        let loaded = catalog_for(&paths).unwrap();
+        assert_eq!(loaded.model(model), bundled.model(model));
+        assert_eq!(loaded.model("custom").unwrap().provider, "first");
+        assert_eq!(loaded.model("second/custom").unwrap().provider, "second");
+        assert_eq!(
+            loaded.model("second/vendor/literal").unwrap().provider,
+            "second"
+        );
+        for name in ["first", "second"] {
+            let local = format!("{name}/{model}");
+            assert_eq!(loaded.provider(name).unwrap().model_aliases[&local], model);
+            assert_eq!(
+                validate_provider_model(&loaded, name, &local)
+                    .unwrap()
+                    .1
+                    .provider,
+                name
+            );
+        }
+        assert!(validate_provider_model(&loaded, "second", "first/gpt-6.3-astra").is_err());
+        let other = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("first", base, &["replacement"]),
+        )
+        .unwrap();
+        fs::write(paths.user_model_catalog(), &other.serialized).unwrap();
+        let again = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("second", base, &["custom", model]),
+        )
+        .unwrap();
+        assert_eq!(again.selected_model("custom"), "second/custom");
+        assert!(again.catalog.model("custom").is_none());
+        assert_eq!(again.catalog.model(model), bundled.model(model));
+        assert!(!toml::to_string(&bundled).unwrap().contains("model_aliases"));
+    }
+
+    #[test]
+    fn gateway_aliases_reject_ambiguous_routes_and_shared_environment_keys_without_writes() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).unwrap();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        let base = "http://localhost:1234/v1";
+        let first = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("local-lab", base, &["shared", "second/blocked"]),
+        )
+        .unwrap();
+        fs::write(paths.user_model_catalog(), &first.serialized).unwrap();
+        for (provider, ids) in [
+            ("local_lab", vec!["sample"]),
+            ("meta-model", vec!["sample"]),
+            ("second", vec!["shared", "second/shared"]),
+            ("second", vec!["blocked"]),
+        ] {
+            let error =
+                prepare_custom_provider(&paths, &bundled, &custom_input(provider, base, &ids))
+                    .unwrap_err();
+            assert!(
+                error.contains("key environment variable") || error.contains("existing route"),
+                "{error}"
+            );
+            assert_eq!(
+                fs::read_to_string(paths.user_model_catalog()).unwrap(),
+                first.serialized
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_aliases_keep_existing_manual_overrides_on_the_same_provider() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).unwrap();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        let base = "http://localhost:1234/v1";
+        let legacy = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("legacy", base, &["my-legacy-model"]),
+        )
+        .unwrap();
+        let overlay = legacy
+            .serialized
+            .replace("my-legacy-model", "gpt-6.3-astra");
+        fs::write(paths.user_model_catalog(), &overlay).unwrap();
+        let resaved = prepare_custom_provider(
+            &paths,
+            &bundled,
+            &custom_input("legacy", base, &["gpt-6.3-astra"]),
+        )
+        .unwrap();
+        assert_eq!(resaved.selected_model("gpt-6.3-astra"), "gpt-6.3-astra");
+        assert_eq!(
+            resaved.catalog.model("gpt-6.3-astra").unwrap().provider,
+            "legacy"
+        );
+        assert!(!resaved.serialized.contains("model_aliases"));
     }
 
     #[test]
