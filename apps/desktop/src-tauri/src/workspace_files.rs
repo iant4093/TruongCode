@@ -30,6 +30,11 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use opencode_core::{PermissionAction, PermissionRequester};
+use opencode_storage::git_review::ListedGitStatus;
+use opencode_tui::runtime::Runtime;
 
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +86,12 @@ pub struct WorkspaceTreeListing {
     pub limit: usize,
     /// True when the walk/limit was hit, so the tree may omit some files.
     pub truncated: bool,
+    /// Opaque capability for an explicit status request on this listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_ticket: Option<uuid::Uuid>,
+    /// Missing on plain listings and when the active checkout cannot be verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_status: Option<ListedGitStatus>,
 }
 
 /// Read-only file viewer payload. `content` is empty when `binary` is true.
@@ -199,6 +210,119 @@ pub fn list_tree_files(root: &Path, limit: Option<usize>) -> WorkspaceTreeListin
         files,
         limit,
         truncated,
+        git_ticket: None,
+        git_status: None,
+    }
+}
+
+/// The WebView sees only the random ticket, never a directory identity.
+/// A new ordinary listing supersedes any older opt-in or in-flight scan.
+pub(crate) struct TreeOwner {
+    pub(crate) ticket: uuid::Uuid,
+    display: std::sync::Weak<Runtime>,
+    root: String,
+    checkout: std::sync::OnceLock<String>,
+}
+
+impl TreeOwner {
+    pub(crate) fn capture(runtime: &Arc<Runtime>) -> Option<Arc<Self>> {
+        Some(Arc::new(Self {
+            ticket: uuid::Uuid::new_v4(),
+            display: Arc::downgrade(runtime),
+            root: crate::file_identity::stamp(&runtime.workspace_root, true, true)?,
+            checkout: std::sync::OnceLock::new(),
+        }))
+    }
+
+    pub(crate) fn current(&self, runtime: &Arc<Runtime>) -> bool {
+        self.display
+            .upgrade()
+            .is_some_and(|display| Arc::ptr_eq(&display, runtime))
+            && crate::file_identity::stamp(&runtime.workspace_root, true, true)
+                .is_some_and(|id| id == self.root)
+    }
+
+    /// Called only for an explicit request carrying a previously issued ticket.
+    pub(crate) fn status(
+        &self,
+        runtime: &Arc<Runtime>,
+        agent: Option<Arc<dyn PermissionRequester>>,
+        files: &[WorkspaceFileMatch],
+        active: impl Fn() -> bool,
+    ) -> Option<ListedGitStatus> {
+        use crate::worktrees::WorkspaceDirectory;
+        use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
+        use opencode_integrations::config::load_config;
+        use opencode_tools::path_guard::{protected_component, DenyFilter};
+
+        static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let _permit = SLOT.try_acquire().ok()?;
+        let root = &runtime.workspace_root;
+        if !active() || !self.current(runtime) {
+            return None;
+        }
+        let project = WorkspaceDirectory::open(root).ok()?;
+        // A new denial takes effect even before the display rebuilds.
+        // Removing a rule cannot lift a denial in the running project.
+        let config = load_config(&runtime.loaded.paths).ok()?;
+        let rules = config.permission_rules();
+        let configured = PermissionEngine::new(
+            runtime.events.clone(),
+            rules.to_vec(),
+            PermissionMode::NonInteractive,
+        )
+        .ok()?;
+        let mut policies: Vec<Arc<dyn PermissionRequester>> =
+            vec![Arc::new(configured), runtime.permission_engine.clone()];
+        policies.extend(agent);
+        let filters: Vec<_> = policies
+            .iter()
+            .map(|p| DenyFilter::for_workspace(p.clone(), PermissionAction::Glob, root))
+            .collect::<Result<_, _>>()
+            .ok()?;
+        let permitted = |action, target: &str| {
+            policies
+                .iter()
+                .all(|p| !p.is_explicitly_denied(action, target))
+        };
+        let physical = root.canonicalize().ok()?;
+        let path_allowed = |name: &str| {
+            if !name.starts_with(".git") && name.split('/').any(protected_component) {
+                return false;
+            }
+            Path::new(name).ancestors().all(|part| {
+                part.to_str().is_some_and(|s| {
+                    s.is_empty()
+                        || (permitted(PermissionAction::Read, s)
+                            && permitted(PermissionAction::Glob, s))
+                })
+            }) && filters
+                .iter()
+                .all(|filter| !filter.selection_blocked(&root.join(name), &physical.join(name)))
+        };
+        if !path_allowed(".") || !path_allowed(".git") {
+            return None;
+        }
+        let marker = root.join(".git");
+        let git = WorkspaceDirectory::open(&marker).ok()?;
+        let stamp = crate::file_identity::stamp(&marker, true, true)?;
+        if *self.checkout.get_or_init(|| stamp.clone()) != stamp {
+            return None;
+        }
+        let current =
+            || active() && project.is_current() && git.is_current() && self.current(runtime);
+        let paths: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
+        let status = opencode_storage::git_review::listed_git_status(
+            root,
+            &paths,
+            |path| (path != "." || current()) && path_allowed(path),
+            |cmd| permitted(PermissionAction::Shell, cmd),
+        )
+        .ok()?;
+        if !current() || load_config(&runtime.loaded.paths).ok()?.permission_rules() != rules {
+            return None;
+        }
+        Some(status)
     }
 }
 

@@ -40,6 +40,8 @@
 //! [`MAX_REVIEW_GIT_TIME`]. List output and individual Git commands are
 //! output-capped as well; a cut list sets `totals.truncated`.
 
+mod files;
+pub use files::{listed_git_status, ListedGitStatus};
 mod guarded;
 pub use guarded::{
     git_base_commands_allowed, review_git_bases_guarded, review_git_changes_guarded, GitReviewBase,
@@ -141,12 +143,21 @@ struct GitRunner {
     /// Workspace-relative scope from the checkout root, including a trailing slash.
     prefix: String,
     deadline: Instant,
+    /// The opt-in Files listing cannot discover a repository above its root.
+    direct_root: bool,
 }
 
 impl GitRunner {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = git_process(Some(self.checkout.as_path()));
         isolation::harden(&mut command);
+        if self.direct_root {
+            command
+                .env("GIT_DIR", ".git")
+                .env("GIT_COMMON_DIR", ".git")
+                .env("GIT_WORK_TREE", ".")
+                .arg("--no-optional-locks");
+        }
         command.stdin(Stdio::null());
         // Git for Windows cannot chdir into a deep subdirectory even with
         // core.longpaths. Keep the pathspec rooted at the checkout and make
@@ -368,6 +379,7 @@ fn detect_repo(
         checkout: GitWorktreePath::new(anchor)?,
         prefix: String::new(),
         deadline,
+        direct_root: false,
     };
     let top = runner.run_output(&["rev-parse", "--show-toplevel"], 64 * 1024)?;
     if !top.success || top.truncated {
@@ -1566,6 +1578,192 @@ mod tests {
             )
             .expect("review succeeds")
         }
+    }
+
+    #[test]
+    fn listed_status_restricts_rows_and_keeps_the_worktree_and_index_untouched() {
+        let fixture = RepoFixture::new();
+        fixture.git(&["config", "core.autocrlf", "false"]);
+        for name in [
+            "one",
+            "two",
+            "src/white space",
+            "private",
+            "other",
+            ".secret",
+        ] {
+            fixture.write(name, "initial\n");
+        }
+        fixture.write(".gitignore", "ignore-me\n");
+        fixture.commit("initial");
+        for name in [
+            "one",
+            "two",
+            "private",
+            "other",
+            ".secret",
+            "ignore-me",
+            "-option",
+            "設計",
+        ] {
+            fixture.write(name, "changed bytes\n");
+        }
+        fixture.git(&["add", "--", "two", "-option"]);
+        fixture.write("two", "changed again\n");
+        let before = dir_digest(&fixture.workspace);
+        let requests = std::cell::RefCell::new(Vec::new());
+        let status = listed_git_status(
+            &fixture.workspace,
+            &[
+                "one",
+                "src/white space",
+                "two",
+                "-option",
+                "設計",
+                ".secret",
+                "private",
+                "../outside",
+            ],
+            |path| path != "private",
+            |cmd| {
+                requests.borrow_mut().push(cmd.to_string());
+                true
+            },
+        )
+        .expect("listed status");
+        assert!(status.partial);
+        assert_eq!(
+            status.changes,
+            [
+                (0, " M".into()),
+                (2, "MM".into()),
+                (3, "A ".into()),
+                (4, "??".into())
+            ]
+        );
+        let commands = requests.borrow();
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|cmd| cmd.contains(" --no-renames --"))
+                .count(),
+            1
+        );
+        for private in [".secret", "ignore-me", "private", "other", "outside"] {
+            assert!(!commands.iter().any(|cmd| cmd.contains(private)));
+        }
+        assert_eq!(before, dir_digest(&fixture.workspace));
+    }
+
+    #[test]
+    fn listed_status_preserves_merge_conflicts_and_literal_paths() {
+        let fixture = RepoFixture::new();
+        fixture.write("conflict", "one\n");
+        fixture.commit("base");
+        fixture.git(&["checkout", "-q", "-b", "other"]);
+        fixture.write("conflict", "two\n");
+        fixture.commit("other");
+        fixture.git(&["checkout", "-q", "main"]);
+        fixture.write("conflict", "three\n");
+        fixture.commit("main");
+        let merge = git_process(Some(&fixture.workspace))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", null_config())
+            .args(["merge", "--no-edit", "other"])
+            .output()
+            .expect("synthetic conflict");
+        assert!(!merge.status.success());
+        fixture.write("[ab]", "literal");
+        fixture.write("a", "other");
+        let status = listed_git_status(
+            &fixture.workspace,
+            &["conflict", "[ab]"],
+            |_| true,
+            |_| true,
+        )
+        .expect("conflict");
+        assert_eq!(status.changes, [(0, "UU".into()), (1, "??".into())]);
+        assert!(!status.partial);
+    }
+
+    #[test]
+    fn listed_status_refuses_redirection_or_denials_and_rechecks_before_returning() {
+        let fixture = RepoFixture::new();
+        fixture.write("src/example", "nothing secret");
+        fixture.commit("base");
+        fixture.write("src/example", "new version");
+        let check = |path: &Path| listed_git_status(path, &["src/example"], |_| true, |_| true);
+        assert!(check(&fixture.workspace.join("src")).is_err());
+        assert!(check(&fixture.root).is_err());
+        let linked = fixture.root.join("linked");
+        fixture.git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "link",
+            &linked.to_string_lossy(),
+            "main",
+        ]);
+        assert!(check(&linked).is_err());
+        for denied in [".", ".git", ".git/HEAD", ".git/index", ".git/config"] {
+            assert!(listed_git_status(
+                &fixture.workspace,
+                &["src/example"],
+                |path| path != denied,
+                |_| true
+            )
+            .is_err());
+        }
+        for denied in [
+            "git",
+            "git config",
+            "git status",
+            "git status --porcelain=v1",
+            " -- src/example",
+        ] {
+            assert!(listed_git_status(
+                &fixture.workspace,
+                &["src/example"],
+                |_| true,
+                |cmd| !cmd.contains(denied)
+            )
+            .is_err());
+        }
+        let checks = std::cell::Cell::new(0);
+        let lost = listed_git_status(
+            &fixture.workspace,
+            &["src/example"],
+            |path| {
+                if path != "." {
+                    return true;
+                }
+                checks.set(checks.get() + 1);
+                checks.get() < 3
+            },
+            |_| true,
+        );
+        assert!(lost.is_err());
+        assert_eq!(checks.get(), 3);
+    }
+
+    #[test]
+    fn listed_status_never_invokes_fsmonitor_or_external_filters() {
+        let fixture = RepoFixture::new();
+        fixture.write("test.txt", "old\n");
+        fixture.write(".gitattributes", "*.txt filter=probe\n");
+        fixture.commit("base");
+        fixture.write("test.txt", "different\n");
+        fixture.git(&["config", "core.fsmonitor", "echo unsafe > monitor-ran"]);
+        let check = || listed_git_status(&fixture.workspace, &["test.txt"], |_| true, |_| true);
+        assert_eq!(
+            check().expect("fsmonitor disabled").changes,
+            [(0, " M".into())]
+        );
+        assert!(!fixture.workspace.join("monitor-ran").exists());
+        fixture.git(&["config", "filter.probe.clean", "echo unsafe > filter-ran"]);
+        assert!(check().is_err());
+        assert!(!fixture.workspace.join("filter-ran").exists());
     }
 
     fn git_in(directory: &Path, args: &[&str]) -> String {

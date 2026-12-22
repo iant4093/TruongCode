@@ -1746,8 +1746,17 @@ pub async fn workspace_file_stat(
 pub async fn list_workspace_tree(
     state: State<'_, Arc<AppRuntime>>,
     limit: Option<usize>,
+    expected_workspace: Option<String>,
+    status_ticket: Option<String>,
 ) -> Result<WorkspaceTreeListing, String> {
-    state.inner().list_workspace_tree(limit).await
+    state
+        .inner()
+        .list_workspace_tree(
+            limit,
+            expected_workspace.as_deref(),
+            status_ticket.as_deref(),
+        )
+        .await
 }
 
 /// T105: active workspace filesystem-watcher state for QA/debug (watched

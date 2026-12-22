@@ -117,6 +117,8 @@ pub enum CopyTarget {
     Reply,
     Id,
     Chat,
+    /// Open a separate local review. This alone cannot copy a path.
+    Directory,
 }
 
 /// Navigate relationships using fresh, workspace-scoped session rows.
@@ -289,6 +291,8 @@ pub enum Effect {
     CopyDebug(Uuid),
     /// Copy from the current view only.
     Copy(CopyTarget),
+    /// Confirm the current painted folder, never a path from a draft.
+    CopyDirectory(Uuid),
     /// Configure or confirm a readable transcript export for this chat.
     Export {
         session: Uuid,
@@ -1264,6 +1268,8 @@ pub enum Overlay {
     Aside(Box<super::aside::Menu>),
     /// A foreground-only, billed session goal or its stored progress.
     Goal(Box<super::goal::Menu>),
+    /// Local working directory for an explicit /copy dir.
+    DirectoryCopy(Box<super::clipboard::DirectoryCopy>),
     /// Visible attachments only, with a local first-frame thumbnail.
     Media(super::media::MediaViewer),
     /// Search current-session diagnostics without changing the draft.
@@ -1420,6 +1426,7 @@ impl Overlay {
                 | Overlay::Handoffs(_)
                 | Overlay::Aside(_)
                 | Overlay::Goal(_)
+                | Overlay::DirectoryCopy(_)
                 | Overlay::Diagnostics(_)
                 | Overlay::UsageHistory(_)
                 | Overlay::Stats(_)
@@ -3782,6 +3789,7 @@ impl AppState {
                 | Overlay::Handoffs(_)
                 | Overlay::Aside(_)
                 | Overlay::Goal(_)
+                | Overlay::DirectoryCopy(_)
                 | Overlay::Settings(_)
                 | Overlay::Export(_)
                 | Overlay::Fork(_)
@@ -3806,7 +3814,10 @@ impl AppState {
     /// session filter; `PermissionResolved` clears it through the normal
     /// reducer because that event carries no session id.
     pub fn present_permission(&mut self, request: PermissionRequest) {
-        let interrupted_review = matches!(self.overlay, Overlay::Aside(_) | Overlay::Goal(_));
+        let interrupted_review = matches!(
+            self.overlay,
+            Overlay::Aside(_) | Overlay::Goal(_) | Overlay::DirectoryCopy(_)
+        );
         if !matches!(&self.overlay, Overlay::Jobs(menu) if menu.owns(&request)) {
             self.interrupt_review();
         }
@@ -4054,7 +4065,10 @@ impl AppState {
             Overlay::Jobs(menu) => menu.step(delta > 0, false),
             Overlay::Workers(menu) => menu.step(delta > 0, false),
             Overlay::Diff(menu) => menu.scroll(delta > 0, 1),
-            Overlay::Handoffs(_) | Overlay::Aside(_) | Overlay::Goal(_) => {}
+            Overlay::Handoffs(_)
+            | Overlay::Aside(_)
+            | Overlay::Goal(_)
+            | Overlay::DirectoryCopy(_) => {}
             Overlay::Media(menu) => {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
@@ -4232,6 +4246,7 @@ impl AppState {
             | Overlay::Handoffs(_)
             | Overlay::Aside(_)
             | Overlay::Goal(_)
+            | Overlay::DirectoryCopy(_)
             | Overlay::Diagnostics(_)
             | Overlay::Todos(_)
             | Overlay::UsageHistory(_)

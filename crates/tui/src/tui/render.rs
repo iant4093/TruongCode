@@ -88,7 +88,9 @@ const MAX_COMPACTION_LINES: usize = 16;
 
 /// Render one complete frame of the TUI.
 pub fn draw(frame: &mut Frame, state: &AppState) {
-    if let Some(menu) = state.displayed_goal() {
+    if let Some(menu) = state.displayed_directory_copy() {
+        directory_copy(frame, menu);
+    } else if let Some(menu) = state.displayed_goal() {
         goal::draw(frame, menu);
     } else if let Some(menu) = state.displayed_aside() {
         aside::draw(frame, menu);
@@ -116,6 +118,18 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     }
     if !state.accepts_scrollbar() {
         state.scrollbar_input = None;
+    }
+    let directory = state
+        .displayed_directory_copy()
+        .map(|menu| directory_copy(frame, menu));
+    if let Overlay::DirectoryCopy(menu) = &mut state.overlay {
+        menu.disarm();
+        menu.visible = directory == Some(true);
+    }
+    if directory.is_some() {
+        super::theme::colors::finish(frame, state.monochrome());
+        state.debug.painted(start.elapsed());
+        return;
     }
     if let Some(menu) = state.displayed_goal() {
         let paint = goal::draw(frame, menu);
@@ -2214,6 +2228,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         | Overlay::Handoffs(_)
         | Overlay::Aside(_)
         | Overlay::Goal(_)
+        | Overlay::DirectoryCopy(_)
         | Overlay::Credentials(_) => {}
         Overlay::Lineage(_) => {
             add_key_hint(&mut spans, "↑↓", "select", theme);
@@ -3027,6 +3042,56 @@ fn visible_window(selected: usize, len: usize, height: usize) -> usize {
 // Modal overlays
 // ---------------------------------------------------------------------------
 
+/// Approval belongs to this draw only and requires every path cluster,
+/// including trailing blanks at a wrap boundary, to fit on the screen.
+fn directory_copy(frame: &mut Frame, menu: &super::clipboard::DirectoryCopy) -> bool {
+    let area = frame.area();
+    let theme = Theme::default();
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::new().style(theme.base()), area);
+    let room = usize::from(area.width.saturating_sub(2));
+    let path = &menu.path;
+    let rows = if room >= 34 && area.height >= 7 {
+        markdown::wrap_ranges(path, room, WrapMode::Hard)
+            .into_iter()
+            .map(|part| workspace_paths::path_line(&path[part]))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    if rows.is_empty()
+        || rows.len() + 6 > usize::from(area.height)
+        || rows.iter().any(|line| line.width() > room)
+    {
+        frame.render_widget(
+            Paragraph::new("Enlarge to copy · Esc cancels").style(theme.muted_style()),
+            area,
+        );
+        return false;
+    }
+    let rect = centered_rect(area, area.width, rows.len() as u16 + 6);
+    let block = modal_block("Copy working directory".into(), theme.accent, &theme);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let mut content = vec![Line::styled("Absolute path", theme.muted_style())];
+    content.extend(rows);
+    content.push(if menu.paste_blocked {
+        Line::styled("Paste ignored", theme.muted_style())
+    } else {
+        Line::default()
+    });
+    content.push(Line::styled(
+        "Other apps can read the clipboard",
+        Style::new().fg(theme.warning),
+    ));
+    content.push(Line::styled(
+        "Ctrl+Y Copy path   Esc Cancel",
+        Style::new().fg(theme.accent_soft),
+    ));
+    frame.render_widget(Paragraph::new(content), inner);
+    true
+}
+
 fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width);
     let height = height.min(area.height);
@@ -3058,7 +3123,8 @@ fn render_modal_overlays(
         | Overlay::Todos(_)
         | Overlay::Handoffs(_)
         | Overlay::Aside(_)
-        | Overlay::Goal(_) => {}
+        | Overlay::Goal(_)
+        | Overlay::DirectoryCopy(_) => {}
         Overlay::Lineage(menu) => render_lineage(frame, area, menu, theme),
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
         Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),

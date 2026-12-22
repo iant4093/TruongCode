@@ -176,6 +176,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X X or /export", "Save visible prompts and replies · Ctrl+Y confirms"),
     ("Ctrl+X B or /fork", "Branch before a prompt · /fork N copies through N"),
     ("/copy", "Copy the last reply · /copy id or /copy chat"),
+    ("/copy dir","Review working directory · Ctrl+Y copies the full path"),
     ("/goal", "Review an objective · /goal pause, resume or clear"),
     ("/context", "File text or folder names · . lists the project"),
     ("/reference", "List aliases or preview NAME/file#7-12 or NAME/dir/"),
@@ -1653,6 +1654,9 @@ impl AppState {
                 1
             });
             return Vec::new();
+        }
+        if matches!(self.overlay, Overlay::DirectoryCopy(_)) {
+            return self.directory_copy_key(key);
         }
         if matches!(self.overlay, Overlay::Goal(_)) {
             return self.goal_key(key);

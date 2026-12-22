@@ -4181,6 +4181,10 @@ export interface WorkspaceTreeListing {
   limit: number;
   /** True when the cap/walk was hit, so the tree may omit files. */
   truncated: boolean;
+  /** Opaque owner of this listing. A plain listing never invokes Git. */
+  git_ticket?: string;
+  /** Literal indices in this response, paired with porcelain v1 status codes. */
+  git_status?: { changes: Array<[number, string]>; partial: boolean };
 }
 
 /** One editor the host can open workspace files/folders in. */
@@ -4194,8 +4198,10 @@ export interface OpenInEditor {
 }
 
 /** Files tree: bounded (≤2000), sorted, `.gitignore`-aware workspace listing. */
-export function listWorkspaceTree(limit = 2000): Promise<WorkspaceTreeListing> {
-  return invoke<WorkspaceTreeListing>('list_workspace_tree', { limit });
+export function listWorkspaceTree(
+  limit = 2000, expectedWorkspace?: string, statusTicket?: string,
+): Promise<WorkspaceTreeListing> {
+  return invoke<WorkspaceTreeListing>('list_workspace_tree', { limit, expectedWorkspace, statusTicket });
 }
 
 /** Installed open-in editors (system default first, then VS Code/Cursor/Zed/Sublime). */

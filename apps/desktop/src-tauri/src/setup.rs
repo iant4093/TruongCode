@@ -24,7 +24,7 @@ use opencode_core::provider::ReasoningEffort;
 use opencode_integrations::config::{
     catalog_for, load_config, load_model_catalog, merge_model_catalogs, AuthStore, ConfigPaths,
 };
-use opencode_tui::runtime::canonicalize_workspace;
+use opencode_tui::{runtime::canonicalize_workspace, tui::commit_preference_change};
 use serde::{Deserialize, Serialize};
 
 /// Console page where an Anthropic API key can be created.
@@ -654,15 +654,19 @@ pub fn read_global_config(path: &Path) -> Result<toml::Table, String> {
     read_global_config_with_source(path).map(|(_, table)| table)
 }
 
-fn read_global_config_with_source(path: &Path) -> Result<(Option<String>, toml::Table), String> {
+pub(crate) fn read_global_config_with_source(
+    path: &Path,
+) -> Result<(Option<String>, toml::Table), String> {
     match fs::read_to_string(path) {
-        Ok(source) => source.parse::<toml::Table>().map(|table| (Some(source), table)).map_err(|error| {
-            format!(
-                "Your existing config at `{}` could not be read: {error}. Fix or remove the file, then retry.",
-                path.display()
-            )
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((None, toml::Table::new())),
+        Ok(source) => source
+            .parse::<toml::Table>()
+            .map(|table| (Some(source), table))
+            .map_err(|_| {
+                "Your existing config could not be read. Correct the TOML, then retry.".to_owned()
+            }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok((None, toml::Table::new()))
+        }
         Err(error) => Err(format!(
             "Could not read the config at `{}`: {error}",
             path.display()
@@ -696,13 +700,14 @@ pub fn apply_onboarding_config(config: &mut toml::Table, model: &str) {
 /// Only `default_model` is changed; every other key is preserved as written.
 /// Project-level config still wins over this global default on the next launch.
 pub fn persist_default_model(paths: &ConfigPaths, model: &str) -> Result<(), String> {
-    let mut config = read_global_config(&paths.global_config)?;
+    let (previous, mut config) = read_global_config_with_source(&paths.global_config)?;
     config.insert(
         "default_model".to_owned(),
         toml::Value::String(model.to_owned()),
     );
     let serialized = serialize_global_config(&config)?;
-    write_global_config(&paths.global_config, &serialized)
+    commit_preference_change(&paths.global_config, previous.as_deref(), Some(&serialized))
+        .map_err(str::to_owned)
 }
 
 /// Remember the reasoning variant picked in the composer as the global
@@ -748,7 +753,7 @@ impl ModelConfigEdit {
             toml::Value::String(effort.map_or("default", ReasoningEffort::as_str).to_owned()),
         );
         let written = serialize_global_config(&config)?;
-        write_global_config(&path, &written)?;
+        commit_preference_change(&path, original.as_deref(), Some(&written))?;
         Ok(Self {
             path,
             original,
@@ -758,10 +763,10 @@ impl ModelConfigEdit {
 
     pub(crate) fn rollback(self) {
         // Do not overwrite an intervening edit from another process.
-        if fs::read_to_string(&self.path).as_ref().ok() == Some(&self.written) {
-            if let Err(error) = restore_global_config(&self.path, self.original.as_deref()) {
-                tracing::warn!(%error, "failed to roll back model preferences");
-            }
+        if let Err(error) =
+            commit_preference_change(&self.path, Some(&self.written), self.original.as_deref())
+        {
+            tracing::warn!(%error, "could not roll back model preferences");
         }
     }
 }
@@ -1027,32 +1032,39 @@ pub fn serialize_global_config(config: &toml::Table) -> Result<String, String> {
 /// The document is written to a temporary file next to the target and renamed
 /// over it, so an interrupted write never leaves a half-written config.
 pub fn write_global_config(path: &Path, serialized: &str) -> Result<(), String> {
-    if let Some(parent) = path
+    use std::io::Write;
+    let directory = path
         .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent).map_err(|error| {
-            format!(
-                "Could not create the config directory `{}`: {error}",
-                parent.display()
-            )
-        })?;
-    }
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config.toml".to_owned());
-    let temporary = path.with_file_name(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
-    let result = fs::write(&temporary, serialized).and_then(|()| fs::rename(&temporary, path));
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!(
-            "Could not write the config at `{}`: {error}",
-            path.display()
-        ));
-    }
-    Ok(())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let save = || -> std::io::Result<()> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(directory)?;
+        let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+        staged.write_all(serialized.as_bytes())?;
+        staged.as_file().sync_all()?;
+        match path.symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                staged.persist_noclobber(path).map_err(|e| e.error)?;
+            }
+            Ok(meta) if meta.is_file() => {
+                staged.persist(path).map_err(|e| e.error)?;
+            }
+            _ => return Err(std::io::Error::other("invalid preference destination")),
+        }
+        Ok(())
+    };
+    save().map_err(|_| "Could not write the configuration. Check access and try again.".to_owned())
 }
+
+#[cfg(test)]
+mod global;
 
 #[cfg(test)]
 mod tests {

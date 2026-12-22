@@ -4,6 +4,7 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 import { FileText, Loader2, RefreshCw, Search, X } from 'lucide-react';
+import type { FileGitBadge } from '../lib/fileTreeGit';
 import type { PrepareFileMention } from '../lib/fileMention';
 import type { ContextMenuItem } from './ContextMenu';
 import { useFileMention } from './FileMention';
@@ -22,6 +23,7 @@ interface FilterResponse {
 }
 
 export function FileTreeFilter({
+  gitFiles,
   inputRef,
   open,
   value,
@@ -35,6 +37,7 @@ export function FileTreeFilter({
   prepareMention,
   onMenu,
 }: {
+  gitFiles?: ReadonlyMap<string, FileGitBadge>;
   inputRef: RefObject<HTMLInputElement | null>;
   open: boolean;
   value: string;
@@ -194,6 +197,7 @@ export function FileTreeFilter({
             {files.map((file, i) => {
               const selected = !loading && i === index;
               const current = file.path === activePath;
+              const status = loading ? undefined : gitFiles?.get(file.path);
               return (
                 <div
                   key={file.path}
@@ -202,7 +206,7 @@ export function FileTreeFilter({
                   aria-selected={selected}
                   aria-current={current || undefined}
                   aria-disabled={loading}
-                  aria-label={file.path}
+                  aria-label={status ? `${file.path}, ${status.label}` : file.path}
                   title={file.path}
                   className={'files-row is-file' + (selected ? ' is-active' : '') + (current ? ' is-open' : '')}
                   onPointerDown={(event) => mentions.start(event, file.path)}
@@ -222,6 +226,7 @@ export function FileTreeFilter({
                   </span>
                   <span className="files-row-name">{file.name}</span>
                   {file.dir && <span className="files-filter-dir">{file.dir}</span>}
+                  {status && <span className="files-git-mark" aria-hidden="true" data-git={status.tone} title={status.label}>{status.mark}</span>}
                 </div>
               );
             })}

@@ -13,6 +13,11 @@ impl AppState {
     /// request, invoke a shortcut, or submit a turn.
     pub fn handle_paste(&mut self, text: &str) {
         self.reset_interrupt();
+        if let super::state::Overlay::DirectoryCopy(menu) = &mut self.overlay {
+            menu.paste_blocked = true;
+            menu.disarm();
+            return;
+        }
         if matches!(self.overlay, super::state::Overlay::Credentials(_)) {
             if !self.credential_owner() {
                 self.close_overlay();

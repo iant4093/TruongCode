@@ -18732,6 +18732,33 @@ html[data-resolved-scheme='light'] .terminal-menu-separator {
   white-space: nowrap;
 }
 
+.files-git-toggle[aria-pressed="true"] {
+  color: var(--text-primary);
+  background: var(--surface-input);
+}
+
+.files-git-summary {
+  flex: none;
+  padding: 6px 12px 0;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.files-git-mark {
+  flex: none;
+  min-width: 14px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.files-git-mark[data-git="folder"] { font-size: 15px; }
+.files-git-mark[data-git="added"] { color: var(--ok); }
+.files-git-mark[data-git="changed"] { color: var(--warn-text); }
+.files-git-mark[data-git="conflict"] { color: var(--danger-text); }
+
 .files-notice {
   flex: none;
   margin: 6px 10px 2px;
@@ -26251,6 +26278,7 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
 }
 
 .files-toolbar-path {
+  margin-inline-end: auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;

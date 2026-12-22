@@ -1,4 +1,6 @@
 use super::*;
+#[path = "directory_copy.rs"]
+mod directory_copy;
 use crate::tui::state::CopyTarget;
 use crossterm::event::KeyEventKind;
 use opencode_core::permission::{PermissionAction, PermissionRequest};

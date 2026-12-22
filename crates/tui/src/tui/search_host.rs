@@ -217,7 +217,7 @@ impl Host {
                 .is_ok_and(|agent| agent == self.active_agent)
     }
 
-    fn directory_owner(&self) -> bool {
+    pub(super) fn directory_owner(&self) -> bool {
         let session = self.session_id;
         let Some(row) = self.prompt_owner(session) else {
             return false;
@@ -257,6 +257,10 @@ impl Host {
     }
 
     async fn status_caption(&self) -> Option<String> {
+        self.guarded_directory().await.map(|(_, label)| label)
+    }
+
+    pub(super) async fn guarded_directory(&self) -> Option<(super::directory::Listing, String)> {
         let access = Access::new(&self.runner)?;
         let listing = self.directory_listing("", &access)?;
         let relative = listing.relative.clone();
@@ -271,7 +275,12 @@ impl Host {
             return None;
         }
         let protected = reference_protection(&self.runtime, &self.secret_store).ok()?;
-        listing.caption(&access, &protected)
+        let label = listing.caption(&access, &protected)?;
+        Some((listing, label))
+    }
+
+    pub(super) fn directory_policy_current(&self) -> bool {
+        self.directory_policy()()
     }
 
     /// A command from the palette, a queued draft, or an internal status

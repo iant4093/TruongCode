@@ -372,6 +372,27 @@ impl AuthStore {
         save_key(&self.path, provider, key, Expected::Reviewed(expected))
     }
 
+    /// Save one reviewed provider during setup. Keep the rollback data
+    /// private, with no external keychain operation or credential in errors.
+    pub fn save_setup_key(
+        &self,
+        provider: &str,
+        key: &str,
+        expected: Option<&AuthRevision>,
+    ) -> Result<SetupKeyReceipt, ConfigError> {
+        let (writer, auth) = prepare_key(&self.path, provider, key, Expected::Reviewed(expected))?;
+        let previous = writer.read()?;
+        let text = encode_auth(&writer, &auth)?;
+        let written = Sha256::digest(text.as_bytes()).into();
+        write_auth_text(&writer, &text)?;
+        Ok(SetupKeyReceipt {
+            requested: self.path.clone(),
+            destination: writer.path.clone(),
+            previous,
+            written,
+        })
+    }
+
     fn invalid(&self, message: &str) -> ConfigError {
         ConfigError::Invalid {
             path: self.path.clone(),
@@ -563,6 +584,16 @@ fn save_key(
     key: &str,
     expected: Expected<'_>,
 ) -> Result<(), ConfigError> {
+    let (writer, auth) = prepare_key(auth_path, provider_id, key, expected)?;
+    write_auth_file(&writer, &auth)
+}
+
+fn prepare_key<'a>(
+    auth_path: &'a Path,
+    provider_id: &str,
+    key: &str,
+    expected: Expected<'_>,
+) -> Result<(Writer<'a>, AuthFile), ConfigError> {
     let provider_id = provider_id.trim();
     if provider_id.is_empty() {
         return Err(ConfigError::Invalid {
@@ -584,18 +615,61 @@ fn save_key(
         .entry(provider_id.to_owned())
         .or_default()
         .api_key = key.to_owned();
-    write_auth_file(&writer, &auth)
+    Ok((writer, auth))
+}
+
+/// One private onboarding write. Dropping a receipt keeps the saved key.
+/// Only its owner can explicitly request restoration after a failed startup.
+#[must_use]
+pub struct SetupKeyReceipt {
+    requested: PathBuf,
+    destination: PathBuf,
+    previous: Option<Zeroizing<String>>,
+    written: [u8; 32],
+}
+
+impl SetupKeyReceipt {
+    /// Return false if another edit now owns the credential store.
+    pub fn rollback(self) -> Result<bool, ConfigError> {
+        let (writer, _) = Writer::open(&self.requested)?;
+        if writer.path != self.destination {
+            return Ok(false);
+        }
+        let Some(current) = writer.read()? else {
+            return Ok(false);
+        };
+        if <[u8; 32]>::from(Sha256::digest(current.as_bytes())) != self.written {
+            return Ok(false);
+        }
+        match self.previous {
+            Some(original) => write_auth_text(&writer, &original)?,
+            None => {
+                writer.verify()?;
+                fs::remove_file(&writer.path).map_err(|source| ConfigError::Write {
+                    path: writer.path.clone(),
+                    source,
+                })?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn encode_auth(writer: &Writer<'_>, auth: &AuthFile) -> Result<Zeroizing<String>, ConfigError> {
+    toml::to_string_pretty(auth)
+        .map(Zeroizing::new)
+        .map_err(|_| ConfigError::Serialize {
+            path: writer.path.clone(),
+            message: "Cannot encode the local credential store.".to_owned(),
+        })
 }
 
 fn write_auth_file(writer: &Writer<'_>, auth: &AuthFile) -> Result<(), ConfigError> {
+    write_auth_text(writer, &encode_auth(writer, auth)?)
+}
+
+fn write_auth_text(writer: &Writer<'_>, serialized: &str) -> Result<(), ConfigError> {
     let path = &writer.path;
-    let serialized =
-        Zeroizing::new(
-            toml::to_string_pretty(auth).map_err(|_| ConfigError::Serialize {
-                path: path.to_path_buf(),
-                message: "Cannot encode the local credential store.".to_owned(),
-            })?,
-        );
     let temporary_path = temporary_path_for(path);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);

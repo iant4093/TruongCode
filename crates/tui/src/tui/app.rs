@@ -1094,6 +1094,9 @@ impl Host {
             self.state.scrollbar_input = None;
         }
         if matches!(event, Event::FocusLost) {
+            if matches!(self.state.overlay, Overlay::DirectoryCopy(_)) {
+                self.state.close_overlay();
+            }
             self.suspend_directory_view();
         } else if matches!(event, Event::FocusGained) {
             Box::pin(self.resume_directory_view()).await;
@@ -1159,6 +1162,7 @@ impl Host {
                             | Overlay::Handoffs(_)
                             | Overlay::Aside(_)
                             | Overlay::Goal(_)
+                            | Overlay::DirectoryCopy(_)
                     )
                 {
                     self.state.close_overlay();
@@ -1188,8 +1192,20 @@ impl Host {
                     match effect {
                         Effect::ShowStatus if show_folder => Box::pin(self.status_from_key()).await,
                         Effect::Copy(target) if !clipboard => {
-                            self.copy_from_key(key, target, super::clipboard::send_reviewed)
-                                .await
+                            Box::pin(self.copy_from_key(
+                                key,
+                                target,
+                                super::clipboard::send_reviewed,
+                            ))
+                            .await
+                        }
+                        Effect::CopyDirectory(id) if !clipboard => {
+                            Box::pin(self.confirm_directory_copy(
+                                key,
+                                id,
+                                super::clipboard::send_reviewed,
+                            ))
+                            .await
                         }
                         Effect::AsideAnswer(id) if !clipboard => {
                             self.answer_from_key(key, id, super::clipboard::send_reviewed)
@@ -1293,6 +1309,9 @@ impl Host {
             }
             Event::Resize(_, _) => {
                 self.state.invalidate_permission_frame();
+                if let Overlay::DirectoryCopy(menu) = &mut self.state.overlay {
+                    menu.disarm();
+                }
                 if let Overlay::Goal(menu) = &mut self.state.overlay {
                     menu.invalidate();
                 }
@@ -1419,7 +1438,10 @@ impl Host {
         }
         if matches!(
             self.state.overlay,
-            Overlay::Diagnostics(_) | Overlay::Todos(_) | Overlay::Palette(_)
+            Overlay::Diagnostics(_)
+                | Overlay::Todos(_)
+                | Overlay::Palette(_)
+                | Overlay::DirectoryCopy(_)
         ) && !matches!(effect, Effect::Quit | Effect::CancelTurn)
         {
             return;
@@ -1636,7 +1658,7 @@ impl Host {
             }
             Effect::CopyDebug(ticket) => self.state.copy_debug(ticket).await,
             // Only handle_terminal_event carries proof of a physical key.
-            Effect::AsideAnswer(_) => {}
+            Effect::AsideAnswer(_) | Effect::CopyDirectory(_) => {}
             Effect::Copy(_) => self
                 .state
                 .push_notice(NoticeKind::Warning, super::clipboard::DIRECT),
@@ -2216,6 +2238,7 @@ impl Host {
                     | Overlay::Handoffs(_)
                     | Overlay::Aside(_)
                     | Overlay::Goal(_)
+                    | Overlay::DirectoryCopy(_)
                     | Overlay::Diagnostics(_)
                     | Overlay::Todos(_)
                     | Overlay::Stats(_)
@@ -3744,6 +3767,7 @@ impl Host {
                         | Overlay::Handoffs(_)
                         | Overlay::Aside(_)
                         | Overlay::Goal(_)
+                        | Overlay::DirectoryCopy(_)
                 ) {
                     self.deferred_shell = Some(session_id);
                     return;

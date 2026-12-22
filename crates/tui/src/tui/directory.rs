@@ -127,6 +127,23 @@ pub(super) fn visible_folder(access: &Access, relative: &str) -> bool {
 }
 
 impl Listing {
+    /// Preserve the native spelling, including Windows separators.
+    /// A replacement character or invisible control would make the
+    /// absolute clipboard value impossible to verify on screen.
+    pub(super) fn copy_path(&self) -> Option<(&str, DirectoryId)> {
+        let path = self.cwd.to_str()?;
+        if path.len() > 8192
+            || !self.cwd.is_absolute()
+            || path.chars().any(|ch| {
+                crate::reference::lines::unsafe_character(ch)
+                    || matches!(ch, '\u{00ad}' | '\u{2060}'..='\u{206f}' | '\u{fffd}')
+            })
+        {
+            return None;
+        }
+        Some((path, self.cwd_identity))
+    }
+
     pub(super) fn caption(
         &self,
         access: &Access,

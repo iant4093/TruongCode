@@ -1,6 +1,6 @@
 // T32 workspace Files tree, hosted as the **Files** tab of the T72 unified
 // Workspace dock (it used to be an independent left drawer). The bounded,
-// `.gitignore`-aware `list_workspace_tree` host listing is unchanged:
+// `.gitignore`-aware listing supports optional Git markers on listed files,
 // expand/collapse directories, open files in the T17 read-only viewer, refresh,
 // active-file highlight, roving-focus keyboard navigation (↑/↓/←/→/Home/End/
 // Enter/Space), inline loading/error/empty/truncated states and the right-click
@@ -17,6 +17,7 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  GitBranch,
   Loader2,
   RefreshCw,
   SquareTerminal,
@@ -28,6 +29,7 @@ import { workspaceBasename } from '../lib/view';
 import type { PrepareFileMention } from '../lib/fileMention';
 import { useFileMention } from './FileMention';
 import { FileTreeFilter } from './FileTreeFilter';
+import { changedFolder, gitTicket, treeGitStatus, type FileGitBadge, type TreeGitStatus } from '../lib/fileTreeGit';
 import {
   FILES_EMPTY_LABEL,
   buildFileTree,
@@ -79,6 +81,8 @@ function isTreeKey(key: string): boolean {
 interface FilesPanelProps {
   open: boolean;
   workspacePath: string;
+  /** Change of active chat or agent invalidates opt-in and any pending badges. */
+  statusScope?: string;
   /** Workspace-relative path currently shown in the file viewer (if any). */
   activePath: string | null;
   /**
@@ -105,6 +109,7 @@ export function FilesPanel(props: FilesPanelProps) {
 function WorkspaceFiles({
   open,
   workspacePath,
+  statusScope,
   activePath,
   watchTick = 0,
   editors,
@@ -145,33 +150,61 @@ function WorkspaceFiles({
     setActiveTreePath(path);
   }, []);
 
-  // Load/refresh whenever the panel opens (and on the refresh button or a T105
-  // filesystem-watch batch). The current rows stay visible while refreshing;
-  // stale responses are ignored and the expanded set / selection survive.
+  const scope = useMemo(() => ({}), [statusScope]);
+  const [enabledFor, setEnabledFor] = useState<object | null>(null);
+  const showGit = enabledFor === scope;
+  const ticket = useRef<{ owner: object; value: string } | null>(null);
+  const pendingGit = useRef<Promise<void> | null>(null);
+  const request = useMemo(() => ({}), [scope, showGit, open, workspacePath, watchTick, refreshTick]);
+  const [answer, setAnswer] = useState<{ request: object; git: TreeGitStatus | null } | null>(null);
+  const git = open && showGit && answer?.request === request ? answer.git : null;
+
+  // Clear markers synchronously through the request identity, including
+  // A → B → A and a hidden pane reopening. Coalesce watcher bursts while
+  // Git is busy, without holding up ordinary listings or disabling status.
   useEffect(() => {
     if (!open) return;
     const id = ++requestRef.current;
     setLoading(true);
     setError(null);
-    void listWorkspaceTree()
-      .then((listing) => {
+    const prior = showGit && pendingGit.current;
+    async function load() {
+      if (prior) await prior;
+      if (id !== requestRef.current) return;
+      const token = showGit && ticket.current?.owner === scope ? ticket.current.value : undefined;
+      try {
+        const listing = await listWorkspaceTree(2000, workspacePath, token);
         if (id !== requestRef.current) return;
+        const received = gitTicket(listing.git_ticket);
+        // A rejected ticket can only be replaced by a new ordinary listing.
+        // A later watcher update cannot silently resume a different checkout.
+        ticket.current = received && (!showGit || received === token)
+          ? { owner: scope, value: received } : null;
         setFiles(listing.files.map((file) => file.path));
         setLimit(listing.limit);
         setTruncated(listing.truncated);
-        setLoading(false);
-      })
-      .catch((reason: unknown) => {
+        setAnswer({ request, git: treeGitStatus(listing, token) });
+      } catch (reason: unknown) {
         if (id !== requestRef.current) return;
         setFiles([]);
         setTruncated(false);
-        setLoading(false);
-        setError(describeError(reason));
+        setAnswer({ request, git: null });
+        setError(showGit ? 'Refresh Files or turn off Git status and try again.' : describeError(reason));
+      } finally {
+        if (id === requestRef.current) setLoading(false);
+      }
+    }
+    const task = load();
+    if (showGit) {
+      pendingGit.current = task;
+      void task.then(() => {
+        if (pendingGit.current === task) pendingGit.current = null;
       });
+    }
     return () => {
       if (requestRef.current === id) requestRef.current += 1;
     };
-  }, [open, refreshTick, workspacePath, watchTick]);
+  }, [open, workspacePath, scope, request, showGit]);
 
   // Keep ancestors of the file open in the viewer expanded so its row shows.
   useEffect(() => {
@@ -376,6 +409,17 @@ function WorkspaceFiles({
         )}
         <button
           type="button"
+          className="icon-button files-action files-git-toggle"
+          aria-label="Show Git status"
+          aria-pressed={showGit}
+          disabled={loading && !showGit}
+          title={showGit ? 'Hide Git status' : 'Show Git status for listed files'}
+          onClick={() => setEnabledFor(showGit ? null : scope)}
+        >
+          <GitBranch size={14} strokeWidth={1.7} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
           className="icon-button files-action"
           aria-label="Refresh files"
           title="Refresh files"
@@ -389,7 +433,17 @@ function WorkspaceFiles({
           />
         </button>
       </div>
+      {showGit && open && !error && (
+        <div className="files-git-summary muted" role="status">
+          {answer?.request !== request ? 'Checking Git status…'
+            : !git ? 'Git status unavailable for this project'
+              : git.partial ? `Partial Git status · ${pluralize(git.files.size, 'change')} shown`
+                : git.files.size ? `Git · ${pluralize(git.files.size, 'changed file')}`
+                  : 'No Git changes in listed files'}
+        </div>
+      )}
       <FileTreeFilter
+        gitFiles={git?.files}
         inputRef={filterRef}
         open={open}
         value={filter}
@@ -440,6 +494,8 @@ function WorkspaceFiles({
               >
                 {rows.map((row) => (
                   <TreeItem key={row.path} row={row} active={row.path === activeTreePath}
+                    status={row.kind === 'file' ? git?.files.get(row.path)
+                      : git?.folders.has(row.path) ? changedFolder : undefined}
                     selected={row.path === activePath} nodes={rowRefs}
                     mentions={prepareMention && row.kind === 'file' ? mentions : undefined}
                     onFocus={selectTreePath} onActivate={activateRow} onMenu={openRowMenu} />
@@ -454,7 +510,8 @@ function WorkspaceFiles({
 
 // Roving focus and viewer changes affect at most two rows. Keep the remaining
 // icons and refs intact, including while the file filter is being edited.
-const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus, onActivate, onMenu, mentions }: {
+const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus, onActivate, onMenu, mentions, status }: {
+  status?: FileGitBadge;
   mentions?: ReturnType<typeof useFileMention>;
   row: FileTreeRow;
   active: boolean;
@@ -475,7 +532,7 @@ const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus,
       aria-level={row.depth + 1}
       aria-expanded={isDirectory ? row.expanded : undefined}
       aria-selected={selected ? true : undefined}
-      aria-label={row.path}
+      aria-label={status ? `${row.path}, ${status.label}` : row.path}
       tabIndex={active ? 0 : -1}
       className={`files-row${isDirectory ? ' is-dir' : ' is-file'}${
         active ? ' is-active' : ''
@@ -515,6 +572,7 @@ const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus,
         )}
       </span>
       <span className="files-row-name">{row.name}</span>
+      {status && <span className="files-git-mark" aria-hidden="true" data-git={status.tone} title={status.label}>{status.mark}</span>}
     </div>
   );
 });

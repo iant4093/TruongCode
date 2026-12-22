@@ -920,6 +920,10 @@ import {
   type DeltaEvent,
 } from './lib/streamCoalescer';
 
+function streamDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && (document.visibilityState === 'hidden' || document.hidden === true);
+}
+
 type Phase = 'loading' | 'setup' | 'ready';
 type ToastKind = NoticeKind;
 
@@ -6301,8 +6305,8 @@ export function App() {
 
   // --- Streaming delta coalescer ------------------------------------------
   // Consecutive `text_delta` / `reasoning_delta` events are buffered and folded
-  // in at most one state update per animation frame (50 ms timer fallback when
-  // frames are paused in a hidden tab). Every non-delta event and every
+  // in at most one state update per visible frame, with no scheduled wakes
+  // for a hidden document. Every non-delta event and every
   // explicit action flushes synchronously first, so event ordering and the
   // final `turn_finished` state are exact.
   function applyPendingDeltas(events: readonly DeltaEvent[]) {
@@ -6334,7 +6338,9 @@ export function App() {
 
   function getDeltaCoalescer(): DeltaCoalescer {
     if (deltaCoalescerRef.current === null) {
-      deltaCoalescerRef.current = new DeltaCoalescer({ flush: applyPendingDeltas });
+      deltaCoalescerRef.current = new DeltaCoalescer({
+        flush: applyPendingDeltas, hidden: streamDocumentHidden(),
+      });
     }
     return deltaCoalescerRef.current;
   }
@@ -6539,6 +6545,7 @@ export function App() {
   function handleQuestionAsked(payload: PendingQuestion) {
     if (!isPendingQuestionPayload(payload) || questionReplies.retired(payload.id)) return;
     if (ref.current.phase !== 'ready') return;
+    flushPendingDeltas();
     // T69: a duplicate `question-asked` event (or one racing the pending-queue
     // reload) must not chime or notify a second time — only a newly queued
     // question does.
@@ -6579,6 +6586,7 @@ export function App() {
    *  or cancelled). The command return value is handled the same way. */
   function handleQuestionResolved(payload: QuestionResolvedEvent) {
     if (!isQuestionResolvedPayload(payload)) return;
+    flushPendingDeltas();
     questionReplies.retire(payload.id);
     update((s) => {
       const questions = applyQuestionResolved(s.questions, payload);
@@ -6663,6 +6671,7 @@ export function App() {
   function handleSecretRequested(payload: PendingSecretRequest) {
     if (!isPendingSecretRequestPayload(payload) || secretReplies.retired(payload.id) ||
         ref.current.phase !== 'ready') return;
+    flushPendingDeltas();
     if (ref.current.secretRequests.pending.some((item) => item.id === payload.id)) {
       noteSecretConflict(payload);
       return;
@@ -6687,6 +6696,7 @@ export function App() {
 
   function handleSecretResolved(payload: SecretRequestResolvedEvent) {
     if (!isSecretRequestResolvedPayload(payload)) return;
+    flushPendingDeltas();
     const request = ref.current.secretRequests.pending.find((item) => item.id === payload.id);
     const claim = secretClaim.current;
     const choice = claim && claim.request === request && payload.status !== 'cancelled' ? claim.choice : undefined;
@@ -18360,6 +18370,7 @@ export function App() {
 
     const onKeydown = (event: KeyboardEvent) => actionsRef.current.handleKeydown(event);
     const onFocus = () => {
+      deltaCoalescerRef.current?.setHidden(streamDocumentHidden());
       windowFocusedRef.current = true;
       actionsRef.current.handleWindowFocus();
     };
@@ -18373,8 +18384,10 @@ export function App() {
         draftRead.current = null;
       }
     };
-    const onVisibilityForNotify = () => {
-      if (typeof document !== 'undefined' && document.hidden) windowFocusedRef.current = false;
+    const onVisibility = () => {
+      const hidden = streamDocumentHidden();
+      if (hidden) windowFocusedRef.current = false;
+      deltaCoalescerRef.current?.setHidden(hidden);
     };
     // System colour scheme follows the OS live (resolvedScheme attr drives CSS).
     const schemeQuery =
@@ -18389,13 +18402,6 @@ export function App() {
     window.addEventListener('pointerdown', disarmPanelClose, true);
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
-    document.addEventListener('visibilitychange', onVisibilityForNotify);
-    // Tab visibility: flush buffered deltas when the tab hides (animation
-    // frames pause) and when it returns (background timers may be throttled).
-    // The 50 ms fallback timer still covers a hidden tab on its own.
-    const onVisibility = () => {
-      deltaCoalescerRef.current?.flushNow();
-    };
     document.addEventListener('visibilitychange', onVisibility);
 
     // Version + update progress are additive: a plain browser preview (or a
@@ -18553,7 +18559,6 @@ export function App() {
       window.removeEventListener('pointerdown', disarmPanelClose, true);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onBlur);
-      document.removeEventListener('visibilitychange', onVisibilityForNotify);
       document.removeEventListener('visibilitychange', onVisibility);
       unlisten?.();
       unlistenUpdates?.();
@@ -19694,6 +19699,7 @@ export function App() {
         <FilesPanel
           key={dockScope && 'files-' + dockScope}
           open={filesDockActive}
+          statusScope={JSON.stringify([board.activeSessionId, board.agent])}
           prepareMention={prepareFileMention}
           workspacePath={board.workspacePath}
           activePath={state.fileViewerOpen ? state.fileViewerPath : null}

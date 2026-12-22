@@ -1474,6 +1474,86 @@ fn diff_text_find_is_private_and_restores_the_first_file_in_both_terminal_layout
 }
 
 #[test]
+fn directory_copy_previews_are_private_in_both_layouts_and_require_a_full_frame() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        let dir = paths.workspace_root.join("DIR_CLIP_PRIVATE");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.canonicalize().unwrap();
+        assert!(db
+            .set_manual_directory(row.id, &row.workspace_path, "DIR_CLIP_PRIVATE")
+            .unwrap());
+        term.send(b"/copy dir\r\r");
+        term.wait("Copy working directory");
+        term.wait("Ctrl+Y Copy path");
+        term.wait("\x1b[?25l");
+        // A second Enter is deliberately queued above. Require the
+        // subsequent paste acknowledgement before resizing, so a pending
+        // redraw cannot impersonate the resize event.
+        // No real clipboard shortcut here. Successful copies are covered
+        // by an injected test transport in the host suite.
+        term.send(b"\x1b[200~Ctrl+Y\r\x1b[201~");
+        term.wait("Paste");
+        term.wait("ignored");
+        term.wait("\x1b[?25l");
+        let start = term.mark;
+        term.resize(8, 31);
+        term.wait("Enlarge to copy");
+        term.wait("\x1b[?25l");
+        let narrow = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        assert!(
+            !narrow.contains("DIR_CLIP_PRIVATE") && !narrow.contains("Ctrl+Y"),
+            "{narrow}"
+        );
+        term.resize(20, 212);
+        term.wait("Copy working directory");
+        term.wait("Absolute path");
+        term.wait(path.to_str().unwrap());
+        term.wait("Paste ignored");
+        term.wait("Ctrl+Y Copy path");
+        term.wait("Esc Cancel");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        // The first differential frame can skip the unchanged blank
+        // between /copy and dir. Force a complete redraw of the draft.
+        term.resize(21, 211);
+        term.wait_for_draft_frame("/copy dir");
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        term.shutdown();
+        let all = String::from_utf8_lossy(&term.bytes);
+        assert!(!all.contains("\x1b]52;") && !all.contains("Copied to clipboard"));
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "DIR_CLIP_PRIVATE",
+            "/copy dir",
+            "Copy working directory",
+            "Ctrl+Y Copy path",
+        ] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

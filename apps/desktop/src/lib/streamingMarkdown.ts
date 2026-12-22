@@ -63,6 +63,7 @@ export class StreamingMarkdown {
   readonly tail: Text;
   private prefix?: HTMLDivElement;
   private source = '';
+  private run?: symbol;
   private frozen = false;
   private readonly budget = { left: MAX_TOKENS };
 
@@ -71,8 +72,12 @@ export class StreamingMarkdown {
     root.replaceChildren(this.tail);
   }
 
-  append(text: string): boolean {
-    if (!text.startsWith(this.source)) return false;
+  append(text: string, run?: symbol): boolean {
+    // A snapshot replacement, a fork, or an out-of-order render must not
+    // borrow an unrelated response's prefix, formatting or selection.
+    if (text.length < this.source.length ||
+        ((!run || run !== this.run) && !text.startsWith(this.source))) return false;
+    this.run = run;
     if (text.length > this.source.length) this.tail.appendData(text.slice(this.source.length));
     this.source = text;
     return true;

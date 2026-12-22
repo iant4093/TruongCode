@@ -1,15 +1,20 @@
-//! A parsed copy effect is not authorization. Dispatch only from the same
-//! physical Enter that submitted an eligible draft in the foreground chat.
+//! Explicit terminal gestures only. Copying a directory additionally
+//! requires a separate physical confirmation of its complete local path.
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
 
 use super::{Host, NoticeKind};
 use crate::{
     runtime::aside::Guard,
     tui::{
-        clipboard::{checked, selection::Action, Intent, DIRECT},
-        state::CopyTarget,
+        clipboard::{checked, selection::Action, DirectoryCopy, Intent, DIRECT},
+        state::{CopyTarget, Overlay},
+        workspace::DirectoryId,
     },
 };
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+const UNAVAILABLE: &str = "Folder unavailable or changed. Nothing copied.";
 
 impl Host {
     // Another client can archive or move this chat while it is still
@@ -29,11 +34,11 @@ impl Host {
                 if *id==primary && path==&row.workspace_path && (row.parent_id.is_some() || *created==row.created_at)))
     }
 
-    fn clipboard_text(
+    fn clipboard_intent(
         &mut self,
         key: KeyEvent,
         target: CopyTarget,
-    ) -> Result<zeroize::Zeroizing<String>, &'static str> {
+    ) -> Result<Box<Intent>, &'static str> {
         let state = &mut self.state;
         let Some(intent) = state.composer.copy_intent.take() else {
             return Err(DIRECT);
@@ -47,7 +52,7 @@ impl Host {
         {
             return Err(DIRECT);
         }
-        checked(&self.state, target, &self.copy_guard()?)
+        Ok(intent)
     }
 
     fn copy_guard(&self) -> Result<Guard, &'static str> {
@@ -116,17 +121,109 @@ impl Host {
         target: CopyTarget,
         send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
     ) {
-        match self.clipboard_text(key, target) {
+        let intent = self.clipboard_intent(key, target);
+        if target == CopyTarget::Directory {
+            let result = match intent {
+                Ok(intent) => self.review_directory_copy(intent).await,
+                Err(reason) => Err(reason),
+            };
+            if let Err(reason) = result {
+                self.state.push_notice(NoticeKind::Warning, reason);
+            }
+            return;
+        }
+        match intent.and_then(|_| checked(&self.state, target, &self.copy_guard()?)) {
             Err(reason) => self.state.push_notice(NoticeKind::Warning, reason),
-            Ok(text) => match send(&text).await {
-                Ok(note) => {
-                    self.state.composer.clear();
-                    self.state.push_notice(NoticeKind::Info, note);
-                }
-                Err(_) => self
-                    .state
-                    .push_notice(NoticeKind::Error, "Clipboard unavailable."),
-            },
+            Ok(text) => self.send_copy(&text, send).await,
+        }
+    }
+
+    /// Only the final native spelling can reach the clipboard. The location
+    /// can change outside this terminal, so obtain fresh guarded metadata
+    /// both when opening the review and after the confirming key.
+    async fn clipboard_directory(&self) -> Result<(Zeroizing<String>, DirectoryId), &'static str> {
+        if !self.state.overlay.is_none()
+            || self.active_clipboard.is_some()
+            || self.state.has_files()
+            || !self.live_tabs.is_empty()
+            || !self.state.tabs.running.is_empty()
+            || !self.directory_owner()
+        {
+            return Err(UNAVAILABLE);
+        }
+        let (listing, _) = self.guarded_directory().await.ok_or(UNAVAILABLE)?;
+        let (path, id) = listing.copy_path().ok_or(UNAVAILABLE)?;
+        let guard = self.copy_guard()?;
+        if !guard.safe(path)
+            || !guard.safe(&opencode_core::normalize_path(std::path::Path::new(path)))
+            || !self.directory_policy_current()
+            || !self.directory_owner()
+            || !self.still_here(&listing)
+        {
+            return Err(UNAVAILABLE);
+        }
+        Ok((Zeroizing::new(path.to_owned()), id))
+    }
+
+    async fn review_directory_copy(&mut self, intent: Box<Intent>) -> Result<(), &'static str> {
+        let (path, identity) = self.clipboard_directory().await?;
+        if Intent::current(&self.state).as_ref() != Some(&intent)
+            || !self.state.composer.copy_origin()
+        {
+            return Err(DIRECT);
+        }
+        self.state.composer.copy_intent = Some(intent.clone());
+        let review = DirectoryCopy::new(&self.state, intent, path, identity);
+        self.state.overlay = Overlay::DirectoryCopy(Box::new(review));
+        self.state.suppress_repeat = true;
+        Ok(())
+    }
+
+    pub(super) async fn confirm_directory_copy(
+        &mut self,
+        key: KeyEvent,
+        ticket: Uuid,
+        send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
+    ) {
+        if !matches!(&self.state.overlay,Overlay::DirectoryCopy(menu) if menu.ticket==Some(ticket))
+        {
+            return;
+        }
+        let Overlay::DirectoryCopy(menu) =
+            std::mem::replace(&mut self.state.overlay, Overlay::None)
+        else {
+            return;
+        };
+        self.state.reset_interrupt();
+        self.state.suppress_repeat = true;
+        if !DirectoryCopy::confirms(key) || !menu.current(&self.state) {
+            return;
+        }
+        let current = self.clipboard_directory().await;
+        if !menu.current(&self.state) {
+            return;
+        }
+        self.state.composer.copy_intent = None;
+        if !current.is_ok_and(|(path, identity)| identity == menu.identity && path == menu.path) {
+            self.state.push_notice(NoticeKind::Warning, UNAVAILABLE);
+            return;
+        }
+        self.send_copy(&menu.path, send).await;
+    }
+
+    async fn send_copy(
+        &mut self,
+        text: &str,
+        send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
+    ) {
+        match send(text).await {
+            Ok(note) => {
+                self.state.composer.clear();
+                self.state.push_notice(NoticeKind::Info, note);
+            }
+            Err(_) => self
+                .state
+                .push_notice(NoticeKind::Error, "Clipboard unavailable."),
         }
     }
 }

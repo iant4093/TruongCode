@@ -94,6 +94,7 @@ mod followups;
 mod fork;
 mod fork_picker;
 pub(crate) mod global_settings;
+pub use global_settings::commit_preference_change;
 mod goal;
 mod jobs_output;
 mod leader;

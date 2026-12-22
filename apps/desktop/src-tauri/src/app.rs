@@ -157,9 +157,9 @@ use crate::settings::{
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, prepare_custom_provider,
-    read_global_config, restore_global_config, restore_text_file, serialize_global_config,
-    validate_api_key, validate_provider_model, validate_workspace, write_global_config,
-    CustomProviderInput, ModelConfigEdit, SetupInfo, CUSTOM_LOCAL_KEY_PLACEHOLDER,
+    read_global_config, read_global_config_with_source, serialize_global_config, validate_api_key,
+    validate_provider_model, validate_workspace, CustomProviderInput, ModelConfigEdit, SetupInfo,
+    CUSTOM_LOCAL_KEY_PLACEHOLDER,
 };
 use crate::updater::UpdateLockGuard;
 use crate::workspace_watch::{
@@ -167,6 +167,7 @@ use crate::workspace_watch::{
     MAX_CHANGED_PATHS, WATCH_DEBOUNCE_MS, WATCH_MAX_BATCH_MS,
 };
 use crate::worktrees::{WorktreeCreateResult, WorktreeList, WorktreeSettings};
+use opencode_tui::tui::commit_preference_change;
 
 /// The chat or unsent draft that owned the model, agent or effort picker.
 /// The effective model includes any primary agent override.
@@ -596,8 +597,21 @@ impl DesktopOptions {
     }
 }
 
+struct FilesScope {
+    listing: Arc<crate::workspace_files::TreeOwner>,
+    session: Option<Uuid>,
+    agent: String,
+}
+
+impl FilesScope {
+    fn owns(&self, state: &Inner) -> bool {
+        self.session == state.session.as_ref().map(|s| s.id) && self.agent == state.agent
+    }
+}
+
 /// Mutable state guarded by one short-lived Tokio mutex.
 struct Inner {
+    tree_owner: Option<FilesScope>,
     context_picker: std::sync::Weak<local_context::Owner>,
     reference_management: Option<local_context::Management>,
     request_draft: std::sync::Weak<request_draft::Owner>,
@@ -696,6 +710,7 @@ struct Inner {
 impl Inner {
     fn new(mode: AgentMode) -> Self {
         Self {
+            tree_owner: None,
             context_picker: std::sync::Weak::new(),
             reference_management: None,
             request_draft: std::sync::Weak::new(),
@@ -739,10 +754,47 @@ impl Inner {
         }
     }
 
+    fn tree_is_current(
+        &self,
+        display: &Arc<Runtime>,
+        runner: Option<&Arc<AgentRunner>>,
+        ticket: Uuid,
+    ) -> bool {
+        !self.retired
+            && !self.transitioning
+            && !self.display_switching
+            && self
+                .runtime
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, display))
+            && self
+                .tree_owner
+                .as_ref()
+                .is_some_and(|scope| scope.listing.ticket == ticket && scope.owns(self))
+            && self
+                .session
+                .as_ref()
+                .is_none_or(|s| s.workspace_path == display.workspace_key)
+            && match (runner, self.runner.as_ref()) {
+                (Some(a), Some(b)) => {
+                    Arc::ptr_eq(a, b) && a.config().workspace_root == display.workspace_root
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     /// T70: recompute the derived `busy` / `running_session_id` summary from
     /// the per-session registry and the displayed session. Call after any
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
+        if self
+            .tree_owner
+            .as_ref()
+            .is_some_and(|scope| !scope.owns(self))
+        {
+            self.tree_owner = None;
+        }
         if self
             .request_draft
             .upgrade()
@@ -5606,17 +5658,103 @@ impl AppRuntime {
         crate::workspace_files::stat_file(&runtime.workspace_root, path)
     }
 
-    /// T32 workspace Files tree: bounded (≤2000), sorted, `.gitignore`-aware
-    /// workspace file list; directories are derived from the paths in the UI.
+    /// The opt-in status request must identify the exact listing owner.
+    /// A plain listing mints a fresh ticket without starting Git.
     pub async fn list_workspace_tree(
         &self,
         limit: Option<usize>,
+        expected_workspace: Option<&str>,
+        status_ticket: Option<&str>,
     ) -> Result<crate::workspace_files::WorkspaceTreeListing, String> {
+        const STALE: &str = "The active project changed. Refresh Files and try again.";
         let runtime = self.require_runtime().await?;
-        Ok(crate::workspace_files::list_tree_files(
-            &runtime.workspace_root,
-            limit,
-        ))
+        if expected_workspace.is_some_and(|key| key.is_empty() || key != runtime.workspace_key)
+            || (status_ticket.is_some() && expected_workspace.is_none())
+        {
+            return Err(STALE.into());
+        }
+        let requested = status_ticket
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| STALE)?;
+        let fresh = if expected_workspace.is_some() && requested.is_none() {
+            crate::workspace_files::TreeOwner::capture(&runtime)
+        } else {
+            None
+        };
+        let (owner, runner) = {
+            let mut state = self.inner.lock().await;
+            if state.retired
+                || !state
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|r| Arc::ptr_eq(r, &runtime))
+            {
+                return Err(STALE.into());
+            }
+            let owner = if let Some(ticket) = requested {
+                state
+                    .tree_owner
+                    .as_ref()
+                    .filter(|scope| scope.listing.ticket == ticket && scope.owns(&state))
+                    .map(|scope| scope.listing.clone())
+            } else if expected_workspace.is_some() {
+                state.tree_owner = fresh.clone().map(|listing| FilesScope {
+                    listing,
+                    session: state.session.as_ref().map(|s| s.id),
+                    agent: state.agent.clone(),
+                });
+                fresh
+            } else {
+                None
+            };
+            (owner, state.runner.clone())
+        };
+        let display = runtime.clone();
+        let inner = self.inner.clone();
+        let expected_runner = runner.clone();
+        let mut result = tokio::task::spawn_blocking(move || {
+            let mut listing =
+                crate::workspace_files::list_tree_files(&display.workspace_root, limit);
+            let Some(owner) = owner.filter(|o| o.current(&display)) else {
+                return listing;
+            };
+            listing.git_ticket = Some(owner.ticket);
+            if requested.is_some() {
+                let active = || {
+                    inner.try_lock().is_ok_and(|state| {
+                        state.tree_is_current(&display, runner.as_ref(), owner.ticket)
+                    })
+                };
+                listing.git_status = owner.status(
+                    &display,
+                    runner
+                        .as_ref()
+                        .map(|r| r.config().permission_requester.clone()),
+                    &listing.files,
+                    active,
+                );
+            }
+            listing
+        })
+        .await
+        .map_err(|_| "Files are unavailable. Try refreshing the list.")?;
+        let state = self.inner.lock().await;
+        if state.retired
+            || !state
+                .runtime
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, &runtime))
+        {
+            return Err(STALE.into());
+        }
+        if result.git_ticket.is_some_and(|ticket| {
+            !state.tree_is_current(&runtime, expected_runner.as_ref(), ticket)
+        }) {
+            result.git_ticket = None;
+            result.git_status = None;
+        }
+        Ok(result)
     }
 
     /// Detect only editors usable from the displayed workspace.
@@ -5899,11 +6037,14 @@ impl AppRuntime {
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
             let paths = runtime.loaded.paths.clone();
-            let previous_text = std::fs::read_to_string(&paths.global_config).ok();
-            let mut raw = read_global_config(&paths.global_config)?;
+            let (previous_text, mut raw) = read_global_config_with_source(&paths.global_config)?;
             apply_permission(&mut raw, action, effect)?;
             let serialized = serialize_global_config(&raw)?;
-            write_global_config(&paths.global_config, &serialized)?;
+            commit_preference_change(
+                &paths.global_config,
+                previous_text.as_deref(),
+                Some(&serialized),
+            )?;
             let mode = self.inner.lock().await.mode;
             let model_id = runtime.model.id.clone();
             let new_runtime = match build_runtime(
@@ -5918,7 +6059,11 @@ impl AppRuntime {
             {
                 Ok(new_runtime) => new_runtime,
                 Err(error) => {
-                    let _ = restore_global_config(&paths.global_config, previous_text.as_deref());
+                    let _ = commit_preference_change(
+                        &paths.global_config,
+                        Some(&serialized),
+                        previous_text.as_deref(),
+                    );
                     return Err(format!("failed to apply the permission change: {error}"));
                 }
             };
@@ -5928,7 +6073,11 @@ impl AppRuntime {
                 if state.retired {
                     drop(state);
                     retire_runtime(Some(new_bridge), Some(new_runtime)).await;
-                    let _ = restore_global_config(&paths.global_config, previous_text.as_deref());
+                    let _ = commit_preference_change(
+                        &paths.global_config,
+                        Some(&serialized),
+                        previous_text.as_deref(),
+                    );
                     return Err("the TruongCode runtime has been shut down".to_owned());
                 }
                 let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
@@ -6067,11 +6216,10 @@ impl AppRuntime {
                 })?;
             }
             let paths = runtime.loaded.paths.clone();
-            let previous_text = std::fs::read_to_string(&paths.global_config).ok();
-            let mut raw = read_global_config(&paths.global_config)?;
+            let (previous_text,mut raw)=read_global_config_with_source(&paths.global_config)?;
             apply_title_model(&mut raw, requested.as_deref())?;
             let serialized = serialize_global_config(&raw)?;
-            write_global_config(&paths.global_config, &serialized)?;
+            commit_preference_change(&paths.global_config,previous_text.as_deref(),Some(&serialized))?;
             let mode = self.inner.lock().await.mode;
             let model_id = runtime.model.id.clone();
             let new_runtime =
@@ -6088,7 +6236,7 @@ impl AppRuntime {
                     Ok(new_runtime) => new_runtime,
                     Err(error) => {
                         let _ =
-                            restore_global_config(&paths.global_config, previous_text.as_deref());
+                            commit_preference_change(&paths.global_config,Some(&serialized),previous_text.as_deref());
                         return Err(format!(
                             "failed to apply the title-generation model: {error}"
                         ));
@@ -6100,7 +6248,7 @@ impl AppRuntime {
                 if state.retired {
                     drop(state);
                     retire_runtime(Some(new_bridge), Some(new_runtime)).await;
-                    let _ = restore_global_config(&paths.global_config, previous_text.as_deref());
+                    let _ = commit_preference_change(&paths.global_config,Some(&serialized),previous_text.as_deref());
                     return Err("the TruongCode runtime has been shut down".to_owned());
                 }
                 let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
@@ -6456,8 +6604,7 @@ impl AppRuntime {
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
             let paths = runtime.loaded.paths.clone();
-            let previous_text = std::fs::read_to_string(&paths.global_config).ok();
-            let mut raw = read_global_config(&paths.global_config)?;
+            let (previous_text, mut raw) = read_global_config_with_source(&paths.global_config)?;
             if !mutate(&runtime, &mut raw)? {
                 return Ok(());
             }
@@ -6487,17 +6634,12 @@ impl AppRuntime {
     ) -> Result<(), String> {
         let path = &runtime.loaded.paths.global_config;
         if let Some(text) = serialized {
-            write_global_config(path, text)?;
+            commit_preference_change(path, previous_text, Some(text))?;
         }
         let rollback = || {
-            // A later external save owns the file. Never restore over it.
+            // Recheck the written bytes while holding the same lock used by terminal saves.
             if let Some(saved) = serialized {
-                if std::fs::read_to_string(path)
-                    .as_deref()
-                    .is_ok_and(|current| current == saved)
-                {
-                    let _ = restore_global_config(path, previous_text);
-                }
+                let _ = commit_preference_change(path, Some(saved), previous_text);
             }
         };
         let mode = self.inner.lock().await.mode;
@@ -7449,6 +7591,7 @@ impl AppRuntime {
                 return self.snapshot().await;
             }
             state.goal_review = None;
+            state.tree_owner = None;
             // No active session yet: keep the selection pending; `send_prompt`
             // persists it when it creates the session on demand.
             let Some(session) = state.session.clone() else {
@@ -8048,6 +8191,12 @@ impl AppRuntime {
         let paths = self.paths_for(&workspace_path)?;
         let bundled = load_model_catalog(None)
             .map_err(|error| format!("Could not load the bundled model catalog: {error}"))?;
+        // Capture the catalog before parsing it, so any overlapping save
+        // makes the eventual comparison fail instead of replacing new models.
+        let user_catalog_path = paths.user_model_catalog();
+        let previous_user_catalog = custom_provider
+            .as_ref()
+            .and_then(|_| std::fs::read_to_string(&user_catalog_path).ok());
         let prepared_custom = match &custom_provider {
             Some(input) => Some(prepare_custom_provider(&paths, &bundled, input)?),
             None => None,
@@ -8104,39 +8253,65 @@ impl AppRuntime {
                 )
             })?;
         }
-        let mut global_config = read_global_config(&paths.global_config)?;
+        let (previous_global, mut global_config) =
+            read_global_config_with_source(&paths.global_config)?;
         apply_onboarding_config(&mut global_config, &model_id);
         let serialized = serialize_global_config(&global_config)?;
-        let previous_global = std::fs::read_to_string(&paths.global_config).ok();
-        let previous_auth = std::fs::read_to_string(&paths.auth_file).ok();
-        let user_catalog_path = paths.user_model_catalog();
-        let previous_user_catalog = std::fs::read_to_string(&user_catalog_path).ok();
+        let reviewed_profile = if pasted_key.is_some() || custom_active {
+            paths
+                .auth_store()
+                .load()
+                .map_err(|_| "Cannot review the saved provider profile.")?
+                .providers
+                .get(&provider_id)
+                .map(|profile| profile.revision())
+        } else {
+            None
+        };
 
         self.begin_transition().await?;
         let result: Result<(), String> = async {
             if self.inner.lock().await.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
             }
+            let mut key_receipt = None;
+            let mut catalog_written = false;
+            let mut global_written = false;
             let write_result: Result<(), String> = async {
                 let auth = paths.auth_store();
-                if let Some(key) = &pasted_key {
-                    auth.save_api_key(&provider_id, key)
-                        .map_err(|error| format!("Could not save your API key: {error}"))?;
-                } else if custom_active {
-                    let has_key = auth
-                        .has_api_key_with_env(provider_spec, |name| std::env::var(name).ok())
-                        .map_err(|error| format!("Could not read your saved API key: {error}"))?;
-                    if !has_key {
-                        auth.save_api_key(&provider_id, CUSTOM_LOCAL_KEY_PLACEHOLDER)
-                            .map_err(|error| {
-                                format!("Could not save the local key placeholder: {error}")
-                            })?;
-                    }
+                let key = if let Some(value) = pasted_key.as_deref() {
+                    Some(value)
+                } else if custom_active
+                    && !auth
+                        .has_api_key(provider_spec)
+                        .map_err(|_| "Could not read your saved API key.")?
+                {
+                    Some(CUSTOM_LOCAL_KEY_PLACEHOLDER)
+                } else {
+                    None
+                };
+                if let Some(key) = key {
+                    key_receipt = Some(
+                        auth.save_setup_key(&provider_id, key, reviewed_profile.as_ref())
+                            .map_err(|_| {
+                                "Could not save your API key. Check your profile and try again."
+                            })?,
+                    );
                 }
                 if let Some(prepared) = &prepared_custom {
-                    write_global_config(&user_catalog_path, &prepared.serialized)?;
+                    commit_preference_change(
+                        &user_catalog_path,
+                        previous_user_catalog.as_deref(),
+                        Some(&prepared.serialized),
+                    )?;
+                    catalog_written = true;
                 }
-                write_global_config(&paths.global_config, &serialized)?;
+                commit_preference_change(
+                    &paths.global_config,
+                    previous_global.as_deref(),
+                    Some(&serialized),
+                )?;
+                global_written = true;
                 let mode = self.inner.lock().await.mode;
                 let runtime = build_runtime(
                     &self.options,
@@ -8152,11 +8327,25 @@ impl AppRuntime {
             }
             .await;
             if write_result.is_err() {
-                // Best-effort rollback of every file touched above so a failed
-                // runtime build never leaves a half-applied custom provider.
-                let _ = restore_text_file(&user_catalog_path, previous_user_catalog.as_deref());
-                let _ = restore_global_config(&paths.global_config, previous_global.as_deref());
-                let _ = restore_text_file(&paths.auth_file, previous_auth.as_deref());
+                // Roll back only writes this setup completed. Another
+                // instance may have saved new settings while startup ran.
+                if global_written {
+                    let _ = commit_preference_change(
+                        &paths.global_config,
+                        Some(&serialized),
+                        previous_global.as_deref(),
+                    );
+                }
+                if let Some(prepared) = prepared_custom.as_ref().filter(|_| catalog_written) {
+                    let _ = commit_preference_change(
+                        &user_catalog_path,
+                        Some(&prepared.serialized),
+                        previous_user_catalog.as_deref(),
+                    );
+                }
+                if let Some(receipt) = key_receipt {
+                    let _ = receipt.rollback();
+                }
             }
             write_result
         }
@@ -9853,10 +10042,14 @@ impl AppRuntime {
             }
         }
         let paths = runtime.loaded.paths.clone();
-        let mut raw = read_global_config(&paths.global_config)?;
+        let (previous_text, mut raw) = read_global_config_with_source(&paths.global_config)?;
         apply_auto_resume(&mut raw, enabled);
         let serialized = serialize_global_config(&raw)?;
-        write_global_config(&paths.global_config, &serialized)?;
+        commit_preference_change(
+            &paths.global_config,
+            previous_text.as_deref(),
+            Some(&serialized),
+        )?;
         {
             let mut state = self.inner.lock().await;
             state.auto_resume = enabled;
@@ -9896,10 +10089,14 @@ impl AppRuntime {
             }
         }
         let paths = runtime.loaded.paths.clone();
-        let mut raw = read_global_config(&paths.global_config)?;
+        let (previous_text, mut raw) = read_global_config_with_source(&paths.global_config)?;
         apply_websearch_provider(&mut raw, parsed);
         let serialized = serialize_global_config(&raw)?;
-        write_global_config(&paths.global_config, &serialized)?;
+        commit_preference_change(
+            &paths.global_config,
+            previous_text.as_deref(),
+            Some(&serialized),
+        )?;
         self.settings_overview().await
     }
 

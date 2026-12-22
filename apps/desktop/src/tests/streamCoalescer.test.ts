@@ -385,3 +385,94 @@ describe('DeltaCoalescer', () => {
     coalescer.dispose();
   });
 });
+
+describe('hidden stream delivery', () => {
+  it('keeps ordered deltas across visibility changes without waking a hidden document', () => {
+    const scheduler = manualScheduler();
+    const batches: DeltaEvent[][] = [];
+    const queue = new DeltaCoalescer({ ...scheduler, flush: (events) => batches.push(events) });
+    queue.push(text('first'));
+    queue.setHidden(true);
+    queue.push(text(' 🎯'));
+    queue.push(reasoning('details'));
+    queue.push(text('from another session', MESSAGE, 'other'));
+    queue.push(text('tail'));
+    scheduler.runFrame();
+    scheduler.runFallback();
+    expect(scheduler.frameCount() + scheduler.fallbackCount()).toBe(0);
+    expect(batches).toEqual([]);
+    queue.setHidden(false);
+    queue.setHidden(false);
+    expect(batches).toEqual([[
+      text('first 🎯'), reasoning('details'), text('from another session', MESSAGE, 'other'), text('tail'),
+    ]]);
+    queue.push(text('next'));
+    expect(scheduler.frameCount()).toBe(1);
+    scheduler.runFallback();
+    expect(batches[1]).toEqual([text('next')]);
+  });
+
+  it('flushes at every explicit boundary while still hidden and drains once on disposal', () => {
+    const scheduler = manualScheduler();
+    const batches: DeltaEvent[][] = [];
+    const queue = new DeltaCoalescer({
+      ...scheduler, hidden: true,
+      flush: (events) => {
+        batches.push(events);
+        if (events[0].delta === 'last') queue.push(text('ignored while disposing'));
+      },
+    });
+    for (const event of [text('one'), reasoning('two'), text('three')]) {
+      queue.push(event);
+      expect(queue.flushNow()).toBe(true);
+      expect(queue.flushNow()).toBe(false);
+    }
+    queue.push(text('last'));
+    queue.dispose();
+    queue.setHidden(false);
+    queue.dispose();
+    expect(queue.pending).toBe(0);
+    expect(batches).toEqual([[text('one')], [reasoning('two')], [text('three')], [text('last')]]);
+    expect(scheduler.fallbackDelays).toEqual([]);
+  });
+
+  it('bounds alternating groups, oversized UTF-16 deltas, and many tiny pieces without dropping text', () => {
+    const scheduler = manualScheduler();
+    const batches: DeltaEvent[][] = [];
+    const queue = new DeltaCoalescer({ ...scheduler, hidden: true, flush: (events) => batches.push(events) });
+    const mixed = Array.from({ length: 256 }, (_, index) => index % 2 ? text('T') : reasoning('R'));
+    for (const event of mixed) queue.push(event);
+    expect(batches).toEqual([mixed]);
+    const large = '🍐'.repeat(128 * 1024);
+    queue.push(text(large));
+    expect(batches[1]).toEqual([text(large)]);
+    for (let i = 0; i < 4096; i++) queue.push(text('x'));
+    expect(batches[2]).toEqual([text('x'.repeat(4096))]);
+    queue.push(text('\ud83c'));
+    queue.push(text('\udf50'));
+    expect(batches).toHaveLength(3);
+    queue.setHidden(false);
+    expect(batches[3]).toEqual([text('🍐')]);
+    expect(scheduler.fallbackDelays).toEqual([]);
+  });
+
+  it('does not let an already queued frame or timer flush a newer batch after restoration', () => {
+    const callbacks: Array<() => void> = [];
+    const schedule = (run: () => void) => { callbacks.push(run); return () => {}; };
+    const flush = vi.fn();
+    const queue = new DeltaCoalescer({ scheduleFrame: schedule, scheduleFallback: schedule, flush });
+    queue.push(text('before'));
+    queue.setHidden(true);
+    queue.push(text(' hidden'));
+    callbacks[0]();
+    expect(flush).not.toHaveBeenCalled();
+    queue.setHidden(false);
+    queue.push(text('after'));
+    callbacks[0]();
+    callbacks[1]();
+    expect(flush).toHaveBeenCalledExactlyOnceWith([text('before hidden')]);
+    expect(queue.pending).toBe(1);
+    callbacks[3]();
+    expect(flush).toHaveBeenLastCalledWith([text('after')]);
+  });
+});

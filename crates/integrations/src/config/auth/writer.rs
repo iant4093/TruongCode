@@ -156,7 +156,7 @@ impl<'a> Writer<'a> {
         Ok((writer, auth))
     }
 
-    fn read(&self) -> Result<Option<Zeroizing<String>>, ConfigError> {
+    pub(super) fn read(&self) -> Result<Option<Zeroizing<String>>, ConfigError> {
         if resolve(self.requested)? != self.path {
             return Err(changed(self.requested));
         }

@@ -53,16 +53,26 @@ pub(super) fn destination(
     {
         return Err(INVALID);
     }
+    let (path, directory) = user_file(&paths.global_config)?;
+    if path.starts_with(
+        crate::runtime::canonicalize_workspace(&paths.workspace_root).map_err(|_| INVALID)?,
+    ) {
+        return Err(INVALID);
+    }
+    Ok((path, directory))
+}
+
+fn user_file(requested: &Path) -> Result<(PathBuf, WorkspaceDirectory), &'static str> {
     // A normal Windows TEMP/profile path can use 8.3 names and casing
     // different from the filesystem. Expand each directory independently,
     // rejecting reparse points *before* checking the resolved destination.
     // The filename remains the fixed application filename.
     #[cfg(windows)]
-    let configured = crate::worktrees::checked_user_directory(&paths.global_config_dir)
+    let configured = crate::worktrees::checked_user_directory(requested.parent().ok_or(INVALID)?)
         .map_err(|_| INVALID)?
-        .join("config.toml");
+        .join(requested.file_name().ok_or(INVALID)?);
     #[cfg(not(windows))]
-    let configured = strip_verbatim_prefix(paths.global_config.clone());
+    let configured = strip_verbatim_prefix(requested.to_owned());
     // macOS user temp roots can have the system /var and /tmp aliases.
     #[cfg(target_os = "macos")]
     let configured = if configured.starts_with("/var") || configured.starts_with("/tmp") {
@@ -70,12 +80,8 @@ pub(super) fn destination(
     } else {
         configured
     };
-    let path = strip_verbatim_prefix(user_destination(&paths.global_config).map_err(|_| INVALID)?);
-    if path != configured
-        || path.starts_with(
-            crate::runtime::canonicalize_workspace(&paths.workspace_root).map_err(|_| INVALID)?,
-        )
-    {
+    let path = strip_verbatim_prefix(user_destination(requested).map_err(|_| INVALID)?);
+    if path != configured {
         return Err(INVALID);
     }
     for candidate in path.ancestors() {
@@ -98,11 +104,66 @@ pub(super) fn destination(
     Err(INVALID)
 }
 
-/// Terminal writers use the same user-config lock and validate the
-/// merged configuration before atomically installing the proposed bytes.
+/// Commit an already reviewed user preference or model catalog, or revert
+/// it on startup failure. Both directions require the expected file bytes.
+/// Terminal writers and desktop callers share the same private lock.
+pub fn commit_preference_change(
+    requested: &Path,
+    previous: Option<&str>,
+    next: Option<&str>,
+) -> Result<(), &'static str> {
+    if !matches!(
+        requested.file_name().and_then(|s| s.to_str()),
+        Some("config.toml" | "models.toml")
+    ) {
+        return Err(INVALID);
+    }
+    let (path, owner) = user_file(requested)?;
+    let current = || {
+        if !owner.is_current() || !user_file(requested).is_ok_and(|(now, _)| now == path) {
+            return false;
+        }
+        let limit = previous.map_or(0, |text| text.len() as u64);
+        preference_store::read(&path, limit).is_ok_and(|value| {
+            let bytes = value.map(Zeroizing::new);
+            bytes.as_ref().map(|v| v.as_slice()) == previous.map(str::as_bytes)
+        })
+    };
+    let changed = "The global settings changed or are busy. Review them again.";
+    let error = |err| match err {
+        WriteError::Changed => changed,
+        WriteError::Save => INVALID,
+    };
+    if !current() {
+        return Err(changed);
+    }
+    if previous == next {
+        return Ok(());
+    }
+    if let Some(text) = next {
+        GlobalWrite::prepare(&path, &[text.as_bytes()], current)
+            .and_then(|write| write.install(&path, previous.is_none(), current))
+            .map_err(error)
+    } else {
+        let dir = path.parent().ok_or(INVALID)?;
+        let _lock = settings_lock(dir).map_err(error)?;
+        if !current() {
+            return Err(changed);
+        }
+        fs::remove_file(&path).map_err(|_| INVALID)
+    }
+}
+
+fn settings_lock(directory: &Path) -> Result<StoreLock, WriteError> {
+    StoreLock::acquire(&directory.join(".tui-default-model.lock")).map_err(|_| WriteError::Save)
+}
+
+/// Terminal writers additionally validate the merged configuration
+/// before atomically installing the proposed bytes.
 pub(crate) struct GlobalWrite {
     temp: NamedTempFile,
     _lock: StoreLock,
+    directory: WorkspaceDirectory,
 }
 
 pub(crate) enum WriteError {
@@ -115,6 +176,20 @@ impl GlobalWrite {
         path: &Path,
         paths: &ConfigPaths,
         expected: &Config,
+        parts: &[&[u8]],
+        current: impl Fn() -> bool,
+    ) -> Result<Self, WriteError> {
+        let stage = Self::prepare(path, parts, &current)?;
+        let mut proposed = paths.clone();
+        proposed.global_config = stage.temp.path().to_owned();
+        if !current() || !load_config(&proposed).is_ok_and(|value| &value == expected) {
+            return Err(WriteError::Changed);
+        }
+        Ok(stage)
+    }
+
+    fn prepare(
+        path: &Path,
         parts: &[&[u8]],
         current: impl Fn() -> bool,
     ) -> Result<Self, WriteError> {
@@ -133,8 +208,9 @@ impl GlobalWrite {
         if !current() {
             return Err(WriteError::Changed);
         }
-        let lock = StoreLock::acquire(&directory.join(".tui-default-model.lock"))
+        let pin = WorkspaceDirectory::open(&strip_verbatim_prefix(directory.to_owned()))
             .map_err(|_| WriteError::Save)?;
+        let lock = settings_lock(directory)?;
         let mut temp = NamedTempFile::new_in(directory).map_err(|_| WriteError::Save)?;
         if !current() {
             return Err(WriteError::Changed);
@@ -143,12 +219,11 @@ impl GlobalWrite {
             temp.write_all(part).map_err(|_| WriteError::Save)?;
         }
         temp.as_file().sync_all().map_err(|_| WriteError::Save)?;
-        let mut proposed = paths.clone();
-        proposed.global_config = temp.path().to_owned();
-        if !current() || !load_config(&proposed).is_ok_and(|value| &value == expected) {
-            return Err(WriteError::Changed);
-        }
-        Ok(Self { temp, _lock: lock })
+        Ok(Self {
+            temp,
+            _lock: lock,
+            directory: pin,
+        })
     }
 
     pub(crate) fn install(
@@ -157,7 +232,7 @@ impl GlobalWrite {
         absent: bool,
         current: impl FnOnce() -> bool,
     ) -> Result<(), WriteError> {
-        if !current() {
+        if !current() || !self.directory.is_current() {
             return Err(WriteError::Changed);
         }
         if absent {

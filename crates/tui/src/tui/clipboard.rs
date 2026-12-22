@@ -5,11 +5,12 @@ pub(super) mod selection;
 #[cfg(any(windows, test))]
 mod windows;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::io::{self, Write};
 
 use super::{
     export::VisibleText,
-    state::{AppState, CopyTarget, NoticeKind, TranscriptEntry},
+    state::{AppState, CopyTarget, NoticeKind, Overlay, TranscriptEntry},
 };
 use crate::runtime::aside::Guard;
 use opencode_core::image::encode_base64;
@@ -21,7 +22,7 @@ use zeroize::Zeroizing;
 const MAX_BYTES: usize = 72 * 1024;
 const TOO_LONG: &str = "Text is too long to copy. Use export for longer conversations.";
 
-pub(super) const DIRECT: &str = "Type /copy, /copy id or /copy chat in this terminal.";
+pub(super) const DIRECT: &str = "Type /copy, /copy id, /copy chat or /copy dir in this terminal.";
 pub(super) const PRIVATE: &str =
     "Copy blocked because the displayed text contains protected values or unsafe characters.";
 
@@ -43,6 +44,7 @@ fn target(line: &str) -> Option<CopyTarget> {
         "" => Some(CopyTarget::Reply),
         "id" => Some(CopyTarget::Id),
         "chat" => Some(CopyTarget::Chat),
+        "dir" => Some(CopyTarget::Directory),
         _ => None,
     }
 }
@@ -91,6 +93,115 @@ impl AppState {
         };
         self.overlay = super::state::Overlay::None;
         vec![super::state::Effect::Copy(target)]
+    }
+}
+
+/// A private path preview is never a clipboard payload on its own.
+#[derive(Clone, PartialEq)]
+pub struct DirectoryCopy {
+    pub(super) path: Zeroizing<String>,
+    pub(super) identity: super::workspace::DirectoryId,
+    intent: Box<Intent>,
+    workspace: std::path::PathBuf,
+    mode: opencode_core::AgentMode,
+    model: String,
+    agent: Option<String>,
+    entries: usize,
+    pub(super) visible: bool,
+    pub(super) ticket: Option<Uuid>,
+    pub(super) paste_blocked: bool,
+}
+
+impl std::fmt::Debug for DirectoryCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectoryCopy").finish_non_exhaustive()
+    }
+}
+
+impl DirectoryCopy {
+    pub(super) fn new(
+        state: &AppState,
+        intent: Box<Intent>,
+        path: Zeroizing<String>,
+        identity: super::workspace::DirectoryId,
+    ) -> Self {
+        Self {
+            path,
+            identity,
+            intent,
+            workspace: state.workspace_root.clone(),
+            mode: state.mode,
+            model: state.displayed_model().to_owned(),
+            agent: state.active_agent.clone(),
+            entries: state.transcript.len(),
+            visible: false,
+            ticket: None,
+            paste_blocked: false,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.visible = false;
+        self.ticket = None;
+    }
+
+    pub(super) fn current(&self, state: &AppState) -> bool {
+        state.tab_idle()
+            && state.worker_parent.is_none()
+            && !state.has_files()
+            && state.tabs.running.is_empty()
+            && state.workspace_root == self.workspace
+            && state.mode == self.mode
+            && state.displayed_model() == self.model
+            && state.active_agent == self.agent
+            && state.transcript.len() == self.entries
+            && state.composer.copy_origin()
+            && self.intent.matches(CopyTarget::Directory)
+            && state.composer.copy_intent.as_ref() == Some(&self.intent)
+            && Intent::current(state).as_ref() == Some(&self.intent)
+    }
+
+    pub(super) fn confirms(key: KeyEvent) -> bool {
+        key.kind == KeyEventKind::Press
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('y' | 'Y'))
+    }
+}
+
+impl AppState {
+    pub(super) fn displayed_directory_copy(&self) -> Option<&DirectoryCopy> {
+        let Overlay::DirectoryCopy(menu) = &self.overlay else {
+            return None;
+        };
+        menu.current(self).then_some(menu)
+    }
+
+    pub(super) fn directory_copy_key(&mut self, key: KeyEvent) -> Vec<super::state::Effect> {
+        if key.kind != KeyEventKind::Press {
+            return Vec::new();
+        }
+        if self.displayed_directory_copy().is_none()
+            || key.modifiers.is_empty() && key.code == KeyCode::Esc
+            || key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
+            self.close_overlay();
+            self.suppress_repeat = true;
+            return Vec::new();
+        }
+        let Overlay::DirectoryCopy(menu) = &mut self.overlay else {
+            return Vec::new();
+        };
+        if menu.ticket.is_some() {
+            menu.disarm();
+        } else if menu.visible && DirectoryCopy::confirms(key) {
+            let ticket = Uuid::new_v4();
+            menu.visible = false;
+            menu.ticket = Some(ticket);
+            self.suppress_repeat = true;
+            return vec![super::state::Effect::CopyDirectory(ticket)];
+        }
+        Vec::new()
     }
 }
 
@@ -202,6 +313,7 @@ fn collect(state: &AppState, target: CopyTarget) -> Result<Text, &'static str> {
             }
         }
         CopyTarget::Id => {}
+        CopyTarget::Directory => return Err(DIRECT),
     }
     if out.output.trim().is_empty() {
         return Err("No visible text to copy.");

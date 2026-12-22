@@ -39,6 +39,7 @@ import { ImageThumbnail } from './ImageThumbnail';
 import { ImageLightbox, type PreviewImage } from './ImageLightbox';
 import { StoredPrompt } from './AttachmentContext';
 import { historyContext } from '../lib/localContextHistory';
+import { liveRun } from '../lib/liveText';
 import { copyToClipboard } from '../lib/clipboard';
 import { estimateContextMenuHeight, messageMenuSections } from '../lib/contextMenu';
 import { composerFallback, findCodeBlockText, selectElementText } from '../lib/fieldEdit';
@@ -86,7 +87,25 @@ const MESSAGE_MENU_ICONS: Record<string, ContextMenuIcon> = {
 
 type CopyState = 'idle' | 'copied' | 'failed';
 
-function ReasoningBlock({ text }: { text: string }) {
+const ReasoningBlock = memo(function ReasoningBlock({ text, run }: { text: string; run?: symbol }) {
+  const body = useRef<HTMLDivElement>(null);
+  const previous = useRef<symbol | undefined>(undefined);
+  // React replaces a text child on every change and clears any selection.
+  // Append only the new suffix to the same inert node. A correction uses
+  // the exact DOM text as a fallback instead of retaining a second copy.
+  useLayoutEffect(() => {
+    const root = body.current;
+    if (!root) return;
+    const node = root.firstChild;
+    if (node instanceof Text && node.length <= text.length &&
+        ((run && run === previous.current) || text.startsWith(node.data))) {
+      if (text.length > node.length) node.appendData(text.slice(node.length));
+    } else {
+      root.textContent = text;
+    }
+    previous.current = run;
+  }, [text, run]);
+
   return (
     <details className="reasoning">
       <summary>
@@ -94,10 +113,10 @@ function ReasoningBlock({ text }: { text: string }) {
         <span className="reasoning-label">Reasoning</span>
         <span className="reasoning-meta">{text.length.toLocaleString()} characters</span>
       </summary>
-      <div className="reasoning-body">{text}</div>
+      <div className="reasoning-body" ref={body}>{typeof document === 'undefined' ? text : null}</div>
     </details>
   );
-}
+});
 
 /**
  * T44: clickable `@session:<uuid>` chip inside a user bubble. A real button so
@@ -351,8 +370,8 @@ function TurnCardImpl({
       : null;
   // Response-level copy: assistant prose only (reasoning, compaction summaries
   // and tool output stay out). No text → the action is not rendered.
-  const copyText = useMemo(() => turnCopyText(turn), [turn]);
-  const canCopy = copyText.length > 0;
+  // Join potentially large blocks only on a user action.
+  const canCopy = turn.blocks.some((block) => block.kind === 'text' && block.text.length > 0);
   const [copyState, setCopyState] = useState<CopyState>('idle');
   const copyTimer = useRef<number | null>(null);
   // T34: lightbox state lives per card; only one card's preview can be open and
@@ -384,7 +403,7 @@ function TurnCardImpl({
   );
 
   async function handleCopy() {
-    const ok = await copyToClipboard(copyText);
+    const ok = await copyToClipboard(turnCopyText(turn));
     setCopyState(ok ? 'copied' : 'failed');
     if (copyTimer.current !== null) {
       window.clearTimeout(copyTimer.current);
@@ -409,7 +428,7 @@ function TurnCardImpl({
       return;
     }
     const isRequest = Boolean(target.closest('.turn-request-row'));
-    const messageText = isRequest ? (turn.request?.text ?? '') : copyText;
+    const messageText = isRequest ? (turn.request?.text ?? '') : turnCopyText(turn);
     const selectionText = window.getSelection()?.toString() ?? '';
     const codeText = findCodeBlockText(target);
     const hasContent = (event.currentTarget.textContent ?? '').trim().length > 0;
@@ -431,7 +450,7 @@ function TurnCardImpl({
     const messageQuote =
       quoteZone === 'none'
         ? null
-        : messageQuoteDraft(turn, quoteZone, quoteZone === 'user' ? messageText : copyText);
+        : messageQuoteDraft(turn, quoteZone, messageText);
     const selectedQuote = resolveQuoteSelection(window.getSelection());
     const selectionQuote: QuoteDraft | null =
       selectedQuote === null
@@ -645,7 +664,7 @@ function TurnCardImpl({
               {feed.map((item, itemIndex) =>
                 item.kind === 'block' ? (
                   item.block.kind === 'reasoning' ? (
-                    <ReasoningBlock key={item.block.id} text={item.block.text} />
+                    <ReasoningBlock key={item.block.id} text={item.block.text} run={liveRun(item.block)} />
                   ) : item.block.kind === 'compaction' ? (
                     <details className="compaction-block" key={item.block.id}>
                       <summary className="compaction-summary-row">
@@ -676,6 +695,7 @@ function TurnCardImpl({
                     <StreamingText
                       key={item.block.id}
                       streaming={item.block.id === streamingTailId}
+                      run={liveRun(item.block)}
                       findMessageId={revealPrompts ? item.block.messageId : undefined}
                       text={item.block.text}
                       sessionLinks={sessionLinks}

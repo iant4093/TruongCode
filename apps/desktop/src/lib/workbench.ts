@@ -31,6 +31,7 @@ import type {
   SessionDto,
   WorkspaceSnapshot,
 } from '../contract';
+import { appendLiveText } from './liveText';
 import { displaySummary, projectTodos, reconcileTodos, restoreTodos, type TodoView } from './todos';
 import { updateDiagnostics } from './lspDiagnostic';
 import { rootSessionIdFor } from './accessMode';
@@ -330,7 +331,7 @@ function appendDelta(
   const last = turn.blocks[turn.blocks.length - 1];
   if (last && last.kind === kind && last.messageId === messageId) {
     const blocks = turn.blocks.slice();
-    blocks[blocks.length - 1] = { ...last, text: last.text + delta };
+    blocks[blocks.length - 1] = appendLiveText(last, delta);
     return { ...turn, blocks };
   }
   const seq = turn.sequence;

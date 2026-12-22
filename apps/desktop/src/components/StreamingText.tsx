@@ -24,11 +24,11 @@ function selectionIn(root: HTMLElement) {
   return false;
 }
 
-type Props = ComponentProps<typeof MarkdownView> & { streaming: boolean };
+type Props = ComponentProps<typeof MarkdownView> & { streaming: boolean; run?: symbol };
 
 /** React text children rewrite the growing text node, collapsing the user's
  * selection. Keep a live preview until the final Markdown can replace it. */
-export const StreamingText = memo(function StreamingText({ streaming, ...markdown }: Props) {
+export const StreamingText = memo(function StreamingText({ streaming, run, ...markdown }: Props) {
   const { text } = markdown;
   const root = useRef<HTMLDivElement>(null);
   const preview = useRef<StreamingMarkdown | null>(null);
@@ -43,9 +43,9 @@ export const StreamingText = memo(function StreamingText({ streaming, ...markdow
     // A correction or resync can replace a response wholesale. Never
     // transfer a selection to another passage based on offsets alone.
     let view = preview.current;
-    if (!view || view.root !== el || !view.append(text)) {
+    if (!view || view.root !== el || !view.append(text, run)) {
       view = preview.current = new StreamingMarkdown(el);
-      view.append(text);
+      view.append(text, run);
     }
     if (streaming && !retain) setRetain(true);
     const advance = () => {
@@ -61,7 +61,7 @@ export const StreamingText = memo(function StreamingText({ streaming, ...markdow
     };
     el.ownerDocument.addEventListener('selectionchange', release);
     return clear;
-  }, [streaming, retain, text]);
+  }, [streaming, retain, text, run]);
 
   return streaming || retain
     ? <div ref={root} className="md-streaming" data-find-message-id={markdown.findMessageId} />

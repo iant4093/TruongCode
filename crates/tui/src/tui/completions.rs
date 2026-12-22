@@ -472,7 +472,7 @@ impl BuiltinCommand {
             BuiltinCommand::Stats => "Workspace activity and estimates · /stats 7, 30, year or all",
             BuiltinCommand::Export => "Save visible prompts and replies · Ctrl+X X",
             BuiltinCommand::Skills => "Insert a skill mention · F5 or /skills filter",
-            BuiltinCommand::Copy => "Copy last reply · /copy id or /copy chat for visible text",
+            BuiltinCommand::Copy => "Copy last reply · /copy id, /copy chat or /copy dir",
             BuiltinCommand::Fork => "Fork before a prompt · /fork N copies through turn N",
         }
     }

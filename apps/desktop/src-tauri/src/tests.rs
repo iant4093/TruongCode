@@ -31828,11 +31828,17 @@ async fn shutdown_before_shell_exit_does_not_auto_resume() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleting_the_session_before_the_shell_exits_does_not_auto_resume_and_removes_logs() {
+    // Hold the real child until after the deletion rather than racing
+    // its completion against the first turn's independent title write.
+    // A deadline also prevents a leaked test child on an early failure.
+    #[cfg(windows)]
+    let command=test_powershell(
+        "$ProgressPreference='SilentlyContinue'; for ($i=0; $i -lt 600 -and !(Test-Path -LiteralPath 'release-delete'); $i++) { [Threading.Thread]::Sleep(50) }; [Console]::Write('DELETE_DONE'+[char]10)"
+    );
+    #[cfg(not(windows))]
+    let command="n=0; while [ ! -f release-delete ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; printf 'DELETE_DONE\\n'".to_owned();
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(
-            500,
-            Some("DELETE_DONE"),
-        ))),
+        ScriptedTurn::new(bash_background_tool_turn(&command)),
         ScriptedTurn::new(text_turn("started the delete shell")),
     ])
     .await;
@@ -31849,6 +31855,10 @@ async fn deleting_the_session_before_the_shell_exits_does_not_auto_resume_and_re
         log_dir.is_dir(),
         "the shell's full log directory exists before delete"
     );
+    wait_for_review_title(&runtime, &sink, accepted.session_id).await;
+    let shells = BackgroundShells::global().list(accepted.session_id);
+    assert_eq!(shells.len(), 1);
+    assert!(shells[0].status().is_running());
     let mark = sink.events().len();
     runtime
         .delete_session(&accepted.session_id.to_string())
@@ -31858,7 +31868,13 @@ async fn deleting_the_session_before_the_shell_exits_does_not_auto_resume_and_re
         !log_dir.exists(),
         "deleting the session removes its log directory"
     );
+    fixture.write_workspace_file("release-delete", "done");
     tokio::time::sleep(Duration::from_millis(650)).await;
+    assert!(BackgroundShells::global().is_empty(accepted.session_id));
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(accepted.session_id),
+        0
+    );
     let requests = t90_turn_requests(&provider);
     assert_eq!(requests.len(), 2, "no auto turn for a deleted session");
     let events = sink.events();
@@ -37001,5 +37017,6 @@ mod stats;
 mod task_replay;
 mod worker_activity;
 mod worker_guards;
+mod workspace_files_git;
 mod worktree_draft;
 mod worktree_removal;
