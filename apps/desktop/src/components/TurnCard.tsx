@@ -31,6 +31,7 @@ import {
   Quote as QuoteIcon,
   RotateCcw,
   SquareCheckBig,
+  SquarePen,
   TextSelect,
   X,
 } from 'lucide-react';
@@ -51,7 +52,8 @@ import {
   type QuoteDraft,
 } from '../lib/messageQuotes';
 import { quoteMessageZone, resolveQuoteSelection } from '../lib/messageQuotesDom';
-import type { TurnView } from '../lib/ledger';
+import type { TurnRequest, TurnView } from '../lib/ledger';
+import type { DraftAction } from '../lib/requestDraft';
 import { turnCopyText, turnFeed } from '../lib/ledger';
 import {
   sessionLinkLabel,
@@ -78,6 +80,7 @@ const MESSAGE_MENU_ICONS: Record<string, ContextMenuIcon> = {
   'quote-message': QuoteIcon,
   'quote-selection': QuoteIcon,
   'select-all': SquareCheckBig,
+  'use-as-draft': SquarePen,
   'fork-message': GitFork,
   'rewind-message': RotateCcw,
 };
@@ -326,6 +329,7 @@ function TurnCardImpl({
   onSelectTool,
   onForkHere,
   onRewindHere,
+  onReviewDraft,
   sessionLinks,
   onOpenSessionLink,
   navigation,
@@ -346,6 +350,7 @@ function TurnCardImpl({
   onForkHere: (messageId: string) => void;
   /** T36: ask to rewind to the start of this turn (opens the confirm modal). */
   onRewindHere: (messageId: string) => void;
+  onReviewDraft?: (request: TurnRequest) => DraftAction | undefined;
   /** T44: known session titles/workspaces for `@session:` chip labels. */
   sessionLinks: ReadonlyMap<string, SessionLinkTarget>;
   /** T44: open a session from a chip (stable; App switches cross-workspace). */
@@ -452,7 +457,8 @@ function TurnCardImpl({
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
     if (
-      target.closest('button, a[href], input, textarea, select, [contenteditable="true"]')
+      target.closest('button, a[href], input, textarea, select, [contenteditable="true"]') &&
+      !target.closest('.turn-request-row .turn-attachments button')
     ) {
       return;
     }
@@ -490,7 +496,9 @@ function TurnCardImpl({
             turnId: selectedQuote.turnId,
             messageId: selectedQuote.messageId,
           };
+    const reuse = isRequest && turn.request ? onReviewDraft?.(turn.request) : undefined;
     const specs = messageMenuSections({
+      reuse,
       messageText,
       selectionText,
       codeText,
@@ -545,6 +553,7 @@ function TurnCardImpl({
           selectElementText(scope, isRequest ? 'text' : 'contents');
         },
       },
+      'use-as-draft': { onSelect: () => reuse?.onSelect() },
       'fork-message': {
         onSelect: () => {
           if (anchorMessageId !== null) onForkHere(anchorMessageId);

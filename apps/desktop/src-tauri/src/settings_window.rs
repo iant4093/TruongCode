@@ -492,9 +492,11 @@ mod tests {
         ] {
             assert!(!permitted(view, view, "set_local_feature"));
             for command in [
+                "set_compaction",
                 "list_mcp_app_views",
                 "open_mcp_app_view",
                 "pick_local_context",
+                "read_user_draft",
                 "screen_reader_active",
             ] {
                 assert!(!permitted(view, view, command));

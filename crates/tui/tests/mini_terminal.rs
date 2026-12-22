@@ -680,6 +680,89 @@ fn long_sent_prompts_open_on_the_private_screen_and_fold_again_after_resize() {
 }
 
 #[test]
+fn accepted_file_choices_keep_fresh_matches_private_in_both_terminal_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        // Added after startup so the first list must come from a fresh search.
+        for path in ["rfx-AAAAAAAAAAAA.rs", "rfx-BBBBBBBBBBBB.rs"] {
+            fs::write(root.path().join("project").join(path), "PRIVATE_FILE_BODY").unwrap();
+        }
+        term.send(b"@rfx");
+        term.wait("AAAAAAAA");
+        term.wait("BBBBBBBB");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[B\r");
+        term.wait_for_draft_frame("BBBBBBBB");
+        term.send(b"@rfx");
+        // Only the accepted B can be in the seed. Seeing A proves this
+        // second search finished before Enter gets a chance to insert B.
+        term.wait("AAAAAAAA");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait_for_draft_frame("BBBBBBBB");
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_FILE_BODY"));
+        let public = Pty::primary(&term.bytes);
+        for marker in ["@rfx", "AAAAAAAA", "BBBBBBBB", "insert path"] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+    }
+}
+
+#[test]
+fn file_popup_refresh_honors_new_ignores_before_and_after_paint_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let project = root.path().join("project");
+        let rules = project.join(".gitignore");
+        fs::write(&rules, "greeting.txt\n").unwrap();
+        fs::write(project.join("AAAAAAAAAAAA.rs"), "PRIVATE_FILE_BODY").unwrap();
+        let start = term.mark;
+        term.send(b"@");
+        term.wait("AAAAAAAA");
+        term.wait("\x1b[?25l");
+        assert!(!String::from_utf8_lossy(&term.bytes[start..term.mark]).contains("greeting.txt"));
+
+        // Revoke the selected path once its row has actually appeared.
+        fs::write(&rules, "greeting.txt\nAAAAAAAAAAAA.rs\n").unwrap();
+        term.send(if mini { b"\t" } else { b"\r" });
+        term.wait("unavailable");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        let after = term.mark;
+        term.resize(19, 70);
+        term.wait_for_draft_frame("@");
+        assert!(!String::from_utf8_lossy(&term.bytes[after..term.mark]).contains("AAAAAAAA"));
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_FILE_BODY"));
+        let public = Pty::primary(&term.bytes);
+        for marker in ["greeting.txt", "AAAAAAAA", "insert path"] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

@@ -322,6 +322,19 @@ export interface ReadLocalContext extends LocalContextInput {
 
 export type AttachmentInput = ImageAttachmentInput | DocumentAttachmentInput | LocalContextInput;
 
+export interface RequestDraftTarget {
+  workspace: string;
+  session_id: string;
+  session_created_at: number;
+  message_id: string;
+  message_created_at: number;
+}
+
+/** Read one stored request for an explicit edit. Never resolves paths. */
+export function readUserDraft(target: RequestDraftTarget): Promise<MessageDto> {
+  return invoke<MessageDto>('read_user_draft', { target });
+}
+
 /** The native picker owns the selection, file access and owner checks. */
 export function pickLocalContext(
   workspacePath: string, sessionId: string | null, directory: boolean,
@@ -732,6 +745,8 @@ export interface SendPromptResult {
   session_id: string;
   /** Present only when this send created the root chat in this workspace. */
   created_workspace?: string;
+  /** Exact persisted creation time. Older hosts omit this field. */
+  created_session_at?: number;
 }
 
 /**
@@ -2044,8 +2059,28 @@ export interface McpServerInput {
   oauth?: McpOAuthInput;
 }
 
+/** Global defaults use null for automatic model and legacy token behavior.
+ * An explicit zero is distinct from an unset reserve or retention target. */
+export interface CompactionSettings {
+  automatic: boolean;
+  background: boolean;
+  model: string | null;
+  buffer: string | number | null;
+  keep_tokens: number | null;
+}
+
+export interface CompactionOverview {
+  saved: CompactionSettings;
+  effective: CompactionSettings;
+  window: number | null;
+  trigger_tokens: number | null;
+  model_available: boolean;
+}
+
 /** Settings overview returned by `get_settings_overview` / `set_permission` / MCP mutations. */
 export interface SettingsOverview {
+  /** Absent on older hosts. Never infer editable defaults from missing state. */
+  compaction?: CompactionOverview;
   /** Absolute path of the global config file. */
   config_path: string;
   /**
@@ -2540,6 +2575,14 @@ export function setPermission(
   effect: PermissionEffect,
 ): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_permission', { action, effect });
+}
+
+/** Compare the last reviewed global defaults and update only this workspace's
+ * live runtime. The native host checks workspace, catalog and idle state. */
+export function setCompaction(
+  workspacePath: string, expected: CompactionSettings, settings: CompactionSettings,
+): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_compaction', { workspacePath, expected, settings });
 }
 
 /**

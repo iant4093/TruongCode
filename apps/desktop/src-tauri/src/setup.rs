@@ -14,6 +14,7 @@
 //! URL, placeholder) is mapped by provider id, with a readable fallback for
 //! providers this build does not know.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -159,6 +160,20 @@ impl SetupInfo {
                 .first()
                 .map(|model| model.id.clone())
                 .unwrap_or_default();
+        }
+        // The selected default may have been retired. Prefer a working
+        // provider that already has credentials before offering a blank card.
+        if !self
+            .providers
+            .iter()
+            .any(|p| Some(&p.id) == self.preferred_provider.as_ref() && !p.models.is_empty())
+        {
+            self.preferred_provider = self
+                .providers
+                .iter()
+                .filter(|p| !p.models.is_empty())
+                .min_by_key(|p| p.key_source == KeySource::Missing)
+                .map(|p| p.id.clone());
         }
         self
     }
@@ -460,10 +475,27 @@ where
 
     let bundled = load_model_catalog(None)
         .map_err(|error| format!("Could not load the bundled model catalog: {error}"))?;
+    // A model selection persists its exact ID. Resolve duplicates before
+    // grouping by provider or suppressing retired rows. A later declaration
+    // must not offer a choice the host will resolve to a different endpoint.
+    let mut ids = HashSet::new();
+    let mut grouped: HashMap<&str, Vec<&ModelSpec>> = HashMap::new();
+    for model in &catalog.models {
+        if ids.insert(model.id.as_str()) {
+            grouped
+                .entry(model.provider.as_str())
+                .or_default()
+                .push(model);
+        }
+    }
+    let mut provider_ids = HashSet::new();
     let mut providers = Vec::with_capacity(catalog.providers.len());
     let mut keyed_provider: Option<String> = None;
     let mut first_provider: Option<String> = None;
     for provider in &catalog.providers {
+        if !provider_ids.insert(provider.id.as_str()) {
+            continue;
+        }
         if first_provider.is_none() {
             first_provider = Some(provider.id.clone());
         }
@@ -483,10 +515,10 @@ where
         } else {
             provider_presentation(&provider.id)
         };
-        let models: Vec<SetupModel> = catalog
-            .models
-            .iter()
-            .filter(|model| model.provider == provider.id)
+        let models: Vec<SetupModel> = grouped
+            .remove(provider.id.as_str())
+            .unwrap_or_default()
+            .into_iter()
             .map(|model| SetupModel {
                 id: model.id.clone(),
                 label: model_label(&model.id),
@@ -1265,6 +1297,47 @@ mod tests {
             .expect("vercel");
         assert!(vercel.models.iter().any(|m| m.id == "meta/muse-ember-1.1"));
         assert_eq!(vercel.key_url.as_deref(), Some(VERCEL_KEY_URL));
+    }
+
+    #[test]
+    fn setup_groups_only_resolvable_rows_and_skips_a_retired_default_provider() {
+        let (_root, workspace, paths) = workspace_fixture();
+        let path = workspace.join("catalog.toml");
+        let mut catalog = load_model_catalog(None).unwrap();
+        let a = catalog.provider("anthropic").unwrap().clone();
+        let b = catalog.provider("openai").unwrap().clone();
+        let mut shadow = b.clone();
+        shadow.api_key_env = "OTHER_KEY".into();
+        shadow.base_url = "https://unknown.invalid".into();
+        let history = catalog.model("claude-sonnet-4-5").unwrap().clone();
+        let mut fake = history.clone();
+        fake.retired_replacement = None;
+        fake.provider = b.id.clone();
+        let primary = catalog.model("gpt-4.1").unwrap().clone();
+        let mut other = primary.clone();
+        other.provider = a.id.clone();
+        // The first provider has only a retired row and a duplicated ID.
+        catalog.providers = vec![a, b.clone(), shadow];
+        catalog.models = vec![primary.clone(), history.clone(), other, fake];
+        fs::write(&path, toml::to_string(&catalog).unwrap()).unwrap();
+        let paths = paths.with_model_catalog(&path);
+        let all = build_setup_info(&paths, &workspace, |_| None).unwrap();
+        assert_eq!(all.providers.len(), 2);
+        assert_eq!(all.providers[0].models.len(), 1);
+        assert_eq!(all.providers[0].models[0].id, history.id);
+        assert_eq!(all.providers[1].env_var, b.api_key_env);
+        let info = all.selectable();
+        assert_eq!(info.preferred_provider.as_deref(), Some(b.id.as_str()));
+        assert!(info.providers[0].models.is_empty());
+        assert_eq!(info.providers[1].models.len(), 1);
+        assert_eq!(info.providers[1].recommended_model, primary.id);
+        for provider in &info.providers {
+            for model in &provider.models {
+                let (_, resolved) =
+                    validate_provider_model(&catalog, &provider.id, &model.id).unwrap();
+                assert_eq!(resolved.provider, provider.id);
+            }
+        }
     }
 
     #[test]

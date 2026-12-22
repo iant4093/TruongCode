@@ -395,6 +395,7 @@ export interface MessageQuoteMenuOptions {
 }
 
 export interface MessageMenuOptions {
+  reuse?: { enabled: boolean; description: string };
   /** Plain text of the right-clicked message (request text or assistant prose). */
   messageText: string;
   /** Current document selection, copied verbatim by Copy selection. */
@@ -429,7 +430,7 @@ export function messageMenuSections(options: MessageMenuOptions): MenuSectionSpe
     !options.hasContent &&
     !selection &&
     !code &&
-    !historyAvailable &&
+    !historyAvailable && !options.reuse &&
     quoteMessage.length === 0 &&
     quoteSelection.length === 0
   ) {
@@ -495,6 +496,14 @@ export function messageMenuSections(options: MessageMenuOptions): MenuSectionSpe
         },
       ]),
     );
+  }
+  if (options.reuse) {
+    sections.push(section('draft', [{
+      id: 'use-as-draft',
+      label: 'Use as draft',
+      description: options.reuse.description,
+      enabled: options.reuse.enabled,
+    }]));
   }
   if (options.history !== undefined) {
     // T36 history actions sit last, separated from the copy actions. Rewind is

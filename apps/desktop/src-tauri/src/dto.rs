@@ -404,11 +404,55 @@ pub struct McpServerSettingDto {
     pub oauth: McpOAuthSettingDto,
 }
 
+/// JSON accepts only a nonnegative integer or a percentage string.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SummaryBuffer {
+    Tokens(u32),
+    Percentage(String),
+}
+
+fn required_nullable<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::deserialize(deserializer)
+}
+
+/// An edit is a complete snapshot. Missing nullable keys cannot silently
+/// reset the user's route or budget.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionSettings {
+    pub automatic: bool,
+    pub background: bool,
+    #[serde(deserialize_with = "required_nullable")]
+    pub model: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub buffer: Option<SummaryBuffer>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub keep_tokens: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionOverview {
+    pub saved: CompactionSettings,
+    pub effective: CompactionSettings,
+    pub window: Option<u32>,
+    pub trigger_tokens: Option<u32>,
+    pub model_available: bool,
+}
+
 /// Settings overview returned by `get_settings_overview` / `set_permission` (T6.3).
 /// (T82 adds the `custom_agent_rows` list whose optional `temperature` is an
 /// `f32`, so the overview is `PartialEq` rather than `Eq`.)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsOverview {
+    /// Populated from a live, authenticated runtime. Offline snapshots
+    /// must not imply that a particular provider or context is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionOverview>,
     /// Path of the global config file (`<config_dir>/opencode-rs/config.toml`).
     pub config_path: String,
     /// Global `title_model` setting (T19): dedicated model id for detached
@@ -1188,6 +1232,10 @@ pub struct SendPromptResult {
     /// SessionCreated event alone cannot establish ownership of a draft.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_workspace: Option<String>,
+    /// Exact creation time of the new root, shared with SessionCreated.
+    /// The display must not invent a second generation during IPC delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_session_at: Option<i64>,
 }
 
 /// Result of `steer_prompt` (T55): the prompt was accepted by the running turn
@@ -1614,10 +1662,28 @@ mod tests {
         let send = SendPromptResult {
             session_id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").expect("uuid"),
             created_workspace: None,
+            created_session_at: None,
         };
         assert_eq!(
             serde_json::to_value(send).expect("serialize send result"),
             json!({"session_id": "11111111-1111-4111-8111-111111111111"})
+        );
+
+        let legacy: SendPromptResult = serde_json::from_value(json!({
+            "session_id": "11111111-1111-4111-8111-111111111111", "created_workspace": "/workspace"
+        }))
+        .unwrap();
+        assert_eq!(legacy.created_session_at, None);
+        let first = SendPromptResult {
+            created_session_at: Some(1234),
+            ..legacy
+        };
+        assert_eq!(
+            serde_json::to_value(first).unwrap(),
+            json!({
+                "session_id": "11111111-1111-4111-8111-111111111111", "created_workspace": "/workspace",
+                "created_session_at": 1234
+            })
         );
 
         let undo = UndoResult {

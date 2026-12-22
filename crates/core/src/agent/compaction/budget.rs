@@ -12,6 +12,26 @@ pub enum CompactionBuffer {
 }
 
 impl CompactionBuffer {
+    /// Strict decimal percentage syntax used by both config and interactive
+    /// settings. Zero is allowed only as an explicit token reserve.
+    pub fn percentage(value: &str) -> Option<Self> {
+        let number = value.strip_suffix('%')?;
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let whole = match number.split_once('.') {
+            Some((whole, fraction)) if digits(fraction) => whole,
+            Some(_) => return None,
+            None => number,
+        };
+        if !digits(whole) || whole.len() > 2 || whole.starts_with('0') {
+            return None;
+        }
+        number
+            .parse::<f64>()
+            .ok()
+            .filter(|n| (1.0..100.0).contains(n))
+            .map(Self::Percent)
+    }
+
     /// Compute the threshold for this model. A reserve that would leave no
     /// usable input falls back to 15%, with a 16k minimum on 32k+ windows.
     pub fn budget(self, window: u32) -> Option<CompactionBudget> {

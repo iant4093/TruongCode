@@ -398,7 +398,21 @@ async fn delayed_ranking_preserves_navigation_failure_falls_back_and_swaps_are_r
     for path in &added {
         fixture.write_workspace_file(path, "later");
     }
-    host.file_results(id, Some((added, true)));
+    // Feed the real walk's verified navigation candidates into this
+    // partial-result simulation. The highlighted seed is outside the
+    // first ten matches, exactly as it would be in a crowded workspace.
+    let (_, access) = host.file_index.active().unwrap();
+    let (found, _) = crate::tui::completions::search_files(
+        &access,
+        "name",
+        None,
+        std::slice::from_ref(&selected),
+    );
+    assert!(added
+        .iter()
+        .all(|path| found[..MAX_COMPLETION_ITEMS].contains(path)));
+    assert_eq!(found.get(MAX_COMPLETION_ITEMS), Some(&selected));
+    host.file_results(id, Some((found, true)));
     assert_eq!(selected_path(&host), selected);
     assert_eq!(paths(&host).len(), MAX_COMPLETION_ITEMS);
     assert!(draw(&mut host, 80, 24).contains("partial"));
@@ -418,14 +432,14 @@ async fn delayed_ranking_preserves_navigation_failure_falls_back_and_swaps_are_r
         std::fs::write(&other, "never available").unwrap();
         std::os::unix::fs::symlink(&other, &target).unwrap();
     }
-    host.choose_workspace_file(*id);
+    host.choose_workspace_file(*id).await;
     assert!(paths(&host).is_empty());
     assert_eq!(host.state.composer.text(), "@name");
     assert!(host.state.file_menu.status == Status::Unavailable);
     #[cfg(unix)]
     std::fs::remove_file(&target).unwrap();
     std::fs::write(&target, "restored").unwrap();
-    host.choose_workspace_file(*id);
+    host.choose_workspace_file(*id).await;
     assert_eq!(host.state.composer.text(), "@name");
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
@@ -970,3 +984,9 @@ async fn cd_search_never_lists_for_custom_commands_disabled_tools_or_blocked_com
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[path = "file_recency.rs"]
+mod file_recency;
+
+#[path = "file_refresh.rs"]
+mod file_refresh;

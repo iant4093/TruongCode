@@ -975,6 +975,7 @@ pub(super) fn search_files(
     access: &Access,
     query: &str,
     folder: Option<&str>,
+    seeds: &[String],
 ) -> (Vec<String>, bool) {
     const CHECKS: usize = 512;
     let root = &access.ctx.workspace_root;
@@ -1028,7 +1029,66 @@ pub(super) fn search_files(
             break;
         }
     }
+    // A pending user selection can point beyond the top ten. Only
+    // carry forward seeds actually observed on this ignored-aware walk.
+    // The UI still checks policy, ownership and credentials before paint.
+    for seed in seeds.iter().take(MAX_COMPLETION_ITEMS) {
+        if access.cancelled() {
+            return (Vec::new(), false);
+        }
+        if !files.contains(seed) && candidates.contains(seed) && access.entry(seed) {
+            files.push(seed.clone());
+        }
+    }
     (files, partial)
+}
+
+/// Verify the exact typed or selected path against *current* walk rules.
+/// Only an explicit Enter/Tab launches this check, off the terminal thread.
+/// Starting at the workspace (not the leaf) preserves ancestor ignore files.
+pub(super) fn included_now(access: &Access, path: &str) -> bool {
+    use ignore::WalkState::{Continue, Quit, Skip};
+    if !access.entry(path) {
+        return false;
+    }
+    let relative = path.strip_suffix('/').unwrap_or(path);
+    let root = &access.ctx.workspace_root;
+    let goal = root.join(relative);
+    let found = AtomicBool::new(false);
+    let mut builder = workspace_walk_builder(root);
+    builder
+        .threads(1)
+        .max_depth(Some(relative.split('/').count()));
+    builder.build_parallel().run(|| {
+        let (found, goal) = (&found, &goal);
+        let mut deadline = WalkDeadline::new(Instant::now(), SEARCH_WALK_TIME_BUDGET);
+        Box::new(move |entry| {
+            if access.cancelled() || !deadline.visit() || deadline.visited > MAX_SEARCH_CANDIDATES {
+                return Quit;
+            }
+            let Ok(entry) = entry else {
+                return Quit;
+            };
+            if !goal.starts_with(entry.path()) {
+                return Skip;
+            }
+            if entry.error().is_some() {
+                return Quit;
+            }
+            if entry.path() == goal {
+                if completion_name(&entry, root, true).as_deref() == Some(path) {
+                    found.store(true, Ordering::Relaxed);
+                }
+                return Quit;
+            }
+            if access.directory(entry.path()) {
+                Continue
+            } else {
+                Quit
+            }
+        })
+    });
+    found.load(Ordering::Relaxed) && access.entry(path)
 }
 
 /// Number of threads used for one workspace walk: a few workers keep the walk

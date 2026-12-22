@@ -454,24 +454,9 @@ fn compaction_buffer(value: toml::Value, path: &Path) -> Result<CompactionBuffer
             .map(CompactionBuffer::Tokens)
             .map_err(|_| invalid());
     }
-    let number = value
+    value
         .as_str()
-        .and_then(|s| s.strip_suffix('%'))
-        .ok_or_else(invalid)?;
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let whole = match number.split_once('.') {
-        Some((whole, fraction)) if digits(fraction) => whole,
-        Some(_) => return Err(invalid()),
-        None => number,
-    };
-    if !digits(whole) || whole.len() > 2 || whole.starts_with('0') {
-        return Err(invalid());
-    }
-    number
-        .parse::<f64>()
-        .ok()
-        .filter(|n| (1.0..100.0).contains(n))
-        .map(CompactionBuffer::Percent)
+        .and_then(CompactionBuffer::percentage)
         .ok_or_else(invalid)
 }
 

@@ -206,3 +206,27 @@ max_images = 2"#,
     assert!(legacy.permits_image("image/jpeg"));
     assert_eq!(legacy.pdf, None);
 }
+
+#[test]
+fn choices_match_exact_first_declarations_even_when_the_first_is_retired() {
+    let source = include_str!("../../../config/models.toml");
+    let mut catalog: ModelCatalog = toml::from_str(source).unwrap();
+    let a = catalog.model("claude-sonnet-4-5").unwrap().clone();
+    let b = catalog.model("gpt-4.1").unwrap().clone();
+    assert!(a.retired_replacement.is_some());
+    let mut live = a.clone();
+    live.retired_replacement = None;
+    live.provider = b.provider.clone();
+    let mut decoy = b.clone();
+    decoy.provider = a.provider.clone();
+    let mut upper = b.clone();
+    upper.id = upper.id.to_ascii_uppercase();
+    catalog.models = vec![a.clone(), b.clone(), decoy, live, upper.clone()];
+    let selected = catalog.selectable_models().collect::<Vec<_>>();
+    assert_eq!(selected, [&b, &upper]);
+    for choice in selected {
+        assert!(std::ptr::eq(catalog.model(&choice.id).unwrap(), choice));
+    }
+    assert_eq!(catalog.model(&a.id), Some(&a));
+    assert_eq!(catalog.models.len(), 5);
+}

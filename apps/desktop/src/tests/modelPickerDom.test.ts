@@ -443,3 +443,18 @@ it('distinguishes no results from hidden or missing models without inventing pla
   act(() => button('.model-picker-empty-clear').click());
   expect(connect).toHaveBeenCalledOnce();
 });
+
+it('keeps a preset unavailable when its old provider reappears behind a different owner of the same id', () => {
+  show({ models: [...models, { ...exact, provider: 'unavailable' }] });
+  act(() => button('.model-picker-action').click());
+  expect(button(slot(3)).disabled).toBe(true);
+  hover('[data-preset-slot="3"]', 131);
+  expect(details().textContent).toContain('Model or provider unavailable');
+  expect(details().textContent).not.toContain('Served by');
+  act(() => button(slot(3)).click());
+  expect(apply).not.toHaveBeenCalled();
+  show({ models: [{ ...exact, provider: 'unavailable' }, ...models] });
+  expect(button(slot(3)).disabled).toBe(false);
+  act(() => button(slot(3)).click());
+  expect(apply).toHaveBeenCalledExactlyOnceWith(3);
+});

@@ -1,0 +1,347 @@
+use super::*;
+use crate::dto::{CompactionSettings, SummaryBuffer};
+use crate::settings::compaction::{edit, CHANGED, INVALID};
+
+fn initial() -> CompactionSettings {
+    CompactionSettings {
+        automatic: true,
+        background: false,
+        model: None,
+        buffer: None,
+        keep_tokens: None,
+    }
+}
+
+fn custom() -> CompactionSettings {
+    CompactionSettings {
+        automatic: false,
+        background: true,
+        model: Some(TEST_MODEL.to_owned()),
+        buffer: Some(SummaryBuffer::Percentage("12.5%".to_owned())),
+        keep_tokens: Some(0),
+    }
+}
+
+#[test]
+fn compaction_edits_preserve_other_toml_keys_comments_and_global_vetoes() {
+    for source in [
+        "",
+        "\u{feff}# Head\r\n# No preferences\r\n",
+        "compaction.other = 42\nagents.explore.model='keep'\n",
+        "compaction = {keep={note='keep'}} # saved\nagents={explore={model='keep'}}\n",
+        "[compaction]\nother = 42 # retain\n[agents.build]\nmodel='keep'\n",
+        "auto_compaction=true # veto\nbackground_compaction = false\n[compaction]\nauto=true\nbackground=true\n",
+        "[compaction.keep]\nnote='keep'\n[agents.compaction]\nother=true\n",
+    ]{
+        let saved=edit(source,initial(),custom()).unwrap().unwrap();
+        assert_eq!(edit(&saved,custom(),custom()).unwrap(),None);
+        assert_eq!(edit(&saved,initial(),custom()),Err(CHANGED));
+        let parsed=saved.parse::<toml::Table>().unwrap();
+        assert_eq!(parsed["compaction"]["buffer"].as_str(),Some("12.5%"));
+        assert_eq!(parsed["compaction"]["keep"]["tokens"].as_integer(),Some(0));
+        assert_eq!(parsed["agents"]["compaction"]["model"].as_str(),Some(TEST_MODEL));
+        assert_eq!(saved.starts_with('\u{feff}'), source.starts_with('\u{feff}'));
+        if source.contains("\r\n"){assert!(!saved.replace("\r\n","").contains('\n'));}
+        for text in ["# Head","# saved","# veto","# retain","'keep'","other = 42","other=true"] {
+            if source.contains(text){assert!(saved.contains(text),"{saved:?}");}
+        }
+        let reset=edit(&saved,custom(),initial()).unwrap().unwrap();
+        assert_eq!(edit(&reset,initial(),initial()).unwrap(),None);
+        if source.contains("auto_compaction="){
+            assert!(reset.contains("auto_compaction=true # veto"));
+            assert!(reset.contains("background=false"));
+        }
+    }
+    let marked="# top\n[compaction]\n'buffer' = 4 # note\nkeep.tokens = 1\n[agents.explore]\nmodel='stable'\n";
+    let mut old = initial();
+    old.buffer = Some(SummaryBuffer::Tokens(4));
+    old.keep_tokens = Some(1);
+    let mut next = old.clone();
+    next.buffer = Some(SummaryBuffer::Percentage("8.1250%".into()));
+    let saved = edit(marked, old, next).unwrap().unwrap();
+    assert_eq!(saved, marked.replace("4 # note", "\"8.125%\" # note"));
+}
+
+#[test]
+fn compaction_ipc_requires_complete_typed_settings_and_decimal_percentages() {
+    let input = serde_json::to_value(initial()).unwrap();
+    for key in ["model", "automatic", "background", "keep_tokens", "buffer"] {
+        let mut partial = input.clone();
+        partial.as_object_mut().unwrap().remove(key);
+        assert!(
+            serde_json::from_value::<CompactionSettings>(partial).is_err(),
+            "{key}"
+        );
+    }
+    for (key, value) in [
+        ("extra", json!({})),
+        ("buffer", json!(-1)),
+        ("keep_tokens", json!(4294967296_u64)),
+        ("automatic", json!(0)),
+        ("buffer", json!(3.2)),
+    ] {
+        let mut invalid = input.clone();
+        invalid[key] = value;
+        assert!(serde_json::from_value::<CompactionSettings>(invalid).is_err());
+    }
+    for raw in [
+        "00%",
+        "0.5%",
+        "01%",
+        "1e1%",
+        "20",
+        " 50%",
+        "100%",
+        "1.%",
+        "99.99999999999999999999%",
+    ] {
+        let mut next = initial();
+        next.buffer = Some(SummaryBuffer::Percentage(raw.to_owned()));
+        assert_eq!(edit("", initial(), next), Err(INVALID));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reviewed_compaction_ipc_keeps_project_vetoes_and_verifies_the_workspace_and_previous_values(
+) {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let here = workspace_key(&fixture.workspace);
+    let project=format!("{}\n[agents.compaction]\nmodel = 'untrusted-choice'\n[compaction]\nbackground=false\nkeep.tokens=840\nbuffer=12345\n",fixture.read_workspace_file("opencode.toml"));
+    fixture.write_workspace_file("opencode.toml", &project);
+    let path = &fixture.paths.global_config;
+    let original = "# private-config\nlocal_artifacts = true\n[permissions]\nedit='ask'\n";
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, original).unwrap();
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let (runtime, _) = start_runtime(&fixture).await;
+    app.manage(Arc::clone(&runtime));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let detached = WebviewWindowBuilder::new(&app, "settings", Default::default())
+        .build()
+        .unwrap();
+    let chat = runtime.new_session().await.unwrap().session.id;
+    let overview = runtime
+        .settings_overview()
+        .await
+        .unwrap()
+        .compaction
+        .unwrap();
+    assert_eq!(overview.saved, initial());
+    assert_eq!(overview.effective.model, None);
+    assert_eq!(overview.trigger_tokens, Some(187_655));
+    assert_eq!(overview.window, Some(200_000));
+    let mut wanted = custom();
+    wanted.automatic = true;
+    let args = json!({"workspacePath":here,"expected":overview.saved,"settings":wanted});
+    assert_eq!(
+        invoke_ipc(&detached, "set_compaction", args.clone()).unwrap_err(),
+        "This command is unavailable from this window."
+    );
+    for bad in [
+        json!({"workspacePath":"different","expected":overview.saved,"settings":wanted}),
+        json!({"workspacePath":here,"expected":wanted,"settings":wanted}),
+        json!({"workspacePath":here,"settings":wanted}),
+        json!({"workspacePath":here,"expected":initial(),"settings":CompactionSettings{model:Some("ghost-model".into()),..custom()}}),
+    ] {
+        let error = invoke_ipc(&main, "set_compaction", bad).unwrap_err();
+        assert!(!error.to_string().contains("private-config"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+    let receipt = invoke_ipc(&main, "set_compaction", args.clone()).unwrap();
+    let policy = &receipt["compaction"];
+    assert_eq!(policy["saved"], serde_json::to_value(&wanted).unwrap());
+    assert_eq!(policy["effective"]["background"], false);
+    assert_eq!(policy["effective"]["automatic"], true);
+    assert_eq!(policy["effective"]["buffer"], 12345);
+    assert_eq!(policy["effective"]["keep_tokens"], 840);
+    assert_eq!(policy["effective"]["model"], TEST_MODEL);
+    assert_eq!(policy["model_available"], true);
+    assert_eq!(policy["trigger_tokens"], 187655);
+    assert!(!receipt.to_string().contains("private-config"));
+    assert_eq!(runtime.bootstrap().await.unwrap().session.unwrap().id, chat);
+    let saved = std::fs::read_to_string(path).unwrap();
+    assert!(saved.contains("# private-config") && saved.contains("edit='ask'"));
+    assert_eq!(
+        invoke_ipc(&main, "set_compaction", args).unwrap_err(),
+        CHANGED
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
+    assert_eq!(fixture.read_workspace_file("opencode.toml"), project);
+    let manual = runtime
+        .set_compaction(&here, wanted, custom())
+        .await
+        .unwrap()
+        .compaction
+        .unwrap();
+    assert!(!manual.effective.automatic && !manual.effective.background);
+    assert_eq!(manual.trigger_tokens, None);
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changing_summary_model_updates_the_active_runner_without_rerouting_chats_titles_or_explore(
+) {
+    let main = MockProvider::start(vec![ScriptedTurn::new(text_turn("First answer."))]).await;
+    let summaries = MockProvider::start(vec![ScriptedTurn::new(text_turn("Compact facts."))]).await;
+    let fixture = WorkspaceFixture::new(&main.base_url);
+    write_title_provider_models(
+        fixture.paths.model_catalog.as_deref().unwrap(),
+        &main.base_url,
+        &summaries.base_url,
+    );
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("titleprov", "summary-test-key")
+        .unwrap();
+    let here = workspace_key(&fixture.workspace);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let chat = runtime.new_session().await.unwrap().session.id;
+    let mut next = custom();
+    next.model = Some("title-model".into());
+    next.automatic = true;
+    next.background = false;
+    let overview = runtime
+        .set_compaction(&here, initial(), next.clone())
+        .await
+        .unwrap()
+        .compaction
+        .unwrap();
+    assert_eq!(overview.saved, next);
+    assert_eq!(overview.effective, next);
+    assert_eq!(overview.trigger_tokens, Some(175000));
+    let accepted = runtime.send_prompt("Explain recent tasks").await.unwrap();
+    assert_eq!(accepted.session_id, chat);
+    wait_for_turn_finished(&sink, chat, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    wait_for_event(&sink,|event|matches!(event, AgentEvent::SessionUpdated{session_id,title:Some(_),..} if *session_id==chat),EVENT_TIMEOUT).await.unwrap();
+    assert!(runtime.compact_now().await.unwrap());
+    assert!(!runtime.compact_now().await.unwrap());
+    assert_eq!(non_title_requests(&main).len(), 1);
+    let names = title_requests(&main);
+    assert_eq!(names.len(), 1);
+    assert!(names[0].contains(CHEAP_MODEL));
+    let calls = non_title_requests(&summaries);
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains("First answer.") && calls[0].contains("title-model"));
+    assert!(title_requests(&summaries).is_empty());
+    assert_eq!(runtime.bootstrap().await.unwrap().session.unwrap().id, chat);
+    runtime.shutdown().await;
+    main.shutdown().await;
+    summaries.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unavailable_retired_compaction_route_can_be_kept_or_cleared_but_never_newly_selected() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let path = &fixture.paths.global_config;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let catalog = fixture.paths.model_catalog.as_deref().unwrap();
+    let mut raw = std::fs::read_to_string(catalog).unwrap();
+    raw.push_str("\n[[models]]\nid='old'\nprovider='anthropic'\ncontext_window=4096\nmax_output=1024\nretired_replacement='test-model'\n");
+    std::fs::write(catalog, raw).unwrap();
+    std::fs::write(path, "[agents.compaction]\nmodel = 'old' # retired\n").unwrap();
+    let (app, _) = start_runtime(&fixture).await;
+    let here = workspace_key(&fixture.workspace);
+    let old = app.settings_overview().await.unwrap().compaction.unwrap();
+    assert_eq!(old.saved.model.as_deref(), Some("old"));
+    assert_eq!(old.effective.model, None);
+    assert!(!old.model_available);
+    let next = CompactionSettings {
+        keep_tokens: Some(300),
+        ..old.saved.clone()
+    };
+    let kept = app
+        .set_compaction(&here, old.saved, next.clone())
+        .await
+        .unwrap()
+        .compaction
+        .unwrap();
+    assert_eq!(kept.saved, next);
+    assert!(!kept.model_available);
+    let cleared = app
+        .set_compaction(&here, next.clone(), initial())
+        .await
+        .unwrap()
+        .compaction
+        .unwrap();
+    assert_eq!(cleared.effective, initial());
+    assert!(cleared.model_available);
+    let stable = std::fs::read_to_string(path).unwrap();
+    assert!(app.set_compaction(&here, initial(), next).await.is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), stable);
+    assert_eq!(provider.request_count(), 0);
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_edits_guard_hidden_turns_external_changes_and_failed_rebuilds_without_leaking_config(
+) {
+    let provider = MockProvider::start(vec![ScriptedTurn::delayed(
+        text_turn("working"),
+        Duration::from_secs(10),
+    )])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let original = "# private contents\n";
+    let path = &fixture.paths.global_config;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, original).unwrap();
+    let (app, _) = start_runtime(&fixture).await;
+    let here = workspace_key(&fixture.workspace);
+    let id = app.new_session().await.unwrap().session.id;
+    let other = create_history_session(&fixture, &here, "Other");
+    let toggle = || {
+        app.set_compaction(
+            &here,
+            initial(),
+            CompactionSettings {
+                keep_tokens: Some(50),
+                ..initial()
+            },
+        )
+    };
+    app.send_prompt("working").await.unwrap();
+    assert!(toggle().await.unwrap_err().contains("Finish running chats"));
+    app.load_session(&other.to_string()).await.unwrap();
+    assert!(!app.bootstrap().await.unwrap().busy);
+    assert!(toggle().await.unwrap_err().contains("Finish running chats"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    app.load_session(&id.to_string()).await.unwrap();
+    app.cancel_turn().await.unwrap();
+    wait_until_idle(&app, EVENT_TIMEOUT).await;
+    for source in [
+        "[compaction]\nkeep.tokens=40\n",
+        "[compaction]\nbuffer='private-value'\n",
+        "[private contents",
+    ] {
+        std::fs::write(path, source).unwrap();
+        let error = toggle().await.unwrap_err();
+        assert!(!error.contains("private"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+    }
+    std::fs::write(path, original).unwrap();
+    fixture
+        .paths
+        .auth_store()
+        .remove_api_key("anthropic")
+        .unwrap();
+    let refused = toggle().await.unwrap_err();
+    assert!(!refused.contains("private") && !refused.contains(TEST_API_KEY_ENV));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    fixture.seed_auth();
+    let saved = toggle().await.unwrap().compaction.unwrap();
+    assert_eq!(saved.effective.keep_tokens, Some(50));
+    assert_eq!(app.bootstrap().await.unwrap().session.unwrap().id, id);
+    app.shutdown().await;
+    provider.shutdown().await;
+}

@@ -1934,7 +1934,7 @@ describe('Session file tabs', () => {
     expectNoSubmissions();
   });
 
-  it.each(['verified', 'other-workspace', 'existing'])('adopts in-memory draft comments only for the verified first send (%s)', async (kind) => {
+  it.each(['verified', 'other-workspace', 'existing', 'same-generation', 'changed-generation'])('adopts in-memory draft comments only for the verified first send (%s)', async (kind) => {
     await mountReader(false, true);
     await open('src/a.ts');
     await comment('Draft note');
@@ -1942,7 +1942,7 @@ describe('Session file tabs', () => {
     await esc();
     expectNoSubmissions();
     const fresh = '10000000-1000-4000-8000-100000000003';
-    let finish!: (value: { session_id: string; created_workspace: string }) => void;
+    let finish!: (value: { session_id: string; created_workspace: string; created_session_at?: number }) => void;
     const pending = new Promise((resolve) => { finish = resolve; });
     const host = bridge.invoke.getMockImplementation()!;
     bridge.invoke.mockImplementation(async (name, args) => name === 'send_prompt' ? pending : host(name, args));
@@ -1956,8 +1956,10 @@ describe('Session file tabs', () => {
     await act(async () => finish({
       session_id: kind === 'existing' ? owner.id : fresh,
       created_workspace: kind === 'other-workspace' ? '/other/demo' : '/work/demo',
+      ...(kind === 'same-generation' ? { created_session_at: 10 } : {}),
+      ...(kind === 'changed-generation' ? { created_session_at: 11 } : {}),
     }));
-    if (kind === 'verified') {
+    if (kind === 'verified' || kind === 'same-generation') {
       expect(loadSourceComments()).toMatchObject([{ session: fresh, workspace: '/work/demo', body: 'Draft note' }]);
     } else {
       expect(localStorage.getItem(SOURCE_COMMENTS_KEY)).toBeNull();

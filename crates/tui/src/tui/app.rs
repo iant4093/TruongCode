@@ -848,7 +848,7 @@ impl Host {
             }
             if dirty {
                 colors.apply(self.state.colors, self.state.view.colors);
-                self.sync_file_search();
+                self.prepare_file_search(true);
                 if !title_failed && super::terminal::title::update(&self.state).is_err() {
                     title_failed = true;
                     self.state.push_notice(
@@ -1536,7 +1536,7 @@ impl Host {
             return;
         }
         match effect {
-            Effect::ChooseWorkspaceFile(id) => self.choose_workspace_file(id),
+            Effect::ChooseWorkspaceFile(id) => Box::pin(self.choose_workspace_file(id)).await,
             Effect::Excerpt { request, action } => self.excerpt_action(request, action),
             Effect::Export { session, action } => self.export_action(session, action),
             Effect::ForkPicker { session, action } => {
@@ -1552,7 +1552,10 @@ impl Host {
             Effect::EditorLines(id) => self.review_editor_selection(id),
             Effect::OpenCredentials { session, command } => self.open_credentials(session, command),
             Effect::ConnectModel(ticket) => self.connect_model(ticket),
-            Effect::SaveCredentials(ticket) => self.save_credentials(ticket),
+            Effect::SaveCredentials(ticket) => {
+                self.file_index.clear_preferences();
+                self.save_credentials(ticket);
+            }
             Effect::ReviewMcpPrompt(session) => self.review_mcp_prompt(session),
             Effect::FetchMcpPrompt(ticket) => self.fetch_mcp_prompt(ticket),
             Effect::SendMcpPrompt(ticket) => self.send_mcp_prompt(ticket),
@@ -1694,6 +1697,7 @@ impl Host {
                 self.quitting = true;
             }
             Effect::SetMode(mode) => {
+                self.file_index.clear_preferences();
                 // `AgentRunner::set_mode` persists the mode through the SQLite
                 // message store (best-effort) and the next step sees it.
                 self.runner.set_mode(mode);
@@ -1933,6 +1937,7 @@ impl Host {
                 );
                 match responder.answer(secret_request_id, &value, scope) {
                     Ok(_) => {
+                        self.file_index.clear_preferences();
                         // The broker's `Resolved` event closes the overlay (and
                         // promotes the next queued request) through the loop.
                     }

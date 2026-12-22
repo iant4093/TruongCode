@@ -1,0 +1,150 @@
+import type { MessageDto, MessagePart, RequestDraftTarget, SessionDto } from '../contract';
+import {
+  MAX_ATTACHMENT_COUNT, MAX_IMAGE_BYTES, MAX_PDF_BYTES, MAX_TOTAL_ATTACHMENT_BYTES,
+  displayDocumentName, displayImageName, normalizeImageMime, sniffBase64ImageMime,
+  sniffBase64Pdf, stageAttachments, stageLocalContext, type PendingAttachment,
+} from './attachments';
+import { MAX_DRAFT_LENGTH } from './drafts';
+import type { TurnRequest } from './ledger';
+import { historyContext } from './localContextHistory';
+
+export interface DraftAction {
+  enabled: boolean;
+  description: string;
+  onSelect: () => void;
+}
+
+type Media = Extract<MessagePart, { type: 'document' | 'image' }>;
+interface RecordProof {
+  sessionId: string;
+  media: { name?: string; type: Media['type']; pdf?: Promise<string | null> }[];
+}
+
+// Images and text are visible in the immutable request. Document bytes
+// deliberately aren't. Keep only their in-memory digest while it's visible,
+// so replacing a PDF under the same name, id and timestamp cannot swap it in.
+const proofs = new WeakMap<TurnRequest, RecordProof>();
+const encoder = new TextEncoder();
+
+async function pdfDigest(data: string): Promise<string | null> {
+  try {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', encoder.encode(data));
+    return digest.byteLength === 32 ? String.fromCharCode(...new Uint8Array(digest)) : null;
+  } catch {
+    return null;
+  }
+}
+
+function split(message: MessageDto) {
+  if (message.role !== 'user' || !Array.isArray(message.parts) || !message.parts.length ||
+      message.parts.length > MAX_ATTACHMENT_COUNT + 1) return null;
+  const text = message.parts[0]?.type === 'text' ? message.parts[0].text : undefined;
+  if (text !== undefined && (typeof text !== 'string' || !text.trim() || text.length > 4 * 1024 * 1024)) return null;
+  const media = message.parts.slice(text === undefined ? 0 : 1);
+  if (media.length > MAX_ATTACHMENT_COUNT || !media.every((part): part is Media =>
+      part?.type === 'document' || part?.type === 'image')) return null;
+  let remaining = MAX_TOTAL_ATTACHMENT_BYTES;
+  for (const file of media) {
+    const pdf = file.type === 'document';
+    if (pdf ? file.media_type !== 'application/pdf' : normalizeImageMime(file.media_type) !== file.media_type) return null;
+    if (file.name !== undefined && ((pdf ? displayDocumentName(file.name) : displayImageName(file.name)) !== file.name ||
+        /[\u202a-\u202e\u2066-\u2069]/.test(file.name))) return null;
+    const { data } = file;
+    if (typeof data !== 'string' || !data || data.length % 4) return null;
+    const size = byteLength(data);
+    if (size > remaining || size > (pdf ? MAX_PDF_BYTES : MAX_IMAGE_BYTES)) return null;
+    remaining -= size;
+  }
+  return { text: text ?? '', media };
+}
+
+function byteLength(data: string) {
+  return data.length / 4 * 3 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
+}
+
+export function rememberRequest(request: TurnRequest, message: MessageDto) {
+  const fields = split(message);
+  if (!fields || message.id !== request.id || fields.text !== request.text ||
+      message.created_at !== request.createdAt || !message.session_id) return;
+  proofs.set(request, {
+    sessionId: message.session_id,
+    media: fields.media.map(({ type, name, data }) => ({
+      type, name, ...(type === 'document' ? { pdf: pdfDigest(data) } : {}),
+    })),
+  });
+}
+
+function promptOf(request: TurnRequest) {
+  const context = historyContext(request);
+  const draft = context?.prompt ?? request.text;
+  const head = draft.trimStart();
+  // A command, generated placeholder or partially clipped context must
+  // never become typed input. Inside an intact file these are literal data.
+  if (draft.length > MAX_DRAFT_LENGTH || (draft && !head) || /^[!/]/.test(head) ||
+      head.startsWith('<background-result') || /^\[(?:image|PDF)(?:: |\]\s*$)/.test(head) ||
+      /(?:^|\n)Local (?:file|folder) "/.test(draft) ||
+      /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(draft)) return null;
+  return { draft, files: context?.files ?? [] };
+}
+
+export function draftTarget(request: TurnRequest, chat: SessionDto, workspace: string): RequestDraftTarget | null {
+  if (!workspace || chat.parent_id !== null || !request.id || request.createdAt === null ||
+      !Number.isSafeInteger(chat.created_at) || !Number.isSafeInteger(request.createdAt) ||
+      proofs.get(request)?.sessionId !== chat.id || !promptOf(request)) return null;
+  return {
+    workspace, session_id: chat.id, session_created_at: chat.created_at,
+    message_id: request.id, message_created_at: request.createdAt,
+  };
+}
+
+function validData(file: Media) {
+  const { data } = file;
+  if (/[^A-Za-z0-9+/]/.test(data.slice(0, -4))) return false;
+  try {
+    const tail = data.slice(-4);
+    if (btoa(atob(tail)) !== tail) return false;
+    return file.type === 'document' ? sniffBase64Pdf(data) : sniffBase64ImageMime(data) === file.media_type;
+  } catch {
+    return false;
+  }
+}
+
+/** Match every byte against the selected request before staging anything.
+ * Apply the same aggregate limits as a fresh local selection. */
+export async function recoverRequest(request: TurnRequest, message: MessageDto) {
+  const proof = proofs.get(request);
+  if (!proof || !message || message.session_id !== proof.sessionId ||
+      message.id !== request.id || message.created_at !== request.createdAt) return null;
+  const fields = split(message);
+  const prompt = promptOf(request);
+  const displayed = request.attachments ?? request.images ?? [];
+  if (!prompt || !fields || fields.text !== request.text || displayed.length !== fields.media.length ||
+      fields.media.length !== proof.media.length) return null;
+  let nextId = 0;
+  const makeId = () => 'request-file-' + ++nextId;
+  let pendingAttachments: PendingAttachment[] = [];
+  for (const file of prompt.files) {
+    const staged = stageLocalContext(pendingAttachments, { ...file, size: encoder.encode(file.data).length },
+      file.media_type === 'text/x-directory-list', makeId);
+    if (staged.errors.length) return null;
+    pendingAttachments = staged.attachments;
+  }
+  for (const [index, file] of fields.media.entries()) {
+    const shown = displayed[index];
+    const source = proof.media[index];
+    if (!shown || !source || source.type !== file.type || source.name !== file.name || !validData(file)) return null;
+    if (file.type === 'document') {
+      if (!('kind' in shown) || shown.kind !== 'pdf' || shown.name !== displayDocumentName(file.name)) return null;
+      const digest = await source.pdf;
+      if (!digest || await pdfDigest(file.data) !== digest) return null;
+    } else if ('kind' in shown || shown.data !== file.data || shown.media_type !== file.media_type ||
+        shown.name !== file.name) return null;
+    const staged = stageAttachments(pendingAttachments, [{
+      media_type: file.media_type, data: file.data, size: byteLength(file.data),
+      name: file.type === 'document' ? displayDocumentName(file.name) : displayImageName(file.name),
+    }], makeId);
+    if (staged.errors.length) return null;
+    pendingAttachments = staged.attachments;
+  }
+  return { draft: prompt.draft, pendingAttachments };
+}

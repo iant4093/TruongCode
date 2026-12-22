@@ -3,6 +3,7 @@ import type { AgentEvent, PermissionRequest, TodoItem } from '../contract';
 import {
   addNotice,
   adoptSentSession,
+  matchesFirstSend,
   applyAgentEvent,
   beginOptimisticTurn,
   beginSteerTurn,
@@ -201,6 +202,36 @@ describe('optimistic send lifecycle', () => {
       images: [{ media_type: 'image/png', data: 'iVBORw0KGgo=', name: 'red.png' }],
     });
     expect(state.turns[0].blocks.map((block) => block.kind)).toEqual(['text']);
+  });
+
+  it('requires every observed owner to agree with a first-send creation time', () => {
+    const board = initialState();
+    const receipt = { session_id: SESSION_ID, created_workspace: '/work/demo', created_session_at: NOW };
+    const event: AgentEvent = {
+      type: 'session_created', session_id: SESSION_ID, parent_id: null, title: 'Saved',
+      workspace_path: '/work/demo', mode: 'build', model_id: 'test', created_at: NOW,
+    };
+    const old = session({ created_at: NOW - 1 });
+    expect(matchesFirstSend(receipt, board, [])).toBe(true);
+    expect(matchesFirstSend(receipt, board, [event], NOW)).toBe(true);
+    expect(matchesFirstSend(receipt, board, [event], NOW + 1)).toBe(false);
+    expect(matchesFirstSend(receipt, board, [event, { ...event, created_at: NOW + 1 }])).toBe(false);
+    expect(matchesFirstSend(receipt, board, [{ ...event, workspace_path: '/other' }])).toBe(false);
+    expect(matchesFirstSend(receipt, board, [{ ...event, parent_id: SESSION_ID_2 }])).toBe(false);
+    expect(matchesFirstSend(receipt, { ...board, activeSession: old }, [])).toBe(false);
+    expect(matchesFirstSend(receipt, { ...board, sessions: [old] }, [])).toBe(false);
+    expect(matchesFirstSend(receipt, { ...board, sessions: [{ ...old, id: SESSION_ID_2 }] }, [])).toBe(true);
+    for (const created_session_at of [NaN, -1, 3.5, 2 ** 53, null, '123']) {
+      expect(matchesFirstSend({ ...receipt, created_session_at: created_session_at as number }, board, [])).toBe(false);
+    }
+    const legacy = { session_id: SESSION_ID, created_workspace: '/work/demo' };
+    expect(matchesFirstSend(legacy, board, [])).toBe(true);
+    expect(matchesFirstSend(legacy, board, [event])).toBe(true);
+    expect(matchesFirstSend(legacy, board, [event], NOW + 1)).toBe(false);
+    expect(matchesFirstSend(legacy, { ...board, sessions: [{ ...old, parent_id: SESSION_ID_2 }] }, [])).toBe(false);
+    const adopted = adoptSentSession(board, SESSION_ID, receipt.created_session_at);
+    expect(adopted.activeSession?.created_at).toBe(NOW);
+    expect(applyAgentEvent(adopted, event).activeSession?.created_at).toBe(NOW);
   });
 
   it('adopts the session returned by send_prompt only when none is active', () => {

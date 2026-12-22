@@ -210,6 +210,12 @@ impl fmt::Debug for Menu {
 }
 
 impl Menu {
+    /// Cached rows are only navigation seeds until the current search
+    /// returns. Do not paint stale names or their file/folder affordances.
+    pub(super) fn awaiting_scan(&self) -> bool {
+        self.guarded && !self.directory && !matches!(self.status, Status::Ready | Status::Partial)
+    }
+
     pub(super) fn navigate(&mut self, has_matches: bool) {
         self.pick = None;
         self.navigated = has_matches;

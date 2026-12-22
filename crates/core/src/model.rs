@@ -181,11 +181,14 @@ impl ModelSpec {
 
 impl ModelCatalog {
     /// Models available for new work, in catalog order. Historical model
-    /// lookups and cost calculations still use the full catalog.
+    /// lookups and cost calculations still use the full catalog. A chat
+    /// stores only its model ID, so offer exactly the record that model()
+    /// would restore. Check the ID before filtering retirement.
     pub fn selectable_models(&self) -> impl Iterator<Item = &ModelSpec> {
-        self.models
-            .iter()
-            .filter(|model| model.retired_replacement.is_none())
+        let mut seen = std::collections::HashSet::new();
+        self.models.iter().filter(move |model| {
+            seen.insert(model.id.as_str()) && model.retired_replacement.is_none()
+        })
     }
 
     /// Look up a model by its stable id.

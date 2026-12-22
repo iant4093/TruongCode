@@ -61,6 +61,7 @@ import type { SaveShortcuts, UiPreferences } from '../lib/preferences';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import type { ShellPhase } from './Sidebar';
 import { CommandsPanel } from './CommandsPanel';
+import { CompactionCard, type CompactionControls } from './CompactionCard';
 import { AgentsPanel } from './AgentsPanel';
 import { SkillsPanel } from './SkillsPanel';
 import { McpPanel, PermissionsPanel, ShortcutsPanel } from './SettingsPanels';
@@ -111,6 +112,7 @@ export function SettingsView({
   overviewError,
   permissionPending,
   permissionError,
+  compaction,
   titleModelPending,
   titleModelError,
   autoResumePending,
@@ -236,6 +238,7 @@ export function SettingsView({
   overviewError: string | null;
   permissionPending: string | null;
   permissionError: string | null;
+  compaction?: CompactionControls;
   titleModelPending: boolean;
   titleModelError: string | null;
   autoResumePending: boolean;
@@ -630,6 +633,10 @@ export function SettingsView({
               onToggleModel={onToggleModelVisibility}
               onShowAllModels={onShowAllModels}
               onSetProviderVisibility={onSetProviderVisibility}
+              summaries={compaction && (
+                <CompactionCard key={board.workspacePath} controls={compaction} models={board.models} />
+              )}
+              summaryPending={compaction?.pending}
               titleModel={overview?.title_model ?? null}
               titleModelReady={overview !== null}
               titleModelPending={titleModelPending}

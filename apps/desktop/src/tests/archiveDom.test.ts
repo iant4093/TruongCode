@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { SessionDto, WorkspaceSnapshot } from '../contract';
 import { PREFS_STORAGE_KEY, loadPreferences } from '../lib/preferences';
+import { emitToast } from '../lib/toastBus';
 import { emptySessionUiState, loadSessionState, saveSessionState } from '../lib/sessionState';
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -158,6 +159,35 @@ const archived = () => loadSessionState().archived;
 const owner = (row: SessionDto) => [row.id, snapshot.workspace_path, row.created_at];
 
 describe('grouped archive undo', () => {
+  it('keeps actions usable without taking the draft focus when other toasts arrive', async () => {
+    const replay = vi.fn(async () => true);
+    await mount(async () => ({}), { replay });
+    await archiveOther();
+    const draft = container.querySelector<HTMLTextAreaElement>('.composer-dock textarea')!;
+    await act(async () => {
+      draft.focus();
+      emitToast('info', 'Other confirmation');
+    });
+    const stack = container.querySelector<HTMLElement>('.toast-stack')!;
+    expect(stack.children).toHaveLength(2);
+    expect(stack.style.maxHeight).toMatch(/px$/);
+    const action = undo();
+    const down = new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true });
+    action.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true);
+    await act(async () => action.click());
+    expect(replay).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(draft);
+    expect(archived()).toEqual([]);
+    expect(stack.textContent).toContain('Other confirmation');
+    await act(async () => redo().focus());
+    expect(document.activeElement).toBe(redo());
+    await act(async () => redo().click());
+    expect(replay).toHaveBeenCalledTimes(2);
+    expect(archived()).toEqual([other.id]);
+  });
+
+
   it('offers one exact group, ignores old and duplicate actions, and preserves focus and unrelated choices', async () => {
     const replay = vi.fn(async (_args: Replay) => true);
     saveSessionState({ ...emptySessionUiState(), pinned: ['pinned'], archived: ['legacy'] });

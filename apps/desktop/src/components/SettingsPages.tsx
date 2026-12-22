@@ -5,7 +5,7 @@
 // the composer picker, Projects reads the live Home overview, Providers reads
 // get_setup_info and opens the existing guided setup, About hosts the existing
 // Updates card and external links.
-import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { providerBlurb } from '../lib/onboarding';
 import type { ProjectNames } from '../lib/projectNames';
 import { Check, ExternalLink, Folder, KeyRound, MoreHorizontal, Play, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
@@ -48,7 +48,6 @@ import {
   SCREEN_READER_OPTIONS,
   UI_FONT_OPTIONS,
   ZOOM_OPTIONS,
-  modelVisibilityCounts,
   providerVisibilitySummary,
   reduceMotionDescription,
   type CodeFontId,
@@ -126,6 +125,7 @@ import { useTerminalShells } from '../lib/useTerminalShells';
 import {
   filterSetupProviders,
   groupModelsByProvider,
+  type ModelGroup,
   providerKeySourceLabel,
   providerModelCount,
   splitProvidersByConnection,
@@ -1355,6 +1355,20 @@ export function AppearancePanel({ preferences, onChangePreferences }: DisplayPan
 // Models
 // ---------------------------------------------------------------------------
 
+// The same full catalog appears in several selects. Typing in the model
+// search should only rebuild the filtered results below those controls.
+export const CatalogModelOptions = memo(function CatalogModelOptions({
+  groups,
+}: { groups: readonly ModelGroup[] }) {
+  return groups.map((group) => (
+    <optgroup key={group.providerId} label={group.providerLabel}>
+      {group.models.map((entry) => (
+        <option key={entry.id} value={entry.id}>{modelDisplayName(entry.id)}</option>
+      ))}
+    </optgroup>
+  ));
+});
+
 /**
  * One model-preference card in Settings → Models (T19 title generation, T41
  * Explore subagent model, T47 General subagent model). Every select offers
@@ -1369,7 +1383,7 @@ function ModelOverrideCard({
   label,
   description,
   model,
-  models,
+  groups,
   ready,
   pending,
   error,
@@ -1387,7 +1401,7 @@ function ModelOverrideCard({
   description: ReactNode;
   /** Current global preference (null = Automatic). */
   model: string | null;
-  models: readonly ModelDto[];
+  groups: readonly ModelGroup[];
   /** False until the settings overview has loaded the saved preference. */
   ready: boolean;
   /** True while this preference's IPC command is in flight. */
@@ -1405,10 +1419,10 @@ function ModelOverrideCard({
   idleHint: ReactNode;
   onSelect: (model: string | null) => void;
 }) {
-  const grouping = useMemo(() => groupModelsByProvider(models, ''), [models]);
   const id = `settings-${kind}-model`;
   const controlsDisabled = !ready || pending || disabled || busy || locked;
-  const missingFromCatalog = model !== null && !models.some((entry) => entry.id === model);
+  const missingFromCatalog = model !== null &&
+    !groups.some((group) => group.models.some((entry) => entry.id === model));
   return (
     <div className={`card settings-${kind}-model-card`}>
       <div className={`settings-${kind}-model-row`}>
@@ -1429,15 +1443,7 @@ function ModelOverrideCard({
             aria-busy={pending || undefined}
           >
             <option value="">Automatic</option>
-            {grouping.groups.map((group) => (
-              <optgroup key={group.providerId} label={group.providerLabel}>
-                {group.models.map((entry) => (
-                  <option key={entry.id} value={entry.id}>
-                    {modelDisplayName(entry.id)}
-                  </option>
-                ))}
-              </optgroup>
-            ))}
+            <CatalogModelOptions groups={groups} />
             {missingFromCatalog && model !== null && (
               <option value={model}>{modelDisplayName(model)} (not in catalog)</option>
             )}
@@ -1582,6 +1588,8 @@ export function ModelsPanel({
   onToggleModel,
   onShowAllModels,
   onSetProviderVisibility,
+  summaries,
+  summaryPending = false,
   titleModel,
   titleModelReady,
   titleModelPending,
@@ -1608,6 +1616,8 @@ export function ModelsPanel({
   onToggleModel: (modelId: string) => void;
   onShowAllModels: () => void;
   onSetProviderVisibility: (providerId: string, visible: boolean) => void;
+  summaries?: ReactNode;
+  summaryPending?: boolean;
   /** Current global `title_model` (null = Automatic). */
   titleModel: string | null;
   /** False until the settings overview has loaded the saved `title_model`. */
@@ -1644,10 +1654,17 @@ export function ModelsPanel({
   onManageAgents?: () => void;
 }) {
   const [query, setQuery] = useState('');
-  const hidden = preferences.hiddenModels;
-  const counts = modelVisibilityCounts(models, hidden);
-  const grouping = useMemo(() => groupModelsByProvider(models, query), [models, query]);
+  const catalog = useMemo(() => groupModelsByProvider(models, ''), [models]);
   const filtering = query.trim().length > 0;
+  const grouping = useMemo(() => filtering ? groupModelsByProvider(models, query) : catalog,
+    [catalog, filtering, models, query]);
+  const { counts, hidden, visibility } = useMemo(() => {
+    const hidden = new Set(preferences.hiddenModels);
+    const visibility = new Map(catalog.groups.map((group) =>
+      [group.providerId, providerVisibilitySummary(group.models, preferences.hiddenModels)]));
+    const invisible = Array.from(visibility.values()).reduce((total, group) => total + group.hidden, 0);
+    return { hidden, visibility, counts: { total: catalog.total, hidden: invisible, visible: catalog.total - invisible } };
+  }, [catalog, preferences.hiddenModels]);
   return (
     <section aria-labelledby="settings-models-title">
       <div className="settings-page-head">
@@ -1675,11 +1692,11 @@ export function ModelsPanel({
           </>
         }
         model={titleModel}
-        models={models}
+        groups={catalog.groups}
         ready={titleModelReady}
         pending={titleModelPending}
         error={titleModelError}
-        disabled={subagentModelPending || generalModelPending}
+        disabled={subagentModelPending || generalModelPending || summaryPending}
         busy={modelBusy}
         locked={locked}
         notReadyHint="The saved title-generation setting isn’t available yet — retry after the global config loads."
@@ -1699,11 +1716,11 @@ export function ModelsPanel({
           </>
         }
         model={subagentModel}
-        models={models}
+        groups={catalog.groups}
         ready={subagentModelReady}
         pending={subagentModelPending}
         error={subagentModelError}
-        disabled={titleModelPending || generalModelPending}
+        disabled={titleModelPending || generalModelPending || summaryPending}
         busy={modelBusy}
         locked={locked}
         notReadyHint="The saved Explore subagent setting isn’t available yet — retry after the global config loads."
@@ -1723,11 +1740,11 @@ export function ModelsPanel({
           </>
         }
         model={generalModel}
-        models={models}
+        groups={catalog.groups}
         ready={generalModelReady}
         pending={generalModelPending}
         error={generalModelError}
-        disabled={titleModelPending || subagentModelPending}
+        disabled={titleModelPending || subagentModelPending || summaryPending}
         busy={modelBusy}
         locked={locked}
         notReadyHint="The saved General subagent setting isn’t available yet — retry after the global config loads."
@@ -1736,6 +1753,8 @@ export function ModelsPanel({
         idleHint="If the chosen model’s provider isn’t connected, General falls back to the chat model."
         onSelect={onSetGeneralModel}
       />
+
+      {summaries}
 
       <CustomAgentsCard
         customAgents={customAgents}
@@ -1795,8 +1814,8 @@ export function ModelsPanel({
       ) : (
         <div className="settings-model-groups">
           {grouping.groups.map((group) => {
-            const providerModels = models.filter((model) => model.provider === group.providerId);
-            const summary = providerVisibilitySummary(providerModels, hidden);
+            const summary = visibility.get(group.providerId);
+            if (!summary) return null;
             const bulkVisible = !summary.allVisible;
             const bulkLabel = summary.allVisible
               ? `Hide all ${group.providerLabel} models`
@@ -1833,8 +1852,8 @@ export function ModelsPanel({
               </div>
               <div className="settings-model-list">
                 {group.models.map((model) => {
-                  const visible = !hidden.includes(model.id);
-                  const label = modelDisplayLabel(models, model.id);
+                  const visible = !hidden.has(model.id);
+                  const label = modelDisplayLabel([model], model.id);
                   return (
                     <div
                       key={model.id}

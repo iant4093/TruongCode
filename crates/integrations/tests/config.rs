@@ -2962,3 +2962,37 @@ max_output=1024
     );
     assert_eq!(catalog.model("gemini-unknown").unwrap().input_media, None);
 }
+
+#[test]
+fn final_provider_override_controls_inherited_capabilities_and_model_positions() {
+    use opencode_integrations::config::merge_model_catalogs;
+    let base = load_model_catalog(None).unwrap();
+    let id = "openai/gpt-oss-20b";
+    let original = base.provider("groq").unwrap().clone();
+    let mut proxy = original.clone();
+    proxy.base_url = "https://proxy.invalid/v1".into();
+    let mut overlay = opencode_core::ModelCatalog {
+        providers: vec![original.clone(), proxy.clone()],
+        models: vec![],
+    };
+    let merged = merge_model_catalogs(&base, &overlay);
+    assert_eq!(merged.provider("groq"), Some(&proxy));
+    assert!(base.model(id).unwrap().input_media.is_some());
+    assert!(merged.model(id).unwrap().input_media.is_none());
+    assert_eq!(merged.model(id).unwrap().reasoning_efforts, None);
+    assert_eq!(merged.models.len(), base.models.len());
+    overlay.providers.reverse();
+    let merged = merge_model_catalogs(&base, &overlay);
+    assert_eq!(merged, base);
+    let mut custom = base.model(id).unwrap().clone();
+    custom.id = "local/first".into();
+    overlay.models.push(custom.clone());
+    custom.id = "local/second".into();
+    overlay.models.push(custom.clone());
+    let mut replacement = overlay.models[0].clone();
+    replacement.context_window = 64_000;
+    overlay.models.push(replacement.clone());
+    let merged = merge_model_catalogs(&base, &overlay);
+    assert_eq!(&merged.models[..base.models.len()], &base.models);
+    assert_eq!(&merged.models[base.models.len()..], &[replacement, custom]);
+}

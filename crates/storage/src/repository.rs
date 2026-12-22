@@ -42,6 +42,7 @@ use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 mod chat_window;
 mod goals;
 mod move_session;
+mod request_draft;
 mod session_delete;
 #[cfg(test)]
 mod session_delete_tests;
@@ -51,6 +52,7 @@ mod workers;
 pub use chat_window::{ChatWindowHistory, ChatWindowMessage};
 pub use goals::SessionGoal;
 pub use move_session::SessionMoveReview;
+pub use request_draft::ReviewedRequest;
 pub use session_delete::{DeleteReplacement, SessionDeleteReview};
 pub use workers::{WorkerInventory, WorkerRecord};
 

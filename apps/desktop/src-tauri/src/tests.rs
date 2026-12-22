@@ -1432,9 +1432,11 @@ async fn send_prompt_streams_agent_events_and_completes_a_turn() {
             mode,
             parent_id,
             workspace_path,
+            created_at,
             ..
         } => {
             assert_eq!(id, session_id);
+            assert_eq!(accepted.created_session_at, Some(created_at));
             assert_eq!(model_id, TEST_MODEL);
             assert_eq!(mode, AgentMode::Build);
             assert_eq!(parent_id, None);
@@ -2929,6 +2931,7 @@ async fn load_session_restores_messages_and_open_workspace_switches_projects() {
         .expect("first prompt accepted");
     assert_eq!(accepted.session_id, first.session.id);
     assert_eq!(accepted.created_workspace, None);
+    assert_eq!(accepted.created_session_at, None);
     wait_for_turn_finished(&sink, first.session.id, EVENT_TIMEOUT).await;
     wait_until_idle(&runtime, EVENT_TIMEOUT).await;
 
@@ -12822,11 +12825,19 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
 
     // `get_settings_overview` (no args): config path + auto_resume + 3
     // model-role settings + custom agents/commands/skills rows/notices + 9
-    // permissions + global MCP servers + formatter and tool preferences.
+    // permissions + global MCP servers + formatter, compaction and tool preferences.
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 28, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 29, "exact overview keys: {object:?}");
+    let defaults = json!({"automatic":true, "background":false, "buffer":null, "keep_tokens":null, "model":null});
+    assert_eq!(
+        overview["compaction"],
+        json!({
+            "saved":defaults, "effective":defaults, "window":200_000,
+            "trigger_tokens":140_000, "model_available":true,
+        })
+    );
     assert_eq!(overview["anthropic_thinking_titles"], false);
     assert_eq!(overview["thinking_titles_blocked"], false);
     assert_eq!(overview["mcp_app_views"], false);
@@ -36825,6 +36836,7 @@ mod archive_replay;
 mod aside;
 mod chat_window;
 mod closed_tabs;
+mod compaction;
 mod draft_picks;
 mod empty_sessions;
 mod fork_origin;
@@ -36834,9 +36846,11 @@ mod local_context;
 mod local_features;
 mod markdown_export;
 mod mcp_apps;
+mod model_choice;
 mod move_review;
 mod reload;
 mod remote_target;
+mod request_draft;
 mod session_control;
 mod session_delete;
 mod session_effort;

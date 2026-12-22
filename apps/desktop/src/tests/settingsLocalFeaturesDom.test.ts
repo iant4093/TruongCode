@@ -3,9 +3,10 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import type { SettingsOverview, WorkspaceSnapshot } from '../contract';
+import type { CompactionSettings, SettingsOverview, WorkspaceSnapshot } from '../contract';
+import { setFieldValue } from '../lib/fieldEdit';
 import { paletteSettings, searchSettings, settingsTarget } from '../lib/settingsSearch';
-import { session, snapshot, SESSION_ID_2 } from './fixtures';
+import { model, session, snapshot, SESSION_ID_2 } from './fixtures';
 
 const host = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: host.invoke }));
@@ -58,7 +59,8 @@ async function mount(overrides: Partial<WorkspaceSnapshot> = {}) {
     switch (name) {
       case 'bootstrap': return displayed;
       case 'get_settings_overview': return settings;
-      case 'set_local_feature': return save(args);
+      case 'set_local_feature':
+      case 'set_compaction': return save(args);
       case 'get_home_overview': return { workspace_path: displayed.workspace_path, projects: [], sessions: [] };
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
       case 'list_empty_sessions':
@@ -211,4 +213,201 @@ it.each([false, true])('restores disabled switch focus only before another actio
   await act(async () => finish({ ...settings, mcp_app_views: true }));
   expect(button.disabled).toBe(false);
   expect(document.activeElement).toBe(moved ? document.body : button);
+});
+
+const defaults: CompactionSettings = {
+  model: null, automatic: true, background: false, keep_tokens: null, buffer: null,
+};
+function summaries(saved = defaults, effective = saved, available = true): SettingsOverview {
+  return { ...overview, compaction: {
+    saved, effective, model_available: available, window: 131072, trigger_tokens: 96000,
+  } };
+}
+const card = () => container.querySelector<HTMLElement>('[data-compaction-card]')!;
+const modelsPage = () => act(async () => document.getElementById('settings-tab-models')!.click());
+const select = () => card().querySelector<HTMLSelectElement>('#compaction-model')!;
+const choose = (id: string) => act(() => {
+  select().value = id;
+  select().dispatchEvent(new Event('change', { bubbles: true }));
+});
+const field = (index: number) => card().querySelectorAll('input')[index];
+const enter = (index: number, value: string) => act(() => setFieldValue(field(index), value, value.length));
+const action = (text: string) => Array.from(card().querySelectorAll('button')).find((b) => b.textContent === text)!;
+const apply = () => action('Save defaults');
+
+it('reviews a global summary route and token budget before a single workspace-bound save', async () => {
+  settings = summaries();
+  await mount();
+  await modelsPage();
+  const label = 'Conversation summaries';
+  expect(paletteSettings('summary model')[0]).toMatchObject({ tab: 'models', label });
+  expect(searchSettings('compaction buffer').flat()[0]?.label).toBe(label);
+  expect(settingsTarget(container, label)).toBe(card().querySelector('.settings-card-title'));
+  expect(card().textContent).toContain('Explore model');
+  expect(apply().disabled).toBe(true);
+  choose('claude-sonnet-4-5');
+  expect(card().textContent).toContain('receives conversation content');
+  expect(card().textContent).toContain('may charge');
+  await click('Prepare summaries in the background');
+  enter(0, '0');
+  enter(1, '12.50%');
+  const next = { ...defaults, background: true, model: 'claude-sonnet-4-5', keep_tokens: 0, buffer: '12.5%' };
+  expect(card().querySelector('[data-compaction-preview]')?.textContent).not.toContain('12.5%');
+  expect(save).not.toHaveBeenCalled();
+  let finish!: (saved: SettingsOverview) => void;
+  save.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  const count = () => host.invoke.mock.calls.filter(([name]) => name === 'bootstrap').length;
+  const before = count();
+  await act(async () => { apply().click(); apply().click(); });
+  expect(select().disabled).toBe(true);
+  expect(container.querySelector<HTMLSelectElement>('#settings-title-model')!.disabled).toBe(true);
+  expect(save).toHaveBeenCalledExactlyOnceWith({ workspacePath: '/work/demo', expected: defaults, settings: next });
+  settings = summaries(next);
+  await act(async () => finish(settings));
+  expect(count()).toBeGreaterThan(before);
+  expect(apply().disabled).toBe(true);
+  expect(select().disabled).toBe(false);
+  expect(field(1).value).toBe('12.5%');
+  expect(card().querySelector('[data-compaction-preview]')?.textContent).toContain('12.5%');
+  expect(card().textContent).toContain('Saved global summary settings.');
+});
+
+it('explains project restrictions, keeps manual choices and resets an unavailable model', async () => {
+  const previous = { ...defaults, model: 'missing-model', background: true, buffer: 0 };
+  settings = summaries(previous, { ...defaults, automatic: false, keep_tokens: 4096 }, false);
+  await mount();
+  await modelsPage();
+  expect(select().value).toBe('missing-model');
+  expect(field(1).value).toBe('0');
+  expect(card().textContent).toContain('saved model is unavailable');
+  expect(card().textContent).toContain('Project settings override automatic summaries');
+  expect(card().textContent).toContain('Manual summaries');
+  choose('');
+  await click('Automatic summaries');
+  expect(toggle('Prepare summaries in the background').disabled).toBe(true);
+  expect(checked('Prepare summaries in the background')).toBe('true');
+  enter(1, '');
+  const next = { ...defaults, automatic: false, background: true };
+  save.mockResolvedValueOnce(summaries(next, { ...next, background: false }));
+  await act(async () => apply().click());
+  expect(save).toHaveBeenCalledExactlyOnceWith({ workspacePath: '/work/demo', expected: previous, settings: next });
+  expect(card().textContent).not.toContain('saved model is unavailable');
+});
+
+it('keeps failed edits local and requires review when saved summary settings changed elsewhere', async () => {
+  settings = summaries();
+  await mount();
+  await modelsPage();
+  enter(1, '100%');
+  expect(field(1).getAttribute('aria-invalid')).toBe('true');
+  expect(apply().disabled).toBe(true);
+  enter(1, '4000');
+  enter(0, '4294967296');
+  expect(field(0).getAttribute('aria-invalid')).toBe('true');
+  expect(apply().disabled).toBe(true);
+  enter(0, '500');
+  save.mockRejectedValueOnce(new Error('private config path'));
+  settings = summaries({ ...defaults, keep_tokens: 200 });
+  await act(async () => apply().click());
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(card().textContent).not.toContain('private config path');
+  expect(field(0).value).toBe('500');
+  expect(field(1).value).toBe('4000');
+  expect(apply().disabled).toBe(true);
+  await act(async () => action('Use latest').click());
+  expect(field(0).value).toBe('200');
+  expect(field(1).value).toBe('');
+  expect(apply().disabled).toBe(true);
+});
+
+it('refuses to write guessed compaction defaults to an older host', async () => {
+  await mount();
+  await modelsPage();
+  expect(card().textContent).toContain('Summary settings are unavailable');
+  expect(select()).toBeNull();
+  settings = summaries();
+  await act(async () => action('Retry').click());
+  expect(select().value).toBe('');
+  expect(save).not.toHaveBeenCalled();
+});
+
+it('blocks summary preference changes while another session is running', async () => {
+  settings = summaries();
+  await mount({ running_session_ids: [SESSION_ID_2] });
+  await modelsPage();
+  expect(toggle('Automatic summaries').disabled).toBe(true);
+  expect(select().disabled).toBe(true);
+  expect(field(0).disabled).toBe(true);
+  expect(apply().disabled).toBe(true);
+  expect(save).not.toHaveBeenCalled();
+});
+
+it('edits a budget without changing an unavailable route and refuses a mismatched save receipt', async () => {
+  const previous = { ...defaults, model: 'unavailable' };
+  settings = summaries(previous, defaults, false);
+  await mount();
+  await modelsPage();
+  enter(1, '0');
+  save.mockResolvedValueOnce(summaries({ ...defaults, buffer: 0 }));
+  await act(async () => apply().click());
+  expect(save).toHaveBeenCalledExactlyOnceWith({
+    workspacePath: '/work/demo', expected: previous, settings: { ...previous, buffer: 0 },
+  });
+  expect(select().value).toBe('unavailable');
+  expect(field(1).value).toBe('0');
+  expect(card().textContent).toContain('Could not confirm the save');
+  expect(card().textContent).not.toContain('Saved global summary settings.');
+  await act(async () => action('Discard edits').click());
+  expect(select().value).toBe('unavailable');
+  expect(field(1).value).toBe('');
+});
+
+it('ignores an abandoned draft when a pending summary save finishes behind a later settings visit', async () => {
+  settings = summaries();
+  await mount();
+  await modelsPage();
+  enter(1, '0');
+  let finish!: (saved: SettingsOverview) => void;
+  save.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  await act(async () => apply().click());
+  settings = summaries({ ...defaults, buffer: 512 });
+  await act(async () => document.getElementById('settings-tab-preferences')!.click());
+  await modelsPage();
+  expect(field(1).value).toBe('512');
+  expect(apply().disabled).toBe(true);
+  await act(async () => finish(summaries({ ...defaults, buffer: 0 })));
+  expect(field(1).value).toBe('512');
+  expect(apply().disabled).toBe(true);
+  expect(card().textContent).not.toContain('Saved global summary settings.');
+  expect(save).toHaveBeenCalledTimes(1);
+});
+
+it('uses the same first declaration for each model role, group search and provider-wide visibility', async () => {
+  const first = model({ id: 'shared', provider: 'openai' });
+  const later = model({ id: 'shared', provider: 'anthropic', input_media: { pdf: 'gateway' } });
+  const distinct = model({ id: 'distinct', provider: 'anthropic' });
+  settings = summaries();
+  await mount({ models: [first, later, distinct] });
+  await modelsPage();
+  for (const id of ['settings-title-model', 'settings-subagent-model', 'settings-general-model', 'compaction-model']) {
+    const options = container.querySelectorAll('#' + id + ' option[value="shared"]');
+    expect(options).toHaveLength(1);
+    expect(options[0].parentElement?.getAttribute('label')).toBe('OpenAI');
+  }
+  choose('shared');
+  expect(card().textContent).toContain('OpenAI receives conversation content');
+  expect(apply().disabled).toBe(false);
+  expect(container.querySelectorAll('[data-model="shared"]')).toHaveLength(1);
+  const query = container.querySelector<HTMLInputElement>('input[aria-label="Search models"]')!;
+  act(() => setFieldValue(query, 'gateway', 7));
+  expect(container.querySelectorAll('[data-model]')).toHaveLength(0);
+  act(() => setFieldValue(query, 'Anthropic', 9));
+  expect(container.querySelector('[data-model="distinct"]')).not.toBeNull();
+  expect(container.querySelector('[data-model="shared"]')).toBeNull();
+  await click('Hide all Anthropic models');
+  act(() => setFieldValue(query, '', 0));
+  expect(container.querySelector('[data-model="distinct"]')?.classList.contains('is-hidden')).toBe(true);
+  expect(container.querySelector('[data-model="shared"]')?.classList.contains('is-hidden')).toBe(false);
+  expect(select().value).toBe('shared');
+  expect(save).not.toHaveBeenCalled();
 });

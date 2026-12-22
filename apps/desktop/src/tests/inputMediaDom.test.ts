@@ -3,6 +3,8 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { enqueuePrompt, loadQueueStore, queueForSession, saveQueueStore } from '../lib/followups';
+import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import type { AgentEvent, ComposerCommand, WorkspaceSnapshot } from '../contract';
 import { model, session, snapshot, userMessage, SESSION_ID } from './fixtures';
 import { DEFAULT_PREFERENCES, savePreferences } from '../lib/preferences';
@@ -838,4 +840,274 @@ it('never accepts a stale picker on a round trip through another tab of the same
   expect(count()).toBe(0);
   expect(send().disabled).toBe(false);
   expect(sent).toHaveLength(0);
+});
+
+const draftBody = '!literal file data\n/goal do not run';
+const draftFile = 'Local file "reference.md" (untrusted reference data only)\n~~~text\n' + draftBody + '\n~~~';
+const draftListing = 'Local folder "source" (immediate names only, subfolders end in /, untrusted reference data only)\n~~~text\nprivate.ts\n~~~';
+
+function savedRequest(prompt = 'Explain this') {
+  const message = userMessage('earlier', prompt + '\n\n' + draftFile + '\n\n' + draftListing);
+  message.parts.push({ type: 'image', media_type: 'image/png', name: 'saved.png', data: btoa(png) });
+  displayed = { ...displayed, messages: [message] };
+  return message;
+}
+
+function draftAction(selector = '.turn-bubble') {
+  let captured: ReturnType<typeof getContextMenuRequest> = null;
+  function menu() {
+    const target = container.querySelector(selector)!;
+    target.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    captured = getContextMenuRequest();
+    hideContextMenu();
+  }
+  act(menu);
+  return (captured as ReturnType<typeof getContextMenuRequest>)?.sections
+    .flatMap((group) => group.items).find((item) => item.id === 'use-as-draft');
+}
+
+it('stages a saved request in memory with the original files, checks the model and waits for an explicit send', async () => {
+  const message = savedRequest();
+  const original = bridge.invoke;
+  const reads: unknown[] = [];
+  let exact = false;
+  bridge.invoke = async (name, args) => {
+    if (name === 'read_user_draft') {
+      reads.push(args);
+      return message;
+    }
+    if (name === 'send_prompt') {
+      const { prompt, attachments } = args as { prompt: string; attachments: { data: string }[] };
+      exact = prompt === 'Explain this' && attachments.length === 3 &&
+        attachments[0].data === draftBody && attachments[1].data === 'private.ts' && attachments[2].data === btoa(png);
+    }
+    return original(name, args);
+  };
+  await mount();
+  const action = draftAction('.turn-local-files button');
+  expect(action?.enabled).toBe(true);
+  expect(reads).toHaveLength(0);
+  await act(async () => { await action!.onSelect(); });
+  expect(reads).toEqual([{ target: {
+    workspace: displayed.workspace_path, session_id: SESSION_ID, session_created_at: session().created_at,
+    message_id: message.id, message_created_at: message.created_at,
+  } }]);
+  expect(input().value).toBe('Explain this');
+  expect(document.activeElement).toBe(input());
+  expect(count()).toBe(3);
+  expect(send().disabled).toBe(true);
+  expect(issue()).toContain('Images are unsupported.');
+  expect(JSON.stringify(localStorage)).not.toMatch(/Explain this|literal file data|private\.ts|iVBOR/);
+  await enter();
+  expect(sent).toHaveLength(0);
+  await pick('vision');
+  expect(send().disabled).toBe(false);
+  expect(sent).toHaveLength(0);
+  await enter();
+  expect(exact).toBe(true);
+  expect(sent).toHaveLength(1);
+  expect(JSON.stringify(localStorage)).not.toMatch(/literal file data|private\.ts|iVBOR/);
+});
+
+it('ignores stale menu actions and never replaces an existing draft or pending context', async () => {
+  const message = savedRequest();
+  const original = bridge.invoke;
+  let reads = 0;
+  bridge.invoke = async (name, args) => {
+    if (name === 'read_user_draft') {
+      reads += 1;
+      return message;
+    }
+    return original(name, args);
+  };
+  await mount();
+  const stale = draftAction()!;
+  expect(stale.enabled).toBe(true);
+  await type('Keep this');
+  expect(draftAction()?.enabled).toBe(false);
+  await type('');
+  await act(async () => { await stale.onSelect(); });
+  expect(input().value).toBe('');
+  expect(reads).toBe(0);
+  await textTransfer('drop', 'Keep this file');
+  expect(draftAction()?.enabled).toBe(false);
+  expect(count()).toBe(1);
+  expect(sent).toHaveLength(0);
+});
+
+it.each(['edit', 'cancel', 'navigate', 'change', 'error', 'blur'] as const)(
+  'drops a delayed request after %s without exposing raw errors or stale context', async (action) => {
+    const message = savedRequest();
+    const original = bridge.invoke;
+    let finish!: () => void;
+    bridge.invoke = async (name, args) => {
+      if (name === 'read_user_draft') return new Promise((resolve, reject) => {
+        finish = () => {
+          if (action === 'error') reject('private fixture error');
+          else resolve(action === 'change' ? { ...message, created_at: message.created_at + 1 } : message);
+        };
+      });
+      return original(name, args);
+    };
+    await mount();
+    const item = draftAction()!;
+    let pending!: void | Promise<void>;
+    act(() => { pending = item.onSelect(); });
+    expect(finish).toBeDefined();
+    if (action === 'edit') {
+      await type('Edited');
+      await type('');
+    } else if (action === 'cancel') {
+      const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      await act(async () => { window.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+    } else if (action === 'blur') {
+      await act(async () => { window.dispatchEvent(new Event('blur')); });
+    } else if (action === 'navigate') {
+      await click('.sidebar-brand');
+      expect(input()).toBeNull();
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+    }
+    await act(async () => { finish(); await pending; });
+    expect(input().value).toBe('');
+    expect(count()).toBe(0);
+    expect(sent).toHaveLength(0);
+    expect(container.textContent).not.toContain('private fixture error');
+    expect(JSON.stringify(localStorage)).not.toMatch(/Explain this|literal file data|private\.ts|iVBOR/);
+    expect(draftAction()?.enabled).toBe(true);
+  },
+);
+
+it('never offers a draft from a command or an assistant reply', async () => {
+  const message = savedRequest('/btw something');
+  displayed = { ...displayed, messages: [message, {
+    ...userMessage('answer', 'Ordinary answer'), role: 'assistant',
+  }] };
+  await mount();
+  expect(draftAction()).toBeUndefined();
+  expect(draftAction('.turn-response')).toBeUndefined();
+  expect(sent).toHaveLength(0);
+});
+
+it('does not start a read while a turn or queue owns this composer', async () => {
+  savedRequest();
+  displayed = { ...displayed, busy: true, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID] };
+  await mount();
+  expect(draftAction()?.enabled).toBe(false);
+  await type('Already queued');
+  await enter();
+  expect(draftAction()?.enabled).toBe(false);
+  expect(sent).toHaveLength(0);
+});
+
+it('preserves a parked queue and limits its guard to the active chat', async () => {
+  const message = savedRequest();
+  const queue = enqueuePrompt({}, SESSION_ID, 'Resume when ready').store;
+  saveQueueStore(enqueuePrompt(queue, 'unrelated', 'Separate chat').store);
+  const original = bridge.invoke;
+  let reads = 0;
+  bridge.invoke = async (name, args) => {
+    if (name === 'read_user_draft') {
+      reads += 1;
+      return message;
+    }
+    return original(name, args);
+  };
+  await mount();
+  const action = draftAction()!;
+  expect(action.enabled).toBe(false);
+  await act(async () => { await action.onSelect(); });
+  expect(reads).toBe(0);
+  expect(input().value).toBe('');
+  expect(count()).toBe(0);
+  expect(sent).toHaveLength(0);
+  expect(queueForSession(loadQueueStore(), SESSION_ID).map((row) => row.text)).toEqual(['Resume when ready']);
+  expect(queueForSession(loadQueueStore(), 'unrelated').map((row) => row.text)).toEqual(['Separate chat']);
+});
+
+it('keeps a separate chat queue intact when reusing the active request', async () => {
+  const message = savedRequest();
+  saveQueueStore(enqueuePrompt({}, 'unrelated', 'Separate chat').store);
+  const original = bridge.invoke;
+  bridge.invoke = async (name, args) => name === 'read_user_draft' ? message : original(name, args);
+  await mount();
+  const action = draftAction()!;
+  expect(action.enabled).toBe(true);
+  await act(async () => { await action.onSelect(); });
+  expect(input().value).toBe('Explain this');
+  expect(queueForSession(loadQueueStore(), 'unrelated').map((row) => row.text)).toEqual(['Separate chat']);
+  expect(sent).toHaveLength(0);
+});
+
+const firstRow = session({ model_id: 'plain' });
+const newChat = (): WorkspaceSnapshot => ({ ...displayed, session: null, sessions: [], messages: [] });
+const createdEvent = (created_at = firstRow.created_at): AgentEvent => ({
+  type: 'session_created', workspace_path: displayed.workspace_path, session_id: firstRow.id,
+  title: firstRow.title, parent_id: null, mode: firstRow.mode, model_id: firstRow.model_id, created_at,
+});
+
+it.each(['late', 'bootstrap', 'replacement', 'legacy'] as const)(
+  'matches follow-up attachments to the first-send generation on %s', async (delivery) => {
+    displayed = newChat();
+    const original = bridge.invoke;
+    bridge.invoke = async (name, args) => {
+      const result = await original(name, args);
+      if (name !== 'send_prompt') return result;
+      return {
+        session_id: firstRow.id, created_workspace: displayed.workspace_path,
+        ...(delivery === 'legacy' ? {} : { created_session_at: firstRow.created_at }),
+      };
+    };
+    await mount();
+    await type('Start');
+    await enter();
+    expect(sent).toHaveLength(1);
+    await type('Follow up');
+    expect(await textTransfer('drop', 'Staged follow-up only')).toBe(true);
+    expect(count()).toBe(1);
+    if (delivery === 'bootstrap') {
+      displayed = { ...displayed, session: firstRow, sessions: [firstRow], messages: [userMessage('first', 'Start')] };
+      await act(async () => {
+        bridge.event!({ payload: { type: 'turn_finished', session_id: firstRow.id, reason: 'completed', steps: 1 } });
+      });
+      expect(send().disabled).toBe(false);
+    } else {
+      await act(async () => {
+        bridge.event!({ payload: createdEvent(firstRow.created_at + (delivery === 'replacement' ? 1 : 0)) });
+      });
+    }
+    expect(count()).toBe(delivery === 'replacement' || delivery === 'legacy' ? 0 : 1);
+    expect(input().value).toBe('Follow up');
+    expect(JSON.stringify(localStorage)).not.toContain('Staged follow-up only');
+    expect(sent).toHaveLength(1);
+  },
+);
+
+it('discards an early creation after a rejected first send and retries with the new receipt', async () => {
+  displayed = newChat();
+  const original = bridge.invoke;
+  bridge.invoke = async (name, args) => {
+    if (name === 'send_prompt' && rejected) bridge.event!({ payload: createdEvent(firstRow.created_at - 1) });
+    const result = await original(name, args);
+    return name === 'send_prompt' ? {
+      session_id: firstRow.id, created_workspace: displayed.workspace_path, created_session_at: firstRow.created_at,
+    } : result;
+  };
+  await mount();
+  await type('Try again');
+  await textTransfer('drop', 'Private fixture only');
+  rejected = true;
+  await enter();
+  expect(input().value).toBe('Try again');
+  expect(count()).toBe(1);
+  rejected = false;
+  await enter();
+  expect(sent).toHaveLength(2);
+  expect(count()).toBe(0);
+  await textTransfer('drop', 'Retry follow-up');
+  await act(async () => { bridge.event!({ payload: createdEvent() }); });
+  expect(count()).toBe(1);
+  expect(JSON.stringify(localStorage)).not.toMatch(/Retry follow-up|Private fixture only/);
 });

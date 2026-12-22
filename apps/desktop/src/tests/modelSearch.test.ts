@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { model } from './fixtures';
 import { buildModelPicker, isFreeModel } from '../lib/modelPicker';
 import { groupModelsByProvider } from '../lib/settings';
-import { matchModels } from '../lib/modelSearch';
+import { incompatiblePreset } from '../lib/modelPresets';
+import { firstModelChoices, matchModels } from '../lib/modelSearch';
 
 const catalog = [
   model({ id: 'gpt-5.6-sol', provider: 'openai' }),
@@ -79,5 +80,60 @@ describe('model search in the chooser and Settings', () => {
     for (const query of ['6sol', 'sol 6', 'sol6', 'sol 6.3', '???']) {
       expect(matchModels(names, query).matches).toEqual([]);
     }
+  });
+});
+
+describe('indexed model fields and stable provider selection', () => {
+  it('invalidates names, versions, provider and nested media changed in place', () => {
+    const row = model({ id: 'alpha-zebra-6.3', provider: 'first', input_media: { images: ['image/jpeg'], pdf: 'gateway' } });
+    const search = (query: string) => matchModels([row], query).matches;
+    expect(search('zebra 6.3 first jpg ocr')).toEqual([row]);
+    row.id = 'omega-gamma-7.2';
+    row.provider = 'second';
+    row.input_media!.images![0] = 'image/webp';
+    row.input_media!.pdf = 'native';
+    expect(search('7.2 gamma webp second native')).toEqual([row]);
+    for (const text of ['6.3', 'first', 'jpg', 'zebra', 'ocr', 'gateway']) expect(search(text)).toEqual([]);
+    row.input_media!.images!.push('image/png');
+    expect(search('png webp')).toEqual([row]);
+    row.input_media!.images!.length = 0;
+    expect(search('webp')).toEqual([]);
+    row.input_media = undefined;
+    expect(search('pdf')).toEqual([]);
+  });
+
+  it('keeps independent records for equal ids across replacements and fresh catalogs', () => {
+    const old = model({ id: 'stable', provider: 'retired' });
+    const next = model({ id: old.id, provider: 'fresh', input_media: { pdf: 'parsed' } });
+    for (const models of [[old], [next], [old], [next]]) {
+      const result = matchModels(models, 'fresh parsed');
+      expect(result.matches).toEqual(models[0] === old ? [] : [next]);
+      expect(result.preferred).toBe(models[0] === old ? undefined : 'stable');
+    }
+    expect(firstModelChoices([old, next])).toEqual([old]);
+    expect(firstModelChoices([next, old])).toEqual([next]);
+  });
+
+  it('deduplicates before search, provider filters, hidden choices and preset checks', () => {
+    const first = model({ id: 'shared', provider: 'alpha' });
+    const later = model({ id: 'shared', provider: 'beta', input_media: { pdf: 'native' } });
+    const different = model({ id: 'distinct', provider: 'beta' });
+    const original = [first, different];
+    expect(firstModelChoices(original)).toBe(original);
+    const rows = [first, later, different, later];
+    expect(groupModelsByProvider(rows, 'beta')).toEqual({
+      total: 2, matching: 1, groups: [{ providerId: 'beta', providerLabel: 'Beta', models: [different] }],
+    });
+    expect(groupModelsByProvider(rows, 'native').groups).toEqual([]);
+    expect(groupModelsByProvider(rows, '').groups.map((g) => g.models)).toEqual([[first], [different]]);
+    expect(buildModelPicker(rows, { ...options, query: 'native' }).rows).toEqual([]);
+    expect(buildModelPicker(rows, { ...options, query: '', providerFilter: 'beta' }).rows.map((r) => r.id))
+      .toEqual([different.id]);
+    expect(buildModelPicker(rows, { ...options, hiddenIds: [first.id], query: 'shared' }).rows).toEqual([]);
+    const stale = { modelId: 'shared', provider: 'beta', effort: null };
+    expect(incompatiblePreset(stale, rows, [])).toBe('Model or provider unavailable');
+    expect(incompatiblePreset({ ...stale, provider: 'alpha' }, rows, [])).toBeUndefined();
+    expect(incompatiblePreset({ ...stale, provider: 'alpha' }, rows, ['shared'])).toBe('Hidden in Models');
+    expect(incompatiblePreset(stale, [later, first], [])).toBeUndefined();
   });
 });

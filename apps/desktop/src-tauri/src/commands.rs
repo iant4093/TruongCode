@@ -658,6 +658,20 @@ pub async fn set_openai_decisions(
     state.inner().set_openai_decisions(enabled).await
 }
 
+/// Save a reviewed, complete global summary policy in the workbench.
+#[tauri::command]
+pub(crate) async fn set_compaction(
+    state: State<'_, Arc<AppRuntime>>,
+    workspace_path: String,
+    expected: crate::dto::CompactionSettings,
+    settings: crate::dto::CompactionSettings,
+) -> Result<SettingsOverview, String> {
+    state
+        .inner()
+        .set_compaction(&workspace_path, expected, settings)
+        .await
+}
+
 /// Change an optional global preference, bound to the visible workspace.
 #[tauri::command]
 pub(crate) async fn set_local_feature(
@@ -1770,6 +1784,19 @@ pub async fn read_clipboard_text() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(crate::clipboard::read_system_clipboard)
         .await
         .map_err(|error| format!("Could not read the clipboard: {error}"))?
+}
+
+/// Recheck a single displayed request before the user edits it.
+#[tauri::command]
+pub(crate) async fn read_user_draft<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::request_draft::Target,
+) -> Result<crate::dto::MessageDto, String> {
+    if webview.label() != "main" {
+        return Err("Use the main window to edit a request.".into());
+    }
+    state.read_user_draft(target).await
 }
 
 /// Choose one UTF-8 file or a shallow folder listing for review. This

@@ -154,6 +154,70 @@ it.each(['new text written during send', 'same text'])('binds a single first sen
   expect(phone.input.value).toBe(edited);
 });
 
+function firstSnapshot() {
+  const next = view(a, id);
+  if (!next.session) throw new Error('Expected the fixture session');
+  return { ...next, session: { ...next.session, created_at: 42 } };
+}
+
+it.each([true, false])('adopts only the confirmed first generation and preserves later edits (%s)', async (edited) => {
+  const phone = await mount();
+  phone.edit('First');
+  phone.submit();
+  if (edited) phone.edit('Follow-up');
+  const next = firstSnapshot();
+  await phone.finish({
+    snapshot: next, promptResult: { session_id: id, created_workspace: a, created_session_at: 42 },
+  }, next);
+  expect(phone.input.value).toBe(edited ? 'Follow-up' : '');
+  await phone.change(view());
+  expect(phone.input.value).toBe('');
+  await phone.change(next);
+  expect(phone.input.value).toBe(edited ? 'Follow-up' : '');
+  expect(phone.requests).toHaveLength(1);
+});
+
+it.each([
+  { time: 41, row: { created_at: 42 } },
+  { time: null, row: { created_at: 42 } },
+  { time: '42', row: { created_at: 42 } },
+  { time: -1, row: { created_at: -1 } },
+  { time: 42.5, row: { created_at: 42.5 } },
+  { time: 2 ** 53, row: { created_at: 2 ** 53 } },
+  { time: 0, row: {} },
+  { time: 42, row: { created_at: '42' } },
+  { time: 42, row: { createdAt: 42, created_at: 41 } },
+])('retains the draft after a conflicting generation at the same chat ID ($time)', async ({ time, row }) => {
+  const phone = await mount();
+  phone.edit('First');
+  phone.submit();
+  phone.edit('Keep in blank chat');
+  const next = view(a, id);
+  if (!next.session) throw new Error('Expected the fixture session');
+  await phone.finish({
+    snapshot: { ...next, session: { ...next.session, ...row } },
+    promptResult: { session_id: id, created_workspace: a, created_session_at: time },
+  });
+  expect(phone.input.value).toBe('Keep in blank chat');
+  expect(phone.banner()).toContain('draft is saved');
+  await phone.change(firstSnapshot());
+  expect(phone.input.value).toBe('');
+  await phone.change(view());
+  expect(phone.input.value).toBe('Keep in blank chat');
+  expect(phone.requests).toHaveLength(1);
+});
+
+it('keeps an unchanged draft when the receipt claims a new generation for an existing chat', async () => {
+  const next = firstSnapshot();
+  const phone = await mount(next);
+  phone.edit('Keep this');
+  phone.submit();
+  await phone.finish({ snapshot: next, promptResult: { session_id: id, created_session_at: 42 } });
+  expect(phone.input.value).toBe('Keep this');
+  expect(phone.banner()).toContain('draft is saved');
+  expect(phone.requests).toHaveLength(1);
+});
+
 it('does not transfer an unconfirmed send or a rejected first send into another project', async () => {
   const phone = await mount();
   phone.edit('private');

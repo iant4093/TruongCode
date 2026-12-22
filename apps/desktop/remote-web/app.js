@@ -3429,8 +3429,18 @@
         receipt.session_id !== String(next.session.id) ||
         next.workspacePath !== target.workspace || str(next.agent, 'build') !== target.agent ||
         next.modelId !== target.model || next.mode !== mode) return false;
-    if (target.session_id === null) return receipt.created_workspace === target.workspace;
-    return receipt.created_workspace == null && receipt.session_id === target.session_id;
+    var created = receipt.created_session_at;
+    if (target.session_id === null) {
+      if (receipt.created_workspace !== target.workspace) return false;
+      if (created === undefined) return true; // Older hosts only returned the workspace.
+      // Read the wire value. Display normalization accepts strings and
+      // defaults missing dates to zero, neither of which proves ownership.
+      var row = data.snapshot.session;
+      return Number.isSafeInteger(created) && created >= 0 &&
+        pickField(row, 'createdAt', 'created_at') === created &&
+        (row.created_at === undefined || row.created_at === created);
+    }
+    return created === undefined && receipt.created_workspace == null && receipt.session_id === target.session_id;
   }
 
   async function sendPrompt() {

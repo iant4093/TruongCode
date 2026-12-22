@@ -3014,13 +3014,6 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   }
 }
 
-@media (max-width: 760px), (max-height: 460px) {
-  #root:has(.composer-stop) .toast-stack {
-    top: calc(44px * var(--ui-zoom, 1));
-    bottom: auto;
-  }
-}
-
 /* --------------------------------------------------------------- inspector -- */
 .inspector-heading > span {
   font-weight: 500;
@@ -4622,6 +4615,20 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 }
 
 /* ------------------------------------------------------------------ toast -- */
+.toast-stack[inert] {
+  z-index: 1;
+}
+
+.toast-stack[data-overflow] {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.toast-stack > .toast {
+  flex: none;
+}
+
 .toast-warning {
   border-color: #5a5238;
   background: var(--warn-bg);
@@ -10865,6 +10872,87 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
 .settings-subagent-model-error,
 .settings-general-model-error {
   margin: 10px 0 0;
+}
+
+.settings-compaction {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.settings-compaction p {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+}
+
+.compaction-preview {
+  margin-block: 12px;
+  padding: 8px 10px;
+  border-left: 2px solid var(--border-strong);
+  background: var(--surface-input);
+  color: var(--text-secondary);
+}
+
+.compaction-preview strong {
+  color: var(--text-primary);
+}
+
+.compaction-line,
+.compaction-fields,
+.compaction-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-top: 12px;
+}
+
+.compaction-line > :first-child {
+  flex: 1 1 130px;
+}
+
+.compaction-line select {
+  flex: 1 1 210px;
+  max-width: 320px;
+}
+
+.compaction-fields label {
+  flex: 1 1 155px;
+  min-width: 0;
+}
+
+.compaction-fields input {
+  display: block;
+  margin-top: 4px;
+}
+
+.settings-compaction .text-input {
+  min-width: 0;
+  min-height: 32px;
+  font-size: 12px;
+}
+
+.settings-compaction [aria-invalid='true'] {
+  border-color: var(--warn-text);
+}
+
+.compaction-warning {
+  color: var(--warn-text);
+}
+
+.compaction-actions {
+  justify-content: flex-end;
+}
+
+.compaction-actions [role='status'] {
+  flex: 1 1 140px;
+}
+
+.compaction-actions [role='status']:empty {
+  flex-basis: 0;
 }
 
 /* T52: read-only Custom subagents list under the model role selectors. */

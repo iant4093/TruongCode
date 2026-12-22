@@ -111,6 +111,34 @@ pub struct CompactionBudget {
 }
 
 impl CompactionBudget {
+    /// Shared with settings previews, including before a chat exists.
+    pub fn for_model(
+        model: &ModelSpec,
+        provider: &dyn Provider,
+        policy: AutoCompaction,
+        threshold: f64,
+        buffer: Option<CompactionBuffer>,
+    ) -> Option<Self> {
+        if let Some(buffer) = buffer {
+            return if policy == AutoCompaction::Manual {
+                None
+            } else {
+                buffer.budget(model.context_window)
+            };
+        }
+        let window = match policy {
+            AutoCompaction::Manual => return None,
+            AutoCompaction::Metered
+                if threshold == DEFAULT_COMPACTION_THRESHOLD
+                    && provider.uses_direct_pricing(&model.provider) =>
+            {
+                super::pricing::metered_window(model)
+            }
+            _ => model.context_window,
+        };
+        CompactionBudget::new(window, threshold)
+    }
+
     fn new(window: u32, threshold: f64) -> Option<Self> {
         if window == 0 {
             return None;
@@ -334,25 +362,13 @@ impl AgentRunner {
     /// and models without a known context window have no automatic threshold.
     pub fn compaction_budget(&self) -> Option<CompactionBudget> {
         let config = self.config();
-        let model = &config.model;
-        if let Some(buffer) = self.compaction.buffer {
-            return if config.auto_compaction == AutoCompaction::Manual {
-                None
-            } else {
-                buffer.budget(model.context_window)
-            };
-        }
-        let window = match config.auto_compaction {
-            AutoCompaction::Manual => return None,
-            AutoCompaction::Metered
-                if config.compaction_threshold == DEFAULT_COMPACTION_THRESHOLD
-                    && config.provider.uses_direct_pricing(&model.provider) =>
-            {
-                super::pricing::metered_window(model)
-            }
-            _ => model.context_window,
-        };
-        CompactionBudget::new(window, config.compaction_threshold)
+        CompactionBudget::for_model(
+            &config.model,
+            config.provider.as_ref(),
+            config.auto_compaction,
+            config.compaction_threshold,
+            self.compaction.buffer,
+        )
     }
 
     /// Explicitly compact the session history now (`/compact`).

@@ -18,6 +18,7 @@ import type {
   TurnStopReason,
 } from '../contract';
 import { displayDocumentName } from './attachments';
+import { rememberRequest } from './requestDraft';
 import { displaySummary } from './todos';
 import { prettyJson } from './format';
 
@@ -667,6 +668,7 @@ export function buildTurnsFromMessages(
           ...(steered ? { steered: true } : {}),
           ...files,
         };
+        rememberRequest(request, message);
         const turn = startTurn(`turn-${message.id}`, request, message.created_at);
         for (const compaction of compactions) {
           appendBlockDraft(turn, { kind: 'compaction', summary: compaction.summary });

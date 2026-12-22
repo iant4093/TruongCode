@@ -1947,6 +1947,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Enter / Tab", "run", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
+        Overlay::Files { .. } if state.file_menu.awaiting_scan() => {
+            add_key_hint(&mut spans, "Esc", "close", theme);
+        }
         Overlay::Files { query, .. } if state.file_menu.directory => {
             add_key_hint(&mut spans, "↑ ↓", "select", theme);
             add_key_hint(&mut spans, "Tab", "browse folder", theme);
@@ -2690,6 +2693,11 @@ fn render_file_popup(
         area,
         composer_area,
     } = chrome;
+    let matches = if state.file_menu.awaiting_scan() {
+        &[][..]
+    } else {
+        matches
+    };
     let visible_rows = matches.len().clamp(1, MAX_COMPLETION_ITEMS);
     let width = area.width.saturating_sub(4).min(74);
     let desired_height = u16::try_from(visible_rows + 2).unwrap_or(u16::MAX);

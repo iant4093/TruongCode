@@ -93,6 +93,7 @@ use tokio::sync::Mutex;
 
 pub(crate) mod aside;
 pub(crate) mod chat_window;
+mod compaction;
 mod draft_picks;
 pub(crate) mod goal;
 pub(crate) mod jobs;
@@ -102,6 +103,7 @@ pub use draft_picks::DraftSelection;
 pub(crate) mod local_context;
 pub(crate) mod mcp_apps;
 mod move_review;
+pub(crate) mod request_draft;
 mod session_control;
 mod session_delete;
 pub(crate) use session_delete::SessionDeleteRequest;
@@ -596,6 +598,7 @@ impl DesktopOptions {
 /// Mutable state guarded by one short-lived Tokio mutex.
 struct Inner {
     context_picker: std::sync::Weak<local_context::Owner>,
+    request_draft: std::sync::Weak<request_draft::Owner>,
     mcp_preview: Option<mcp_apps::Lease>,
     aside: Option<aside::Slot>,
     goal_review: Option<goal::Ticket>,
@@ -691,6 +694,7 @@ impl Inner {
     fn new(mode: AgentMode) -> Self {
         Self {
             context_picker: std::sync::Weak::new(),
+            request_draft: std::sync::Weak::new(),
             mcp_preview: None,
             aside: None,
             goal_review: None,
@@ -734,6 +738,13 @@ impl Inner {
     /// the per-session registry and the displayed session. Call after any
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
+        if self
+            .request_draft
+            .upgrade()
+            .is_some_and(|read| !read.owns(self))
+        {
+            self.request_draft = std::sync::Weak::new();
+        }
         if let Some(owner) = self.context_picker.upgrade() {
             if !owner.owns(self) {
                 owner.invalidate();
@@ -1130,6 +1141,7 @@ fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> Settings
     attach_mcp_capabilities(&runtime.mcp, &mut overview);
     attach_websearch_key_status(runtime, &mut overview);
     overview.formatter_count = runtime.loaded.config.formatters.len();
+    overview.compaction = crate::settings::compaction::overview(runtime, raw);
     overview.decisions_blocked =
         overview.openai_decisions && !runtime.loaded.config.openai_decisions;
     overview.thinking_titles_blocked =
@@ -1879,7 +1891,7 @@ fn attach_mcp_capabilities(mcp: &McpManager, overview: &mut SettingsOverview) {
         }
         // T67: live OAuth state from the MCP manager (connect outcome, silent
         // refresh, mid-session 401 failure). Pending/error desktop overrides
-        // are applied on top by `AppRuntime::apply_mcp_auth_overrides`.
+        // are applied on top by `AppRuntime::apply_live_settings`.
         let status = mcp.auth_status(&server.name);
         server.auth = status.state;
         server.auth_message = status.message;
@@ -3022,6 +3034,7 @@ impl AppRuntime {
             return Ok(SendPromptResult {
                 session_id: session.id,
                 created_workspace: created_new.then_some(session.workspace_path),
+                created_session_at: created_new.then_some(session.created_at),
             });
         }
 
@@ -3250,10 +3263,11 @@ impl AppRuntime {
             state.sync_running_summary();
         }
         let paired = paired.is_some();
+        let created_root = created_new || first_goal.is_some();
         let result = SendPromptResult {
             session_id: session.id,
-            created_workspace: (created_new || first_goal.is_some())
-                .then(|| session.workspace_path.clone()),
+            created_workspace: created_root.then(|| session.workspace_path.clone()),
+            created_session_at: created_root.then_some(session.created_at),
         };
         let inner = Arc::clone(&self.inner);
         let turn_runner = Arc::clone(&runner);
@@ -5658,8 +5672,27 @@ impl AppRuntime {
     /// sign-in runs, `error` from a failed flow, `authorized` between token
     /// save and reconnect) onto a settings overview. Live `needs_auth` /
     /// `authorized` / `none` states come from the MCP manager.
-    async fn apply_mcp_auth_overrides(&self, overview: &mut SettingsOverview) {
+    /// Prefer the active agent's working window over the workspace default.
+    async fn apply_live_settings(&self, runtime: &Runtime, overview: &mut SettingsOverview) {
         let state = self.inner.lock().await;
+        if !state
+            .runtime
+            .as_deref()
+            .is_some_and(|active| std::ptr::eq(active, runtime))
+        {
+            overview.compaction = None;
+            return;
+        }
+        if let (Some(summary), Some(policy)) = (&mut overview.compaction, context_policy(&state)) {
+            summary.window = policy.working_window.or_else(|| {
+                state
+                    .runner
+                    .as_ref()
+                    .map(|runner| runner.config().model.context_window)
+                    .filter(|n| *n != 0)
+            });
+            summary.trigger_tokens = policy.trigger_tokens;
+        }
         for server in &mut overview.mcp_servers {
             if let Some(status) = state.mcp_auth_overrides.get(&server.name) {
                 server.auth = status.state;
@@ -5676,7 +5709,7 @@ impl AppRuntime {
         let runtime = self.require_runtime().await?;
         let raw = read_global_config(&runtime.loaded.paths.global_config)?;
         let mut overview = overview_with_custom_agents(&runtime, &raw);
-        self.apply_mcp_auth_overrides(&mut overview).await;
+        self.apply_live_settings(&runtime, &mut overview).await;
         Ok(overview)
     }
 
@@ -5811,7 +5844,7 @@ impl AppRuntime {
             if current.effect == effect && !current.has_pattern_rules {
                 drop(state);
                 let mut overview = overview_with_custom_agents(&runtime, &raw);
-                self.apply_mcp_auth_overrides(&mut overview).await;
+                self.apply_live_settings(&runtime, &mut overview).await;
                 return Ok(overview);
             }
         }
@@ -5873,7 +5906,7 @@ impl AppRuntime {
         let runtime = self.require_runtime().await?;
         let raw = read_global_config(&runtime.loaded.paths.global_config)?;
         let mut overview = overview_with_custom_agents(&runtime, &raw);
-        self.apply_mcp_auth_overrides(&mut overview).await;
+        self.apply_live_settings(&runtime, &mut overview).await;
         Ok(overview)
     }
 
@@ -5971,7 +6004,7 @@ impl AppRuntime {
             if title_model_setting(&raw) == requested {
                 drop(state);
                 let mut overview = overview_with_custom_agents(&runtime, &raw);
-                self.apply_mcp_auth_overrides(&mut overview).await;
+                self.apply_live_settings(&runtime, &mut overview).await;
                 return Ok(overview);
             }
         }
@@ -6366,7 +6399,7 @@ impl AppRuntime {
             if !mutate(&runtime, &mut raw)? {
                 drop(state);
                 let mut overview = overview_with_custom_agents(&runtime, &raw);
-                self.apply_mcp_auth_overrides(&mut overview).await;
+                self.apply_live_settings(&runtime, &mut overview).await;
                 return Ok(overview);
             }
         }
@@ -7493,6 +7526,18 @@ impl AppRuntime {
                 }
                 state.mode
             };
+            let reviewed = runtime.loaded.resolve_model(model_id)
+                .map_err(|error| format!("failed to switch to model `{model_id}`: {error}"))?;
+            const ROUTE_CHANGED:&str="The selected model or its provider changed. Reload the workspace and choose the model again.";
+            let matches_route=|catalog:&opencode_core::ModelCatalog| {
+                catalog.model(model_id)==Some(reviewed.model)
+                    && catalog.provider(&reviewed.model.provider)==Some(reviewed.provider)
+            };
+            // Do not edit a preference, start a new provider, or reveal a
+            // stale endpoint in an error when the catalog changed on disk.
+            if !catalog_for(&runtime.loaded.paths).is_ok_and(|current|matches_route(&current)){
+                return Err(ROUTE_CHANGED.to_owned());
+            }
             if let Some(input) = &preset {
                 let effort = input.validate(&runtime, model_id)?;
                 rollback = Some(ModelConfigEdit::save(&runtime.loaded.paths, Some(model_id), effort)?);
@@ -7515,6 +7560,14 @@ impl AppRuntime {
             if let Some(message) = new_runtime.model.retirement_notice() {
                 new_runtime.shutdown().await;
                 return Err(message);
+            }
+            // A model ID alone is insufficient. A custom endpoint or key
+            // source can change while the display runtime is being built.
+            if &new_runtime.model != reviewed.model
+                || !matches_route(&new_runtime.loaded.catalog)
+                || !catalog_for(&new_runtime.loaded.paths).is_ok_and(|current|matches_route(&current)) {
+                new_runtime.shutdown().await;
+                return Err(ROUTE_CHANGED.to_owned());
             }
             if let Some(input) = &preset {
                 if new_runtime.model.id != model_id

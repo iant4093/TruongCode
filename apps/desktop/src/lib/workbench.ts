@@ -26,6 +26,7 @@ import type {
   PermissionRequest,
   ReasoningEffort,
   ReasoningVariant,
+  SendPromptResult,
   SessionDetail,
   SessionDto,
   WorkspaceSnapshot,
@@ -686,6 +687,28 @@ export function beginSteerTurn(
     steerPending: true,
   };
   return { ...state, turns: [...state.turns, turn], announcement: 'Steered the running turn.' };
+}
+
+/**
+ * The first receipt is the owner of a newly created root. An early event
+ * can contradict that receipt, never authorize adoption on its own.
+ */
+export function matchesFirstSend(
+  receipt: SendPromptResult,
+  board: Pick<WorkbenchState, 'sessions' | 'activeSession'>,
+  early: readonly AgentEvent[],
+  reviewedAt?: number,
+): boolean {
+  const id = receipt.session_id;
+  const time = receipt.created_session_at === undefined ? reviewedAt : receipt.created_session_at;
+  if (time !== undefined && (!Number.isSafeInteger(time) || time < 0 ||
+      (reviewedAt !== undefined && reviewedAt !== time))) return false;
+  const matches = (row: SessionDto) => row.id !== id ||
+    (row.parent_id === null && (time === undefined || row.created_at === time));
+  return (!board.activeSession || matches(board.activeSession)) && board.sessions.every(matches) &&
+    early.every((event) => event.type !== 'session_created' || event.session_id !== id ||
+      (event.parent_id === null && event.workspace_path === receipt.created_workspace &&
+       (time === undefined || event.created_at === time)));
 }
 
 /**

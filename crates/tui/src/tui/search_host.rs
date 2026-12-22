@@ -1,7 +1,13 @@
 //! Debounced local name completion on top of the guarded startup sample.
 //! A request owns a single popup generation. Responses never choose a file,
 //! change the composer or open an attachment by themselves.
-use std::{sync::Arc, time::Duration};
+use std::{
+    cmp::Reverse,
+    collections::VecDeque,
+    hash::{BuildHasher, RandomState},
+    sync::Arc,
+    time::Duration,
+};
 
 use opencode_core::{agent::AgentRunner, PermissionRequester};
 use tokio::task::AbortHandle;
@@ -12,14 +18,74 @@ use super::{
     Runtime,
 };
 use crate::tui::{
-    completions::{initial_files, search_files, MAX_WORKSPACE_FILES},
+    completions::{
+        included_now, initial_files, search_files, FileMatch, MAX_COMPLETION_ITEMS,
+        MAX_WORKSPACE_FILES,
+    },
     editor,
-    file_search::{rank, Access, Status, Target},
+    file_search::{mention_query, rank, Access, Status, Target},
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(110);
 
+/// Per-index preference only. Remember short-lived opaque keys instead of
+/// paths. A collision can only reorder two permitted candidates.
+#[derive(Default)]
+struct RecentFiles {
+    keys: RandomState,
+    picks: VecDeque<u64>,
+}
+
+impl RecentFiles {
+    const LIMIT: usize = 16;
+
+    fn insert(&mut self, path: &str) {
+        if self.picks.len() == Self::LIMIT {
+            self.picks.pop_back();
+        }
+        self.picks.push_front(self.keys.hash_one(path));
+    }
+
+    fn bonus(&self, path: &str) -> i64 {
+        let key = self.keys.hash_one(path);
+        self.picks
+            .iter()
+            .enumerate()
+            .filter(|(_, saved)| **saved == key)
+            .map(|(age, _)| match age {
+                0 => 6,
+                1..=3 => 4,
+                4..=7 => 2,
+                _ => 1,
+            })
+            .sum::<i64>()
+            // Smaller than one additional path-boundary match.
+            .min(12)
+    }
+
+    fn prefer(&self, rows: &mut [FileMatch], query: &str, fresh: &[String]) {
+        if self.picks.is_empty() || query.is_empty() || fresh.is_empty() {
+            return;
+        }
+        let (base, _) = mention_query(query);
+        // Reorder only real results. Never append a remembered name or
+        // boost an old seed omitted by this search. Stable ties retain
+        // the existing path length and lexical order.
+        rows.sort_by_cached_key(|row| {
+            let exact =
+                row.path == query || row.path == base || row.path.strip_suffix('/') == Some(base);
+            let extra = if fresh.contains(&row.path) {
+                self.bonus(&row.path)
+            } else {
+                0
+            };
+            Reverse((exact, row.score.saturating_add(extra)))
+        });
+    }
+}
+
 pub(super) struct Index {
+    recent: RecentFiles,
     policy: Arc<dyn PermissionRequester>,
     active: Option<Search>,
     pub(super) directories: super::directory::Directories,
@@ -55,12 +121,17 @@ impl Index {
         }
         (
             Self {
+                recent: Default::default(),
                 policy: runner.config().permission_requester.clone(),
                 active: None,
                 directories: Default::default(),
             },
             files,
         )
+    }
+
+    pub(super) fn clear_preferences(&mut self) {
+        self.recent = RecentFiles::default();
     }
 
     pub(super) fn cancel(&mut self) {
@@ -159,6 +230,10 @@ impl Host {
     }
 
     pub(super) fn sync_file_search(&mut self) {
+        self.prepare_file_search(false);
+    }
+
+    pub(super) fn prepare_file_search(&mut self, before_draw: bool) {
         self.sync_file_policy();
         let Some(target) = self.state.file_target() else {
             self.file_index.cancel();
@@ -178,6 +253,14 @@ impl Host {
         }
         if self.state.file_menu.status != Status::Idle {
             return;
+        }
+        if target.query.is_empty() && !target.directory {
+            // A bare @ that never makes it to a frame should do no work.
+            // Startup names may now be ignored even if metadata is unchanged.
+            self.state.file_menu.needs_frame = true;
+            if !before_draw {
+                return;
+            }
         }
         if !self.file_owner(&target) {
             self.clear_file_results(Status::Unavailable);
@@ -215,10 +298,13 @@ impl Host {
             self.state.file_menu.needs_frame |= matches.len() != old_len;
             *selected = (*selected).min(matches.len().saturating_sub(1));
         }
-        if target.query.is_empty() && !target.directory {
-            self.state.file_menu.status = Status::Ready;
-            return;
-        }
+        let seeds = match &self.state.overlay {
+            Overlay::Files { matches, .. } if !target.directory => matches
+                .iter()
+                .map(|row| row.path.clone())
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
         let id = Uuid::new_v4();
         let sender = self.bg_tx.clone();
         let worker = access.clone();
@@ -234,8 +320,12 @@ impl Host {
             let result = tokio::task::spawn_blocking(move || {
                 if let Some(listing) = listing {
                     listing.search(&scoped)
+                } else if query.is_empty() {
+                    let mut files = initial_files(&scoped);
+                    files.truncate(MAX_COMPLETION_ITEMS);
+                    (files, false)
                 } else {
-                    search_files(&scoped, &query, folder.as_deref())
+                    search_files(&scoped, &query, folder.as_deref(), &seeds)
                 }
             })
             .await
@@ -323,27 +413,23 @@ impl Host {
         } else {
             None
         };
-        let mut paths: Vec<_> = matches
-            .iter()
-            .filter(|row| visible(&row.path))
-            .map(|row| row.path.clone())
-            .collect();
-        self.state.file_menu.status = match result {
-            Some((found, partial)) => {
-                for path in found {
-                    if !paths.contains(&path) && visible(&path) {
-                        paths.push(path);
-                    }
-                }
-                if partial {
-                    Status::Partial
-                } else {
-                    Status::Ready
-                }
-            }
-            None => Status::Unavailable,
+
+        let Some((mut paths, partial)) = result else {
+            // Retain the local position for retry, but never show or act
+            // on a cached name in place of an unavailable result.
+            self.state.file_menu.status = Status::Unavailable;
+            self.state.file_menu.needs_frame = true;
+            return;
+        };
+        paths.truncate(MAX_COMPLETION_ITEMS * 2);
+        paths.retain(|name| visible(name));
+        self.state.file_menu.status = if partial {
+            Status::Partial
+        } else {
+            Status::Ready
         };
         let mut ranked = rank(&paths, query, active.target.folder.as_deref());
+        self.file_index.recent.prefer(&mut ranked, query, &paths);
         *selected = 0;
         // Retain an explicitly highlighted seed, even when a dozen deep
         // matches outrank it. A delayed result must not retarget Enter.
@@ -358,7 +444,7 @@ impl Host {
                 ranked.push(row.clone());
             }
         }
-        self.state.file_menu.needs_frame |= *matches != ranked;
+        self.state.file_menu.needs_frame = true;
         *matches = ranked;
     }
 
@@ -406,7 +492,22 @@ impl Host {
             .review_editor_lines(self.session_id, &ctx.path, ctx.lines());
     }
 
-    pub(super) fn choose_workspace_file(&mut self, id: Uuid) {
+    async fn current_file_candidate(&self, path: &str) -> bool {
+        let Some(access) = Access::new(&self.runner) else {
+            return false;
+        };
+        let scope = access.clone();
+        let path = path.to_owned();
+        let worker = tokio::task::spawn_blocking(move || included_now(&scope, &path));
+        let accepted = matches!(
+            tokio::time::timeout(Duration::from_millis(300), worker).await,
+            Ok(Ok(true))
+        );
+        access.ctx.cancel.cancel();
+        accepted
+    }
+
+    pub(super) async fn choose_workspace_file(&mut self, id: Uuid) {
         let Some((target, index, path, expand)) = self.state.file_menu.consume(id) else {
             return;
         };
@@ -428,9 +529,24 @@ impl Host {
             self.file_index.cancel();
             return;
         }
+        if self.state.file_menu.status == Status::Unavailable {
+            self.clear_file_results(Status::Unavailable);
+            return;
+        }
+        // A fully typed path can be verified directly. A line suffix
+        // opens its own mandatory path confirmation before any read.
+        // A fuzzy name alone cannot insert an unseen suggestion.
+        if self.state.file_menu.awaiting_scan()
+            && target.query != path
+            && !mention_query(&target.query).1
+        {
+            return;
+        }
         self.file_index.cancel();
         if !self.file_owner(&target)
-            || !Access::new(&self.runner).is_some_and(|access| access.entry(&path))
+            || self.check_excerpt_text(&[&path]).is_err()
+            || !self.current_file_candidate(&path).await
+            || !self.file_owner(&target)
             || self.check_excerpt_text(&[&path]).is_err()
         {
             self.clear_file_results(Status::Unavailable);
@@ -444,5 +560,47 @@ impl Host {
         self.state.file_menu.reset();
         self.state
             .apply_workspace_entry(&target.query, index, target.start, &path, expand);
+        // Completing a folder, opening a range review or typing a query
+        // isn't an accepted file reference.
+        if !expand
+            && !path.ends_with('/')
+            && self.state.overlay.is_none()
+            && (target.query == path || !mention_query(&target.query).1)
+        {
+            self.file_index.recent.insert(&path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preference_is_bounded_and_only_helps_tied_or_close_current_results() {
+        let mut recent = RecentFiles::default();
+        let a = "file-a.rs";
+        let b = "file-b.rs";
+        recent.insert(a);
+        for _ in 0..(RecentFiles::LIMIT + 2) {
+            recent.insert(b);
+        }
+        assert_eq!(recent.picks.len(), RecentFiles::LIMIT);
+        assert_eq!(recent.bonus(a), 0);
+        assert_eq!(recent.bonus(b), 12);
+        let names = vec![a.to_owned(), b.to_owned()];
+        let mut rows = rank(&names, "file", None);
+        let original = rows.clone();
+        recent.prefer(&mut rows, "file", &names[..1]);
+        assert_eq!(rows, original);
+        recent.prefer(&mut rows, "file", &names);
+        assert_eq!(rows[0], original[1]);
+        let mut rows = original;
+        rows[0].score += 14;
+        recent.prefer(&mut rows, "file", &names);
+        assert_eq!(rows[0].path, a);
+        let mut absent = rank(&names[..1], "file", None);
+        recent.prefer(&mut absent, "file", &names);
+        assert_eq!(absent.len(), 1);
+        assert_eq!(absent[0].path, a);
     }
 }

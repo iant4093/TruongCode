@@ -230,9 +230,10 @@ impl RemoteBackend for MockBackend {
             let receipt = SendPromptResult {
                 session_id: owner.session_id.unwrap_or_else(Uuid::new_v4),
                 created_workspace: owner.session_id.is_none().then_some(owner.workspace),
+                created_session_at: owner.session_id.is_none().then_some(1234),
             };
             if receipt.created_workspace.is_some() {
-                state.snapshot["session"] = json!({"id":receipt.session_id, "parent_id":null});
+                state.snapshot["session"] = json!({"id":receipt.session_id, "parent_id":null, "created_at":receipt.created_session_at});
             }
             Ok(receipt)
         })
@@ -2303,7 +2304,7 @@ async fn paired_prompts_require_a_complete_current_target_or_capture_legacy_owne
     assert!(id.is_string());
     assert_eq!(
         response["promptResult"],
-        json!({"session_id":id,"created_workspace":"/work/current"})
+        json!({"session_id":id,"created_workspace":"/work/current","created_session_at":1234})
     );
     app.backend.state.lock().unwrap().snapshot["busy"] = json!(false);
     let (status, stale) = post(

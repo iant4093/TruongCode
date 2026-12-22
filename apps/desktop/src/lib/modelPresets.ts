@@ -64,8 +64,8 @@ export function incompatiblePreset(
   catalog: readonly ModelDto[],
   hidden: readonly string[],
 ): string | undefined {
-  const model = catalog.find((m) => m.id === preset.modelId && m.provider === preset.provider);
-  if (!model) return 'Model or provider unavailable';
+  const model = catalog.find((m) => m.id === preset.modelId);
+  if (!model || model.provider !== preset.provider) return 'Model or provider unavailable';
   if (hidden.includes(model.id)) return 'Hidden in Models';
   if (preset.effort !== null && !model.reasoning_variants.some((v) => v.id === preset.effort)) {
     return 'Reasoning effort unavailable';

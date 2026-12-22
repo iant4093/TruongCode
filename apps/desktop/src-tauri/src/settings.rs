@@ -20,6 +20,8 @@
 //!   every unrelated key are preserved. Project rules remain narrowing-only.
 //! * none of these writes ever touch project config.
 
+pub(crate) mod compaction;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -1549,6 +1551,7 @@ impl LocalFeature {
 /// Build the settings overview from the global config path + parsed table.
 pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> SettingsOverview {
     SettingsOverview {
+        compaction: None,
         config_path: config_path.display().to_string(),
         title_model: title_model_setting(table),
         auto_resume: auto_resume_setting(table),

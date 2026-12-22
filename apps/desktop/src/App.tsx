@@ -137,6 +137,7 @@ import {
   saveCustomCommand,
   saveCustomSkill,
   sendPrompt,
+  readUserDraft,
   approveGoal,
   type GoalApproval,
   type GoalPreview,
@@ -151,6 +152,7 @@ import {
   setSessionControl,
   setCloseToTray,
   signOutMcp,
+  setCompaction,
   setGeneralModel,
   setModel,
   setMcpServerEnabled,
@@ -204,6 +206,7 @@ import {
   type ReasoningVariantId,
   type SessionDto,
   type ProposedMove,
+  type CompactionSettings,
   type SettingsOverview,
   type SetupInfo,
   type SteerPromptResult,
@@ -383,6 +386,9 @@ import {
 } from './lib/tabSections';
 import { indexSessionTabs, type SessionPreviewTab } from './components/SessionTabPreview';
 import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
+import { firstModelChoices } from './lib/modelSearch';
+import { sameCompaction, validCompaction } from './lib/compactionSettings';
+import type { CompactionResult } from './components/CompactionCard';
 import type { SettingHit } from './lib/settingsSearch';
 import { resolveTextRendering } from './lib/textRendering';
 import { TerminalToggleButton } from './components/TerminalToggleButton';
@@ -402,7 +408,8 @@ import { WorkspaceModal } from './components/WorkspaceModal';
 import { WorktreeMenu } from './components/WorktreeMenu';
 import { WorkspaceDock } from './components/WorkspaceDock';
 import { Badge } from './components/ui';
-import type { NoticeKind } from './lib/ledger';
+import type { NoticeKind, TurnRequest } from './lib/ledger';
+import { draftTarget, recoverRequest, type DraftAction } from './lib/requestDraft';
 import {
   FORKED_TOAST,
   FORK_BUSY_MESSAGE,
@@ -780,6 +787,7 @@ import {
 } from './lib/contextMenu';
 import { composerFallback, pointFromElement } from './lib/fieldEdit';
 import { subscribeToasts } from './lib/toastBus';
+import { watchToastPlacement } from './lib/toastPlacement';
 import { isTauri, openExternalUrl } from './lib/tauri';
 import type { FileNavigation } from './lib/fileNavigation';
 import type { ToolChangeRequest } from './lib/toolChange';
@@ -846,6 +854,7 @@ import {
 } from './lib/update';
 import {
   adoptSentSession,
+  matchesFirstSend,
   applyAgentEvent,
   beginOptimisticTurn,
   beginSteerTurn,
@@ -1020,6 +1029,9 @@ interface AppState {
   /** Action whose permission change is in flight (null when idle). */
   permissionPending: string | null;
   permissionError: string | null;
+  /** Scope of the latest overview read, including project summary limits. */
+  settingsWorkspace: string | null;
+  compactionPending: boolean;
   /** Title-generation model change in flight + inline error (T19). */
   titleModelPending: boolean;
   titleModelError: string | null;
@@ -1835,6 +1847,8 @@ function initialAppState(): AppState {
     settingsError: null,
     permissionPending: null,
     permissionError: null,
+    settingsWorkspace: null,
+    compactionPending: false,
     titleModelPending: false,
     titleModelError: null,
     autoResumePending: false,
@@ -2071,6 +2085,7 @@ export function App() {
   // Keep offsets only, never a second copy of staged files.
   const historyMarks = useRef<SavedMarks>(new Map());
   const contextRead = useRef<symbol | null>(null);
+  const draftRead = useRef<AttachmentRead | null>(null);
   const update = useCallback((updater: (current: AppState) => AppState) => {
     let next = updater(ref.current);
     if (next === ref.current) return;
@@ -2754,7 +2769,7 @@ export function App() {
       const id = result.session_id;
       const confirmed = first.workspace && result.created_workspace === first.workspace &&
         id && id !== NEW_CHAT_ACCESS_KEY && !first.known.has(id) && !first.handoffs?.has(id) &&
-        !ref.current.board.sessions.some((session) => session.id === id && session.parent_id !== null);
+        matchesFirstSend(result, ref.current.board, first.early, goal?.createdAt);
       firstSendRef.current = null;
       if (!confirmed) {
         // An old host, a stale displayed session or a conflicting child id
@@ -2790,9 +2805,11 @@ export function App() {
           draft: restoredGoalDraft(goal.entry, s.draft), historyCursor: null, historyDraft: '',
           goalSession: null, goalRevision: s.goalRevision + 1, focusSignal: s.focusSignal + 1,
         } : {}),
+        // A later SessionCreated or bootstrap must see the same generation,
+        // including when files have already been staged for a follow-up.
         board: goal
           ? adoptSentSession(beginOptimisticTurn(s.board, goal.objective), id, goal.createdAt)
-          : adoptSentSession(s.board, id),
+          : adoptSentSession(s.board, id, result.created_session_at),
         chatDocks: adoptDraftDock(s.chatDocks, first.workspace, id),
         sourceComments: adoptSourceComments(s.sourceComments, first.workspace, id),
       }));
@@ -3003,6 +3020,7 @@ export function App() {
     handleKeydown,
     handleForkFromMessage,
     handleRewindToMessage,
+    reviewRequestDraft,
     openSessionLink,
   });
 
@@ -4711,13 +4729,14 @@ export function App() {
   async function refreshSettingsOverview(): Promise<void> {
     if (ref.current.phase !== 'ready') return;
     const seq = (settingsSeqRef.current += 1);
+    const workspace = ref.current.board.workspacePath;
     update((s) => (s.phase === 'ready' ? { ...s, settingsLoading: true } : s));
     try {
       const overview = await getSettingsOverview();
       if (seq !== settingsSeqRef.current) return;
       update((s) =>
         s.phase === 'ready'
-          ? { ...s, settingsOverview: overview, settingsLoading: false, settingsError: null }
+          ? { ...s, settingsWorkspace: workspace, settingsOverview: overview, settingsLoading: false, settingsError: null }
           : s,
       );
     } catch (reason) {
@@ -5108,7 +5127,7 @@ export function App() {
   // active model label and the runtime catalog are untouched.
   function handleSetProviderVisibility(providerId: string, visible: boolean) {
     const cur = ref.current;
-    const modelIds = cur.board.models
+    const modelIds = firstModelChoices(cur.board.models)
       .filter((model) => model.provider === providerId)
       .map((model) => model.id);
     if (modelIds.length === 0) return;
@@ -5318,6 +5337,7 @@ export function App() {
     const cur = ref.current;
     if (
       cur.phase !== 'ready' ||
+      cur.compactionPending ||
       cur.titleModelPending ||
       cur.subagentModelPending ||
       cur.generalModelPending ||
@@ -5359,6 +5379,49 @@ export function App() {
     }
   }
 
+  function compactionLocked(s: AppState): boolean {
+    return !s.board.workspacePath || settingsActionLocked(s) || s.titleModelPending || s.subagentModelPending ||
+      s.generalModelPending || s.toolOptInPending || s.artifactsPending || s.formatPending || !!s.permissionPending ||
+      !!s.sendingTurnId || s.board.cancelling;
+  }
+
+  async function saveCompaction(
+    workspace: string, expected: CompactionSettings, next: CompactionSettings,
+  ): Promise<CompactionResult> {
+    const cur = ref.current;
+    if (cur.view !== 'settings' || cur.settingsTab !== 'models' || workspace !== cur.board.workspacePath ||
+        cur.settingsWorkspace !== workspace || cur.settingsOverview?.compaction?.saved !== expected ||
+        cur.settingsError || cur.settingsLoading) return 'changed';
+    if (compactionLocked(cur) || cur.compactionPending || cur.board.busy || runningSessionIdsOf(cur.board).length) {
+      return 'busy';
+    }
+    const sequence = ++settingsSeqRef.current;
+    update((s) => ({ ...s, compactionPending: true }));
+    try {
+      const { compaction } = await setCompaction(workspace, expected, next);
+      const accepted = validCompaction(compaction) && sameCompaction(compaction.saved, next);
+      // Refresh the context meter even if another Settings refresh raced the
+      // reply. Preserve any display switch or draft edit made during the save.
+      if (accepted && sameComposerOrigin(cur.board, ref.current.board)) void resync(true);
+      if (!accepted || sequence !== settingsSeqRef.current || workspace !== ref.current.board.workspacePath) {
+        void refreshSettingsOverview();
+        return 'changed';
+      }
+      update((s) => ({
+        ...s,
+        settingsOverview: s.settingsOverview && { ...s.settingsOverview, compaction },
+      }));
+      return 'saved';
+    } catch {
+      if (sequence === settingsSeqRef.current && workspace === ref.current.board.workspacePath) {
+        void refreshSettingsOverview();
+      }
+      return 'failed';
+    } finally {
+      update((s) => ({ ...s, compactionPending: false }));
+    }
+  }
+
   // Settings → Models: subagent (Explore) model (T41). The host writes the
   // global `[agents.explore] model` and rebuilds/adopts the runtime so Explore
   // subagents (plus compaction and Automatic titling) use the chosen
@@ -5369,6 +5432,7 @@ export function App() {
     const cur = ref.current;
     if (
       cur.phase !== 'ready' ||
+      cur.compactionPending ||
       cur.titleModelPending ||
       cur.subagentModelPending ||
       cur.generalModelPending ||
@@ -5428,6 +5492,7 @@ export function App() {
     const cur = ref.current;
     if (
       cur.phase !== 'ready' ||
+      cur.compactionPending ||
       cur.titleModelPending ||
       cur.subagentModelPending ||
       cur.generalModelPending ||
@@ -13977,6 +14042,8 @@ export function App() {
 
   // T36: memoized TurnCards receive stable history-action callbacks; the latest
   // closures are read through actionsRef (updated on every render).
+  const handleReviewDraft = useCallback((request: TurnRequest) =>
+    actionsRef.current.reviewRequestDraft(request), []);
   const handleForkHere = useCallback((messageId: string) => {
     actionsRef.current.handleForkFromMessage(messageId);
   }, []);
@@ -14288,6 +14355,64 @@ export function App() {
       },
     };
   }, [state.composerOwner, update]);
+
+  // Capture the exact selected request and composer at menu open. Re-check
+  // both on selection and after the native read, including edit → erase and
+  // tab → back. No command dispatch, history mutation or automatic submission.
+  function reviewRequestDraft(request: TurnRequest): DraftAction | undefined {
+    const { board, composerOwner, composerRevision, preferences } = ref.current;
+    if (!board.activeSession || workerParentId(board) !== null) return;
+    const target = draftTarget(request, board.activeSession, board.workspacePath);
+    if (!target) return;
+    const id = target.session_id;
+    function available(revision: number, read?: AttachmentRead) {
+      if (read && (draftRead.current !== read || !read.current() || getContextMenuRequest())) return false;
+      const s = read ? { ...ref.current, attachmentRead: null } : ref.current;
+      const field = composeInput.target.current?.field;
+      if (!field?.isConnected || field.disabled || field.readOnly || field.value || field.dataset.composing ||
+          field.closest('[inert]') || document.querySelector('.dictation-status') ||
+          s.composerOwner !== composerOwner || s.composerRevision !== revision ||
+          s.preferences.activeTabId !== preferences.activeTabId || s.board.activeSessionId !== id ||
+          s.board.activeSession?.created_at !== board.activeSession?.created_at ||
+          s.board.workspacePath !== board.workspacePath || !primaryComposerAvailable(s) ||
+          !composerEmpty(s) || s.historyCursor !== null || s.historyDraft || s.fast || s.shellMode ||
+          s.board.busy || s.resyncing || s.sideQuestion || s.goalSession || s.stoppingSessionIds.includes(id) ||
+          s.pendingDelete || sendInFlightRef.current || mcpPromptBusyRef.current ||
+          queueForSession(queuesRef.current, id).length || queueForSession(queuesRef.current, null).length) return false;
+      const matches = s.board.turns.filter((turn) => turn.request?.id === request.id);
+      return matches.length === 1 && matches[0].request === request && !matches[0].steerPending;
+    }
+    const enabled = available(composerRevision);
+    return {
+      enabled,
+      description: enabled ? 'Review the saved request and its attachments before sending'
+        : 'Requires an empty composer and an idle chat with no queued prompts',
+      onSelect: async () => {
+        if (!enabled || !available(composerRevision)) return;
+        const read = beginAttachmentRead(true);
+        if (!read) return;
+        draftRead.current = read;
+        const revision = ref.current.composerRevision;
+        try {
+          const message = await readUserDraft(target);
+          if (!available(revision, read)) return;
+          const restored = await recoverRequest(request, message);
+          if (!available(revision, read)) return;
+          if (!restored) {
+            pushToast('info', 'The saved request changed or cannot be reused.');
+            return;
+          }
+          read.release();
+          update((s) => ({ ...s, ...restored, focusSignal: s.focusSignal + 1 }));
+        } catch {
+          if (available(revision, read)) pushToast('error', 'Could not restore this request as a draft.');
+        } finally {
+          if (draftRead.current === read) draftRead.current = null;
+          read.release();
+        }
+      },
+    };
+  }
 
   const handleAttachmentsChange = useCallback((next: PendingAttachment[]) => {
     const cur = ref.current;
@@ -15487,6 +15612,12 @@ export function App() {
       // T111: the masked secret modal handles Esc itself (skip); the same
       // never-accidentally-stop-turn guard applies.
       if (cur.secretRequests.pending.length > 0) return;
+      if (draftRead.current?.current()) {
+        event.preventDefault();
+        draftRead.current.release();
+        draftRead.current = null;
+        return;
+      }
       if (cur.board.busy && !cur.board.cancelling) {
         event.preventDefault();
         void handleCancel();
@@ -17459,31 +17590,16 @@ export function App() {
   // tiny bridge; forward them to the existing toast stack (one subscription).
   useEffect(() => subscribeToasts((kind, text) => pushToast(kind, text)), []);
 
-  // Keep model confirmations and undo actions clear of composer controls.
-  const aboveComposer = state.toasts.length > 0 &&
-    state.toasts.every((toast) => toast.modelSwitch || toast.action?.windowUndo || toast.action?.archive);
+  const showingToasts = state.toasts.length > 0;
   useLayoutEffect(() => {
-    if (!aboveComposer || state.view !== 'workbench') return;
     const stack = toastStackRef.current;
-    const composer = document.querySelector('.composer-stage .composer-dock');
-    if (!stack || !composer) return;
-    const place = () => {
-      const top = composer.getBoundingClientRect().top;
-      const room = window.innerHeight - stack.getBoundingClientRect().height - 64;
-      stack.style.bottom = top > 0 && room > 28
-        ? Math.max(28, Math.min(room, window.innerHeight - top + 10)) + 'px' : '';
-    };
-    place();
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(place);
-    observer?.observe(composer);
-    observer?.observe(stack);
-    window.addEventListener('resize', place);
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener('resize', place);
-      stack.style.removeProperty('bottom');
-    };
-  }, [aboveComposer, state.view, state.composerOwner, state.workspaceDock, turns.length > 0]);
+    if (!showingToasts || !stack || modalOpen) return;
+    const dock = state.view === 'workbench'
+      ? document.querySelector<HTMLElement>('.composer-stage .composer-dock, .new-thread-stage .composer-dock')
+      : null;
+    return watchToastPlacement(stack, dock);
+  }, [showingToasts, modalOpen, state.view, state.phase, state.composerOwner, state.workspaceDock,
+    turns.length > 0, state.preferences.zoom]);
 
   // T31: opening/viewing the workbench thread clears its unread mark. Runs only
   // when the route/session changes (not when the mark itself changes), so
@@ -17859,6 +17975,7 @@ export function App() {
     handleKeydown,
     handleForkFromMessage,
     handleRewindToMessage,
+    reviewRequestDraft,
     openSessionLink,
   };
 
@@ -17895,6 +18012,10 @@ export function App() {
       focusReturnTicket.current += 1;
       disarmPanelClose();
       windowFocusedRef.current = false;
+      if (draftRead.current) {
+        draftRead.current.release();
+        draftRead.current = null;
+      }
     };
     const onVisibilityForNotify = () => {
       if (typeof document !== 'undefined' && document.hidden) windowFocusedRef.current = false;
@@ -18601,6 +18722,16 @@ export function App() {
         overviewError={state.settingsError}
         permissionPending={state.permissionPending}
         permissionError={state.permissionError}
+        compaction={{
+          overview: state.settingsWorkspace === board.workspacePath ? state.settingsOverview?.compaction : undefined,
+          pending: state.compactionPending,
+          loading: state.settingsLoading,
+          loadFailed: !!state.settingsError,
+          busy: board.busy || runningSessionIds.length > 0,
+          locked: compactionLocked(state),
+          onRefresh: () => void refreshSettingsOverview(),
+          onSave: (expected, next) => saveCompaction(board.workspacePath, expected, next),
+        }}
         titleModelPending={state.titleModelPending}
         titleModelError={state.titleModelError}
         autoResumePending={state.autoResumePending}
@@ -19088,6 +19219,7 @@ export function App() {
                           onSelectTool={handleSelectTool}
                           onForkHere={handleForkHere}
                           onRewindHere={handleRewindHere}
+                          onReviewDraft={handleReviewDraft}
                           sessionLinks={sessionLinkIndex}
                           onOpenSessionLink={handleOpenSessionLink}
                           navigation={fileNavigation}
@@ -20108,7 +20240,17 @@ export function App() {
         }}
       />
 
-      <div className="toast-stack" aria-live="polite" ref={toastStackRef}>
+      <div
+        className="toast-stack"
+        aria-live="polite"
+        ref={toastStackRef}
+        inert={modalOpen}
+        onMouseDown={(event) => {
+          // Let buttons receive the click while preserving the active draft selection.
+          if (event.button === 0 && event.target instanceof Element && event.target.closest('button') &&
+            document.activeElement?.closest('.composer-dock')) event.preventDefault();
+        }}
+      >
         {state.toasts.map((toast) => {
           const Icon = TOAST_ICONS[toast.kind];
           return (

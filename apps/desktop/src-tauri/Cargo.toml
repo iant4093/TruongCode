@@ -45,6 +45,7 @@ directories.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 toml.workspace = true
+toml_edit.workspace = true
 quick-xml.workspace = true
 zip.workspace = true
 tracing.workspace = true

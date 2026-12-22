@@ -46,6 +46,10 @@ async fn remote_target_first_and_followup_prompts_have_unambiguous_native_receip
     wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
     let view = wait_until_idle(&app, EVENT_TIMEOUT).await;
     assert_eq!(view.session.as_ref().unwrap().id, accepted.session_id);
+    assert_eq!(
+        accepted.created_session_at,
+        Some(view.session.as_ref().unwrap().created_at)
+    );
     assert_eq!(app.list_sessions().await.unwrap().len(), 1);
     assert_eq!(
         app.send_paired_prompt("stale draft".into(), target(&draft), draft.mode)
@@ -60,6 +64,7 @@ async fn remote_target_first_and_followup_prompts_have_unambiguous_native_receip
         .unwrap();
     assert_eq!(next.session_id, accepted.session_id);
     assert_eq!(next.created_workspace, None);
+    assert_eq!(next.created_session_at, None);
     wait_for_turn_requests(&provider, 2, EVENT_TIMEOUT).await;
     wait_for_turn_finished_from(&sink, accepted.session_id, start, EVENT_TIMEOUT).await;
     wait_until_idle(&app, EVENT_TIMEOUT).await;

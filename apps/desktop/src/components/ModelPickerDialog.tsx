@@ -373,8 +373,8 @@ export function ModelPickerDialog({
     const chosen = slots.find((row) => row.slot === presetSlot) ??
       slots.find((row) => row.item && !row.reason) ?? slots.find((row) => row.item);
     const saved = chosen?.item?.preset;
-    const model = saved ? models.find((entry) => entry.id === saved.modelId && entry.provider === saved.provider)
-      : currentModel;
+    const target = saved ? models.find((entry) => entry.id === saved.modelId) : currentModel;
+    const model = saved && target?.provider !== saved.provider ? undefined : target;
     return (
       <div className="model-picker-backdrop" onMouseDown={(e) => {
         if (e.target === e.currentTarget) onDismiss();

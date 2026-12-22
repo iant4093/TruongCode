@@ -7,6 +7,7 @@
 //! [`ConfigPaths::model_catalog`] override (`OPENCODE_RS_MODELS`) replaces the
 //! whole catalog and ignores the overlay, matching the previous semantics.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use opencode_core::{ModelCatalog, ModelSpec, ProviderSpec};
@@ -60,6 +61,33 @@ pub fn load_model_catalog(path: Option<&Path>) -> Result<ModelCatalog, ConfigErr
     }
 }
 
+// Index the first position of each ID once. The last overlay declaration
+// wins without moving that row or losing any historical base rows.
+fn overlay_entries<'a, T: Clone>(base: &'a [T], overlay: &'a [T], id: fn(&T) -> &str) -> Vec<T> {
+    let mut result = base.to_vec();
+    let mut positions = HashMap::with_capacity(base.len() + overlay.len());
+    for (index, row) in base.iter().enumerate() {
+        positions.entry(id(row)).or_insert(index);
+    }
+    for row in overlay {
+        let index = *positions.entry(id(row)).or_insert(result.len());
+        if index == result.len() {
+            result.push(row.clone());
+        } else {
+            result[index] = row.clone();
+        }
+    }
+    result
+}
+
+fn providers_by_id(providers: &[ProviderSpec]) -> HashMap<&str, &ProviderSpec> {
+    let mut first = HashMap::with_capacity(providers.len());
+    for provider in providers {
+        first.entry(provider.id.as_str()).or_insert(provider);
+    }
+    first
+}
+
 /// Merge a user overlay catalog over the bundled base catalog (T7).
 ///
 /// * providers are appended in overlay order; an overlay provider with the
@@ -70,22 +98,24 @@ pub fn load_model_catalog(path: Option<&Path>) -> Result<ModelCatalog, ConfigErr
 /// This lets user-defined custom providers (and overrides of bundled models)
 /// flow into onboarding, the composer model picker and the runtime resolver.
 pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> ModelCatalog {
-    let mut providers = base.providers.clone();
-    for provider in &overlay.providers {
-        if let Some(existing) = providers.iter_mut().find(|entry| entry.id == provider.id) {
-            *existing = provider.clone();
-        } else {
-            providers.push(provider.clone());
-        }
-    }
-    let mut models = base.models.clone();
+    let providers = overlay_entries(&base.providers, &overlay.providers, |row| &row.id);
+    let original = providers_by_id(&base.providers);
+    let effective = providers_by_id(&providers);
+    let mut models = overlay_entries(&base.models, &overlay.models, |row| &row.id);
+    let declared: std::collections::HashSet<_> =
+        overlay.models.iter().map(|m| m.id.as_str()).collect();
     // An overlay may replace a provider without redefining its models.
     // A proxy may use different models, tool formats, reasoning levels or media limits.
-    // Explicit model overrides below retain their own declared levels.
+    // Compare the endpoint that will actually be used. A duplicate provider
+    // in an overlay replaces an earlier one. Explicit models keep their
+    // own declared levels and formats.
     for model in &mut models {
+        if declared.contains(model.id.as_str()) {
+            continue;
+        }
         if let (Some(old), Some(new)) = (
-            base.provider(&model.provider),
-            overlay.provider(&model.provider),
+            original.get(model.provider.as_str()),
+            effective.get(model.provider.as_str()),
         ) {
             if new.kind != old.kind
                 || new.base_url.trim_end_matches('/') != old.base_url.trim_end_matches('/')
@@ -95,13 +125,6 @@ pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> Mode
                 model.input_media = None;
                 model.edit_tools = None;
             }
-        }
-    }
-    for model in &overlay.models {
-        if let Some(existing) = models.iter_mut().find(|entry| entry.id == model.id) {
-            *existing = model.clone();
-        } else {
-            models.push(model.clone());
         }
     }
     ModelCatalog { providers, models }
@@ -144,14 +167,13 @@ pub fn catalog_for(paths: &ConfigPaths) -> Result<ModelCatalog, ConfigError> {
     };
     // Honor explicit support from a user catalog only on a Responses
     // transport. A provider override may have changed the wire protocol.
+    let providers = providers_by_id(&catalog.providers);
     for model in &mut catalog.models {
         let Some(levels) = &mut model.reasoning_efforts else {
             continue;
         };
-        let responses = catalog
-            .providers
-            .iter()
-            .find(|provider| provider.id == model.provider)
+        let responses = providers
+            .get(model.provider.as_str())
             .is_some_and(|provider| {
                 provider.kind == opencode_core::ProviderKind::OpenAiCompat
                     && provider

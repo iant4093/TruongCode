@@ -13,7 +13,7 @@
 
 import type { ModelDto } from '../contract';
 import type { RecentModel } from './modelRecents';
-import { matchModels } from './modelSearch';
+import { firstModelChoices, matchModels } from './modelSearch';
 import { mediaSearchTerms } from './inputMedia';
 import { formatContextWindow, modelDisplayName } from './format';
 import { providerLabel } from './view';
@@ -118,15 +118,11 @@ export function buildModelPicker(
 ): ModelPickerModel {
   const hidden = new Set(input.hiddenIds);
   const favourites = new Set(input.favouriteIds);
-  const seen = new Set<string>();
   const visibleModels: ModelDto[] = [];
   const counts = new Map<string, number>();
 
-  for (const model of models) {
-    if (hidden.has(model.id) || seen.has(model.id)) continue;
-    // The host switches by model id. Deduplicate before filtering so a
-    // duplicate id on a second provider cannot route a click to the first.
-    seen.add(model.id);
+  for (const model of firstModelChoices(models)) {
+    if (hidden.has(model.id)) continue;
     counts.set(model.provider, (counts.get(model.provider) ?? 0) + 1);
     if (input.providerFilter == null || model.provider === input.providerFilter) visibleModels.push(model);
   }

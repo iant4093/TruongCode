@@ -1,0 +1,235 @@
+//! Global compaction preferences. Never serialize the raw document or
+//! provider diagnostics to a view. A project can only reduce paid behavior.
+
+use crate::dto::{CompactionOverview, CompactionSettings, SummaryBuffer};
+use opencode_core::agent::{AutoCompaction, CompactionBudget, CompactionBuffer};
+use opencode_tui::runtime::Runtime;
+use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
+
+pub(crate) const INVALID: &str = "Check the compaction settings and try again.";
+pub(crate) const CHANGED: &str = "Settings changed. Reload the workspace before saving.";
+pub(crate) const FAILED: &str =
+    "Could not apply compaction settings. Check the global config and try again.";
+
+fn to_wire(buffer: CompactionBuffer) -> SummaryBuffer {
+    match buffer {
+        CompactionBuffer::Tokens(n) => SummaryBuffer::Tokens(n),
+        CompactionBuffer::Percent(n) => SummaryBuffer::Percentage(format!("{n}%")),
+    }
+}
+
+fn normalized(mut input: CompactionSettings) -> Result<CompactionSettings, &'static str> {
+    if input.model.as_ref().is_some_and(|id| {
+        id.is_empty()
+            || id.len() > 200
+            || id
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace() || ch == ',')
+    }) {
+        return Err(INVALID);
+    }
+    if let Some(SummaryBuffer::Percentage(raw)) = &input.buffer {
+        if raw.len() > 64 {
+            return Err(INVALID);
+        }
+        input.buffer = Some(to_wire(CompactionBuffer::percentage(raw).ok_or(INVALID)?));
+    }
+    Ok(input)
+}
+
+fn saved(raw: &toml::Table) -> Result<CompactionSettings, &'static str> {
+    let nested = raw
+        .get("compaction")
+        .map(|v| v.as_table().ok_or(INVALID))
+        .transpose()?;
+    let sub = |name: &str| nested.and_then(|t| t.get(name));
+    let flag = |legacy: &str, name: &str, default: bool| -> Result<bool, &'static str> {
+        let mut choice = None;
+        for v in [raw.get(legacy), sub(name)].into_iter().flatten() {
+            choice = Some(v.as_bool().ok_or(INVALID)? && choice.unwrap_or(true));
+        }
+        Ok(choice.unwrap_or(default))
+    };
+    let tokens = |v: &toml::Value| {
+        v.as_integer()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(INVALID)
+    };
+    let keep = sub("keep")
+        .map(|v| v.as_table().ok_or(INVALID))
+        .transpose()?;
+    let keep_tokens = keep.and_then(|t| t.get("tokens")).map(tokens).transpose()?;
+    let buffer = match sub("buffer") {
+        Some(toml::Value::String(raw)) => {
+            Some(to_wire(CompactionBuffer::percentage(raw).ok_or(INVALID)?))
+        }
+        Some(value) => Some(SummaryBuffer::Tokens(tokens(value)?)),
+        None => None,
+    };
+    let model = raw
+        .get("agents")
+        .and_then(|v| v.get("compaction"))
+        .and_then(|v| v.get("model"))
+        .map(|v| v.as_str().map(|s| s.trim().to_owned()).ok_or(INVALID))
+        .transpose()?;
+    normalized(CompactionSettings {
+        automatic: flag("auto_compaction", "auto", true)?,
+        background: flag("background_compaction", "background", false)?,
+        model,
+        buffer,
+        keep_tokens,
+    })
+}
+
+pub(crate) fn overview(runtime: &Runtime, raw: &toml::Table) -> Option<CompactionOverview> {
+    let saved = saved(raw).ok()?;
+    let config = &runtime.loaded.config;
+    let budget = CompactionBudget::for_model(
+        &runtime.model,
+        runtime.provider.as_ref(),
+        config.auto_compaction,
+        config.compaction_threshold,
+        config.compaction_buffer,
+    );
+    // Do not label a route as the chat model while the previous provider is still loaded.
+    if saved.model != config.compaction_model {
+        return None;
+    }
+    let model_available = runtime.compaction_model_available();
+    let effective = CompactionSettings {
+        automatic: config.auto_compaction != AutoCompaction::Manual,
+        background: config.background_compaction,
+        model: config.compaction_model.clone().filter(|_| model_available),
+        buffer: config.compaction_buffer.map(to_wire),
+        keep_tokens: config.compaction_keep_tokens,
+    };
+    let window = budget
+        .map(|b| b.window)
+        .unwrap_or(runtime.model.context_window);
+    Some(CompactionOverview {
+        saved,
+        effective,
+        window: (window > 0).then_some(window),
+        trigger_tokens: budget.map(|b| b.trigger_tokens),
+        model_available,
+    })
+}
+
+// Work on individual scalar values. Existing keys and their annotations
+// survive a value change, including inline tables and dotted assignments.
+fn put(
+    table: &mut dyn TableLike,
+    parents: &[&str],
+    key: &str,
+    replacement: Option<Value>,
+) -> Result<(), &'static str> {
+    if let Some((parent, tail)) = parents.split_first() {
+        if !table.contains_key(parent) {
+            if replacement.is_none() {
+                return Ok(());
+            }
+            let mut child = Table::new();
+            child.set_implicit(true);
+            table.insert(parent, Item::Table(child));
+        }
+        let child = table
+            .get_mut(parent)
+            .and_then(Item::as_table_like_mut)
+            .ok_or(INVALID)?;
+        return put(child, tail, key, replacement);
+    }
+    match replacement {
+        Some(mut next) => {
+            if let Some(item) = table.get_mut(key) {
+                let value = item.as_value_mut().ok_or(INVALID)?;
+                *next.decor_mut() = value.decor().clone();
+                *value = next;
+            } else {
+                table.insert(key, Item::Value(next));
+            }
+        }
+        None => {
+            table.remove(key);
+        }
+    }
+    Ok(())
+}
+
+fn set_flag(
+    doc: &mut DocumentMut,
+    legacy: &str,
+    key: &str,
+    enabled: bool,
+) -> Result<(), &'static str> {
+    let t = doc.as_table_mut();
+    let has_legacy = t.contains_key(legacy);
+    if has_legacy {
+        put(t, &[], legacy, Some(enabled.into()))?;
+    }
+    if !has_legacy || t.get("compaction").and_then(|item| item.get(key)).is_some() {
+        put(t, &["compaction"], key, Some(enabled.into()))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn edit(
+    source: &str,
+    expected: CompactionSettings,
+    settings: CompactionSettings,
+) -> Result<Option<String>, &'static str> {
+    let body = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let old = saved(&body.parse::<toml::Table>().map_err(|_| FAILED)?)?;
+    if old != normalized(expected)? {
+        return Err(CHANGED);
+    }
+    let next = normalized(settings)?;
+    if old == next {
+        return Ok(None);
+    }
+    let mut doc = body.parse::<DocumentMut>().map_err(|_| FAILED)?;
+    if old.automatic != next.automatic {
+        set_flag(&mut doc, "auto_compaction", "auto", next.automatic)?;
+    }
+    if old.background != next.background {
+        set_flag(
+            &mut doc,
+            "background_compaction",
+            "background",
+            next.background,
+        )?;
+    }
+    if old.keep_tokens != next.keep_tokens {
+        put(
+            doc.as_table_mut(),
+            &["compaction", "keep"],
+            "tokens",
+            next.keep_tokens.map(|n| i64::from(n).into()),
+        )?;
+    }
+    if old.buffer != next.buffer {
+        let val = next.buffer.as_ref().map(|b| match b {
+            SummaryBuffer::Tokens(n) => Value::from(i64::from(*n)),
+            SummaryBuffer::Percentage(s) => Value::from(s.as_str()),
+        });
+        put(doc.as_table_mut(), &["compaction"], "buffer", val)?;
+    }
+    if old.model != next.model {
+        put(
+            doc.as_table_mut(),
+            &["agents", "compaction"],
+            "model",
+            next.model.as_deref().map(Value::from),
+        )?;
+    }
+    let mut output = doc.to_string();
+    if body.contains("\r\n") && !body.replace("\r\n", "").contains('\n') {
+        output = output.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    if saved(&output.parse::<toml::Table>().map_err(|_| FAILED)?)? != next {
+        return Err(FAILED);
+    }
+    if source.len() != body.len() {
+        output.insert(0, '\u{feff}');
+    }
+    Ok(Some(output))
+}

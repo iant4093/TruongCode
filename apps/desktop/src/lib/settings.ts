@@ -22,7 +22,7 @@ import type {
 } from '../contract';
 import { modelDisplayName } from './format';
 import { providerLabel } from './view';
-import { matchModels } from './modelSearch';
+import { firstModelChoices, matchModels } from './modelSearch';
 
 export type SettingsTabId =
   | 'preferences'
@@ -108,18 +108,18 @@ export function groupModelsByProvider(
   models: readonly ModelDto[],
   query: string,
 ): ModelGroupsResult {
-  const { matches } = matchModels(models, query);
-  const groups: ModelGroup[] = [];
+  const catalog = firstModelChoices(models);
+  const { matches } = matchModels(catalog, query);
+  const groups = new Map<string, ModelGroup>();
   for (const model of matches) {
-    const pLabel = providerLabel(model.provider);
-    let group = groups.find((entry) => entry.providerId === model.provider);
-    if (group === undefined) {
-      group = { providerId: model.provider, providerLabel: pLabel, models: [] };
-      groups.push(group);
+    let group = groups.get(model.provider);
+    if (!group) {
+      group = { providerId: model.provider, providerLabel: providerLabel(model.provider), models: [] };
+      groups.set(model.provider, group);
     }
     group.models.push(model);
   }
-  return { groups, matching: matches.length, total: models.length };
+  return { groups: Array.from(groups.values()), matching: matches.length, total: catalog.length };
 }
 
 // ---------------------------------------------------------------------------
