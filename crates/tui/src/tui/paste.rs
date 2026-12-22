@@ -91,10 +91,8 @@ impl AppState {
             }
             return;
         }
-        if let super::state::Overlay::Excerpt(review) = &mut self.overlay {
-            review.armed = None;
-            review.visible = false;
-            review.grant_visible = None;
+        if matches!(self.overlay, super::state::Overlay::Excerpt(_)) {
+            self.paste_excerpt_find(text);
             return;
         }
         if let super::state::Overlay::Settings(menu) = &mut self.overlay {

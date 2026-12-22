@@ -65,7 +65,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
   models: [
     ['Models', 'visibility hide show all model picker'],
     ['Title generation model', 'automatic rename sessions'],
-    ['Conversation summaries', 'compaction summary model automatic background reserve buffer keep tokens context window threshold'],
+    ['Conversation summaries', 'compaction summary model automatic background reserve buffer keep tokens context window threshold native OpenAI Responses'],
     ['Explore subagent model', 'read only research'],
     ['General subagent model', 'build edit delegation'],
     ['Custom agents', 'definitions roles'],

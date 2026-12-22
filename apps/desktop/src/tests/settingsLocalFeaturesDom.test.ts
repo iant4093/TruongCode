@@ -222,11 +222,12 @@ it.each([false, true])('restores disabled switch focus only before another actio
 });
 
 const defaults: CompactionSettings = {
-  model: null, automatic: true, background: false, keep_tokens: null, buffer: null,
+  model: null, automatic: true, background: false, keep_tokens: null, buffer: null, native_models: [],
 };
 function summaries(saved = defaults, effective = saved, available = true): SettingsOverview {
   return { ...overview, compaction: {
     saved, effective, model_available: available, window: 131072, trigger_tokens: 96000,
+    native_available: [], native_active: false, native_ready: false, native_hidden: false,
   } };
 }
 const card = () => container.querySelector<HTMLElement>('[data-compaction-card]')!;
@@ -454,4 +455,48 @@ it('asks again for a changed update and sends only the version shown under Resta
   expect(installRelease).toHaveBeenNthCalledWith(2, { expectedVersion: '1.0.2' });
   expect(button('Try install again')?.disabled).toBe(false);
   expect(container.textContent).toContain('Download interrupted');
+});
+
+it('keeps native compaction per model, explains billing and uses one reviewed save', async () => {
+  const id = 'gpt-6.3-astra';
+  const ids = [id, 'gpt-6-luna'];
+  settings = summaries();
+  Object.assign(settings.compaction!, { native_available: ids, native_ready: true, native_hidden: true });
+  await mount();
+  await modelsPage();
+  expect(searchSettings('native compaction').flat()[0]?.label).toBe('Conversation summaries');
+  const details = card().querySelector<HTMLDetailsElement>('.compaction-native')!;
+  expect(details.open).toBe(false);
+  await act(async () => details.querySelector('summary')!.click());
+  expect(details.textContent).toContain('billed compaction request');
+  expect(details.textContent).toContain('retained input');
+  expect(details.textContent).toContain('unavailable models are preserved');
+  const controls = () => Array.from(details.querySelectorAll<HTMLButtonElement>('[role=switch]'));
+  expect(controls().map((control) => control.getAttribute('aria-checked'))).toEqual(['false', 'false']);
+  await act(async () => controls()[0].click());
+  expect(controls().map((control) => control.getAttribute('aria-checked'))).toEqual(['true', 'false']);
+  expect(save).not.toHaveBeenCalled();
+  const next = { ...defaults, native_models: [id] };
+  settings = summaries(next);
+  Object.assign(settings.compaction!, { native_available: ids, native_ready: true, native_active: true });
+  save.mockResolvedValueOnce(settings);
+  await act(async () => { apply().click(); apply().click(); });
+  expect(save).toHaveBeenCalledExactlyOnceWith({ workspacePath: '/work/demo', expected: defaults, settings: next });
+  expect(card().querySelector('[data-compaction-preview]')?.textContent).toContain('Native OpenAI compaction');
+  expect(apply().disabled).toBe(true);
+});
+
+it('keeps existing native choices removable when a credential is missing', async () => {
+  settings = summaries({ ...defaults, native_models: ['gpt-6-luna'] }, defaults);
+  Object.assign(settings.compaction!, { native_available: ['gpt-6-luna', 'gpt-6.3-astra'] });
+  await mount();
+  await modelsPage();
+  const list = card().querySelector('.compaction-native')!;
+  expect(list.textContent).toContain('Connect OpenAI');
+  const controls = list.querySelectorAll<HTMLButtonElement>('[role=switch]');
+  expect(controls[0].disabled).toBe(false);
+  expect(controls[1].disabled).toBe(true);
+  await act(async () => controls[0].click());
+  expect(apply().disabled).toBe(false);
+  expect(save).not.toHaveBeenCalled();
 });

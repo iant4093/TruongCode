@@ -1317,6 +1317,16 @@ impl Runtime {
     }
 
     /// Consult the same endpoint and model checks used on the wire.
+    pub fn supports_native_compaction(&self, model: &ModelSpec) -> bool {
+        self.loaded
+            .catalog
+            .provider(&model.provider)
+            .is_some_and(|provider| {
+                opencode_providers::supports_native_compaction(provider, &model.id)
+            })
+    }
+
+    /// Check the exact direct route before offering paid priority.
     pub fn supports_fast_model(&self, model: &ModelSpec) -> bool {
         self.loaded
             .catalog

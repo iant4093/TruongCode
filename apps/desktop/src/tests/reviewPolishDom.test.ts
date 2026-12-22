@@ -374,7 +374,7 @@ describe('Review diff — Shiki highlighting with intact T49/T77 contracts', () 
       text: '  return `${prefix} ${name}`;',
       turnId: '',
       messageId: null,
-      detail: 'src/app.ts',
+      detail: 'src/app.ts:3 (new)',
     });
   });
 
@@ -932,7 +932,7 @@ describe('Find in changes', () => {
     expect(diffTexts()).toEqual(['const count = 1;', 'const count = 2;']);
     selectDiffLine(container.querySelector('[data-review-anchor="new:1"] .diff-text')!);
     act(() => byTestId('review-quote-action').click());
-    expect(onQuote).toHaveBeenCalledWith(expect.objectContaining({ text: 'const count = 2;', detail: 'src/value.ts' }));
+    expect(onQuote).toHaveBeenCalledWith(expect.objectContaining({ text: 'const count = 2;', detail: 'src/value.ts:1 (new)' }));
     act(() => byTestId('review-copy-file-patch').click());
     await flush();
     const patch = 'diff --git a/src/value.ts b/src/value.ts\n' + file.diff;

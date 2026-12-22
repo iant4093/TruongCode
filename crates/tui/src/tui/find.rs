@@ -42,13 +42,13 @@ pub(super) fn safe_character(ch: char) -> bool {
 
 /// Knuth–Morris–Pratt. Only the short query needs allocation, even for
 /// multi-megabyte pastes or a search with a long overlapping prefix.
-struct Pattern {
+pub(super) struct Pattern {
     query: Vec<char>,
     fallback: Vec<usize>,
 }
 
 impl Pattern {
-    fn new(query: &str) -> Self {
+    pub(super) fn new(query: &str) -> Self {
         let query: Vec<_> = query.trim().chars().map(fold).collect();
         let mut fallback = vec![0; query.len()];
         let mut len = 0;
@@ -73,7 +73,7 @@ impl Pattern {
 
     // Reset after a complete hit so repeated text produces disjoint
     // occurrences. Retain counts, not an allocation per occurrence.
-    fn ranges<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+    pub(super) fn ranges<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
         let mut len = 0;
         text.char_indices().filter_map(move |(byte, ch)| {
             if self.query.is_empty() {

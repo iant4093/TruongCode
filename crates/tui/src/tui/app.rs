@@ -1098,6 +1098,7 @@ impl Host {
             }
             if let Overlay::Excerpt(review) = &mut self.state.overlay {
                 review.visible = false;
+                review.page = 0;
                 review.grant_visible = None;
                 review.armed = None;
             }

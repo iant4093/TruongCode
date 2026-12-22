@@ -18,12 +18,16 @@ function fold(value: string, accents: boolean): string {
     .replace(ACCENTS, '').replace(/[øłđðœæþħŧ]/g, (letter) => LATIN[letter]!);
 }
 
-function project(line: string, accents: boolean) {
+// A large single-line attachment can contain hundreds of thousands of
+// graphemes. Yield periodically without cutting a grapheme or a match in two.
+function* project(line: string, accents: boolean) {
+  let processed = 0;
   const starts: number[] = [];
   const ends: number[] = [];
   let text = '';
   function append(segment: string, index: number) {
-    const normalized = fold(segment, accents);
+    const normalized = segment.length === 1 && segment.charCodeAt(0) < 128
+      ? segment.toLowerCase() : fold(segment, accents);
     text += normalized;
     for (let i = 0; i < normalized.length; i++) {
       starts.push(index);
@@ -31,29 +35,63 @@ function project(line: string, accents: boolean) {
     }
   }
   if (segments) {
-    for (const { segment, index } of segments.segment(line)) append(segment, index);
+    for (const { segment, index } of segments.segment(line)) {
+      append(segment, index);
+      if (++processed % 8192 === 0) yield;
+    }
   } else {
-    for (const match of line.matchAll(/\P{Mark}\p{Mark}*|\p{Mark}+/gu)) append(match[0], match.index!);
+    for (const match of line.matchAll(/\P{Mark}\p{Mark}*|\p{Mark}+/gu)) {
+      append(match[0], match.index!);
+      if (++processed % 8192 === 0) yield;
+    }
   }
   return { text, starts, ends };
 }
 
-export function compileLiteralSearch(query: string) {
-  const accents = /[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\ufe20-\ufe2føłđ]/iu.test(
+export function literalAccents(query: string) {
+  return /[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\ufe20-\ufe2føłđ]/iu.test(
     query.replaceAll('İ', 'i').normalize('NFD'),
   );
+}
+
+type OnMatch = (start: number, end: number) => void;
+export type LiteralScanner = (query: string, onMatch: OnMatch) => void;
+
+interface Projection {
+  text: string;
+  starts: number[];
+  ends: number[];
+}
+
+function scan(text: string, needle: string, mapped: Projection | null, onMatch: OnMatch) {
+  if (!needle) return;
+  let previousEnd = 0;
+  for (let pos = text.indexOf(needle); pos >= 0; pos = text.indexOf(needle, pos + needle.length)) {
+    const start = mapped ? mapped.starts[pos]! : pos;
+    const end = mapped ? mapped.ends[pos + needle.length - 1]! : pos + needle.length;
+    if (start < previousEnd) continue;
+    onMatch(start, end);
+    previousEnd = end;
+  }
+}
+
+export function compileLiteralSearch(query: string) {
+  const accents = literalAccents(query);
   const needle = fold(query, accents);
-  return (line: string, onMatch: (start: number, end: number) => void) => {
+  return (line: string, onMatch: OnMatch) => {
     if (!line || !needle) return;
-    const mapped = NON_ASCII.test(line) ? project(line, accents) : null;
-    const text = mapped?.text ?? line.toLowerCase();
-    let previousEnd = 0;
-    for (let pos = text.indexOf(needle); pos >= 0; pos = text.indexOf(needle, pos + needle.length)) {
-      const start = mapped ? mapped.starts[pos]! : pos;
-      const end = mapped ? mapped.ends[pos + needle.length - 1]! : pos + needle.length;
-      if (start < previousEnd) continue;
-      onMatch(start, end);
-      previousEnd = end;
-    }
+    if (!NON_ASCII.test(line)) return scan(line.toLowerCase(), needle, null, onMatch);
+    const work = project(line, accents);
+    let part = work.next();
+    while (!part.done) part = work.next();
+    scan(part.value.text, needle, part.value, onMatch);
   };
+}
+
+/** Reuse one projection for successive queries with the same accent policy.
+ * The caller owns its lifetime and schedules work between input events. */
+export function* prepareLiteralText(source: string, accents: boolean): Generator<void, LiteralScanner> {
+  const mapped = NON_ASCII.test(source) ? yield* project(source, accents) : null;
+  const text = mapped?.text ?? source.toLowerCase();
+  return (query: string, onMatch: OnMatch) => scan(text, fold(query, accents), mapped, onMatch);
 }

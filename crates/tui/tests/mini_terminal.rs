@@ -1242,6 +1242,102 @@ fn forget_recent_directory_requires_a_new_confirmation_after_resizing_in_both_la
 }
 
 #[test]
+fn find_in_preview_never_sends_or_inserts_and_restores_the_page_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        let gap = ".......\n".repeat(28);
+        fs::write(
+            paths.workspace_root.join("greeting.txt"),
+            format!("ORIGIN_GUARD\n{gap}FIRST_12345 ΚΣ\n{gap}ZED_67890 κς\n{gap}"),
+        )
+        .unwrap();
+        term.send(b"/context file greeting.txt\r");
+        term.wait("Read this file?");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("permission required");
+        term.wait("\x1b[?25l");
+        term.send(b"y");
+        term.wait("ORIGIN_GUARD");
+        term.wait("\x1b[?25l");
+        term.send(b"\x06");
+        term.wait("Find");
+        term.wait("\x1b[?25l");
+        term.resize(19, 92);
+        term.wait("Find in preview");
+        term.wait("Type to find");
+        term.wait("\x1b[?25l");
+        term.send("\x19\t\x1b[200~κσ\x1b[201~".as_bytes());
+        term.wait("FIRST_12345");
+        term.wait("\x1b[?25l");
+        term.resize(20, 95);
+        term.wait("Find in preview");
+        term.wait("FIRST_12345");
+        term.wait("1/2");
+        term.wait("κσ");
+        term.wait("restore page");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("ZED_67890");
+        term.wait("\x1b[?25l");
+        term.resize(7, 32);
+        term.wait("Enlarge");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19");
+        term.wait("\x1b[?25l");
+        term.resize(22, 100);
+        term.wait("Find in preview");
+        term.wait("ZED_67890");
+        term.wait("2/2");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("ORIGIN_GUARD");
+        term.wait("\x1b[?25l");
+        term.resize(24, 107);
+        term.wait("Preview local context");
+        term.wait("ORIGIN_GUARD");
+        term.wait("Ctrl+Y");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        term.resize(25, 108);
+        term.wait_for_draft_frame("/context file greeting.txt");
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "ORIGIN_GUARD",
+            "FIRST_12345",
+            "ZED_67890",
+            "κσ",
+            "greeting.txt",
+            "Find in preview",
+            "permission required",
+        ] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

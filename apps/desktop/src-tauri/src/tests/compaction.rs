@@ -4,6 +4,7 @@ use crate::settings::compaction::{edit, CHANGED, INVALID};
 
 fn initial() -> CompactionSettings {
     CompactionSettings {
+        native_models: Vec::new(),
         automatic: true,
         background: false,
         model: None,
@@ -14,6 +15,7 @@ fn initial() -> CompactionSettings {
 
 fn custom() -> CompactionSettings {
     CompactionSettings {
+        native_models: Vec::new(),
         automatic: false,
         background: true,
         model: Some(TEST_MODEL.to_owned()),
@@ -65,7 +67,14 @@ fn compaction_edits_preserve_other_toml_keys_comments_and_global_vetoes() {
 #[test]
 fn compaction_ipc_requires_complete_typed_settings_and_decimal_percentages() {
     let input = serde_json::to_value(initial()).unwrap();
-    for key in ["model", "automatic", "background", "keep_tokens", "buffer"] {
+    for key in [
+        "model",
+        "automatic",
+        "background",
+        "keep_tokens",
+        "buffer",
+        "native_models",
+    ] {
         let mut partial = input.clone();
         partial.as_object_mut().unwrap().remove(key);
         assert!(
@@ -75,6 +84,8 @@ fn compaction_ipc_requires_complete_typed_settings_and_decimal_percentages() {
     }
     for (key, value) in [
         ("extra", json!({})),
+        ("native_models", json!(true)),
+        ("native_models", json!([true])),
         ("buffer", json!(-1)),
         ("keep_tokens", json!(4294967296_u64)),
         ("automatic", json!(0)),
@@ -343,5 +354,142 @@ async fn compaction_edits_guard_hidden_turns_external_changes_and_failed_rebuild
     assert_eq!(saved.effective.keep_tokens, Some(50));
     assert_eq!(app.bootstrap().await.unwrap().session.unwrap().id, id);
     app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[test]
+fn native_model_choices_require_full_distinct_exact_ids_and_preserve_toml_annotations() {
+    let old = "# top\n[compaction]\nnative_models = [] # private route\nother = 'retained'\n";
+    let next = CompactionSettings {
+        native_models: vec!["gpt-6.3-astra".into(), "gpt-6-luna".into()],
+        ..initial()
+    };
+    let new = edit(old, initial(), next.clone()).unwrap().unwrap();
+    assert!(new.contains("# private route"));
+    assert!(new.contains("other = 'retained'"));
+    assert_eq!(edit(&new, initial(), initial()), Err(CHANGED));
+    assert_eq!(edit(&new, next, initial()).unwrap().as_deref(), Some(old));
+    for models in [
+        vec!["model", "model"],
+        vec![""],
+        vec!["all*"],
+        vec!["bad\nkey"],
+    ] {
+        let untrusted = CompactionSettings {
+            native_models: models.into_iter().map(str::to_owned).collect(),
+            ..initial()
+        };
+        assert_eq!(edit(old, initial(), untrusted), Err(INVALID));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_compaction_settings_bind_to_real_catalog_entries_and_keep_unknown_routes_private() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let path = &fixture.paths.global_config;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        path,
+        "[compaction]\nnative_models=['private-inactive-model'] # unchanged\n",
+    )
+    .unwrap();
+    let catalog = fixture.paths.model_catalog.as_deref().unwrap();
+    let mut raw = std::fs::read_to_string(catalog).unwrap();
+    raw.push_str(
+        r#"
+[[providers]]
+id = "openai"
+kind = "openai_compat"
+base_url = "https://api.openai.com/v1/responses"
+api_key_env = "TRUONGCODE_TEST_NATIVE_COMPACTION_KEY"
+[[models]]
+id = "gpt-6.3-astra"
+provider = "openai"
+context_window = 128000
+max_output = 8192
+[[models]]
+id = "gpt-4.1"
+provider = "openai"
+context_window = 128000
+max_output = 8192
+"#,
+    );
+    std::fs::write(catalog, raw).unwrap();
+    let here = workspace_key(&fixture.workspace);
+    let (runtime, _) = start_runtime(&fixture).await;
+    let current = runtime
+        .settings_overview()
+        .await
+        .unwrap()
+        .compaction
+        .unwrap();
+    assert_eq!(current.native_available, ["gpt-6.3-astra"]);
+    assert!(current.native_hidden);
+    assert!(!current.native_ready);
+    assert!(!serde_json::to_string(&current)
+        .unwrap()
+        .contains("private-inactive-model"));
+    let on = CompactionSettings {
+        native_models: vec!["gpt-6.3-astra".into()],
+        ..initial()
+    };
+    assert!(runtime
+        .set_compaction(&here, initial(), on.clone())
+        .await
+        .is_err());
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("openai", "fake-route-credential")
+        .unwrap();
+    for model in ["gpt-4.1", "private-inactive-model", TEST_MODEL, "missing"] {
+        let invalid = CompactionSettings {
+            native_models: vec![model.into()],
+            ..initial()
+        };
+        assert!(runtime
+            .set_compaction(&here, initial(), invalid)
+            .await
+            .is_err());
+    }
+    let enabled = runtime
+        .set_compaction(&here, initial(), on.clone())
+        .await
+        .unwrap()
+        .compaction
+        .unwrap();
+    assert!(enabled.native_ready && enabled.native_hidden);
+    assert!(!enabled.native_active);
+    assert_eq!(enabled.saved, on);
+    assert_eq!(enabled.effective.native_models, on.native_models);
+    let safe = serde_json::to_string(&enabled).unwrap();
+    assert!(!safe.contains("private-inactive-model") && !safe.contains("fake-route-credential"));
+    let out = std::fs::read_to_string(path).unwrap();
+    assert!(out.contains("private-inactive-model") && out.contains("# unchanged"));
+    assert_eq!(
+        runtime
+            .set_compaction(&here, initial(), initial())
+            .await
+            .unwrap_err(),
+        CHANGED
+    );
+    let cleared = runtime
+        .set_compaction(&here, on, initial())
+        .await
+        .unwrap()
+        .compaction
+        .unwrap();
+    assert_eq!(cleared.saved, initial());
+    let config = std::fs::read_to_string(path)
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    assert_eq!(
+        config["compaction"]["native_models"].as_array().unwrap(),
+        &[toml::Value::String("private-inactive-model".into())]
+    );
+    assert!(provider.requests().is_empty());
+    runtime.shutdown().await;
     provider.shutdown().await;
 }

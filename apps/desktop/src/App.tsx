@@ -564,6 +564,7 @@ import {
   matchesSecretReceipt, nextSecretReview, sameSecretOwner, type SecretChoice, type SecretReview,
   type SecretSubmitResult,
 } from './lib/secretPromptReview';
+import { AttachmentFindKeymap } from './components/AttachmentFind';
 import { stepFindIndex } from './lib/find';
 import { createTranscriptScanner, type FindOverlayRect, type FindPreview } from './lib/findDom';
 import {
@@ -19708,7 +19709,7 @@ export function App() {
             ? homeView
             : state.view === 'search'
               ? searchView
-              : workbenchView;
+              : <AttachmentFindKeymap value={currentKeymap}>{workbenchView}</AttachmentFindKeymap>;
 
   return (
     <>

@@ -156,10 +156,18 @@ export function normalizeQuotePassage(raw: string): string {
     .replace(/\r\n?/g, '\n')
     .replace(/\u00a0/g, ' ')
     .split('\n')
-    .map((line) => line.replace(/[ \t\f\v]+$/g, ''));
-  while (lines.length > 0 && lines[0].trim().length === 0) lines.shift();
-  while (lines.length > 0 && lines[lines.length - 1].trim().length === 0) lines.pop();
-  return lines.join('\n').replace(/\n{3,}/g, '\n\n');
+    .map((line) => {
+      // A large diff may have a long indentation run before the first
+      // token. Scan just the suffix once and keep the original indentation.
+      let end = line.length;
+      while (end && ' \t\f\v'.includes(line[end - 1]!)) end--;
+      return line.slice(0, end);
+    });
+  let first = 0;
+  let end = lines.length;
+  while (first < end && !lines[first]!.trim()) first++;
+  while (first < end && !lines[end - 1]!.trim()) end--;
+  return lines.slice(first, end).join('\n').replace(/\n{3,}/g, '\n\n');
 }
 
 /**

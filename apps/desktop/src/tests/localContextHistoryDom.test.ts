@@ -117,6 +117,36 @@ it('copies, selects and quotes the exact whole message on request, including att
   expect(resolveQuoteSelection(window.getSelection())).toMatchObject({ text: body, role: 'user', messageId });
 });
 
+it('quotes a marked saved file as exact user text and retires its query when transcript Find takes over', () => {
+  render();
+  act(() => review().click());
+  const find = () => el.querySelector<HTMLInputElement>('.attachment-find input')!;
+  const openFind = () => act(() => button('[aria-label="Find in attachment"]').click());
+  openFind();
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(find(), 'INVALID.TEST');
+    find().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(preview().querySelector('mark')?.textContent).toBe('invalid.test');
+  expect(preview().textContent).toBe(body);
+  expect(el.querySelector('.attachment-find [role="status"]')?.textContent).toBe('1 of 1');
+  expect(el.querySelectorAll('a,img')).toHaveLength(0);
+  const range = document.createRange();
+  range.selectNodeContents(preview());
+  window.getSelection()!.removeAllRanges();
+  window.getSelection()!.addRange(range);
+  expect(resolveQuoteSelection(window.getSelection())).toMatchObject({ text: body, role: 'user', messageId });
+  render(stored, true);
+  expect(find()).toBeNull();
+  const scan = createTranscriptScanner('invalid.test')(el, el, 0, true, 'refresh', messageId);
+  expect(scan.total).toBe(1);
+  render(stored);
+  openFind();
+  expect(find().value).toBe('');
+  expect(preview().querySelector('mark')).toBeNull();
+  expect(JSON.stringify(localStorage)).not.toContain('INVALID.TEST');
+});
+
 it('Find reveals the original string once, with the saved ID and without activating attachment links', () => {
   render();
   act(() => review().click());

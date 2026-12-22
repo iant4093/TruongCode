@@ -9,8 +9,13 @@ function percent(raw: string): string | undefined {
   return n >= 1 && n < 100 ? String(n) + '%' : undefined;
 }
 
+function models(ids: unknown): ids is string[] {
+  return Array.isArray(ids) && ids.length <= 32 && new Set(ids).size === ids.length &&
+    ids.every((id) => typeof id === 'string' && /^[A-Za-z0-9._-]{1,200}$/.test(id));
+}
+
 function valid(settings?: CompactionSettings): settings is CompactionSettings {
-  return !!settings && typeof settings.automatic === 'boolean' && typeof settings.background === 'boolean' &&
+  return !!settings && models(settings.native_models) && typeof settings.automatic === 'boolean' && typeof settings.background === 'boolean' &&
     (settings.model === null || (typeof settings.model === 'string' && settings.model.trim().length > 0 &&
       settings.model === settings.model.trim() && !/[\u0000-\u001f\u007f]/.test(settings.model))) &&
     (settings.keep_tokens === null || tokenCount(settings.keep_tokens)) &&
@@ -21,18 +26,25 @@ function valid(settings?: CompactionSettings): settings is CompactionSettings {
 /** Missing settings must never become a writable all-defaults form. */
 export function validCompaction(value?: CompactionOverview): value is CompactionOverview {
   return !!value && valid(value.saved) && valid(value.effective) && typeof value.model_available === 'boolean' &&
+    models(value.native_available) && typeof value.native_ready === 'boolean' &&
+    typeof value.native_active === 'boolean' && typeof value.native_hidden === 'boolean' &&
+    value.saved.native_models.every((id) => value.native_available.includes(id)) &&
+    value.effective.native_models.every((id) => value.saved.native_models.includes(id)) &&
     (value.window === null || tokenCount(value.window)) &&
     (value.trigger_tokens === null || tokenCount(value.trigger_tokens));
 }
 
 export function sameCompaction(a: CompactionSettings, b: CompactionSettings) {
   const reserve = (n: CompactionSettings['buffer']) => typeof n === 'string' ? percent(n) : n;
-  return a.automatic === b.automatic && a.background === b.background && a.model === b.model &&
+  return a.native_models.length === b.native_models.length &&
+    a.native_models.every((id) => b.native_models.includes(id)) &&
+    a.automatic === b.automatic && a.background === b.background && a.model === b.model &&
     a.keep_tokens === b.keep_tokens && reserve(a.buffer) === reserve(b.buffer);
 }
 
 export function compactionFields(settings: CompactionSettings) {
   return {
+    native_models: [...settings.native_models],
     automatic: settings.automatic,
     background: settings.background,
     model: settings.model,
@@ -51,11 +63,11 @@ function tokens(raw: string): number | null | undefined {
 }
 
 export function parseCompaction(fields: CompactionFields) {
-  const { automatic, background, model } = fields;
+  const { automatic, background, model, native_models } = fields;
   const keep = tokens(fields.keep);
   const reserve = fields.buffer.endsWith('%') ? percent(fields.buffer) : tokens(fields.buffer);
-  const settings = keep === undefined || reserve === undefined ? null :
-    { automatic, background, model, buffer: reserve, keep_tokens: keep };
+  const settings = keep === undefined || reserve === undefined || !models(native_models) ? null :
+    { automatic, background, model, native_models, buffer: reserve, keep_tokens: keep };
   return { settings, keepError: keep === undefined, bufferError: reserve === undefined };
 }
 

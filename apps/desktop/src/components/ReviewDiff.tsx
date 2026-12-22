@@ -49,6 +49,7 @@ import type { ReactNode } from 'react';
 import { Check, MessageSquare, MessageSquarePlus } from 'lucide-react';
 import { parseUnifiedDiff } from '../lib/diff';
 import type { ReviewFindMark, ReviewFindMarks } from '../lib/reviewFind';
+import { reviewQuotePaths } from '../lib/reviewQuoteRange';
 import { reviewSplitRows } from '../lib/reviewLayout';
 import { splitReviewSelectionText } from '../lib/messageQuotesDom';
 import { emitToast } from '../lib/toastBus';
@@ -246,6 +247,7 @@ export function ReviewDiff({
   renderCommentSlot,
 }: ReviewDiffProps) {
   const files = useMemo(() => parseUnifiedDiff(diff), [diff]);
+  const quotePaths = useMemo(() => reviewQuotePaths(diff, files, path, oldPath), [diff, files, path, oldPath]);
   const grouped = useMemo(() => groupThreadsByAnchor(threads), [threads]);
   const grid = useMemo(() => split ? files.map((file) => file.hunks.map(reviewSplitRows)) : null, [files, split]);
   const view = useRef<HTMLDivElement>(null);
@@ -316,6 +318,8 @@ export function ReviewDiff({
       ref={view}
       aria-label={split ? 'Side-by-side diff' : 'Unified diff'}
       data-review-layout={split ? 'split' : 'unified'}
+      data-review-old-path={quotePaths?.old}
+      data-review-new-path={quotePaths?.new}
       onPointerDownCapture={(event) => {
         if (!split || !(event.target instanceof Element)) return;
         const column = event.target.closest('[data-review-column]')?.getAttribute('data-review-column');
@@ -500,6 +504,8 @@ export function ReviewDiff({
                         <span
                           className="diff-text"
                           data-review-column={column}
+                          data-review-old-line={column !== 'new' ? line.oldLine ?? undefined : undefined}
+                          data-review-new-line={line.newLine ?? undefined}
                           data-review-blank={split && !line.text ? '' : undefined}
                           data-review-highlighted={highlighted ? 'true' : 'false'}
                           data-review-word-diff={hasWordMarks ? 'true' : 'false'}
@@ -529,7 +535,7 @@ export function ReviewDiff({
                             style={{ gridRow, gridColumn: 1 }} data-review-column="old">
                             <span className="diff-ln">{line.oldLine}</span>
                             <span className="diff-sign"> </span>
-                            <span className="diff-text" data-review-column="old"
+                            <span className="diff-text" data-review-column="old" data-review-old-line={line.oldLine ?? undefined}
                               data-review-blank={!line.text ? '' : undefined}>{content}</span>
                           </div>
                           {line.noNewline && <div className="diff-nonl mono" aria-hidden="true" data-review-column="old"

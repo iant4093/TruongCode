@@ -14,6 +14,7 @@ mod context;
 mod picker;
 pub(super) use picker::Chooser;
 pub(super) mod file;
+mod find;
 use crate::reference::{ReferenceRequest, Reviewed};
 pub(super) use context::{command, Intent, Typed, DIRECT, REFERENCE_USAGE, USAGE};
 use opencode_integrations::config::{ConfigScope, LocalReference};
@@ -251,6 +252,8 @@ pub struct Review {
     pub(super) ticket: Ticket,
     pub(super) phase: Phase,
     pub(super) buffered: Zeroizing<String>,
+    pub(super) find: Option<find::Find>,
+    pub(super) page_start: usize,
     pub(super) visible: bool,
     pub(super) grant_visible: Option<Uuid>,
     pub(super) armed: Option<Action>,
@@ -383,6 +386,8 @@ impl AppState {
             ticket,
             phase: Phase::Confirm,
             buffered: Default::default(),
+            find: None,
+            page_start: 0,
             visible: false,
             grant_visible: None,
             armed: None,
@@ -456,6 +461,9 @@ impl AppState {
     }
 
     pub(super) fn excerpt_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if self.excerpt_find_key(key) {
+            return Vec::new();
+        }
         let Overlay::Excerpt(review) = &mut self.overlay else {
             return Vec::new();
         };

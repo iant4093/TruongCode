@@ -1037,7 +1037,7 @@ describe('ReviewPanel — Send reply to chat + T49 selection quoting (T97)', () 
     expect(quoteAction.disabled).toBe(false);
     click(quoteAction);
     expect(onQuote).toHaveBeenLastCalledWith(
-      expect.objectContaining({ role: 'review', detail: 'src/app.ts' }),
+      expect.objectContaining({ role: 'review', detail: 'src/app.ts:2 (new)' }),
     );
     const draft = vi.mocked(onQuote).mock.calls[0][0] as QuoteDraft;
     expect(draft.text).toBe('  const prefix = "hello";');

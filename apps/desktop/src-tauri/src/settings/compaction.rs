@@ -19,6 +19,18 @@ fn to_wire(buffer: CompactionBuffer) -> SummaryBuffer {
 }
 
 fn normalized(mut input: CompactionSettings) -> Result<CompactionSettings, &'static str> {
+    if input.native_models.len() > 32
+        || input.native_models.iter().enumerate().any(|(i, id)| {
+            id.is_empty()
+                || id.len() > 200
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                || input.native_models[..i].contains(id)
+        })
+    {
+        return Err(INVALID);
+    }
     if input.model.as_ref().is_some_and(|id| {
         id.is_empty()
             || id.len() > 200
@@ -72,7 +84,19 @@ fn saved(raw: &toml::Table) -> Result<CompactionSettings, &'static str> {
         .and_then(|v| v.get("model"))
         .map(|v| v.as_str().map(|s| s.trim().to_owned()).ok_or(INVALID))
         .transpose()?;
+    let native_models = sub("native_models")
+        .map(|value| {
+            value
+                .as_array()
+                .ok_or(INVALID)?
+                .iter()
+                .map(|id| id.as_str().map(str::to_owned).ok_or(INVALID))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
     normalized(CompactionSettings {
+        native_models,
         automatic: flag("auto_compaction", "auto", true)?,
         background: flag("background_compaction", "background", false)?,
         model,
@@ -81,8 +105,69 @@ fn saved(raw: &toml::Table) -> Result<CompactionSettings, &'static str> {
     })
 }
 
+fn available(runtime: &Runtime) -> Vec<String> {
+    runtime
+        .loaded
+        .catalog
+        .selectable_models()
+        .filter(|model| runtime.supports_native_compaction(model))
+        .map(|model| model.id.clone())
+        .collect()
+}
+
+fn ready(runtime: &Runtime) -> bool {
+    runtime
+        .loaded
+        .resolve_api_key_for_provider("openai")
+        .is_ok_and(|key| !matches!(key.trim(), "" | "public"))
+}
+
+/// Reconstitute the full, reviewed snapshot without exposing unknown IDs to
+/// the WebView or permitting a caller to add unverified routes. An older or
+/// offline catalog can still edit the other fields without destroying opt-ins.
+pub(crate) fn bind_native(
+    runtime: &Runtime,
+    expected: &mut CompactionSettings,
+    next: &mut CompactionSettings,
+) -> Result<(), &'static str> {
+    let available = available(runtime);
+    let configured = &runtime.loaded.config.native_compaction_models;
+    let visible = configured
+        .iter()
+        .filter(|id| available.contains(id))
+        .cloned()
+        .collect::<Vec<_>>();
+    if expected.native_models != visible {
+        return Err(CHANGED);
+    }
+    if next.native_models.len() > available.len()
+        || next
+            .native_models
+            .iter()
+            .enumerate()
+            .any(|(i, id)| !available.contains(id) || next.native_models[..i].contains(id))
+    {
+        return Err(INVALID);
+    }
+    if next.native_models.iter().any(|id| !visible.contains(id)) && !ready(runtime) {
+        return Err("Connect OpenAI before enabling native compaction.");
+    }
+    if next.native_models != visible {
+        next.native_models.extend(
+            configured
+                .iter()
+                .filter(|id| !available.contains(id))
+                .cloned(),
+        );
+    } else {
+        next.native_models.clone_from(configured);
+    }
+    expected.native_models.clone_from(configured);
+    Ok(())
+}
+
 pub(crate) fn overview(runtime: &Runtime, raw: &toml::Table) -> Option<CompactionOverview> {
-    let saved = saved(raw).ok()?;
+    let mut saved = saved(raw).ok()?;
     let config = &runtime.loaded.config;
     let budget = CompactionBudget::for_model(
         &runtime.model,
@@ -92,11 +177,29 @@ pub(crate) fn overview(runtime: &Runtime, raw: &toml::Table) -> Option<Compactio
         config.compaction_buffer,
     );
     // Do not label a route as the chat model while the previous provider is still loaded.
-    if saved.model != config.compaction_model {
+    if saved.model != config.compaction_model
+        || saved.native_models != config.native_compaction_models
+    {
         return None;
     }
+    let native_available = available(runtime);
+    let native_ready = !native_available.is_empty() && ready(runtime);
+    saved
+        .native_models
+        .retain(|id| native_available.contains(id));
+    let native_hidden = saved.native_models.len() != config.native_compaction_models.len();
+    let native_active = saved.native_models.contains(&runtime.model.id)
+        && runtime
+            .provider
+            .native_compactor(&runtime.model.id)
+            .is_some();
     let model_available = runtime.compaction_model_available();
     let effective = CompactionSettings {
+        native_models: if native_ready {
+            saved.native_models.clone()
+        } else {
+            Vec::new()
+        },
         automatic: config.auto_compaction != AutoCompaction::Manual,
         background: config.background_compaction,
         model: config.compaction_model.clone().filter(|_| model_available),
@@ -107,6 +210,10 @@ pub(crate) fn overview(runtime: &Runtime, raw: &toml::Table) -> Option<Compactio
         .map(|b| b.window)
         .unwrap_or(runtime.model.context_window);
     Some(CompactionOverview {
+        native_available,
+        native_ready,
+        native_active,
+        native_hidden,
         saved,
         effective,
         window: (window > 0).then_some(window),
@@ -212,6 +319,19 @@ pub(crate) fn edit(
             SummaryBuffer::Percentage(s) => Value::from(s.as_str()),
         });
         put(doc.as_table_mut(), &["compaction"], "buffer", val)?;
+    }
+    if old.native_models != next.native_models {
+        // Preserve surrounding comments even when all choices are cleared.
+        let mut models = toml_edit::Array::new();
+        for model in &next.native_models {
+            models.push(model.as_str());
+        }
+        put(
+            doc.as_table_mut(),
+            &["compaction"],
+            "native_models",
+            Some(Value::Array(models)),
+        )?;
     }
     if old.model != next.model {
         put(

@@ -17,8 +17,8 @@ impl AppRuntime {
     pub(crate) async fn set_compaction(
         &self,
         workspace_path: &str,
-        expected: CompactionSettings,
-        settings: CompactionSettings,
+        mut expected: CompactionSettings,
+        mut settings: CompactionSettings,
     ) -> Result<SettingsOverview, String> {
         const BUSY: &str = "Finish running chats before changing compaction settings.";
         let runtime = {
@@ -36,6 +36,7 @@ impl AppRuntime {
         let result: Result<(), &'static str> = async {
             let path = &runtime.loaded.paths.global_config;
             let previous = read(path)?;
+            crate::settings::compaction::bind_native(&runtime, &mut expected, &mut settings)?;
             let changed_model = (expected.model != settings.model)
                 .then(|| settings.model.clone())
                 .flatten();

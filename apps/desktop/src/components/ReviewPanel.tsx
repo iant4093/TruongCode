@@ -139,6 +139,7 @@ import { QUOTE_COPY, type QuoteDraft } from '../lib/messageQuotes';
 import {
   clearTranscriptSelection,
   resolveReviewQuoteSelection,
+  sameReviewSelection,
   type ReviewSelectionQuote,
 } from '../lib/messageQuotesDom';
 import {
@@ -522,23 +523,20 @@ export function ReviewPanel({
       setSelectionQuote((previous) => {
         if (previous === null) return next;
         if (next === null) return null;
-        return previous.role === next.role &&
-          previous.text === next.text &&
-          previous.turnId === next.turnId &&
-          previous.messageId === next.messageId &&
-          (previous.detail ?? '') === (next.detail ?? '')
-          ? previous
-          : next;
+        return sameReviewSelection(previous, next) ? previous : next;
       });
     };
     recompute();
     document.addEventListener('selectionchange', recompute);
     return () => document.removeEventListener('selectionchange', recompute);
-  }, [open, selectedPath, layout.split]);
+  }, [open, selectedPath, layout.split, review]);
 
   const quoteSelectedDiff = useCallback(() => {
-    const current = layout.split ? resolveReviewQuoteSelection() : selectionQuote ?? resolveReviewQuoteSelection();
-    if (current === null) return;
+    const current = resolveReviewQuoteSelection();
+    if (!selectionQuote || !current || !sameReviewSelection(selectionQuote, current)) {
+      setSelectionQuote(null);
+      return;
+    }
     onQuote({
       role: current.role,
       text: current.text,
@@ -548,7 +546,7 @@ export function ReviewPanel({
     });
     clearTranscriptSelection();
     setSelectionQuote(null);
-  }, [onQuote, selectionQuote, layout.split]);
+  }, [onQuote, selectionQuote]);
 
   const files = review?.files ?? [];
   const groups = useMemo(() => groupReviewFiles(files), [files]);
@@ -2021,8 +2019,7 @@ export function ReviewPanel({
                 data-testid="review-quote-action"
                 disabled={selectionQuote === null}
                 onMouseDown={(event) => {
-                  // Keep the diff selection alive through the click; the draft is
-                  // captured from state or the live selection in the handler.
+                  // Keep the live range available for validation on click.
                   event.preventDefault();
                 }}
                 onClick={quoteSelectedDiff}
@@ -2322,6 +2319,7 @@ export function ReviewPanel({
               className="review-diff-pane"
               data-review-diff
               data-review-path={selected?.path ?? undefined}
+              data-review-truncated={selected?.truncated || undefined}
               tabIndex={0}
               aria-label={selected ? `Diff for ${selected.path}` : 'Diff'}
             >

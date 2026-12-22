@@ -6,6 +6,7 @@
 // Pure rules live in `lib/messageQuotes.ts`; this module is the only one that
 // reads the DOM and is covered by jsdom tests + Playwright QA.
 
+import { reviewRangeDetail, type ReviewChunk } from './reviewQuoteRange';
 import {
   normalizeQuoteText,
   normalizeQuotePassage,
@@ -262,18 +263,30 @@ function reviewSelectionAnchorForNode(node: Node | null): ReviewSelectionAnchor 
   if (!chunk) return null;
   const pane = chunk.closest(REVIEW_QUOTE_SELECTOR);
   const body = chunk.closest(REVIEW_DIFF_BODY_SELECTOR);
-  if (!pane || !body) return null;
+  if (!pane || !body || pane.closest('[hidden], [inert]')) return null;
   // A stale range can still point into a diff that a file switch unmounted.
   if (typeof pane.isConnected === 'boolean' && !pane.isConnected) return null;
   if (body.closest(REVIEW_QUOTE_SELECTOR) !== pane) return null;
   return { pane, body, chunk };
 }
 
-/** Exact plain text for Copy in a split diff. A range may cross the other
- * column in DOM order even when the pointer stayed on one side. Null means
- * an ordinary selection; empty means the endpoints cannot describe one side.
- * The caller normalizes only for quotes. */
-export function splitReviewSelectionText(range: Range): string | null {
+// Only the on-screen actions own these identities. A quote sent to the
+// composer contains plain text and a short label, never a DOM reference.
+const reviewOrigins = new WeakMap<QuoteDraft, {
+  start: Node; end: Node; from: number; to: number; path: string; column: string | null;
+}>();
+
+export function sameReviewSelection(previous: QuoteDraft, current: QuoteDraft): boolean {
+  const a = reviewOrigins.get(previous);
+  const b = reviewOrigins.get(current);
+  return !!a && !!b && a.start === b.start && a.end === b.end && a.from === b.from && a.to === b.to &&
+    a.path === b.path && a.column === b.column && previous.text === current.text && previous.detail === current.detail;
+}
+
+/** A split selection can cross the other column in DOM order. Resolve it
+ * once so Copy and Quote use exactly the same chunks, including partial
+ * highlighted tokens. Null means ordinary selection, [] an invalid one. */
+function splitReviewChunks(range: Range): ReviewChunk[] | null {
   const start = elementForNode(range.startContainer);
   const end = elementForNode(range.endContainer);
   const view = start?.closest('[data-review-layout="split"]');
@@ -281,56 +294,63 @@ export function splitReviewSelectionText(range: Range): string | null {
   const a = start?.closest(REVIEW_TEXT_CHUNK_SELECTOR);
   const b = end?.closest(REVIEW_TEXT_CHUNK_SELECTOR);
   if (!a && !b) return null;
-  if (!view || !view.isConnected || !a || !b || !view.contains(b)) return '';
-  if (a === b) return a.hasAttribute('data-review-blank') ? '' : range.toString();
+  if (!view || !view.isConnected || !a || !b || !view.contains(b)) return [];
+  if (a === b) return [{ element: a, text: a.hasAttribute('data-review-blank') ? '' : range.toString() }];
   const side = a.getAttribute('data-review-column');
-  if ((side !== 'old' && side !== 'new') || b.getAttribute('data-review-column') !== side) return '';
+  if ((side !== 'old' && side !== 'new') || b.getAttribute('data-review-column') !== side) return [];
+  const chunks: ReviewChunk[] = [];
+  for (const element of range.cloneContents().querySelectorAll(REVIEW_TEXT_CHUNK_SELECTOR)) {
+    if (element.getAttribute('data-review-column') !== side && !element.matches('.diff-hunk-head')) continue;
+    chunks.push({ element, text: element.hasAttribute('data-review-blank') ? '' : element.textContent ?? '' });
+  }
+  return chunks;
+}
+
+function joinChunks(chunks: ReviewChunk[]): string {
+  return chunks.map((chunk) => chunk.text).join('\n');
+}
+
+export function splitReviewSelectionText(range: Range): string | null {
   try {
-    const fragment = range.cloneContents();
-    const chunks: string[] = [];
-    for (const node of fragment.querySelectorAll(REVIEW_TEXT_CHUNK_SELECTOR)) {
-      if (node.getAttribute('data-review-column') !== side && !node.matches('.diff-hunk-head')) continue;
-      chunks.push(node.hasAttribute('data-review-blank') ? '' : node.textContent ?? '');
-    }
-    return chunks.join('\n');
+    const split = splitReviewChunks(range);
+    return split === null ? null : joinChunks(split);
   } catch {
     return '';
   }
 }
 
-function collectReviewChunks(node: Node, chunks: string[]): void {
+function collectReviewChunks(node: Node, chunks: ReviewChunk[]): void {
   if (node.nodeType !== 1) return;
   const element = node as Element;
   if (element.matches(REVIEW_TEXT_CHUNK_SELECTOR)) {
-    chunks.push(element.textContent ?? '');
+    chunks.push({ element, text: element.textContent ?? '' });
     return;
   }
   for (const child of Array.from(element.childNodes)) collectReviewChunks(child, chunks);
 }
 
-/**
- * Extract the text of a selection inside a Review diff body:
- *  - walks the cloned range and collects only quotable diff chunks (`.diff-text`
- *    per line, `.diff-hunk-head`, `.diff-nonl`, `.diff-raw`), so line numbers and
- *    `+`/`-` gutter signs never leak into the quote;
- *  - joins consecutive diff chunks with a newline;
- *  - falls back to the cloned range's text when the selection lives inside one
- *    text node (a single-line partial selection clones as a bare text node);
- *  - normalizes with the layout-preserving `normalizeQuotePassage`.
- */
+function reviewPassage(range: Range) {
+  const split = splitReviewChunks(range);
+  if (split !== null) return { text: normalizeQuotePassage(joinChunks(split)), chunks: split };
+  const chunks: ReviewChunk[] = [];
+  const start = elementForNode(range.startContainer)?.closest(REVIEW_TEXT_CHUNK_SELECTOR);
+  if (start && start.contains(range.endContainer)) {
+    chunks.push({ element: start, text: range.toString() });
+  } else {
+    const fragment = range.cloneContents();
+    for (const child of Array.from(fragment.childNodes)) collectReviewChunks(child, chunks);
+    if (!chunks.length) return { text: normalizeQuotePassage(fragment.textContent ?? ''), chunks };
+  }
+  return { text: normalizeQuotePassage(joinChunks(chunks)), chunks };
+}
+
+/** Select code and hunk text without line numbers, gutter signs or comments. */
 export function extractReviewDiffSelectionText(range: Range): string {
-  const split = splitReviewSelectionText(range);
-  if (split !== null) return normalizeQuotePassage(split);
-  let fragment: DocumentFragment;
   try {
-    fragment = range.cloneContents();
+    return reviewPassage(range).text;
   } catch {
     return '';
   }
-  const chunks: string[] = [];
-  for (const child of Array.from(fragment.childNodes)) collectReviewChunks(child, chunks);
-  const raw = chunks.length > 0 ? chunks.join('\n') : (fragment.textContent ?? '');
-  return normalizeQuotePassage(raw);
 }
 
 /**
@@ -340,8 +360,8 @@ export function extractReviewDiffSelectionText(range: Range): string {
  * Refused: collapsed/empty selections, selections outside the Review diff body
  * (transcript, terminal, sidebar, review header/file list, banners), a
  * selection spanning two diff panes, and selections touching an excluded
- * control. `detail` is the selected file path read from the pane's
- * `data-review-path` (missing → plain `Review`).
+ * control. Include a single-side range only when every quoted line
+ * can be mapped. Raw or ambiguous patches keep their ordinary path.
  */
 export function resolveReviewQuoteSelection(
   selectionArg?: Selection | null,
@@ -352,22 +372,25 @@ export function resolveReviewQuoteSelection(
         ? window.getSelection()
         : null
       : selectionArg;
-  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
+  if (!selection || selection.rangeCount !== 1 || selection.isCollapsed) return null;
   const anchor = reviewSelectionAnchorForNode(selection.anchorNode);
   const focus = reviewSelectionAnchorForNode(selection.focusNode);
   if (!anchor || !focus) return null;
   if (anchor.pane !== focus.pane || anchor.body !== focus.body) return null;
   let range: Range;
   let text: string;
+  let detail: string | undefined;
   try {
     range = selection.getRangeAt(0);
-    text = extractReviewDiffSelectionText(range);
+    const passage = reviewPassage(range);
+    text = passage.text;
+    detail = reviewRangeDetail(anchor.pane, anchor.body, range, passage.chunks, text);
   } catch {
     return null;
   }
   if (text.length === 0) return null;
   const path = anchor.pane.getAttribute('data-review-path') ?? '';
-  const draft = reviewQuoteDraft(text, path);
+  const draft = reviewQuoteDraft(text, detail ?? path);
   if (!draft) return null;
   let rect: QuoteAnchorRect | null = null;
   try {
@@ -375,5 +398,10 @@ export function resolveReviewQuoteSelection(
   } catch {
     rect = null;
   }
-  return { ...draft, text, rect };
+  const quote = { ...draft, text, rect };
+  reviewOrigins.set(quote, {
+    start: range.startContainer, end: range.endContainer, from: range.startOffset, to: range.endOffset,
+    path, column: anchor.chunk.getAttribute('data-review-column'),
+  });
+  return quote;
 }

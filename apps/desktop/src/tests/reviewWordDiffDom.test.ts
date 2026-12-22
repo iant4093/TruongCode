@@ -510,7 +510,7 @@ describe('Responsive split Review', () => {
       expect(layout()).toBe('split');
       expect(copy()).toHaveBeenCalledWith('text/plain', text);
       act(() => byTestId('review-quote-action').click());
-      expect(onQuote).toHaveBeenLastCalledWith(expect.objectContaining({ text, role: 'review', detail: COUNTER_PATH }));
+      expect(onQuote).toHaveBeenLastCalledWith(expect.objectContaining({ text, role: 'review', detail: COUNTER_PATH + ':1-4 (' + side + ')' }));
       await flush();
       expect(layout()).toBe('unified');
       resize(900);
@@ -574,7 +574,7 @@ describe('Responsive split Review', () => {
       act(() => { q('.review-diff-pane').dispatchEvent(event); });
       expect(setData).toHaveBeenCalledWith('text/plain', expected);
       act(() => byTestId('review-quote-action').click());
-      expect(onQuote).toHaveBeenLastCalledWith(expect.objectContaining({ text: expected, detail: COUNTER_PATH }));
+      expect(onQuote).toHaveBeenLastCalledWith(expect.objectContaining({ text: expected, detail: COUNTER_PATH + ':1-4 (' + side + ')' }));
     }
   });
 
@@ -799,7 +799,7 @@ describe('T102 word highlights — T77/T97 comments and T49 quoting stay intact'
       text: '  return value + 1;',
       turnId: '',
       messageId: null,
-      detail: 'src/counter.ts',
+      detail: 'src/counter.ts:3 (new)',
     });
   });
 });

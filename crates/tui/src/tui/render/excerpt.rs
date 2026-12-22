@@ -2,7 +2,64 @@ use super::{
     centered_rect, modal_block, render_text_block, Clear, Frame, Line, Paragraph, Rect, Style,
     Text, Theme,
 };
+use super::{Modifier, Span};
 use crate::tui::excerpt::{Phase, Review};
+use std::ops::Range;
+
+/// Produce one set of UTF-8 offsets for the preview text, including every
+/// space in code and the word separator at a soft break. The heading, path
+/// and action hint are outside the searchable body.
+struct Body {
+    text: zeroize::Zeroizing<String>,
+    rows: Vec<Range<usize>>,
+}
+
+impl Body {
+    fn new(text: &str, width: usize) -> Self {
+        let text = zeroize::Zeroizing::new(super::markdown::sanitize(text));
+        let mut rows = Vec::new();
+        let mut at = 0;
+        for raw in text.split('\n') {
+            let parts = super::markdown::wrap_ranges(raw, width, super::WrapMode::Word);
+            rows.extend(parts.into_iter().map(|r| at + r.start..at + r.end));
+            at += raw.len() + 1;
+        }
+        Self { text, rows }
+    }
+
+    fn line(&self, row: &Range<usize>, hit: Option<&Range<usize>>, theme: &Theme) -> Line<'static> {
+        let style = Style::new().fg(theme.text);
+        let text = &self.text[row.clone()];
+        let Some(hit) = hit.filter(|h| h.start < row.end && row.start < h.end) else {
+            return Line::styled(text.to_owned(), style);
+        };
+        // A literal character can be one member of a grapheme. Highlight
+        // the full cell so the match does not split a combining sequence.
+        let (mut start, mut end, mut byte) = (text.len(), 0, 0);
+        for grapheme in Span::raw(text).styled_graphemes(style) {
+            let next = byte + grapheme.symbol.len();
+            if row.start + byte < hit.end && hit.start < row.start + next {
+                start = start.min(byte);
+                end = next;
+            }
+            byte = next;
+        }
+        if end <= start {
+            return Line::styled(text.to_owned(), style);
+        }
+        Line::from(vec![
+            Span::styled(text[..start].to_owned(), style),
+            Span::styled(
+                text[start..end].to_owned(),
+                style
+                    .fg(theme.ink)
+                    .bg(theme.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            ),
+            Span::styled(text[end..].to_owned(), style),
+        ])
+    }
+}
 
 fn confirmation(review: &Review) -> &'static str {
     let request = review.ticket.reference.as_ref();
@@ -80,8 +137,14 @@ pub(super) fn prepare(area: Rect, review: &mut Review, unobscured: bool) {
     if let Some(text) = review.phase.text() {
         if review.visible {
             let width = usize::from(rect.width.saturating_sub(2));
-            review.total = render_text_block(text, width, Style::new(), &[]).len();
-            review.offset = review.offset.min(review.total.saturating_sub(page));
+            let body = Body::new(text, width);
+            review.total = body.rows.len();
+            review.offset = if let Some(find) = &mut review.find {
+                find.locate(&body.text, &body.rows, page)
+            } else {
+                review.offset.min(review.total.saturating_sub(page))
+            };
+            review.page_start = body.rows.get(review.offset).map_or(0, |row| row.start);
         }
     }
 }
@@ -93,6 +156,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, review: &Review, theme: &Theme
     let (rect, path, page) = layout(area, review);
     let source = review.ticket.source;
     let title = match review.phase {
+        _ if review.find.is_some() => "Find in preview",
         Phase::Confirm if source.directory() => "List this folder?",
         Phase::Confirm if source.context() => "Read this file?",
         Phase::Confirm => "Read file lines?",
@@ -155,11 +219,31 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, review: &Review, theme: &Theme
             let Some(text) = review.phase.text() else {
                 return;
             };
-            let body = render_text_block(text, width, normal, &[]);
-            let count = body.len();
-            let start = review.offset.min(count.saturating_sub(page));
-            lines.extend(body.into_iter().skip(start).take(page));
-            let status = if review.can_browse() {
+            let body = Body::new(text, width);
+            let count = body.rows.len();
+            let find = review.find.as_ref();
+            let start = find
+                .map_or(review.offset, |f| f.top)
+                .min(count.saturating_sub(page));
+            let hit = find.and_then(|f| f.hit.as_ref());
+            lines.extend(
+                body.rows
+                    .iter()
+                    .skip(start)
+                    .take(page)
+                    .map(|row| body.line(row, hit, theme)),
+            );
+            let status = if let Some(find) = find {
+                let label = if find.query.trim().is_empty() {
+                    "Type to find".to_owned()
+                } else if find.count == 0 {
+                    "No matches".to_owned()
+                } else {
+                    format!("{}/{}", find.number + 1, find.count)
+                };
+                let room = width.saturating_sub(label.len() + 3);
+                format!("{label} › {}", super::tail_display(&find.query, room))
+            } else if review.can_browse() {
                 if count > page {
                     format!(
                         "Tab choose entry · Rows {}–{} of {count}",

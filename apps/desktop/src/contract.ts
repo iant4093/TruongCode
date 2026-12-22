@@ -2112,6 +2112,7 @@ export interface McpServerInput {
 /** Global defaults use null for automatic model and legacy token behavior.
  * An explicit zero is distinct from an unset reserve or retention target. */
 export interface CompactionSettings {
+  native_models: string[];
   automatic: boolean;
   background: boolean;
   model: string | null;
@@ -2120,6 +2121,10 @@ export interface CompactionSettings {
 }
 
 export interface CompactionOverview {
+  native_available: string[];
+  native_ready: boolean;
+  native_active: boolean;
+  native_hidden: boolean;
   saved: CompactionSettings;
   effective: CompactionSettings;
   window: number | null;

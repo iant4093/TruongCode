@@ -12842,12 +12842,16 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
     assert_eq!(object.len(), 29, "exact overview keys: {object:?}");
-    let defaults = json!({"automatic":true, "background":false, "buffer":null, "keep_tokens":null, "model":null});
+    let defaults = json!({
+        "automatic":true, "background":false, "buffer":null, "keep_tokens":null,
+        "model":null, "native_models":[],
+    });
     assert_eq!(
         overview["compaction"],
         json!({
             "saved":defaults, "effective":defaults, "window":200_000,
             "trigger_tokens":140_000, "model_available":true,
+            "native_available":[], "native_active":false, "native_ready":false, "native_hidden":false,
         })
     );
     assert_eq!(overview["anthropic_thinking_titles"], false);

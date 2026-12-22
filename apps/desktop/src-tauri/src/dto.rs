@@ -425,6 +425,8 @@ where
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompactionSettings {
+    /// Visible model IDs only. The host preserves unavailable entries.
+    pub native_models: Vec<String>,
     pub automatic: bool,
     pub background: bool,
     #[serde(deserialize_with = "required_nullable")]
@@ -437,6 +439,11 @@ pub struct CompactionSettings {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionOverview {
+    /// Verified direct routes from the local catalog. No credential data.
+    pub native_available: Vec<String>,
+    pub native_ready: bool,
+    pub native_active: bool,
+    pub native_hidden: bool,
     pub saved: CompactionSettings,
     pub effective: CompactionSettings,
     pub window: Option<u32>,

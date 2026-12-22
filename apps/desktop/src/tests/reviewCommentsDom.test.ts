@@ -757,8 +757,8 @@ describe('ReviewPanel — Send to chat + T49 selection quoting (T77)', () => {
       document.dispatchEvent(new Event('selectionchange'));
     });
 
-    // Selecting real diff text still enables and emits the `Review · path` quote
-    // (`detail` = path only), untouched by the comment thread below the line.
+    // Selecting real diff text keeps its exact path and source location,
+    // untouched by the comment thread below the line.
     const diffText = Array.from(container.querySelectorAll('.review-diff .diff-text')).find(
       (node) => node.textContent === '  return `${prefix} ${name}`;',
     );
@@ -772,7 +772,7 @@ describe('ReviewPanel — Send to chat + T49 selection quoting (T77)', () => {
       text: '  return `${prefix} ${name}`;',
       turnId: '',
       messageId: null,
-      detail: 'src/app.ts',
+      detail: 'src/app.ts:3 (new)',
     });
     expect(quoteAction().disabled).toBe(true);
   });

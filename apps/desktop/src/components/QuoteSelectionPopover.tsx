@@ -12,7 +12,7 @@
 //    menus, cross-message; `resolveReviewQuoteSelection` rejects non-diff
 //    chrome and cross-pane selections);
 //  - never steal the selection on click (`mousedown` preventDefault + capture
-//    the selection text at show time, not at click time);
+//    at show time, then verify a Review range is still live on activation);
 //  - hide on collapse, scroll, resize, Escape and when a context menu opens;
 //  - hidden entirely when the workbench is not active or a modal is open.
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -27,6 +27,7 @@ import {
 import {
   resolveQuoteSelection,
   resolveReviewQuoteSelection,
+  sameReviewSelection,
   type ReviewSelectionQuote,
   type SelectionQuote,
 } from '../lib/messageQuotesDom';
@@ -49,6 +50,7 @@ function samePlacement(
     current.left === next.left &&
     current.top === next.top &&
     current.quote.role === next.quote.role &&
+    (next.quote.role !== 'review' || sameReviewSelection(current.quote, next.quote)) &&
     current.quote.text === next.quote.text &&
     current.quote.turnId === next.quote.turnId &&
     current.quote.messageId === next.quote.messageId &&
@@ -205,6 +207,10 @@ export function QuoteSelectionPopover({
           event.preventDefault();
           event.stopPropagation();
           setButton(null);
+          if (captured.role === 'review') {
+            const current = resolveReviewQuoteSelection();
+            if (!current || !sameReviewSelection(captured, current)) return;
+          }
           onQuote({
             role: captured.role,
             text: captured.text,

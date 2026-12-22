@@ -290,6 +290,9 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
         );
     }
     let bounds = permission_bounds(frame.area(), state.permission_fullscreen());
+    if matches!(&state.overlay, Overlay::Excerpt(review) if review.find.is_some()) {
+        state.check_excerpt_find();
+    }
     if let Overlay::Excerpt(review) = &mut state.overlay {
         let clear = state.pending_question.is_none() && state.pending_secret.is_none();
         excerpt::prepare(
@@ -2025,6 +2028,13 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             }
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
+        Overlay::Excerpt(review) if review.find.is_some() => {
+            add_key_hint(&mut spans, "Enter / ↓", "next", theme);
+            add_key_hint(&mut spans, "↑", "previous", theme);
+            add_key_hint(&mut spans, "Esc", "restore page", theme);
+            add_key_hint(&mut spans, "Ctrl+F", "keep page", theme);
+            add_key_hint(&mut spans, "Ctrl+U", "clear", theme);
+        }
         Overlay::Excerpt(review) => {
             use super::excerpt::Phase;
             match review.phase {
@@ -2044,6 +2054,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                     if review.can_browse() {
                         add_key_hint(&mut spans, "Tab", "choose entry", theme);
                     }
+                    add_key_hint(&mut spans, "Ctrl+F", "find", theme);
                     add_key_hint(&mut spans, "Ctrl+Y", "insert text", theme);
                     add_key_hint(&mut spans, "PgUp/Dn", "read", theme);
                 }
@@ -3017,6 +3028,7 @@ fn render_modal_overlays(
         }
         Overlay::Diagnostics(menu) => diagnostics::draw(frame, area, menu, &state.problems, theme),
         Overlay::Palette(menu) => palette::draw(frame, area, state, menu, theme),
+        Overlay::Excerpt(review) if review.find.is_some() && !review.ticket.current(state) => {}
         Overlay::Excerpt(review) => excerpt::draw(frame, area, review, theme),
         Overlay::Export(menu) => export::draw(frame, area, menu, theme),
         Overlay::Fork(menu) => fork::draw(frame, area, menu, theme),

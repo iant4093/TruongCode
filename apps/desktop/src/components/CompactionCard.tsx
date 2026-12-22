@@ -56,7 +56,9 @@ export function CompactionCard({ models, controls }: {
   const provider = selected ? providerLabel(selected.provider) : 'the selected provider';
   const unknownModel = fields.model !== null && fields.model !== saved.model && !selected;
   const overrides = compactionOverrides(overview);
-  const stale = draft && !sameCompaction(draft.base, saved);
+  const stale = draft && (!sameCompaction(draft.base, saved) ||
+    fields.native_models.some((id) => !overview.native_available.includes(id) ||
+      (!overview.native_ready && !saved.native_models.includes(id))));
   const disabled = busy || locked || pending || !!stale;
   const saveDisabled = disabled || unknownModel || !settings || sameCompaction(settings, saved);
   const hint = pending ? 'Saving summary settings…'
@@ -95,7 +97,9 @@ export function CompactionCard({ models, controls }: {
       <div className="compaction-preview" data-compaction-preview>
         <strong>Current workspace</strong>
         <p>{compactionPreview(overview)}</p>
-        <p>Summary model · {effective.model ? modelDisplayLabel(models, effective.model) : unavailable ? 'Chat model' : 'Automatic'}</p>
+        {overview.native_active
+          ? <p>Native OpenAI compaction · background summaries off for this model</p>
+          : <p>Summary model · {effective.model ? modelDisplayLabel(models, effective.model) : unavailable ? 'Chat model' : 'Automatic'}</p>}
         {overrides.length > 0 && <p>Project settings override {overrides.join(', ')}.</p>}
       </div>
       {unavailable && (
@@ -131,6 +135,33 @@ export function CompactionCard({ models, controls }: {
       <p className="muted" id="compaction-cost">{fields.automatic
         ? 'Background summaries can use extra tokens, even if a chat ends early.'
         : 'Manual summaries remain available. Background summaries pause while automatic summaries are off.'}</p>
+      {(overview.native_available.length > 0 || overview.native_hidden) && (
+        <details className="compaction-native">
+          <summary>Native compaction · {fields.native_models.length} selected</summary>
+          <p id="compaction-native-info" className="muted">
+            Selected models send older messages and tool results to OpenAI Responses for a billed compaction request.
+            TruongCode saves the returned context locally, including retained input and encrypted state.
+            These models skip the summary model and background summaries. Switching models or turning this off restores the saved conversation.
+          </p>
+          {!overview.native_ready && overview.native_available.length > 0 && (
+            <p className="compaction-warning">Connect OpenAI to enable native compaction.</p>
+          )}
+          {overview.native_hidden && <p className="muted">Settings for unavailable models are preserved.</p>}
+          {overview.native_available.map((id) => {
+            const enabled = fields.native_models.includes(id);
+            return (
+              <div className="compaction-line" key={id}>
+                <span>{modelDisplayName(id)}</span>
+                <ToggleSwitch label={'Native compaction for ' + modelDisplayName(id)}
+                  descriptionId="compaction-native-info" checked={enabled}
+                  disabled={disabled || (!enabled && !overview.native_ready)}
+                  onChange={(on) => change({ native_models: on
+                    ? [...fields.native_models, id] : fields.native_models.filter((model) => model !== id) })} />
+              </div>
+            );
+          })}
+        </details>
+      )}
       <div className="compaction-fields">
         <label>Recent tokens to keep
           <input className="text-input" inputMode="numeric" placeholder="Default" value={fields.keep}

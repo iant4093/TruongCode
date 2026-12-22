@@ -297,6 +297,19 @@ describe('ReviewPanel — contained drawer + Expand / Restore (T61)', () => {
     expect(expandButton().getAttribute('aria-label')).toBe('Expand review');
   });
 
+  it('rechecks the selected diff before the toolbar can quote a stale range', async () => {
+    await renderPanel();
+    const first = container.querySelector('.review-diff .diff-text')!;
+    selectDiffLine(first);
+    const quote = action('Quote selection');
+    expect(quote.disabled).toBe(false);
+    // Simulate selection replacement before selectionchange reaches React.
+    window.getSelection()!.removeAllRanges();
+    act(() => quote.click());
+    expect(onQuote).not.toHaveBeenCalled();
+    expect(quote.disabled).toBe(true);
+  });
+
   it('keeps T49 quote selection working after expanding the drawer', async () => {
     await renderPanel();
     const quote = action('Quote selection');

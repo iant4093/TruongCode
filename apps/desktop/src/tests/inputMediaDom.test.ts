@@ -665,6 +665,58 @@ it('picks files and folder names with a bound chat, previews inert text and send
   expect(container.textContent).not.toMatch(/invalid\.test|Cargo\.toml/);
 });
 
+it('routes Find to the focused listing while a turn runs without sending, cancelling or saving the query', async () => {
+  displayed = { ...displayed, busy: true, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID] };
+  savePreferences({ ...DEFAULT_PREFERENCES, keymapOverrides: { findInSession: ['F7'] } });
+  const original = bridge.invoke;
+  let stopped = false;
+  bridge.invoke = async (name, args) => {
+    if (name === 'pick_local_context') return textFile('PrivateFolder/\nSrc/\nsrc.rs', true);
+    if (name === 'stop_session_turn' || name === 'cancel_turn') stopped = true;
+    return original(name, args);
+  };
+  const key = (key: string, opts: KeyboardEventInit = {}) => act(async () => {
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, ...opts, bubbles: true, cancelable: true }));
+  });
+  const find = () => container.querySelector<HTMLInputElement>('.attachment-find input')!;
+  const search = (query: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(find(), query);
+    find().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await mount();
+  await type('Keep this draft');
+  await localPick(true);
+  await click('[aria-label="Review source"]');
+  const preview = container.querySelector('.composer-context-preview pre')!;
+  expect(document.activeElement).toBe(preview);
+  await key('f', { ctrlKey: true });
+  expect(find()).toBeNull();
+  await key('F7');
+  expect(document.activeElement).toBe(find());
+  expect(container.querySelector('.find-bar')).toBeNull();
+  await search('src');
+  expect(preview.querySelector('mark')?.textContent).toBe('Src');
+  await key('Enter');
+  expect(preview.querySelector('mark')?.textContent).toBe('src');
+  await key('g', { ctrlKey: true });
+  expect(preview.querySelector('mark')?.textContent).toBe('Src');
+  await search('PrivateQuery');
+  expect(container.querySelector('.attachment-find [role="status"]')?.textContent).toBe('No matches');
+  await key('Escape');
+  expect(find()).toBeNull();
+  expect(document.activeElement).toBe(preview);
+  input().focus();
+  await key('F7');
+  expect(container.querySelector('.find-bar input')).not.toBeNull();
+  expect(find()).toBeNull();
+  await key('Escape');
+  expect(input().value).toBe('Keep this draft');
+  expect(count()).toBe(1);
+  expect(sent).toEqual([]);
+  expect(stopped).toBe(false);
+  expect(JSON.stringify(localStorage)).not.toMatch(/PrivateQuery|PrivateFolder/);
+});
+
 it('stages an explicit text drop but preserves plain paste, removal undo and mixed model guards', async () => {
   const body = 'Body only in memory';
   await mount();

@@ -5,10 +5,11 @@ import {
 } from '../lib/compactionSettings';
 
 const saved: CompactionSettings = {
-  automatic: true, background: false, model: null, buffer: null, keep_tokens: null,
+  automatic: true, background: false, model: null, buffer: null, keep_tokens: null, native_models: [],
 };
 const overview: CompactionOverview = {
   saved, effective: saved, model_available: true, window: 120000, trigger_tokens: 100000,
+  native_available: [], native_active: false, native_hidden: false, native_ready: false,
 };
 
 describe('summary defaults', () => {
@@ -47,6 +48,13 @@ describe('summary defaults', () => {
   it('never invents missing host settings or treats invalid versions as writable', () => {
     expect(validCompaction(overview)).toBe(true);
     expect(validCompaction(undefined)).toBe(false);
+    expect(validCompaction({ ...overview, saved: { ...saved, native_models: ['unlisted'] } })).toBe(false);
+    expect(validCompaction({ ...overview, native_available: ['bad', 'bad'] })).toBe(false);
+    expect(validCompaction({ ...overview, native_ready: undefined } as unknown as CompactionOverview)).toBe(false);
+    expect(validCompaction({ ...overview, effective: { ...saved, native_models: ['unsaved'] } })).toBe(false);
+    const native = { ...saved, native_models: ['gpt-6.3-astra'] };
+    expect(sameCompaction(native, saved)).toBe(false);
+    expect(parseCompaction(compactionFields(native)).settings).toEqual(native);
     for (const change of [
       { model_available: undefined }, { window: -1 }, { trigger_tokens: Infinity },
       { effective: undefined }, { saved: { ...saved, model: 'bad\nmodel' } },
