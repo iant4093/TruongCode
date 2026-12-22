@@ -167,40 +167,40 @@ pub(super) fn set_archived(
 }
 
 fn lineage_command(id: Uuid, json: bool) -> Result<i32, CliError> {
-    use std::io::{self, Write};
+    use std::io::Write;
 
     let workspace = runtime::current_workspace_root()?;
     let path = runtime::database_path(&runtime::config_paths(&workspace)?);
     let links = read_session_lineage(&path, id, &normalize_path(&workspace))?
         .ok_or_else(|| unavailable(id))?;
-    let mut output = io::stdout().lock();
     if json {
-        writeln!(output, "{}", serde_json::to_string(&links)?)?;
-        return Ok(EXIT_SUCCESS);
+        return super::print_json_listing(&links);
     }
-    writeln!(output, "Session {id}")?;
-    if let Some(origin) = links.origin {
-        writeln!(
-            output,
-            "Forked from {} · {}",
-            origin.session_id,
-            boundary_label(origin.boundary, origin.copied_messages)
-        )?;
-    } else {
-        writeln!(output, "No recorded fork source in this workspace.")?;
-    }
-    if links.forks.is_empty() {
-        writeln!(output, "No direct forks in this workspace.")?;
-    }
-    for fork in links.forks {
-        writeln!(
-            output,
-            "Fork {} · {}",
-            fork.session_id,
-            boundary_label(fork.boundary, fork.copied_messages)
-        )?;
-    }
-    Ok(EXIT_SUCCESS)
+    super::print_listing(|output| {
+        writeln!(output, "Session {id}")?;
+        if let Some(origin) = links.origin {
+            writeln!(
+                output,
+                "Forked from {} · {}",
+                origin.session_id,
+                boundary_label(origin.boundary, origin.copied_messages)
+            )?;
+        } else {
+            writeln!(output, "No recorded fork source in this workspace.")?;
+        }
+        if links.forks.is_empty() {
+            writeln!(output, "No direct forks in this workspace.")?;
+        }
+        for fork in links.forks {
+            writeln!(
+                output,
+                "Fork {} · {}",
+                fork.session_id,
+                boundary_label(fork.boundary, fork.copied_messages)
+            )?;
+        }
+        Ok(())
+    })
 }
 
 fn boundary_label(boundary: ForkBoundary, count: u64) -> String {

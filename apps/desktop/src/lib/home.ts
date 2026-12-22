@@ -49,16 +49,12 @@ export function startOfLocalDay(nowMs: number): number {
 }
 
 /** Newest first: `updated_at` desc, then `created_at` desc, then id. */
+export function compareHomeSessions(left: SessionDto, right: SessionDto) {
+  return right.updated_at - left.updated_at || right.created_at - left.created_at || left.id.localeCompare(right.id);
+}
+
 export function sortHomeSessions(sessions: readonly HomeSession[]): HomeSession[] {
-  return [...sessions].sort((left, right) => {
-    if (right.updated_at !== left.updated_at) {
-      return right.updated_at - left.updated_at;
-    }
-    if (right.created_at !== left.created_at) {
-      return right.created_at - left.created_at;
-    }
-    return left.id.localeCompare(right.id);
-  });
+  return [...sessions].sort(compareHomeSessions);
 }
 
 /**
@@ -107,14 +103,11 @@ export function searchHomeSessions(
   pinned: readonly string[] = [],
 ): HomeSession[] {
   const needle = query.trim().toLowerCase();
-  const sorted = sortHomeSessions(sessions);
-  if (needle.length === 0) {
-    return orderPinnedFirst(sorted, pinned);
-  }
-  return orderPinnedFirst(
-    sorted.filter((session) => homeSessionTitle(session).toLowerCase().includes(needle)),
-    pinned,
-  );
+  const matches = needle
+    ? sessions.filter((session) => homeSessionTitle(session).toLowerCase().includes(needle))
+    : [...sessions];
+  matches.sort(compareHomeSessions);
+  return pinned.length ? orderPinnedFirst(matches, pinned) : matches;
 }
 
 /** `project · 5m ago` row meta for Home/Search session rows. */

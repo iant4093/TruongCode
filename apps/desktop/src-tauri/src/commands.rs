@@ -1457,15 +1457,58 @@ pub async fn review_changes(
     base: Option<String>,
     session_id: Option<String>,
     ignore_whitespace: Option<bool>,
-) -> Result<SessionReview, String> {
+    files_target: Option<crate::app::FilesReviewTarget>,
+    expected_workspace: Option<String>,
+) -> Result<crate::app::review_export::Reply, String> {
+    if let Some(target) = files_target {
+        if source != "uncommitted"
+            || base.is_some()
+            || ignore_whitespace == Some(true)
+            || expected_workspace.is_some()
+        {
+            return Err("Choose a changed file from Files again.".into());
+        }
+        return state
+            .inner()
+            .review_listed_change(target, session_id.as_deref())
+            .await
+            .map(Into::into);
+    }
     state
         .inner()
-        .review_changes(
+        .read_review(
             &source,
             base.as_deref(),
             session_id.as_deref(),
             ignore_whitespace.unwrap_or(false),
+            expected_workspace.as_deref(),
         )
+        .await
+}
+
+/// Revalidate the displayed review and bind the exact scope before the dialog.
+#[tauri::command]
+pub(crate) async fn prepare_review_export(
+    state: State<'_, Arc<AppRuntime>>,
+    review_ticket: uuid::Uuid,
+    scope: crate::app::review_export::Scope,
+) -> Result<uuid::Uuid, String> {
+    state
+        .inner()
+        .prepare_review_export(review_ticket, scope)
+        .await
+}
+
+/// Consume the approved save once. No destination means the dialog was cancelled.
+#[tauri::command]
+pub(crate) async fn export_reviewed_patch(
+    state: State<'_, Arc<AppRuntime>>,
+    save_ticket: uuid::Uuid,
+    path: Option<String>,
+) -> Result<Option<ReviewPatchExport>, String> {
+    state
+        .inner()
+        .export_reviewed_patch(save_ticket, path.as_deref())
         .await
 }
 

@@ -417,7 +417,7 @@ function ComposerImpl({
    * (T44; from the cross-workspace Home overview, filtered by App). The active
    * thread and archived/hidden/pending-delete threads are never passed.
    */
-  sessions: readonly HomeSession[];
+  sessions: readonly HomeSession[] | (() => readonly HomeSession[]);
   /**
    * T65: loaded custom primary agents. Empty hides the composer agent picker
    * entirely (matching OpenCode with no custom agents); Build is implicit.
@@ -839,13 +839,12 @@ function ComposerImpl({
   );
   // T44: only top-level sessions with a valid UUID can be one `@session:` token.
   // Archived/hidden/pending-delete/active filtering is done by App.
-  const mentionSessions = useMemo(
-    () =>
-      sessions.filter(
-        (session) => session.parent_id === null && isMentionableSessionId(session.id),
-      ),
-    [sessions],
-  );
+  const mentioning = trigger?.kind === 'mention';
+  const mentionSessions = useMemo(() => {
+    if (!mentioning) return [];
+    if (typeof sessions === 'function') return sessions();
+    return sessions.filter((session) => session.parent_id === null && isMentionableSessionId(session.id));
+  }, [mentioning, sessions]);
 
   const items = useMemo<PopupItem[]>(() => {
     if (trigger === null) return [];
@@ -2089,16 +2088,17 @@ function ComposerImpl({
     );
   }
 
-  function renderRow(item: PopupItem, index: number) {
+  function renderRow(item: PopupItem, index: number, position = index + 1, size = items.length) {
     const selected = index === active;
-    const optionId = `${listId}-option-${index}`;
+    const option = {
+      id: `${listId}-option-${index}`, role: 'option', 'aria-selected': selected,
+      'aria-posinset': position, 'aria-setsize': size,
+    } as const;
     if (item.kind === 'command') {
       return (
         <div
           key={`command:${item.command.name}:${index}`}
-          id={optionId}
-          role="option"
-          aria-selected={selected}
+          {...option}
           className={`composer-popup-row${selected ? ' is-active' : ''}`}
           onMouseMove={() => setActiveIndex(index)}
           onClick={() => selectItem(index)}
@@ -2119,9 +2119,7 @@ function ComposerImpl({
       return (
         <div
           key={`attachment:${attachment.id}`}
-          id={optionId}
-          role="option"
-          aria-selected={selected}
+          {...option}
           data-mention-kind="attachment"
           className={`composer-popup-row composer-popup-attachment${selected ? ' is-active' : ''}`}
           onMouseMove={() => setActiveIndex(index)}
@@ -2140,9 +2138,7 @@ function ComposerImpl({
       return (
         <div
           key={`skill:${item.skill.id}:${index}`}
-          id={optionId}
-          role="option"
-          aria-selected={selected}
+          {...option}
           data-mention-kind="skill"
           data-skill-id={item.skill.id}
           data-skill-scope={item.skill.scope}
@@ -2165,9 +2161,7 @@ function ComposerImpl({
       return (
         <div
           key={`agent:${item.agent.name}:${index}`}
-          id={optionId}
-          role="option"
-          aria-selected={selected}
+          {...option}
           data-mention-kind="agent"
           data-agent-id={item.agent.name}
           className={`composer-popup-row composer-popup-agent${selected ? ' is-active' : ''}`}
@@ -2192,9 +2186,7 @@ function ComposerImpl({
       return (
         <div
           key={`session:${item.session.id}:${index}`}
-          id={optionId}
-          role="option"
-          aria-selected={selected}
+          {...option}
           data-mention-kind="session"
           data-session-id={item.session.id}
           className={`composer-popup-row composer-popup-session${selected ? ' is-active' : ''}`}
@@ -2212,9 +2204,7 @@ function ComposerImpl({
     return (
       <div
         key={`file:${item.path}:${index}`}
-        id={optionId}
-        role="option"
-        aria-selected={selected}
+        {...option}
         data-mention-kind={item.kind}
         className={`composer-popup-row composer-popup-file${selected ? ' is-active' : ''}`}
         onMouseMove={() => setActiveIndex(index)}
@@ -2276,7 +2266,7 @@ function ComposerImpl({
           onMouseDown={(event) => event.preventDefault()}
         >
           {mentionEmpty ? (
-            <div className="composer-popup-empty" role="presentation">
+            <div id={listId + "-empty"} className="composer-popup-empty" role="presentation">
               {mentionEmptyLabel(mentionSkills, mentionSessions, mentionAgents, choices.length > 0)}
             </div>
           ) : showMentionSections ? (
@@ -2291,7 +2281,7 @@ function ComposerImpl({
                   <span className="composer-popup-section-label">{group.label}</span>
                   <span className="composer-popup-section-count">{group.items.length}</span>
                 </div>
-                {group.items.map((item, offset) => renderRow(item, group.start + offset))}
+                {group.items.map((item, offset) => renderRow(item, group.start + offset, offset + 1, group.items.length))}
               </div>
             ))
           ) : (
@@ -2570,7 +2560,10 @@ function ComposerImpl({
           ref={bindEditor}
           className="composer-input"
           data-native-size={nativeSize || undefined}
-          aria-describedby={media?.blocked || media?.warning ? mediaId : undefined}
+          aria-describedby={[
+            media?.blocked || media?.warning ? mediaId : null,
+            mentionEmpty ? listId + '-empty' : null,
+          ].filter(Boolean).join(' ') || undefined}
           rows={1}
           // Preview only in the placeholder. The DOM value, draft, send
           // state and history cursor stay untouched until a choice is made.

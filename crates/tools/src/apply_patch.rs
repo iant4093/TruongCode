@@ -12,7 +12,8 @@
 //!
 //! File modification uses matching `---`/`+++` names, creation uses
 //! `--- /dev/null`, deletion uses `+++ /dev/null`, and optional `a/` / `b/`
-//! prefixes are stripped. Renames require an explicit context patch move. Malformed patch syntax is rejected with
+//! prefixes are stripped. Moves require an explicit context move or a matched
+//! pair of Git rename headers. Malformed patch syntax is rejected with
 //! [`ToolError::InvalidArguments`]; patches whose hunks do not apply to the
 //! current file contents (or that try to create an existing file, delete a
 //! missing file, or delete only part of a file) are rejected with
@@ -28,6 +29,7 @@
 //! fetched and published for every touched path.
 
 mod context;
+mod git;
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -111,11 +113,18 @@ impl FilePatch {
             FileAction::Modify if self.move_to.is_some() => "Move from ",
             FileAction::Modify => "Update ",
         };
-        if !body.row(prefix, &self.path) {
+        let show = |path: &str| {
+            if path.trim() == path {
+                path.to_owned()
+            } else {
+                format!("{path:?}")
+            }
+        };
+        if !body.row(prefix, &show(&self.path)) {
             return;
         }
         if let Some(to) = &self.move_to {
-            if !body.row("Move to ", to) {
+            if !body.row("Move to ", &show(to)) {
                 return;
             }
         }
@@ -204,7 +213,7 @@ impl Tool for ApplyPatchTool {
             self.name(),
             "Apply a standard unified diff touching one or more files atomically. Use `---`/`+++` \
              file headers and `@@ -l,s +l,s @@` hunks; create a file with `--- /dev/null` and \
-             delete one with `+++ /dev/null`. Optional `a/` and `b/` prefixes are stripped. Every \
+             delete one with `+++ /dev/null`. Optional `a/` and `b/` prefixes are stripped. Git renames need matching diff --git, rename from and rename to lines. Every \
              hunk is validated in memory first and either the whole patch is applied or nothing \
              changes. Alternatively use *** Begin Patch / *** End Patch with *** Add File: path, *** Delete File: path or *** Update File: path, optional *** Move to: new_path immediately after Update, @@ context anchors and lines prefixed by space, - or +. Use *** End of File to anchor a final change. Include enough context for a unique match. Returns a unified diff of the applied changes.",
             json!({
@@ -340,7 +349,9 @@ impl Tool for ApplyPatchTool {
                     None => None,
                 },
             };
-            if matches!(file.body, Body::Context(_)) && !states.contains_key(&io_path) {
+            if (matches!(file.body, Body::Context(_)) || file.move_to.is_some())
+                && !states.contains_key(&io_path)
+            {
                 if let Some(record) = ctx.file_tracker.get(&resolved) {
                     if current
                         .as_ref()
@@ -351,13 +362,13 @@ impl Tool for ApplyPatchTool {
                         )));
                     }
                 }
-                if (file.move_to.is_some() || file.action == FileAction::Delete)
-                    && resolved.is_symlink()
-                {
-                    return Err(ToolError::InvalidInput(format!(
-                        "cannot move or delete a symlink: {display}"
-                    )));
-                }
+            }
+            if (file.move_to.is_some() || file.action == FileAction::Delete)
+                && resolved.is_symlink()
+            {
+                return Err(ToolError::InvalidInput(format!(
+                    "cannot move or delete a symlink: {display}"
+                )));
             }
             let next = match file.action {
                 FileAction::Create => {
@@ -593,35 +604,6 @@ fn strip_cr(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
-/// Extract a path from the text after a `--- ` / `+++ ` marker: drop an
-/// optional tab-separated timestamp and the side's optional `a/` / `b/` prefix.
-fn header_path(raw: &str, side_prefix: &str) -> String {
-    let raw = strip_cr(raw);
-    let raw = raw.split('\t').next().unwrap_or(raw);
-    let raw = raw.trim();
-    let raw = raw.strip_prefix(side_prefix).unwrap_or(raw);
-    raw.to_owned()
-}
-
-fn is_git_preamble(line: &str) -> bool {
-    const PREFIXES: [&str; 13] = [
-        "diff --git ",
-        "index ",
-        "new file mode ",
-        "deleted file mode ",
-        "old mode ",
-        "new mode ",
-        "similarity index ",
-        "dissimilarity index ",
-        "rename from ",
-        "rename to ",
-        "copy from ",
-        "copy to ",
-        "Binary files ",
-    ];
-    PREFIXES.iter().any(|prefix| line.starts_with(prefix))
-}
-
 fn classify_headers(old_name: &str, new_name: &str) -> Result<(FileAction, String), ToolError> {
     let old_null = old_name == "/dev/null";
     let new_null = new_name == "/dev/null";
@@ -647,7 +629,7 @@ fn classify_headers(old_name: &str, new_name: &str) -> Result<(FileAction, Strin
             }
             if old_name != new_name {
                 return Err(ToolError::InvalidInput(format!(
-                    "unsupported patch: renamed files ({old_name} -> {new_name}) are not supported"
+                    "use explicit Git rename headers or Move to for {old_name} -> {new_name}"
                 )));
             }
             Ok((FileAction::Modify, new_name.to_owned()))
@@ -663,18 +645,23 @@ fn parse_patch(patch: &str) -> Result<Vec<FilePatch>, ToolError> {
     let mut files: Vec<FilePatch> = Vec::new();
     let mut index = 0usize;
     while index < lines.len() {
-        let header = strip_cr(lines[index]);
-        if header.trim().is_empty() || is_git_preamble(header) {
+        if lines[index].trim().is_empty() {
             index += 1;
             continue;
         }
+        let metadata = git::Headers::parse(&lines, &mut index)?;
+        let header = lines.get(index).copied().map(strip_cr).unwrap_or_default();
         let Some(rest) = header.strip_prefix("--- ") else {
+            if let Some(patch) = metadata.pure_move()? {
+                files.push(patch);
+                continue;
+            }
             return Err(malformed(format!(
                 "unexpected line outside a hunk at line {}: {header:?}",
                 index + 1
             )));
         };
-        let old_name = header_path(rest, "a/");
+        let old_name = git::file_name(rest, "a/")?;
         if index + 1 >= lines.len() {
             return Err(malformed(format!(
                 "`--- {old_name}` is missing its `+++` header"
@@ -686,8 +673,8 @@ fn parse_patch(patch: &str) -> Result<Vec<FilePatch>, ToolError> {
                 "expected `+++` header after `--- {old_name}`, found {next:?}"
             )));
         };
-        let new_name = header_path(new_rest, "b/");
-        let (action, path) = classify_headers(&old_name, &new_name)?;
+        let new_name = git::file_name(new_rest, "b/")?;
+        let (action, path, move_to) = metadata.resolve(old_name, new_name)?;
         index += 2;
 
         let mut hunks = Vec::new();
@@ -703,7 +690,7 @@ fn parse_patch(patch: &str) -> Result<Vec<FilePatch>, ToolError> {
             action,
             path,
             body: Body::Unified(hunks),
-            move_to: None,
+            move_to,
         });
     }
     if files.is_empty() {

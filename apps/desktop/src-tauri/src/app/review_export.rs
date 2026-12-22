@@ -1,0 +1,480 @@
+//! Source-aware reviews and one-shot patch saves. Only the main workbench
+//! can obtain an export ticket. A ticket stores identities and a digest,
+//! never patch bytes, and never retains a retired runtime.
+
+use std::{
+    path::Path,
+    sync::{atomic::Ordering, Arc, Weak},
+};
+
+use super::{AgentRunner, AppRuntime, Inner, Runtime, SessionRecord, SessionReview, Uuid};
+use crate::{
+    dto::ReviewPatchExport,
+    file_identity::stamp,
+    review_patch::{
+        assemble_review_patch, resolve_patch_path, write_review_patch_guarded, ReviewPatch,
+    },
+    worktrees::WorkspaceDirectory,
+};
+use opencode_storage::review::ReviewSource;
+
+const CHANGED: &str = "The review changed. Refresh Review and try again.";
+
+#[derive(serde::Serialize)]
+pub struct Reply {
+    #[serde(flatten)]
+    pub(super) review: SessionReview,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_ticket: Option<Uuid>,
+}
+
+impl From<SessionReview> for Reply {
+    fn from(review: SessionReview) -> Self {
+        Self {
+            review,
+            review_ticket: None,
+        }
+    }
+}
+
+// All is an explicit choice. Missing, malformed and unknown file selectors
+// must never silently turn a single-file export into a review-wide export.
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Scope {
+    All {},
+    File { path: String },
+}
+
+impl Scope {
+    fn path(&self) -> Option<&str> {
+        match self {
+            Self::All {} => None,
+            Self::File { path } => Some(path),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Slot {
+    request: Uuid,
+    loaded: Option<Arc<Approved>>,
+    reservation: Uuid,
+    // Set only after preflight. Taken exactly once on cancellation or save.
+    scope: Option<Scope>,
+}
+
+struct Approved {
+    plan: Plan,
+    digest: blake3::Hash,
+}
+
+fn digest(review: &SessionReview) -> Result<blake3::Hash, String> {
+    let mut hasher = blake3::Hasher::new();
+    serde_json::to_writer(&mut hasher, review).map_err(|_| CHANGED)?;
+    Ok(hasher.finalize())
+}
+
+type Chat = (Uuid, i64);
+
+fn identity(session: &SessionRecord) -> Chat {
+    (session.id, session.created_at)
+}
+
+#[derive(Clone)]
+struct Plan {
+    runtime: Weak<Runtime>,
+    runner: Option<Weak<AgentRunner>>,
+    document: u64,
+    displayed: Option<Chat>,
+    target: Option<Chat>,
+    workspace: String,
+    directory: String,
+    marker: Option<String>,
+    source: ReviewSource,
+    base: Option<String>,
+    ignore_whitespace: bool,
+    request: Option<Uuid>,
+}
+
+fn git_marker(root: &Path, source: ReviewSource) -> Result<Option<String>, String> {
+    // Session snapshots also work without a Git repository.
+    if source == ReviewSource::Session {
+        return Ok(None);
+    }
+    let path = root.join(".git");
+    match path.symlink_metadata() {
+        Ok(_) => stamp(&path, false, true)
+            .map(Some)
+            .ok_or_else(|| CHANGED.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(CHANGED.into()),
+    }
+}
+
+impl Plan {
+    async fn capture(
+        app: &AppRuntime,
+        source: &str,
+        base: Option<&str>,
+        session_id: Option<&str>,
+        ignore_whitespace: bool,
+        expected_workspace: Option<&str>,
+    ) -> Result<Self, String> {
+        let source = match source.trim() {
+            "session" => ReviewSource::Session,
+            "uncommitted" => ReviewSource::Uncommitted,
+            "branch" => ReviewSource::Branch,
+            other => {
+                return Err(format!(
+                    "invalid review source `{other}` (expected session, uncommitted or branch)"
+                ))
+            }
+        };
+        if source == ReviewSource::Session && ignore_whitespace {
+            return Err("Ignore whitespace applies to Uncommitted and Branch reviews.".into());
+        }
+        let requested = session_id
+            .map(|raw| {
+                Uuid::parse_str(raw.trim())
+                    .map_err(|err| format!("invalid session id `{raw}`: {err}"))
+            })
+            .transpose()?;
+        let document = app.review_window.load(Ordering::Acquire);
+        let (runtime, runner, displayed, request) = {
+            let mut state = app.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".into());
+            }
+            if state.transitioning || state.display_switching {
+                return Err(CHANGED.into());
+            }
+            let runtime = state
+                .runtime
+                .clone()
+                .ok_or_else(|| state.unavailable_error())?;
+            let displayed = state.session.as_ref().map(identity);
+            let request = if let Some(expected) = expected_workspace {
+                if expected.is_empty()
+                    || runtime.workspace_key != expected
+                    || requested != displayed.map(|chat| chat.0)
+                    || app.review_window.load(Ordering::Acquire) != document
+                {
+                    return Err(CHANGED.into());
+                }
+                // Invalidate an old save before the next read begins. An
+                // earlier response must never replace a newer ticket.
+                let id = Uuid::new_v4();
+                state.review_export = Slot {
+                    request: id,
+                    ..Default::default()
+                };
+                Some(id)
+            } else {
+                None
+            };
+            (
+                runtime,
+                state.runner.as_ref().map(Arc::downgrade),
+                displayed,
+                request,
+            )
+        };
+        let id = requested.or_else(|| displayed.map(|chat| chat.0));
+        if source == ReviewSource::Session && id.is_none() {
+            return Err("no active session to review".into());
+        }
+        let mut workspace = runtime.workspace_key.clone();
+        let mut target = displayed;
+        if let Some(id) = id.filter(|id| Some(*id) != displayed.map(|chat| chat.0)) {
+            // Only the explicit legacy Git route may intentionally address
+            // another project's chat. Never follow a moved displayed chat.
+            let row = runtime
+                .repository
+                .get_session(id)
+                .map_err(|err| format!("failed to load session `{id}`: {err}"))?
+                .ok_or_else(|| format!("session `{id}` was not found"))?;
+            if source == ReviewSource::Session && row.workspace_path != workspace {
+                return Err(format!("session `{id}` belongs to a different workspace"));
+            }
+            target = Some(identity(&row));
+            workspace = row.workspace_path;
+        }
+        let root = Path::new(&workspace);
+        Ok(Self {
+            runtime: Arc::downgrade(&runtime),
+            runner,
+            document,
+            displayed,
+            target,
+            directory: stamp(root, true, true).ok_or(CHANGED)?,
+            marker: git_marker(root, source)?,
+            workspace,
+            source,
+            base: base
+                .filter(|_| source == ReviewSource::Branch)
+                .map(str::to_owned),
+            ignore_whitespace,
+            request,
+        })
+    }
+
+    fn valid_display(&self, app: &AppRuntime, state: &Inner) -> Result<(), String> {
+        if state.retired
+            || state.transitioning
+            || state.display_switching
+            || state.runtime.as_ref().map(Arc::as_ptr) != Some(self.runtime.as_ptr())
+            || state.runner.as_ref().map(Arc::as_ptr) != self.runner.as_ref().map(Weak::as_ptr)
+            || state.session.as_ref().map(identity) != self.displayed
+            || self.document != app.review_window.load(Ordering::Acquire)
+            || self
+                .request
+                .is_some_and(|id| id != state.review_export.request)
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    fn valid_source(&self, runtime: &Runtime) -> Result<(), String> {
+        let root = Path::new(&self.workspace);
+        if stamp(root, true, true).as_ref() != Some(&self.directory)
+            || git_marker(root, self.source)? != self.marker
+        {
+            return Err(CHANGED.into());
+        }
+        if let Some(target) = self.target {
+            let current = runtime
+                .repository
+                .get_session(target.0)
+                .ok()
+                .flatten()
+                .is_some_and(|row| {
+                    identity(&row) == target && row.workspace_path == self.workspace
+                });
+            if !current {
+                return Err(CHANGED.into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn read(&self, app: &AppRuntime) -> Result<SessionReview, String> {
+        let runtime = self.runtime.upgrade().ok_or(CHANGED)?;
+        self.valid_display(app, &*app.inner.lock().await)?;
+        let pin = WorkspaceDirectory::open(Path::new(&self.workspace)).map_err(|_| CHANGED)?;
+        self.valid_source(&runtime)?;
+        self.valid_display(app, &*app.inner.lock().await)?;
+        let id = self.target.map_or_else(Uuid::nil, |chat| chat.0);
+        let review = if self.source == ReviewSource::Session {
+            runtime
+                .snapshot_manager
+                .review_session(id)
+                .await
+                .map_err(|error| format!("failed to review session changes: {error}"))
+        } else {
+            let workspace = self.workspace.clone();
+            let source = self.source;
+            let base = self.base.clone();
+            let ignore_whitespace = self.ignore_whitespace;
+            tokio::task::spawn_blocking(move || {
+                opencode_storage::git_review::review_git_changes_with_options(
+                    Path::new(&workspace),
+                    id,
+                    source,
+                    base.as_deref(),
+                    opencode_storage::git_review::GitReviewOptions { ignore_whitespace },
+                )
+            })
+            .await
+            .map_err(|error| format!("failed to review changes: {error}"))?
+            .map_err(|error| match error {
+                opencode_core::snapshot::SnapshotError::Other(message) => message,
+                other => format!("failed to review changes: {other}"),
+            })
+        };
+        #[cfg(test)]
+        app.run_review_read_hook().await;
+        if !pin.is_current() {
+            return Err(CHANGED.into());
+        }
+        self.valid_source(&runtime)?;
+        self.valid_display(app, &*app.inner.lock().await)?;
+        review
+    }
+
+    async fn save(
+        &self,
+        app: &AppRuntime,
+        path: &str,
+        patch: ReviewPatch,
+        reservation: Option<Uuid>,
+    ) -> Result<ReviewPatchExport, String> {
+        // Disk flushes can take time on a user-selected volume. Do not block
+        // a Tokio worker or reject a valid save on ordinary lock contention.
+        let app = app.handle.upgrade().ok_or(CHANGED)?;
+        let plan = self.clone();
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let runtime = plan.runtime.upgrade().ok_or(CHANGED)?;
+            let saved = write_review_patch_guarded(&path, &patch.text, || {
+                let state = app.inner.blocking_lock();
+                plan.valid_display(&app, &state)?;
+                if reservation.is_some_and(|id| id != state.review_export.reservation) {
+                    return Err(CHANGED.into());
+                }
+                plan.valid_source(&runtime)?;
+                Ok(state)
+            })?;
+            Ok(ReviewPatchExport {
+                path: saved.to_string_lossy().into_owned(),
+                bytes: patch.text.len(),
+                files: patch.files,
+                binary: patch.binary,
+                truncated: patch.truncated,
+                skipped: patch.skipped,
+            })
+        })
+        .await
+        .map_err(|_| CHANGED)?
+    }
+}
+
+impl Approved {
+    async fn fresh_patch(&self, app: &AppRuntime, scope: &Scope) -> Result<ReviewPatch, String> {
+        let review = self.plan.read(app).await.map_err(|_| CHANGED)?;
+        if digest(&review)? != self.digest {
+            return Err(CHANGED.into());
+        }
+        assemble_review_patch(&review.files, scope.path())
+    }
+}
+
+impl AppRuntime {
+    #[cfg(test)]
+    async fn run_review_read_hook(&self) {
+        let hook = self.inner.lock().await.review_read_hook.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn after_review_read(&self, hook: impl FnOnce() + Send + Sync + 'static) {
+        self.inner.lock().await.review_read_hook = Some(Box::new(hook));
+    }
+
+    pub(crate) async fn read_review(
+        &self,
+        source: &str,
+        base: Option<&str>,
+        session_id: Option<&str>,
+        ignore_whitespace: bool,
+        expected_workspace: Option<&str>,
+    ) -> Result<Reply, String> {
+        let plan = Plan::capture(
+            self,
+            source,
+            base,
+            session_id,
+            ignore_whitespace,
+            expected_workspace,
+        )
+        .await?;
+        let review = plan.read(self).await?;
+        let review_ticket = plan.request;
+        if review_ticket.is_some() {
+            let digest = digest(&review)?;
+            let mut state = self.inner.lock().await;
+            plan.valid_display(self, &state)?;
+            state.review_export.loaded = Some(Arc::new(Approved { plan, digest }));
+        }
+        Ok(Reply {
+            review,
+            review_ticket,
+        })
+    }
+
+    pub(crate) async fn prepare_review_export(
+        &self,
+        ticket: Uuid,
+        scope: Scope,
+    ) -> Result<Uuid, String> {
+        let reservation = Uuid::new_v4();
+        let approved = {
+            let mut state = self.inner.lock().await;
+            let slot = &mut state.review_export;
+            if slot.request != ticket {
+                return Err(CHANGED.into());
+            }
+            let approved = slot.loaded.clone().ok_or(CHANGED)?;
+            slot.reservation = reservation;
+            slot.scope = None;
+            approved
+        };
+        // Reject stale reviews and invalid selections before opening a dialog.
+        approved.fresh_patch(self, &scope).await?;
+        let mut state = self.inner.lock().await;
+        approved.plan.valid_display(self, &state)?;
+        if state.review_export.reservation != reservation {
+            return Err(CHANGED.into());
+        }
+        state.review_export.scope = Some(scope);
+        Ok(reservation)
+    }
+
+    pub(crate) async fn export_reviewed_patch(
+        &self,
+        ticket: Uuid,
+        path: Option<&str>,
+    ) -> Result<Option<ReviewPatchExport>, String> {
+        let (approved, scope) = {
+            let mut state = self.inner.lock().await;
+            let slot = &mut state.review_export;
+            if slot.reservation != ticket {
+                return Err(CHANGED.into());
+            }
+            (
+                slot.loaded.clone().ok_or(CHANGED)?,
+                slot.scope.take().ok_or(CHANGED)?,
+            )
+        };
+        let Some(path) = path else { return Ok(None) };
+        resolve_patch_path(path)?;
+        // Only a destination comes back from the picker. Neither a new file
+        // selector nor a different source can replace the reviewed selection.
+        let patch = approved.fresh_patch(self, &scope).await?;
+        approved
+            .plan
+            .save(self, path, patch, Some(ticket))
+            .await
+            .map(Some)
+    }
+
+    /// Direct explicit export for existing integrations. These callers may
+    /// name an independent session, so guard that exact row before and after
+    /// the live read and on both sides of the atomic write.
+    pub async fn export_review_patch(
+        &self,
+        path: &str,
+        source: Option<&str>,
+        base: Option<&str>,
+        session_id: Option<&str>,
+        file: Option<&str>,
+        ignore_whitespace: bool,
+    ) -> Result<ReviewPatchExport, String> {
+        resolve_patch_path(path)?;
+        let plan = Plan::capture(
+            self,
+            source.unwrap_or("session"),
+            base,
+            session_id,
+            ignore_whitespace,
+            None,
+        )
+        .await?;
+        let review = plan.read(self).await?;
+        let patch = assemble_review_patch(&review.files, file)?;
+        plan.save(self, path, patch, None).await
+    }
+}

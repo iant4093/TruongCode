@@ -284,14 +284,31 @@ impl AppState {
             .take(QUERY_LIMIT)
             .collect();
         let hits = super::find::search(self, prompts_only, &query, self.transcript_width);
-        let (matches, counts) = hits.into_iter().map(|hit| (hit.index, hit.count)).unzip();
+        let previous = match &self.overlay {
+            Overlay::Navigation {
+                owner,
+                prompts_only: true,
+                matches,
+                selected,
+                ..
+            } if prompts_only && *owner == (self.session_id, self.transcript_epoch) => {
+                matches.get(*selected).copied()
+            }
+            _ => None,
+        };
+        let super::find::Selection {
+            matches,
+            selected,
+            counts,
+            ..
+        } = super::find::Selection::new(&hits, previous);
         // Editing the filter must not renew a stale clipboard review.
         let timeline = match &mut self.overlay {
             Overlay::Navigation {
                 owner, timeline, ..
             } if prompts_only && *owner == (self.session_id, self.transcript_epoch) => {
                 if let Some(menu) = timeline {
-                    menu.painted = None;
+                    menu.invalidate_rows();
                 }
                 timeline.take()
             }
@@ -305,7 +322,7 @@ impl AppState {
             matches,
             counts,
             occurrence: 0,
-            selected: 0,
+            selected,
         };
     }
 

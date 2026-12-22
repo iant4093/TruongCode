@@ -1700,6 +1700,30 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 // `sessions`
 // ---------------------------------------------------------------------------
 
+// Only the final write of a read-only listing can treat an early
+// reader exit (for example, piping a table into head) as success.
+fn write_listing<W: Write>(
+    out: &mut W,
+    render: impl FnOnce(&mut W) -> io::Result<()>,
+) -> Result<i32, CliError> {
+    match render(out).and_then(|()| out.flush()) {
+        Ok(()) => Ok(EXIT_SUCCESS),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(EXIT_SUCCESS),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn print_listing(
+    render: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>,
+) -> Result<i32, CliError> {
+    write_listing(&mut io::stdout().lock(), render)
+}
+
+fn print_json_listing(value: &impl Serialize) -> Result<i32, CliError> {
+    let json = serde_json::to_string(value)?;
+    print_listing(|out| writeln!(out, "{json}"))
+}
+
 async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
     let paths = runtime::config_paths(&workspace_root)?;
@@ -1722,20 +1746,22 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
         let hits = search::search_sessions(&repository, &sessions, query, args.limit)
             .map_err(CliError::Message)?;
         if args.json {
-            println!("{}", serde_json::to_string(&hits)?);
-            return Ok(EXIT_SUCCESS);
+            return print_json_listing(&hits);
         }
         if normalized.chars().count() < search::SEARCH_MIN_QUERY_CHARS {
-            println!("Search needs at least 2 characters.");
-            return Ok(EXIT_SUCCESS);
+            return print_listing(|out| writeln!(out, "Search needs at least 2 characters."));
         }
         if hits.is_empty() {
-            println!("No sessions matched `{}`.", display::label(&normalized));
-            return Ok(EXIT_SUCCESS);
+            return print_listing(|out| {
+                writeln!(
+                    out,
+                    "No sessions matched `{}`.",
+                    display::label(&normalized)
+                )
+            });
         }
-        print!("{}", format_search_hits(&hits, args.full));
-        io::stdout().flush()?;
-        return Ok(EXIT_SUCCESS);
+        let table = format_search_hits(&hits, args.full);
+        return print_listing(|out| out.write_all(table.as_bytes()));
     }
 
     let had_sessions = !sessions.is_empty();
@@ -1747,25 +1773,28 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
         None => sessions,
     };
     if args.json {
-        println!("{}", serde_json::to_string(&sessions)?);
-        return Ok(EXIT_SUCCESS);
+        return print_json_listing(&sessions);
     }
     if sessions.is_empty() {
-        if had_sessions {
-            println!(
-                "No sessions shown (--limit {}).",
-                args.limit.unwrap_or_default()
-            );
-        } else if args.archived {
-            println!("No archived sessions in this workspace.");
-        } else {
-            println!("No sessions yet. Run `opencode-rs run \"<prompt>\"` to create one.");
-        }
-        return Ok(EXIT_SUCCESS);
+        return print_listing(|out| {
+            if had_sessions {
+                writeln!(
+                    out,
+                    "No sessions shown (--limit {}).",
+                    args.limit.unwrap_or_default()
+                )
+            } else if args.archived {
+                writeln!(out, "No archived sessions in this workspace.")
+            } else {
+                writeln!(
+                    out,
+                    "No sessions yet. Run `opencode-rs run \"<prompt>\"` to create one."
+                )
+            }
+        });
     }
-    print!("{}", format_sessions_table(&sessions, args.full));
-    io::stdout().flush()?;
-    Ok(EXIT_SUCCESS)
+    let table = format_sessions_table(&sessions, args.full);
+    print_listing(|out| out.write_all(table.as_bytes()))
 }
 
 fn display_session_id(id: Uuid, full: bool) -> String {
@@ -1842,7 +1871,7 @@ fn short_id(id: Uuid) -> String {
 }
 
 /// Format Unix epoch milliseconds as `YYYY-MM-DD HH:MM:SSZ` (UTC).
-fn format_utc_millis(millis: i64) -> String {
+pub(crate) fn format_utc_millis(millis: i64) -> String {
     let seconds = millis.div_euclid(1_000);
     let days = seconds.div_euclid(86_400);
     let seconds_of_day = seconds.rem_euclid(86_400);
@@ -1958,11 +1987,12 @@ async fn models_command(args: ModelsArgs) -> Result<i32, CliError> {
             .map(|m| format!("{}/{}", m.provider, m.id))
             .collect();
         names.sort_unstable();
-        let mut out = io::stdout().lock();
-        for name in names {
-            writeln!(out, "{}", display::label(&name))?;
-        }
-        return Ok(EXIT_SUCCESS);
+        return print_listing(|out| {
+            for name in names {
+                writeln!(out, "{}", display::label(&name))?;
+            }
+            Ok(())
+        });
     }
     let config = load_config(&paths)?;
     let default_model = config
@@ -1981,12 +2011,10 @@ async fn models_command(args: ModelsArgs) -> Result<i32, CliError> {
                 .collect(),
             providers: &catalog.providers,
         };
-        println!("{}", serde_json::to_string(&payload)?);
-        return Ok(EXIT_SUCCESS);
+        return print_json_listing(&payload);
     }
-    print!("{}", format_models_table(&catalog, default_model));
-    io::stdout().flush()?;
-    Ok(EXIT_SUCCESS)
+    let table = format_models_table(&catalog, default_model);
+    print_listing(|out| out.write_all(table.as_bytes()))
 }
 
 /// `models --json` payload: the resolved default model id, every catalog model
@@ -2633,8 +2661,7 @@ async fn agents_list_command(args: ListArgs) -> Result<i32, CliError> {
     let paths = runtime::config_paths(&workspace_root)?;
     let loaded = inventory::agents_list(&paths)?;
     if args.json {
-        println!("{}", serde_json::to_string(&loaded)?);
-        return Ok(EXIT_SUCCESS);
+        return print_json_listing(&loaded);
     }
     let headers = ["NAME", "MODE", "SCOPE", "MODEL", "TOOLS", "DESCRIPTION"];
     let rows: Vec<Vec<String>> = loaded
@@ -2658,11 +2685,13 @@ async fn agents_list_command(args: ListArgs) -> Result<i32, CliError> {
             ]
         })
         .collect();
-    print!("{}", render_table(&headers, &rows));
-    println!(
-        "\nBuilt-ins: `build` (main chat), `explore` and `general` (subagent tool). `automatic` model = the selected chat model; custom agents live in `.opencode/agents/*.md` (project) and the global agents directory."
-    );
-    io::stdout().flush()?;
+    let table = render_table(&headers, &rows);
+    print_listing(|out| {
+        out.write_all(table.as_bytes())?;
+        writeln!(out,
+            "\nBuilt-ins: `build` (main chat), `explore` and `general` (subagent tool). `automatic` model = the selected chat model; custom agents live in `.opencode/agents/*.md` (project) and the global agents directory."
+        )
+    })?;
     print_notices(&loaded.notices);
     Ok(EXIT_SUCCESS)
 }
@@ -2678,8 +2707,7 @@ async fn commands_list_command(args: ListArgs) -> Result<i32, CliError> {
     let paths = runtime::config_paths(&workspace_root)?;
     let loaded = inventory::commands_list(&paths)?;
     if args.json {
-        println!("{}", serde_json::to_string(&loaded)?);
-        return Ok(EXIT_SUCCESS);
+        return print_json_listing(&loaded);
     }
     let headers = ["NAME", "SCOPE", "HINT", "DESCRIPTION"];
     let rows: Vec<Vec<String>> = loaded
@@ -2705,11 +2733,13 @@ async fn commands_list_command(args: ListArgs) -> Result<i32, CliError> {
             ]
         })
         .collect();
-    print!("{}", render_table(&headers, &rows));
-    println!(
-        "\nBuilt-ins are TUI slash commands. Custom commands are `.opencode/commands/*.md` files (project overrides global); use `--json` for hints and prompt templates."
-    );
-    io::stdout().flush()?;
+    let table = render_table(&headers, &rows);
+    print_listing(|out| {
+        out.write_all(table.as_bytes())?;
+        writeln!(out,
+            "\nBuilt-ins are TUI slash commands. Custom commands are `.opencode/commands/*.md` files (project overrides global); use `--json` for hints and prompt templates."
+        )
+    })?;
     print_notices(&loaded.notices);
     Ok(EXIT_SUCCESS)
 }
@@ -2945,6 +2975,51 @@ pub(crate) fn read_secret_line() -> io::Result<String> {
 #[cfg(test)]
 mod event_tests {
     use super::*;
+
+    #[test]
+    fn read_only_listings_only_absorb_broken_pipe_at_write_or_flush() {
+        struct Failing {
+            kind: io::ErrorKind,
+            flush: bool,
+        }
+        impl Write for Failing {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.flush {
+                    Ok(data.len())
+                } else {
+                    Err(self.kind.into())
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(self.kind.into())
+            }
+        }
+        for flush in [false, true] {
+            for kind in [
+                io::ErrorKind::BrokenPipe,
+                io::ErrorKind::PermissionDenied,
+                io::ErrorKind::WriteZero,
+                io::ErrorKind::NotConnected,
+            ] {
+                let result =
+                    write_listing(&mut Failing { kind, flush }, |out| out.write_all(b"rows\n"));
+                if kind == io::ErrorKind::BrokenPipe {
+                    assert_eq!(result.unwrap(), EXIT_SUCCESS);
+                } else {
+                    assert!(
+                        matches!(result,Err(CliError::Io(error)) if error.kind()==kind),
+                        "{kind:?} flush={flush}"
+                    );
+                }
+            }
+        }
+        let mut bytes = Vec::new();
+        assert_eq!(
+            write_listing(&mut bytes, |out| writeln!(out, "a β\nb 東京")).unwrap(),
+            EXIT_SUCCESS
+        );
+        assert_eq!(bytes, "a β\nb 東京\n".as_bytes());
+    }
 
     #[test]
     fn cli_entry_state_stays_small_on_the_default_windows_stack() {

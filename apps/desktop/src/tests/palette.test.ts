@@ -124,6 +124,7 @@ describe('paletteCommands', () => {
       'save-session-markdown',
       'import-session',
       'import-opencode',
+      'import-opencode-files',
       'fork-session',
       'delete-session',
       'undo',
@@ -174,7 +175,7 @@ describe('paletteCommands', () => {
       'manage-secrets',
       'toggle-auto-accept',
     ]);
-    expect(commands).toHaveLength(71);
+    expect(commands).toHaveLength(72);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -213,6 +214,7 @@ describe('paletteCommands', () => {
     expect(byId['save-session-export']?.label).toBe('Save session JSON…');
     expect(byId['save-session-export']?.shortcut).toBeUndefined();
     expect(byId['import-session']?.label).toBe('Import session JSON…');
+    expect(byId['import-opencode-files']?.label).toBe('Import OpenCode conversation with files…');
     expect(byId['import-session']?.shortcut).toBeUndefined();
     expect(byId['import-session']?.disabled).toBeFalsy();
     expect(byId['import-opencode']?.label).toBe('Import OpenCode conversation (text only)…');
@@ -282,8 +284,19 @@ describe('paletteCommands', () => {
       'toggle-files',
       'import-session',
       'import-opencode',
+      'import-opencode-files',
     ]) {
       expect(byId[id]?.disabled, id).toBeFalsy();
+    }
+  });
+
+  it('keeps explicit file consent separate from the original text-only import and honors draft locks', () => {
+    const list = paletteCommands(commandInput({ importBlocked: 'Finish editing first' }));
+    expect(filterPaletteCommands(list, 'attachments').map((entry) => entry.id)).toEqual(['import-opencode-files']);
+    for (const id of ['import-session', 'import-opencode', 'import-opencode-files']) {
+      expect(list.find((entry) => entry.id === id)).toMatchObject({
+        disabled: true, disabledReason: 'Finish editing first',
+      });
     }
   });
 
@@ -332,7 +345,7 @@ describe('paletteCommands', () => {
   it('disables turn-conflicting commands while busy and explains why; rename/export/inspector stay usable', () => {
     const commands = paletteCommands(commandInput({ busy: true }));
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
-    for (const id of ['undo', 'redo', 'compact', 'import-session', 'import-opencode', 'generate-title']) {
+    for (const id of ['undo', 'redo', 'compact', 'import-session', 'import-opencode', 'import-opencode-files', 'generate-title']) {
       expect(byId[id]?.disabled, id).toBe(true);
       expect(byId[id]?.disabledReason).toBe('Unavailable while a turn is running');
     }
@@ -613,13 +626,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(71);
+    expect(all.commands).toHaveLength(72);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(73);
+    expect(all.entries).toHaveLength(74);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[71]?.kind).toBe('session');
+    expect(all.entries[72]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[71] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[72] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([

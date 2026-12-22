@@ -194,7 +194,21 @@ async fn workspace_files_git_managed_requires_an_inventory_and_both_policies() {
     assert_eq!(json!(reviewed.git_scope), "managed");
     assert!(reviewed.git_status.is_none());
     let request = || list(reviewed.git_ticket);
+    let selected = || {
+        serde_json::from_value(json!({
+            "expectedWorkspace":linked.path, "statusTicket":reviewed.git_ticket, "path":"one.txt"
+        }))
+        .expect("focused review")
+    };
     let result = request().await;
+    let review = runtime
+        .review_listed_change(selected(), None)
+        .await
+        .expect("linked review");
+    assert_eq!(review.files.len(), 1);
+    assert_eq!(review.files[0].path, "one.txt");
+    assert!(review.files[0].diff.contains("changed in active checkout"));
+    assert!(review.session_id.is_nil());
     let status = result.git_status.as_ref().expect("shared status");
     assert!(!status.partial);
     assert_eq!(status.changes.len(), 1);
@@ -213,6 +227,34 @@ async fn workspace_files_git_managed_requires_an_inventory_and_both_policies() {
     runtime.list_worktrees().await.expect("routine refresh");
     assert_eq!(request().await.git_status, result.git_status);
     for (config, original) in [(primary_config, &primary), (&current_config, &current)] {
+        std::fs::write(
+            config,
+            format!("{original}\n[permissions.shell]\n'git diff*' = 'deny'\n"),
+        )
+        .expect("diff denial");
+        // The rule denies diff alone. Editing the active checkout's tracked
+        // config also creates an additional visible modification.
+        let listed = request().await;
+        let changes = listed
+            .git_status
+            .expect("ordinary status remains available");
+        assert!(!changes.partial);
+        let mut expected = vec![("one.txt", " M")];
+        if config == &current_config {
+            expected.push(("opencode.toml", " M"));
+        }
+        assert_eq!(
+            changes
+                .changes
+                .iter()
+                .map(|(index, code)| (listed.files[*index].path.as_str(), code.as_str()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(runtime
+            .review_listed_change(selected(), None)
+            .await
+            .is_err());
         for action in ["shell", "read", "glob"] {
             std::fs::write(
                 config,
@@ -245,6 +287,124 @@ async fn workspace_files_git_managed_requires_an_inventory_and_both_policies() {
         request().await.git_status.is_none(),
         "replaced metadata identity"
     );
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_files_git_review_binds_owner_listed_path_and_session_even_after_a_cli_move() {
+    let _serial = STATUS_TEST.lock().await;
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("selected.txt", "before\n");
+    fixture.write_workspace_file("sibling.txt", "before\n");
+    fixture.write_workspace_file("prior.txt", "rename marker\n");
+    init_git_workspace(&fixture.workspace);
+    fixture.write_workspace_file("selected.txt", "edited\n");
+    fixture.write_workspace_file("sibling.txt", "NEIGHBOR_PRIVATE\n");
+    fixture.write_workspace_file(".secret", "HIDDEN_PRIVATE");
+    fixture.write_workspace_file("new.txt", "new\n");
+    fixture.write_workspace_file("packed.bin", "binary\0marker");
+    fixture.write_workspace_file("wide.txt", &"x".repeat(600_000));
+    t68_git(
+        &fixture.workspace,
+        &["mv", "--", "prior.txt", "renamed.txt"],
+    );
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("Tauri");
+    let (runtime, _) = start_runtime(&fixture).await;
+    let session = runtime.new_session().await.expect("chat").session;
+    let workspace = runtime.snapshot().await.expect("snapshot").workspace_path;
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("window");
+    let list = |args| invoke_ipc(&webview, "list_workspace_tree", args).expect("listing");
+    let plain = list(json!({"expectedWorkspace":workspace}));
+    let ticket = plain["git_ticket"].as_str().expect("owner");
+    let target =
+        json!({"expectedWorkspace": workspace, "statusTicket":ticket, "path":"selected.txt"});
+    let args = json!({"source":"uncommitted", "sessionId":session.id, "filesTarget":target});
+    let review = |request| invoke_ipc(&webview, "review_changes", request);
+    assert!(
+        review(args.clone()).is_err(),
+        "plain listing has no changes"
+    );
+    let enabled = list(json!({"expectedWorkspace":workspace, "statusTicket":ticket}));
+    assert!(enabled.get("git_status").is_some());
+    let selected = review(args.clone()).expect("one visible file");
+    assert_eq!(selected["source"], "uncommitted");
+    assert_eq!(selected["session_id"], session.id.to_string());
+    assert_eq!(selected["files"].as_array().expect("files").len(), 1);
+    assert_eq!(selected["files"][0]["path"], "selected.txt");
+    assert!(selected["files"][0]["diff"]
+        .as_str()
+        .expect("diff")
+        .contains("+edited"));
+    for private in [
+        "NEIGHBOR_PRIVATE",
+        "sibling.txt",
+        "HIDDEN_PRIVATE",
+        ".secret",
+        workspace.as_str(),
+    ] {
+        assert!(!selected.to_string().contains(private));
+    }
+    for blocked in ["packed.bin", "wide.txt", "renamed.txt"] {
+        let mut incomplete = args.clone();
+        incomplete["filesTarget"]["path"] = json!(blocked);
+        assert!(review(incomplete).is_err(), "no fallback for {blocked}");
+    }
+    let mut new = args.clone();
+    new["filesTarget"]["path"] = json!("new.txt");
+    assert_eq!(
+        review(new).expect("untracked")["files"][0]["path"],
+        "new.txt"
+    );
+    for (key, value) in [
+        ("expectedWorkspace", json!("foreign")),
+        ("statusTicket", json!(uuid::Uuid::new_v4())),
+        ("path", json!("not-listed.txt")),
+        ("path", json!(".secret")),
+        ("path", json!("../selected.txt")),
+        ("path", json!("SELECTED.txt")),
+        ("path", json!("opencode.toml")),
+    ] {
+        let mut stale = args.clone();
+        stale["filesTarget"][key] = value;
+        assert!(review(stale).is_err());
+    }
+    for (key, value) in [
+        ("source", json!("branch")),
+        ("base", json!("main")),
+        ("ignoreWhitespace", json!(true)),
+        ("sessionId", json!(null)),
+        ("sessionId", json!(uuid::Uuid::new_v4())),
+    ] {
+        let mut stale = args.clone();
+        stale[key] = value;
+        assert!(review(stale).is_err());
+    }
+    fixture.write_workspace_file("selected.txt", "before\n");
+    assert!(
+        review(args.clone()).is_err(),
+        "a reverted file cannot redirect to a sibling"
+    );
+    fixture.write_workspace_file("selected.txt", "again\n");
+    assert!(review(args.clone()).is_ok());
+    let other = fixture.add_workspace("elsewhere");
+    std::fs::write(other.join("selected.txt"), "other project").expect("other file");
+    init_git_workspace(&other);
+    std::fs::write(other.join("selected.txt"), "OTHER_PROJECT_PRIVATE").expect("other change");
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .expect("independent client");
+    repo.move_session_to_workspace(session.id, opencode_core::normalize_path(&other))
+        .expect("external move");
+    let failure = review(args).expect_err("moved session must not be reviewed in either project");
+    assert!(!failure.to_string().contains("OTHER_PROJECT_PRIVATE"));
     assert_eq!(provider.request_count(), 0);
     runtime.shutdown().await;
 }

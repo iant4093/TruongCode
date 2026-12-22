@@ -105,21 +105,26 @@ impl Host {
             .ok()?
     }
 
+    pub(super) fn timeline_revision_current(&self) -> bool {
+        self.state
+            .timeline_menu()
+            .and_then(|m| m.revision)
+            .is_some_and(|revision| {
+                self.runtime
+                    .repository
+                    .chat_window_review_matches(self.session_id, revision)
+                    .is_ok_and(|valid| valid)
+            })
+    }
+
     fn timeline_authorized(&self, source: &Source) -> bool {
-        let Some(revision) = self.state.timeline_menu().and_then(|m| m.revision) else {
-            return false;
-        };
         source.current(&self.state)
             && self.directory_owner()
             && self.directory_policy_current()
             && self
                 .copy_guard_for(true)
                 .is_ok_and(|guard| guard.automatic(&source.text))
-            && self
-                .runtime
-                .repository
-                .chat_window_review_matches(self.session_id, revision)
-                .is_ok_and(|valid| valid)
+            && self.timeline_revision_current()
     }
 
     /// Only the physical gestures in the foreground menu arrive here.
@@ -136,8 +141,14 @@ impl Host {
             return false;
         }
         let open = menu.review.is_none() && key.code == KeyCode::Tab && key.modifiers.is_empty();
-        let copy = menu.review.is_some() && DirectoryCopy::confirms(key);
-        if !open && !copy {
+        let fork = matches!(key.code, KeyCode::Char('f' | 'F'))
+            && (key.modifiers.is_empty() || key.modifiers == crossterm::event::KeyModifiers::SHIFT)
+            && menu
+                .review
+                .as_ref()
+                .is_some_and(|r| r.fork.is_none() && r.source.message.is_some());
+        let confirm = menu.review.is_some() && DirectoryCopy::confirms(key);
+        if !open && !fork && !confirm {
             return false;
         }
         if key.kind != KeyEventKind::Press {
@@ -158,8 +169,30 @@ impl Host {
             self.state.close_overlay();
             self.state.push_notice(
                 NoticeKind::Warning,
-                "Timeline changed or unavailable. Nothing copied.",
+                "Timeline changed or unavailable. No action taken.",
             );
+            return true;
+        }
+        if fork {
+            let picker = self.timeline_fork_picker(source);
+            self.state.suppress_repeat = true;
+            match picker {
+                Ok(picker) => {
+                    if let Some(review) = self
+                        .state
+                        .timeline_menu_mut()
+                        .and_then(|m| m.review.as_mut())
+                    {
+                        review.fork = Some(picker);
+                        review.visible = false;
+                        review.paste_blocked = false;
+                    }
+                }
+                Err(error) => {
+                    self.state.close_overlay();
+                    self.state.push_notice(NoticeKind::Warning, error);
+                }
+            }
             return true;
         }
         self.state.suppress_repeat = true;
@@ -174,6 +207,10 @@ impl Host {
             return true;
         };
         self.state.close_overlay();
+        if let Some(picker) = review.fork {
+            Box::pin(self.confirm_timeline_fork(picker, &review.source)).await;
+            return true;
+        }
         let (kind, note) = match send(&review.source.text).await {
             Ok(note) => (NoticeKind::Info, note),
             Err(_) => (NoticeKind::Error, "Clipboard unavailable."),

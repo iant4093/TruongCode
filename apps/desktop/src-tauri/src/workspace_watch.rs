@@ -9,6 +9,9 @@
 //! * [`WorkspaceWatcher::start`] canonicalizes the workspace root, installs a
 //!   recursive [`RecommendedWatcher`] with access/metadata events masked out,
 //!   and spawns one worker thread named `truongcode-workspace-watch`.
+//! * The backend callback feeds a bounded, deduplicated batch and only
+//!   wakes the worker when a new burst starts. Slow WebView delivery never
+//!   retains a queue of raw events or blocks the filesystem callback.
 //! * Raw events are mapped to workspace-relative paths and coarse kinds
 //!   (`created` / `changed` / `removed` / `renamed` / `any`). Noisy directories
 //!   ([`IGNORED_DIR_NAMES`]) and OS noise files ([`IGNORED_FILE_NAMES`]) are
@@ -54,8 +57,8 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -229,26 +232,41 @@ pub fn workspace_watch_key(workspace_root: &Path) -> Option<String> {
 /// unit tests feed hand-built `notify::Event`s (the real backend is exercised
 /// by the temp-dir tests below).
 pub fn changes_for_event(workspace_root: &Path, event: &Event) -> Vec<WorkspaceFileChange> {
-    // `notify` asks the consumer to reconcile when events may have been lost.
+    let mut changes = Vec::new();
+    visit_changes(workspace_root, event, |change| changes.push(change));
+    changes
+}
+
+// Stream the backend's paths. A rescan notice always wins over filtering
+// and paired renames must retain both endpoints until after classification.
+fn visit_changes(root: &Path, event: &Event, mut accept: impl FnMut(WorkspaceFileChange)) {
     if event.need_rescan() {
-        return vec![wildcard_change()];
+        accept(wildcard_change());
+        return;
     }
-    match &event.kind {
-        EventKind::Access(_) => Vec::new(),
-        EventKind::Create(_) => {
-            simple_changes(workspace_root, &event.paths, WorkspaceChangeKind::Created)
+    let kind = match &event.kind {
+        EventKind::Access(_) => return,
+        EventKind::Create(_) => WorkspaceChangeKind::Created,
+        EventKind::Remove(_) => WorkspaceChangeKind::Removed,
+        EventKind::Modify(ModifyKind::Name(_)) => {
+            if let Some(change) = rename_change(root, &event.paths) {
+                accept(change);
+            }
+            return;
         }
-        EventKind::Remove(_) => {
-            simple_changes(workspace_root, &event.paths, WorkspaceChangeKind::Removed)
-        }
-        EventKind::Modify(ModifyKind::Name(_)) => rename_changes(workspace_root, &event.paths),
-        // ReadDirectoryChangesW reports FILE_ACTION_MODIFIED as Modify(Any).
-        // Only the subtype is unknown. It is still a change to the named file.
-        EventKind::Modify(_) => {
-            simple_changes(workspace_root, &event.paths, WorkspaceChangeKind::Changed)
-        }
-        EventKind::Other | EventKind::Any => {
-            simple_changes(workspace_root, &event.paths, WorkspaceChangeKind::Any)
+        // ReadDirectoryChangesW may give only Modify(Any).
+        EventKind::Modify(_) => WorkspaceChangeKind::Changed,
+        EventKind::Any | EventKind::Other => WorkspaceChangeKind::Any,
+    };
+    for path in &event.paths {
+        if let Some(relative) = filtered_relative(root, path) {
+            accept(WorkspaceFileChange {
+                path: relative,
+                from: None,
+                kind,
+            });
+        } else if kind == WorkspaceChangeKind::Any && path == root {
+            accept(wildcard_change());
         }
     }
 }
@@ -265,65 +283,65 @@ fn wildcard_change() -> WorkspaceFileChange {
 /// `root`, or `None` when it is outside the workspace, the root itself, or
 /// contains a non-normal component (`..`). Never returns absolute paths.
 pub fn workspace_relative(root: &Path, path: &Path) -> Option<String> {
-    let relative = path.strip_prefix(root).ok()?;
-    let mut parts: Vec<String> = Vec::new();
-    for component in relative.components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_string_lossy().replace('\\', "/")),
-            Component::CurDir => {}
-            _ => return None,
-        }
+    relative_name(root, path, false)
+}
+
+fn ignored_name(name: &str, ignored: &[&str]) -> bool {
+    #[cfg(windows)]
+    {
+        ignored
+            .iter()
+            .any(|candidate| name.eq_ignore_ascii_case(candidate))
     }
-    if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
-        return None;
+    #[cfg(not(windows))]
+    {
+        ignored.contains(&name)
     }
-    Some(parts.join("/"))
 }
 
 /// True when any path segment is an ignored directory name or the basename is
 /// an ignored noise file.
 pub fn is_ignored_relative(relative: &str) -> bool {
     let last = relative.rsplit('/').next().unwrap_or(relative);
-    if IGNORED_FILE_NAMES.contains(&last) {
-        return true;
-    }
-    relative
-        .split('/')
-        .any(|segment| IGNORED_DIR_NAMES.contains(&segment))
+    ignored_name(last, IGNORED_FILE_NAMES)
+        || relative
+            .split('/')
+            .any(|part| ignored_name(part, IGNORED_DIR_NAMES))
 }
 
-fn simple_changes(
-    workspace_root: &Path,
-    paths: &[PathBuf],
-    kind: WorkspaceChangeKind,
-) -> Vec<WorkspaceFileChange> {
-    let mut changes = Vec::new();
-    for path in paths {
-        match workspace_relative(workspace_root, path) {
-            Some(relative) => {
-                if !is_ignored_relative(&relative) {
-                    changes.push(WorkspaceFileChange {
-                        path: relative,
-                        from: None,
-                        kind,
-                    });
-                }
-            }
-            None => {
-                // A rescan/`Any` notice that only names the root: treat the
-                // whole workspace as possibly changed. Other root events are
-                // not file changes and are dropped.
-                if matches!(kind, WorkspaceChangeKind::Any) && path == workspace_root {
-                    changes.push(wildcard_change());
-                }
-            }
+fn filtered_relative(root: &Path, path: &Path) -> Option<String> {
+    relative_name(root, path, true)
+}
+
+fn relative_name(root: &Path, path: &Path, filter: bool) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    if filter && ignored_name(relative.file_name()?.to_str()?, IGNORED_FILE_NAMES) {
+        return None;
+    }
+    // Check each component before allocation. A Unix backslash or a lossy
+    // replacement character must never retarget a tab to a different file.
+    for part in relative.components() {
+        let name = match part {
+            Component::Normal(value) => value.to_str()?,
+            Component::CurDir => continue,
+            _ => return None,
+        };
+        if filter && ignored_name(name, IGNORED_DIR_NAMES) || name.contains('\\') {
+            return None;
         }
     }
-    changes
-}
-
-fn filtered_relative(workspace_root: &Path, path: &Path) -> Option<String> {
-    workspace_relative(workspace_root, path).filter(|relative| !is_ignored_relative(relative))
+    let mut parts = relative.components().filter_map(|part| match part {
+        Component::Normal(name) => name.to_str(),
+        _ => None,
+    });
+    let first = parts.next()?;
+    let mut name = String::with_capacity(relative.as_os_str().len());
+    name.push_str(first);
+    for part in parts {
+        name.push('/');
+        name.push_str(part);
+    }
+    Some(name)
 }
 
 /// Rename mapping. Linux/Windows backends pair `[from, to]`; macOS FSEvents
@@ -331,44 +349,39 @@ fn filtered_relative(workspace_root: &Path, path: &Path) -> Option<String> {
 /// across the ignored/outside boundary is reported as the side we can see
 /// (`removed` when the old path leaves the viewed tree, `created` when a path
 /// enters it).
-fn rename_changes(workspace_root: &Path, paths: &[PathBuf]) -> Vec<WorkspaceFileChange> {
-    if paths.is_empty() {
-        return Vec::new();
-    }
+fn rename_change(workspace_root: &Path, paths: &[PathBuf]) -> Option<WorkspaceFileChange> {
+    let first = paths.first()?;
     if paths.len() == 1 {
-        return match filtered_relative(workspace_root, &paths[0]) {
-            Some(path) => vec![WorkspaceFileChange {
-                path,
-                from: None,
-                kind: WorkspaceChangeKind::Renamed,
-            }],
-            None => Vec::new(),
-        };
+        return Some(WorkspaceFileChange {
+            path: filtered_relative(workspace_root, first)?,
+            from: None,
+            kind: WorkspaceChangeKind::Renamed,
+        });
     }
-    let from = filtered_relative(workspace_root, &paths[0]);
-    let to = filtered_relative(workspace_root, paths.last().unwrap_or(&paths[0]));
+    let from = filtered_relative(workspace_root, first);
+    let to = filtered_relative(workspace_root, paths.last()?);
     match (from, to) {
-        (Some(from), Some(to)) if from == to => vec![WorkspaceFileChange {
+        (Some(from), Some(to)) if from == to => Some(WorkspaceFileChange {
             path: to,
             from: None,
             kind: WorkspaceChangeKind::Changed,
-        }],
-        (Some(from), Some(to)) => vec![WorkspaceFileChange {
+        }),
+        (Some(from), Some(to)) => Some(WorkspaceFileChange {
             path: to,
             from: Some(from),
             kind: WorkspaceChangeKind::Renamed,
-        }],
-        (Some(from), None) => vec![WorkspaceFileChange {
+        }),
+        (Some(from), None) => Some(WorkspaceFileChange {
             path: from,
             from: None,
             kind: WorkspaceChangeKind::Removed,
-        }],
-        (None, Some(to)) => vec![WorkspaceFileChange {
+        }),
+        (None, Some(to)) => Some(WorkspaceFileChange {
             path: to,
             from: None,
             kind: WorkspaceChangeKind::Created,
-        }],
-        (None, None) => Vec::new(),
+        }),
+        (None, None) => None,
     }
 }
 
@@ -453,95 +466,105 @@ impl WatchBatch {
     }
 }
 
-fn absorb(item: notify::Result<Event>, root: &Path, batch: &mut WatchBatch) {
-    match item {
-        Ok(event) => {
-            let now = Instant::now();
-            for change in changes_for_event(root, &event) {
-                batch.push(change, now);
+// Pending paths live in one bounded map, even when the worker is inside
+// a slow event sink. The channel holds only a single wakeup. The first
+// accepted path starts the timer. Later arrivals can only move the quiet
+// deadline forward, so the worker can recheck at its original deadline.
+#[derive(Default)]
+struct Inbox {
+    pending: Mutex<WatchBatch>,
+}
+
+enum Delivery {
+    Empty,
+    Wait(Duration),
+    Ready(WatchBatch),
+}
+
+impl Inbox {
+    fn receive(&self, root: &Path, item: notify::Result<Event>, wake: &SyncSender<()>) {
+        let event = match item {
+            Ok(event) => event,
+            Err(error) => {
+                tracing::debug!(%error,"workspace watcher reported a filesystem error");
+                return;
             }
+        };
+        // No filesystem probes. Ignored events do not touch the mutex.
+        let mut pending = None;
+        let mut start = false;
+        visit_changes(root, &event, |change| {
+            let batch = pending.get_or_insert_with(|| {
+                let batch = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                start = batch.is_empty();
+                batch
+            });
+            batch.push(change, Instant::now());
+        });
+        drop(pending);
+        if start {
+            let _ = wake.try_send(());
         }
-        Err(error) => {
-            // A backend error is not a panic and not a batch: drop it and keep
-            // watching; the T83 poll reconciles anything missed.
-            tracing::debug!(%error, "workspace watcher reported a filesystem error");
+    }
+
+    fn next(&self, now: Instant) -> Delivery {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(deadline) = pending.flush_deadline() else {
+            return Delivery::Empty;
+        };
+        let wait = deadline.saturating_duration_since(now);
+        if wait.is_zero() {
+            Delivery::Ready(std::mem::take(&mut *pending))
+        } else {
+            Delivery::Wait(wait)
         }
     }
 }
 
-fn emit_batch(
-    batch: &mut WatchBatch,
-    workspace: &str,
-    sink: &dyn WorkspaceFilesEventSink,
-    seq: &mut u64,
-) {
-    *seq = seq.saturating_add(1);
-    if let Some(event) = batch.take(workspace, *seq) {
-        sink.files_changed(&event);
-    }
-}
-
-/// Worker loop: block for the first raw event, keep absorbing while the quiet
-/// window slides, flush at the quiet deadline or the hard latency bound, then
-/// wait for the next burst. Exits without emitting once `stop` is set or the
-/// watcher (the only sender) is dropped.
 fn run_watch_worker(
-    root: PathBuf,
+    inbox: Arc<Inbox>,
     workspace_key: String,
-    receiver: Receiver<notify::Result<Event>>,
+    receiver: Receiver<()>,
     sink: Arc<dyn WorkspaceFilesEventSink>,
     stop: Arc<AtomicBool>,
 ) {
-    let mut batch = WatchBatch::new();
     let mut seq = 0u64;
-    'outer: while let Ok(first) = receiver.recv() {
-        let mut pending = Some(first);
-        loop {
-            if stop.load(Ordering::Acquire) {
-                break 'outer;
-            }
-            if let Some(item) = pending.take() {
-                absorb(item, &root, &mut batch);
-            }
-            if batch.is_empty() {
-                // Only backend errors so far: wait for a real event with no
-                // deadline (or for the watcher to be dropped).
-                match receiver.recv() {
-                    Ok(item) => {
-                        pending = Some(item);
-                        continue;
-                    }
-                    Err(_) => break 'outer,
-                }
-            }
-            let now = Instant::now();
-            if batch.should_flush(now) {
-                emit_batch(&mut batch, &workspace_key, sink.as_ref(), &mut seq);
-                continue 'outer;
-            }
-            let Some(deadline) = batch.flush_deadline() else {
-                continue 'outer;
-            };
-            let wait = deadline.saturating_duration_since(now);
-            match receiver.recv_timeout(wait) {
-                Ok(item) => pending = Some(item),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    // Watcher dropped without `stop` (e.g. a start error after
-                    // watch): emit anything already collected, unless stopping.
-                    if !stop.load(Ordering::Acquire) {
-                        let now = Instant::now();
-                        if batch.should_flush(now) {
-                            emit_batch(&mut batch, &workspace_key, sink.as_ref(), &mut seq);
+    while receiver.recv().is_ok() {
+        while !stop.load(Ordering::Acquire) {
+            match inbox.next(Instant::now()) {
+                Delivery::Ready(mut batch) => {
+                    // Sorting, truncating, IPC and dropping the old batch
+                    // all happen outside the producer lock.
+                    seq = seq.saturating_add(1);
+                    if let Some(event) = batch.take(&workspace_key, seq) {
+                        if stop.load(Ordering::Acquire) {
+                            return;
                         }
+                        sink.files_changed(&event);
                     }
-                    break 'outer;
+                    break;
                 }
+                Delivery::Wait(wait) => {
+                    if matches!(
+                        receiver.recv_timeout(wait),
+                        Err(RecvTimeoutError::Disconnected)
+                    ) {
+                        return;
+                    }
+                }
+                Delivery::Empty => break,
             }
         }
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
     }
-    // Drop any unflushed batch: nothing is emitted once stop was requested.
-    let _ = batch.take(&workspace_key, seq);
 }
 
 /// Live recursive watcher for one workspace. Dropping it stops the backend and
@@ -577,7 +600,10 @@ impl WorkspaceWatcher {
             ));
         }
         let workspace_key = opencode_core::normalize_path(&root);
-        let (sender, receiver) = mpsc::channel::<notify::Result<Event>>();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let inbox = Arc::new(Inbox::default());
+        let producer = Arc::clone(&inbox);
+        let watched = root.clone();
         // Access events (open/close) are noisy and irrelevant; metadata-only
         // changes do not alter file content, so they are masked out too.
         // Create/remove/data/name events are everything the UI reacts to.
@@ -588,9 +614,7 @@ impl WorkspaceWatcher {
         let config = Config::default().with_event_kinds(mask);
         let mut watcher = RecommendedWatcher::new(
             move |result: notify::Result<Event>| {
-                // The receiver is dropped only after the backend stops; ignore
-                // a late send during teardown.
-                let _ = sender.send(result);
+                producer.receive(&watched, result, &sender);
             },
             config,
         )
@@ -600,12 +624,11 @@ impl WorkspaceWatcher {
             .map_err(|error| format!("cannot watch workspace `{}`: {error}", root.display()))?;
         let stop = Arc::new(AtomicBool::new(false));
         let worker = {
-            let root = root.clone();
             let workspace_key = workspace_key.clone();
             let stop = Arc::clone(&stop);
             std::thread::Builder::new()
                 .name("truongcode-workspace-watch".to_owned())
-                .spawn(move || run_watch_worker(root, workspace_key, receiver, sink, stop))
+                .spawn(move || run_watch_worker(inbox, workspace_key, receiver, sink, stop))
                 .map_err(|error| format!("cannot start the workspace watcher thread: {error}"))?
         };
         Ok(Self {
@@ -650,7 +673,6 @@ impl Drop for WorkspaceWatcher {
 mod tests {
     use super::*;
     use notify::event::{CreateKind, DataChange, RemoveKind};
-    use std::sync::Mutex;
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -1082,6 +1104,134 @@ mod tests {
         assert_eq!(payload.count, MAX_PENDING_PATHS);
         assert_eq!(payload.paths.len(), MAX_CHANGED_PATHS);
         assert!(payload.truncated);
+    }
+
+    #[test]
+    fn ignored_build_churn_never_wakes_the_worker_or_defers_a_real_change() {
+        let root = Path::new("/work");
+        let inbox = Inbox::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let ignored = event(
+            EventKind::Any,
+            &[
+                Path::new("/work/node_modules/a/index.js"),
+                Path::new("/work/crates/target/a.o"),
+                Path::new("/outside/no.txt"),
+            ],
+        );
+        for _ in 0..1000 {
+            inbox.receive(root, Ok(ignored.clone()), &tx);
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(inbox.next(Instant::now()), Delivery::Empty));
+        let real = event(EventKind::Any, &[Path::new("/work/.opencode/agent.json")]);
+        inbox.receive(root, Ok(real), &tx);
+        rx.try_recv().unwrap();
+        let deadline = inbox.pending.lock().unwrap().flush_deadline().unwrap();
+        inbox.receive(root, Ok(ignored.clone()), &tx);
+        assert_eq!(
+            inbox.pending.lock().unwrap().flush_deadline(),
+            Some(deadline)
+        );
+        assert!(matches!(inbox.next(deadline), Delivery::Ready(_)));
+        let mut rescan = ignored;
+        rescan.attrs.set_flag(notify::event::Flag::Rescan);
+        inbox.receive(root, Ok(rescan), &tx);
+        rx.try_recv().unwrap();
+        let mut batch = inbox.pending.lock().unwrap();
+        assert_eq!(
+            batch.take("work", 1).unwrap().paths,
+            vec![wildcard_change()]
+        );
+    }
+
+    #[test]
+    fn blocked_delivery_coalesces_to_one_wake_and_one_bounded_successor() {
+        let root = Path::new("/work");
+        let inbox = Inbox::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let path = Path::new("/work/test");
+        for _ in 0..10000 {
+            inbox.receive(root, Ok(event(EventKind::Any, &[path])), &tx);
+        }
+        rx.try_recv().unwrap();
+        inbox.receive(
+            root,
+            Ok(event(EventKind::Remove(RemoveKind::File), &[path])),
+            &tx,
+        );
+        assert!(rx.try_recv().is_err());
+        let after_burst = || Instant::now() + Duration::from_millis(WATCH_MAX_BATCH_MS);
+        let Delivery::Ready(mut first) = inbox.next(after_burst()) else {
+            panic!("batch did not become ready")
+        };
+        let mut burst = Event::new(EventKind::Any);
+        burst.paths = (0..MAX_PENDING_PATHS * 3)
+            .map(|n| root.join(n.to_string()))
+            .collect();
+        inbox.receive(root, Ok(burst), &tx);
+        assert_eq!(
+            inbox.pending.lock().unwrap().changes.len(),
+            MAX_PENDING_PATHS
+        );
+        rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            first.take("work", 1).unwrap().paths,
+            vec![change("test", WorkspaceChangeKind::Removed)]
+        );
+        let Delivery::Ready(mut second) = inbox.next(after_burst()) else {
+            panic!("successor lost")
+        };
+        let data = second.take("work", 2).unwrap();
+        assert_eq!(data.count, MAX_PENDING_PATHS);
+        assert_eq!(data.paths.len(), MAX_CHANGED_PATHS);
+        assert!(data.truncated);
+        inbox.receive(root, Ok(event(EventKind::Any, &[path])), &tx);
+        rx.try_recv().unwrap();
+        assert!(matches!(inbox.next(after_burst()), Delivery::Ready(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ambiguous_names_never_refresh_a_different_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = Path::new("/work");
+        let bytes = std::ffi::OsStr::from_bytes(b"/work/a\xff.rs");
+        let changes = changes_for_event(
+            root,
+            &event(
+                EventKind::Any,
+                &[
+                    Path::new(r"/work/a\b.rs"),
+                    Path::new(bytes),
+                    Path::new("/work/a/b.rs"),
+                ],
+            ),
+        );
+        assert_eq!(changes, vec![change("a/b.rs", WorkspaceChangeKind::Any)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ignored_inputs_follow_directory_case_and_preserve_visible_rename() {
+        let root = Path::new(r"C:\work");
+        let changes = changes_for_event(
+            root,
+            &event(
+                EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Both)),
+                &[
+                    Path::new(r"C:\work\.GIT\index"),
+                    Path::new(r"C:\work\src\App.rs"),
+                ],
+            ),
+        );
+        assert_eq!(
+            changes,
+            vec![change("src/App.rs", WorkspaceChangeKind::Created)]
+        );
+        assert!(is_ignored_relative("out/NODE_MODULES/.bin/tool"));
+        assert!(is_ignored_relative("THUMBS.DB"));
     }
 
     #[test]

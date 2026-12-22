@@ -925,3 +925,98 @@ describe('ReviewPanel — review sources (T68)', () => {
     });
   });
 });
+
+
+describe('Review from an active Files status marker', () => {
+  const target = { expectedWorkspace: '/project', statusTicket: '11111111-1111-4111-a111-111111111111', path: LONG_PATH };
+  const focused = (): SessionReview => ({
+    ...REVIEW, files: [FILES[0]], source: 'uncommitted', is_git: true,
+    totals: { ...REVIEW.totals, files: 1, truncated: false },
+  });
+  const fileProps = () => {
+    const anchor = document.createElement('button');
+    container.before(anchor);
+    anchor.focus();
+    return { fileRequest: { target, sessionId: SESSION_ID, anchor }, workspacePath: target.expectedWorkspace };
+  };
+  const diff = () => container.querySelector<HTMLElement>('[data-review-diff]');
+  const all = () => container.querySelector<HTMLButtonElement>('[aria-label="Show all uncommitted changes"]')!;
+
+  it('requests only the selected change, focuses it and waits for explicit full review', async () => {
+    const input = fileProps();
+    const onShowAll = vi.fn();
+    vi.mocked(reviewChanges).mockResolvedValue(focused());
+    await renderPanel({ ...input, onShowAll });
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    expect(reviewChanges).toHaveBeenCalledWith('uncommitted', null, SESSION_ID, false, target);
+    expect(diff()?.dataset.reviewPath).toBe(LONG_PATH);
+    expect(document.activeElement).toBe(diff());
+    for (const action of ['review-export-patch', 'review-export-file-patch']) {
+      expect(container.querySelector<HTMLButtonElement>('[data-testid="' + action + '"]')?.disabled).toBe(true);
+    }
+    await rerender({ refreshKey: 1 });
+    expect(reviewChanges).toHaveBeenCalledTimes(2);
+    expect(reviewChanges).toHaveBeenLastCalledWith('uncommitted', null, SESSION_ID, false, target);
+    act(() => all().click());
+    expect(onShowAll).toHaveBeenCalledTimes(1);
+    vi.mocked(reviewChanges).mockResolvedValue({ ...REVIEW, source: 'uncommitted', is_git: true });
+    await rerender({ fileRequest: undefined });
+    expect(reviewChanges).toHaveBeenLastCalledWith('uncommitted', null, SESSION_ID);
+    expect(diff()?.dataset.reviewPath).toBe(LONG_PATH);
+    input.fileRequest.anchor.remove();
+  });
+
+  it('never shows a sibling, rename, clipped or stale change, even on refresh', async () => {
+    const input = fileProps();
+    const current = focused();
+    const wrong: SessionReview[] = [
+      { ...current, session_id: 'different' }, { ...current, source: 'branch' },
+      { ...current, files: [] }, { ...current, files: [FILES[1]] },
+      { ...current, files: [FILES[0], FILES[0]] },
+      { ...current, files: [{ ...FILES[0], truncated: true }] },
+      { ...current, totals: { ...current.totals, truncated: true } },
+      { ...current, files: [{ ...FILES[0], status: 'renamed', old_path: 'older.txt' }] },
+      { ...current, files: [{ ...FILES[0], old_path: 'copy.txt' }] },
+      { ...current, files: [{ ...FILES[0], binary: true }] },
+      { ...current, files: [{ ...FILES[0], path: LONG_PATH.toUpperCase() }] },
+    ];
+    vi.mocked(reviewChanges).mockResolvedValueOnce(current);
+    await renderPanel({ ...input, onShowAll: vi.fn() });
+    expect(diff()).not.toBeNull();
+    let tick = 0;
+    for (const value of wrong) {
+      vi.mocked(reviewChanges).mockResolvedValueOnce(value);
+      await rerender({ refreshKey: ++tick });
+      expect(diff()).toBeNull();
+      expect(container.querySelector('[data-review-index]')).toBeNull();
+      expect(container.textContent).toContain('Refresh Files');
+      expect(all().disabled).toBe(true);
+    }
+    vi.mocked(reviewChanges).mockRejectedValueOnce(new Error('private target details'));
+    await rerender({ refreshKey: ++tick });
+    expect(container.textContent).not.toContain('private target details');
+    expect(diff()).toBeNull();
+    input.fileRequest.anchor.remove();
+  });
+
+  it('rejects stale workspaces and invalid files before reading and ignores a late response', async () => {
+    const input = fileProps();
+    await renderPanel({ ...input, workspacePath: '/other' });
+    expect(reviewChanges).not.toHaveBeenCalled();
+    for (const path of ['.private', '/outside', 'C:/other', '../file', 'src/.hidden']) {
+      await rerender({ ...input, fileRequest: { ...input.fileRequest, target: { ...target, path } } });
+      expect(reviewChanges).not.toHaveBeenCalled();
+    }
+    let complete!: (review: SessionReview) => void;
+    vi.mocked(reviewChanges).mockReturnValueOnce(new Promise(done => { complete = done; }));
+    await rerender(input);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    await rerender({ workspacePath: '/other' });
+    complete(focused());
+    await settle();
+    expect(diff()).toBeNull();
+    expect(container.textContent).toContain('Refresh Files');
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    input.fileRequest.anchor.remove();
+  });
+});

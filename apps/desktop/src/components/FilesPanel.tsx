@@ -6,7 +6,7 @@
 // Enter/Space), inline loading/error/empty/truncated states and the right-click
 // Open / Open in editor / Reveal menu. The dock owns the single header, close
 // control and width; this panel only adds a quiet workspace toolbar.
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
@@ -18,18 +18,19 @@ import {
   Folder,
   FolderOpen,
   GitBranch,
+  GitCompareArrows,
   Loader2,
   RefreshCw,
   SquareTerminal,
 } from 'lucide-react';
-import type { OpenInEditor } from '../contract';
+import type { FilesReviewTarget, OpenInEditor } from '../contract';
 import { listWorkspaceTree } from '../contract';
 import { describeError, pluralize } from '../lib/format';
 import { workspaceBasename } from '../lib/view';
 import type { PrepareFileMention } from '../lib/fileMention';
 import { useFileMention } from './FileMention';
 import { FileTreeFilter } from './FileTreeFilter';
-import { changedFolder, gitTicket, treeGitStatus, type FileGitBadge, type TreeGitStatus } from '../lib/fileTreeGit';
+import { changedFolder, fileActionKeys, fileActionsKey, gitTicket, treeGitStatus, type FileGitBadge, type TreeGitStatus } from '../lib/fileTreeGit';
 import {
   FILES_EMPTY_LABEL,
   buildFileTree,
@@ -95,6 +96,7 @@ interface FilesPanelProps {
   revealLabel: string;
   onClose: () => void;
   onOpenFile: (path: string) => void;
+  onReviewFile?: (target: FilesReviewTarget, anchor: HTMLElement) => void;
   prepareMention?: PrepareFileMention;
   onOpenInEditor: (path: string | null, editorId: string | null) => void;
   onReveal: (path: string | null) => void;
@@ -116,6 +118,7 @@ function WorkspaceFiles({
   revealLabel,
   onClose,
   onOpenFile,
+  onReviewFile,
   prepareMention,
   onOpenInEditor,
   onReveal,
@@ -270,20 +273,52 @@ function WorkspaceFiles({
     if (result.focusPath !== undefined) focusRow(result.focusPath);
   }
 
+  // Menus are mounted outside the tree and can outlive their row. Authorize
+  // against the committed listing and drop a pending menu on any refresh.
+  const liveRequest = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    liveRequest.current = request;
+    return () => { liveRequest.current = null; };
+  }, [request]);
+  const review = useMemo(() => {
+    if (!onReviewFile || !git || loading) return undefined;
+    return (path: string, anchor: HTMLElement) => {
+      const listing = ticket.current;
+      if (!listing || liveRequest.current !== request || listing.owner !== scope ||
+          !git.files.has(path) || !anchor.isConnected ||
+          anchor.closest('[hidden], [inert], [aria-disabled="true"]')) return;
+      onReviewFile({ expectedWorkspace: workspacePath, path, statusTicket: listing.value }, anchor);
+    };
+  }, [onReviewFile, request, scope, git, loading, workspacePath]);
+
   const terminalOptions = useMemo(() => terminalMenuSections(editors), [editors]);
   const openRowMenu = useCallback((
-    event: ReactMouseEvent<HTMLDivElement>,
+    event: ReactMouseEvent<HTMLDivElement> | ReactKeyboardEvent<HTMLElement>,
     row: Pick<FileTreeRow, 'name' | 'path' | 'kind'>,
     filtered = false,
     filteredMention?: ContextMenuItem | null,
+    option?: HTMLElement,
   ) => {
     event.preventDefault();
     event.stopPropagation();
     if (!filtered) selectTreePath(row.path);
-    const anchor = event.currentTarget;
-    const at = { x: event.clientX, y: event.clientY };
+    const anchor = option ?? event.currentTarget;
+    const box = anchor.getBoundingClientRect();
+    const at = 'clientX' in event ? { x: event.clientX, y: event.clientY }
+      : { x: Math.round(box.left + 12), y: Math.round(box.bottom) };
     const defaultEditorId = defaultOpenInEditor(editors);
     const isFile = row.kind === 'file';
+    const query = filterRef.current?.value;
+    const focus = filtered ? filterRef.current : anchor;
+    const inspect: ContextMenuItem | null = isFile && focus && review && git?.files.has(row.path)
+      ? {
+        id: 'file-review', label: 'Review uncommitted change', icon: GitCompareArrows,
+        onSelect: () => {
+          if (!anchor.isConnected || anchor.closest('[hidden], [inert], [aria-disabled="true"]') ||
+              (filtered && query !== filterRef.current?.value)) return;
+          review(row.path, focus);
+        },
+      } : null;
     const mention = filtered ? filteredMention : isFile ? mentions.item(anchor, row.path) : null;
     const specs = isFile
       ? quickOpenMenuSections({ editors, revealLabel })
@@ -329,16 +364,17 @@ function WorkspaceFiles({
       label: `File actions for ${row.name}`,
       menuId: 'files-tree-context-menu',
       testId: 'context-menu-files-tree',
-      width: 236,
-      estimatedHeight: (isFile ? (mention ? 200 : 160) : 220) + (terminalOptions[0]?.items.length ?? 0) * 36,
+      width: inspect ? 270 : 236,
+      estimatedHeight: (inspect ? 40 : 0) + (isFile ? (mention ? 200 : 160) : 220) + (terminalOptions[0]?.items.length ?? 0) * 36,
       anchor: filtered ? filterRef.current : anchor,
       header: { title: row.name, meta: isFile ? 'File' : 'Folder' },
       sections: [
+        ...(inspect ? [{ id: 'review', items: [inspect] }] : []),
         ...(mention ? [{ id: 'prompt', items: [mention] }] : []),
         ...toContextSections(specs, TREE_ICONS, handlers),
       ],
     });
-  }, [selectTreePath, editors, revealLabel, onOpenInEditor, onOpenFile, onReveal, terminalOptions, mentions]);
+  }, [selectTreePath, editors, revealLabel, onOpenInEditor, onOpenFile, onReveal, terminalOptions, mentions, git, review]);
 
   function openProjectTerminalMenu(anchor: HTMLButtonElement) {
     const bounds = anchor.getBoundingClientRect();
@@ -464,6 +500,7 @@ function WorkspaceFiles({
       )}
       <FileTreeFilter
         gitFiles={git?.files}
+        onReview={review}
         inputRef={filterRef}
         open={open}
         value={filter}
@@ -475,7 +512,7 @@ function WorkspaceFiles({
         onOpenFile={onOpenFile}
         workspace={workspacePath}
         prepareMention={prepareMention}
-        onMenu={(event, file, mention) => openRowMenu(event, { ...file, kind: 'file' }, true, mention)}
+        onMenu={(event, file, mention, option) => openRowMenu(event, { ...file, kind: 'file' }, true, mention, option)}
       />
         <div className="files-body" hidden={Boolean(filter.trim())}>
           {error !== null ? (
@@ -517,6 +554,7 @@ function WorkspaceFiles({
                     status={row.kind === 'file' ? git?.files.get(row.path)
                       : git?.folders.has(row.path) ? changedFolder : undefined}
                     selected={row.path === activePath} nodes={rowRefs}
+                    review={row.kind === 'file' && git?.files.has(row.path) ? review : undefined}
                     mentions={prepareMention && row.kind === 'file' ? mentions : undefined}
                     onFocus={selectTreePath} onActivate={activateRow} onMenu={openRowMenu} />
                 ))}
@@ -530,8 +568,9 @@ function WorkspaceFiles({
 
 // Roving focus and viewer changes affect at most two rows. Keep the remaining
 // icons and refs intact, including while the file filter is being edited.
-const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus, onActivate, onMenu, mentions, status }: {
+const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus, onActivate, onMenu, mentions, status, review }: {
   status?: FileGitBadge;
+  review?: (path: string, anchor: HTMLElement) => void;
   mentions?: ReturnType<typeof useFileMention>;
   row: FileTreeRow;
   active: boolean;
@@ -539,7 +578,7 @@ const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus,
   nodes: RefObject<Map<string, HTMLDivElement>>;
   onFocus: (path: string) => void;
   onActivate: (row: FileTreeRow) => void;
-  onMenu: (event: ReactMouseEvent<HTMLDivElement>, row: FileTreeRow) => void;
+  onMenu: (event: ReactMouseEvent<HTMLDivElement> | ReactKeyboardEvent<HTMLDivElement>, row: FileTreeRow) => void;
 }) {
   const isDirectory = row.kind === 'directory';
   return (
@@ -563,12 +602,23 @@ const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus,
       data-tree-expanded={
         isDirectory ? (row.expanded ? 'true' : 'false') : undefined
       }
-      aria-keyshortcuts={mentions ? 'Shift+Enter' : undefined}
-      aria-description={mentions ? 'Shift+Enter adds this file path to the prompt.' : undefined}
-      onPointerDown={mentions && ((event) => mentions.start(event, row.path))}
-      onKeyDown={mentions && ((event) => { mentions.key(event, row.path); })}
+      {...fileActionKeys(!!mentions, !!review)}
+      onPointerDown={mentions && ((event) => {
+        if (!(event.target as Element).closest('[data-files-review]')) mentions.start(event, row.path);
+      })}
+      onKeyDown={(event) => {
+        if (review && fileActionsKey(event) && !event.defaultPrevented &&
+            !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+          if (!event.repeat) onMenu(event, row);
+          return;
+        }
+        mentions?.key(event, row.path);
+      }}
       onFocus={() => onFocus(row.path)}
-      onClick={() => onActivate(row)}
+      onClick={(event) => {
+        if (review && (event.target as Element).closest('[data-files-review]')) review(row.path, event.currentTarget);
+        else onActivate(row);
+      }}
       onContextMenu={(event) => onMenu(event, row)}
     >
       <span className="files-row-chevron" aria-hidden="true">
@@ -592,7 +642,9 @@ const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus,
         )}
       </span>
       <span className="files-row-name">{row.name}</span>
-      {status && <span className="files-git-mark" aria-hidden="true" data-git={status.tone} title={status.label}>{status.mark}</span>}
+      {status && <span className="files-git-mark" aria-hidden="true" data-git={status.tone}
+        data-files-review={review ? '' : undefined}
+        title={review ? status.label + ' · Review uncommitted change' : status.label}>{status.mark}</span>}
     </div>
   );
 });

@@ -1092,6 +1092,9 @@ impl Host {
         if !matches!(event, Event::Mouse(_)) {
             self.state.tab_pointer.clear();
             self.state.scrollbar_input = None;
+            if let Some(menu) = self.state.timeline_menu_mut() {
+                menu.pointer.release();
+            }
         }
         if matches!(event, Event::FocusLost) {
             if matches!(self.state.overlay, Overlay::DirectoryCopy(_))
@@ -1280,6 +1283,23 @@ impl Host {
                     self.state.handle_mouse(mouse.kind);
                     return true;
                 }
+                if !wheel
+                    && self
+                        .state
+                        .timeline_menu()
+                        .is_some_and(|menu| menu.review.is_none())
+                {
+                    use crossterm::event::MouseButton;
+                    let click = matches!(
+                        mouse.kind,
+                        MouseEventKind::Down(MouseButton::Left)
+                            | MouseEventKind::Up(MouseButton::Left)
+                    );
+                    let blocked = blocked
+                        || !self.state.view.mouse_capture
+                        || click && !self.timeline_revision_current();
+                    return self.state.timeline_pick(mouse, blocked);
+                }
                 let review = self.state.displayed_diff().is_some();
                 if let Overlay::Diff(menu) = &mut self.state.overlay {
                     if blocked || !self.state.view.mouse_capture || !review {
@@ -1317,7 +1337,7 @@ impl Host {
             Event::Resize(_, _) => {
                 self.state.invalidate_permission_frame();
                 if let Some(menu) = self.state.timeline_menu_mut() {
-                    menu.painted = None;
+                    menu.invalidate_rows();
                     if let Some(review) = &mut menu.review {
                         review.reset();
                     }

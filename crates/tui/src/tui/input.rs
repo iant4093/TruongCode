@@ -175,7 +175,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X Y or /paste-image", "Stage one local clipboard image · /detach to remove"),
     ("Ctrl+X X or /export", "Save visible prompts and replies · Ctrl+Y confirms"),
     ("Ctrl+X B or /fork", "Branch before a prompt · /fork N copies through N"),
-    ("/timeline", "Enter jumps to a prompt · Tab previews it · Ctrl+Y copies after review"),
+    ("/timeline", "Enter jumps · Tab previews · Ctrl+Y copies · F reviews a saved prompt for /fork"),
     ("/copy", "Copy the last reply · /copy id or /copy chat"),
     ("/copy dir","Review working directory · Ctrl+Y copies the full path"),
     ("/goal", "Review an objective · /goal pause, resume or clear"),

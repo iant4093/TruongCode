@@ -243,6 +243,62 @@ pub(crate) struct TreeOwner {
     checkout: std::sync::OnceLock<String>,
 }
 
+pub(crate) struct ListedChange<'a> {
+    pub(crate) session_id: uuid::Uuid,
+    pub(crate) path: &'a str,
+    pub(crate) code: &'a str,
+}
+
+fn review_commands_allowed(path: &str, shell: &dyn Fn(&str) -> bool) -> bool {
+    let diff = "git diff --no-color --no-ext-diff --no-textconv --ignore-submodules=all -M -C --find-copies-harder --relative";
+    ["git rev-parse", "git rev-parse --show-toplevel",
+        "git rev-parse --verify --quiet --end-of-options HEAD^{commit}",
+        "git status --porcelain=v1 --ignore-submodules=all -z --untracked-files=all --no-renames -- .",
+        "git diff", "git diff --name-status", "git diff --numstat", diff,
+        &format!("git diff -- {path}"),
+        &format!("{diff} --name-status -z HEAD -- ."),
+        &format!("{diff} --numstat -z HEAD -- {path}"),
+        &format!("{diff} --unified=3 --src-prefix=a/ --dst-prefix=b/ HEAD -- {path}"),
+    ].into_iter().all(shell)
+}
+
+// A replaced file can still have the exact same porcelain status. Verify
+// its physical identity and a no-follow, single-link regular file open too.
+fn change_stamp(root: &Path, name: &str) -> Option<(String, std::time::SystemTime, u64)> {
+    let path = root.join(name);
+    opencode_storage::guarded_file::read_regular_prefix(
+        &root.canonicalize().ok()?,
+        Path::new(name),
+        0,
+    )?;
+    let metadata = path.symlink_metadata().ok()?;
+    Some((
+        crate::file_identity::stamp(&path, false, true)?,
+        metadata.modified().ok()?,
+        metadata.len(),
+    ))
+}
+
+fn status_for(
+    root: &Path,
+    inventory: Option<&Inventory>,
+    paths: &[&str],
+    allowed: &dyn Fn(&str) -> bool,
+    shell: &dyn Fn(&str) -> bool,
+) -> Option<ListedGitStatus> {
+    match inventory {
+        Some(i) => opencode_storage::git_review::listed_worktree_status(
+            root,
+            i.primary(),
+            paths,
+            allowed,
+            shell,
+        ),
+        None => opencode_storage::git_review::listed_git_status(root, paths, allowed, shell),
+    }
+    .ok()
+}
+
 impl TreeOwner {
     pub(crate) fn capture(runtime: &Arc<Runtime>) -> Option<Arc<Self>> {
         Some(Arc::new(Self {
@@ -270,6 +326,63 @@ impl TreeOwner {
         inventory: Option<&Inventory>,
         active: impl Fn() -> bool,
     ) -> Option<ListedGitStatus> {
+        self.with_access(runtime, agent, inventory, active, |allowed, shell| {
+            let paths: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
+            status_for(&runtime.workspace_root, inventory, &paths, allowed, shell)
+        })
+    }
+
+    /// Reuse the existing bounded uncommitted review, granting only the
+    /// listed path. A missing side or a rename must not select its neighbor.
+    pub(crate) fn review(
+        &self,
+        runtime: &Arc<Runtime>,
+        agent: Option<Arc<dyn PermissionRequester>>,
+        change: ListedChange<'_>,
+        inventory: Option<&Inventory>,
+        active: impl Fn() -> bool,
+    ) -> Option<opencode_storage::review::SessionReview> {
+        use opencode_storage::review::{ReviewFileStatus, ReviewSource};
+
+        self.with_access(runtime, agent, inventory, active, |allowed, shell| {
+            let root = &runtime.workspace_root;
+            let path = change.path;
+            if !allowed(path) || !review_commands_allowed(path, shell) {
+                return None;
+            }
+            let stamp = change_stamp(root, path)?;
+            let current = || {
+                change_stamp(root, path).as_ref() == Some(&stamp)
+                    && status_for(root, inventory, &[path], allowed, shell).is_some_and(|status| {
+                        !status.partial && matches!(status.changes.as_slice(), [(0, code)] if code == change.code)
+                    })
+            };
+            if !current() {
+                return None;
+            }
+            let review = opencode_storage::git_review::review_git_changes_guarded(
+                root, change.session_id, ReviewSource::Uncommitted, None,
+                |name| (name == "." || name == path) && allowed(name),
+            ).ok()?;
+            let [file] = review.files.as_slice() else { return None };
+            if review.totals.truncated || file.path != path || file.binary || file.truncated
+                || file.diff.is_empty() || file.old_path.is_some()
+                || !matches!(file.status, ReviewFileStatus::Modified | ReviewFileStatus::Added)
+                || !current() {
+                return None;
+            }
+            Some(review)
+        })
+    }
+
+    fn with_access<T>(
+        &self,
+        runtime: &Arc<Runtime>,
+        agent: Option<Arc<dyn PermissionRequester>>,
+        inventory: Option<&Inventory>,
+        active: impl Fn() -> bool,
+        read: impl FnOnce(&dyn Fn(&str) -> bool, &dyn Fn(&str) -> bool) -> Option<T>,
+    ) -> Option<T> {
         use crate::worktrees::WorkspaceDirectory;
         use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
         use opencode_integrations::config::load_config;
@@ -380,20 +493,9 @@ impl TreeOwner {
         if !path_allowed(".") || !path_allowed(".git") {
             return None;
         }
-        let paths: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
         let allowed = |path: &str| (path != "." || current()) && path_allowed(path);
         let shell = |cmd: &str| permitted(PermissionAction::Shell, cmd);
-        let status = match inventory {
-            Some(i) => opencode_storage::git_review::listed_worktree_status(
-                root,
-                i.primary(),
-                &paths,
-                allowed,
-                shell,
-            ),
-            None => opencode_storage::git_review::listed_git_status(root, &paths, allowed, shell),
-        }
-        .ok()?;
+        let status = read(&allowed, &shell)?;
         if !current() {
             return None;
         }

@@ -181,6 +181,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'save-session-markdown': FileText,
   'import-session': FileUp,
   'import-opencode': FileUp,
+  'import-opencode-files': FileUp,
   'fork-session': GitFork,
   'delete-session': Trash2,
   undo: Undo2,

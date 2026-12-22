@@ -878,6 +878,8 @@ export interface ReviewTotals {
 
 /** Returned by `review_session` / `review_changes`: baseline + changed files + totals. */
 export interface SessionReview {
+  /** In-memory display approval, never persisted or passed to a model. */
+  review_ticket?: string;
   session_id: string;
   baseline: ReviewBaseline | null;
   files: ReviewFile[];
@@ -3189,6 +3191,34 @@ export async function pickSessionImportPath(fromOpencode = false): Promise<strin
   return typeof selected === 'string' && selected.trim().length > 0 ? selected : null;
 }
 
+/** A picker is bound to the displayed project and chat, including a new draft. */
+export interface SessionImportOwner {
+  workspacePath: string;
+  sessionId: string | null;
+}
+
+/** Native code retains the selected file. Only counts and an opaque ticket
+ * cross the bridge until the user confirms the import. */
+export interface OpenCodeImportReview {
+  ticket: string;
+  messages: number;
+  images: number;
+  documents: number;
+  attachmentBytes: number;
+}
+
+export function reviewOpenCodeImport(owner: SessionImportOwner): Promise<OpenCodeImportReview | null> {
+  return invoke<OpenCodeImportReview | null>('review_opencode_import', { owner });
+}
+
+export function confirmOpenCodeImport(owner: SessionImportOwner, ticket: string): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('confirm_opencode_import', { owner, ticket });
+}
+
+export function cancelOpenCodeImport(ticket: string): Promise<void> {
+  return invoke<void>('cancel_opencode_import', { ticket });
+}
+
 /**
  * Import a session export file as a brand-new session in the current workspace
  * (T58). Rust validates the absolute `.json` path / bounded payload, creates
@@ -3196,8 +3226,12 @@ export async function pickSessionImportPath(fromOpencode = false): Promise<strin
  * ready `WorkspaceSnapshot` (same shape as `fork_session`). The source file is
  * only read; no generic filesystem plugin is involved.
  */
-export function importSessionFile(path: string, fromOpencode = false): Promise<WorkspaceSnapshot> {
-  return invoke<WorkspaceSnapshot>('import_session_file', fromOpencode ? { path, fromOpencode } : { path });
+export function importSessionFile(
+  path: string, fromOpencode = false, owner?: SessionImportOwner,
+): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('import_session_file', {
+    path, ...(fromOpencode ? { fromOpencode } : {}), ...(owner ? { owner } : {}),
+  });
 }
 
 /** Resolve up to ten distinct chat IDs in a single bounded native lookup. */
@@ -3705,13 +3739,58 @@ export function reviewChanges(
   base: string | null = null,
   sessionId: string | null = null,
   ignoreWhitespace = false,
+  filesTarget?: FilesReviewTarget,
+  expectedWorkspace?: string,
 ): Promise<SessionReview> {
-  return invoke<SessionReview>('review_changes', {
+  if (expectedWorkspace !== undefined && (!expectedWorkspace || filesTarget)) {
+    return Promise.reject(new Error(reviewChanged));
+  }
+  const response = invoke<SessionReview>('review_changes', {
     source,
     base,
     sessionId,
     ignoreWhitespace,
+    ...(filesTarget ? { filesTarget } : {}),
+    ...(expectedWorkspace !== undefined ? { expectedWorkspace } : {}),
   });
+  if (expectedWorkspace === undefined) return response;
+  return response.then((review) => {
+    const expectedId = sessionId ?? '00000000-0000-0000-0000-000000000000';
+    if (review?.session_id !== expectedId || review.source !== source) {
+      throw new Error('This result belongs to a different review. Refresh Review and try again.');
+    }
+    if (review.ignore_whitespace !== ignoreWhitespace || !validReviewTicket(review.review_ticket) ||
+        (source === 'branch' && base !== null && review.base !== base)) {
+      throw new Error(reviewChanged);
+    }
+    return review;
+  });
+}
+
+const reviewChanged = 'The review changed. Refresh Review and try again.';
+
+function validReviewTicket(ticket: unknown): ticket is string {
+  return typeof ticket === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(ticket);
+}
+
+/** The host binds this explicit choice to the displayed bytes before showing Save. */
+export async function prepareReviewExport(
+  reviewTicket: string | undefined,
+  scope: { kind: 'all' } | { kind: 'file'; path: string },
+): Promise<string> {
+  if (!validReviewTicket(reviewTicket)) throw new Error(reviewChanged);
+  const saveTicket = await invoke<string>('prepare_review_export', { reviewTicket, scope });
+  if (!validReviewTicket(saveTicket)) throw new Error(reviewChanged);
+  return saveTicket;
+}
+
+/** The destination is the only choice remaining. A null path discards the approval. */
+export async function exportReviewedPatch(saveTicket: string, path: string | null): Promise<ReviewPatchExport | null> {
+  if (!validReviewTicket(saveTicket)) throw new Error(reviewChanged);
+  const result = await invoke<ReviewPatchExport | null>('export_reviewed_patch', { saveTicket, path });
+  if (path !== null && !result) throw new Error(reviewChanged);
+  return result;
 }
 
 /**
@@ -4187,6 +4266,13 @@ export interface WorkspaceTreeListing {
   git_scope?: 'managed' | 'refresh';
   /** Literal indices in this response, paired with porcelain v1 status codes. */
   git_status?: { changes: Array<[number, string]>; partial: boolean };
+}
+
+/** A changed file from a current opt-in Files listing. */
+export interface FilesReviewTarget {
+  expectedWorkspace: string;
+  statusTicket: string;
+  path: string;
 }
 
 /** One editor the host can open workspace files/folders in. */

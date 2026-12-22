@@ -63,6 +63,7 @@ export type PaletteCommandId =
   | 'save-session-markdown'
   | 'import-session'
   | 'import-opencode'
+  | 'import-opencode-files'
   | 'fork-session'
   | 'delete-session'
   | 'undo'
@@ -172,6 +173,7 @@ export interface PaletteCommandInput {
   draftWorktree?: { workspace: string; branch: string; blocked?: string };
   hasActiveTab?: boolean;
   closeSessionBlocked?: string;
+  importBlocked?: string;
   hasOtherTabs?: boolean;
   canReopenTab?: boolean;
   snoozedCount?: number;
@@ -218,6 +220,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   const noSession = hasSession ? undefined : 'No active session';
   const primaryOnly = noSession ?? (input.worker ? 'Open a primary chat' : undefined);
   const busyReason = busy ? 'Unavailable while a turn is running' : undefined;
+  const importBlocked = busyReason ?? input.importBlocked;
   const titleBlocked = noSession ?? busyReason ?? input.titleGenerationBlocked;
   const speedBlocked = input.worker ? 'Open a primary chat' : busyReason ??
     (input.fast ? input.fast.blocked : 'This model does not offer Fast mode');
@@ -411,16 +414,24 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       label: 'Import session JSON…',
       description: 'Import a session export as a new thread',
       keywords: ['import', 'upload', 'open', 'json', 'load', 'backup'],
-      disabled: busy,
-      disabledReason: busyReason,
+      disabled: !!importBlocked,
+      disabledReason: importBlocked,
     },
     {
       id: 'import-opencode',
       label: 'Import OpenCode conversation (text only)…',
       description: 'Bring visible user and assistant text into a new thread',
       keywords: ['opencode', 'json', 'migrate', 'import'],
-      disabled: busy,
-      disabledReason: busyReason,
+      disabled: !!importBlocked,
+      disabledReason: importBlocked,
+    },
+    {
+      id: 'import-opencode-files',
+      label: 'Import OpenCode conversation with files…',
+      description: 'Review embedded user images and PDFs before importing',
+      keywords: ['opencode', 'images', 'pdf', 'media', 'attachments', 'migrate', 'json'],
+      disabled: !!importBlocked,
+      disabledReason: importBlocked,
     },
     {
       id: 'fork-session',

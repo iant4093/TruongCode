@@ -1,4 +1,8 @@
 use super::{directory_copy::draw, *};
+#[path = "timeline_fork.rs"]
+mod timeline_fork;
+#[path = "timeline_rows.rs"]
+mod timeline_rows;
 use opencode_core::{Message, MessagePart, Role};
 
 async fn source(provider: &MockAnthropic, text: &str) -> (TuiFixture, Host, Message) {

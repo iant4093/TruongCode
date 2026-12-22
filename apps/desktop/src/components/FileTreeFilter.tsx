@@ -4,7 +4,7 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 import { FileText, Loader2, RefreshCw, Search, X } from 'lucide-react';
-import type { FileGitBadge } from '../lib/fileTreeGit';
+import { fileActionKeys, fileActionsKey, type FileGitBadge } from '../lib/fileTreeGit';
 import type { PrepareFileMention } from '../lib/fileMention';
 import type { ContextMenuItem } from './ContextMenu';
 import { useFileMention } from './FileMention';
@@ -24,6 +24,7 @@ interface FilterResponse {
 
 export function FileTreeFilter({
   gitFiles,
+  onReview,
   inputRef,
   open,
   value,
@@ -38,6 +39,7 @@ export function FileTreeFilter({
   onMenu,
 }: {
   gitFiles?: ReadonlyMap<string, FileGitBadge>;
+  onReview?: (path: string, anchor: HTMLElement) => void;
   inputRef: RefObject<HTMLInputElement | null>;
   open: boolean;
   value: string;
@@ -49,7 +51,8 @@ export function FileTreeFilter({
   onOpenFile: (path: string) => void;
   workspace?: string;
   prepareMention?: PrepareFileMention;
-  onMenu: (event: MouseEvent<HTMLDivElement>, file: WorkspaceFileMatch, mention?: ContextMenuItem | null) => void;
+  onMenu: (event: MouseEvent<HTMLDivElement> | KeyboardEvent<HTMLInputElement>, file: WorkspaceFileMatch,
+    mention?: ContextMenuItem | null, option?: HTMLElement) => void;
 }) {
   const listId = useId();
   const query = value.trim();
@@ -94,6 +97,7 @@ export function FileTreeFilter({
   const mentions = useFileMention(visible && !loading && !composing ? prepareMention : undefined,
     'files', workspace, request);
   const activeId = visible && !loading && files[index] ? optionId(index) : undefined;
+  const reviewable = !!(activeId && onReview && gitFiles?.has(files[index].path));
 
   useEffect(() => {
     if (activeId) document.getElementById(activeId)?.scrollIntoView?.({ block: 'nearest' });
@@ -114,6 +118,11 @@ export function FileTreeFilter({
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
     if (composing || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
       event.stopPropagation();
+      return;
+    }
+    if (activeId && reviewable && fileActionsKey(event) && !event.defaultPrevented) {
+      const option = document.getElementById(activeId);
+      if (option && !event.repeat) onMenu(event, files[index], mentions.item(option, files[index].path), option);
       return;
     }
     if (activeId && mentions.key(event, files[index].path)) return;
@@ -146,8 +155,7 @@ export function FileTreeFilter({
           aria-expanded={visible}
           aria-controls={visible ? listId : undefined}
           aria-activedescendant={activeId}
-          aria-keyshortcuts={activeId && prepareMention ? 'Shift+Enter' : undefined}
-          aria-description={activeId && prepareMention ? 'Shift+Enter adds the matching file path to the prompt.' : undefined}
+          {...fileActionKeys(!!activeId && !!prepareMention, reviewable)}
           value={value}
           onChange={(event) => edit(event.currentTarget.value)}
           onCompositionStart={() => setComposing(true)}
@@ -209,10 +217,16 @@ export function FileTreeFilter({
                   aria-label={status ? `${file.path}, ${status.label}` : file.path}
                   title={file.path}
                   className={'files-row is-file' + (selected ? ' is-active' : '') + (current ? ' is-open' : '')}
-                  onPointerDown={(event) => mentions.start(event, file.path)}
+                  onPointerDown={(event) => {
+                    if (!(event.target as Element).closest('[data-files-review]')) mentions.start(event, file.path);
+                  }}
                   onMouseDown={(event) => event.preventDefault()}
                   onMouseMove={() => { if (!loading) setPickedPath(file.path); }}
-                  onClick={() => pick(file)}
+                  onClick={(event) => {
+                    if (status && onReview && (event.target as Element).closest('[data-files-review]')) {
+                      if (inputRef.current) onReview(file.path, inputRef.current);
+                    } else pick(file);
+                  }}
                   onContextMenu={(event) => {
                     event.preventDefault();
                     event.stopPropagation();
@@ -226,7 +240,9 @@ export function FileTreeFilter({
                   </span>
                   <span className="files-row-name">{file.name}</span>
                   {file.dir && <span className="files-filter-dir">{file.dir}</span>}
-                  {status && <span className="files-git-mark" aria-hidden="true" data-git={status.tone} title={status.label}>{status.mark}</span>}
+                  {status && <span className="files-git-mark" aria-hidden="true" data-git={status.tone}
+                    data-files-review={onReview ? '' : undefined}
+                    title={onReview ? status.label + ' · Review uncommitted change' : status.label}>{status.mark}</span>}
                 </div>
               );
             })}

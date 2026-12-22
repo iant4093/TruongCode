@@ -169,3 +169,28 @@ it('keeps a pathological combining sequence bounded without cutting a surrogate 
   type('x'.repeat(255) + '😀');
   expect(input().value).toBe('x'.repeat(255));
 });
+
+it('discards a scheduled sparse search on close and uses the latest query after reopening', () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  let now = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => now += 8);
+  const first = 'q'.repeat(32_767);
+  render(first + 'ßAB' + first);
+  trigger().focus();
+  act(() => trigger().click());
+  type('a');
+  expect(status()).toBe('Searching…');
+  expect(key('Escape')).toBe(true);
+  expect(document.activeElement).toBe(trigger());
+  act(() => vi.runAllTimers());
+  expect(input()).toBeNull();
+  expect(hit()).toBeUndefined();
+  act(() => trigger().click());
+  type('q');
+  type('qssab');
+  expect(status()).toBe('Searching…');
+  act(() => vi.runAllTimers());
+  expect(status()).toBe('1 of 1');
+  expect(hit()).toBe('qßAB');
+  expect(document.activeElement).toBe(input());
+});

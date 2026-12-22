@@ -1635,6 +1635,12 @@ pub struct AppState {
     pub(super) media_history: super::media::MediaHistory,
     // A text row within a multipart request is not a complete prompt.
     pub(super) partial_prompts: HashSet<usize>,
+    // Only a restored row or explicit persisted steer receipt proves
+    // which message an interactive Timeline fork should start before.
+    pub(super) prompt_rows: HashMap<usize, Uuid>,
+    // Steer receipts and live sends do not carry persisted timestamps.
+    // Never substitute their local arrival time.
+    pub(super) prompt_times: HashMap<Uuid, (usize, i64)>,
     pub(super) pending_files: crate::cli::attachments::PendingFiles,
     pub(super) prompt_images: Option<super::thumbnail::PromptImages>,
     pub(super) session_images: Option<super::thumbnail::session::SessionImages>,
@@ -1798,6 +1804,8 @@ impl AppState {
             followups: Default::default(),
             media_history: Default::default(),
             partial_prompts: Default::default(),
+            prompt_rows: Default::default(),
+            prompt_times: Default::default(),
             pending_files: Default::default(),
             prompt_images: None,
             session_images: None,
@@ -2014,6 +2022,8 @@ impl AppState {
         self.mini_turn = None;
         self.media_history = Default::default();
         self.partial_prompts.clear();
+        self.prompt_rows.clear();
+        self.prompt_times.clear();
         self.session_images = None;
         self.folded_summaries.clear();
         self.expanded_prompt = None;
@@ -2091,8 +2101,10 @@ impl AppState {
         // large outputs or images. A missing batch cannot consume a later one.
         let mut pending: HashMap<_, VecDeque<_>> = HashMap::new();
         for message in messages {
-            if self.session_id == Some(message.session_id) {
-                self.restored_rows.insert(message.id);
+            let owned = self.session_id == Some(message.session_id);
+            let first_seen = owned && self.restored_rows.insert(message.id);
+            if owned && !first_seen {
+                self.prompt_times.remove(&message.id);
             }
             self.restore_usage(message);
             let mut first_call = true;
@@ -2109,6 +2121,14 @@ impl AppState {
                     (Role::User, MessagePart::Text { text }) if !text.is_empty() => {
                         if message.parts.len() != 1 || self.session_id != Some(message.session_id) {
                             self.partial_prompts.insert(self.transcript.len());
+                        } else {
+                            self.prompt_rows.insert(self.transcript.len(), message.id);
+                            if first_seen {
+                                self.prompt_times.insert(
+                                    message.id,
+                                    (self.transcript.len(), message.created_at),
+                                );
+                            }
                         }
                         self.transcript
                             .push(TranscriptEntry::User { text: text.clone() });
@@ -2577,6 +2597,10 @@ impl AppState {
                 text, message_id, ..
             } => {
                 self.restored_rows.insert(*message_id);
+                self.prompt_times.remove(message_id);
+                if self.session_id.is_some() {
+                    self.prompt_rows.insert(self.transcript.len(), *message_id);
+                }
                 self.transcript
                     .push(TranscriptEntry::User { text: text.clone() });
             }
@@ -4127,7 +4151,7 @@ impl AppState {
                     if menu.review.is_some() {
                         return;
                     }
-                    menu.painted = None;
+                    menu.invalidate_rows();
                 }
                 // Flatten just the cursor arithmetic, not all matching text.
                 let current = counts.iter().take(*selected).sum::<usize>() + *occurrence;

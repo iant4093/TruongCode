@@ -5,6 +5,7 @@ use crate::{
     tui::{
         clipboard::MAX_BYTES,
         export::VisibleText,
+        fork_picker::{self, Picker},
         state::{AppState, Overlay, TranscriptEntry},
     },
 };
@@ -25,6 +26,7 @@ pub struct Menu {
     mode: opencode_core::AgentMode,
     pub(in crate::tui) allowed: HashSet<usize>,
     pub(in crate::tui) painted: Option<Source>,
+    pub(in crate::tui) pointer: super::timeline_rows::Pointer,
     pub(in crate::tui) review: Option<Review>,
 }
 
@@ -69,8 +71,14 @@ impl Menu {
             mode: state.mode,
             allowed,
             painted: None,
+            pointer: Default::default(),
             review: None,
         }
+    }
+
+    pub(in crate::tui) fn invalidate_rows(&mut self) {
+        self.pointer.bind(None);
+        self.painted = None;
     }
 
     pub(in crate::tui) fn current(&self, state: &AppState) -> bool {
@@ -95,6 +103,7 @@ impl Menu {
 pub(in crate::tui) struct Source {
     pub(in crate::tui) index: usize,
     pub(in crate::tui) text: Zeroizing<String>,
+    pub(in crate::tui) message: Option<Uuid>,
 }
 
 impl Source {
@@ -129,8 +138,26 @@ impl Source {
         Some((index, text))
     }
 
+    fn fork_message(state: &AppState, index: usize, text: &str) -> Option<Uuid> {
+        let id = *state.prompt_rows.get(&index)?;
+        if id.is_nil()
+            || state.queued().is_some()
+            || !fork_picker::editable_text(text)
+            || state
+                .prompt_rows
+                .values()
+                .filter(|&&other| other == id)
+                .nth(1)
+                .is_some()
+        {
+            return None;
+        }
+        Some(id)
+    }
+
     pub(in crate::tui) fn current(&self, state: &AppState) -> bool {
         Self::visible(state) == Some((self.index, self.text.as_str()))
+            && Self::fork_message(state, self.index, &self.text) == self.message
     }
 }
 
@@ -151,6 +178,7 @@ impl Page {
 #[derive(Clone, PartialEq)]
 pub(in crate::tui) struct Review {
     pub(in crate::tui) source: Source,
+    pub(in crate::tui) fork: Option<Box<Picker>>,
     pub(in crate::tui) page: Page,
     pub(in crate::tui) visible: bool,
     pub(in crate::tui) paste_blocked: bool,
@@ -160,6 +188,7 @@ impl Review {
     pub(in crate::tui) fn new(source: Source) -> Self {
         Self {
             source,
+            fork: None,
             page: Page::default(),
             visible: false,
             paste_blocked: false,
@@ -222,6 +251,7 @@ impl AppState {
         if let Some((index, text)) = Source::visible(self) {
             let source = Source {
                 index,
+                message: Source::fork_message(self, index, text),
                 text: Zeroizing::new(text.to_owned()),
             };
             if let Some(menu) = self.timeline_menu_mut() {
@@ -250,7 +280,12 @@ impl AppState {
                 || key.modifiers == KeyModifiers::CONTROL
                     && matches!(key.code, KeyCode::Char('c' | 'C')))
         {
-            menu.review = None;
+            if review.fork.take().is_some() {
+                review.visible = false;
+                review.paste_blocked = false;
+            } else {
+                menu.review = None;
+            }
             self.suppress_repeat = true;
             return true;
         }

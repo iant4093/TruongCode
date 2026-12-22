@@ -6,7 +6,7 @@ use opencode_core::{normalize_path, now_millis};
 use opencode_storage::stats::{read_stats, Stats};
 use serde::Serialize;
 
-use super::{runtime, CliError, EXIT_SUCCESS};
+use super::{print_json_listing, print_listing, runtime, CliError};
 
 /// Milliseconds in a UTC calendar day.
 pub const DAY: i64 = 86_400_000;
@@ -116,13 +116,11 @@ pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
             to,
         )?,
     };
-    let mut out = io::stdout().lock();
     if args.json {
-        writeln!(out, "{}", serde_json::to_string(&report)?)?;
+        print_json_listing(&report)
     } else {
-        render(&mut out, &args, &report)?;
+        print_listing(|out| render(out, &args, &report))
     }
-    Ok(EXIT_SUCCESS)
 }
 
 fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result<()> {

@@ -559,6 +559,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             review_session,
             review_changes,
             export_review_patch,
+            commands::prepare_review_export,
+            commands::export_reviewed_patch,
             new_session,
             begin_new_thread,
             restore_new_thread_selection,

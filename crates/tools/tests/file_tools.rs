@@ -4929,3 +4929,210 @@ async fn successful_edit_does_not_implicitly_reopen_a_read_denied_file_for_diagn
     }
     assert_eq!(lsp.calls(), vec![h.root().join("public/file.rs")]);
 }
+
+#[tokio::test]
+async fn git_pure_rename_pairs_both_permissions_and_preserves_the_exact_bytes() {
+    let h = Harness::new(AgentMode::Build);
+    let old = h.write_fixture("old name.txt", b"one\r\ntwo");
+    let new = h.resolve("sub/new name.txt");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o750)).unwrap();
+    }
+    let patch = ApplyPatchTool::new();
+    let args = json!({"patch":"diff --git a/old name.txt b/sub/new name.txt\nsimilarity index 100%\nrename from old name.txt\nrename to sub/new name.txt\n"});
+    let paths = patch.affected_paths(&args);
+    assert_eq!(paths.len(), 2);
+    assert!(paths[0].ends_with("old name.txt") && paths[1].ends_with("sub/new name.txt"));
+    patch.execute(args, &h.ctx).await.unwrap();
+    assert!(!old.exists());
+    assert_eq!(std::fs::read(&new).unwrap(), b"one\r\ntwo");
+    assert_eq!(
+        h.permissions.requests(),
+        vec![
+            (PermissionAction::Edit, normalize_path(&old)),
+            (PermissionAction::Edit, normalize_path(&new))
+        ]
+    );
+    assert_eq!(h.snapshots.calls().len(), 1);
+    assert_eq!(h.snapshots.calls()[0].paths, vec![old.clone(), new.clone()]);
+    assert!(h.tracker.get(&old).is_none());
+    assert_eq!(h.tracker.get(&new).unwrap().hash, hash_of(b"one\r\ntwo"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(new.metadata().unwrap().permissions().mode() & 0o777, 0o750);
+    }
+}
+
+#[tokio::test]
+async fn git_rename_with_edits_accepts_git_output_and_preserves_other_changes() {
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", repo.path().join("absent.gitconfig"))
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args([
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.quotePath=true",
+                "-c",
+                "core.hooksPath=.git/hooks-disabled",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&["init", "-q", "--template=", "."]);
+    let before = "same line\nanother same line\nsame third line\nremove\nlast common line\n";
+    let after = before.replace("remove", "add");
+    let old = "old name.md";
+    let new = "new name.md";
+    std::fs::write(repo.path().join(old), before).unwrap();
+    std::fs::write(repo.path().join("other.md"), "old\n").unwrap();
+    git(&["add", "--all"]);
+    let tree = git(&["write-tree"]);
+    std::fs::remove_file(repo.path().join(old)).unwrap();
+    std::fs::write(repo.path().join(new), &after).unwrap();
+    std::fs::write(repo.path().join("other.md"), "updated\n").unwrap();
+    git(&["add", "--all"]);
+    let diff = git(&[
+        "diff",
+        "--cached",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--find-renames",
+        tree.trim(),
+        "--",
+    ]);
+    assert!(
+        diff.contains("rename from old name.md") && diff.contains("rename to new name.md"),
+        "{diff}"
+    );
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture(old, before);
+    h.write_fixture("other.md", "old\n");
+    let args = json!({"patch":diff});
+    ApplyPatchTool::new().execute(args, &h.ctx).await.unwrap();
+    assert!(!h.exists(old));
+    assert_eq!(h.read_fixture(new), after);
+    assert_eq!(h.read_fixture("other.md"), "updated\n");
+    assert_eq!(h.snapshots.calls().len(), 1);
+    assert_eq!(h.permissions.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn git_renames_decode_quoted_utf8_without_split_or_retarget() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("guide-東京.txt", "old\n");
+    let diff = r#"diff --git "a/guide-\346\235\261\344\272\254.txt" b/directory b/name.txt
+similarity index 60%
+rename from "guide-\346\235\261\344\272\254.txt"
+rename to directory b/name.txt
+index 1234..6789 100644
+--- "a/guide-\346\235\261\344\272\254.txt"
++++ b/directory b/name.txt
+@@ -1 +1 @@
+-old
++new
+"#;
+    ApplyPatchTool::new()
+        .execute(json!({"patch":diff}), &h.ctx)
+        .await
+        .unwrap();
+    assert!(!h.exists("guide-東京.txt"));
+    assert_eq!(h.read_fixture("directory b/name.txt"), "new\n");
+}
+
+#[tokio::test]
+async fn git_rename_unknown_or_conflicting_operations_never_partially_apply() {
+    for suffix in [
+        "diff --git a/x b/y\nsimilarity index 100%\nrename from x\n",
+        "diff --git a/x b/y\nsimilarity index 100%\nrename from x\nrename to z\n",
+        "diff --git a/x b/y\nsimilarity index 80%\nrename from x\nrename to y\n",
+        "diff --git a/x b/y\nrename from x\nrename to y\n--- a/x\n+++ b/z\n@@ -1 +1 @@\n-old\n+new\n",
+        "diff --git a/x b/y\nsimilarity index 100%\ncopy from x\ncopy to y\n",
+        "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n",
+        "diff --git a/x b/x\nBinary files a/x and b/x differ\n",
+        "diff --git a/x b/x\nindex aaaa..bbbb 120000\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+link\n",
+        "rename from x\nrename to y\n",
+        "diff --git a/x b/y\nsimilarity index 100%\nrename from x\nrename to \"\\057other\"\n",
+        "diff --git a/x b/y\nsimilarity index 100%\nrename from x\nrename to \"\\300\\277\"\n",
+        "--- a/x\tother\n+++ b/x\tother\n@@ -1 +1 @@\n-old\n+new\n",
+        "--- a/x\t2026-01-01 00:00:00 data\n+++ b/x\t2026-01-01 00:00:00 data\n@@ -1 +1 @@\n-old\n+new\n",
+        "diff --git a/x b/x\n--- a/other\n+++ b/other\n@@ -1 +1 @@\n-old\n+new\n",
+    ] {
+        let h=Harness::new(AgentMode::Build);
+        h.write_fixture("first","old\n");
+        h.write_fixture("x","old\n");
+        let input=format!("--- a/first\n+++ b/first\n@@ -1 +1 @@\n-old\n+new\n{suffix}");
+        let args=json!({"patch":input});
+        let tool=ApplyPatchTool::new();
+        assert!(tool.affected_paths(&args).is_empty(),"{suffix}");
+        assert!(tool.execute(args,&h.ctx).await.is_err());
+        assert!(h.permissions.requests().is_empty() && h.snapshots.calls().is_empty());
+        assert_eq!(h.read_fixture("first"),"old\n");
+        assert_eq!(h.read_fixture("x"),"old\n");
+        assert!(!h.exists("y"));
+    }
+}
+
+#[tokio::test]
+async fn git_rename_refuses_escapes_denials_stale_sources_and_existing_destinations() {
+    let h = Harness::new(AgentMode::Build);
+    let x = h.write_fixture("x", "data\n");
+    h.write_fixture("taken", "keep");
+    let args = |name: &str| json!({"patch":format!("diff --git a/x b/{name}\nsimilarity index 100%\nrename from x\nrename to {name}\n")});
+    let tool = ApplyPatchTool::new();
+    assert!(tool.execute(args("../outside"), &h.ctx).await.is_err());
+    assert!(h.permissions.requests().is_empty());
+    h.permissions.deny_target_containing("denied");
+    assert!(matches!(
+        tool.execute(args("denied"), &h.ctx).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    assert!(tool.execute(args("taken"), &h.ctx).await.is_err());
+    h.tracker.record(&x, "stale");
+    assert!(matches!(
+        tool.execute(args("other"), &h.ctx).await,
+        Err(ToolError::StaleFile(_))
+    ));
+    assert!(h.snapshots.calls().is_empty());
+    assert_eq!(h.read_fixture("x"), "data\n");
+    assert_eq!(h.read_fixture("taken"), "keep");
+    assert!(!h.exists("other") && !h.exists("denied"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn patch_path_spaces_never_select_a_trimmed_sibling() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("x", "old\n");
+    h.write_fixture(" x", "old\n");
+    h.write_fixture("x ", "old\n");
+    let tool = ApplyPatchTool::new();
+    tool.execute(
+        json!({"patch":"--- a/x \n+++ b/x \n@@ -1 +1 @@\n-old\n+right\n"}),
+        &h.ctx,
+    )
+    .await
+    .unwrap();
+    tool.execute(
+        json!({"patch":"*** Begin Patch\n*** Update File:  x\n@@\n-old\n+left\n*** End Patch"}),
+        &h.ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.read_fixture("x"), "old\n");
+    assert_eq!(h.read_fixture(" x"), "left\n");
+    assert_eq!(h.read_fixture("x "), "right\n");
+}

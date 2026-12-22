@@ -298,7 +298,7 @@ output_cost_per_mtok = 0.0
             .join(format!("{hash}.json"))
     }
 
-    async fn run(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    fn command(&self, args: &[&str]) -> TokioCommand {
         let mut command = TokioCommand::new(env!("CARGO_BIN_EXE_opencode-rs"));
         command
             .args(args)
@@ -318,6 +318,11 @@ output_cost_per_mtok = 0.0
             .env_remove("OPENCODE_RS_LOG")
             .stdin(Stdio::null())
             .kill_on_drop(true);
+        command
+    }
+
+    async fn run(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+        let mut command = self.command(args);
         for (key, value) in extra_env {
             command.env(*key, *value);
         }
@@ -2189,6 +2194,166 @@ async fn review_handles_non_git_empty_repos_and_cross_workspace_sessions_cleanly
 // ---------------------------------------------------------------------------
 // 7. `sessions --search` / `--limit`
 // ---------------------------------------------------------------------------
+
+async fn output_without_reader(env: &CliEnv, args: &[&str]) -> Output {
+    // Drop the read handle before spawning so even a single-line result
+    // encounters the closed pipe. No shell and no timing dependence.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = env
+        .command(args)
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn closed_stdout(env: &CliEnv, args: &[&str]) {
+    let result = output_without_reader(env, args).await;
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "{args:?} {}",
+        stderr_of(&result)
+    );
+    assert!(result.stderr.is_empty(), "{args:?} {}", stderr_of(&result));
+}
+
+#[tokio::test]
+async fn read_only_inventories_handle_early_pipe_exit_without_changing_output_or_state() {
+    let env = CliEnv::new();
+    let row = env.seed_session("unchanged", TEST_MODEL);
+    let id = row.id.to_string();
+    for args in [
+        &["models"][..],
+        &["models", "--ids"],
+        &["models", "--json"],
+        &["agents", "list"],
+        &["agents", "list", "--json"],
+        &["commands", "list"],
+        &["commands", "list", "--json"],
+        &["debug", "paths"],
+        &["debug", "paths", "db"],
+        &["debug", "paths", "--json"],
+        &["debug", "config"],
+        &["debug", "config", "--json"],
+        &["debug", "agents"],
+        &["debug", "agents", "--json"],
+        &["references"],
+        &["references", "--json"],
+        &["stats"],
+        &["stats", "--json"],
+        &["session", "lineage", &id],
+        &["session", "lineage", &id, "--json"],
+    ] {
+        closed_stdout(&env, args).await;
+    }
+    let ids = env.run(&["models", "--ids"], &[]).await;
+    assert!(ids.status.success());
+    assert_eq!(
+        stdout_of(&ids),
+        "test/test-cheap\ntest/test-exported\ntest/test-model\n"
+    );
+    for report in ["agents", "config"] {
+        let pretty = env.run(&["debug", report], &[]).await;
+        assert!(pretty.status.success());
+        assert!(pretty.stdout.starts_with(b"{\n") && pretty.stdout.ends_with(b"}\n"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&pretty.stdout).unwrap(),
+            env.run_json(&["debug", report, "--json"], &[]).await
+        );
+    }
+    let inventory = env.open_repository().list_sessions().unwrap();
+    assert_eq!(inventory, [row]);
+}
+
+#[tokio::test]
+async fn inventory_pipe_exit_preserves_configuration_errors_and_warnings() {
+    let env = CliEnv::new();
+    let args = ["models", "--provider", "absent"];
+    let closed = output_without_reader(&env, &args).await;
+    let normal = env.run(&args, &[]).await;
+    assert_eq!(closed.status.code(), Some(1));
+    assert_eq!(closed.stderr, normal.stderr);
+    assert!(stderr_of(&closed).contains("Unknown catalog provider"));
+    env.write_workspace_file(
+        ".opencode/agents/Bad Name.md",
+        "---\ndescription: invalid name\n---\nNOT_FOR_STDERR\n",
+    );
+    let args = ["agents", "list"];
+    let closed = output_without_reader(&env, &args).await;
+    let normal = env.run(&args, &[]).await;
+    assert!(closed.status.success() && normal.status.success());
+    assert_eq!(closed.stderr, normal.stderr);
+    let warnings = stderr_of(&closed);
+    assert!(warnings.contains("warning:") && !warnings.contains("NOT_FOR_STDERR"));
+}
+
+#[tokio::test]
+async fn session_listing_still_reports_storage_errors_to_a_pipeline() {
+    let env = CliEnv::new();
+    std::fs::create_dir_all(env.db_path()).unwrap();
+    let result = output_without_reader(&env, &["session", "list", "--format", "json"]).await;
+    assert_eq!(result.status.code(), Some(1));
+    let error = stderr_of(&result);
+    assert!(
+        error.contains("error: ") && !error.contains("panicked"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn session_listing_survives_an_early_reader_exit_with_or_without_results() {
+    let env = CliEnv::new();
+    for args in [
+        &["sessions"][..],
+        &["session", "list", "--format", "json"],
+        &["session", "list", "--archived"],
+        &["sessions", "--search", "missing"],
+        &["sessions", "--search", "x"],
+    ] {
+        closed_stdout(&env, args).await;
+    }
+    let row = env.seed_session("Saved café", TEST_MODEL);
+    env.seed_message(
+        row.id,
+        Role::User,
+        vec![MessagePart::text("review me")],
+        1_700_000_000_000,
+    );
+    let repository = env.open_repository();
+    let before = repository.load_messages(row.id).unwrap();
+    for args in [
+        &["sessions", "--json"][..],
+        &["session", "list", "-n", "1", "--full"],
+        &["session", "list", "--limit", "0"],
+        &["sessions", "--search", "review"],
+        &["session", "list", "--format", "json", "--search", "café"],
+    ] {
+        closed_stdout(&env, args).await;
+    }
+    assert_eq!(repository.load_messages(row.id).unwrap(), before);
+    let direct = env.run(&["sessions", "--full"], &[]).await;
+    let scoped = env
+        .run(&["session", "list", "--format", "table", "--full"], &[])
+        .await;
+    assert!(direct.status.success() && scoped.status.success());
+    assert_eq!(direct.stdout, scoped.stdout);
+    assert!(stdout_of(&direct).contains("Saved café") && direct.stdout.ends_with(b"\n"));
+    let alias = env.run(&["sessions", "--json"], &[]).await;
+    let json = env.run(&["session", "list", "--format", "json"], &[]).await;
+    assert!(alias.status.success() && json.status.success());
+    assert_eq!(alias.stdout, json.stdout);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&json.stdout).unwrap()[0]["id"],
+        row.id.to_string()
+    );
+    assert!(json.stdout.ends_with(b"]\n"));
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sessions_search_ranks_titles_filters_transcripts_and_limits() {

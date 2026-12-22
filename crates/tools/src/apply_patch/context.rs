@@ -36,8 +36,7 @@ impl Chunk {
 }
 
 fn filename(name: &str) -> Result<String, ToolError> {
-    let name = name.trim();
-    if name.is_empty() || name.contains(char::is_control) {
+    if name.trim().is_empty() || name.contains(char::is_control) {
         return Err(malformed("missing or invalid file name".into()));
     }
     Ok(name.to_owned())

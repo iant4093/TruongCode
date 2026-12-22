@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { FilesPanel } from '../components/FilesPanel';
+import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { listWorkspaceTree, searchWorkspaceFiles, type WorkspaceTreeListing } from '../contract';
 import { treeGitStatus } from '../lib/fileTreeGit';
 
@@ -28,6 +29,7 @@ const result: WorkspaceTreeListing = {
 };
 const list = vi.mocked(listWorkspaceTree);
 const openFile = vi.fn();
+const reviewFile = vi.fn();
 let root: Root;
 let node: HTMLDivElement;
 
@@ -41,6 +43,7 @@ beforeEach(() => {
   root = createRoot(node);
 });
 afterEach(() => {
+  hideContextMenu();
   act(() => root.unmount());
   node.remove();
   vi.clearAllMocks();
@@ -51,7 +54,7 @@ async function render(scope = 'thread/build', tick = 0, open = true, path = work
   await act(async () => {
     root.render(createElement(FilesPanel, {
       open, workspacePath: path, watchTick: tick, statusScope: scope, activePath: null,
-      editors: [], revealLabel: 'Reveal', onClose: vi.fn(), onOpenFile: openFile,
+      editors: [], revealLabel: 'Reveal', onClose: vi.fn(), onOpenFile: openFile, onReviewFile: reviewFile,
       onOpenInEditor: vi.fn(), onReveal: vi.fn(),
     }));
   });
@@ -239,4 +242,55 @@ it('gives a neutral refresh instruction for an unverified linked checkout and re
   expect(list).toHaveBeenLastCalledWith(2000, workspace, undefined);
   expect(node.querySelector('.files-git-mark')).toBeNull();
   expect(summary()).toContain('unavailable');
+});
+
+
+function reviewMenu(target: HTMLElement) {
+  const key = new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true });
+  act(() => { target.dispatchEvent(key); });
+  return getContextMenuRequest()?.sections.flatMap(s => s.items).find(i => i.id === 'file-review');
+}
+
+it('offers review only for a changed file and drops actions from a retired listing', async () => {
+  await render();
+  expect(reviewMenu(row('added.txt'))).toBeUndefined();
+  await click();
+  expect(reviewMenu(row('src'))).toBeUndefined();
+  const selected = row('added.txt');
+  expect(selected.getAttribute('aria-keyshortcuts')).toContain('Shift+F10');
+  const item = reviewMenu(selected);
+  expect(item?.label).toBe('Review uncommitted change');
+  hideContextMenu();
+  await render(undefined, 1);
+  await item?.onSelect();
+  expect(reviewFile).not.toHaveBeenCalled();
+  act(() => { selected.querySelector<HTMLElement>('[data-files-review]')!.click(); });
+  expect(reviewFile).toHaveBeenCalledWith({
+    expectedWorkspace: workspace, statusTicket: ticket, path: 'added.txt',
+  }, selected);
+  expect(openFile).not.toHaveBeenCalled();
+  await act(async () => { selected.click(); });
+  expect(openFile).toHaveBeenCalledWith('added.txt');
+  expect(reviewFile).toHaveBeenCalledTimes(1);
+  const stale = reviewMenu(selected);
+  hideContextMenu();
+  await render('next/build');
+  await stale?.onSelect();
+  expect(reviewFile).toHaveBeenCalledTimes(1);
+});
+
+it('keeps plain Enter and IME independent from the menu key on status rows', async () => {
+  await render();
+  await click();
+  const selected = row('added.txt');
+  act(() => { selected.focus(); });
+  for (const init of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { ctrlKey: true }]) {
+    act(() => { selected.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'F10', shiftKey: true, ...init, bubbles: true, cancelable: true,
+    })); });
+    expect(getContextMenuRequest()).toBeNull();
+  }
+  act(() => { selected.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+  expect(openFile).toHaveBeenCalledWith('added.txt');
+  expect(reviewFile).not.toHaveBeenCalled();
 });

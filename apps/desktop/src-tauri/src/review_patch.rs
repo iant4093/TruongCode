@@ -181,11 +181,10 @@ pub fn assemble_review_patch(
     only: Option<&str>,
 ) -> Result<ReviewPatch, String> {
     let selected: Vec<&ReviewFile> = match only {
-        Some(raw) => {
-            let wanted = raw.trim();
+        Some(wanted) => {
             let matching: Vec<&ReviewFile> =
                 files.iter().filter(|file| file.path == wanted).collect();
-            if matching.is_empty() {
+            if matching.len() != 1 {
                 return Err("The selected file is not part of this review.".to_owned());
             }
             matching
@@ -319,6 +318,17 @@ pub fn resolve_patch_path(raw: &str) -> Result<PathBuf, String> {
 /// file in the same directory, so readers never observe a partial patch and
 /// an existing file survives a failed write untouched.
 pub fn write_review_patch_file(raw_path: &str, patch: &str) -> Result<PathBuf, String> {
+    write_review_patch_guarded(raw_path, patch, || Ok(()))
+}
+
+/// Revalidate before creating any output and immediately before publishing.
+/// Keep the caller's guard across each operation, never across the slow
+/// write and fsync. A cancelled or superseded action leaves no temp file.
+pub(crate) fn write_review_patch_guarded<G>(
+    raw_path: &str,
+    patch: &str,
+    current: impl Fn() -> Result<G, String>,
+) -> Result<PathBuf, String> {
     if patch.trim().is_empty() {
         return Err("The review patch is empty.".to_owned());
     }
@@ -340,28 +350,42 @@ pub fn write_review_patch_file(raw_path: &str, patch: &str) -> Result<PathBuf, S
         file_name.to_string_lossy(),
         Uuid::new_v4()
     ));
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
+    let mut file = {
+        let _guard = current()?;
+        OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temp_path)?;
-        file.write_all(patch.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(error) = write_result {
+            .open(&temp_path)
+            .map_err(|error| {
+                format!(
+                    "Could not write the review patch to {}: {error}",
+                    parent.display()
+                )
+            })?
+    };
+    let written = file
+        .write_all(patch.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let result = written
+        .map_err(|error| {
+            format!(
+                "Could not write the review patch to {}: {error}",
+                parent.display()
+            )
+        })
+        .and_then(|()| {
+            let _guard = current()?;
+            fs::rename(&temp_path, &path).map_err(|error| {
+                format!(
+                    "Could not save the review patch to {}: {error}",
+                    path.display()
+                )
+            })
+        });
+    if let Err(error) = result {
         let _ = fs::remove_file(&temp_path);
-        return Err(format!(
-            "Could not write the review patch to {}: {error}",
-            parent.display()
-        ));
-    }
-    if let Err(error) = fs::rename(&temp_path, &path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!(
-            "Could not save the review patch to {}: {error}",
-            path.display()
-        ));
+        return Err(error);
     }
     Ok(path)
 }
@@ -496,6 +520,42 @@ mod tests {
         // No fabricated hunk or binary payload.
         assert!(!patch.text.contains("GIT binary patch"));
         assert!(!patch.text.contains("@@"));
+    }
+
+    #[test]
+    fn exact_file_scope_never_trims_or_selects_ambiguous_siblings() {
+        let sibling = text_file("app.ts", APP_DIFF);
+        let chosen = text_file(" app.ts", "diff --git a/ app.ts b/ app.ts\n+chosen\n");
+        let files = [sibling, chosen.clone()];
+        let patch = assemble_review_patch(&files, Some(" app.ts")).expect("exact path");
+        assert_eq!(patch.files, 1);
+        assert_eq!(patch.text, chosen.diff);
+        assert!(assemble_review_patch(&files, Some("app.ts ")).is_err());
+        assert!(assemble_review_patch(&[chosen.clone(), chosen], Some(" app.ts")).is_err());
+    }
+
+    #[test]
+    fn refusal_before_any_output_or_after_sync_keeps_the_old_file_untouched() {
+        let output = tempfile::tempdir().expect("output");
+        let path = output.path().join("review.patch");
+        fs::write(&path, "original").expect("existing patch");
+        for deny in 1..=2 {
+            let calls = std::cell::Cell::new(0);
+            let saved = write_review_patch_guarded(&path.to_string_lossy(), APP_DIFF, || {
+                let next = calls.get() + 1;
+                calls.set(next);
+                assert_eq!(fs::read_dir(output.path()).expect("files").count(), next);
+                if next == deny {
+                    Err("stale".to_owned())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(saved.expect_err("stale"), "stale");
+            assert_eq!(calls.get(), deny);
+            assert_eq!(fs::read_to_string(&path).expect("file"), "original");
+            assert_eq!(fs::read_dir(output.path()).expect("files").count(), 1);
+        }
     }
 
     #[test]

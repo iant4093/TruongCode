@@ -64,3 +64,20 @@ export function treeGitStatus(listing: WorkspaceTreeListing, requested?: string)
   }
   return { files, folders, partial: status.partial || listing.truncated };
 }
+
+/** Route only explicit file-menu keys. Preserve typing, IME and editor shortcuts. */
+export function fileActionsKey(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'altKey' | 'metaKey' | 'shiftKey'>): boolean {
+  return !event.ctrlKey && !event.altKey && !event.metaKey && (
+    (event.shiftKey && event.key === 'F10') || (!event.shiftKey && event.key === 'ContextMenu')
+  );
+}
+
+export function fileActionKeys(mention: boolean, review: boolean) {
+  return {
+    'aria-keyshortcuts': [mention && 'Shift+Enter', review && 'Shift+F10'].filter(Boolean).join(' ') || undefined,
+    'aria-description': [
+      mention && 'Shift+Enter adds this file path to the prompt.',
+      review && 'Shift+F10 opens file actions to review this change.',
+    ].filter(Boolean).join(' ') || undefined,
+  };
+}

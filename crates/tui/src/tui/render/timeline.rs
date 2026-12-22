@@ -67,7 +67,12 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
     if page.top <= page.seen {
         page.seen = page.seen.max(end);
     }
-    let title = format!("Timeline · Prompt {}", review.source.index + 1);
+    let title = if let Some(picker) = &review.fork {
+        let preview = picker.preview.as_ref()?;
+        format!("Fork before prompt #{}?", preview.number)
+    } else {
+        format!("Timeline · Prompt {}", review.source.index + 1)
+    };
     let block = modal_block(title, theme.accent, &theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -87,11 +92,21 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
         theme.muted_style(),
     ));
     body.push(Line::styled(
-        "Other apps can read the clipboard",
+        if review.fork.is_some() {
+            "Copy earlier chat · draft stays unsent"
+        } else {
+            "Other apps can read the clipboard"
+        },
         Style::new().fg(theme.warning),
     ));
     let hint = if page.complete() {
-        "PgUp/PgDn · Ctrl+Y Copy · Esc Back"
+        if review.fork.is_some() {
+            "PgUp/Dn · Ctrl+Y Fork · Esc Back"
+        } else if review.source.message.is_some() {
+            "PgUp/Dn · F Fork · Ctrl+Y Copy · Esc Back"
+        } else {
+            "PgUp/PgDn · Ctrl+Y Copy · Esc Back"
+        }
     } else if end == page.total && page.seen < end {
         "Home to review skipped pages · Esc Back"
     } else {

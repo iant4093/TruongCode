@@ -59,7 +59,7 @@ import {
   sessionLinkLabel,
   sessionLinkTitle,
   tokenizeSessionMentions,
-  type SessionLinkTarget,
+  type SessionLinkLookup,
 } from '../lib/sessionMentions';
 import { emitToast } from '../lib/toastBus';
 import { showContextMenu, toContextSections, type ContextMenuIcon } from './ContextMenu';
@@ -144,7 +144,7 @@ function SessionChip({
       data-session-id={id}
       data-session-raw={raw}
       title={title}
-      aria-label={`Open session: ${label}`}
+      aria-label={title}
       onClick={() => onOpen(id)}
     >
       <span className="session-link-label">{label}</span>
@@ -165,7 +165,7 @@ function UserMessageText({
 }: {
   text: string;
   finding: boolean;
-  sessionLinks: ReadonlyMap<string, SessionLinkTarget>;
+  sessionLinks: SessionLinkLookup;
   onOpenSessionLink: (sessionId: string) => void;
 }) {
   const chunks = useMemo(() => finding ? null : promptChunks(text), [finding, text]);
@@ -317,7 +317,7 @@ function TurnCardImpl({
   onRewindHere: (messageId: string) => void;
   onReviewDraft?: (request: TurnRequest) => DraftAction | undefined;
   /** T44: known session titles/workspaces for `@session:` chip labels. */
-  sessionLinks: ReadonlyMap<string, SessionLinkTarget>;
+  sessionLinks: SessionLinkLookup;
   /** T44: open a session from a chip (stable; App switches cross-workspace). */
   onOpenSessionLink: (sessionId: string) => void;
   navigation?: FileNavigation;

@@ -80,7 +80,7 @@ use opencode_integrations::mcp::{
 };
 use opencode_storage::history::HistoryError;
 use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
-use opencode_storage::review::{ReviewSource, SessionReview};
+use opencode_storage::review::SessionReview;
 use opencode_storage::snapshots::GitSnapshotManager;
 use opencode_tui::runtime::{
     canonicalize_workspace, config_paths, test_websearch as run_websearch_test, Runtime,
@@ -105,6 +105,7 @@ pub(crate) mod local_context;
 pub(crate) mod mcp_apps;
 mod move_review;
 pub(crate) mod request_draft;
+pub(crate) mod review_export;
 mod session_control;
 mod session_delete;
 pub(crate) mod session_imports;
@@ -128,9 +129,9 @@ use crate::dto::{
     EnvSecretInputDto, EnvSecretsOverview, HomeOverview, HomeSessionDto, McpAuthStatusDto,
     McpImportApplyResult, McpImportPreview, McpPromptMessageDto, McpPromptResultDto, MessageDto,
     ModelDto, MoveTargetGroup, MoveTargetKind, MoveTargetLocation, MoveTargets, ProjectDto,
-    ReasoningVariantDto, ReviewPatchExport, SendPromptResult, SessionDetail, SessionDto,
-    SessionExport, SettingsOverview, SteerPromptResult, UndoResult, WebsearchTestHitDto,
-    WebsearchTestResultDto, WorkspaceSnapshot,
+    ReasoningVariantDto, SendPromptResult, SessionDetail, SessionDto, SessionExport,
+    SettingsOverview, SteerPromptResult, UndoResult, WebsearchTestHitDto, WebsearchTestResultDto,
+    WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_auth::{McpAuthChangedEvent, McpAuthEventSink};
@@ -142,7 +143,6 @@ use crate::questions::{
     parse_question_id, PendingQuestion, QuestionAnswerInput, QuestionBroker, QuestionError,
     QuestionResolved,
 };
-use crate::review_patch::{assemble_review_patch, resolve_patch_path, write_review_patch_file};
 use crate::secret_requests::{
     parse_secret_request_id, parse_secret_scope, PendingSecretRequest, SecretRequestBroker,
     SecretRequestResolved,
@@ -598,7 +598,20 @@ impl DesktopOptions {
     }
 }
 
+/// A Files-to-Review request references one entry from the active status
+/// listing. The use of a separate optional argument keeps standalone Review
+/// and its existing cross-workspace use unchanged.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FilesReviewTarget {
+    expected_workspace: String,
+    status_ticket: Uuid,
+    path: String,
+}
+
 struct FilesScope {
+    status_request: Uuid,
+    changes: Option<Arc<HashMap<String, String>>>,
     listing: Arc<crate::workspace_files::TreeOwner>,
     inventory: Option<Arc<crate::workspace_files::Inventory>>,
     session: Option<Uuid>,
@@ -611,8 +624,69 @@ impl FilesScope {
     }
 }
 
+struct FilesReviewGuard {
+    runtime: Arc<Runtime>,
+    runner: Option<Arc<AgentRunner>>,
+    session: Option<(Uuid, i64)>,
+    listing: Arc<crate::workspace_files::TreeOwner>,
+    inventory: Option<Arc<crate::workspace_files::Inventory>>,
+    changes: Arc<HashMap<String, String>>,
+}
+
+impl FilesReviewGuard {
+    fn capture(state: &Inner, target: &FilesReviewTarget, session: Option<Uuid>) -> Option<Self> {
+        let display = state.runtime.as_ref()?;
+        let scope = state.tree_owner.as_ref()?;
+        if display.workspace_key != target.expected_workspace
+            || state.session.as_ref().map(|s| s.id) != session
+            || !state.tree_is_current(display, state.runner.as_ref(), target.status_ticket)
+        {
+            return None;
+        }
+        let changes = scope.changes.as_ref()?;
+        if !changes.contains_key(&target.path) {
+            return None;
+        }
+        Some(Self {
+            runtime: display.clone(),
+            runner: state.runner.clone(),
+            session: state.session.as_ref().map(|s| (s.id, s.created_at)),
+            listing: scope.listing.clone(),
+            inventory: scope.inventory.clone(),
+            changes: changes.clone(),
+        })
+    }
+
+    fn owns(&self, state: &Inner) -> bool {
+        state.tree_is_current(&self.runtime, self.runner.as_ref(), self.listing.ticket)
+            && state.session.as_ref().map(|s| (s.id, s.created_at)) == self.session
+            && state
+                .tree_owner
+                .as_ref()
+                .and_then(|s| s.changes.as_ref())
+                .is_some_and(|latest| Arc::ptr_eq(latest, &self.changes))
+    }
+
+    // The CLI can move a session without touching the active desktop runtime.
+    fn session_is_current(&self) -> bool {
+        self.session.is_none_or(|(id, created)| {
+            self.runtime
+                .repository
+                .get_session(id)
+                .ok()
+                .flatten()
+                .is_some_and(|s| {
+                    s.workspace_path == self.runtime.workspace_key && s.created_at == created
+                })
+        })
+    }
+}
+
 /// Mutable state guarded by one short-lived Tokio mutex.
 struct Inner {
+    #[cfg(test)]
+    review_read_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
+    review_export: review_export::Slot,
     tree_owner: Option<FilesScope>,
     tree_inventory: Option<Arc<crate::workspace_files::Inventory>>,
     tree_inventory_request: Uuid,
@@ -715,6 +789,9 @@ struct Inner {
 impl Inner {
     fn new(mode: AgentMode) -> Self {
         Self {
+            #[cfg(test)]
+            review_read_hook: None,
+            review_export: Default::default(),
             tree_owner: None,
             tree_inventory: None,
             tree_inventory_request: Uuid::nil(),
@@ -1064,6 +1141,7 @@ fn apply_display(
     agent: &str,
 ) -> Result<SessionDetail, String> {
     let mode = session.mode;
+    state.review_export = Default::default();
     state.runner = session
         .parent_id
         .is_none()
@@ -4198,6 +4276,7 @@ impl AppRuntime {
             state.reference_management = None;
             state.pending_import = None;
             state.goal_review = None;
+            state.review_export = Default::default();
             // Only the displayed identity is cleared. `state.mode` (Build on desktop) and the
             // runtime model are kept so the composer shows the same model.
             state.draft_effort = None;
@@ -5687,6 +5766,7 @@ impl AppRuntime {
         } else {
             None
         };
+        let request = Uuid::new_v4();
         let (owner, runner) = {
             let mut state = self.inner.lock().await;
             if state.retired
@@ -5699,11 +5779,21 @@ impl AppRuntime {
             }
             if expected_workspace.is_some() && requested.is_none() {
                 state.tree_owner = fresh.map(|listing| FilesScope {
+                    status_request: request,
+                    changes: None,
                     listing,
                     inventory: state.tree_inventory.clone().filter(|i| i.fresh(&runtime)),
                     session: state.session.as_ref().map(|s| s.id),
                     agent: state.agent.clone(),
                 });
+            }
+            if let Some(scope) = state
+                .tree_owner
+                .as_mut()
+                .filter(|scope| requested == Some(scope.listing.ticket))
+            {
+                scope.status_request = request;
+                scope.changes = None;
             }
             let owner = state
                 .tree_owner
@@ -5738,6 +5828,10 @@ impl AppRuntime {
                 let active = || {
                     inner.try_lock().is_ok_and(|state| {
                         state.tree_is_current(&display, runner.as_ref(), owner.ticket)
+                            && state
+                                .tree_owner
+                                .as_ref()
+                                .is_some_and(|s| s.status_request == request)
                     })
                 };
                 listing.git_status = owner.status(
@@ -5754,7 +5848,21 @@ impl AppRuntime {
         })
         .await
         .map_err(|_| "Files are unavailable. Try refreshing the list.")?;
-        let state = self.inner.lock().await;
+        let changed = result.git_status.as_ref().map(|status| {
+            Arc::new(
+                status
+                    .changes
+                    .iter()
+                    .filter_map(|(index, code)| {
+                        result
+                            .files
+                            .get(*index)
+                            .map(|file| (file.path.clone(), code.clone()))
+                    })
+                    .collect::<HashMap<_, _>>(),
+            )
+        });
+        let mut state = self.inner.lock().await;
         if state.retired
             || !state
                 .runtime
@@ -5765,14 +5873,74 @@ impl AppRuntime {
         }
         if result.git_ticket.is_some_and(|ticket| {
             !state.tree_is_current(&runtime, expected_runner.as_ref(), ticket)
+                || state
+                    .tree_owner
+                    .as_ref()
+                    .is_none_or(|s| s.status_request != request)
         }) {
             result.git_ticket = None;
             result.git_status = None;
             result.git_scope = result
                 .git_scope
                 .map(|_| crate::workspace_files::TreeGitScope::Refresh);
+        } else if let Some(scope) = state
+            .tree_owner
+            .as_mut()
+            .filter(|s| result.git_ticket == Some(s.listing.ticket))
+        {
+            scope.changes = changed;
         }
         Ok(result)
+    }
+
+    pub async fn review_listed_change(
+        &self,
+        target: FilesReviewTarget,
+        session_id: Option<&str>,
+    ) -> Result<SessionReview, String> {
+        const STALE: &str = "This change is unavailable. Refresh Files and try again.";
+        let session = session_id
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| STALE)?;
+        let guard = {
+            let mut state = self.inner.lock().await;
+            let guard = FilesReviewGuard::capture(&state, &target, session).ok_or(STALE)?;
+            state.review_export = Default::default();
+            Arc::new(guard)
+        };
+        let inner = self.inner.clone();
+        let inspected = guard.clone();
+        let review = tokio::task::spawn_blocking(move || {
+            let current = || inner.try_lock().is_ok_and(|state| inspected.owns(&state));
+            if !current() || !inspected.session_is_current() {
+                return None;
+            }
+            let change = crate::workspace_files::ListedChange {
+                path: &target.path,
+                code: inspected.changes.get(&target.path)?,
+                session_id: session.unwrap_or_else(Uuid::nil),
+            };
+            let review = inspected.listing.review(
+                &inspected.runtime,
+                inspected
+                    .runner
+                    .as_ref()
+                    .map(|r| r.config().permission_requester.clone()),
+                change,
+                inspected.inventory.as_deref(),
+                current,
+            )?;
+            inspected.session_is_current().then_some(review)
+        })
+        .await
+        .map_err(|_| STALE)?
+        .ok_or(STALE)?;
+        let state = self.inner.lock().await;
+        guard
+            .owns(&state)
+            .then_some(review)
+            .ok_or_else(|| STALE.into())
     }
 
     /// Detect only editors usable from the displayed workspace.
@@ -9062,52 +9230,16 @@ impl AppRuntime {
     /// workspace, the hidden index or the user's `.git`; never accepts
     /// arbitrary paths from the caller. Malformed, unknown and cross-workspace
     /// ids are clean errors; a valid session without snapshots resolves to an
-    /// empty review (`files: []`). Refused only when the runtime is gone.
+    /// empty review (`files: []`). An owner change invalidates the read.
     pub async fn review_session(&self, session_id: Option<&str>) -> Result<SessionReview, String> {
-        let requested = match session_id {
-            Some(raw) => Some(
-                Uuid::parse_str(raw.trim())
-                    .map_err(|error| format!("invalid session id `{raw}`: {error}"))?,
-            ),
-            None => None,
-        };
-        let (runtime, target) = {
-            let state = self.inner.lock().await;
-            if state.retired {
-                return Err("the TruongCode runtime has been shut down".to_owned());
-            }
-            let runtime = match &state.runtime {
-                Some(runtime) => Arc::clone(runtime),
-                None => return Err(state.unavailable_error()),
-            };
-            let target = requested
-                .or_else(|| state.session.as_ref().map(|session| session.id))
-                .ok_or_else(|| "no active session to review".to_owned())?;
-            (runtime, target)
-        };
-        let session = runtime
-            .repository
-            .get_session(target)
-            .map_err(|error| format!("failed to load session `{target}`: {error}"))?
-            .ok_or_else(|| format!("session `{target}` was not found"))?;
-        if session.workspace_path != runtime.workspace_key {
-            return Err(format!(
-                "session `{target}` belongs to a different workspace (`{}`)",
-                session.workspace_path
-            ));
-        }
-        runtime
-            .snapshot_manager
-            .review_session(target)
+        self.review_changes("session", None, session_id, false)
             .await
-            .map_err(|error| format!("failed to review session changes: {error}"))
     }
 
     /// T68: source-aware review — session snapshots (default), the Git working
     /// tree ("uncommitted"), or the current branch since a base ref ("branch").
     ///
-    /// * `session` delegates to [`Self::review_session`] unchanged (same
-    ///   guards, same snapshot baseline semantics).
+    /// * Session compares the same snapshot baseline as review_session.
     /// * `uncommitted` / `branch` run read-only Git commands against the
     ///   reviewed session's workspace (or the active runtime's workspace when
     ///   no session is active). `base` is only used by `branch`; an invalid
@@ -9130,117 +9262,9 @@ impl AppRuntime {
         session_id: Option<&str>,
         ignore_whitespace: bool,
     ) -> Result<SessionReview, String> {
-        let parsed_source = match source.trim() {
-            "session" => ReviewSource::Session,
-            "uncommitted" => ReviewSource::Uncommitted,
-            "branch" => ReviewSource::Branch,
-            other => {
-                return Err(format!(
-                    "invalid review source `{other}` (expected session, uncommitted or branch)"
-                ))
-            }
-        };
-        if parsed_source == ReviewSource::Session {
-            if ignore_whitespace {
-                return Err(
-                    "Ignore whitespace applies to Uncommitted and Branch reviews.".to_owned(),
-                );
-            }
-            return self.review_session(session_id).await;
-        }
-        let requested = match session_id {
-            Some(raw) => Some(
-                Uuid::parse_str(raw.trim())
-                    .map_err(|error| format!("invalid session id `{raw}`: {error}"))?,
-            ),
-            None => None,
-        };
-        let (runtime, target) = {
-            let state = self.inner.lock().await;
-            if state.retired {
-                return Err("the TruongCode runtime has been shut down".to_owned());
-            }
-            let runtime = match &state.runtime {
-                Some(runtime) => Arc::clone(runtime),
-                None => return Err(state.unavailable_error()),
-            };
-            let target = requested.or_else(|| state.session.as_ref().map(|session| session.id));
-            (runtime, target)
-        };
-        // Git sources may review a session viewed from another workspace; the
-        // read-only Git commands run against that session's own workspace.
-        let workspace_root = match target {
-            Some(target) => {
-                let session = runtime
-                    .repository
-                    .get_session(target)
-                    .map_err(|error| format!("failed to load session `{target}`: {error}"))?
-                    .ok_or_else(|| format!("session `{target}` was not found"))?;
-                PathBuf::from(&session.workspace_path)
-            }
-            None => runtime.workspace_root.clone(),
-        };
-        let review_session_id = target.unwrap_or_else(Uuid::nil);
-        let base = base.map(str::to_owned);
-        let joined = tokio::task::spawn_blocking(move || {
-            opencode_storage::git_review::review_git_changes_with_options(
-                &workspace_root,
-                review_session_id,
-                parsed_source,
-                base.as_deref(),
-                opencode_storage::git_review::GitReviewOptions { ignore_whitespace },
-            )
-        })
-        .await
-        .map_err(|error| format!("failed to review changes: {error}"))?;
-        joined.map_err(|error| match error {
-            opencode_core::snapshot::SnapshotError::Other(message) => message,
-            other => format!("failed to review changes: {other}"),
-        })
-    }
-
-    /// T92: re-read a review source on the host, assemble its unified patch
-    /// and atomically write it to the `.patch` path chosen in the native save
-    /// dialog.
-    ///
-    /// `source` / `base` / `session_id` go through [`Self::review_changes`]
-    /// unchanged (same guards and clean errors), so the exported bytes come
-    /// from the live source rather than from caller-supplied content.
-    /// `file` optionally restricts the patch to one reviewed path — an unknown
-    /// path, an empty review or a selected file with no patch content is a
-    /// clean error. The destination is validated first (absolute, existing
-    /// parent, `.patch` enforced/appended), then written via a same-directory
-    /// temp file + fsync + rename. The patch is capped at 8 MiB.
-    pub async fn export_review_patch(
-        &self,
-        path: &str,
-        source: Option<&str>,
-        base: Option<&str>,
-        session_id: Option<&str>,
-        file: Option<&str>,
-        ignore_whitespace: bool,
-    ) -> Result<ReviewPatchExport, String> {
-        // Validate the destination before re-reading the review so a bad path
-        // is a quick clean error and no review work is wasted.
-        resolve_patch_path(path)?;
-        let review = self
-            .review_changes(
-                source.unwrap_or("session"),
-                base,
-                session_id,
-                ignore_whitespace,
-            )
-            .await?;
-        let patch = assemble_review_patch(&review.files, file)?;
-        let saved = write_review_patch_file(path, &patch.text)?;
-        Ok(ReviewPatchExport {
-            path: saved.to_string_lossy().into_owned(),
-            bytes: patch.text.len(),
-            files: patch.files,
-            binary: patch.binary,
-            truncated: patch.truncated,
-            skipped: patch.skipped,
-        })
+        self.read_review(source, base, session_id, ignore_whitespace, None)
+            .await
+            .map(|reply| reply.review)
     }
 
     /// Best-effort cancellation and cleanup for app shutdown.
@@ -9275,6 +9299,7 @@ impl AppRuntime {
                 return;
             }
             state.retired = true;
+            state.review_export = Default::default();
             state.mcp_preview = None;
             state.transitioning = true;
             if let Some((_, runner)) = state.user_shell.take() {
@@ -9546,6 +9571,7 @@ impl AppRuntime {
             }
             let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
             let old_bridge = state.bridge.replace(new_bridge);
+            state.review_export = Default::default();
             state.draft_effort = None;
             state.session = None;
             state.runner = None;

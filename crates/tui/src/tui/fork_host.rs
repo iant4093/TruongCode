@@ -15,6 +15,7 @@ use crate::{
     cli::{attachments::PendingFiles, run_fork_title},
     tui::{
         editor::{self, ProtectedValues},
+        find::timeline::Source,
         fork_picker::{
             prompt_text, unsafe_character, Action, Picker, Preview, Row, BUSY, INVALID, STALE,
         },
@@ -163,6 +164,69 @@ impl Host {
             &protected,
         )));
         Ok(())
+    }
+
+    // The prompt was selected by its original message ID. Text is only
+    // an equality check against that ID, never a way to recover one.
+    pub(super) fn timeline_fork_picker(
+        &self,
+        prompt: &Source,
+    ) -> Result<Box<Picker>, &'static str> {
+        let id = prompt.message.ok_or(STALE)?;
+        let source = self.fork_source(self.session_id)?;
+        let protected = self.fork_protected()?;
+        let (review, messages) = self.reviewed_messages(&source)?;
+        let mut selected = messages.iter().filter(|m| m.id == id);
+        let row = selected.next().ok_or(STALE)?;
+        if selected.next().is_some()
+            || row.session_id != source.id
+            || !matches!(row.parts.as_slice(),[MessagePart::Text{text}] if text==prompt.text.as_str())
+        {
+            return Err(STALE);
+        }
+        let mut menu = Box::new(Picker::new(
+            source.id,
+            review,
+            &messages,
+            None,
+            self.state.mini_replay,
+            &protected,
+        ));
+        // Apply the same visibility and size limits as /fork. Retain
+        // one exact row so this gesture cannot create a full-chat fork.
+        let row = menu
+            .rows
+            .iter()
+            .find(|r| r.before == Some(id) && r.available && r.files == 0)
+            .ok_or(STALE)?
+            .clone();
+        let (preview, _) = stage(messages, &row, &protected)?;
+        if preview.text.as_ref() != prompt.text.as_str() || !preview.files.is_empty() {
+            return Err(STALE);
+        }
+        menu.rows = vec![row].into();
+        menu.matches = vec![0];
+        menu.preview = Some(preview);
+        Ok(menu)
+    }
+
+    pub(super) async fn confirm_timeline_fork(&mut self, mut menu: Box<Picker>, prompt: &Source) {
+        let matches = prompt.message.is_some()
+            && menu.session == self.session_id
+            && menu.preview.as_ref().is_some_and(|p| {
+                p.before == prompt.message
+                    && p.text.as_ref() == prompt.text.as_str()
+                    && p.files.is_empty()
+            });
+        let result = if matches {
+            self.apply_fork_picker(&mut menu, Action::Confirm(Uuid::new_v4()))
+                .await
+        } else {
+            Err(STALE)
+        };
+        if let Err(error) = result {
+            self.state.push_notice(NoticeKind::Warning, error);
+        }
     }
 
     fn stage_fork(

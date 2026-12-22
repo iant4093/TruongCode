@@ -10798,6 +10798,76 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   max-width: 100%;
 }
 
+.confirm-dialog.conversation-import {
+  min-width: 0;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+
+.conversation-import dl {
+  margin: 0 0 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.conversation-import dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding-block: 3px;
+}
+
+.conversation-import dt {
+  color: var(--text-secondary);
+}
+
+.conversation-import dd {
+  margin: 0 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.conversation-import .confirm-actions {
+  flex-wrap: wrap;
+}
+
+@media (max-height: 500px) {
+  .confirm-dialog.conversation-import {
+    padding: 12px;
+  }
+
+  .confirm-dialog.conversation-import p {
+    margin-bottom: 8px;
+    font-size: 12px;
+    line-height: 1.4;
+  }
+
+  .conversation-import dl {
+    margin-bottom: 8px;
+    padding: 4px 10px;
+    font-size: 12px;
+  }
+
+  .conversation-import dl > div {
+    padding-block: 1px;
+  }
+
+  .conversation-import .confirm-actions {
+    margin-top: 8px;
+  }
+}
+
+@media (max-height: 380px) and (min-width: 440px) {
+  .conversation-import dl {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 18px;
+  }
+}
+
 .settings-import-dialog {
   width: min(580px, calc(100vw - 32px));
   max-height: min(680px, calc(100dvh - 32px));
@@ -18754,6 +18824,20 @@ html[data-resolved-scheme='light'] .terminal-menu-separator {
   color: var(--text-secondary);
 }
 
+[data-files-review] {
+  display: inline-grid;
+  place-items: center;
+  min-width: 22px;
+  min-height: 22px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+[data-files-review]:hover {
+  background: var(--surface-input);
+  text-decoration: underline;
+}
+
 .files-git-mark[data-git="folder"] { font-size: 15px; }
 .files-git-mark[data-git="added"] { color: var(--ok); }
 .files-git-mark[data-git="changed"] { color: var(--warn-text); }
@@ -18989,6 +19073,25 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
 /* T68 — review source selector: Session / Uncommitted / Branch (+ base picker).
    Compact segmented tabs below the heading; disabled Git sources explain
    themselves with a short muted note on the right. */
+.review-file-scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.review-file-scope .review-source-tab {
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.review-file-scope .review-source-tab:disabled {
+  opacity: 0.55;
+  text-decoration: none;
+}
+
 .review-sources {
   flex: none;
   display: flex;

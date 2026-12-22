@@ -11,9 +11,11 @@
 // Selecting a row inserts `@session:<uuid> ` at the caret and the message is
 // stored/sent verbatim; rendering only adds a clickable chip around the token.
 
-import type { HomeSession } from '../contract';
+import type { HomeOverview, HomeSession, SessionDto } from '../contract';
+import type { HomeBoard } from './homeQuick';
+import { validAccessWorkspace } from './workspaceAccess';
 import { formatRelativeTime, truncate } from './format';
-import { homeSessionProject, homeSessionTitle, sortHomeSessions } from './home';
+import { homeSessionProject, homeSessionTitle, compareHomeSessions } from './home';
 import type { SessionUiState } from './sessionState';
 import { workspaceBasename } from './view';
 
@@ -144,7 +146,7 @@ export function sessionMentions(
   text: string,
   limit: number = MAX_SESSION_MENTIONS_PER_TEXT,
 ): SessionMentionMatch[] {
-  if (typeof text !== 'string' || text.length === 0) return [];
+  if (typeof text !== 'string' || !text.includes(SESSION_MENTION_PREFIX)) return [];
   const cap = Math.max(
     0,
     Math.min(
@@ -277,6 +279,109 @@ export function buildSessionLinkIndex(
   return index;
 }
 
+export type SessionLinkLookup = Pick<ReadonlyMap<string, SessionLinkTarget>, 'get'>;
+type MentionRow = SessionDto & { workspace_path?: string };
+
+// Keep only the rows we can display. Input order breaks exact ties.
+function insertBest<T>(rows: T[], row: T, limit: number, compare: (a: T, b: T) => number) {
+  if (rows.length === limit && compare(row, rows[limit - 1]) >= 0) return;
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (compare(row, rows[mid]) < 0) high = mid;
+    else low = mid + 1;
+  }
+  rows.splice(low, 0, row);
+  if (rows.length > limit) rows.pop();
+}
+
+function mergeMention<T extends MentionRow>(index: Map<string, T | null>, id: string, row: T, local?: string) {
+  const previous = index.get(id);
+  if (previous === null) return;
+  if (previous && ((previous.workspace_path ?? local) !== (row.workspace_path ?? local) ||
+      previous.created_at !== row.created_at)) {
+    index.set(id, null);
+  } else if (!previous || row.updated_at > previous.updated_at) {
+    index.set(id, row);
+  }
+}
+
+function distinctRoots(sessions: readonly HomeSession[]) {
+  const index = new Map<string, HomeSession | null>();
+  for (const row of sessions) {
+    if (row.parent_id !== null) continue;
+    const id = normalizeSessionId(row.id);
+    if (id) mergeMention(index, id, row);
+  }
+  return index;
+}
+
+/** One lazy lookup shared by all transcript chips and the composer. Rows
+ * belong to this immutable inventory only. Null means unavailable, while
+ * absence leaves an explicit link eligible for a native owner lookup. */
+export function sessionMentionDirectory(
+  board: Pick<HomeBoard, 'sessions' | 'workspacePath' | 'activeSession'>,
+  overview: HomeOverview | null,
+  active: string | null,
+  hidden: readonly string[],
+  archived: readonly string[],
+  pending: readonly string[],
+) {
+  let index: Map<string, MentionRow | null> | undefined;
+  const local = board.workspacePath;
+  function inventory() {
+    if (index) return index;
+    const rows = new Map<string, MentionRow | null>();
+    for (const ids of [hidden, archived, pending]) {
+      for (const id of ids) rows.set(id.toLowerCase(), null);
+    }
+    const projects = new Map<string, number>();
+    const current = overview?.workspace_path === local ? overview : null;
+    for (const { path } of current?.projects ?? []) projects.set(path, (projects.get(path) ?? 0) + 1);
+    const validLocal = validAccessWorkspace(local);
+    function add(row: MentionRow, remote: boolean) {
+      const id = normalizeSessionId(row.id);
+      if (!id) return;
+      const workspace = remote ? row.workspace_path : local;
+      if (!validLocal || !workspace || id !== row.id || id === '00000000-0000-0000-0000-000000000000' ||
+          row.parent_id !== null || !Number.isSafeInteger(row.created_at) || row.created_at <= 0 ||
+          (row.workspace_path !== undefined && row.workspace_path !== workspace) ||
+          (remote && (workspace === local ? !rows.has(id)
+            : !validAccessWorkspace(workspace) || projects.get(workspace) !== 1))) {
+        rows.set(id, null);
+      } else mergeMention(rows, id, row, local);
+    }
+    for (const row of board.sessions) add(row, false);
+    if (board.activeSession) add(board.activeSession, false);
+    for (const row of current?.sessions ?? []) add(row, true);
+    index = rows;
+    return rows;
+  }
+
+  let suggestions: HomeSession[] | undefined;
+  return {
+    get(id: string): SessionLinkTarget | undefined {
+      const row = inventory().get(id);
+      return row ? { id, title: row.title, workspacePath: row.workspace_path ?? local } : undefined;
+    },
+    owner(id: string) {
+      const row = inventory().get(id);
+      return row && { workspace: row.workspace_path ?? local, createdAt: row.created_at };
+    },
+    suggestions() {
+      if (suggestions) return suggestions;
+      const newest: MentionRow[] = [];
+      for (const [id, row] of inventory()) {
+        if (row && id !== active) insertBest(newest, row, MAX_MENTION_SESSIONS, compareHomeSessions);
+      }
+      // The board may contain thousands of rows. Copy only the chosen rows.
+      suggestions = newest.map((row) => ({ ...row, workspace_path: row.workspace_path ?? local }));
+      return suggestions;
+    },
+  };
+}
+
 /** Muted row metadata for a Sessions popup row: `project · relative time`. */
 export function sessionMentionMeta(
   session: Pick<HomeSession, 'workspace_path' | 'updated_at'>,
@@ -305,21 +410,14 @@ export function selectMentionSessions(
   state: Pick<SessionUiState, 'archived' | 'hidden'>,
   options: MentionSessionFilter = {},
 ): HomeSession[] {
-  const archived = new Set(state.archived);
-  const hidden = new Set(state.hidden);
-  const pending = new Set(options.pendingDeletedIds ?? []);
-  const active = options.activeSessionId ?? null;
-  return sortHomeSessions(sessions)
-    .filter(
-      (session) =>
-        session.parent_id === null &&
-        session.id !== active &&
-        isMentionableSessionId(session.id) &&
-        !archived.has(session.id) &&
-        !hidden.has(session.id) &&
-        !pending.has(session.id),
-    )
-    .slice(0, MAX_MENTION_SESSIONS);
+  const omitted = new Set([...state.archived, ...state.hidden, ...(options.pendingDeletedIds ?? [])]
+    .map((id) => id.toLowerCase()));
+  if (options.activeSessionId) omitted.add(options.activeSessionId.toLowerCase());
+  const result: HomeSession[] = [];
+  for (const [id, row] of distinctRoots(sessions)) {
+    if (row && !omitted.has(id)) insertBest(result, row, MAX_MENTION_SESSIONS, compareHomeSessions);
+  }
+  return result;
 }
 
 function subsequenceIndices(needle: string, haystack: string): number[] | null {
@@ -392,24 +490,21 @@ export function filterMentionSessions(
   query: string,
   limit: number = MAX_SESSION_ITEMS,
 ): HomeSession[] {
-  if (limit <= 0) return [];
-  const ordered = sortHomeSessions(
-    sessions.filter(
-      (session) => session.parent_id === null && isMentionableSessionId(session.id),
-    ),
-  );
+  const cap = Math.trunc(limit);
+  if (!(cap > 0)) return [];
   let needle = query.trim().toLowerCase();
   if (needle.startsWith('@')) needle = needle.slice(1);
   if (needle.startsWith(SESSION_MENTION_TARGET_PREFIX)) {
     needle = needle.slice(SESSION_MENTION_TARGET_PREFIX.length);
   }
   needle = needle.trim();
-  if (needle.length === 0) return ordered.slice(0, Math.trunc(limit));
-  const ranked: Array<{ session: HomeSession; score: number; index: number }> = [];
-  ordered.forEach((session, index) => {
-    const score = sessionScore(session, needle);
-    if (score !== null) ranked.push({ session, score, index });
-  });
-  ranked.sort((left, right) => right.score - left.score || left.index - right.index);
-  return ranked.slice(0, Math.trunc(limit)).map((entry) => entry.session);
+  type Ranked = { session: HomeSession; score: number };
+  const ranked: Ranked[] = [];
+  const compare = (a: Ranked, b: Ranked) => b.score - a.score || compareHomeSessions(a.session, b.session);
+  for (const session of distinctRoots(sessions).values()) {
+    if (!session) continue;
+    const score = needle ? sessionScore(session, needle) : 0;
+    if (score !== null) insertBest(ranked, { session, score }, cap, compare);
+  }
+  return ranked.map(({ session }) => session);
 }

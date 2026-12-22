@@ -99,9 +99,12 @@ import {
   RotateCcw,
   SpellCheck,
 } from 'lucide-react';
+import { isTauri } from '../lib/tauri';
 import {
   exportReviewPatch,
+  exportReviewedPatch,
   pickReviewPatchPath,
+  prepareReviewExport,
   reviewChanges,
   type ReviewFileStatus,
   type ReviewSource,
@@ -179,6 +182,7 @@ import {
   type ReviewThread,
 } from '../lib/reviewComments';
 import { resolveToolChange, type ToolChangeRequest } from '../lib/toolChange';
+import { exactFileReview, matchesFilesRequest, unavailableFileReview, type FilesReviewRequest } from '../lib/reviewFile';
 import { ReviewDiff } from './ReviewDiff';
 import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
 import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
@@ -206,6 +210,8 @@ export interface ReviewPanelProps {
   /** Preserve unmodified reading/navigation keys in screen reader mode. */
   readingKeys?: boolean;
   change?: ToolChangeRequest & { anchor: HTMLElement };
+  fileRequest?: FilesReviewRequest;
+  onShowAll?: () => void;
   /** Bumped by the shell after undo / a finished turn so an open review refreshes. */
   refreshKey: number;
   onClose: () => void;
@@ -278,6 +284,8 @@ export function ReviewPanel({
   keymap,
   readingKeys = false,
   change,
+  fileRequest,
+  onShowAll,
   refreshKey,
   onClose,
   onQuote,
@@ -286,7 +294,12 @@ export function ReviewPanel({
   onCountChange,
 }: ReviewPanelProps) {
   const [phase, setPhase] = useState<ReviewPhase>('idle');
-  const [review, setReview] = useState<SessionReview | null>(null);
+  // All native panels require the active owner's approval. A plain browser
+  // preview has no native bridge or save dialog. Never reuse its response
+  // after a bridge appears, or vice versa.
+  const native = isTauri();
+  const [payload, setPayload] = useState<{ review: SessionReview; file?: FilesReviewRequest; native: boolean } | null>(null);
+  const review = payload && payload.native === native && payload.file === fileRequest ? payload.review : null;
   const loadedFor = useRef<{ sessionId: string | null; workspace: string } | null>(null);
   const [error, setError] = useState('');
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -337,6 +350,9 @@ export function ReviewPanel({
   // export buttons and shows the busy indicator.
   const [patchBusy, setPatchBusy] = useState(false);
   const patchBusyRef = useRef(false);
+  // Only the pending save may clear this flag. A source switch or close
+  // can happen while the native dialog is still resolving.
+  const waitingForExport = !!fileRequest && patchBusy;
   const [focusRequest, setFocusRequest] = useState<
     | { kind: 'line'; key: string }
     | { kind: 'comment'; commentId: string; action: string }
@@ -383,7 +399,6 @@ export function ReviewPanel({
     setShowResolved(true);
     setExpandedResolved(new Set<string>());
     setCollapsedPaths(new Set<string>());
-    setPatchBusy(false);
     // T102: toggles are per open drawer/session, never persisted.
     setIgnoreWhitespace(false);
     setInlineChanges(true);
@@ -402,7 +417,6 @@ export function ReviewPanel({
       setShowResolved(true);
       setExpandedResolved(new Set<string>());
       setCollapsedPaths(new Set<string>());
-      setPatchBusy(false);
       setIgnoreWhitespace(false);
       setInlineChanges(true);
     }
@@ -416,7 +430,6 @@ export function ReviewPanel({
     setShowResolved(true);
     setExpandedResolved(new Set<string>());
     setCollapsedPaths(new Set<string>());
-    setPatchBusy(false);
   }, [source, base]);
 
   // T102: turning the whitespace filter on/off changes which lines exist, so
@@ -448,7 +461,23 @@ export function ReviewPanel({
       setDestination(null);
       return;
     }
-    const requested = change && change !== consumedChange.current &&
+    if (fileRequest) {
+      if (composer || confirmDeleteId || waitingForExport) return;
+      if (!matchesFilesRequest(fileRequest, sessionId, workspace)) {
+        setPayload(null);
+        setError(unavailableFileReview);
+        setPhase('error');
+        setSelectedPath(null);
+        return;
+      }
+      if (source !== 'uncommitted' || base !== null || ignoreWhitespace) {
+        setSource('uncommitted');
+        setIgnoreWhitespace(false);
+        setBase(null);
+        return;
+      }
+    }
+    const requested = !fileRequest && change && change !== consumedChange.current &&
       change.sessionId === sessionId && change.workspace === workspace ? change : undefined;
     if (requested && (composer || confirmDeleteId || patchBusyRef.current)) {
       consumedChange.current = requested;
@@ -469,7 +498,7 @@ export function ReviewPanel({
     const sequence = requestRef.current + 1;
     requestRef.current = sequence;
     if (source === 'session' && sessionId === null) {
-      setReview(null);
+      setPayload(null);
       setError('');
       setPhase('ready');
       setSelectedPath(null);
@@ -478,25 +507,45 @@ export function ReviewPanel({
     let cancelled = false;
     setPhase('loading');
     setError('');
-    // T102: only send the 4th argument when the filter is active so pre-T102
-    // call shapes (and mocks asserting 3 args) stay unchanged by default.
+    if (native !== isTauri()) {
+      setPayload(null);
+      setError('The review changed. Refresh Review and try again.');
+      setPhase('error');
+      return;
+    }
+    // A display read and a path-scoped Files read use distinct host guards.
     const requestBase = source === 'branch' ? base : null;
-    const pending = whitespaceActive
-      ? reviewChanges(source, requestBase, sessionId, true)
-      : reviewChanges(source, requestBase, sessionId);
+    const pending = fileRequest
+      ? reviewChanges('uncommitted', null, sessionId, false, fileRequest.target)
+      : native
+        ? reviewChanges(source, requestBase, sessionId, whitespaceActive, undefined, workspace)
+        : whitespaceActive
+          ? reviewChanges(source, requestBase, sessionId, true)
+          : reviewChanges(source, requestBase, sessionId);
     pending
       .then((next) => {
         if (cancelled || requestRef.current !== sequence) return;
         if (requested && (next.session_id !== sessionId || (next.source ?? 'session') !== 'session')) {
           consumedChange.current = requested;
-          setReview(null);
+          setPayload(null);
           setPhase('error');
           setError('This result belongs to a different review.');
           return;
         }
+        if (fileRequest && !exactFileReview(next, fileRequest)) {
+          setPayload(null);
+          setError(unavailableFileReview);
+          setPhase('error');
+          setSelectedPath(null);
+          return;
+        }
         loadedFor.current = { sessionId, workspace };
-        setReview(next);
+        setPayload({ review: next, file: fileRequest, native });
         setPhase('ready');
+        if (fileRequest) {
+          setSelectedPath(fileRequest.target.path);
+          return;
+        }
         if (requested) {
           consumedChange.current = requested;
           const key = resolveToolChange(next, requested);
@@ -516,16 +565,30 @@ export function ReviewPanel({
         if (cancelled || requestRef.current !== sequence) return;
         if (requested) consumedChange.current = requested;
         setPhase('error');
-        setError(describeReviewError(reason));
+        if (fileRequest) {
+          setPayload(null);
+          setSelectedPath(null);
+        }
+        setError(fileRequest ? unavailableFileReview : describeReviewError(reason));
       });
     return () => {
       cancelled = true;
     };
-  }, [open, sessionId, source, base, refreshKey, reloadKey, workspace, whitespaceActive, change]);
+  }, [open, sessionId, source, base, refreshKey, reloadKey, workspace, whitespaceActive, change, fileRequest, native, waitingForExport]);
+
+  useLayoutEffect(() => {
+    if (!open || !fileRequest || fileRequest.anchor !== document.activeElement) return;
+    panelRef.current?.focus({ preventScroll: true });
+  }, [open, fileRequest]);
+  useLayoutEffect(() => {
+    if (open && fileRequest && review && phase === 'ready' && document.activeElement === panelRef.current) {
+      diffRef.current?.focus({ preventScroll: true });
+    }
+  }, [open, fileRequest, review, phase]);
 
   // T72: surface the changed-file count for the dock's Review tab badge. The
   // last known count stays while a refetch is in flight; zero hides the badge.
-  const changedFileCount = review !== null ? review.files.length : null;
+  const changedFileCount = !fileRequest && review !== null ? review.files.length : null;
   useEffect(() => {
     onCountChangeRef.current?.(changedFileCount);
   }, [changedFileCount]);
@@ -708,8 +771,17 @@ export function ReviewPanel({
     () => (selected === null ? null : buildReviewPatch([selected])),
     [selected],
   );
-  const patchAvailable = patchBuild.text.length > 0;
-  const filePatchAvailable = filePatchBuild !== null && filePatchBuild.text.length > 0;
+  const patchAvailable = canOpenFile && patchBuild.text.length > 0;
+  const filePatchAvailable = canOpenFile && filePatchBuild !== null && filePatchBuild.text.length > 0;
+  const exportReady = canOpenFile && !fileRequest && !!review && (!native || !!review.review_ticket);
+  const exportOwner = useRef<object | null>(null);
+  // Invalidate even a switch away and back while the native picker is open.
+  // A later mounted panel or new selection cannot inherit a pending save.
+  useLayoutEffect(() => {
+    exportOwner.current = exportReady ? {} : null;
+    return () => { exportOwner.current = null; };
+  }, [exportReady, review, source, base, whitespaceActive, refreshKey, reloadKey, selectedPath,
+    workspace, sessionId, change, native]);
 
   // Drop collapsed keys for files that disappeared after a refresh so a later
   // file with the same path always starts expanded again.
@@ -1255,6 +1327,7 @@ export function ReviewPanel({
 
   // --- T92: copy / export patch --------------------------------------------
   const copyPatchText = async (build: ReturnType<typeof buildReviewPatch>) => {
+    if (!canOpenFile || native !== isTauri()) return;
     if (build.text.length === 0) {
       emitToast('info', 'No patch content to copy.');
       return;
@@ -1283,8 +1356,10 @@ export function ReviewPanel({
    * atomically. Cancelling the dialog is silent; failures toast cleanly.
    */
   const handleExportPatch = async (target: 'all' | 'file') => {
-    if (patchBusyRef.current) return;
-    if (review === null) return;
+    const owner = exportOwner.current;
+    if (!owner || native !== isTauri() || !exportReady || patchBusyRef.current || review === null) return;
+    const sequence = requestRef.current;
+    const current = () => native === isTauri() && exportOwner.current === owner && requestRef.current === sequence;
     if (target === 'all' && files.length === 0) return;
     if (target === 'file' && selected === null) return;
     const build = target === 'all' ? patchBuild : filePatchBuild;
@@ -1293,26 +1368,39 @@ export function ReviewPanel({
       return;
     }
     const filePath = target === 'file' && selected !== null ? selected.path : null;
+    let ticket: string | null = null;
     patchBusyRef.current = true;
     setPatchBusy(true);
     try {
+      if (native) {
+        ticket = await prepareReviewExport(review.review_ticket,
+          filePath === null ? { kind: 'all' } : { kind: 'file', path: filePath });
+        if (!current()) return;
+      }
       const chosen = await pickReviewPatchPath(
         defaultReviewPatchPath(workspacePath ?? '', source, filePath),
       );
-      if (chosen === null) return;
-      const saved = await exportReviewPatch(chosen, {
-        source,
-        base: source === 'branch' ? base : null,
-        sessionId,
-        file: filePath,
-        // T102: re-read the host review with the same `git diff -w` filter the
-        // panel is showing. Omitted when off (pre-T102 payload shape).
-        ...(whitespaceActive ? { ignoreWhitespace: true } : {}),
-      });
-      emitToast('success', reviewPatchSavedToast(saved.path, saved));
+      if (chosen === null || !current()) return;
+      let saved;
+      if (native) {
+        if (!ticket) return;
+        const approval = ticket;
+        ticket = null;
+        saved = await exportReviewedPatch(approval, chosen);
+      } else {
+        saved = await exportReviewPatch(chosen, {
+          source,
+          base: source === 'branch' ? base : null,
+          sessionId,
+          file: filePath,
+          ...(whitespaceActive ? { ignoreWhitespace: true } : {}),
+        });
+      }
+      if (saved && current()) emitToast('success', reviewPatchSavedToast(saved.path, saved));
     } catch (reason: unknown) {
-      emitToast('error', `Could not export the patch: ${describeReviewError(reason)}`);
+      if (current()) emitToast('error', `Could not export the patch: ${describeReviewError(reason)}`);
     } finally {
+      if (ticket) void exportReviewedPatch(ticket, null).catch(() => undefined);
       patchBusyRef.current = false;
       setPatchBusy(false);
     }
@@ -1419,6 +1507,8 @@ export function ReviewPanel({
 
   const summaryVisible = phase === 'ready' && review !== null && review.files.length > 0;
   const loading = phase === 'loading';
+  const pinnedComment = !!(composer || confirmDeleteId);
+  const exportHint = fileRequest ? 'Show all uncommitted changes before exporting a patch' : undefined;
   // T68 source metadata comes from the latest response; an old response (or a
   // pre-T68 mock without `is_git`) leaves every source selectable.
   const availability = reviewSourceAvailability(review);
@@ -1917,6 +2007,19 @@ export function ReviewPanel({
           data-review-sources
           data-review-source-current={source}
         >
+          {fileRequest ? (
+            <div className="review-file-scope" data-review-file-scope>
+              <button type="button" className="review-source-tab" disabled={pinnedComment} onClick={onClose}>
+                Back to Files
+              </button>
+              <span className="muted">Uncommitted · One file</span>
+              <button type="button" className="review-source-tab" aria-label="Show all uncommitted changes"
+                title="Open the complete uncommitted review"
+                disabled={!onShowAll || pinnedComment || !review || loading} onClick={onShowAll}>
+                Show all
+              </button>
+            </div>
+          ) : <>
           <div className="review-source-tabs" role="group" aria-label="Review source">
             {REVIEW_SOURCES.map((option) => {
               const disabled = sourceDisabled(option);
@@ -2014,6 +2117,7 @@ export function ReviewPanel({
               {REVIEW_WHITESPACE_SESSION_HINT}
             </span>
           )}
+          </>}
           <div className="review-toolbar-end">
             {whitespaceActive && (
               <span
@@ -2084,7 +2188,7 @@ export function ReviewPanel({
                 aria-label="Refresh changes"
                 title="Refresh changes"
                 onClick={refresh}
-                disabled={loading}
+                disabled={loading || (!!fileRequest && pinnedComment)}
               >
                 <RefreshCw
                   size={14}
@@ -2098,7 +2202,7 @@ export function ReviewPanel({
                 aria-label="Copy patch"
                 title={
                   patchAvailable
-                    ? 'Copy the unified patch for all changed files'
+                    ? fileRequest ? 'Copy this file’s unified patch' : 'Copy the unified patch for all changed files'
                     : 'No patch content to copy'
                 }
                 data-testid="review-copy-patch"
@@ -2111,14 +2215,12 @@ export function ReviewPanel({
                 type="button"
                 className="icon-button review-action review-export-patch-action"
                 aria-label="Export patch"
-                title={
-                  patchAvailable
-                    ? 'Save the unified patch for all changed files…'
-                    : 'No patch content to export'
-                }
+                title={exportHint ?? (patchAvailable
+                  ? 'Save the unified patch for all changed files…'
+                  : 'No patch content to export')}
                 data-testid="review-export-patch"
                 aria-busy={patchBusy}
-                disabled={!patchAvailable || patchBusy}
+                disabled={!exportReady || !patchAvailable || patchBusy}
                 onClick={() => {
                   void handleExportPatch('all');
                 }}
@@ -2509,14 +2611,12 @@ export function ReviewPanel({
                           type="button"
                           className="icon-button review-diff-action review-export-file-patch"
                           aria-label="Export file patch"
-                          title={
-                            filePatchAvailable
-                              ? 'Save the unified patch for this file…'
-                              : 'No patch content for this file'
-                          }
+                          title={exportHint ?? (filePatchAvailable
+                            ? 'Save the unified patch for this file…'
+                            : 'No patch content for this file')}
                           data-testid="review-export-file-patch"
                           aria-busy={patchBusy}
-                          disabled={!filePatchAvailable || patchBusy}
+                          disabled={!exportReady || !filePatchAvailable || patchBusy}
                           onClick={() => {
                             void handleExportPatch('file');
                           }}

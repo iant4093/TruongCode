@@ -3,6 +3,7 @@
 //! serialize a loaded config, parser diagnostic or warning directly.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
@@ -13,7 +14,7 @@ use opencode_integrations::config::{
 };
 use serde_json::{json, Value};
 
-use super::{display, inventory, runtime, CliError, EXIT_SUCCESS};
+use super::{display, inventory, print_json_listing, print_listing, runtime, CliError};
 
 const PATH_NAMES: [&str; 10] = [
     "home", "data", "config", "cache", "state", "tmp", "bin", "log", "repos", "db",
@@ -62,11 +63,11 @@ pub(super) async fn command(args: DebugCommand) -> Result<i32, CliError> {
         }
     };
     if compact {
-        println!("{}", serde_json::to_string(&report)?);
+        print_json_listing(&report)
     } else {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        let pretty = serde_json::to_string_pretty(&report)?;
+        print_listing(|out| writeln!(out, "{pretty}"))
     }
-    Ok(EXIT_SUCCESS)
 }
 
 fn show_paths(paths: &ConfigPaths, name: Option<&str>, json: bool) -> Result<i32, CliError> {
@@ -86,6 +87,7 @@ fn show_paths(paths: &ConfigPaths, name: Option<&str>, json: bool) -> Result<i32
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_owned));
     let mut selected = BTreeMap::new();
+    let mut lines = Vec::new();
     for key in PATH_NAMES {
         if name.is_some_and(|n| n != key) {
             continue;
@@ -108,17 +110,23 @@ fn show_paths(paths: &ConfigPaths, name: Option<&str>, json: bool) -> Result<i32
             selected.insert(key, path);
         } else {
             let shown = path.to_string_lossy();
-            if name.is_some() {
-                println!("{}", display::label(&shown));
+            lines.push(if name.is_some() {
+                display::label(&shown).into_owned()
             } else {
-                println!("{key:<10} {}", display::label(&shown));
-            }
+                format!("{key:<10} {}", display::label(&shown))
+            });
         }
     }
     if json {
-        println!("{}", serde_json::to_string(&selected)?);
+        print_json_listing(&selected)
+    } else {
+        print_listing(|out| {
+            for line in lines {
+                writeln!(out, "{line}")?;
+            }
+            Ok(())
+        })
     }
-    Ok(EXIT_SUCCESS)
 }
 
 fn config_error(paths: &ConfigPaths, error: &ConfigError) -> CliError {

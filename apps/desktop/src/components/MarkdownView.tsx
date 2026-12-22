@@ -33,7 +33,8 @@ import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
 import {
   sessionLinkLabel,
   sessionLinkTitle,
-  type SessionLinkTarget,
+  SESSION_MENTION_PREFIX,
+  type SessionLinkLookup,
 } from '../lib/sessionMentions';
 import { MermaidDiagram } from './MermaidDiagram';
 
@@ -41,7 +42,7 @@ const MarkdownViewImpl: FC<{
   text: string;
   findMessageId?: string;
   /** T44: known session titles/workspaces for `@session:` chip labels. */
-  sessionLinks?: ReadonlyMap<string, SessionLinkTarget>;
+  sessionLinks?: SessionLinkLookup;
   /** T44: open a session chip target (stable callback); enables session chips. */
   onOpenSessionLink?: (sessionId: string) => void;
   navigation?: FileNavigation;
@@ -82,19 +83,22 @@ const MarkdownViewImpl: FC<{
     };
   }, []);
 
+  // Renames should refresh chips without reparsing every other reply.
+  const mentions = useMemo(() => text.includes(SESSION_MENTION_PREFIX), [text]) && !!onOpenSessionLink;
+  const links = mentions ? sessionLinks : undefined;
   const renderOptions = useMemo<MarkdownOptions>(
     () => ({
       workspace: navigation?.workspace,
-      ...(onOpenSessionLink
+      ...(mentions
         ? {
             sessionMention: {
-              label: (id: string) => sessionLinkLabel(id, sessionLinks?.get(id)?.title),
-              title: (id: string) => sessionLinkTitle(id, sessionLinks?.get(id)),
+              label: (id: string) => sessionLinkLabel(id, links?.get(id)?.title),
+              title: (id: string) => sessionLinkTitle(id, links?.get(id)),
             },
           }
         : {}),
     }),
-    [sessionLinks, onOpenSessionLink, navigation?.workspace],
+    [links, mentions, navigation?.workspace],
   );
 
   // T104: with `mermaid` enabled, split fences before rendering so only the

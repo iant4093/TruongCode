@@ -1606,6 +1606,7 @@ fn timeline_previews_keep_chat_privacy_and_filter_on_both_terminals() {
         term.wait("Timeline · Prompt");
         term.wait("private_followup");
         term.wait("Other apps can read the clipboard");
+        term.wait("F Fork");
         term.wait("Ctrl+Y Copy");
         term.wait("Esc Back");
         term.wait("\x1b[?25l");
@@ -1618,6 +1619,31 @@ fn timeline_previews_keep_chat_privacy_and_filter_on_both_terminals() {
         ] {
             assert!(!review.contains(hidden), "{review}");
         }
+        term.send(b"f");
+        term.wait("Fork");
+        term.wait("\x1b[?25l");
+        let start = term.mark;
+        term.resize(18, 97);
+        term.wait("Fork before prompt #2?");
+        term.wait("private_followup");
+        term.wait("Copy earlier chat · draft stays unsent");
+        term.wait("Ctrl+Y Fork");
+        term.wait("Esc Back");
+        term.wait("\x1b[?25l");
+        let fork = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        for hidden in [
+            "RECENT_REPLY",
+            "private_question",
+            "older_reply",
+            "private_title",
+            "Ctrl+Y Copy",
+        ] {
+            assert!(!fork.contains(hidden), "{fork}");
+        }
+        term.send(b"\x1b");
+        term.wait("Timeline");
+        term.wait("\x1b[?25l");
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
         // A mock transport exercises the copy shortcut in host tests.
         // A PTY must never write through the actual system clipboard.
         term.send(b"\x1b");
@@ -1637,6 +1663,88 @@ fn timeline_previews_keep_chat_privacy_and_filter_on_both_terminals() {
             "private_followup",
             "/timeline",
             "Timeline",
+            "Tab Preview",
+            "Ctrl+Y Copy",
+            "Fork before prompt",
+            "Ctrl+Y Fork",
+        ] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+    }
+}
+
+#[test]
+fn timeline_pointer_selects_the_visible_prompt_and_keeps_times_private() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "4"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        // Insert the full command at once. A bare slash can first paint
+        // completion help headed "Fork before a prompt".
+        term.send(b"\x1b[200~/timeline\x1b[201~\r");
+        term.wait("2 results");
+        term.wait("Tab Preview");
+        term.wait(" UTC");
+        term.wait(" UTC");
+        term.wait("\x1b[?25l");
+        // Centered 18-row list in the initial 120x30 viewport. The
+        // second painted row is the first prompt, at one-based row 10.
+        term.send(b"\x1b[<0;33;10M\x1b[<0;33;10m");
+        term.wait("private_question");
+        term.wait("\x1b[?25l");
+        term.send(b"\t");
+        term.wait("Prompt 1");
+        term.wait("private_question");
+        term.wait("Ctrl+Y Copy");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("2 results");
+        term.wait("\x1b[?25l");
+        let mark = term.mark;
+        term.resize(20, 46);
+        term.wait("Timeline");
+        term.wait("Tab Preview");
+        term.wait("private_question");
+        term.wait("\x1b[?25l");
+        let reduced = String::from_utf8_lossy(&term.bytes[mark..term.mark]);
+        assert!(!reduced.contains(" UTC"), "{reduced}");
+        term.send(b"\x1b");
+        if mini {
+            // Cancelling a review returns Mini to its native, cursorless
+            // quiet prompt. Only the regular composer owns a visible caret.
+            term.wait(LEAVE);
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.shutdown();
+        let all = String::from_utf8_lossy(&term.bytes);
+        assert!(!all.contains("\x1b]52;") && !all.contains("Fork before"));
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let sessions = db.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(db.load_messages(sessions[0].id).unwrap().len(), 4);
+        let public = Pty::primary(&term.bytes);
+        assert!(public.contains("\x1b[?25h"));
+        for marker in [
+            "private_question",
+            "private_followup",
+            "/timeline",
+            "Timeline",
+            " UTC",
             "Tab Preview",
             "Ctrl+Y Copy",
         ] {

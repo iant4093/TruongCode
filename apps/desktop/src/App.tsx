@@ -88,6 +88,9 @@ import {
   getSetupInfo,
   getWorktreeSettings,
   importSessionFile,
+  reviewOpenCodeImport,
+  confirmOpenCodeImport,
+  cancelOpenCodeImport,
   installNativeUpdate,
   invokeMcpPrompt,
   listOpenInEditors,
@@ -238,6 +241,8 @@ import {
   type TerminalFileLink,
   type WorkspaceFileMatch,
 } from './contract';
+import { OpenCodeImportDialog } from './components/OpenCodeImportDialog';
+import { checkedSessionImport, importTicket, matchesSessionImport, type SessionImport } from './lib/sessionImport';
 import { BrandWordmark } from './components/BrandWordmark';
 import { ArtifactLibrary, type ArtifactOwner } from './components/ArtifactLibrary';
 import {
@@ -518,7 +523,7 @@ import {
   type SidebarScopeMode,
 } from './lib/sidebarProjects';
 import { adjacentSessionId, fallbackSessionId, sessionSubtreeIds, sessionTitle, validateSessionTitle } from './lib/sessions';
-import { buildSessionLinkIndex, selectMentionSessions } from './lib/sessionMentions';
+import { normalizeSessionId, sessionMentionDirectory } from './lib/sessionMentions';
 import {
   destination,
   initialNavigation,
@@ -535,7 +540,7 @@ import { quickScopeRows } from './lib/quickSwitch';
 import { closedSearchRows, sameClosedHit, type ClosedHit, type ClosedSearch } from './lib/closedTabs';
 import {
   CLOSED_TAB_AGE, availableClosedTabs, checkingClosedTabs, closedOwner, closedWorkspaceId, closedWorkspacePaths, loadClosedTabs,
-  matchesRestoredSnapshot, missingClosedTabs, resolveClosedLookup, restoredOwner, retainClosedLookup,
+  matchesRestoredSnapshot, missingClosedTabs, parseClosedOwners, resolveClosedLookup, restoredOwner, retainClosedLookup,
   retainedClosedTabs, saveClosedTabs, type ClosedLookup, type ClosedTab,
 } from './lib/closedTabHistory';
 import { PendingReply, type ReplyProgress } from './lib/pendingReply';
@@ -804,6 +809,8 @@ import { watchToastPlacement } from './lib/toastPlacement';
 import { isTauri, openExternalUrl } from './lib/tauri';
 import type { FileNavigation } from './lib/fileNavigation';
 import type { ToolChangeRequest } from './lib/toolChange';
+import type { FilesReviewRequest } from './lib/reviewFile';
+import type { FilesReviewTarget } from './contract';
 import { normalizeBrowserUrl } from './lib/browser';
 import { isTerminalFocusTarget, terminalChat } from './lib/terminal';
 import type { TerminalLocation } from './lib/terminalLinks';
@@ -1175,6 +1182,9 @@ interface AppState {
   reviewRefreshKey: number;
   /** Transient tool navigation belongs only to the originating conversation. */
   reviewChange?: ToolChangeRequest & { tab: string | null; owner: number; anchor: HTMLElement };
+  reviewFile?: FilesReviewRequest & {
+    tab: string | null; owner: number; agent: string; returnTo: HTMLElement;
+  };
   narrow: boolean;
   workspaceOpen: boolean;
   workspaceBusy: boolean;
@@ -1216,8 +1226,8 @@ interface AppState {
   undoing: boolean;
   /** T58: redo snapshot in flight. */
   redoing: boolean;
-  /** T58: import picker / host import in flight. */
-  importing: boolean;
+  /** Exact owner of the active picker, consent review or approved import. */
+  importing: SessionImport | null;
   resyncing: boolean;
   keepPromptFocus?: boolean;
   /** T36: message fork in flight (the selected message id), null when idle. */
@@ -1537,6 +1547,25 @@ function sectionActionBlocked(state: AppState) {
     s.renameOpen || s.deleteTarget || s.rewindTarget || s.moveTarget || s.fast?.status === 'confirming';
 }
 
+function sessionImportBlocked(s: AppState): string | undefined {
+  const { board } = s;
+  if (!validAccessWorkspace(board.workspacePath) || (board.activeSession?.id ?? null) !== board.activeSessionId) {
+    return 'Open a project before importing a conversation';
+  }
+  if (board.busy || board.cancelling || s.sendingTurnId) return 'Finish the current turn first';
+  // Exclude only the lock for the picker or review currently being checked.
+  if (sectionActionBlocked(s.importing ? { ...s, importing: null } : s) || s.tabSectionDialog ||
+      s.setupFromComposer || s.secretReview || s.openCodeImport || s.selection || s.switchingEffort ||
+      s.forkingMessageId || s.compacting || s.rewinding || s.undoing || s.redoing ||
+      (board.activeSessionId && s.pendingDelete?.hiddenIds.includes(board.activeSessionId))) {
+    return 'Finish the current action first';
+  }
+}
+
+function discardSessionImport(ticket?: string) {
+  if (ticket) void cancelOpenCodeImport(ticket).catch(() => { /* The native review also expires. */ });
+}
+
 function ownsProjectName(s: AppState, target: ProjectNameTarget) {
   if (s.view !== target.view || s.composerOwner !== target.owner || s.board.workspacePath !== target.workspace ||
       s.overview?.workspace_path !== target.workspace || s.tabSectionDialog || s.settingsProjectAdding ||
@@ -1572,7 +1601,7 @@ function displayTransitionLocked(cur: AppState, restoring = false): boolean {
     !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs || !!cur.workerActivity || !!cur.workspaceStats || !!cur.sideQuestion || !!cur.goalSession ||
     (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
-    cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
+    !!cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
     currentPermission(cur.board.permissions) !== null || isUpdateInFlight(cur.update.phase);
 }
 
@@ -1964,7 +1993,7 @@ function initialAppState(): AppState {
     enablingEditing: false,
     undoing: false,
     redoing: false,
-    importing: false,
+    importing: null,
     resyncing: false,
     forkingMessageId: null,
     stoppingSessionIds: [],
@@ -2061,6 +2090,8 @@ export function App() {
   const questionLoad = useRef(0);
   useEffect(() => () => {
     replyMount.current += 1;
+    const importing = ref.current.importing;
+    if (!importing?.committing) discardSessionImport(importing?.review?.ticket);
     questionLoad.current += 1;
     secretLoad.current += 1;
     secretClaim.current = null;
@@ -2249,6 +2280,17 @@ export function App() {
         change.owner !== next.composerOwner)) {
       next = { ...next, reviewChange: undefined };
     }
+    const file = next.reviewFile;
+    if (file && (next.reviewChange || !dockTabOpen(next.workspaceDock, 'review') ||
+        next.view !== 'workbench' || next.phase !== 'ready' || next.setupReconfigure ||
+        next.workspaceBusy || next.navigating || next.pendingSessionId !== null ||
+        file.sessionId !== next.board.activeSessionId || file.target.expectedWorkspace !== next.board.workspacePath ||
+        file.agent !== next.board.agent || file.tab !== next.preferences.activeTabId || file.owner !== next.composerOwner)) {
+      // Abandon a stale targeted request before another project can adopt
+      // its selection or silently start an ordinary review in its place.
+      next = { ...next, reviewFile: undefined, workspaceDock: !next.reviewChange && dockTabOpen(next.workspaceDock, 'review')
+        ? closeWorkspaceDockTab(next.workspaceDock, 'review') : next.workspaceDock };
+    }
     const jump = next.fileViewerHeading;
     if (jump && (!fileLinkAvailable(next) || next.fileViewerError !== null || next.fileViewerLine !== undefined ||
         jump.tab !== next.preferences.activeTabId || jump.owner !== next.composerOwner ||
@@ -2428,6 +2470,16 @@ export function App() {
         previous.view !== next.view || previous.shellMode !== next.shellMode ||
         previous.workspaceBusy !== next.workspaceBusy || previous.pendingSessionId !== next.pendingSessionId) {
       next = { ...next, composerRevision: previous.composerRevision + 1 };
+    }
+    // Revoke on the first transition, including a trip away and back to
+    // the same tab or draft while a native picker is still resolving.
+    if (next.importing && (previous.composerRevision !== next.composerRevision ||
+        previous.preferences.activeTabId !== next.preferences.activeTabId ||
+        sessionImportBlocked(next))) {
+      next = { ...next, importing: null };
+    }
+    if (previous.importing?.review && !previous.importing.committing && !next.importing) {
+      discardSessionImport(previous.importing.review.ticket);
     }
     // The same chat can be visible in two shell tabs. Even a round trip
     // during one render invalidates an old row menu or pointer gesture.
@@ -6275,6 +6327,7 @@ export function App() {
   function handleWindowFocus() {
     const cur = ref.current;
     const modalOpenNow =
+      !!cur.importing ||
       cur.openCodeImport !== null ||
       cur.secretEditor !== null ||
       cur.fast?.status === 'confirming' ||
@@ -10421,6 +10474,7 @@ export function App() {
     sessionId: string,
     options: {
       fromMention?: boolean;
+      link?: { owner: NonNullable<ReturnType<typeof closedOwner>> | undefined };
       restoreArchived?: boolean;
       fromHistory?: boolean;
       restoredTab?: ClosedTab;
@@ -10431,9 +10485,12 @@ export function App() {
     } = {},
   ) {
     const fromMention = options.fromMention === true;
+    const link = options.link;
+    const mount = replyMount.current;
     const source = document.activeElement;
+    const openingState = ref.current;
     const restored = options.restoredTab;
-    let cur = ref.current;
+    let cur = openingState;
     const originOwner = cur.composerOwner;
     const origin = cur.board;
     if (
@@ -10467,7 +10524,15 @@ export function App() {
     const project = options.projectResult;
     const candidate = project?.row ?? quick;
     const restoring = !!project && options.restoreArchived === true;
-    const expected = search ? search.target : restoring ? archivedOwner(cur, project.row)
+    // A navigation history entry also uses the clean "unavailable" error.
+    // Only an explicit transcript chip carries its displayed owner here.
+    if (link && replyMount.current !== mount) return;
+    if (link && (cur.composerOwner !== originOwner || !sameComposerOrigin(cur.board, origin) ||
+        (cur !== openingState && !currentSessionLink(cur, sessionId, link.owner)))) {
+      pushToast('error', 'Session unavailable.');
+      return;
+    }
+    let expected = link ? link.owner : search ? search.target : restoring ? archivedOwner(cur, project.row)
       : candidate ? backgroundOwner(cur, candidate)
       : background ? backgroundOwner(cur, background) : restored && restoredOwner(cur, restored);
     const stored = project && readSessionState();
@@ -10511,10 +10576,22 @@ export function App() {
     }));
     const entryFocus = sessionEntryFocus(source);
     try {
+      if (link && !expected) {
+        // An older cross-project link can be outside the bounded Home list.
+        // Resolve only that ID on activation and bind the open to the reply.
+        expected = parseClosedOwners([sessionId], await closedChatOwners([sessionId]))?.get(sessionId);
+        if (replyMount.current !== mount) return;
+        const latest = ref.current;
+        if (!expected || latest.pendingSessionId !== sessionId || latest.composerOwner !== originOwner ||
+            !sameComposerOrigin(latest.board, origin) || !currentSessionLink(latest, sessionId, undefined) ||
+            currentPermission(latest.board.permissions) || latest.questions.pending.length ||
+            latest.secretRequests.pending.length) throw new Error('Session unavailable.');
+      }
       const snapshot = await openSessionAnywhere(sessionId, expected && {
         expectedWorkspace: expected.workspace, expectedCreatedAt: expected.createdAt,
       });
-      if ((background || candidate || search) && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) {
+      if (link && replyMount.current !== mount) return;
+      if ((link || background || candidate || search) && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) {
         throw new Error('This chat has moved or changed.');
       }
       if (restored && expected) {
@@ -10582,7 +10659,7 @@ export function App() {
       void refreshHomeOverview(true);
     } catch (reason) {
       const message = describeError(reason);
-      if (restored && ref.current.pendingSessionId !== sessionId) return;
+      if ((link && replyMount.current !== mount) || ((link || restored) && ref.current.pendingSessionId !== sessionId)) return;
       const changed = restored && message.includes('The closed chat has moved or changed.');
       // A session can be deleted by another client while its tab is closed.
       // Keep the history for a retry on other errors (e.g. a detached drive).
@@ -10618,6 +10695,15 @@ export function App() {
     }
   }
 
+  function currentSessionLink(s: AppState, id: string, seen: ReturnType<typeof closedOwner>) {
+    if (seen === null || normalizeSessionId(id) !== id || id === '00000000-0000-0000-0000-000000000000' ||
+        s.view !== 'workbench' || isSessionHidden(s.sessionUi, id) || isSessionArchived(s.sessionUi, id) ||
+        previousHidden.current.includes(id) || s.pendingDelete?.hiddenIds.includes(id)) return false;
+    const now = closedOwner(s, id);
+    return seen === undefined ? now === undefined :
+      now?.workspace === seen.workspace && now.createdAt === seen.createdAt;
+  }
+
   /**
    * T44: open a session from a clickable `@session:<uuid>` chip. Clicking the
    * thread already on screen is a no-op (no IPC reload); other targets reuse
@@ -10625,8 +10711,9 @@ export function App() {
    * tabs/draft/read-state handling) and report `Session unavailable.` when the
    * target was deleted or its workspace is gone.
    */
-  function openSessionLink(sessionId: string) {
+  function openSessionLink(sessionId: string, owner: ReturnType<typeof closedOwner>, origin: number) {
     const cur = ref.current;
+    if (origin !== cur.composerOwner) return;
     if (sessionId === cur.board.activeSessionId) {
       update((s) =>
         s.projectMenuAnchor === null && s.sessionMenu === null && s.worktreeMenuAnchor === null
@@ -10635,7 +10722,11 @@ export function App() {
       );
       return;
     }
-    void handleOpenSession(sessionId, { fromMention: true });
+    if (owner === null || !currentSessionLink(cur, sessionId, owner)) {
+      pushToast('error', 'Session unavailable.');
+      return;
+    }
+    void handleOpenSession(sessionId, { fromMention: true, link: { owner } });
   }
 
   function handleOpenHome() {
@@ -13339,6 +13430,17 @@ export function App() {
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
     switch (id) {
+      case 'import-session':
+      case 'import-opencode':
+      case 'import-opencode-files': {
+        if (!cur.paletteOpen || !state.paletteOpen || state.composerRevision !== cur.composerRevision ||
+            state.preferences.activeTabId !== cur.preferences.activeTabId ||
+            importBlockReason({ ...cur, paletteOpen: false })) return;
+        const anchor = paletteReturnFocusRef.current;
+        closePalette(false);
+        void handleImportSession(id === 'import-session' ? 'session' : id === 'import-opencode' ? 'text' : 'files', anchor);
+        return;
+      }
       case 'attach-reference': {
         const target = cur.paletteReference;
         if (!isTauri() || !cur.paletteOpen || target?.phase !== 'menu' || target !== state.paletteReference ||
@@ -13584,12 +13686,6 @@ export function App() {
       case 'save-session-export':
       case 'save-session-markdown':
         void handleSaveSessionExport(id === 'save-session-markdown' ? 'markdown' : 'json');
-        return;
-      case 'import-opencode':
-        void handleImportSession(true);
-        return;
-      case 'import-session':
-        void handleImportSession();
         return;
       case 'fork-session': {
         const target = cur.board.activeSessionId;
@@ -14098,64 +14194,119 @@ export function App() {
     }
   }
 
-  /**
-   * T58: import an exported session JSON as a new thread. Opens the native
-   * `.json` picker, then hands the absolute path to `import_session_file`
-   * (Rust bounds/validates the file, creates fresh ids in the current
-   * workspace and opens the new session). Cancelling the picker is a silent
-   * no-op; invalid files and busy/import/transition refusals toast cleanly.
-   */
-  async function handleImportSession(fromOpencode = false) {
+  function ownsImport(attempt: SessionImport) {
+    return replyMount.current === attempt.mount && ref.current.importing === attempt;
+  }
+
+  function finishImport(attempt: SessionImport, error?: string) {
+    if (!ownsImport(attempt)) return;
+    update((s) => ({ ...s, importing: null }));
+    if (error) pushToast('error', error);
+    restoreShellFocus(attempt.anchor);
+  }
+
+  /** Only the host receipt can select the new conversation. A creation
+   * broadcast, a dismissed picker or a retired tab cannot replace a draft. */
+  function openImportedSession(attempt: SessionImport, snapshot: WorkspaceSnapshot) {
+    if (!ownsImport(attempt)) return;
+    if (!matchesSessionImport(snapshot, attempt.owner)) {
+      finishImport(attempt, 'Could not verify the imported chat in this project.');
+      return;
+    }
+    const board = stateFromSnapshot(snapshot, undefined, { fresh: true });
+    const nextDraft = draftForSession(board.activeSessionId);
+    lastResyncAtRef.current = Date.now();
+    lastTurnCountRef.current = 0;
+    lastSessionKeyRef.current = null;
+    update((s) => ({
+      ...s,
+      importing: null,
+      board,
+      draft: nextDraft,
+      historyCursor: null,
+      historyDraft: '',
+      pendingSessionId: null,
+      view: 'workbench',
+      workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
+      followLatest: true,
+      showJump: false,
+      focusSignal: s.focusSignal + 1,
+    }));
+    void refreshProjects(true);
+    void refreshHomeOverview(true);
+    void refreshComposerMenu(true);
+    pushToast('success', attempt.review
+      ? 'Imported the OpenCode conversation into a new chat.'
+      : sessionImportSuccessToast(sessionTitle(snapshot.session), snapshot.messages.length));
+  }
+
+  async function commitSessionImport(attempt: SessionImport, load: () => Promise<WorkspaceSnapshot>) {
+    if (!ownsImport(attempt) || attempt.committing) return;
+    const committing = { ...attempt, committing: true };
+    update((s) => ({ ...s, importing: committing }));
+    if (!ownsImport(committing)) return;
+    try {
+      openImportedSession(committing, await load());
+    } catch {
+      finishImport(committing, attempt.review
+        ? 'Could not complete the import. Review the file again in this project.'
+        : 'Could not import this conversation. Choose a supported local JSON file and try again.');
+    }
+  }
+
+  function confirmSessionImport(attempt: SessionImport) {
+    const ticket = attempt.review?.ticket;
+    if (!ticket || document.hidden) return;
+    void commitSessionImport(attempt, () => confirmOpenCodeImport(attempt.owner, ticket));
+  }
+
+  function importBlockReason(cur: AppState): string | undefined {
+    if (cur.importing) return 'An import is already in progress';
+    if (!isTauri()) return 'Open the desktop app to import a conversation';
+    if (document.querySelector('[data-source-editor], [data-review-comment-input], .followup-queue-edit-input')) {
+      return 'Finish editing before importing a conversation';
+    }
+    return sessionImportBlocked(cur) ?? historySwitchBlocked(cur);
+  }
+
+  /** With files, native code owns both the picker and the bytes throughout
+   * consent. Existing JSON and text-only imports retain their own pickers. */
+  async function handleImportSession(
+    mode: 'session' | 'text' | 'files' = 'session',
+    anchor = document.activeElement instanceof HTMLElement ? document.activeElement : null,
+  ) {
     flushPendingDeltas();
     const cur = ref.current;
-    if (
-      cur.phase !== 'ready' ||
-      cur.importing ||
-      cur.resyncing ||
-      cur.pendingSessionId !== null ||
-      cur.workspaceBusy ||
-      isUpdateInFlight(cur.update.phase)
-    ) {
+    const reason = importBlockReason(cur);
+    if (reason) {
+      pushToast('info', reason);
+      restoreShellFocus(anchor);
       return;
     }
-    if (cur.board.busy || cur.board.cancelling) {
-      pushToast('info', 'Turn is running. Stop it first, then import.');
-      return;
-    }
-    update((s) => ({ ...s, importing: true }));
+    const owner = { workspacePath: cur.board.workspacePath, sessionId: cur.board.activeSessionId };
+    const attempt: SessionImport = { owner, anchor, mount: replyMount.current };
+    update((s) => ({ ...s, importing: attempt }));
+    if (!ownsImport(attempt)) return;
     try {
-      const selected = await pickSessionImportPath(fromOpencode);
-      if (selected === null) return;
-      const snapshot = await importSessionFile(selected, fromOpencode);
-      lastResyncAtRef.current = Date.now();
-      lastTurnCountRef.current = 0;
-      lastSessionKeyRef.current = null;
-      const nextDraft = draftForSession(snapshot.session?.id ?? null);
-      const messageCount = snapshot.messages.length;
-      update((s) => ({
-        ...s,
-        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
-        draft: nextDraft,
-        historyCursor: null,
-        historyDraft: '',
-        pendingSessionId: null,
-        view: 'workbench',
-        workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
-        followLatest: true,
-        showJump: false,
-        focusSignal: s.focusSignal + 1,
-      }));
-      void refreshProjects(true);
-      void refreshHomeOverview(true);
-      void refreshComposerMenu(true);
-      pushToast(
-        'success',
-        sessionImportSuccessToast(sessionTitle(snapshot.session), messageCount),
-      );
-    } catch (reason) {
-      pushToast('error', `Could not import the session: ${describeError(reason)}`);
-    } finally {
-      update((s) => ({ ...s, importing: false }));
+      if (mode === 'files') {
+        const result = await reviewOpenCodeImport(owner);
+        if (result === null) return finishImport(attempt);
+        const review = checkedSessionImport(result);
+        if (!review || !ownsImport(attempt)) {
+          discardSessionImport(importTicket(result));
+          finishImport(attempt, 'Could not verify this conversation. Choose the file again.');
+          return;
+        }
+        update((s) => ({ ...s, importing: { ...attempt, review } }));
+        return;
+      }
+      const textOnly = mode === 'text';
+      const selected = await pickSessionImportPath(textOnly);
+      if (!ownsImport(attempt)) return;
+      if (selected === null) return finishImport(attempt);
+      await commitSessionImport(attempt, () => importSessionFile(selected, textOnly, owner));
+    } catch {
+      finishImport(attempt, 'Could not import this conversation. Choose a supported local JSON file and try again.');
     }
   }
 
@@ -14309,12 +14460,6 @@ export function App() {
   const handleRewindHere = useCallback((messageId: string) => {
     actionsRef.current.handleRewindToMessage(messageId);
   }, []);
-  // T44: memoized TurnCards receive this stable callback for clickable
-  // `@session:` chips; the latest cross-workspace opener is read via actionsRef.
-  const handleOpenSessionLink = useCallback((sessionId: string) => {
-    actionsRef.current.openSessionLink(sessionId);
-  }, []);
-
   function workingPlanBlocked(s: AppState): string | undefined {
     if (s.view !== 'workbench' || !s.board.workspacePath ||
         (s.board.activeSession?.id ?? null) !== s.board.activeSessionId) return 'Open a workspace chat';
@@ -14425,6 +14570,30 @@ export function App() {
     }
   }
 
+  function reviewCommentBlocksFiles() {
+    if (!dockTabOpen(ref.current.workspaceDock, 'review') ||
+        !document.querySelector('[data-review-comment-input], [data-review-comment-confirm]')) return false;
+    pushToast('info', 'Save or cancel the comment first');
+    return true;
+  }
+
+  function returnToFiles(file: NonNullable<AppState['reviewFile']>) {
+    if (ref.current.reviewFile !== file || reviewCommentBlocksFiles()) return;
+    const active = document.activeElement;
+    reviewReturnFocusRef.current = null;
+    update((s) => ({ ...s, workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files') }));
+    window.requestAnimationFrame(() => {
+      const cur = ref.current;
+      if (!dockTabOpen(cur.workspaceDock, 'files') || !canUseWorkbenchOverlay() ||
+          cur.composerOwner !== file.owner || cur.preferences.activeTabId !== file.tab ||
+          (document.activeElement !== active && document.activeElement !== document.body &&
+            document.activeElement?.id !== 'dock-tab-files')) return;
+      const anchor = file.returnTo;
+      if (anchor.isConnected && !anchor.closest('[hidden], [inert]')) anchor.focus({ preventScroll: true });
+      else document.getElementById('dock-tab-files')?.focus();
+    });
+  }
+
   function toggleReview() {
     if (dockTabOpen(ref.current.workspaceDock, 'review')) closeReview();
     else openReview();
@@ -14448,6 +14617,7 @@ export function App() {
 
   /** T72: switch the dock to a tab (in-dock tab strip, ←/→/Home/End). */
   const handleDockTabChange = useCallback((tab: WorkspaceDockTab) => {
+    if (tab === 'files' && reviewCommentBlocksFiles()) return;
     update((s) => ({
       ...s,
       workspaceDock: openWorkspaceDockTab(s.workspaceDock, tab),
@@ -15471,6 +15641,7 @@ export function App() {
 
   /** T32/T72: toggle the Files tab (header button, ⌘\, palette). */
   function toggleFilesPanel() {
+    if (reviewCommentBlocksFiles()) return;
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
     if (cur.view !== 'workbench') {
@@ -15564,6 +15735,13 @@ export function App() {
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
     if (key === 'escape' && event.target instanceof Element && event.target.closest('.composer-context-preview')) return;
+    if (cur.importing) {
+      if (key === 'escape' && !mod && !event.altKey && !event.shiftKey && !cur.importing.committing) {
+        event.preventDefault();
+        finishImport(cur.importing);
+      } else if (mod && !['a', 'c'].includes(key)) event.preventDefault();
+      return;
+    }
     if (cur.projectNameTarget) {
       if (mod && !['a', 'c', 'v', 'x', 'y', 'z'].includes(key)) event.preventDefault();
       return;
@@ -16361,13 +16539,32 @@ export function App() {
 
   const filePanelActions = useMemo(() => ({
     onClose: () => closeFilesPanel(true),
+    onReviewFile(target: FilesReviewTarget, returnTo: HTMLElement) {
+      const cur = ref.current;
+      const anchor = document.getElementById('dock-tab-review');
+      if (!anchor || !returnTo.isConnected || returnTo.closest('[inert], [hidden]') ||
+          !dockTabOpen(cur.workspaceDock, 'files') || !canUseWorkbenchOverlay() ||
+          cur.workspaceBusy || cur.navigating || cur.fileViewerOpen || cur.quickOpenOpen ||
+          cur.questions.pending.length || cur.secretRequests.pending.length ||
+          cur.board.workspacePath !== target.expectedWorkspace || cur.composerOwner !== state.composerOwner ||
+          cur.preferences.activeTabId !== state.preferences.activeTabId || cur.board.agent !== state.board.agent ||
+          cur.board.activeSessionId !== state.board.activeSessionId) return;
+      const file = { target, anchor, returnTo, sessionId: cur.board.activeSessionId,
+        agent: cur.board.agent, tab: cur.preferences.activeTabId, owner: cur.composerOwner };
+      // Unlike the Files row, the tab stays connected while Review loads.
+      anchor.focus({ preventScroll: true });
+      reviewReturnFocusRef.current = filesButtonRef.current;
+      update(s => ({ ...s, reviewFile: file, reviewChange: undefined,
+        workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'review') }));
+    },
     onOpenFile(path: string) {
       fileViewerReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       void loadFileViewer(path);
     },
     onOpenInEditor: (path: string | null, editorId: string | null) => void handleOpenInEditor(path, editorId),
     onReveal: (path: string | null) => void handleRevealInFiles(path),
-  }), [state.board.workspacePath, state.openInEditors]);
+  }), [state.board.workspacePath, state.openInEditors, state.board.activeSessionId, state.board.agent,
+    state.preferences.activeTabId, state.composerOwner]);
   const onOpenHomeStable = useCallback(() => actionsRef.current.handleOpenHome(), []);
   const onOpenSearchStable = useCallback(() => actionsRef.current.handleOpenSearch(''), []);
   const onRetryOverviewStable = useCallback(() => void actionsRef.current.refreshHomeOverview(true), []);
@@ -17258,26 +17455,6 @@ export function App() {
     };
   }, [state.paletteOpen, state.paletteMode, state.overview?.sessions, state.sessionUi, board.sessions,
     board.workspacePath, pendingDeletedIds, hiddenEmptyIds]);
-  // T44: `@` mention Sessions group — recent top-level sessions across every
-  // visible project (the same bounded Home overview), with archived, hidden,
-  // pending-delete and the active thread omitted.
-  const mentionSessions = useMemo(
-    () =>
-      filterHiddenEmptySessions(
-        selectMentionSessions(state.overview?.sessions ?? NO_SESSIONS, state.sessionUi, {
-          pendingDeletedIds,
-          activeSessionId: board.activeSessionId,
-        }),
-        hiddenEmptyIds,
-      ),
-    [
-      state.overview?.sessions,
-      state.sessionUi,
-      pendingDeletedIds,
-      board.activeSessionId,
-      hiddenEmptyIds,
-    ],
-  );
   const fileNavigation = useMemo<FileNavigation>(() => {
     const origin = { workspacePath: board.workspacePath, activeSessionId: board.activeSessionId };
     const owner = state.composerOwner;
@@ -17349,18 +17526,16 @@ export function App() {
       },
     };
   }, [board.activeSessionId, board.workspacePath, state.composerOwner, state.preferences.activeTabId]);
-  // T44: id → title/workspace lookup for clickable `@session:` chips. The
-  // cross-workspace overview covers other projects; board sessions and the
-  // active thread cover a just-created local thread before the next refresh.
-  const sessionLinkIndex = useMemo(
-    () =>
-      buildSessionLinkIndex([
-        ...(state.overview?.sessions ?? []),
-        ...board.sessions,
-        ...(board.activeSession ? [board.activeSession] : []),
-      ]),
-    [state.overview?.sessions, board.sessions, board.activeSession],
-  );
+  // Only build a directory if the user opens @ or renders a real chip.
+  // Keep the rendered owner while reading live navigation guards on click.
+  const sessionLinkIndex = useMemo(() => sessionMentionDirectory({
+    workspacePath: board.workspacePath, sessions: board.sessions, activeSession: board.activeSession,
+  }, state.overview, board.activeSessionId, sidebarHiddenIds, state.sessionUi.archived, pendingDeletedIds),
+  [board.workspacePath, board.sessions, board.activeSession, state.overview, board.activeSessionId,
+    sidebarHiddenIds, state.sessionUi.archived, pendingDeletedIds]);
+  const handleOpenSessionLink = useCallback((id: string) => {
+    actionsRef.current.openSessionLink(id, sessionLinkIndex.owner(id), state.composerOwner);
+  }, [sessionLinkIndex, state.composerOwner]);
   const turns = board.turns;
   const previewTurn = !board.busy && !workerParent && !state.workspaceBusy &&
     state.settingsOverview?.mcp_app_views !== false && !state.settingsOverview?.mcp_app_views_blocked
@@ -17556,6 +17731,7 @@ export function App() {
     if (!state.diagnostics) diagnosticsFocus.current = null;
   }, [state.diagnostics]);
   const modalOpen =
+    !!state.importing ||
     state.openCodeImport !== null ||
     state.snoozeDialog !== null ||
     state.pinFolderDialog !== null ||
@@ -17793,6 +17969,7 @@ export function App() {
       blocked: chatWindowBlocked(state), reopenBlocked: windowActionBlocked(state),
     } : undefined,
     titleGenerationBlocked: titleGenerationBlocked(state),
+    importBlocked: importBlockReason({ ...state, paletteOpen: false }),
     shellMode: state.shellMode,
     promptModeBlocked: state.shellMode ? undefined : shellModeBlocked(state),
     hints: shortcuts,
@@ -19460,7 +19637,7 @@ export function App() {
               commands={composerCommands}
               files={composerFiles}
               skills={composerSkills}
-              sessions={mentionSessions}
+              sessions={sessionLinkIndex.suggestions}
               onCommand={onComposerCommandStable}
               onMenuOpen={handleComposerMenuOpen}
               onSend={onSendStable}
@@ -19684,7 +19861,7 @@ export function App() {
         tab={state.workspaceDock.tab}
         expanded={state.workspaceDock.expanded}
         reviewCount={state.reviewChangedFiles}
-        reviewHasFocusTarget={!!state.reviewChange}
+        reviewHasFocusTarget={!!state.reviewChange || !!state.reviewFile}
         inspectorHasFocusTarget={!!state.planJump}
         inspectorReady={hasSelectedTool}
         tabTitles={{
@@ -19720,11 +19897,13 @@ export function App() {
           workspacePath={board.workspacePath}
           refreshKey={state.reviewRefreshKey}
           change={state.reviewChange}
+          fileRequest={state.reviewFile}
+          onShowAll={() => update(s => s.reviewFile === state.reviewFile ? { ...s, reviewFile: undefined } : s)}
           expanded={state.workspaceDock.expanded && reviewDockActive}
           onExpandedChange={setReviewExpanded}
           onCountChange={handleReviewCountChange}
           onQuote={handleAddQuote}
-          onClose={() => closeReview()}
+          onClose={() => state.reviewFile ? returnToFiles(state.reviewFile) : closeReview()}
         />
 
         <BrowserPanel
@@ -20552,6 +20731,14 @@ export function App() {
             void handleOpenSession(sessionId, { restoreArchived: state.paletteMode === 'archived' });
           }}
         />
+      )}
+
+      {state.importing?.review && (
+        <OpenCodeImportDialog review={state.importing.review}
+          project={state.projectNames.get(board.workspacePath) ?? workspaceBasename(board.workspacePath)}
+          pending={!!state.importing.committing}
+          onCancel={() => { if (state.importing && !state.importing.committing) finishImport(state.importing); }}
+          onConfirm={() => { if (state.importing) confirmSessionImport(state.importing); }} />
       )}
 
       {state.modelPickerOpen && state.phase === 'ready' && !state.setupReconfigure && (

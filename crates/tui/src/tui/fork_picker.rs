@@ -75,6 +75,14 @@ pub(super) fn unsafe_character(c: char) -> bool {
         || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}')
 }
 
+pub(super) fn editable_text(text: &str) -> bool {
+    text.len() <= 64 * 1024
+        && text.lines().count() <= 1000
+        && !text.chars().any(unsafe_character)
+        && !text.trim_start().starts_with(['/', '!'])
+        && !opencode_core::agent::contains_background_result(text)
+}
+
 pub(super) fn prompt_text(
     message: &Message,
     protected: &ProtectedValues,
@@ -99,13 +107,7 @@ pub(super) fn prompt_text(
         }
     }
     let text = text.replace("\r\n", "\n");
-    if text.len() > 64 * 1024
-        || text.lines().count() > 1000
-        || text.chars().any(unsafe_character)
-        || text.trim_start().starts_with(['/', '!'])
-        || opencode_core::agent::contains_background_result(&text)
-        || protected.contains(&text)
-    {
+    if !editable_text(&text) || protected.contains(&text) {
         return Err(INVALID);
     }
     Ok(text)

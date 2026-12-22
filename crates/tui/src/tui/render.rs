@@ -128,6 +128,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     if let Some(menu) = state.timeline_menu_mut() {
         menu.painted = None;
         if let Some(review) = &mut menu.review {
+            menu.pointer.bind(None);
             match timeline.as_ref() {
                 Some(Some(page)) => {
                     review.page = page.clone();
@@ -449,6 +450,8 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
     }
     if let Some(navigation) = modals.navigation {
         navigation.apply(state);
+    } else if let Some(menu) = state.timeline_menu_mut() {
+        menu.invalidate_rows();
     }
     if viewport.is_none() {
         state.selection.clear();
@@ -4735,7 +4738,17 @@ fn render_navigation(
                 lines.push(Line::styled(truncate_display(&row, width), style));
             }
         } else if let Some(hit) = hits.get(pos) {
-            lines.push(hit.line(pos == *selected, width, theme));
+            let time = state.timeline_time(index, width);
+            let room = time
+                .as_ref()
+                .map_or(width, |value| width.saturating_sub(value.len() + 1));
+            let mut line = hit.line(pos == *selected, room, theme);
+            if let Some(value) = time {
+                let gap = width.saturating_sub(line.width() + value.len());
+                line.push_span(Span::styled(" ".repeat(gap), style));
+                line.push_span(Span::styled(value, style.fg(theme.muted)));
+            }
+            lines.push(line);
         }
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
@@ -4745,6 +4758,19 @@ fn render_navigation(
             && current.selected >= start
             && current.selected < start + rows
             && current.matches.get(current.selected).is_some();
+        if current.timeline_painted
+            && state.view.mouse_capture
+            && state
+                .timeline_menu()
+                .is_some_and(|menu| menu.current(state))
+        {
+            current.rows = Some(Box::new(super::find::timeline_rows::Rows::new(
+                inner,
+                start,
+                &current.matches,
+                current.selected,
+            )));
+        }
     }
     projection
 }

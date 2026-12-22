@@ -3,6 +3,7 @@
 use std::{borrow::Cow, ops::Range};
 
 pub(super) mod timeline;
+pub(super) mod timeline_rows;
 
 use super::{
     markdown, mini, render,
@@ -126,6 +127,13 @@ fn entry_text<'a>(
         {
             return None
         }
+        TranscriptEntry::User { .. }
+            if prompts_only
+                && state.timeline_menu().is_some()
+                && state.partial_prompts.contains(&index) =>
+        {
+            ("You", Cow::Borrowed("Multipart or unavailable prompt"))
+        }
         TranscriptEntry::User { text } if state.prompt_folded(index) => {
             if !prompts_only {
                 return None;
@@ -192,6 +200,7 @@ pub(super) struct Selection {
     pub counts: Vec<usize>,
     pub occurrence: usize,
     pub timeline_painted: bool,
+    pub rows: Option<Box<timeline_rows::Rows>>,
 }
 
 impl Selection {
@@ -207,6 +216,7 @@ impl Selection {
             selected,
             occurrence: 0,
             timeline_painted: false,
+            rows: None,
         }
     }
 
@@ -223,6 +233,9 @@ impl Selection {
             *selected = self.selected;
             *counts = self.counts;
             *occurrence = self.occurrence;
+        }
+        if let Some(menu) = state.timeline_menu_mut() {
+            menu.pointer.bind(self.rows);
         }
         if self.timeline_painted {
             state.paint_timeline_row();
