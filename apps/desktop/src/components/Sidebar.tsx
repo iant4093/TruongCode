@@ -55,7 +55,9 @@ import {
 } from 'lucide-react';
 import type { HomeOverview, ProjectDto, SessionDto } from '../contract';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
-import { GroupSelected, sectionRecent, type SectionRowProps, type TabSectionControls } from './TabSections';
+import {
+  GroupSelected, indexSectionControls, sectionRecent, type SectionRowProps, type TabSectionControls,
+} from './TabSections';
 import { PinFolderHeader, type PinControls } from './PinFolders';
 import { pinActivity } from '../lib/pinActivity';
 import { pinLayout, type PinGesture } from '../lib/pinOrder';
@@ -673,11 +675,18 @@ function SidebarImpl({
         : [],
   );
   const stoppingIdSet = new Set(stoppingSessionIds);
+  // Share the current membership across projects, folded groups and pin
+  // folders. Keep the ordered lists for layout and range gestures.
+  const pinnedIdSet = new Set(pinnedIds);
+  const mutedIdSet = new Set(mutedIds);
+  const unreadIdSet = new Set(unreadIds);
+  const collapsedProjects = new Set(effectiveCollapse.projects);
+  const recentControls = indexSectionControls(tabSections, 'recent');
 
   function recentRows(entries: readonly SidebarSessionRow[]) {
     const keep = (row: SidebarSessionRow) => row.session.id === activeSessionId || runningIdSet.has(row.session.id);
-    const unread = (row: SidebarSessionRow) => unreadIds.includes(row.session.id) && !mutedIds.includes(row.session.id);
-    const render = (list: readonly SidebarSessionRow[]) => sectionRecent(list, tabSections, keep, unread, renderRow);
+    const unread = (row: SidebarSessionRow) => unreadIdSet.has(row.session.id) && !mutedIdSet.has(row.session.id);
+    const render = (list: readonly SidebarSessionRow[]) => sectionRecent(list, recentControls, keep, unread, renderRow);
     if (!pinControls || !pins || entries !== rows) return render(entries);
     const { blocks } = pins;
     if (blocks.length === 1 && !blocks[0]!.folder) return render(blocks[0]!.rows);
@@ -689,7 +698,7 @@ function SidebarImpl({
       const visible = folder.collapsed ? members.filter((row) => shown.has(row.rootId)) : members;
       const status = pinActivity(folder, members, {
         owners: pinControls.owners, active: activeSessionId, running: runningIdSet, stopping: stoppingIdSet,
-        muted: mutedIds, unread: unreadIds, waiting: pinControls.waiting, failures: pinControls.failures,
+        muted: mutedIdSet, unread: unreadIdSet, waiting: pinControls.waiting, failures: pinControls.failures,
       });
       return <Fragment key={'pins:' + folder.id}>
         <PinFolderHeader controls={pinControls} folder={folder}
@@ -730,11 +739,11 @@ function SidebarImpl({
     const loading = row.session.id === pendingSessionId;
     const title = sessionTitle(row.session);
     const menuOpen = sessionMenuId === row.session.id;
-    const pinned = !row.isChild && pinnedIds.includes(row.session.id);
+    const pinned = !row.isChild && pinnedIdSet.has(row.session.id);
     const movable = pinned && ready && !pending && !locked && !pinControls?.blocked &&
       row.workspacePath === pinControls?.workspace && pins?.targets.has(row.session.id);
-    const muted = mutedIds.includes(row.session.id);
-    const unread = !row.isChild && unreadIds.includes(row.session.id) && !muted;
+    const muted = mutedIdSet.has(row.session.id);
+    const unread = !row.isChild && unreadIdSet.has(row.session.id) && !muted;
     const running = runningIdSet.has(row.session.id);
     const stopping = running && stoppingIdSet.has(row.session.id);
     const label = projectNames?.get(row.workspacePath) ?? row.projectName;
@@ -1020,7 +1029,7 @@ function SidebarImpl({
                     // (the header then shows a quiet active indicator).
                     const name = projectNames?.get(group.path) ?? group.name;
                     const duplicate = duplicateNames.has(name);
-                    const collapsed = effectiveCollapse.projects.includes(group.path);
+                    const collapsed = collapsedProjects.has(group.path);
                     const listId = `sidebar-group-list-${index}`;
                     const activeHidden = collapsed && hasActive;
                     const countLabel = `${group.sessionCount} visible session${

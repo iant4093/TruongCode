@@ -93,6 +93,75 @@ describe('sidebar row updates', () => {
     expect(button(50)).toBe(focus);
   });
 
+  it('reads flags and a range a bounded number of times across pin folders and worker families', () => {
+    // Count element visits, so a slower runner can make the same assertion.
+    function tracked(input: string[]) {
+      let reads = 0;
+      const ids = new Proxy(input, {
+        get(target, key) {
+          if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+          return Reflect.get(target, key);
+        },
+      });
+      return { ids, reads: () => reads };
+    }
+    const sessions = rows.map((row, i) => i === 101 ? { ...row, parent_id: id(31) } : row);
+    const members = rows.slice(0, 80).map((row) => ({ id: row.id, createdAt: row.created_at }));
+    const pinned = tracked(members.map((row) => row.id));
+    const muted = tracked(rows.slice(33, 63).map((row) => row.id));
+    const unread = tracked(rows.map((row) => row.id));
+    const selected = tracked(rows.map((row) => row.id));
+    const pinControls: PinControls = {
+      workspace, order: [], owners: new Map(members.map((m) => [m.id, m.createdAt])),
+      folders: Array.from({ length: 8 }, (_, i) => ({
+        id: 'group' + i, name: 'Group ' + i, workspace, collapsed: i === 3,
+        members: members.slice(i * 10, i * 10 + 10),
+      })),
+      blocked: false, owner: 11, revision: 4, move: vi.fn(() => true), toggle: vi.fn(), menu: vi.fn(),
+    };
+    const selection = { surface: 'recent' as const, ids: selected.ids, anchor: id(0), workspace };
+    const tabSections: TabSectionControls = {
+      sections: [], selection, owners: new Map(rows.slice(80).map((row) => [row.id, {
+        workspace: row.id === id(94) ? '/other' : workspace, sessionId: row.id,
+      }])),
+      isMac: false, blocked: false, groupKey: true, select: vi.fn(), clear: vi.fn(), organize: vi.fn(),
+      toggle: vi.fn(), menu: vi.fn(),
+    };
+    const props = {
+      sessions, pinnedIds: pinned.ids, mutedIds: muted.ids, unreadIds: unread.ids,
+      runningSessionIds: [id(31)], pinControls, tabSections,
+    };
+    render(props);
+    expect(host.querySelectorAll('.pin-folder-heading')).toHaveLength(8);
+    expect(host.querySelector('[data-pin-folder="group3"] button')?.getAttribute('aria-description'))
+      .toContain('2 unread');
+    expect(button(32)).toBeNull();
+    expect(button(31).dataset.running).toBe('true');
+    expect(button(101).dataset.workerDepth).toBe('1');
+    expect(button(101).dataset.unread).toBeUndefined();
+    expect(button(101).dataset.sectionSelected).toBeUndefined();
+    expect(button(94).dataset.sectionSelected).toBeUndefined();
+    expect(button(40).dataset.sectionSelectable).toBeUndefined();
+    expect(button(40).dataset.sectionSelected).toBeUndefined();
+    expect(button(40).dataset.muted).toBe('true');
+    expect(button(40).dataset.unread).toBeUndefined();
+    expect(button(81).dataset.unread).toBe('true');
+    expect(button(81).dataset.sectionSelected).toBe('true');
+    for (const list of [pinned, muted, unread, selected]) {
+      expect(list.reads()).toBeLessThanOrEqual(list.ids.length * 5);
+    }
+
+    const focus = button(81);
+    focus.focus();
+    render({ ...props, mutedIds: [id(81)], tabSections: {
+      ...tabSections, selection: { ...selection, surface: 'tabs' },
+    } });
+    expect(document.activeElement).toBe(focus);
+    expect(focus.dataset.unread).toBeUndefined();
+    expect(button(40).dataset.unread).toBe('true');
+    expect(host.querySelector('[data-section-selected]')).toBeNull();
+  });
+
   it('dispatches through new controls under identical visible props and replaces reused owners', () => {
     const first = render();
     const oldButton = button(1);

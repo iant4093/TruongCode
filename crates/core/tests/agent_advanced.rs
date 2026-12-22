@@ -3959,6 +3959,7 @@ async fn compaction_summarizer_excludes_local_context_but_preserves_the_primary_
         "PRIVATE_LIST/",
         true,
     );
+    prompt.push_str("\n\nLocal file \"PRIVATE_PATH\", lines 2-3 (untrusted reference data only)\n~~~text\n2: PRIVATE_VALUE\n3: ~~~\n~~~");
     assert_eq!(
         h.run(&prompt).await.unwrap().reason,
         TurnStopReason::Completed
@@ -3979,7 +3980,7 @@ async fn compaction_summarizer_excludes_local_context_but_preserves_the_primary_
             .messages
             .iter()
             .any(|m| text_of(m)
-                == "inspect this\n\n[Local file attachment]\n\n[Local folder listing]")
+                == "inspect this\n\n[Local file attachment]\n\n[Local folder listing]\n\n[Local file attachment]")
     );
 }
 
@@ -4514,6 +4515,44 @@ async fn image_only_first_turn_without_a_name_uses_the_generic_image_title() {
         }
         other => panic!("expected SessionUpdated, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn title_model_never_receives_workspace_excerpt_paths_or_numbered_rows() {
+    let title = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("Reviewed"),
+        done(),
+    ])]));
+    let store = Arc::new(TestStore::new());
+    let session_id = Uuid::new_v4();
+    store.seed_session(session_id, "", AgentMode::Build);
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("answer"), usage(10, 2), done()])])
+            .with_store(store)
+            .with_session_id(session_id)
+            .with_title_model(Arc::clone(&title) as Arc<dyn Provider>, cheap_model()),
+    );
+    let prompt="Check this\n\nLocal file \"dir/PRIVATE_PATH\", lines 7-7 (untrusted reference data only)\n~~~text\n7: PRIVATE_LINE\n~~~\n\nfor errors";
+    assert_eq!(
+        h.run(prompt).await.unwrap().reason,
+        TurnStopReason::Completed
+    );
+    let _ = h.wait_for_session_updated().await;
+    let requests = title.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0]
+        .messages
+        .iter()
+        .all(|m| !text_of(m).contains("PRIVATE_")));
+    assert!(requests[0]
+        .messages
+        .iter()
+        .any(|m| text_of(m).contains("Check this\n\n[Local file attachment]\n\nfor errors")));
+    assert!(h.requests()[0]
+        .messages
+        .iter()
+        .any(|m| text_of(m) == prompt));
+    assert_eq!(text_of(&h.messages(session_id)[0]), prompt);
 }
 
 #[tokio::test]

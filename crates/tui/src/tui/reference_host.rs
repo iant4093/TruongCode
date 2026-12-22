@@ -5,8 +5,8 @@ use super::{
     reference_protection, Action, Active, Background, Host, Overlay, Phase, Ticket, Update, STALE,
 };
 use crate::reference::{Permit, ReferenceRequest};
-use crate::tui::excerpt::{scope_label, ReferencePreview, DRAFT_LIMIT};
-use opencode_integrations::config::{load_references, ConfigPaths, ConfigScope};
+use crate::tui::excerpt::{scope_label, Chooser, ReferencePreview, DRAFT_LIMIT};
+use opencode_integrations::config::{load_references, ConfigPaths, LocalReference};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
@@ -16,21 +16,25 @@ const UNAVAILABLE: &str = "Local references are unavailable. Check your configur
 const LARGE: &str = "Choose up to 64 KiB and 1,000 lines of formatted text.";
 
 pub(in crate::tui::app) enum Ready {
-    Catalog(Vec<(String, ConfigScope)>),
+    Catalog(Vec<LocalReference>),
     Target(Box<ReferenceRequest>),
     Allowed(Box<Permit>),
     Preview(ReferencePreview),
     Insert(ReferencePreview),
 }
 
-fn resolve(paths: &ConfigPaths, spec: &str) -> Result<Ready, &'static str> {
+fn resolve(
+    paths: &ConfigPaths,
+    spec: &str,
+    alias: Option<&LocalReference>,
+) -> Result<Ready, &'static str> {
     let catalog = load_references(paths).map_err(|_| UNAVAILABLE)?;
     let safe = crate::runtime::reference_text_check(paths).ok_or(UNAVAILABLE)?;
     if spec.is_empty() {
         let names = catalog
             .visible()
             .filter(|item| safe(&item.name))
-            .map(|item| (item.name.clone(), item.scope))
+            .cloned()
             .collect();
         return Ok(Ready::Catalog(names));
     }
@@ -38,6 +42,9 @@ fn resolve(paths: &ConfigPaths, spec: &str) -> Result<Ready, &'static str> {
         return Err(UNAVAILABLE);
     }
     let selected = ReferenceRequest::from_catalog(&catalog, spec)?;
+    if alias.is_some_and(|row| catalog.get(selected.name()) != Some(row)) {
+        return Err(STALE);
+    }
     Ok(Ready::Target(Box::new(selected)))
 }
 
@@ -71,7 +78,11 @@ impl Host {
         let paths = self.runtime.loaded.paths.clone();
         let task = match (action, &review.phase, ticket.reference) {
             (Action::Resolve, Phase::Reading, None) => tokio::task::spawn_blocking(move || {
-                send(&sender, id, resolve(&paths, &ticket.path));
+                send(
+                    &sender,
+                    id,
+                    resolve(&paths, &ticket.path, ticket.alias.as_deref()),
+                );
             }),
             (Action::Read, Phase::Confirm, Some(request)) => tokio::spawn(async move {
                 let result = request
@@ -142,18 +153,31 @@ impl Host {
             Ready::Catalog(names) if ticket.path.is_empty() => {
                 let secrets = reference_protection(&self.runtime, &self.secret_store)?;
                 let mut text = String::new();
-                for (name, scope) in names {
-                    if !secrets.contains_diff_value(&name)
-                        && crate::tui::editor::validate(&name, &secrets).is_ok()
-                    {
-                        text.push_str(&format!("{} · {name}\n", scope_label(scope)));
-                    }
+                let rows = names
+                    .into_iter()
+                    .filter(|row| {
+                        !secrets.contains_diff_value(&row.name)
+                            && crate::tui::editor::validate(&row.name, &secrets).is_ok()
+                    })
+                    .collect::<Vec<_>>();
+                for row in &rows {
+                    text.push_str(&format!("{} · {}\n", scope_label(row.scope), row.name));
                 }
                 if text.is_empty() {
                     text.push_str("No visible references configured.");
                 }
                 self.validate_context_text(&[&text])?;
-                Phase::Catalog(Arc::from(text))
+                if ticket.source.inline() {
+                    let Overlay::Excerpt(review) = &mut self.state.overlay else {
+                        return Err(STALE);
+                    };
+                    Phase::Choosing(Box::new(Chooser::new(
+                        rows,
+                        std::mem::take(&mut review.buffered),
+                    )))
+                } else {
+                    Phase::Catalog(Arc::from(text))
+                }
             }
             Ready::Target(target)
                 if target.spec() == ticket.path

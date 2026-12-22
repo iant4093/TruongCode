@@ -735,11 +735,24 @@ pub struct Composer {
 }
 
 impl Composer {
+    pub(super) fn reference_origin(&self) -> bool {
+        self.history_pos.is_none() && !self.rejected_setup && self.marks.mcp_pin.is_none()
+    }
+
+    pub(super) fn append_reference(&mut self, replacement: &str, start: usize, label: &str) {
+        // Save the user's direction, wrapped-line affinity and vertical
+        // column too. Undo/redo captures both sides as one ordinary edit.
+        let (cursor, selection) = (self.cursor, self.edit.selection.clone());
+        let end = self.chars.len();
+        self.replace_token(end, end, replacement);
+        self.note_file(start, label, true);
+        self.cursor = cursor;
+        self.edit.selection = selection;
+    }
+
     pub(super) fn copy_origin(&self) -> bool {
-        self.history_pos.is_none()
+        self.reference_origin()
             && !self.marks.has_paste()
-            && self.marks.mcp_pin.is_none()
-            && !self.rejected_setup
             && self.selection().is_none()
             && self.cursor == self.chars.len()
     }

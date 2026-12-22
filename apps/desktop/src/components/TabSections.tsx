@@ -22,6 +22,18 @@ export interface TabSectionControls {
   menu: (section: TabSection, surface: SectionSurface, anchor: HTMLElement, at: ContextMenuPoint) => void;
 }
 
+type RowControls = TabSectionControls & { selectedIds: ReadonlySet<string> | null };
+
+/** Index once per surface. Recent rows can render in many projects and
+ * folders, and the underlying selection retains its original range order. */
+export function indexSectionControls(
+  controls: TabSectionControls | undefined, surface: SectionSurface,
+): RowControls | undefined {
+  if (!controls) return;
+  const selectedIds = controls.selection?.surface === surface ? new Set(controls.selection.ids) : null;
+  return { ...controls, selectedIds };
+}
+
 export function GroupSelected({ controls, surface }: {
   controls?: TabSectionControls; surface: SectionSurface;
 }) {
@@ -92,12 +104,12 @@ export interface SectionRowProps {
 const selectedMark = <Check className="tab-section-check" size={12} aria-hidden="true" />;
 
 function interaction(
-  controls: TabSectionControls | undefined, surface: SectionSurface, target: SectionTarget | null,
+  controls: RowControls | undefined, surface: SectionSurface, target: SectionTarget | null,
   order: string[], section: TabSection | null,
 ): SectionRowProps {
   const selection = controls?.selection;
   const current = !!target && selection?.workspace === target.workspace && selection.surface === surface;
-  const selected = current && selection.ids.includes(target.sessionId);
+  const selected = current && controls?.selectedIds?.has(target.sessionId);
   return {
     attributes: {
       'data-section-member': section?.id,
@@ -147,7 +159,7 @@ function interaction(
 }
 
 function sectionRows<T>(
-  rows: readonly T[], controls: TabSectionControls | undefined, surface: SectionSurface,
+  rows: readonly T[], controls: RowControls | undefined, surface: SectionSurface,
   target: (row: T) => SectionTarget | null, child: (row: T) => boolean,
   keep: (row: T) => boolean, unread: (row: T) => boolean,
   render: (row: T, props: SectionRowProps) => ReactNode,
@@ -194,13 +206,13 @@ export function sectionTabs(
   tabs: readonly SessionPreviewTab[], controls: TabSectionControls | undefined,
   render: (tab: SessionPreviewTab, props: SectionRowProps) => ReactNode,
 ) {
-  return sectionRows(tabs, controls, 'tabs',
+  return sectionRows(tabs, indexSectionControls(controls, 'tabs'), 'tabs',
     (tab) => controls?.owners.get(tab.sessionId) ?? null, () => false,
     (tab) => tab.active || !!tab.busy, (tab) => !!tab.unread, render);
 }
 
 export function sectionRecent(
-  rows: readonly SidebarSessionRow[], controls: TabSectionControls | undefined,
+  rows: readonly SidebarSessionRow[], controls: RowControls | undefined,
   keep: (row: SidebarSessionRow) => boolean, unread: (row: SidebarSessionRow) => boolean,
   render: (row: SidebarSessionRow, props: SectionRowProps) => ReactNode,
 ) {

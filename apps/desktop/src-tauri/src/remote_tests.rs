@@ -1565,11 +1565,11 @@ eth0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
     );
 }
 
-#[test]
-fn detect_lan_ipv4_reports_a_private_physical_address_when_online() {
-    let addrs = system_interface_addrs();
-    let (default_ip, default_iface) = default_route_probe();
-    let detected = detect_lan_ipv4();
+#[tokio::test]
+async fn detect_lan_ipv4_reports_a_private_physical_address_when_online() {
+    let addrs = system_interface_addrs().await;
+    let (default_ip, default_iface) = default_route_probe().await;
+    let detected = detect_lan_ipv4().await;
     eprintln!(
         "detected LAN IPv4: {detected:?} (default_ip={default_ip:?}, default_iface={default_iface:?}, interface_count={})",
         addrs.len()
@@ -1649,6 +1649,9 @@ struct ScriptedTailscale {
     available: AtomicBool,
     connected: AtomicBool,
     serve_enabled: AtomicBool,
+    target: Mutex<String>,
+    serve_report: Mutex<Option<String>>,
+    failed_probe: AtomicBool,
     fail_enable: Mutex<Option<String>>,
     calls: Mutex<Vec<(String, Vec<String>)>>,
 }
@@ -1659,6 +1662,9 @@ impl ScriptedTailscale {
             available: AtomicBool::new(true),
             connected: AtomicBool::new(true),
             serve_enabled: AtomicBool::new(false),
+            target: Mutex::new(String::new()),
+            serve_report: Mutex::new(None),
+            failed_probe: AtomicBool::new(false),
             fail_enable: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
         })
@@ -1671,8 +1677,9 @@ impl ScriptedTailscale {
     }
 }
 
+#[async_trait::async_trait]
 impl CommandRunner for ScriptedTailscale {
-    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, String> {
+    async fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, String> {
         self.calls.lock().unwrap_or_else(|e| e.into_inner()).push((
             program.to_owned(),
             args.iter().map(|arg| (*arg).to_owned()).collect(),
@@ -1713,13 +1720,15 @@ impl CommandRunner for ScriptedTailscale {
                 })
             }
             ["serve", "status", "--json"] => {
-                let body = if self.serve_enabled.load(Ordering::SeqCst) {
-                    json!({"TCP":{"443":{"HTTPS":true}},"Web":{"truongbook.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:38421"}}}}}).to_string()
+                let body = if let Some(report) = self.serve_report.lock().unwrap().clone() {
+                    report
+                } else if self.serve_enabled.load(Ordering::SeqCst) {
+                    serving(&self.target.lock().unwrap()).to_string()
                 } else {
                     "{}".to_owned()
                 };
                 Ok(CommandOutput {
-                    success: true,
+                    success: !self.failed_probe.load(Ordering::SeqCst),
                     stdout: body,
                     stderr: String::new(),
                 })
@@ -1744,6 +1753,7 @@ impl CommandRunner for ScriptedTailscale {
                         stderr: "bad target".to_owned(),
                     });
                 }
+                *self.target.lock().unwrap() = (*target).to_owned();
                 self.serve_enabled.store(true, Ordering::SeqCst);
                 Ok(CommandOutput {
                     success: true,
@@ -1768,10 +1778,10 @@ impl CommandRunner for ScriptedTailscale {
     }
 }
 
-#[test]
-fn tailscale_probe_parses_status_and_unavailable_guidance() {
+#[tokio::test]
+async fn tailscale_probe_parses_status_and_unavailable_guidance() {
     let runner = ScriptedTailscale::connected();
-    let status = probe_tailscale(runner.as_ref(), 38421);
+    let status = probe_tailscale(runner.as_ref(), 38421).await;
     assert!(status.available && status.connected);
     assert_eq!(status.machine_name.as_deref(), Some("truongbook"));
     assert_eq!(
@@ -1785,7 +1795,7 @@ fn tailscale_probe_parses_status_and_unavailable_guidance() {
     // Unavailable CLI → actionable guidance, no panic.
     let missing = ScriptedTailscale::connected();
     missing.available.store(false, Ordering::SeqCst);
-    let status = probe_tailscale(missing.as_ref(), 38421);
+    let status = probe_tailscale(missing.as_ref(), 38421).await;
     assert!(!status.available && !status.connected);
     assert!(status
         .guidance
@@ -1796,7 +1806,7 @@ fn tailscale_probe_parses_status_and_unavailable_guidance() {
     // Installed but not connected → short guidance to sign in.
     let offline = ScriptedTailscale::connected();
     offline.connected.store(false, Ordering::SeqCst);
-    let status = probe_tailscale(offline.as_ref(), 38421);
+    let status = probe_tailscale(offline.as_ref(), 38421).await;
     assert!(status.available && !status.connected);
     assert_eq!(
         status.guidance.as_deref(),
@@ -1805,10 +1815,12 @@ fn tailscale_probe_parses_status_and_unavailable_guidance() {
     assert_eq!(status.error.as_deref(), Some("Tailscale is not connected."));
 }
 
-#[test]
-fn tailscale_enable_disable_use_fixed_args_and_report_actionable_failure() {
+#[tokio::test]
+async fn tailscale_enable_disable_use_fixed_args_and_report_actionable_failure() {
     let runner = ScriptedTailscale::connected();
-    let enabled = tailscale_enable(runner.as_ref(), 38421).expect("serve enabled");
+    let enabled = tailscale_enable(runner.as_ref(), 38421)
+        .await
+        .expect("serve enabled");
     assert!(enabled.serve_enabled);
     assert_eq!(
         enabled.tailnet_url.as_deref(),
@@ -1827,7 +1839,13 @@ fn tailscale_enable_disable_use_fixed_args_and_report_actionable_failure() {
         vec!["serve", "--bg", "--https=443", "http://127.0.0.1:38421"]
     );
     // No shell interpolation: "off" is a fixed arg value, never user input.
-    let disabled = tailscale_disable(runner.as_ref(), 38421).expect("serve disabled");
+    let disabled = tailscale_disable(
+        runner.as_ref(),
+        38421,
+        enabled.tailnet_url.as_deref().unwrap(),
+    )
+    .await
+    .expect("serve disabled");
     assert!(!disabled.serve_enabled);
     let calls = runner.calls();
     let disable_call = calls
@@ -1839,7 +1857,9 @@ fn tailscale_enable_disable_use_fixed_args_and_report_actionable_failure() {
     // Failure surfaces a short, bounded stderr detail (no prose/commands).
     let failing = ScriptedTailscale::connected();
     failing.fail_enable("access denied: not an operator");
-    let error = tailscale_enable(failing.as_ref(), 38421).expect_err("enable should fail");
+    let error = tailscale_enable(failing.as_ref(), 38421)
+        .await
+        .expect_err("enable should fail");
     assert!(error.contains("access denied: not an operator"));
     assert!(error.starts_with("Could not enable Tailscale HTTPS:"));
     assert!(error.len() < 200, "error stays short: {error}");
@@ -2127,7 +2147,7 @@ async fn tailscale_failure_during_enable_is_returned_and_keeps_server_running() 
 /// gracefully on machines with no LAN IPv4 at all.
 #[tokio::test]
 async fn non_loopback_listener_answers_health_and_self_check_over_detected_lan_ipv4() {
-    let Some(ip) = detect_lan_ipv4() else {
+    let Some(ip) = detect_lan_ipv4().await else {
         eprintln!("skipping non-loopback bind test: no LAN IPv4 on this machine");
         return;
     };
@@ -2548,7 +2568,7 @@ async fn exit_does_not_probe_a_remote_service_that_was_never_started_or_allow_re
 }
 
 #[tokio::test]
-async fn exit_closes_the_listener_and_removes_only_managed_serve_without_reprobing() {
+async fn exit_closes_listener_and_checks_only_managed_serve_ownership_before_removal() {
     for managed in [false, true] {
         let runner = ScriptedTailscale::connected();
         let control = RemoteControl::with_parts(MockBackend::new(), runner.clone(), false);
@@ -2563,14 +2583,20 @@ async fn exit_closes_the_listener_and_removes_only_managed_serve_without_reprobi
         if managed {
             assert_eq!(
                 &calls[before..],
-                &[(
-                    "tailscale".to_owned(),
-                    vec![
-                        "serve".to_owned(),
-                        "--https=443".to_owned(),
-                        "off".to_owned()
-                    ]
-                )]
+                &[
+                    (
+                        "tailscale".to_owned(),
+                        vec!["serve".to_owned(), "status".to_owned(), "--json".to_owned()]
+                    ),
+                    (
+                        "tailscale".to_owned(),
+                        vec![
+                            "serve".to_owned(),
+                            "--https=443".to_owned(),
+                            "off".to_owned()
+                        ]
+                    )
+                ]
             );
         } else {
             assert_eq!(calls.len(), before);
@@ -2581,4 +2607,112 @@ async fn exit_closes_the_listener_and_removes_only_managed_serve_without_reprobi
             .await
             .is_err());
     }
+}
+
+fn serving(target: &str) -> Value {
+    json!({"TCP":{"443":{"HTTPS":true}},"Web":{"truongbook.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":target}}}}})
+}
+
+#[tokio::test]
+async fn tailscale_ignores_substrings_wrong_ports_extra_mounts_public_routes_and_failed_queries() {
+    let runner = ScriptedTailscale::connected();
+    let port = 38421;
+    let exact = serving("http://127.0.0.1:38421");
+    let mut shared = exact.clone();
+    shared["Web"]["truongbook.tail1234.ts.net:443"]["Handlers"]["/docs"] =
+        json!({"Path":"/private"});
+    let mut public = exact.clone();
+    public["AllowFunnel"] = json!({"truongbook.tail1234.ts.net:443":true});
+    let mut foreground = exact.clone();
+    foreground["Foreground"] = json!({"active":exact});
+    let mut wrong_host = exact.clone();
+    wrong_host["Web"] = json!({"other.ts.net:443":exact["Web"]["truongbook.tail1234.ts.net:443"]});
+    for body in [
+        "bad".into(),
+        json!({"TCP":{"443":{"HTTPS":true}}}).to_string(),
+        serving("http://127.0.0.1:384210").to_string(),
+        serving("https://other:443/127.0.0.1:38421").to_string(),
+        serving("http://127.0.0.1:38421/other").to_string(),
+        json!({"unrelated":"https://127.0.0.1:38421/443"}).to_string(),
+        shared.to_string(),
+        public.to_string(),
+        foreground.to_string(),
+        wrong_host.to_string(),
+    ] {
+        *runner.serve_report.lock().unwrap() = Some(body.clone());
+        let s = probe_tailscale(runner.as_ref(), port).await;
+        assert!(!s.serve_enabled && !s.can_change_serve, "{body}");
+        assert!(s.guidance.is_some());
+        let urls = build_urls(port, None, false, &s, Some("123456"));
+        assert!(urls.tailscale.is_none());
+        assert!(!urls.preferred_pairing_url.unwrap().starts_with("https://"));
+        assert!(tailscale_enable(runner.as_ref(), port).await.is_err());
+    }
+    runner.failed_probe.store(true, Ordering::SeqCst);
+    *runner.serve_report.lock().unwrap() = Some(exact.to_string());
+    let status = probe_tailscale(runner.as_ref(), port).await;
+    assert!(!status.serve_enabled && !status.can_change_serve);
+    assert!(tailscale_enable(runner.as_ref(), port).await.is_err());
+    runner.failed_probe.store(false, Ordering::SeqCst);
+    for body in ["null", "{}", r#"{"TCP":{"8080":{"HTTP":true}}}"#] {
+        *runner.serve_report.lock().unwrap() = Some(body.to_owned());
+        assert!(
+            probe_tailscale(runner.as_ref(), port)
+                .await
+                .can_change_serve
+        );
+    }
+    assert!(!runner
+        .calls()
+        .iter()
+        .any(|(_, args)| args.iter().any(|arg| arg == "off" || arg == "--bg")));
+}
+
+#[tokio::test]
+async fn remote_control_cannot_adopt_a_matching_existing_rule_or_remove_a_replacement() {
+    for existing in [false, true] {
+        let runner = ScriptedTailscale::connected();
+        let control = RemoteControl::with_parts(MockBackend::new(), runner.clone(), false);
+        let (port, started) = start_ephemeral(&control).await;
+        assert!(started.tailscale.can_change_serve);
+        assert!(control.disable_tailscale().await.is_err());
+        if existing {
+            *runner.serve_report.lock().unwrap() =
+                Some(serving(&format!("http://127.0.0.1:{port}")).to_string());
+            let status = control.refresh_tailscale().await;
+            assert!(status.tailscale.serve_enabled);
+            assert!(!status.tailscale.can_change_serve);
+            assert!(control.enable_tailscale().await.is_err());
+        } else {
+            let status = control.enable_tailscale().await.unwrap();
+            assert!(status.tailscale.can_change_serve && status.tailscale.serve_enabled);
+            *runner.serve_report.lock().unwrap() = Some(serving("http://127.0.0.1:1").to_string());
+            let changed = control.refresh_tailscale().await;
+            assert!(!changed.tailscale.can_change_serve && !changed.tailscale.serve_enabled);
+        }
+        assert!(control.disable_tailscale().await.is_err());
+        control.shutdown().await;
+        let calls = runner.calls();
+        assert!(!calls
+            .iter()
+            .any(|(_, args)| args.iter().any(|arg| arg == "off")));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(_, args)| args.iter().any(|arg| arg == "--bg"))
+                .count(),
+            usize::from(!existing)
+        );
+    }
+}
+
+#[tokio::test]
+async fn successful_cli_exit_does_not_imply_a_verified_private_serve_route() {
+    let runner = ScriptedTailscale::connected();
+    *runner.serve_report.lock().unwrap() = Some("{}".into());
+    assert_eq!(
+        tailscale_enable(runner.as_ref(), 38421).await.unwrap_err(),
+        serve::UNVERIFIED
+    );
+    assert!(!probe_tailscale(runner.as_ref(), 38421).await.serve_enabled);
 }

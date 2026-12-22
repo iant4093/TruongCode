@@ -15,6 +15,7 @@ import {
   remoteGuidance,
   remoteStateLabel,
   remoteUrlRows,
+  tailscaleAction,
   tailscaleHint,
   tailscaleStateLabel,
 } from '../lib/remote';
@@ -123,7 +124,8 @@ export function ServerPanel({
         lan: status?.lan ?? { state: 'unavailable', url: null },
       })
     : { sameNetwork: null, warning: null };
-  const hint = tailscale ? tailscaleHint(tailscale) : null;
+  const action = running ? tailscaleAction(tailscale) : null;
+  const hint = tailscale && action === 'enable' ? tailscaleHint(tailscale) : null;
 
   return (
     <section aria-labelledby="settings-server-title">
@@ -325,8 +327,8 @@ export function ServerPanel({
                     </span>
                   </div>
                   <div className="remote-tailscale-actions">
-                    {tailscale?.connected &&
-                      (tailscale.serveEnabled ? (
+                    {action &&
+                      (action === 'disable' ? (
                         <button
                           type="button"
                           className="button"

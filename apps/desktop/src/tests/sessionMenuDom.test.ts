@@ -298,3 +298,24 @@ describe('menus while following streamed output', () => {
     });
   }
 });
+
+it('drops a detached result immediately, before the observer callback can run', async () => {
+  const props = render({ point: { x: 10, y: 20 } });
+  const action = items().find((item) => item.dataset.sessionAction === 'unread')!;
+  await act(async () => {
+    anchor.remove();
+    action.click();
+  });
+  expect(props.onAction).not.toHaveBeenCalled();
+  expect(props.onClose).toHaveBeenCalledWith(false);
+});
+
+it('dismisses an anchored menu when a result list unmounts without another shell render', async () => {
+  const list = document.createElement('div');
+  document.body.append(list);
+  list.append(anchor);
+  const props = render();
+  await act(async () => list.remove());
+  expect(props.onClose).toHaveBeenCalledWith(false);
+  expect(props.onAction).not.toHaveBeenCalled();
+});

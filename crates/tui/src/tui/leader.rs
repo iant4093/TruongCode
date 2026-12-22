@@ -10,6 +10,19 @@ pub(super) enum NextKey {
     Interrupted,
 }
 
+// Some terminals send the composed symbol, while others report the
+// shifted US key or preserve the Ctrl+Alt modifiers for AltGr.
+pub(super) fn reference_key(key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char('@') => {
+            let mods = key.modifiers - KeyModifiers::SHIFT;
+            mods.is_empty() || mods == KeyModifiers::CONTROL | KeyModifiers::ALT
+        }
+        KeyCode::Char('2') => key.modifiers == KeyModifiers::SHIFT,
+        _ => false,
+    }
+}
+
 impl AppState {
     pub(super) fn leader_available(&self) -> bool {
         self.prompt_available() && !self.overlay.is_modal() && !self.composer.rejected_setup
@@ -42,7 +55,9 @@ impl AppState {
         self.leader_at = None;
         let interrupted = self.interrupted_leader.take().is_some_and(|end| now < end);
         if (!interrupted && (!active || self.view.leader_key(key)))
-            || (key.code != KeyCode::Enter && !(key.modifiers - KeyModifiers::SHIFT).is_empty())
+            || (key.code != KeyCode::Enter
+                && !reference_key(key)
+                && !(key.modifiers - KeyModifiers::SHIFT).is_empty())
         {
             return NextKey::Ordinary;
         }

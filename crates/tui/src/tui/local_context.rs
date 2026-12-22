@@ -31,6 +31,14 @@ pub(in crate::tui) struct Intent {
     id: Uuid,
     session: Uuid,
     epoch: u64,
+    inline: Option<Inline>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Inline {
+    batch: Uuid,
+    selection: Option<(usize, usize)>,
+    popup: bool,
 }
 
 /// Keep a private copy of the typed command. A paste, history replacement
@@ -73,6 +81,13 @@ impl Typed {
 }
 
 impl Intent {
+    pub(super) fn inline(self) -> bool {
+        self.inline.is_some()
+    }
+    pub(super) fn restore_popup(self) -> bool {
+        self.inline.is_none_or(|draft| draft.popup)
+    }
+
     pub(super) fn matches(self, state: &AppState) -> bool {
         state.composer.typed_context.as_ref().is_some_and(|typed| {
             typed.intent == self
@@ -82,7 +97,18 @@ impl Intent {
                     .eq(state.composer.chars().iter().copied())
         }) && state.session_id == Some(self.session)
             && state.transcript_epoch == self.epoch
-            && state.composer.copy_origin()
+            && match self.inline {
+                None => state.composer.copy_origin(),
+                Some(draft) => {
+                    state.composer.reference_origin()
+                        && state.pending_files.batch_id() == draft.batch
+                        && state
+                            .composer
+                            .selection()
+                            .map(|span| (span.start, span.end))
+                            == draft.selection
+                }
+            }
     }
 }
 
@@ -123,6 +149,7 @@ impl AppState {
                     id: Uuid::new_v4(),
                     session,
                     epoch: self.transcript_epoch,
+                    inline: None,
                 },
             }));
         }
@@ -155,6 +182,88 @@ impl AppState {
         self.mark_local_command(text);
     }
 
+    pub(in crate::tui) fn choose_reference(&mut self) -> Vec<Effect> {
+        self.suppress_repeat = true;
+        let Some(session) = self.session_id else {
+            return Vec::new();
+        };
+        if !self.workspace_idle(session)
+            || !self.composer.reference_origin()
+            || self.composer.typed_context.is_some()
+            || self.composer.chars().len() > super::DRAFT_LIMIT
+        {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Choose a reference from an idle chat draft.",
+            );
+            return Vec::new();
+        }
+        let draft = self.composer.text();
+        if draft.len() > super::DRAFT_LIMIT || draft.trim_start().starts_with(['/', '!']) {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Choose a reference in a normal draft below 64 KiB.",
+            );
+            return Vec::new();
+        }
+        let (popup, selected) = match self.overlay {
+            Overlay::Files { selected, .. } => (true, selected),
+            Overlay::None => (false, 0),
+            _ => return Vec::new(),
+        };
+        let intent = Intent {
+            id: Uuid::new_v4(),
+            session,
+            epoch: self.transcript_epoch,
+            inline: Some(Inline {
+                batch: self.pending_files.batch_id(),
+                selection: self.composer.selection().map(|span| (span.start, span.end)),
+                popup,
+            }),
+        };
+        self.composer.typed_context = Some(Box::new(Typed {
+            intent,
+            text: Zeroizing::new(draft.clone()),
+        }));
+        self.show_excerpt(
+            session,
+            "",
+            Source::Context {
+                intent,
+                directory: false,
+            },
+            self.composer.chars().len(),
+            selected,
+            draft,
+        );
+        self.resolve_reference()
+    }
+
+    pub(super) fn resolve_reference(&mut self) -> Vec<Effect> {
+        let Overlay::Excerpt(review) = &mut self.overlay else {
+            return Vec::new();
+        };
+        review.phase = Phase::Reading;
+        review.visible = false;
+        review.armed = Some(Action::Resolve);
+        vec![Effect::Excerpt {
+            request: review.ticket.id,
+            action: Action::Resolve,
+        }]
+    }
+
+    pub(super) fn release_reference(&mut self, intent: Intent) {
+        if intent.inline()
+            && self
+                .composer
+                .typed_context
+                .as_ref()
+                .is_some_and(|typed| typed.intent == intent)
+        {
+            self.composer.typed_context = None;
+        }
+    }
+
     pub(in crate::tui) fn request_context(&mut self) -> Vec<Effect> {
         self.suppress_repeat = true;
         let Some(intent) = self
@@ -183,15 +292,7 @@ impl AppState {
                 0,
                 draft,
             );
-            if let Overlay::Excerpt(review) = &mut self.overlay {
-                review.phase = Phase::Reading;
-                review.armed = Some(Action::Resolve);
-                return vec![Effect::Excerpt {
-                    request: review.ticket.id,
-                    action: Action::Resolve,
-                }];
-            }
-            return Vec::new();
+            return self.resolve_reference();
         }
         let Some((directory, path)) = arguments(&draft) else {
             if draft.eq_ignore_ascii_case("/context") {

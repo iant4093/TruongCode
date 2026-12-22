@@ -10,10 +10,13 @@ use super::state::{AppState, Effect, NoticeKind, Overlay};
 
 #[path = "local_context.rs"]
 mod context;
+#[path = "reference_picker.rs"]
+mod picker;
+pub(super) use picker::Chooser;
 pub(super) mod file;
 use crate::reference::{ReferenceRequest, Reviewed};
 pub(super) use context::{command, Intent, Typed, DIRECT, REFERENCE_USAGE, USAGE};
-use opencode_integrations::config::ConfigScope;
+use opencode_integrations::config::{ConfigScope, LocalReference};
 use zeroize::Zeroizing;
 
 const MAX_LINES: usize = 200;
@@ -122,6 +125,10 @@ impl Source {
         )
     }
 
+    pub(super) fn inline(self) -> bool {
+        matches!(self,Self::Context{intent,..} if intent.inline())
+    }
+
     pub(super) fn context(self) -> bool {
         matches!(self, Self::Context { .. })
     }
@@ -134,6 +141,7 @@ pub(super) struct Ticket {
     pub(super) path: String,
     pub(super) source: Source,
     pub(super) reference: Option<ReferenceRequest>,
+    pub(super) alias: Option<Box<LocalReference>>,
     pub(super) model: String,
     workspace: PathBuf,
     agent: Option<String>,
@@ -153,7 +161,7 @@ pub(super) fn scope_label(scope: ConfigScope) -> &'static str {
 
 impl Ticket {
     pub(super) fn named(&self) -> bool {
-        self.source.context() && context::reference(&self.draft)
+        self.source.inline() || self.source.context() && context::reference(&self.draft)
     }
 
     pub(super) fn label(&self) -> String {
@@ -293,6 +301,7 @@ pub(super) enum Phase {
     Reading,
     Preview(Snippet),
     Catalog(Arc<str>),
+    Choosing(Box<Chooser>),
     Reference(ReferencePreview),
     Failed(&'static str),
 }
@@ -311,6 +320,7 @@ impl Phase {
 pub struct Review {
     pub(super) ticket: Ticket,
     pub(super) phase: Phase,
+    pub(super) buffered: Zeroizing<String>,
     pub(super) visible: bool,
     pub(super) grant_visible: Option<Uuid>,
     pub(super) armed: Option<Action>,
@@ -422,6 +432,7 @@ impl AppState {
             path: path.to_owned(),
             source,
             reference: None,
+            alias: None,
             model: self.displayed_model().to_owned(),
             workspace: self.workspace_root.clone(),
             agent: self.active_agent.clone(),
@@ -434,6 +445,7 @@ impl AppState {
         self.overlay = Overlay::Excerpt(Box::new(Review {
             ticket,
             phase: Phase::Confirm,
+            buffered: Default::default(),
             visible: false,
             grant_visible: None,
             armed: None,
@@ -448,7 +460,14 @@ impl AppState {
             return;
         };
         let selected = review.ticket.selected;
-        let same = self.session_id == Some(review.ticket.session);
+        let same = self.session_id == Some(review.ticket.session)
+            && match review.ticket.source {
+                Source::Context { intent, .. } => intent.restore_popup(),
+                Source::Range(_) => true,
+            };
+        if let Source::Context { intent, .. } = review.ticket.source {
+            self.release_reference(intent);
+        }
         self.close_overlay();
         self.suppress_repeat = true;
         if same {
@@ -474,7 +493,7 @@ impl AppState {
         }
         let prefix = if ticket.start > 0 { "\n\n" } else { "" };
         let replacement = format!("{prefix}{content}\n\n");
-        let retained = if ticket.source.context() {
+        let retained = if ticket.source.context() && !ticket.source.inline() {
             ""
         } else {
             &ticket.draft
@@ -485,10 +504,15 @@ impl AppState {
             return Err("The combined draft exceeds 64 KiB or 1,000 lines. Choose fewer lines.");
         }
         self.composer.typed_context = None;
-        self.composer
-            .replace_token(ticket.start, ticket.cursor, &replacement);
-        self.composer
-            .note_file(ticket.start + prefix.len(), &ticket.label(), true);
+        let start = ticket.start + prefix.len();
+        if ticket.source.inline() {
+            self.composer
+                .append_reference(&replacement, start, &ticket.label());
+        } else {
+            self.composer
+                .replace_token(ticket.start, ticket.cursor, &replacement);
+            self.composer.note_file(start, &ticket.label(), true);
+        }
         self.close_overlay();
         self.suppress_repeat = true;
         Ok(())
@@ -509,6 +533,29 @@ impl AppState {
                 request,
                 action: Action::Cancel,
             }];
+        }
+        // Preserve fast typing while the metadata worker is loading.
+        // Tab, Enter, paste and other commands are never buffered.
+        if review.ticket.source.inline()
+            && review.ticket.path.is_empty()
+            && matches!(review.phase, Phase::Reading)
+        {
+            Chooser::edit(&mut review.buffered, key);
+            return Vec::new();
+        }
+        if let Phase::Choosing(menu) = &mut review.phase {
+            let Some((path, alias)) = menu.key(key, &mut review.visible, review.page) else {
+                return Vec::new();
+            };
+            let Source::Context { intent, .. } = review.ticket.source else {
+                return Vec::new();
+            };
+            let directory = !path.contains('/') || path.ends_with('/');
+            review.ticket.source = Source::Context { intent, directory };
+            review.ticket.id = Uuid::new_v4();
+            review.ticket.path = path;
+            review.ticket.alias = alias;
+            return self.resolve_reference();
         }
         if key.kind == KeyEventKind::Press && review.visible {
             let action = match review.phase {

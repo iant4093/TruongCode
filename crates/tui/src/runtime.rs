@@ -224,7 +224,19 @@ pub(crate) fn reference_text_check(
     paths: &ConfigPaths,
 ) -> Option<opencode_core::agent::TaskTextCheck> {
     let catalog = opencode_integrations::config::catalog_for(paths).ok()?;
-    let provider = StoreEnvSecretProvider::new(paths, &paths.workspace_root, &catalog.providers);
+    let mut provider =
+        StoreEnvSecretProvider::new(paths, &paths.workspace_root, &catalog.providers);
+    // A user may have a key for a provider that is not currently installed.
+    // Include it only in redaction, never in tool or model environments.
+    provider
+        .key_names
+        .extend(std::env::vars_os().filter_map(|(key, _)| {
+            key.into_string()
+                .ok()
+                .filter(|name| name.to_ascii_uppercase().ends_with("_API_KEY"))
+        }));
+    provider.key_names.sort();
+    provider.key_names.dedup();
     text_check(&provider, &provider.auth)
 }
 

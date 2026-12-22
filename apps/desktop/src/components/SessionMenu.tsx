@@ -160,7 +160,23 @@ export function SessionMenu({
   const menuRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const callbacks = useRef({ onClose });
-  callbacks.current.onClose = onClose;
+  useLayoutEffect(() => { callbacks.current.onClose = onClose; }, [onClose]);
+
+  // Search can replace its own keyed results independently of the shell.
+  // Watch only the anchor's ancestor chain, never the streaming transcript.
+  useLayoutEffect(() => {
+    if (!anchor.isConnected) {
+      callbacks.current.onClose(false);
+      return;
+    }
+    const observer = new MutationObserver(() => {
+      if (!anchor.isConnected) callbacks.current.onClose(false);
+    });
+    for (let node = anchor.parentElement; node; node = node.parentElement) {
+      observer.observe(node, { childList: true });
+    }
+    return () => observer.disconnect();
+  }, [anchor]);
   const [position, setPosition] = useState<CSSProperties>({});
   const title = sessionTitle(session);
   const sections = sessionMenuSections({
@@ -370,7 +386,10 @@ export function SessionMenu({
                 disabled={item.disabled === true}
                 aria-disabled={item.disabled === true ? 'true' : undefined}
                 tabIndex={-1}
-                onClick={() => onAction(item.id)}
+                onClick={() => {
+                  if (anchor.isConnected) onAction(item.id);
+                  else onClose(false);
+                }}
               >
                 <span className="project-menu-item-icon" aria-hidden="true">
                   <Icon size={15} strokeWidth={1.7} />

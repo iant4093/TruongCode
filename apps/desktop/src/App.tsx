@@ -713,6 +713,7 @@ import {
   ARCHIVE_TOAST_MS, ArchiveHistory, restoredArchiveTabs, type ArchiveBatch,
 } from './lib/archiveHistory';
 import type { SessionActionId } from './lib/sessionActions';
+import { sessionMenuRow, type SessionMenuTarget } from './lib/sessionMenu';
 import {
   ATTACHMENT_ERRORS,
   IMAGE_ERRORS,
@@ -1173,14 +1174,11 @@ interface AppState {
   /** Session row action menu (Rename / Fork / Delete) + its anchor (T6.2).
    *  T27: `point` places the same menu at a right-click pointer; `session` /
    *  `workspacePath` carry a Home/Search row's cross-workspace identity. */
-  sessionMenu: {
-    sessionId: string;
+  sessionMenu: SessionMenuTarget & {
     anchor: HTMLElement;
     point?: ContextMenuPoint;
-    session?: SessionDto;
-    workspacePath?: string;
     sectionWorkspace?: string;
-    exportTarget?: SessionExportTarget;
+    displayWorkspace: string;
     pinned: boolean;
     pinOwner?: PinOwner;
     pinMove?: PinGesture;
@@ -8377,11 +8375,20 @@ export function App() {
   }
 
   // --- Session row actions + delete confirmation (T6.2) -------------------
+  function currentMenuRow(s: AppState, menu: NonNullable<AppState['sessionMenu']>) {
+    if (!menu.anchor.isConnected || !sameProjectPath(menu.displayWorkspace, s.board.workspacePath)) return null;
+    if (menu.source === 'search' && (s.view !== 'search' || !menu.anchor.matches('button.session-result-row'))) return null;
+    return sessionMenuRow(menu, s.board, s.overview?.sessions ?? [], s.pendingDelete?.hiddenIds ?? []);
+  }
+
   function openSessionMenu(
     sessionId: string,
     anchor: HTMLElement,
     point?: ContextMenuPoint,
-    override?: { session?: SessionDto; workspacePath?: string; pinMove?: PinGesture },
+    override?: {
+      session?: SessionDto; workspacePath?: string; pinMove?: PinGesture;
+      source?: SessionMenuTarget['source'];
+    },
   ) {
     const cur = ref.current;
     if (
@@ -8410,8 +8417,16 @@ export function App() {
     }
     hideContextMenu();
     const sectionWorkspace = sectionOwnersFor(cur).get(sessionId)?.workspace;
-    const exportRow = override?.session ?? cur.board.sessions.find((entry) => entry.id === sessionId)
+    const row = override?.session ?? cur.board.sessions.find((entry) => entry.id === sessionId)
       ?? (cur.board.activeSession?.id === sessionId ? cur.board.activeSession : undefined);
+    if (!row) return;
+    const target = {
+      sessionId, anchor, session: { ...row }, displayWorkspace: cur.board.workspacePath,
+      workspacePath: override?.workspacePath ?? cur.board.workspacePath,
+      source: override?.source ?? (override?.workspacePath ? 'overview' : 'board'),
+      pinned: cur.sessionUi.pinned.includes(sessionId),
+    } satisfies NonNullable<AppState['sessionMenu']>;
+    if (!currentMenuRow(cur, target)) return;
     const selection = cur.tabSelection;
     if (selection?.surface === 'recent' && selection.workspace === sectionWorkspace &&
         selection.ids.length > 1 && selection.ids.includes(sessionId) && anchor.closest('.session-row-wrap')) {
@@ -8428,20 +8443,11 @@ export function App() {
       chatWindowOrigin: isTauri() && sessionId === cur.board.activeSessionId
         ? chatWindowTarget(cur, override?.session, override?.workspacePath) : null,
       sessionMenu: {
-        sessionId,
-        anchor,
+        ...target,
         sectionWorkspace,
-        exportTarget: exportRow?.id === sessionId ? {
-          sessionId,
-          createdAt: exportRow.created_at,
-          workspace: override?.workspacePath ?? cur.board.workspacePath,
-        } : undefined,
-        pinned: cur.sessionUi.pinned.includes(sessionId),
         pinOwner: currentPin(cur, sessionId),
         pinMove: override?.pinMove,
         ...(point ? { point } : {}),
-        ...(override?.session ? { session: override.session } : {}),
-        ...(override?.workspacePath ? { workspacePath: override.workspacePath } : {}),
       },
       projectMenuAnchor: null,
     }));
@@ -8451,10 +8457,9 @@ export function App() {
    *  (or the row/tab that opened it at the pointer). Restored synchronously:
    *  a queued animation frame could fire after the next menu opened and pull
    *  focus away from it, dismissing that menu through its focus-out handler. */
-  function closeSessionMenu(restoreFocus = true) {
-    const menu = ref.current.sessionMenu;
-    if (menu === null) return;
-    update((s) => (s.sessionMenu === null ? s : { ...s, sessionMenu: null }));
+  function closeSessionMenu(restoreFocus = true, menu = ref.current.sessionMenu) {
+    if (!menu || menu !== ref.current.sessionMenu) return;
+    update((s) => (s.sessionMenu === menu ? { ...s, sessionMenu: null } : s));
     if (restoreFocus && menu.anchor.isConnected) {
       menu.anchor.focus({ preventScroll: true });
     }
@@ -8466,14 +8471,18 @@ export function App() {
     pushToast(copied ? 'success' : 'error', copied ? success : failure);
   }
 
-  function handleSessionAction(action: SessionActionId) {
-    const menu = ref.current.sessionMenu;
-    if (menu === null) return;
+  function handleSessionAction(action: SessionActionId, menu: AppState['sessionMenu']) {
+    const cur = ref.current;
+    if (!menu || menu !== cur.sessionMenu) return;
+    // The host can replace the list before React commits a menu dismissal.
+    const session = currentMenuRow(cur, menu);
+    if (!session) {
+      closeSessionMenu(false, menu);
+      return;
+    }
     if (action === 'background-tab') {
-      closeSessionMenu(true);
-      if (menu.session?.id === menu.sessionId && menu.workspacePath) {
-        void openBackgroundTab({ ...menu.session, workspace_path: menu.workspacePath }, menu.anchor);
-      }
+      closeSessionMenu(true, menu);
+      void openBackgroundTab({ ...session, workspace_path: menu.workspacePath }, menu.anchor);
       return;
     }
     if (action === 'chat-window') {
@@ -8481,12 +8490,7 @@ export function App() {
       return;
     }
     const sessionId = menu.sessionId;
-    const board = ref.current.board;
-    const session =
-      menu.session ??
-      board.sessions.find((entry) => entry.id === sessionId) ??
-      (board.activeSession?.id === sessionId ? board.activeSession : null);
-    closeSessionMenu(false);
+    closeSessionMenu(false, menu);
     switch (action) {
       case 'stop':
         // T78: targeted background Stop — does not switch the display/project
@@ -8586,11 +8590,9 @@ export function App() {
         return;
       case 'save-json':
       case 'save-markdown':
-        if (menu.exportTarget) {
-          void handleSaveSessionExport(action === 'save-markdown' ? 'markdown' : 'json', menu.exportTarget);
-        } else {
-          pushToast('info', 'Choose the session again before saving.');
-        }
+        void handleSaveSessionExport(action === 'save-markdown' ? 'markdown' : 'json', {
+          sessionId, createdAt: session.created_at, workspace: menu.workspacePath,
+        });
         return;
       case 'import-json':
         void handleImportSession();
@@ -11864,7 +11866,9 @@ export function App() {
       'tab-closed-search': { onSelect: () => showClosedSearch(anchor) },
       'tab-session-actions': {
         onSelect: () => {
-          openSessionMenu(tab.sessionId, anchor, at, session ? { session } : undefined);
+          if (session) openSessionMenu(tab.sessionId, anchor, at, {
+            session, workspacePath: cur.board.workspacePath, source: 'board',
+          });
         },
       },
     });
@@ -11921,6 +11925,7 @@ export function App() {
     openSessionMenu(session.id, anchor, point ?? pointFromElement(anchor), {
       session: dto,
       workspacePath: session.workspace_path,
+      source: ref.current.view === 'search' ? 'search' : 'overview',
     });
   }
 
@@ -17461,12 +17466,15 @@ export function App() {
     projectName: state.projectNames.get(board.workspacePath),
   });
   const projectMenuOpen = state.projectMenuAnchor !== null;
-  const sessionMenuSession =
-    state.sessionMenu === null
-      ? null
-      : (state.sessionMenu.session ??
-        board.sessions.find((session) => session.id === state.sessionMenu?.sessionId) ??
-        (board.activeSession?.id === state.sessionMenu.sessionId ? board.activeSession : null));
+  const sessionMenuSession = useMemo(
+    () => state.sessionMenu && currentMenuRow(state, state.sessionMenu),
+    [state.sessionMenu, board.sessions, board.activeSession, board.activeSessionId, board.workspacePath,
+      state.overview?.sessions, pendingDeletedIds, state.view],
+  );
+  useLayoutEffect(() => {
+    const menu = state.sessionMenu;
+    if (menu && (!sessionMenuSession || !menu.anchor.isConnected)) closeSessionMenu(false, menu);
+  });
   // T62: the open row menu belongs to another project's session when its
   // workspace differs from the active one (All-projects sidebar / Home /
   // Search rows). The menu then offers `Open session` first + the open-first
@@ -20020,8 +20028,8 @@ export function App() {
             ? { blocked: chatWindowBlocked(state) } : undefined}
           running={sessionMenuRunning}
           stopping={sessionMenuStopping}
-          onClose={(restoreFocus) => closeSessionMenu(restoreFocus)}
-          onAction={(action) => handleSessionAction(action)}
+          onClose={(restoreFocus) => closeSessionMenu(restoreFocus, state.sessionMenu)}
+          onAction={(action) => handleSessionAction(action, state.sessionMenu)}
         />
       )}
 

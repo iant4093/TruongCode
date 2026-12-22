@@ -1,6 +1,6 @@
 // Pure helpers for Settings → Server (T14/T26). Kept DOM-free for vitest.
 import { DEFAULT_REMOTE_PORT } from '../contract';
-import type { RemoteStatus, RemoteUrls } from '../contract';
+import type { RemoteStatus, RemoteTailscaleStatus, RemoteUrls } from '../contract';
 
 export const REMOTE_MIN_PORT = 1024;
 export const REMOTE_MAX_PORT = 65535;
@@ -132,6 +132,15 @@ export function remoteGuidance(
     sameNetwork: REMOTE_SAME_NETWORK_HINT,
     warning: status.lan.state === 'unreachable' ? REMOTE_LAN_UNREACHABLE_HINT : null,
   };
+}
+
+/** Native routing checks decide which actions are safe. A matching rule
+ * created outside this server can be used but cannot be removed here. */
+export function tailscaleAction(
+  status: Pick<RemoteTailscaleStatus, 'available' | 'checked' | 'connected' | 'canChangeServe' | 'serveEnabled'> | null,
+): 'enable' | 'disable' | null {
+  if (!status?.available || !status.checked || !status.connected || status.canChangeServe !== true) return null;
+  return status.serveEnabled ? 'disable' : 'enable';
 }
 
 /** One-line hint shown in the Tailscale card only while HTTPS is still off. */

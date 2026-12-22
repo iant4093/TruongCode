@@ -391,3 +391,52 @@ fn reference_management_commit_rechecks_folder_and_both_configs_after_staging() 
         );
     }
 }
+
+#[tokio::test]
+async fn reference_management_requires_removable_names_to_have_been_shown_without_keys() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let path = &fixture.paths.global_config;
+    fs::create_dir_all(&fixture.paths.global_config_dir).unwrap();
+    let text="[references]\ndesktop-test-key='./other'\nguide={path='./help',description='note desktop-test-key'}\n";
+    fs::write(path, text).unwrap();
+    let (app, _) = start_runtime(&fixture).await;
+    let key = app.begin_new_thread().await.unwrap().workspace_path;
+    let list = serde_json::to_value(app.list_local_references(&key, None).await.unwrap()).unwrap();
+    assert_eq!(
+        list,
+        json!({"references":[{"name":"guide","description":null,"scope":"global"}],"omitted":0})
+    );
+    let result =
+        serde_json::to_value(app.get_reference_management(&key, None).await.unwrap()).unwrap();
+    assert!(!result.to_string().contains("desktop-test-key"));
+    assert_eq!(result["removable"], json!(["guide"]));
+    let ticket = Uuid::parse_str(result["ticket"].as_str().unwrap()).unwrap();
+    // Rotate the key, making the name harmless again. The original
+    // review did not display it and cannot authorize its removal.
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("anthropic", "replacement-test-key")
+        .unwrap();
+    assert_eq!(
+        app.remove_global_reference(&key, None, ticket, "desktop-test-key".into())
+            .await
+            .err()
+            .unwrap(),
+        CHANGED
+    );
+    let next = review(&app, &key, None).await;
+    fixture.seed_auth();
+    assert_eq!(
+        app.remove_global_reference(&key, None, next, "desktop-test-key".into())
+            .await
+            .err()
+            .unwrap(),
+        CHANGED
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), text);
+    assert!(provider.requests().is_empty());
+    app.shutdown().await;
+    provider.shutdown().await;
+}

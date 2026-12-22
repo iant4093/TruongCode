@@ -127,7 +127,8 @@ impl AppRuntime {
         let owner = self.claim_picker(workspace_path, session_id).await?;
         let paths = owner.display.upgrade().ok_or(STALE)?.loaded.paths.clone();
         let listing = tokio::task::spawn_blocking(move || {
-            load_references(&paths).map(|catalog| catalog.listing())
+            let catalog = load_references(&paths).map_err(|_| UNAVAILABLE)?;
+            opencode_tui::reference::reference_listing(&paths, &catalog)
         })
         .await
         .map_err(|_| UNAVAILABLE)?

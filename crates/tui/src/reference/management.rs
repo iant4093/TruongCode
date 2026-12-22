@@ -1,7 +1,7 @@
 //! Host-only review of proposed local references. No data is attached and
 //! this API does not authorize reading a registered folder.
 use super::*;
-use opencode_integrations::config::ReferenceRevision;
+use opencode_integrations::config::{ReferenceList, ReferenceRevision};
 use std::{
     io::{ErrorKind, Read},
     path::Component,
@@ -9,6 +9,39 @@ use std::{
 use zeroize::Zeroizing;
 
 const LIMIT: u64 = 4 * 1024 * 1024;
+
+/// Map a user-initiated catalog read to public metadata. Keep a safe alias
+/// usable even when its description includes a saved credential. Suppress
+/// private names completely, without disclosing them through omission counts.
+pub fn reference_listing(
+    paths: &ConfigPaths,
+    catalog: &ReferenceCatalog,
+) -> Result<ReferenceList, &'static str> {
+    let mut view = catalog.listing();
+    if view.references.is_empty() {
+        return Ok(view);
+    }
+    // An offline listing should also work before the requested provider
+    // catalog has been installed. Use default key names solely for this
+    // metadata projection. Reject invalid or inaccessible stores as usual.
+    let mut listing_paths = paths.clone();
+    if let Some(path) = paths.model_catalog.as_deref() {
+        if !path.try_exists().map_err(|_| CONFIG)? {
+            listing_paths.model_catalog = None;
+        }
+    }
+    let safe = crate::runtime::reference_text_check(&listing_paths).ok_or(CONFIG)?;
+    view.references.retain_mut(|row| {
+        if !safe(&row.name) {
+            return false;
+        }
+        if row.description.as_ref().is_some_and(|s| !safe(s)) {
+            row.description = None;
+        }
+        true
+    });
+    Ok(view)
+}
 
 /// Opaque comparison only. Contains no paths or configuration text.
 #[derive(Clone, Copy, Eq, PartialEq)]

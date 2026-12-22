@@ -22,6 +22,9 @@ impl ReferenceRoot {
     ) -> Result<Self, &'static str> {
         let catalog = load_references(&paths).map_err(|_| CONFIG)?;
         let alias = catalog.get(name).ok_or(INVALID)?;
+        if !crate::runtime::reference_text_check(&paths).ok_or(CONFIG)?(name) {
+            return Err(INVALID);
+        }
         if expected_scope != (!alias.hidden).then_some(alias.scope) {
             return Err(STALE);
         }

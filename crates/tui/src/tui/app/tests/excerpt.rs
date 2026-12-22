@@ -1,6 +1,9 @@
 #[path = "excerpt_context.rs"]
 mod context;
 
+#[path = "excerpt_inline.rs"]
+mod inline;
+
 #[path = "excerpt_reference.rs"]
 mod reference;
 

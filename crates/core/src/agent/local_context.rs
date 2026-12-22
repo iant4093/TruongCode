@@ -33,10 +33,30 @@ pub fn append_local_context(prompt: &mut String, name: &str, body: &str, directo
     prompt.push_str(&fence);
 }
 
+// Terminal workspace excerpts carry coordinates after the JSON path.
+// Split at the last delimiter because paths may contain the same words.
+fn file_name(header: &str) -> Option<&str> {
+    if header.ends_with('"') {
+        return Some(header);
+    }
+    let (name, span) = header.rsplit_once(", lines ")?;
+    let (first, last) = span.split_once('-')?;
+    let number = |text: &str| -> Option<usize> {
+        if text.starts_with('0') || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    };
+    (number(first)? <= number(last)?).then_some(name)
+}
+
 fn header(line: &str) -> Option<&'static str> {
     let line = line.trim();
     let (name, label) = if let Some(rest) = line.strip_prefix(FILE) {
-        (rest.strip_suffix(FILE_SUFFIX)?, "[Local file attachment]")
+        (
+            file_name(rest.strip_suffix(FILE_SUFFIX)?.trim_end())?,
+            "[Local file attachment]",
+        )
     } else {
         let rest = line.strip_prefix(FOLDER)?;
         (rest.strip_suffix(FOLDER_SUFFIX)?, "[Local folder listing]")
@@ -107,6 +127,42 @@ mod tests {
         );
         let windows = text.replace("\r\n", "\n").replace('\n', "\r\n");
         assert_eq!(auxiliary(&windows).unwrap(),"compare α\r\n\r\n[Local folder listing] and explain\r\n\r\n[Local file attachment]\r\nending");
+    }
+
+    #[test]
+    fn terminal_line_excerpts_are_private_including_quoted_paths_and_incomplete_blocks() {
+        let name = serde_json::to_string("sub/名, lines 1-2 \"quoted\"").unwrap();
+        for span in ["", ", lines 2-2", ", lines 1-200"] {
+            let block =
+                format!("Local file {name}{span}{FILE_SUFFIX}\r\n~~~text\r\n2: PRIVATE~~~\r\n");
+            assert_eq!(
+                auxiliary(&block).as_deref(),
+                Some("[Local file attachment]")
+            );
+            let prompt = format!("before\r\n{block}~~~\r\nafter");
+            assert_eq!(
+                auxiliary(&prompt).as_deref(),
+                Some("before\r\n[Local file attachment]\r\nafter")
+            );
+        }
+        for span in [
+            "0-4",
+            "5-3",
+            "1-",
+            "1-+4",
+            "01-02",
+            "3-3 and more",
+            "5-3-9",
+            "2–4",
+            "1-9999999999999999999999",
+        ] {
+            for (kind, suffix) in [(FILE, FILE_SUFFIX), (FOLDER, FOLDER_SUFFIX)] {
+                let text = format!("{kind}{name}, lines {span}{suffix}\n~~~text\nkeep\n~~~");
+                assert_eq!(auxiliary(&text), None, "{span}");
+            }
+        }
+        let folder = format!("{FOLDER}{name}, lines 1-3{FOLDER_SUFFIX}\n~~~text\nkeep\n~~~");
+        assert!(auxiliary(&folder).is_none());
     }
 
     #[test]

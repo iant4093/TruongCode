@@ -7,17 +7,19 @@ use opencode_integrations::config::{load_references, ConfigScope};
 pub(super) fn list(json: bool) -> Result<i32, CliError> {
     let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
     let catalog = load_references(&paths).map_err(|error| CliError::Message(error.to_string()))?;
+    let listing = crate::reference::reference_listing(&paths, &catalog)
+        .map_err(|error| CliError::Message(error.into()))?;
     let mut out = io::stdout().lock();
     if json {
-        serde_json::to_writer(&mut out, &catalog.listing())?;
+        serde_json::to_writer(&mut out, &listing)?;
         writeln!(out)?;
         return Ok(EXIT_SUCCESS);
     }
-    if catalog.visible().next().is_none() {
+    if listing.references.is_empty() {
         writeln!(out,"No visible local references. To name a project folder, add these lines to opencode.toml.")?;
         writeln!(out, "[references]\ndocs = \"./docs\"")?;
     } else {
-        for entry in catalog.visible() {
+        for entry in &listing.references {
             let scope = match entry.scope {
                 ConfigScope::Global => "global",
                 ConfigScope::Project => "project",
@@ -33,11 +35,11 @@ pub(super) fn list(json: bool) -> Result<i32, CliError> {
             "\nUse run --reference NAME for a listing or --reference NAME/file.txt for text."
         )?;
     }
-    if catalog.omitted() > 0 {
+    if listing.omitted > 0 {
         writeln!(
             out,
             "Omitted {} unsupported or shadowed entries.",
-            catalog.omitted()
+            listing.omitted
         )?;
     }
     Ok(EXIT_SUCCESS)

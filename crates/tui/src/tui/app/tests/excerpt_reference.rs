@@ -3,13 +3,13 @@ use crate::local_context::LocalContext;
 use std::fs;
 
 const FILE: &str = "/reference manual/pages/Guide one.md";
-const BODY: &str = "ONLY_REFERENCE_BODY\r\n世界\r\n~~~~\r\n# inert\n";
+pub(super) const BODY: &str = "ONLY_REFERENCE_BODY\r\n世界\r\n~~~~\r\n# inert\n";
 
 fn config(read: &str) -> String {
     format!("[permissions]\nread='{read}'\n[references]\nmanual='../../private manual'\nvault={{path='../../private manual',hidden=true}}\n")
 }
 
-fn fixture(endpoint: &MockAnthropic, read: &str) -> TuiFixture {
+pub(super) fn fixture(endpoint: &MockAnthropic, read: &str) -> TuiFixture {
     let f = TuiFixture::new(&endpoint.base_url);
     f.write_global_config(&config(read));
     let folder = f._root.path().join("private manual/pages");

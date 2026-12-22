@@ -4840,3 +4840,38 @@ async fn run_reference_denials_escapes_and_shared_budgets_fail_before_any_sessio
     assert_eq!(server.request_count(), 0);
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn references_list_suppresses_credentials_in_names_and_descriptions_in_both_formats() {
+    let env = TestEnv::new();
+    configured_references(&env);
+    let old = std::fs::read_to_string(&env.config_path).unwrap();
+    std::fs::write(&env.config_path,format!("{old}\n{TEST_API_KEY}='./private'\ndocs={{path='./docs',description='value: {TEST_API_KEY}'}}\n")).unwrap();
+    for flags in [&["references", "--json"][..], &["references"][..]] {
+        let output = env.run_cli(flags, Some(TEST_API_KEY), None).await;
+        assert_exit(&output, 0, "credential-safe offline reference listing");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains(TEST_API_KEY));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(TEST_API_KEY));
+        assert!(text.contains("docs") && text.contains("Service notes"));
+        if flags.len() == 2 {
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["references"].as_array().unwrap().len(), 3);
+            assert_eq!(value["references"][1]["name"], "docs");
+            assert!(value["references"][1]["description"].is_null());
+        }
+    }
+    let output = env
+        .command_in(&env.workspace, &["references", "--json"])
+        .env("UNCONFIGURED_API_KEY", TEST_API_KEY)
+        .output()
+        .await
+        .unwrap();
+    assert_exit(
+        &output,
+        0,
+        "reference names also protect keys for unconfigured providers",
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(TEST_API_KEY));
+    assert!(env.repository().list_sessions().unwrap().is_empty());
+}

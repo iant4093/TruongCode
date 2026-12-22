@@ -150,7 +150,9 @@ impl Host {
         }
         if let Overlay::Excerpt(review) = &mut self.state.overlay {
             if review.ticket.id == id {
-                let error = if review.ticket.named() && error == STALE {
+                let error = if review.ticket.source.inline() && error == STALE {
+                    "Reference, draft or chat changed. Use Ctrl+X @ again."
+                } else if review.ticket.named() && error == STALE {
                     "Reference, workspace or chat changed. Run /reference again."
                 } else {
                     error

@@ -67,6 +67,7 @@ mod media;
 mod models;
 mod move_session;
 mod palette;
+mod reference;
 mod review_chat;
 mod session_images;
 mod session_settings;
@@ -2022,6 +2023,11 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             use super::excerpt::Phase;
             match review.phase {
                 Phase::Confirm => add_key_hint(&mut spans, "Enter", "read for preview", theme),
+                Phase::Choosing(_) => {
+                    add_key_hint(&mut spans, "↑↓", "choose", theme);
+                    add_key_hint(&mut spans, "Tab", "complete", theme);
+                    add_key_hint(&mut spans, "Enter", "review", theme);
+                }
                 Phase::Catalog(_) => add_key_hint(&mut spans, "PgUp/Dn", "read", theme),
                 Phase::Preview(_) | Phase::Reference(_) => {
                     add_key_hint(&mut spans, "Ctrl+Y", "insert text", theme);

@@ -14,6 +14,7 @@ import {
   remoteGuidance,
   remoteStateLabel,
   remoteUrlRows,
+  tailscaleAction,
   tailscaleHint,
   tailscaleStateLabel,
 } from '../lib/remote';
@@ -166,4 +167,16 @@ describe('remote troubleshooting copy (T26 — only what is needed)', () => {
     expect(tailscaleHint({ ...connected, connected: false })).toBeNull();
     expect(tailscaleHint({ ...connected, available: false })).toBeNull();
   });
+});
+
+it('only offers HTTPS controls for a verified free port or an owned route', () => {
+  const available = { available: true, connected: true, checked: true, serveEnabled: false, canChangeServe: true };
+  expect(tailscaleAction(available)).toBe('enable');
+  expect(tailscaleAction({ ...available, serveEnabled: true })).toBe('disable');
+  expect(tailscaleAction(null)).toBeNull();
+  for (const change of [{ available: false }, { checked: false }, { connected: false }, { canChangeServe: false }]) {
+    for (const serveEnabled of [true, false]) {
+      expect(tailscaleAction({ ...available, ...change, serveEnabled })).toBeNull();
+    }
+  }
 });

@@ -16,13 +16,13 @@ const folder: PinFolder = { id: 'one', name: 'Release', workspace, collapsed: tr
 const owners = new Map(members.map((m) => [m.id, m.createdAt]));
 const failure = { workspace, sessionId: 'c', createdAt: 102 };
 const live: Parameters<typeof pinActivity>[2] = {
-  owners, active: null, muted: [], unread: ['c', 'd'], failures: [failure],
+  owners, active: null, muted: new Set(), unread: new Set(['c', 'd']), failures: [failure],
   running: new Set(['a', 'b']), stopping: new Set(), waiting: new Map([['a', 'approval'], ['b', 'question']]),
 };
 const scope = {
   board: { workspacePath: workspace, sessions: [...chats, worker], activeSession: null },
   preferences: { openTabs: [] }, pendingDelete: null, overview: null,
-  sessionUi: parseSessionState({ pinned, unread: live.unread, pinFolders: [folder] }),
+  sessionUi: parseSessionState({ pinned, unread: [...live.unread], pinFolders: [folder] }),
 };
 
 describe('collapsed pin activity', () => {
@@ -36,11 +36,11 @@ describe('collapsed pin activity', () => {
   });
 
   it('suppresses muted passive results but still signals a live decision, with busy and stopping precedence', () => {
-    const muted = { ...live, muted: pinned };
+    const muted = { ...live, muted: new Set(pinned) };
     expect(pinActivity(folder, rows, muted)).toEqual({ mark: 'approval', unread: 0 });
     expect(pinActivity(folder, rows, { ...muted, active: 'a' }).mark).toBe('question');
     expect(pinActivity(folder, rows, { ...muted, waiting: undefined }).mark).toBeUndefined();
-    const idle = { ...live, running: new Set<string>(), muted: ['c'] };
+    const idle = { ...live, running: new Set<string>(), muted: new Set(['c']) };
     expect(pinActivity(folder, rows, idle)).toEqual({ mark: 'unread', unread: 1 });
     expect(pinActivity(folder, rows, { ...idle, running: new Set(['d']) }).mark).toBeUndefined();
     expect(pinActivity(folder, rows, { ...idle, stopping: new Set(['d']) }).mark).toBeUndefined();
@@ -55,7 +55,7 @@ describe('collapsed pin activity', () => {
     for (const mismatch of [{ workspace: '/other' }, { createdAt: 999 }, { sessionId: 'worker' }]) {
       expect(pinActivity(onlyC, rows, { ...live, failures: [{ ...failure, ...mismatch }] }).mark).toBe('unread');
     }
-    expect(pinActivity(onlyC, rows, { ...live, unread: [] }).mark).toBeUndefined();
+    expect(pinActivity(onlyC, rows, { ...live, unread: new Set() }).mark).toBeUndefined();
   });
 
   it('tracks a closed pin by exact live primary and expires it on unpin, hiding, deletion or owner change', () => {

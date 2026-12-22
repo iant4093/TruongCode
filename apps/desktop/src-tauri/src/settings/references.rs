@@ -74,6 +74,15 @@ impl Prepared {
         if document.version() != expected {
             return Err(CHANGED);
         }
+        if folder.is_none()
+            && !opencode_tui::reference::reference_listing(paths, document.catalog())
+                .map_err(|_| CHANGED)?
+                .references
+                .iter()
+                .any(|entry| entry.name == name)
+        {
+            return Err(CHANGED);
+        }
         let next = edit(&document, &name, folder.as_ref())?;
         let preview = ReferenceDocument::preview(paths, &next).map_err(|_| FAILED)?;
         if let Some(folder) = &folder {

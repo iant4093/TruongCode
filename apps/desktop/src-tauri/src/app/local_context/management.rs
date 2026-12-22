@@ -14,6 +14,7 @@ pub(in crate::app) struct Management {
     owner: Arc<Owner>,
     expires: Instant,
     version: ReferenceVersion,
+    removable: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -43,11 +44,11 @@ impl Management {
         state: &mut Inner,
         owner: Arc<Owner>,
         document: &ReferenceDocument,
+        listing: ReferenceList,
     ) -> ManagementView {
         let ticket = Uuid::new_v4();
         let catalog = document.catalog();
-        let listing = catalog.listing();
-        let removable = listing
+        let removable: Vec<_> = listing
             .references
             .iter()
             .filter(|r| catalog.can_remove(&r.name))
@@ -61,6 +62,7 @@ impl Management {
             owner,
             expires: Instant::now() + Duration::from_secs(600),
             version: document.version(),
+            removable: removable.clone(),
         });
         ManagementView {
             ticket,
@@ -79,13 +81,17 @@ impl AppRuntime {
         let owner = self.claim_picker(workspace_path, session_id).await?;
         let paths = owner.display.upgrade().ok_or(STALE)?.loaded.paths.clone();
         self.inner.lock().await.reference_management = None;
-        let document = tokio::task::spawn_blocking(move || ReferenceDocument::load(&paths))
-            .await
-            .map_err(|_| UNAVAILABLE)?
-            .map_err(|_| UNAVAILABLE)?;
+        let (document, listing) = tokio::task::spawn_blocking(move || {
+            let doc = ReferenceDocument::load(&paths)?;
+            let listing = opencode_tui::reference::reference_listing(&paths, doc.catalog())?;
+            Ok::<_, &'static str>((doc, listing))
+        })
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .map_err(|_| UNAVAILABLE)?;
         let mut state = self.inner.lock().await;
         owner.check(&state, self)?;
-        Ok(Management::publish(&mut state, owner, &document))
+        Ok(Management::publish(&mut state, owner, &document, listing))
     }
 
     pub(crate) async fn add_global_reference_with(
@@ -160,6 +166,14 @@ impl AppRuntime {
         let version = {
             let state = self.inner.lock().await;
             owner.check(&state, self)?;
+            if path.is_none()
+                && !state
+                    .reference_management
+                    .as_ref()
+                    .is_some_and(|r| r.removable.contains(&name))
+            {
+                return Err(CHANGED.into());
+            }
             Management::check(&state, self, ticket)?
         };
         let runtime = owner.display.upgrade().ok_or(STALE)?;
@@ -177,7 +191,9 @@ impl AppRuntime {
             owner.check(&state, &app)?;
             Management::check(&state, &app, ticket)?;
             let next = prepared.commit(paths, live.clone())?;
-            Ok(Management::publish(&mut state, owner, &next))
+            let listing = opencode_tui::reference::reference_listing(paths, next.catalog())
+                .map_err(|_| UNAVAILABLE)?;
+            Ok(Management::publish(&mut state, owner, &next, listing))
         })
         .await
         .map_err(|_| FAILED)?

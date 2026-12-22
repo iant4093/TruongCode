@@ -24,7 +24,7 @@ use crate::local_context::{
 use crate::runtime::strip_verbatim_prefix;
 
 mod management;
-pub use management::{ReferenceDocument, ReferenceFolder, ReferenceVersion};
+pub use management::{reference_listing, ReferenceDocument, ReferenceFolder, ReferenceVersion};
 mod picker;
 pub use picker::ReferenceRoot;
 

@@ -161,6 +161,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("/move", "Review moving this chat · Ctrl+M in a workspace list"),
     ("Ctrl+X C", "Expand or fold the current or latest summary"),
     ("Ctrl+X A / N / H", "Review, cycle or clear a connected editor selection"),
+    ("Ctrl+X @", "Choose a named file or folder for this draft"),
     ("Ctrl+X G", "Jump to a selected file or reviewed range in this draft"),
     ("Ctrl+X V", "Show or fold long pastes in this draft"),
     ("Ctrl+X J", "Open or fold one long sent prompt · /settings fold prompts"),
@@ -971,6 +972,9 @@ impl AppState {
     // Unbound sequences are consumed. Their final key must never edit
     // the draft, submit it, enter a shell, or act on a completion popup.
     fn leader_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if super::leader::reference_key(key) {
+            return self.choose_reference();
+        }
         if let Some(effects) = self.navigation_effects(key, true) {
             return effects;
         }

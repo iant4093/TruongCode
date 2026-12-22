@@ -11,8 +11,8 @@ interface Signals {
   active: string | null;
   running: ReadonlySet<string>;
   stopping: ReadonlySet<string>;
-  muted: readonly string[];
-  unread: readonly string[];
+  muted: ReadonlySet<string>;
+  unread: ReadonlySet<string>;
   waiting?: ReadonlyMap<string, InboxWaitingKind>;
   failures?: readonly TabFailure[];
 }
@@ -29,7 +29,7 @@ export function pinActivity(folder: PinFolder, rows: readonly SidebarSessionRow[
     if (row.workspacePath !== folder.workspace || row.isChild || parent_id !== null ||
         members.get(id) !== created_at || signals.owners.get(id) !== created_at) continue;
     members.delete(id);
-    const passive = !signals.muted.includes(id) && signals.unread.includes(id);
+    const passive = !signals.muted.has(id) && signals.unread.has(id);
     if (!folder.collapsed) {
       if (passive) unread++;
       continue;

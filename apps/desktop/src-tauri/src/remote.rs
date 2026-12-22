@@ -1469,24 +1469,26 @@ pub struct CommandOutput {
 }
 
 /// Runs a fixed program with fixed arguments (no shell interpolation).
+#[async_trait::async_trait]
 pub trait CommandRunner: Send + Sync {
-    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, String>;
+    async fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, String>;
 }
 
-/// Production runner: direct `std::process::Command` with an argument array.
+mod helper;
+mod serve;
+
+/// Production runner with a deadline that includes draining both pipes.
 pub struct SystemRunner;
 
+#[async_trait::async_trait]
 impl CommandRunner for SystemRunner {
-    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, String> {
-        let output = std::process::Command::new(program)
-            .args(args)
-            .output()
-            .map_err(|error| format!("could not launch `{program}`: {error}"))?;
-        Ok(CommandOutput {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+    async fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, String> {
+        let deadline = if args.contains(&"--bg") {
+            Duration::from_secs(12)
+        } else {
+            Duration::from_secs(3)
+        };
+        helper::run(program, args, deadline).await
     }
 }
 
@@ -1511,6 +1513,8 @@ pub struct RemoteTailscaleStatus {
     pub tailscale_ip: Option<String>,
     /// HTTPS Serve on :443 currently points at our loopback port.
     pub serve_enabled: bool,
+    /// Only a vacant slot or a rule owned by this listener may be changed.
+    pub can_change_serve: bool,
     pub error: Option<String>,
     pub guidance: Option<String>,
     pub checked: bool,
@@ -1535,12 +1539,12 @@ fn brief_detail(text: &str, max: usize) -> String {
     }
 }
 
-fn probe_tailscale(runner: &dyn CommandRunner, port: u16) -> RemoteTailscaleStatus {
+async fn probe_tailscale(runner: &dyn CommandRunner, port: u16) -> RemoteTailscaleStatus {
     let mut status = RemoteTailscaleStatus {
         checked: true,
         ..RemoteTailscaleStatus::default()
     };
-    match runner.run("tailscale", &["version"]) {
+    match runner.run("tailscale", &["version"]).await {
         Err(error) => {
             tracing::debug!(%error, "Tailscale CLI could not be launched");
             status.error = Some("Tailscale CLI not found.".to_owned());
@@ -1555,7 +1559,7 @@ fn probe_tailscale(runner: &dyn CommandRunner, port: u16) -> RemoteTailscaleStat
         Ok(_) => {}
     }
     status.available = true;
-    let status_output = match runner.run("tailscale", &["status", "--json"]) {
+    let status_output = match runner.run("tailscale", &["status", "--json"]).await {
         Ok(output) => output,
         Err(error) => {
             tracing::debug!(%error, "Tailscale status could not be read");
@@ -1577,13 +1581,18 @@ fn probe_tailscale(runner: &dyn CommandRunner, port: u16) -> RemoteTailscaleStat
     let dns_name = self_node
         .and_then(|node| node.get("DNSName"))
         .and_then(Value::as_str)
-        .map(|name| name.trim_end_matches('.').to_owned())
-        .filter(|name| !name.is_empty());
+        .map(|name| name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase())
+        .filter(|name| serve::hostname(name));
     let tailscale_ip = self_node
         .and_then(|node| node.get("TailscaleIPs"))
         .and_then(Value::as_array)
-        .and_then(|ips| ips.iter().filter_map(Value::as_str).next())
-        .map(str::to_owned);
+        .and_then(|ips| {
+            ips.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|raw| raw.parse::<IpAddr>().ok())
+                .next()
+        })
+        .map(|ip| ip.to_string());
     status.machine_name = dns_name
         .as_deref()
         .and_then(|name| name.split('.').next())
@@ -1599,37 +1608,43 @@ fn probe_tailscale(runner: &dyn CommandRunner, port: u16) -> RemoteTailscaleStat
         status.guidance = Some("Open Tailscale and sign in, then refresh.".to_owned());
         return status;
     }
-    // Serve check is advisory: only a positive match counts as enabled.
-    let port_string = port.to_string();
-    if let Ok(serve_output) = runner.run("tailscale", &["serve", "status", "--json"]) {
-        let text = &serve_output.stdout;
-        let enabled = serve_output.success
-            && !text.trim().is_empty()
-            && ((text.contains("https") && text.contains("443"))
-                || text.contains(&format!("127.0.0.1:{port_string}")));
-        status.serve_enabled = enabled;
+    let route = match status.tailnet_url.as_deref() {
+        Some(url) if status_output.success => serve::current(runner, url, port).await,
+        _ => serve::Route::Unverified,
+    };
+    match route {
+        serve::Route::Vacant => status.can_change_serve = true,
+        serve::Route::Exact => status.serve_enabled = true,
+        serve::Route::Other => status.guidance = Some(serve::CONFLICT.to_owned()),
+        serve::Route::Unverified => status.guidance = Some(serve::UNVERIFIED.to_owned()),
     }
     status
 }
 
-fn tailscale_enable(
+async fn tailscale_enable(
     runner: &dyn CommandRunner,
     port: u16,
 ) -> Result<RemoteTailscaleStatus, String> {
-    let current = probe_tailscale(runner, port);
+    let current = probe_tailscale(runner, port).await;
+    if !current.can_change_serve {
+        return Err(current
+            .error
+            .or(current.guidance)
+            .unwrap_or_else(|| serve::EXTERNAL.to_owned()));
+    }
     let target = format!("http://127.0.0.1:{port}");
-    match runner.run(
-        "tailscale",
-        &["serve", "--bg", "--https=443", target.as_str()],
-    ) {
+    match runner
+        .run(
+            "tailscale",
+            &["serve", "--bg", "--https=443", target.as_str()],
+        )
+        .await
+    {
         Ok(output) if output.success => {
-            let mut refreshed = probe_tailscale(runner, port);
-            if !refreshed.connected {
-                refreshed.connected = current.connected;
+            let refreshed = probe_tailscale(runner, port).await;
+            if !refreshed.serve_enabled || refreshed.tailnet_url != current.tailnet_url {
+                return Err(serve::UNVERIFIED.to_owned());
             }
-            refreshed.serve_enabled = true;
-            refreshed.error = None;
-            refreshed.guidance = None;
             Ok(refreshed)
         }
         Ok(output) => {
@@ -1646,20 +1661,30 @@ fn tailscale_enable(
     }
 }
 
-fn tailscale_disable(
+async fn tailscale_disable(
     runner: &dyn CommandRunner,
     port: u16,
+    owner: &str,
 ) -> Result<RemoteTailscaleStatus, String> {
-    stop_serve(runner)?;
-    let mut refreshed = probe_tailscale(runner, port);
-    refreshed.serve_enabled = false;
-    refreshed.error = None;
-    refreshed.guidance = None;
+    stop_serve(runner, owner, port).await?;
+    let refreshed = probe_tailscale(runner, port).await;
+    if refreshed.serve_enabled {
+        return Err(serve::UNVERIFIED.to_owned());
+    }
     Ok(refreshed)
 }
 
-fn stop_serve(runner: &dyn CommandRunner) -> Result<(), String> {
-    match runner.run("tailscale", &["serve", "--https=443", "off"]) {
+async fn stop_serve(runner: &dyn CommandRunner, owner: &str, port: u16) -> Result<(), String> {
+    match serve::current(runner, owner, port).await {
+        serve::Route::Vacant => return Ok(()),
+        serve::Route::Exact => {}
+        serve::Route::Other => return Err(serve::CONFLICT.into()),
+        serve::Route::Unverified => return Err(serve::UNVERIFIED.into()),
+    }
+    match runner
+        .run("tailscale", &["serve", "--https=443", "off"])
+        .await
+    {
         Ok(output) if output.success => Ok(()),
         Ok(output) => {
             let detail = non_empty(&output.stderr)
@@ -1974,46 +1999,48 @@ fn parse_proc_net_route(text: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn system_interface_addrs() -> Vec<InterfaceAddr> {
-    let output = std::process::Command::new("/sbin/ifconfig")
-        .arg("-a")
-        .output()
-        .ok();
-    match output {
-        Some(output) if output.status.success() => {
-            parse_ifconfig(&String::from_utf8_lossy(&output.stdout))
-        }
-        _ => Vec::new(),
-    }
+async fn system_interface_addrs() -> Vec<InterfaceAddr> {
+    helper::run("/sbin/ifconfig", &["-a"], Duration::from_secs(1))
+        .await
+        .ok()
+        .filter(|output| output.success)
+        .map(|output| parse_ifconfig(&output.stdout))
+        .unwrap_or_default()
 }
 
 #[cfg(target_os = "linux")]
-fn system_interface_addrs() -> Vec<InterfaceAddr> {
-    if let Some(output) = std::process::Command::new("ip")
-        .args(["-4", "-o", "addr", "show", "up"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
+async fn system_interface_addrs() -> Vec<InterfaceAddr> {
+    if let Ok(output) = helper::run(
+        "ip",
+        &["-4", "-o", "addr", "show", "up"],
+        Duration::from_secs(1),
+    )
+    .await
     {
-        let parsed = parse_ip_addr(&String::from_utf8_lossy(&output.stdout));
-        if !parsed.is_empty() {
-            return parsed;
+        if output.success {
+            let parsed = parse_ip_addr(&output.stdout);
+            if !parsed.is_empty() {
+                return parsed;
+            }
         }
     }
-    match std::process::Command::new("ifconfig")
-        .arg("-a")
-        .output()
+    helper::run("ifconfig", &["-a"], Duration::from_secs(1))
+        .await
         .ok()
-    {
-        Some(output) if output.status.success() => {
-            parse_ifconfig(&String::from_utf8_lossy(&output.stdout))
-        }
-        _ => Vec::new(),
-    }
+        .filter(|output| output.success)
+        .map(|output| parse_ifconfig(&output.stdout))
+        .unwrap_or_default()
 }
 
 #[cfg(windows)]
-fn system_interface_addrs() -> Vec<InterfaceAddr> {
+async fn system_interface_addrs() -> Vec<InterfaceAddr> {
+    tokio::task::spawn_blocking(windows_interfaces)
+        .await
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn windows_interfaces() -> Vec<InterfaceAddr> {
     // GetAdaptersAddresses exposes the friendly name, operational status
     // and adapter type without parsing localized ipconfig output.
     if_addrs::get_if_addrs()
@@ -2033,34 +2060,38 @@ fn system_interface_addrs() -> Vec<InterfaceAddr> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn system_interface_addrs() -> Vec<InterfaceAddr> {
+async fn system_interface_addrs() -> Vec<InterfaceAddr> {
     Vec::new()
 }
 
 #[cfg(target_os = "macos")]
-fn default_route_interface() -> Option<String> {
-    let output = std::process::Command::new("/sbin/route")
-        .args(["-n", "get", "default"])
-        .output()
-        .ok()?;
-    parse_route_default_interface(&String::from_utf8_lossy(&output.stdout))
+async fn default_route_interface() -> Option<String> {
+    let output = helper::run(
+        "/sbin/route",
+        &["-n", "get", "default"],
+        Duration::from_secs(1),
+    )
+    .await
+    .ok()?;
+    parse_route_default_interface(&output.stdout)
 }
 
 #[cfg(target_os = "linux")]
-fn default_route_interface() -> Option<String> {
-    std::fs::read_to_string("/proc/net/route")
+async fn default_route_interface() -> Option<String> {
+    tokio::fs::read_to_string("/proc/net/route")
+        .await
         .ok()
         .and_then(|text| parse_proc_net_route(&text))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn default_route_interface() -> Option<String> {
+async fn default_route_interface() -> Option<String> {
     None
 }
 
 /// Outbound address + interface selected by the OS routing table. The UDP
 /// `connect` only picks the source address; no packet is sent.
-fn default_route_probe() -> (Option<Ipv4Addr>, Option<String>) {
+async fn default_route_probe() -> (Option<Ipv4Addr>, Option<String>) {
     let address = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
         .ok()
         .and_then(|socket| {
@@ -2070,7 +2101,7 @@ fn default_route_probe() -> (Option<Ipv4Addr>, Option<String>) {
                 IpAddr::V6(_) => None,
             }
         });
-    (address, default_route_interface())
+    (address, default_route_interface().await)
 }
 
 /// Pick the LAN IPv4 from the default route and interface table.
@@ -2116,9 +2147,9 @@ fn pick_lan_ipv4(
 }
 
 /// Detect the LAN IPv4 a phone on the same Wi-Fi should use.
-fn detect_lan_ipv4() -> Option<Ipv4Addr> {
-    let (default_ip, default_iface) = default_route_probe();
-    let addrs = system_interface_addrs();
+async fn detect_lan_ipv4() -> Option<Ipv4Addr> {
+    let ((default_ip, default_iface), addrs) =
+        tokio::join!(default_route_probe(), system_interface_addrs());
     pick_lan_ipv4(default_ip, default_iface.as_deref(), &addrs)
 }
 
@@ -2194,7 +2225,8 @@ fn build_urls(
         tailscale
             .tailscale_ip
             .as_ref()
-            .map(|ip| format!("http://{ip}:{port}"))
+            .and_then(|ip| ip.parse::<IpAddr>().ok())
+            .map(|ip| format!("http://{}", SocketAddr::new(ip, port)))
     } else {
         None
     };
@@ -2229,7 +2261,7 @@ struct RunningServer {
     mdns: MdnsHandle,
     shutdown: Option<watch::Sender<bool>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    tailscale_managed: bool,
+    tailscale_managed: Option<String>,
 }
 
 struct RemoteInner {
@@ -2288,7 +2320,7 @@ fn spawn_http_server(
 
 /// Detect the LAN IPv4 and run the self-check against `port`.
 async fn probe_lan_status(port: u16) -> (Option<String>, RemoteLanStatus) {
-    match detect_lan_ipv4() {
+    match detect_lan_ipv4().await {
         Some(ip) => {
             let ip_text = ip.to_string();
             let url = format!("http://{ip_text}:{port}");
@@ -2348,9 +2380,16 @@ impl RemoteControl {
     fn build_status_locked(
         &self,
         inner: &RemoteInner,
-        tailscale: RemoteTailscaleStatus,
+        mut tailscale: RemoteTailscaleStatus,
     ) -> RemoteStatus {
         if let Some(running) = &inner.running {
+            if tailscale.serve_enabled {
+                tailscale.can_change_serve = running.tailscale_managed.is_some()
+                    && running.tailscale_managed == tailscale.tailnet_url;
+                if !tailscale.can_change_serve {
+                    tailscale.guidance = Some(serve::EXTERNAL.into());
+                }
+            }
             let pin = running.auth.pin();
             let mdns_status = running.mdns.status();
             let urls = build_urls(
@@ -2395,7 +2434,7 @@ impl RemoteControl {
         }
     }
 
-    /// Current status. Probes Tailscale (bounded synchronous CLI calls) and
+    /// Current status. Probes Tailscale (bounded asynchronous CLI calls) and
     /// never returns a PIN unless the server is running. Re-detects the LAN
     /// IPv4 and re-runs the LAN self-check on every call so a network change
     /// (Wi-Fi switch, VPN, firewall) is reflected after a refresh.
@@ -2409,13 +2448,13 @@ impl RemoteControl {
         let (lan_ip, lan_check) = match running_port {
             Some(running_port) => probe_lan_status(running_port).await,
             None => (
-                detect_lan_ipv4().map(|ip| ip.to_string()),
+                detect_lan_ipv4().await.map(|ip| ip.to_string()),
                 RemoteLanStatus::unavailable(),
             ),
         };
         inner.lan_ip = lan_ip;
         inner.lan_check = lan_check;
-        let tailscale = probe_tailscale(self.runner.as_ref(), port);
+        let tailscale = probe_tailscale(self.runner.as_ref(), port).await;
         self.build_status_locked(&inner, tailscale)
     }
 
@@ -2447,7 +2486,7 @@ impl RemoteControl {
                 .as_ref()
                 .map(|running| running.port)
                 .unwrap_or(DEFAULT_PORT);
-            let tailscale = probe_tailscale(self.runner.as_ref(), port);
+            let tailscale = probe_tailscale(self.runner.as_ref(), port).await;
             return Ok(self.build_status_locked(&inner, tailscale));
         }
         let requested = port.unwrap_or(DEFAULT_PORT);
@@ -2497,13 +2536,13 @@ impl RemoteControl {
             mdns,
             shutdown: Some(shutdown_tx),
             tasks,
-            tailscale_managed: false,
+            tailscale_managed: None,
         });
         inner.port = bound_port;
         inner.last_error = None;
         inner.lan_ip = lan_ip;
         inner.lan_check = lan_check;
-        let tailscale = probe_tailscale(self.runner.as_ref(), bound_port);
+        let tailscale = probe_tailscale(self.runner.as_ref(), bound_port).await;
         Ok(self.build_status_locked(&inner, tailscale))
     }
 
@@ -2516,14 +2555,14 @@ impl RemoteControl {
         }
         self.stop_running(&mut inner).await;
         let port = inner.port;
-        inner.lan_ip = detect_lan_ipv4().map(|ip| ip.to_string());
+        inner.lan_ip = detect_lan_ipv4().await.map(|ip| ip.to_string());
         inner.lan_check = RemoteLanStatus::unavailable();
-        let tailscale = probe_tailscale(self.runner.as_ref(), port);
+        let tailscale = probe_tailscale(self.runner.as_ref(), port).await;
         self.build_status_locked(&inner, tailscale)
     }
 
-    /// Shared revocation and teardown. App exit has no status pane, so
-    /// it must not start an extra Tailscale process to probe the result.
+    /// App exit only needs a final ownership check before removing a managed
+    /// route. Avoid ordinary version, connectivity and post-action probes.
     async fn stop_running(&self, inner: &mut RemoteInner) {
         let Some(mut running) = inner.running.take() else {
             return;
@@ -2536,13 +2575,19 @@ impl RemoteControl {
         // managed Serve cleanup can run while the HTTP tasks drain.
         let runner = self.runner.clone();
         let managed = running.tailscale_managed;
+        let port = running.port;
         let mut mdns = running.mdns;
-        let cleanup = tokio::task::spawn_blocking(move || {
-            mdns.shutdown();
-            if managed {
-                stop_serve(runner.as_ref())?;
-            }
-            Ok::<_, String>(())
+        let cleanup = tokio::spawn(async move {
+            let unregister = tokio::task::spawn_blocking(move || mdns.shutdown());
+            let serve = if let Some(owner) = managed {
+                stop_serve(runner.as_ref(), &owner, port).await
+            } else {
+                Ok(())
+            };
+            unregister
+                .await
+                .map_err(|_| "Remote control cleanup was interrupted.".to_owned())?;
+            serve
         });
         for mut task in running.tasks {
             if tokio::time::timeout(Duration::from_secs(2), &mut task)
@@ -2574,7 +2619,7 @@ impl RemoteControl {
             .ok_or_else(|| "Remote control is not running.".to_owned())?;
         running.auth.regenerate_pin();
         let port = running.port;
-        let tailscale = probe_tailscale(self.runner.as_ref(), port);
+        let tailscale = probe_tailscale(self.runner.as_ref(), port).await;
         Ok(self.build_status_locked(&inner, tailscale))
     }
 
@@ -2587,7 +2632,7 @@ impl RemoteControl {
             .as_ref()
             .map(|running| running.port)
             .ok_or_else(|| "Start remote control before enabling Tailscale HTTPS.".to_owned())?;
-        let status = match tailscale_enable(self.runner.as_ref(), port) {
+        let status = match tailscale_enable(self.runner.as_ref(), port).await {
             Ok(status) => status,
             Err(message) => {
                 inner.last_error = Some(message.clone());
@@ -2595,7 +2640,7 @@ impl RemoteControl {
             }
         };
         if let Some(running) = inner.running.as_mut() {
-            running.tailscale_managed = true;
+            running.tailscale_managed = status.tailnet_url.clone();
         }
         inner.last_error = None;
         Ok(self.build_status_locked(&inner, status))
@@ -2607,12 +2652,12 @@ impl RemoteControl {
         if inner.retired {
             return Err("Remote control is shutting down.".to_owned());
         }
-        let port = inner
-            .running
-            .as_ref()
-            .map(|running| running.port)
-            .unwrap_or(inner.port);
-        let status = match tailscale_disable(self.runner.as_ref(), port) {
+        let running = inner.running.as_ref().ok_or(serve::EXTERNAL)?;
+        let owner = running
+            .tailscale_managed
+            .as_deref()
+            .ok_or(serve::EXTERNAL)?;
+        let status = match tailscale_disable(self.runner.as_ref(), running.port, owner).await {
             Ok(status) => status,
             Err(message) => {
                 inner.last_error = Some(message.clone());
@@ -2620,7 +2665,7 @@ impl RemoteControl {
             }
         };
         if let Some(running) = inner.running.as_mut() {
-            running.tailscale_managed = false;
+            running.tailscale_managed = None;
         }
         inner.last_error = None;
         Ok(self.build_status_locked(&inner, status))
@@ -2629,12 +2674,15 @@ impl RemoteControl {
     /// Re-probe Tailscale status and return the refreshed status.
     pub async fn refresh_tailscale(&self) -> RemoteStatus {
         let inner = self.inner.lock().await;
+        if inner.retired {
+            return self.build_status_locked(&inner, RemoteTailscaleStatus::default());
+        }
         let port = inner
             .running
             .as_ref()
             .map(|running| running.port)
             .unwrap_or(inner.port);
-        let tailscale = probe_tailscale(self.runner.as_ref(), port);
+        let tailscale = probe_tailscale(self.runner.as_ref(), port).await;
         self.build_status_locked(&inner, tailscale)
     }
 

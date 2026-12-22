@@ -3852,6 +3852,7 @@ export interface RemoteTailscaleStatus {
   tailnetUrl: string | null;
   tailscaleIp: string | null;
   serveEnabled: boolean;
+  canChangeServe: boolean;
   error: string | null;
   guidance: string | null;
   checked: boolean;

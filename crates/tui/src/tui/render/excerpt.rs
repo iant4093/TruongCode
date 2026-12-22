@@ -61,6 +61,13 @@ fn layout(area: Rect, review: &Review) -> (Rect, Vec<Line<'static>>, usize) {
 }
 
 pub(super) fn prepare(area: Rect, review: &mut Review, unobscured: bool) {
+    if let Phase::Choosing(menu) = &review.phase {
+        let page = super::reference::page(area, menu);
+        review.visible = unobscured && page > 0;
+        review.armed = None;
+        review.page = page;
+        return;
+    }
     let (rect, _, page) = layout(area, review);
     review.visible = unobscured && page >= 3;
     review.armed = None;
@@ -75,6 +82,9 @@ pub(super) fn prepare(area: Rect, review: &mut Review, unobscured: bool) {
 }
 
 pub(super) fn draw(frame: &mut Frame, area: Rect, review: &Review, theme: &Theme) {
+    if let Phase::Choosing(menu) = &review.phase {
+        return super::reference::draw(frame, area, menu, theme);
+    }
     let (rect, path, page) = layout(area, review);
     let source = review.ticket.source;
     let title = match review.phase {
@@ -83,7 +93,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, review: &Review, theme: &Theme
         Phase::Confirm => "Read file lines?",
         Phase::Reading if review.ticket.named() => "Checking local reference",
         Phase::Reading if source.directory() => "Checking folder access",
-        Phase::Catalog(_) => "Named references",
+        Phase::Catalog(_) | Phase::Choosing(_) => "Named references",
         Phase::Reference(_) => "Preview reference",
         Phase::Reading => "Checking file access",
         Phase::Preview(_) if source.context() => "Preview local context",
@@ -110,6 +120,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, review: &Review, theme: &Theme
     let width = usize::from(inner.width);
     let normal = Style::new().fg(theme.text);
     match &review.phase {
+        Phase::Choosing(_) => return,
         Phase::Confirm if source.context() => {
             let message = confirmation(review);
             lines.extend(render_text_block(message, width, normal, &[]));
@@ -155,6 +166,8 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, review: &Review, theme: &Theme
                     start + 1,
                     start + page
                 )
+            } else if review.ticket.source.inline() {
+                "Ctrl+Y appends to your draft".to_owned()
             } else {
                 "Insert as editable prompt text".to_owned()
             };
