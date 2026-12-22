@@ -1336,7 +1336,7 @@ describe('BrowserPanel visibility and in-flight reconciliation', () => {
   });
 
   it('waits for both diagnostics streams after an error, rejects a stale page and retries once when visible', async () => {
-    await renderPanel();
+    await renderPanel({ ...STATE_ONE, sequence: 1, navigation: 1 });
     let release!: () => void;
     vi.mocked(readBrowserConsole).mockRejectedValueOnce(new Error('Old page error'));
     vi.mocked(readBrowserNetwork).mockImplementationOnce(() => new Promise((_, reject) => {
@@ -1348,8 +1348,8 @@ describe('BrowserPanel visibility and in-flight reconciliation', () => {
     expect(readBrowserConsole).toHaveBeenCalledTimes(1);
     await visibility(true);
     expect(vi.getTimerCount()).toBe(0);
-    const tab = stateFor(TAB_ONE, 'http://127.0.0.1:4188/second', 'Second');
-    act(() => lastStateHandler?.({ ...tab, loading: true }));
+    const tab = { ...stateFor(TAB_ONE, 'http://127.0.0.1:4188/second', 'Second'), sequence: 3, navigation: 2 };
+    act(() => lastStateHandler?.({ ...tab, sequence: 2, loading: true }));
     await visibility(false);
     await advance(4000);
     expect(readBrowserNetwork).toHaveBeenCalledTimes(1);
@@ -1383,13 +1383,14 @@ it('keeps the live browser owner if the startup snapshot completes after a tab e
   await renderPanel(STATE_ONE, {
     configure: () => vi.mocked(getBrowserState).mockReturnValueOnce(new Promise((resolve) => { release = resolve; })),
   });
-  const next = stateFor('tab_live', 'http://127.0.0.1:4188/live', 'Live page');
+  const next = { ...stateFor('tab_live', 'http://127.0.0.1:4188/live', 'Live page'), sequence: 4, navigation: 3 };
+  const owner = { tab_id: 'tab_live', sequence: 4, navigation: 3, url: next.url, loading: false, page_open: true };
   act(() => lastStateHandler?.(next));
   await act(async () => release(STATE_ONE));
   click(q('[data-browser-diagnostics-toggle]')!);
   await settle();
-  expect(readBrowserConsole).toHaveBeenCalledExactlyOnceWith({ tabId: 'tab_live', limit: 400 });
-  expect(readBrowserNetwork).toHaveBeenCalledExactlyOnceWith({ tabId: 'tab_live', limit: 250, includeBodies: true });
+  expect(readBrowserConsole).toHaveBeenCalledExactlyOnceWith({ owner, tabId: 'tab_live', limit: 400 });
+  expect(readBrowserNetwork).toHaveBeenCalledExactlyOnceWith({ owner, tabId: 'tab_live', limit: 250, includeBodies: true });
 });
 
 describe('open in system browser', () => {

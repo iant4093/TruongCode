@@ -10,6 +10,41 @@ afterEach(() => {
 });
 
 describe('copyToClipboard', () => {
+  it('retires a stale copy before a delayed clipboard rejection can start a fallback', async () => {
+    let active = false;
+    let reject!: (reason: Error) => void;
+    const writeText = vi.fn(() => new Promise<void>((_, fail) => { reject = fail; }));
+    const createElement = vi.fn();
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    vi.stubGlobal('document', { createElement });
+    await expect(copyToClipboard('stale', () => active)).resolves.toBe(false);
+    expect(writeText).not.toHaveBeenCalled();
+    active = true;
+    const copy = copyToClipboard('text', () => active);
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('text');
+    active = false;
+    reject(new Error('permission denied'));
+    await expect(copy).resolves.toBe(false);
+    expect(createElement).not.toHaveBeenCalled();
+  });
+
+  it('removes the hidden textarea when the page changes during selection or the fallback throws', async () => {
+    let active = true;
+    const execCommand = vi.fn(() => { throw new Error('denied'); });
+    const area = {
+      value: '', style: {}, setAttribute: vi.fn(), remove: vi.fn(),
+      select: vi.fn().mockImplementationOnce(() => { active = false; }),
+    };
+    vi.stubGlobal('navigator', {});
+    vi.stubGlobal('document', { createElement: () => area, body: { appendChild: vi.fn() }, execCommand });
+    await expect(copyToClipboard('text', () => active)).resolves.toBe(false);
+    expect(execCommand).not.toHaveBeenCalled();
+    expect(area.remove).toHaveBeenCalledTimes(1);
+    await expect(copyToClipboard('text')).resolves.toBe(false);
+    expect(execCommand).toHaveBeenCalledOnce();
+    expect(area.remove).toHaveBeenCalledTimes(2);
+  });
+
   it('uses the async Clipboard API when it is available', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal('navigator', { clipboard: { writeText } });

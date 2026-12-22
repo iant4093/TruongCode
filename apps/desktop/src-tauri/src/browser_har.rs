@@ -34,13 +34,13 @@
 //! supplies HAR JSON directly), so URLs/bodies are already sanitized and
 //! redacted; this module does not re-fetch or read any page data itself.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 use tauri::Url;
-use uuid::Uuid;
+use tempfile::NamedTempFile;
 
 use crate::browser_diag::{
     NetworkDiagnostics, NetworkEntry, MAX_NETWORK_ENTRIES, MAX_TIMESTAMP_MS,
@@ -351,6 +351,16 @@ pub fn resolve_har_export_path(raw: &str) -> Result<PathBuf, String> {
 /// file in the same directory, so readers never observe a partial HAR and an
 /// existing file survives a failed write untouched.
 pub fn write_har_file(raw_path: &str, json: &str) -> Result<PathBuf, String> {
+    write_har_file_guarded(raw_path, json, || Ok(()))
+}
+
+/// Stage privately without holding the browser lock. Check ownership
+/// after the potentially slow sync, retaining the guard through replacement.
+pub(crate) fn write_har_file_guarded<G>(
+    raw_path: &str,
+    json: &str,
+    acquire: impl FnOnce() -> Result<G, String>,
+) -> Result<PathBuf, String> {
     if json.trim().is_empty() {
         return Err("The HAR export is empty.".to_owned());
     }
@@ -381,37 +391,14 @@ pub fn write_har_file(raw_path: &str, json: &str) -> Result<PathBuf, String> {
     let parent = path
         .parent()
         .ok_or_else(|| "Choose a file inside an existing folder for the HAR export.".to_owned())?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| "Choose a file name for the HAR export.".to_owned())?;
-    let temp_path = parent.join(format!(
-        ".{}.{}.tmp",
-        file_name.to_string_lossy(),
-        Uuid::new_v4()
-    ));
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-        file.write_all(json.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!(
-            "Could not write the HAR export to {}: {error}",
-            parent.display()
-        ));
-    }
-    if let Err(error) = fs::rename(&temp_path, &path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!(
-            "Could not save the HAR export to {}: {error}",
-            path.display()
-        ));
-    }
+    let mut temp =
+        NamedTempFile::new_in(parent).map_err(|_| "Could not create the temporary HAR file.")?;
+    temp.write_all(json.as_bytes())
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|_| "Could not write the temporary HAR file.")?;
+    let _owner = acquire()?;
+    temp.persist(&path)
+        .map_err(|_| "Could not save the HAR export.")?;
     Ok(path)
 }
 
@@ -827,6 +814,38 @@ mod tests {
         let foreign = root.join("out.json");
         assert!(write_har_file(&foreign.to_string_lossy(), &har).is_err());
         assert!(!foreign.exists());
+    }
+
+    #[test]
+    fn page_replaced_during_staging_preserves_the_destination_and_removes_the_private_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("reviewed.har");
+        let json = har_json(&sample_diagnostics(true), "1.0.0").unwrap();
+        fs::write(&path, "old content").unwrap();
+        let error = write_har_file_guarded::<()>(&path.to_string_lossy(), &json, || {
+            let staged = fs::read_dir(temp.path())
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .find(|file| file != &path)
+                .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&staged).unwrap().permissions().mode() & 0o077,
+                    0
+                );
+            }
+            assert_eq!(fs::read_to_string(&staged).unwrap(), json);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "old content");
+            Err("Page changed.".into())
+        })
+        .unwrap_err();
+        assert_eq!(error, "Page changed.");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old content");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        write_har_file_guarded(&path.to_string_lossy(), &json, || Ok(())).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), json);
     }
 
     #[test]

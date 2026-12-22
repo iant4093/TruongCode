@@ -4738,6 +4738,16 @@ async fn browser_diagnostics_ipc_validates_inputs_and_fails_cleanly_without_a_pa
             json!("No page is loaded. Open a page in the Browser tab first.")
         );
     }
+    for command in [
+        "browser_console",
+        "browser_network",
+        "browser_har",
+        "export_browser_har",
+    ] {
+        let invalid = json!({"owner": {"tab_id": tab, "url": "https://example.invalid/"},
+            "tabId": tab, "path": "not-a-real-file", "clear": true});
+        assert!(invoke_ipc(&webview, command, invalid).is_err());
+    }
     // T88: HAR commands follow the same clean blank-tab/no-page errors and
     // never create the target file when there is nothing to export.
     let never = std::env::temp_dir().join(format!("t88-ipc-never-{}.har", std::process::id()));

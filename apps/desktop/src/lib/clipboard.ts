@@ -10,7 +10,8 @@ import { isTauri } from './tauri';
  * API is unavailable or rejected (for example a restricted WebView or a
  * non-secure preview context). Resolves `true` when the text was copied.
  */
-export async function copyToClipboard(value: string): Promise<boolean> {
+export async function copyToClipboard(value: string, stillCurrent?: () => boolean): Promise<boolean> {
+  if (stillCurrent && !stillCurrent()) return false;
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(value);
@@ -19,9 +20,11 @@ export async function copyToClipboard(value: string): Promise<boolean> {
   } catch {
     // Clipboard permission denied — fall through to the selection fallback.
   }
-  if (typeof document === 'undefined') return false;
+  // A rejected async write may outlive the document that requested it.
+  if (typeof document === 'undefined' || (stillCurrent && !stillCurrent())) return false;
+  let area: HTMLTextAreaElement | undefined;
   try {
-    const area = document.createElement('textarea');
+    area = document.createElement('textarea');
     area.value = value;
     area.setAttribute('readonly', '');
     area.style.position = 'fixed';
@@ -29,11 +32,11 @@ export async function copyToClipboard(value: string): Promise<boolean> {
     area.style.opacity = '0';
     document.body.appendChild(area);
     area.select();
-    const ok = document.execCommand('copy');
-    area.remove();
-    return ok;
+    return (!stillCurrent || stillCurrent()) && document.execCommand('copy');
   } catch {
     return false;
+  } finally {
+    area?.remove();
   }
 }
 

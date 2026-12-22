@@ -301,6 +301,23 @@ afterEach(() => {
 });
 
 describe('BrowserDiagnostics — console & network sheet', () => {
+  it('preserves keyboard focus on Clear during a poll without dispatching stale actions', () => {
+    renderSheet();
+    const clear = diag('[data-browser-diag-clear]') as HTMLButtonElement;
+    act(() => clear.focus());
+    const busy = renderSheet({ loading: true });
+    expect(document.activeElement).toBe(clear);
+    expect(clear.disabled).toBe(false);
+    expect(clear.getAttribute('aria-disabled')).toBe('true');
+    click(clear);
+    expect(busy.onClear).not.toHaveBeenCalled();
+    const ready = renderSheet();
+    expect(document.activeElement).toBe(clear);
+    expect(clear.getAttribute('aria-disabled')).toBeNull();
+    click(clear);
+    expect(ready.onClear).toHaveBeenCalledExactlyOnceWith('console');
+  });
+
   it('shows counts, error badges, newest-first rows, level tags, source/time and stack', () => {
     renderSheet();
     // Tabs + badges: total and error counts for both streams.
@@ -825,6 +842,8 @@ const TAB_TWO = 'tab_two';
 
 function stateFor(tabId: string, url: string, title: string): BrowserState {
   return {
+    sequence: tabId === TAB_ONE ? 1 : 2,
+    navigation: 1,
     page_open: true,
     url,
     title,
@@ -849,6 +868,8 @@ function stateFor(tabId: string, url: string, title: string): BrowserState {
 }
 
 const STATE_ONE = stateFor(TAB_ONE, 'http://127.0.0.1:3000/fixture', 'Fixture');
+const OWNER_ONE = { tab_id: TAB_ONE, sequence: 1, navigation: 1, page_open: true, loading: false, url: STATE_ONE.url };
+const OWNER_TWO = { ...OWNER_ONE, tab_id: TAB_TWO, sequence: 2, url: 'http://127.0.0.1:3000/second' };
 
 let lastStateHandler: ((state: BrowserState) => void) | null = null;
 
@@ -902,8 +923,8 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     expect(toggle().getAttribute('aria-expanded')).toBe('true');
     expect(toggle().getAttribute('aria-pressed')).toBe('true');
     expect(toggle().classList.contains('is-active')).toBe(true);
-    expect(readBrowserConsole).toHaveBeenCalledWith({ tabId: TAB_ONE, limit: 400 });
-    expect(readBrowserNetwork).toHaveBeenCalledWith({ tabId: TAB_ONE, limit: 250, includeBodies: true });
+    expect(readBrowserConsole).toHaveBeenCalledWith({ owner: OWNER_ONE, tabId: TAB_ONE, limit: 400 });
+    expect(readBrowserNetwork).toHaveBeenCalledWith({ owner: OWNER_ONE, tabId: TAB_ONE, limit: 250, includeBodies: true });
 
     const sheet = diag('[data-browser-diagnostics]');
     const content = container.querySelector<HTMLElement>('[data-browser-content]');
@@ -956,7 +977,7 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     });
     click(diag('[data-browser-diag-clear]') as HTMLElement);
     await settle(10);
-    expect(readBrowserConsole).toHaveBeenCalledWith({ tabId: TAB_ONE, clear: true, limit: 400 });
+    expect(readBrowserConsole).toHaveBeenCalledWith({ owner: OWNER_ONE, tabId: TAB_ONE, clear: true, limit: 400 });
     expect(readBrowserNetwork).not.toHaveBeenCalledWith(
       expect.objectContaining({ clear: true }),
     );
@@ -987,7 +1008,7 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     });
     click(diag('[data-browser-diag-clear]') as HTMLElement);
     await settle(10);
-    expect(readBrowserNetwork).toHaveBeenCalledWith({ tabId: TAB_ONE, clear: true, limit: 250 });
+    expect(readBrowserNetwork).toHaveBeenCalledWith({ owner: OWNER_ONE, tabId: TAB_ONE, clear: true, limit: 250 });
     expect(diag('[data-browser-diag-empty="network"]')?.textContent).toContain(
       'No network activity yet.',
     );
@@ -1004,8 +1025,8 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     vi.mocked(readBrowserNetwork).mockClear();
     click(diag('[data-browser-diag-refresh]') as HTMLElement);
     await settle(10);
-    expect(readBrowserConsole).toHaveBeenCalledWith({ tabId: TAB_ONE, limit: 400 });
-    expect(readBrowserNetwork).toHaveBeenCalledWith({ tabId: TAB_ONE, limit: 250, includeBodies: true });
+    expect(readBrowserConsole).toHaveBeenCalledWith({ owner: OWNER_ONE, tabId: TAB_ONE, limit: 400 });
+    expect(readBrowserNetwork).toHaveBeenCalledWith({ owner: OWNER_ONE, tabId: TAB_ONE, limit: 250, includeBodies: true });
 
     vi.mocked(readBrowserConsole).mockRejectedValueOnce(new Error('script timed out'));
     vi.mocked(readBrowserNetwork).mockRejectedValueOnce(new Error('script timed out'));
@@ -1085,8 +1106,8 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
       lastStateHandler?.(stateFor(TAB_TWO, 'http://127.0.0.1:3000/second', 'Second'));
     });
     await settle(12);
-    expect(readBrowserConsole).toHaveBeenCalledWith({ tabId: TAB_TWO, limit: 400 });
-    expect(readBrowserNetwork).toHaveBeenCalledWith({ tabId: TAB_TWO, limit: 250, includeBodies: true });
+    expect(readBrowserConsole).toHaveBeenCalledWith({ owner: OWNER_TWO, tabId: TAB_TWO, limit: 400 });
+    expect(readBrowserNetwork).toHaveBeenCalledWith({ owner: OWNER_TWO, tabId: TAB_TWO, limit: 250, includeBodies: true });
     const rows = diagAll('[data-browser-diag-row="console"]');
     expect(rows).toHaveLength(1);
     expect(rows[0].textContent).toContain('second tab error');
@@ -1196,7 +1217,7 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     );
     click(diag('[data-browser-har-export]') as HTMLElement);
     await settle(4);
-    expect(pickBrowserHarPath).toHaveBeenCalledWith('Fixture.har');
+    expect(pickBrowserHarPath).toHaveBeenCalledWith('browser-network.har');
     // While the dialog/host write is pending both actions are disabled/busy.
     expect((diag('[data-browser-har-export]') as HTMLButtonElement).disabled).toBe(true);
     expect((diag('[data-browser-har-copy]') as HTMLButtonElement).disabled).toBe(true);
@@ -1207,7 +1228,7 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
       await Promise.resolve();
     });
     await settle(10);
-    expect(exportBrowserHar).toHaveBeenCalledWith('/tmp/picked', TAB_ONE);
+    expect(exportBrowserHar).toHaveBeenCalledWith('/tmp/picked', OWNER_ONE);
     expect(diag('[data-browser-notice]')?.textContent).toContain('HAR exported: fixture.har');
     expect((diag('[data-browser-har-export]') as HTMLButtonElement).disabled).toBe(false);
 
@@ -1229,8 +1250,8 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     vi.mocked(buildBrowserHar).mockResolvedValueOnce(har);
     click(diag('[data-browser-har-copy]') as HTMLElement);
     await settle(10);
-    expect(buildBrowserHar).toHaveBeenCalledWith(TAB_ONE);
-    expect(copyToClipboard).toHaveBeenCalledWith(har);
+    expect(buildBrowserHar).toHaveBeenCalledWith(OWNER_ONE);
+    expect(copyToClipboard).toHaveBeenCalledWith(har, expect.any(Function));
     expect(diag('[data-browser-notice]')?.textContent).toContain('HAR copied to clipboard.');
     expect(diag('[data-browser-diag-har]')?.getAttribute('aria-busy')).toBe('false');
 
@@ -1269,6 +1290,97 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     expect(diag('[data-browser-notice]')?.textContent).toContain(
       'Could not export HAR: dialog unavailable',
     );
+  });
+
+  it('drops rows synchronously and rejects delayed results for a same-address reload', async () => {
+    await renderPanel();
+    click(toggle());
+    await settle();
+    expect(diagAll('[data-browser-diag-row="console"]')).toHaveLength(5);
+    let finish!: (value: typeof CONSOLE_DIAG) => void;
+    vi.mocked(readBrowserConsole).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    click(diag('[data-browser-diag-refresh]')!);
+    const reloaded = { ...STATE_ONE, sequence: 2, navigation: 2 };
+    vi.mocked(readBrowserConsole).mockResolvedValueOnce({
+      ...CONSOLE_DIAG, entries: [], errors: 0, returned: 0, total: 0, matched: 0,
+    });
+    act(() => lastStateHandler?.(reloaded));
+    expect(diagAll('[data-browser-diag-row="console"]')).toHaveLength(0);
+    expect(diag('[data-browser-diagnostics-badge]')).toBeNull();
+    await act(async () => finish(CONSOLE_DIAG));
+    await settle();
+    expect(readBrowserConsole).toHaveBeenLastCalledWith({
+      tabId: TAB_ONE, owner: { ...OWNER_ONE, sequence: 2, navigation: 2 }, limit: 400,
+    });
+    expect(diagAll('[data-browser-diag-row="console"]')).toHaveLength(0);
+  });
+
+  it('retires the HAR picker on a tab round trip even when React batches both changes', async () => {
+    const state = { ...STATE_ONE, title: 'Account DEMO', url: 'https://private.test/?query=DEMO' };
+    await renderPanel(state);
+    click(toggle());
+    await settle();
+    click(diag('[data-browser-diag-tab="network"]')!);
+    let select!: (value: string) => void;
+    vi.mocked(pickBrowserHarPath).mockReturnValueOnce(new Promise((resolve) => { select = resolve; }));
+    click(diag('[data-browser-har-export]')!);
+    expect(pickBrowserHarPath).toHaveBeenCalledExactlyOnceWith('browser-network.har');
+    expect((diag('[data-browser-diag-clear]') as HTMLButtonElement).disabled).toBe(true);
+    act(() => {
+      lastStateHandler?.(stateFor(TAB_TWO, state.url, 'Other'));
+      lastStateHandler?.({ ...state, sequence: 3 });
+    });
+    await act(async () => select('/tmp/synthetic.har'));
+    await settle();
+    expect(exportBrowserHar).not.toHaveBeenCalled();
+    expect(diag('[data-browser-notice]')).toBeNull();
+    expect((diag('[data-browser-har-export]') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('never copies an obsolete HAR or lets it retire a newer action', async () => {
+    await renderPanel();
+    click(toggle());
+    await settle();
+    click(diag('[data-browser-diag-tab="network"]')!);
+    let stale!: (value: string) => void;
+    let current!: (value: string) => void;
+    vi.mocked(buildBrowserHar)
+      .mockReturnValueOnce(new Promise((resolve) => { stale = resolve; }))
+      .mockReturnValueOnce(new Promise((resolve) => { current = resolve; }));
+    click(diag('[data-browser-har-copy]')!);
+    act(() => lastStateHandler?.({ ...STATE_ONE, sequence: 2, navigation: 2 }));
+    await settle();
+    click(diag('[data-browser-har-copy]')!);
+    expect(buildBrowserHar).toHaveBeenCalledTimes(2);
+    await act(async () => stale('old HAR'));
+    expect(copyToClipboard).not.toHaveBeenCalled();
+    expect(diag('[data-browser-diag-har]')?.getAttribute('aria-busy')).toBe('true');
+    await act(async () => current('new HAR'));
+    expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith('new HAR', expect.any(Function));
+    expect(diag('[data-browser-notice]')?.textContent).toBe('HAR copied to clipboard.');
+    act(() => lastStateHandler?.({ ...STATE_ONE, sequence: 3, navigation: 3 }));
+    await settle();
+    expect(diag('[data-browser-notice]')).toBeNull();
+  });
+
+  it('abandons a pending copy after sheet closure and hides paths in errors', async () => {
+    await renderPanel();
+    click(toggle());
+    await settle();
+    click(diag('[data-browser-diag-tab="network"]')!);
+    vi.mocked(buildBrowserHar).mockRejectedValueOnce(new Error('https://private.test/?secret=DEMO'));
+    click(diag('[data-browser-har-copy]')!);
+    await settle();
+    expect(diag('[data-browser-notice]')?.textContent).toBe('Could not copy HAR.');
+    let resolve!: (value: string) => void;
+    vi.mocked(buildBrowserHar).mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    click(diag('[data-browser-har-copy]')!);
+    click(diag('[data-browser-diag-close]')!);
+    click(toggle());
+    await settle();
+    await act(async () => resolve('old HAR'));
+    expect(copyToClipboard).not.toHaveBeenCalled();
+    expect(diag('[data-browser-notice]')).toBeNull();
   });
 
   it('disables HAR actions for an empty network ring and never calls HAR commands', async () => {

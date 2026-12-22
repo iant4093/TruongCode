@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use opencode_core::snapshot::{SnapshotError, SnapshotManager};
 use opencode_storage::snapshots::GitSnapshotManager;
@@ -323,6 +323,24 @@ async fn multi_path_patch_snapshot_stages_modified_created_and_deleted_paths() {
 
 #[tokio::test]
 async fn incremental_snapshot_avoids_rescanning_the_workspace() {
+    // A scheduler preemption during one Git child process can exceed the
+    // cost of seeding all 1,000 tiny, identical files. Compare the same
+    // strict direction over three independent cold/warm pairs. Verify each
+    // pair separately, including changes outside the snapshot scope, so
+    // even a single accidental full restage fails deterministically.
+    let (mut cold, mut warm) = (Duration::ZERO, Duration::ZERO);
+    for _ in 0..3 {
+        let (seed, incremental) = measure_incremental_snapshot().await;
+        cold += seed;
+        warm += incremental;
+    }
+    assert!(
+        warm < cold,
+        "incremental snapshots ({warm:?}) should be cheaper than seeding ({cold:?})"
+    );
+}
+
+async fn measure_incremental_snapshot() -> (Duration, Duration) {
     let fixture = fixture().await;
     let mut target: Option<PathBuf> = None;
     for dir in 0..20 {
@@ -348,6 +366,8 @@ async fn incremental_snapshot_avoids_rescanning_the_workspace() {
     let cold = started.elapsed();
 
     fixture.write("src/dir_00/file_00.rs", "y\n");
+    fixture.write("src/dir_19/file_49.rs", "unrelated working edit\n");
+    fixture.write("src/untracked.rs", "must stay out\n");
     let started = Instant::now();
     let incremental = fixture
         .manager
@@ -360,15 +380,6 @@ async fn incremental_snapshot_avoids_rescanning_the_workspace() {
         .expect("incremental snapshot");
     let warm = started.elapsed();
 
-    // Path-scoped staging must not re-scan the 1,000-file workspace: the old
-    // full `git add -A` took roughly as long as the initial seed. Timing
-    // assertions are noisy on shared CI machines, so only assert the robust
-    // direction (a single-file incremental snapshot is cheaper than seeding
-    // 1,000 files); the probe under `perf/` measures the real ratio.
-    assert!(
-        warm < cold,
-        "incremental snapshot ({warm:?}) should be cheaper than the initial seed ({cold:?})"
-    );
     let names = fixture.tree_names(&incremental.git_tree_oid);
     assert_eq!(
         names.len(),
@@ -379,7 +390,21 @@ async fn incremental_snapshot_avoids_rescanning_the_workspace() {
         fixture.tree_file(&incremental.git_tree_oid, "src/dir_00/file_00.rs"),
         "y\n"
     );
-    let _ = seed;
+    assert_ne!(seed.git_tree_oid, incremental.git_tree_oid);
+    assert_eq!(
+        fixture.tree_file(&seed.git_tree_oid, "src/dir_00/file_00.rs"),
+        "x\n"
+    );
+    assert_eq!(
+        fixture.tree_file(&incremental.git_tree_oid, "src/dir_19/file_49.rs"),
+        "x\n"
+    );
+    assert!(!names.iter().any(|name| name == "src/untracked.rs"));
+    assert_eq!(
+        fixture.read("src/dir_19/file_49.rs"),
+        "unrelated working edit\n"
+    );
+    (cold, warm)
 }
 
 #[tokio::test]

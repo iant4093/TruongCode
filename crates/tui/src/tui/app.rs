@@ -1233,6 +1233,12 @@ impl Host {
                         menu.invalidate_files();
                         return false;
                     }
+                    if wheel && menu.chat.enabled && menu.page == 0 {
+                        return false;
+                    }
+                    if menu.chat_pointer(mouse) {
+                        return true;
+                    }
                     if !wheel {
                         return menu.file_pointer(mouse);
                     }

@@ -1921,6 +1921,72 @@ fn wrapped_review_reaches_the_tail_after_resizing_in_mini_and_full_screen() {
 }
 
 #[test]
+fn review_chat_shows_recent_messages_only_in_the_private_diff_and_restores_on_resize() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--no-replay"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        let project = review_repository(root.path());
+        let file = project.join("SIDE_DIFF.rs");
+        let content = "CHANGED_LINE\n";
+        fs::write(&file, content).unwrap();
+        term.send(b"/diff worktree\r");
+        term.wait("Git worktree changes");
+        term.wait("CHANGED_LINE");
+        term.wait("f Chat");
+        term.send(b"f");
+        term.wait("Recent chat");
+        term.wait(if mini {
+            "No recent prompts"
+        } else {
+            "private_question"
+        });
+        term.wait("f Full");
+        term.resize(15, 76);
+        term.wait("Git worktree changes");
+        term.wait("CHANGED_LINE");
+        term.resize(30, 120);
+        term.wait("Recent chat");
+        term.wait(if mini {
+            "No recent prompts or replies"
+        } else {
+            "private_question"
+        });
+        term.wait("CHANGED_LINE");
+        term.send(b"f");
+        term.wait("f Chat");
+        term.send(b"q");
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "Git worktree changes",
+            "CHANGED_LINE",
+            "Recent chat",
+            "SIDE_DIFF",
+            "RECENT_REPLY",
+            "private_question",
+        ] {
+            assert!(!public.contains(private), "{private}");
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), content);
+    }
+}
+
+#[test]
 fn mini_pty_diff_file_navigation_keeps_clicks_and_filter_results_private() {
     let root = tempfile::tempdir().unwrap();
     let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);

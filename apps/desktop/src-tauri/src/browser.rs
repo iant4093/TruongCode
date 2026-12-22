@@ -83,7 +83,7 @@ use crate::browser_diag::{
 use crate::browser_downloads::{
     BrowserDownload, BrowserDownloads, DownloadStore, BROWSER_DOWNLOAD_EVENT,
 };
-use crate::browser_har::{har_json, write_har_file};
+use crate::browser_har::{har_json, write_har_file_guarded};
 
 mod capture;
 mod find;
@@ -2252,12 +2252,26 @@ pub async fn browser_console(
     clear: Option<bool>,
     limit: Option<i64>,
     level: Option<String>,
+    owner: Option<BrowserControl>,
 ) -> Result<ConsoleDiagnostics, String> {
     let query = ConsoleQuery::new(clear, limit, level.as_deref())?;
+    let target = manager.diagnostics_target(tab_id.as_deref(), owner)?;
     manager
-        .console_diagnostics_in(tab_id.as_deref(), &query)
+        .console_diagnostics_reviewed(&target, &query)
         .await
         .map_err(diagnostics_command_error)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NetworkRead {
+    owner: Option<BrowserControl>,
+    tab_id: Option<String>,
+    clear: Option<bool>,
+    limit: Option<i64>,
+    failed_only: Option<bool>,
+    include_bodies: Option<bool>,
+    max_body_chars: Option<i64>,
 }
 
 /// T76/T88: read (or clear) the active tab's bounded network diagnostics for
@@ -2270,16 +2284,24 @@ pub async fn browser_console(
 #[tauri::command]
 pub async fn browser_network(
     manager: State<'_, Arc<BrowserManager>>,
-    tab_id: Option<String>,
-    clear: Option<bool>,
-    limit: Option<i64>,
-    failed_only: Option<bool>,
-    include_bodies: Option<bool>,
-    max_body_chars: Option<i64>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<NetworkDiagnostics, String> {
-    let query = NetworkQuery::new(clear, limit, failed_only, include_bodies, max_body_chars)?;
+    const INVALID: &str =
+        "Network diagnostics options contain an invalid type or unsupported field.";
+    let tauri::ipc::InvokeBody::Json(fields) = request.body() else {
+        return Err(INVALID.into());
+    };
+    let input = NetworkRead::deserialize(fields).map_err(|_| INVALID)?;
+    let query = NetworkQuery::new(
+        input.clear,
+        input.limit,
+        input.failed_only,
+        input.include_bodies,
+        input.max_body_chars,
+    )?;
+    let target = manager.diagnostics_target(input.tab_id.as_deref(), input.owner)?;
     manager
-        .network_diagnostics_in(tab_id.as_deref(), &query)
+        .network_diagnostics_reviewed(&target, &query)
         .await
         .map_err(diagnostics_command_error)
 }
@@ -2307,13 +2329,28 @@ fn har_network_query() -> Result<NetworkQuery, String> {
 pub async fn browser_har(
     manager: State<'_, Arc<BrowserManager>>,
     tab_id: Option<String>,
+    owner: Option<BrowserControl>,
 ) -> Result<String, String> {
-    let query = har_network_query()?;
+    let target = manager.diagnostics_target(tab_id.as_deref(), owner)?;
+    build_reviewed_har(&manager, &target).await
+}
+
+async fn build_reviewed_har(
+    manager: &BrowserManager,
+    target: &BrowserTarget,
+) -> Result<String, String> {
     let diag = manager
-        .network_diagnostics_in(tab_id.as_deref(), &query)
+        .network_diagnostics_reviewed(target, &har_network_query()?)
         .await
         .map_err(diagnostics_command_error)?;
-    har_json(&diag, env!("CARGO_PKG_VERSION"))
+    if diag.entries.is_empty() {
+        return Err("No network activity to export yet.".to_owned());
+    }
+    let json = har_json(&diag, env!("CARGO_PKG_VERSION"))?;
+    manager
+        .confirm_document(target)
+        .map_err(diagnostics_command_error)?;
+    Ok(json)
 }
 
 /// T88: build the current tab's HAR 1.2 document and atomically write it to
@@ -2327,14 +2364,15 @@ pub async fn export_browser_har(
     manager: State<'_, Arc<BrowserManager>>,
     path: String,
     tab_id: Option<String>,
+    owner: Option<BrowserControl>,
 ) -> Result<String, String> {
-    let query = har_network_query()?;
-    let diag = manager
-        .network_diagnostics_in(tab_id.as_deref(), &query)
-        .await
-        .map_err(diagnostics_command_error)?;
-    let json = har_json(&diag, env!("CARGO_PKG_VERSION"))?;
-    let saved = write_har_file(&path, &json)?;
+    let target = manager.diagnostics_target(tab_id.as_deref(), owner)?;
+    let json = build_reviewed_har(&manager, &target).await?;
+    let saved = write_har_file_guarded(&path, &json, || {
+        let inner = lock_inner(&manager.inner);
+        target.verify(&inner, true)?;
+        Ok(inner)
+    })?;
     Ok(saved.to_string_lossy().into_owned())
 }
 
@@ -2482,17 +2520,34 @@ impl BrowserManager {
         }?;
         let (sender, receiver) = tokio::sync::oneshot::channel::<String>();
         let sender = std::sync::Mutex::new(Some(sender));
-        webview
-            .eval_with_callback(script.to_owned(), move |raw| {
-                if let Ok(mut guard) = sender.lock() {
-                    if let Some(sender) = guard.take() {
-                        let _ = sender.send(raw);
+        let toolbar = expected.and_then(|target| target.toolbar.clone());
+        let on_main = toolbar.is_some();
+        let shared = Arc::clone(&self.inner);
+        let script = script.to_owned();
+        let dispatch = move || {
+            if let Some(owner) = toolbar {
+                // Resolve the actual native URL before locking. A clear must
+                // not be dispatched to a new page while the UI thread is busy.
+                let actual = webview
+                    .url()
+                    .map_err(|_| "Could not check the current page.")?;
+                owner.verify_diagnostics(&lock_inner(&shared), Some(&actual))?;
+            }
+            webview
+                .eval_with_callback(script, move |raw| {
+                    if let Ok(mut guard) = sender.lock() {
+                        if let Some(sender) = guard.take() {
+                            let _ = sender.send(raw);
+                        }
                     }
-                }
-            })
-            .map_err(|_| {
-                BrowserToolError::Unavailable("Could not run the page script.".to_owned())
-            })?;
+                })
+                .map_err(|_| "Could not run the page script.".to_owned())
+        };
+        match &self.app {
+            Some(app) if on_main => frame::on_main(app, dispatch).await,
+            _ => dispatch(),
+        }
+        .map_err(BrowserToolError::Unavailable)?;
         match tokio::time::timeout(BROWSER_EVAL_TIMEOUT, receiver).await {
             Ok(Ok(raw)) => parse_eval_value(&raw).ok_or_else(|| {
                 BrowserToolError::Unavailable(

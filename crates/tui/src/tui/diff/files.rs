@@ -95,6 +95,7 @@ impl Menu {
     pub(in crate::tui) fn invalidate_files(&mut self) {
         self.painted = Painted::default();
         self.visible_choice = None;
+        self.chat.invalidate();
         self.page = 0;
         self.confirm = None;
     }

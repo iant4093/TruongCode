@@ -13,6 +13,8 @@ use uuid::Uuid;
 
 #[path = "diff/bases.rs"]
 pub(in crate::tui) mod bases;
+#[path = "diff/chat.rs"]
+pub(in crate::tui) mod chat;
 #[path = "diff/files.rs"]
 pub(in crate::tui) mod files;
 #[path = "diff/parse.rs"]
@@ -110,6 +112,7 @@ pub struct Menu {
     pub(in crate::tui) offset: usize,
     pub(in crate::tui) layout: DiffLayout,
     pub(in crate::tui) tree: bool,
+    pub(in crate::tui) chat: chat::Pane,
     pub(in crate::tui) continuous: bool,
     pub(in crate::tui) wrap: bool,
     pub(in crate::tui) flow: wrap::Flow,
@@ -312,6 +315,8 @@ impl Menu {
                 Char('d' | 'u') => self.scroll(key.code == Char('d'), (page / 2).max(1)),
                 _ => {}
             }
+        } else if alt && matches!(key.code, PageUp | PageDown) {
+            self.chat.page(key.code == PageDown);
         } else if alt && matches!(key.code, Up | Down) {
             self.file(key.code == Down);
         } else if letter && key.code == Char('G') {
@@ -328,6 +333,10 @@ impl Menu {
                 Char('n' | 'p') => self.file(key.code == Char('n')),
                 Char('[' | ']') => self.hunk(key.code == Char(']')),
                 Char('w') if press => self.toggle_wrap(),
+                Char('f') if press && self.chat.area.is_some() => {
+                    self.chat.enabled = !self.chat.enabled;
+                    self.invalidate_files();
+                }
                 Left if !self.wrap => {
                     self.anchor = 0;
                     self.offset = self.offset.saturating_sub(8);
@@ -466,6 +475,7 @@ impl AppState {
             offset: 0,
             layout: self.view.diff_layout,
             tree: self.view.diff_tree,
+            chat: Default::default(),
             continuous: self.view.diff_continuous,
             wrap: self.view.review_wrap,
             flow: Default::default(),
@@ -529,6 +539,7 @@ impl AppState {
             return Vec::new();
         };
         let view = (menu.layout, menu.tree, menu.continuous, menu.wrap);
+        let chat = menu.chat;
         if !self.tab_idle() || !self.native_diff("/diff") {
             return Vec::new();
         }
@@ -536,6 +547,8 @@ impl AppState {
         let effects = self.request_diff_source(false, source);
         if let Overlay::Diff(menu) = &mut self.overlay {
             (menu.layout, menu.tree, menu.continuous, menu.wrap) = view;
+            menu.chat = chat;
+            menu.chat.invalidate();
             menu.base = base;
         }
         effects

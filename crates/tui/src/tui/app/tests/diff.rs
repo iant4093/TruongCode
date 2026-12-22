@@ -1117,3 +1117,252 @@ async fn review_wrap_setting_is_searchable_and_independent_of_inline_diff_prefer
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn review_chat_is_explicit_transient_and_preserves_review_focus_through_resizes() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    host.state.transcript.push(TranscriptEntry::User {
+        text: "request 質問".into(),
+    });
+    host.state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text: "**shown** reply".into(),
+    });
+    change(&mut host, "apply_patch", PATCH);
+    submit_draft(&mut host, "/diff").await;
+    host.state.composer.set_text("unsent draft");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    let before = host.state.view;
+    assert!(!screen_at(&mut host, 119, 24).contains("f Chat"));
+    key(&mut host, 'f').await;
+    let standalone = screen(&mut host);
+    assert!(standalone.contains("f Chat") && !standalone.contains("request 質問"));
+    key(&mut host, ']').await;
+    key(&mut host, 'm').await;
+    key(&mut host, 'w').await;
+    key(&mut host, 'v').await;
+    assert!(screen(&mut host).contains("Split · before / after"));
+    key(&mut host, 'f').await;
+    key(&mut host, 'm').await;
+    let combined = screen(&mut host);
+    for label in [
+        "Recent chat",
+        "request 質問",
+        "shown reply",
+        "Live file changes",
+        "f Full",
+        "Unified · narrow",
+    ] {
+        assert!(combined.contains(label), "{label} missing from {combined}");
+    }
+    for hidden in [
+        "unsent draft",
+        "private arguments",
+        "private result",
+        "**shown**",
+    ] {
+        assert!(!combined.contains(hidden), "{hidden} in {combined}");
+    }
+    let mut repeated = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
+    repeated.kind = crossterm::event::KeyEventKind::Repeat;
+    host.handle_terminal_event(Event::Key(repeated)).await;
+    for (w, h, chat, split) in [
+        (180, 26, true, true),
+        (119, 22, false, true),
+        (122, 10, false, true),
+        (120, 24, true, false),
+        (174, 22, true, true),
+    ] {
+        host.handle_terminal_event(Event::Resize(w, h)).await;
+        let page = screen_at(&mut host, w, h);
+        assert_eq!(page.contains("Recent chat"), chat, "{page}");
+        assert_eq!(page.contains("request 質問"), chat, "{page}");
+        let menu = panel(&host);
+        assert!(menu.chat.enabled && menu.files[0].reviewed && menu.wrap);
+        assert_eq!(menu.side_by_side, split);
+        assert_eq!(menu.cursor, 5);
+    }
+    key(&mut host, '?').await;
+    assert!(screen(&mut host).contains("Chat beside diff"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    screen(&mut host);
+    key(&mut host, 'f').await;
+    assert!(!screen(&mut host).contains("Recent chat"));
+    key(&mut host, 'f').await;
+    assert!(screen(&mut host).contains("Recent chat"));
+    key(&mut host, 'q').await;
+    assert_eq!(host.state.view, before);
+    assert_eq!(host.state.composer.text(), "unsent draft");
+    assert_eq!(host.state.composer.cursor(), cursor);
+    host.state.composer.clear();
+    submit_draft(&mut host, "/diff").await;
+    assert!(!screen(&mut host).contains("Recent chat"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn review_chat_scrolls_independently_and_only_painted_file_targets_can_change_review() {
+    use crossterm::event::{
+        MouseButton,
+        MouseEventKind::{Down, ScrollDown, ScrollUp},
+    };
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let text = (0..72)
+        .map(|i| format!("response{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    host.state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text,
+    });
+    change(&mut host, "apply_patch", PATCH);
+    submit_draft(&mut host, "/diff").await;
+    let scroll = host.state.scroll_back;
+    let separate = screen(&mut host);
+    let old = text_location(&separate, "[ ] removed.txt");
+    key(&mut host, 'f').await;
+    let right = Down(MouseButton::Right);
+    assert!(!file_pointer(&mut host, right, old).await);
+    let chat = screen(&mut host);
+    assert!(chat.contains("response71") && chat.contains("Alt+PgUp/PgDn"));
+    let visible = text_location(&chat, "[ ] removed.txt");
+    assert_eq!(visible.0, old.0 + 40);
+    assert!(file_pointer(&mut host, right, old).await);
+    assert_eq!(panel(&host).selected, 0);
+    assert!(panel(&host).confirm.is_none());
+    assert!(file_pointer(&mut host, ScrollUp, (1, 5)).await);
+    assert_eq!(panel(&host).chat.back, 3);
+    let above = screen(&mut host);
+    assert!(above.contains("response68") && !above.contains("response69"));
+    host_key(&mut host, KeyCode::PageUp, KeyModifiers::ALT).await;
+    assert!(screen(&mut host).contains("response47"));
+    assert_eq!(panel(&host).chat.back, 24);
+    assert_eq!(panel(&host).cursor, 0);
+    host_key(&mut host, KeyCode::PageDown, KeyModifiers::ALT).await;
+    screen(&mut host);
+    assert!(file_pointer(&mut host, ScrollDown, (14, 11)).await);
+    assert_eq!(panel(&host).chat.back, 0);
+    assert_eq!(host.state.scroll_back, scroll);
+    assert!(file_pointer(&mut host, ScrollDown, (48, 8)).await);
+    assert_eq!(panel(&host).cursor, 3);
+    assert_eq!(panel(&host).chat.back, 0);
+    let page = screen(&mut host);
+    let target = text_location(&page, "[ ] removed.txt");
+    assert!(file_pointer(&mut host, right, target).await);
+    assert_eq!(panel(&host).confirm, Some(2));
+    let menu = screen(&mut host);
+    let mark = text_location(&menu, "Mark reviewed");
+    assert!(file_pointer(&mut host, Down(MouseButton::Left), (11, 8)).await);
+    assert_eq!(panel(&host).confirm, Some(2));
+    host.handle_terminal_event(Event::Resize(116, 16)).await;
+    assert!(!file_pointer(&mut host, Down(MouseButton::Left), mark).await);
+    assert!(!file_pointer(&mut host, ScrollUp, old).await);
+    assert!(!panel(&host).files[2].reviewed);
+    assert!(screen_at(&mut host, 150, 20).contains("response71"));
+    key(&mut host, '/').await;
+    key(&mut host, 'f').await;
+    assert!(panel(&host).chat.enabled);
+    assert_eq!(panel(&host).filter.as_ref().unwrap().query, "f");
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: host.session_id,
+        action: PermissionAction::Read,
+        target: "waiting".into(),
+        description: None,
+    });
+    let consent = screen(&mut host);
+    assert!(!consent.contains("Recent chat") && !consent.contains("Live file changes"));
+    assert!(!file_pointer(&mut host, right, target).await);
+    assert!(host
+        .state
+        .pending_permission
+        .as_ref()
+        .unwrap()
+        .answered
+        .is_none());
+    assert!(host.bg_rx.try_recv().is_err());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn review_chat_in_mini_omits_hidden_fragments_media_background_and_input() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    host.state.mini_replay = Some(15);
+    host.state.mini_quiet = true;
+    let (start, end) = events(host.session_id, "edit", EDIT);
+    let AgentEvent::ToolCallStarted { message_id, .. } = &start else {
+        unreachable!()
+    };
+    host.state.transcript = vec![
+        TranscriptEntry::User {
+            text: "asked query".into(),
+        },
+        TranscriptEntry::User {
+            text: "[PDF: private.pdf]".into(),
+        },
+        TranscriptEntry::User {
+            text: "<background-result>private child</background-result>".into(),
+        },
+        TranscriptEntry::Reasoning {
+            message_id: *message_id,
+            text: "private reasoning".into(),
+        },
+        TranscriptEntry::Assistant {
+            message_id: *message_id,
+            text: "private interaction".into(),
+        },
+    ];
+    let prior = *message_id;
+    host.handle_agent_event(start);
+    host.handle_agent_event(end);
+    host.state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text: "visible answer".into(),
+    });
+    submit_draft(&mut host, "/diff").await;
+    host.state.composer.set_text("private draft");
+    assert!(host.state.quiet_mini());
+    screen(&mut host);
+    key(&mut host, 'f').await;
+    let chat = screen(&mut host);
+    for shown in ["Recent chat", "asked query", "visible answer", "after"] {
+        assert!(chat.contains(shown), "{shown} missing from {chat}");
+    }
+    assert!(!chat.contains("private"), "{chat}");
+    // A call and a second fragment of the same assistant can straddle
+    // the panel's bounded tail. Both remain hidden in quiet mode.
+    for _ in 0..128 {
+        host.state.push_notice(NoticeKind::Info, "private log");
+    }
+    host.state.transcript.push(TranscriptEntry::Assistant {
+        message_id: prior,
+        text: "private continuation".into(),
+    });
+    host.state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text: "visible tail".into(),
+    });
+    let chat = screen(&mut host);
+    assert!(
+        chat.contains("visible tail") && !chat.contains("private") && !chat.contains("asked query"),
+        "{chat}"
+    );
+    host.state.workspace_root = f.workspace.join("unrelated");
+    let stale = screen(&mut host);
+    assert!(!stale.contains("Recent chat") && !stale.contains("Live file changes"));
+    key(&mut host, 'f').await;
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.state.composer.text(), "private draft");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

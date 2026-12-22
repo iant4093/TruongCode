@@ -13,6 +13,9 @@ pub(crate) struct BrowserTarget {
     page: Option<BrowserSelectionPage>,
     implicit: bool,
     open: bool,
+    // Explicit agent targets can finish in the background. Actions made
+    // from the visible diagnostics sheet must keep that presentation too.
+    pub(super) toolbar: Option<super::BrowserControl>,
 }
 
 impl BrowserTarget {
@@ -31,6 +34,12 @@ impl BrowserTarget {
     }
 
     pub(super) fn verify(&self, inner: &BrowserInner, at_consent: bool) -> Result<(), String> {
+        if let Some(control) = &self.toolbar {
+            if self.id() != Some(control.tab_id.as_str()) {
+                return Err(CHANGED.to_owned());
+            }
+            control.verify_diagnostics(inner, None)?;
+        }
         let Some(page) = self.page.as_ref() else {
             // A missing explicit id never becomes the default tab. An empty
             // manager can only be used for a first navigation if still empty.
@@ -63,7 +72,24 @@ impl BrowserManager {
             page: tab.map(BrowserSelectionPage::from_tab),
             implicit: id.is_none(),
             open: tab.is_some_and(|tab| tab.state.page_open),
+            toolbar: None,
         }
+    }
+
+    pub(super) fn diagnostics_target(
+        &self,
+        id: Option<&str>,
+        owner: Option<super::BrowserControl>,
+    ) -> Result<BrowserTarget, String> {
+        let mut target = self.review_target(id);
+        // Preserve the existing blank/unknown-tab errors for old clients,
+        // but never let a bare tab ID grant access to a live document.
+        self.confirm_target(&target, true)
+            .map_err(super::diagnostics_command_error)?;
+        target.toolbar = Some(owner.ok_or(CHANGED)?);
+        self.confirm_target(&target, true)
+            .map_err(super::diagnostics_command_error)?;
+        Ok(target)
     }
 
     /// Check selection and document together after consent, before any

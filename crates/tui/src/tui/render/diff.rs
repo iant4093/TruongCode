@@ -369,6 +369,7 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
         "[ ]               Previous / next hunk",
         "p n               Previous / next file · Alt+↑ / Alt+↓",
         "v                 Split or unified · narrow windows use unified",
+        "f                 Chat beside diff (120+ columns) · Alt+PgUp/PgDn scroll chat",
         "b                 File list · save defaults in /settings diff",
         "s                 Single file / all files",
         "d                 Choose source · B to compare with a branch",
@@ -394,7 +395,7 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
         },
     ];
     let compact = [
-        "Keys · Esc Back",
+        "Keys · Esc Back · f Chat",
         "n p Files  / Find",
         "[ ]   Prev / next hunk",
         "m Review  M Menu",
@@ -581,9 +582,14 @@ fn filtered_list(
     painted
 }
 
-pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme, idle: bool) -> Painted {
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    menu: &Menu,
+    theme: &Theme,
+    idle: bool,
+) -> Painted {
     let mut painted = Painted::default();
-    let area = frame.area();
     frame.render_widget(Clear, area);
     frame.render_widget(Block::new().style(theme.base()), area);
     let (title, summary, refresh) = match menu.source {
@@ -763,7 +769,11 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme, idle: bool) ->
         )
     };
     content.push(status);
-    let hint = if width < 29 {
+    let hint = if area.width < frame.area().width {
+        "Esc ? / Find w Wrap s One/all d Source B Base v View m Review f Full"
+    } else if super::review_chat::available(frame.area()) {
+        "/ Find  n p File  [ ] Hunk  s One/all  d Source  B Base  v View w Wrap m Review f Chat ? Esc"
+    } else if width < 29 {
         "Esc ? / w Wrap d B"
     } else if width < 46 {
         "Esc ? / Find w Wrap d B Base"

@@ -230,7 +230,8 @@ export const BrowserPanel = memo(function BrowserPanel({
   const diagSeqRef = useRef(0);
   const diagBusySeqRef = useRef(0);
   const diagResume = useRef(false);
-  const harBusyRef = useRef(false);
+  const harBusyRef = useRef<BrowserControl | null>(null);
+  const harNotice = useRef('');
   const domBlockedRef = useRef(false);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -329,18 +330,20 @@ export const BrowserPanel = memo(function BrowserPanel({
   // needed for the tab badges) only while the Browser tab is visible, the
   // sheet is open and the active page is settled; 1 s cadence, no overlapping
   // polls, stale answers dropped on tab/page change. Stops when closed/hidden.
-  const ownsDiagnostics = useCallback((seq: number, requested: BrowserState) => {
+  const ownsDiagnostics = useCallback((requested: BrowserState, ticket: number) => {
     const page = browserRef.current;
-    return diagSeqRef.current === seq && canPollRef.current && windowVisible() &&
-      diagnosticsOpenRef.current && page.active_tab_id === requested.active_tab_id &&
-      page.url === requested.url && page.page_open && !page.loading;
+    return ticket === selectionTicket.current && canPollRef.current && windowVisible() &&
+      !domBlockedRef.current && !domOverlayOpen(document) && diagnosticsOpenRef.current &&
+      page.active_tab_id === requested.active_tab_id && page.navigation === requested.navigation &&
+      page.url === requested.url && page.page_open && !page.loading && !page.error;
   }, []);
 
   const refreshDiagnostics = useCallback(async (resume = false): Promise<void> => {
-    if (!canPollRef.current || !windowVisible() || !diagnosticsOpenRef.current) return;
     const current = browserRef.current;
-    const tabId = current.active_tab_id;
-    if (!tabId || !current.page_open || current.loading) return;
+    const owner = browserControl(current);
+    const ticket = selectionTicket.current;
+    if (!owner || !ownsDiagnostics(current, ticket)) return;
+    const tabId = owner.tab_id;
     if (diagBusySeqRef.current !== 0) {
       if (resume) diagResume.current = true;
       return;
@@ -349,16 +352,17 @@ export const BrowserPanel = memo(function BrowserPanel({
     const seq = diagSeqRef.current + 1;
     diagSeqRef.current = seq;
     diagBusySeqRef.current = seq;
+    const active = () => diagSeqRef.current === seq && ownsDiagnostics(current, ticket);
     setDiagLoading(true);
     try {
       // A fast failure must not release the slot while the other stream is still reading.
       const [nextConsole, nextNetwork] = await Promise.allSettled([
-        readBrowserConsole({ tabId, limit: 400 }),
+        readBrowserConsole({ owner, tabId, limit: 400 }),
         // T88: the sheet opts into bounded, redacted body snippets so rows can
         // expand them and content types show; tools keep the default (none).
-        readBrowserNetwork({ tabId, limit: 250, includeBodies: true }),
+        readBrowserNetwork({ owner, tabId, limit: 250, includeBodies: true }),
       ]);
-      if (!ownsDiagnostics(seq, current)) return;
+      if (!active()) return;
       if (nextConsole.status === 'rejected') throw nextConsole.reason;
       if (nextNetwork.status === 'rejected') throw nextNetwork.reason;
       if (nextConsole.value.tabId !== tabId || nextNetwork.value.tabId !== tabId) return;
@@ -366,7 +370,7 @@ export const BrowserPanel = memo(function BrowserPanel({
       setNetworkData(nextNetwork.value);
       setDiagError('');
     } catch (reason: unknown) {
-      if (ownsDiagnostics(seq, current)) setDiagError(describeBrowserError(reason));
+      if (active()) setDiagError(describeBrowserError(reason));
     } finally {
       if (diagBusySeqRef.current === seq) {
         diagBusySeqRef.current = 0;
@@ -376,28 +380,30 @@ export const BrowserPanel = memo(function BrowserPanel({
     }
   }, [ownsDiagnostics]);
 
-  const clearDiagnostics = useCallback(async (kind: BrowserDiagnosticsTab) => {
-    const current = browserRef.current;
-    const tabId = current.active_tab_id;
-    if (!tabId || !canPollRef.current || !windowVisible() || !diagnosticsOpenRef.current ||
-        !current.page_open || current.loading || diagBusySeqRef.current !== 0) return;
+  const clearDiagnostics = async (kind: BrowserDiagnosticsTab) => {
+    const current = browser;
+    const owner = browserControl(current);
+    const ticket = selectionTicket.current;
+    if (!owner || !ownsDiagnostics(current, ticket) || harBusyRef.current || diagBusySeqRef.current !== 0) return;
+    const tabId = owner.tab_id;
     const seq = diagSeqRef.current + 1;
     diagSeqRef.current = seq;
     diagBusySeqRef.current = seq;
+    const active = () => diagSeqRef.current === seq && ownsDiagnostics(current, ticket);
     setDiagLoading(true);
     try {
       if (kind === 'console') {
-        const next = await readBrowserConsole({ tabId, clear: true, limit: 400 });
-        if (!ownsDiagnostics(seq, current) || next.tabId !== tabId) return;
+        const next = await readBrowserConsole({ owner, tabId, clear: true, limit: 400 });
+        if (!active() || next.tabId !== tabId) return;
         setConsoleData(next);
       } else {
-        const next = await readBrowserNetwork({ tabId, clear: true, limit: 250 });
-        if (!ownsDiagnostics(seq, current) || next.tabId !== tabId) return;
+        const next = await readBrowserNetwork({ owner, tabId, clear: true, limit: 250 });
+        if (!active() || next.tabId !== tabId) return;
         setNetworkData(next);
       }
       setDiagError('');
     } catch (reason: unknown) {
-      if (ownsDiagnostics(seq, current)) setDiagError(describeBrowserError(reason));
+      if (active()) setDiagError(describeBrowserError(reason));
     } finally {
       if (diagBusySeqRef.current === seq) {
         diagBusySeqRef.current = 0;
@@ -405,73 +411,76 @@ export const BrowserPanel = memo(function BrowserPanel({
         if (diagResume.current) void refreshDiagnostics();
       }
     }
-  }, [ownsDiagnostics, refreshDiagnostics]);
+  };
 
-  // T88: Export HAR — native save dialog, then the host builds HAR 1.2 from
-  // the live ring (redacted/bounded) and atomically writes the chosen `.har`
-  // path. The button is disabled when no requests exist; a stale/programmatic
-  // call still shows the clean empty notice. Inline status notice (the sheet
-  // sits below the native page, so a toast overlay would hide the page).
-  async function handleExportHar() {
-    if (!isTauri() || harBusyRef.current) return;
-    const current = browserRef.current;
-    if (!current.page_open || (networkData?.total ?? 0) === 0) {
+  useLayoutEffect(() => {
+    const stale = harNotice.current;
+    if (stale) setNotice((value) => value === stale ? '' : value);
+    harNotice.current = '';
+    setHarBusy(false);
+    return () => { harBusyRef.current = null; };
+  }, [canPoll, domBlocked, diagnosticsOpen, browser.page_open, browser.active_tab_id,
+    browser.navigation, browser.url, browser.loading, browser.error]);
+
+  // Capture the rendered page before opening a native dialog or starting
+  // an async clipboard operation. A round trip through another tab also
+  // changes the ticket, even if React batches both events into one render.
+  async function handleHar(action: 'copy' | 'export') {
+    const owner = browserControl(browser);
+    const ticket = selectionTicket.current;
+    if (!owner || harBusyRef.current || !ownsDiagnostics(browser, ticket)) return;
+    if (!networkData || networkData.tabId !== owner.tab_id || networkData.total === 0) {
       setNotice(HAR_EMPTY_NOTICE);
       return;
     }
-    harBusyRef.current = true;
+    const current = () => harBusyRef.current === owner && ownsDiagnostics(browser, ticket);
+    const report = (message: string) => {
+      if (!current()) return;
+      harNotice.current = message;
+      setNotice(message);
+    };
+    harBusyRef.current = owner;
     setHarBusy(true);
+    setNotice('');
     try {
-      const selected = await pickBrowserHarPath(
-        harExportFilename(current.title || current.url),
-      );
-      if (selected === null) return;
-      const saved = await exportBrowserHar(selected, current.active_tab_id);
-      setNotice(harExportSavedNotice(saved));
+      if (action === 'export') {
+        // A page title or URL may include private query or account details.
+        const selected = await pickBrowserHarPath(harExportFilename(''));
+        if (!selected || !current()) return;
+        const saved = await exportBrowserHar(selected, owner);
+        report(harExportSavedNotice(saved));
+      } else {
+        const har = await buildBrowserHar(owner);
+        if (!current()) return;
+        const copied = await copyToClipboard(har, current);
+        report(copied ? HAR_COPIED_NOTICE : HAR_COPY_FAILED_NOTICE);
+      }
     } catch (reason: unknown) {
-      setNotice(harExportErrorNotice(describeBrowserError(reason)));
+      const text = describeBrowserError(reason);
+      const detail = /[\\/?#@]/.test(text) ? '' : text;
+      report(action === 'copy' ? harCopyErrorNotice(detail) : harExportErrorNotice(detail));
     } finally {
-      harBusyRef.current = false;
-      setHarBusy(false);
-    }
-  }
-
-  // T88: Copy HAR — host builds the same deterministic HAR 1.2 JSON, then the
-  // shared clipboard helper copies it (navigator clipboard + textarea fallback).
-  async function handleCopyHar() {
-    if (!isTauri() || harBusyRef.current) return;
-    const current = browserRef.current;
-    if (!current.page_open || (networkData?.total ?? 0) === 0) {
-      setNotice(HAR_EMPTY_NOTICE);
-      return;
-    }
-    harBusyRef.current = true;
-    setHarBusy(true);
-    try {
-      const har = await buildBrowserHar(current.active_tab_id);
-      const copied = await copyToClipboard(har);
-      setNotice(copied ? HAR_COPIED_NOTICE : HAR_COPY_FAILED_NOTICE);
-    } catch (reason: unknown) {
-      setNotice(harCopyErrorNotice(describeBrowserError(reason)));
-    } finally {
-      harBusyRef.current = false;
-      setHarBusy(false);
+      if (harBusyRef.current === owner) {
+        harBusyRef.current = null;
+        setHarBusy(false);
+      }
     }
   }
 
   // Per-tab/per-document state: switching tabs or navigating drops the old
   // sheet contents immediately (the page buffer itself is per-document and
   // starts empty on a full navigation); the poll effect below re-reads.
-  useEffect(() => {
+  useLayoutEffect(() => {
     diagSeqRef.current += 1;
     setConsoleData(null);
     setNetworkData(null);
     setDiagError('');
     setDiagLoading(false);
-  }, [browser.active_tab_id, browser.url]);
+  }, [browser.active_tab_id, browser.navigation, browser.url, browser.loading, browser.error, browser.page_open]);
 
   useEffect(() => {
-    if (!canPoll || !diagnosticsOpen || !browser.page_open || !browser.active_tab_id || browser.loading) return;
+    if (!canPoll || domBlocked || !diagnosticsOpen || !browser.page_open ||
+        !browser.active_tab_id || browser.loading || browser.error) return;
     void refreshDiagnostics(true);
     const timer = window.setInterval(() => void refreshDiagnostics(), 1000);
     return () => {
@@ -479,8 +488,8 @@ export const BrowserPanel = memo(function BrowserPanel({
       diagSeqRef.current += 1;
       diagResume.current = false;
     };
-  }, [canPoll, diagnosticsOpen, browser.page_open, browser.active_tab_id, browser.url,
-    browser.loading, refreshDiagnostics]);
+  }, [canPoll, domBlocked, diagnosticsOpen, browser.page_open, browser.active_tab_id, browser.url,
+    browser.navigation, browser.loading, browser.error, refreshDiagnostics]);
 
   const closeDiagnostics = useCallback(() => {
     setDiagnosticsOpen(false);
@@ -1635,8 +1644,8 @@ export const BrowserPanel = memo(function BrowserPanel({
             harBusy={harBusy}
             onRefresh={() => void refreshDiagnostics()}
             onClear={(kind) => void clearDiagnostics(kind)}
-            onExportHar={() => void handleExportHar()}
-            onCopyHar={() => void handleCopyHar()}
+            onExportHar={() => void handleHar('export')}
+            onCopyHar={() => void handleHar('copy')}
             onClose={closeDiagnostics}
           />
         )}

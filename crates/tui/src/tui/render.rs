@@ -65,6 +65,7 @@ mod media;
 mod models;
 mod move_session;
 mod palette;
+mod review_chat;
 mod session_images;
 mod session_settings;
 mod settings;
@@ -91,7 +92,9 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     } else if let Some(menu) = state.displayed_handoffs() {
         session_settings::draw(frame, menu);
     } else if let Some(menu) = state.displayed_diff() {
-        diff::draw(frame, menu, &Theme::default(), state.tab_idle());
+        let theme = Theme::default();
+        let (review, _) = review_chat::draw(frame, state, menu, &theme);
+        diff::draw(frame, review, menu, &theme, state.tab_idle());
     } else if super::debug::draw(frame, state).is_none() && todos::draw(frame, state).is_none() {
         draw_frame(frame, state, false);
     }
@@ -334,11 +337,14 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
         menu.width = usize::from(rect.width.saturating_sub(2));
         menu.page = page;
     }
-    if state.displayed_diff().is_some() {
+    if let Some(menu) = state.displayed_diff() {
         let idle = state.tab_idle();
+        let theme = Theme::default();
+        let (review, chat) = review_chat::draw(frame, state, menu, &theme);
         if let Overlay::Diff(menu) = &mut state.overlay {
-            diff::prepare(area, menu, idle);
-            menu.painted = diff::draw(frame, menu, &Theme::default(), idle);
+            menu.chat = chat;
+            diff::prepare(review, menu, idle);
+            menu.painted = diff::draw(frame, review, menu, &theme, idle);
             return;
         }
     } else if let Overlay::Diff(menu) = &mut state.overlay {

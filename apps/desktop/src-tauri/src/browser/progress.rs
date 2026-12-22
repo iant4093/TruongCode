@@ -129,7 +129,7 @@ impl BrowserTab {
         });
     }
 
-    pub(super) fn external_ready(&self) -> bool {
+    pub(super) fn settled_document(&self) -> bool {
         self.state.page_open
             && !self.state.loading
             && self.state.error.is_none()

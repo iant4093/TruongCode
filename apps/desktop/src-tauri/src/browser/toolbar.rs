@@ -22,7 +22,7 @@ pub struct BrowserPageReference {
     origin: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserControl {
     pub(super) tab_id: String,
@@ -42,10 +42,23 @@ impl BrowserControl {
         Ok(())
     }
 
+    pub(super) fn verify_diagnostics(
+        &self,
+        inner: &BrowserInner,
+        actual: Option<&Url>,
+    ) -> Result<(), String> {
+        self.verify(inner)?;
+        let tab = inner.active_tab().ok_or(CHANGED)?;
+        if !tab.settled_document() || actual.is_some_and(|url| url.as_str() != self.url) {
+            return Err(CHANGED.to_owned());
+        }
+        Ok(())
+    }
+
     fn external_address(&self, inner: &BrowserInner) -> Result<Url, String> {
         self.verify(inner)?;
         let tab = inner.active_tab().ok_or(CHANGED)?;
-        if !tab.external_ready() {
+        if !tab.settled_document() {
             return Err(
                 "Wait for the page to finish loading before opening it externally.".to_owned(),
             );
@@ -282,6 +295,45 @@ mod tests {
         inner.ordered(inner.snapshot());
         let control = owner(&inner);
         (inner, control, url)
+    }
+
+    #[test]
+    fn diagnostics_verify_visible_document_at_dispatch_and_before_consuming_results() {
+        let manager = BrowserManager::detached();
+        let (inner, control, url) = external_page();
+        *lock_inner(&manager.inner) = inner;
+        let agent = manager.review_target(Some(&control.tab_id));
+        let mut sheet = manager.review_target(Some(&control.tab_id));
+        sheet.toolbar = Some(control.clone());
+        assert!(manager.confirm_document(&sheet).is_ok());
+        {
+            let mut inner = lock_inner(&manager.inner);
+            let other = Url::parse("https://example.invalid/other").unwrap();
+            assert!(control.verify_diagnostics(&inner, Some(&other)).is_err());
+            assert!(control.verify_diagnostics(&inner, Some(&url)).is_ok());
+            inner.visible = false;
+            assert!(sheet.verify(&inner, false).is_err());
+            assert!(agent.verify(&inner, false).is_ok());
+            inner.visible = true;
+            inner.tabs[0].dispatching = Some(inner.tabs[0].nav_generation);
+            assert!(sheet.verify(&inner, false).is_err());
+            inner.tabs[0].dispatching = None;
+            inner.new_tab();
+            inner.leaving_active_tab();
+            inner.active = 1;
+            assert!(sheet.verify(&inner, false).is_err());
+            assert!(agent.verify(&inner, false).is_ok());
+            inner.active = 0;
+            let snapshot = inner.snapshot();
+            inner.ordered(snapshot);
+            assert!(sheet.verify(&inner, false).is_err());
+            sheet.toolbar = Some(owner(&inner));
+            assert!(sheet.verify(&inner, false).is_ok());
+            assert!(inner.tabs[0].start_document(&url));
+            assert!(inner.tabs[0].finish_document(&url).is_some());
+        }
+        assert!(manager.confirm_document(&sheet).is_err());
+        assert!(manager.confirm_document(&agent).is_err());
     }
 
     #[test]

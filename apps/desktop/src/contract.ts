@@ -4588,6 +4588,7 @@ export interface BrowserNetworkDiagnostics {
 
 /** T76: options for reading/clearing a tab's console buffer. */
 export interface BrowserConsoleReadOptions {
+  owner: BrowserControl;
   /** Defaults to the active tab. */
   tabId?: string;
   /** Empty the tab's console ring buffer instead of reading it. */
@@ -4600,6 +4601,7 @@ export interface BrowserConsoleReadOptions {
 
 /** T76: options for reading/clearing a tab's network buffer. */
 export interface BrowserNetworkReadOptions {
+  owner: BrowserControl;
   tabId?: string;
   clear?: boolean;
   /** 1..=250 most-recent entries (default 100; the Dock asks for 250). */
@@ -4618,10 +4620,11 @@ export interface BrowserNetworkReadOptions {
  * tab). The host re-validates/re-redacts the page payload and throws clean
  * errors for no page, unknown tabs, or invalid limits/levels. */
 export function readBrowserConsole(
-  options: BrowserConsoleReadOptions = {},
+  options: BrowserConsoleReadOptions,
 ): Promise<BrowserConsoleDiagnostics> {
   return invoke<BrowserConsoleDiagnostics>('browser_console', {
-    tabId: options.tabId ?? null,
+    owner: options.owner,
+    tabId: options.tabId ?? options.owner.tab_id,
     clear: options.clear ?? false,
     limit: options.limit ?? null,
     level: options.level ?? null,
@@ -4631,10 +4634,11 @@ export function readBrowserConsole(
 /** T76: read or clear a tab's bounded network diagnostics (default: active
  * tab). Same trust/validation rules as `readBrowserConsole`. */
 export function readBrowserNetwork(
-  options: BrowserNetworkReadOptions = {},
+  options: BrowserNetworkReadOptions,
 ): Promise<BrowserNetworkDiagnostics> {
   return invoke<BrowserNetworkDiagnostics>('browser_network', {
-    tabId: options.tabId ?? null,
+    owner: options.owner,
+    tabId: options.tabId ?? options.owner.tab_id,
     clear: options.clear ?? false,
     limit: options.limit ?? null,
     failedOnly: options.failedOnly ?? false,
@@ -4650,8 +4654,8 @@ export function readBrowserNetwork(
  * returned string is intended for "Copy HAR". No request headers/cookies/body
  * or non-content-type response headers are included.
  */
-export function buildBrowserHar(tabId?: string | null): Promise<string> {
-  return invoke<string>('browser_har', { tabId: tabId ?? null });
+export function buildBrowserHar(owner: BrowserControl): Promise<string> {
+  return invoke<string>('browser_har', { tabId: owner.tab_id, owner });
 }
 
 /**
@@ -4680,8 +4684,8 @@ export async function pickBrowserHarPath(defaultPath: string): Promise<string | 
  * (`.har` appended when the picker omitted it). No generic filesystem plugin
  * is involved.
  */
-export function exportBrowserHar(path: string, tabId?: string | null): Promise<string> {
-  return invoke<string>('export_browser_har', { path, tabId: tabId ?? null });
+export function exportBrowserHar(path: string, owner: BrowserControl): Promise<string> {
+  return invoke<string>('export_browser_har', { path, tabId: owner.tab_id, owner });
 }
 
 /** Subscribe to `browser-state`; resolves to the unlisten function. */

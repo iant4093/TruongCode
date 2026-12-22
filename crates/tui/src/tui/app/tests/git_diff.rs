@@ -427,6 +427,10 @@ async fn diff_source_picker_rechecks_git_access_and_rejects_cancelled_reads() {
     host.handle_background(stale).await;
     assert_eq!(panel(&host).source, ReviewSource::Session);
     assert!(panel(&host).files.is_empty());
+    let wide = fork_picker::draw(&mut host, 180, 26);
+    assert!(wide.contains("f Chat") && !wide.contains("Recent chat"));
+    host_key_plain(&mut host, KeyCode::Char('f')).await;
+    assert!(fork_picker::draw(&mut host, 180, 26).contains("Recent chat"));
     for ch in ['s', 'b', 'v'] {
         host_key_plain(&mut host, KeyCode::Char(ch)).await;
     }
@@ -447,6 +451,14 @@ async fn diff_source_picker_rechecks_git_access_and_rejects_cancelled_reads() {
         assert_eq!(panel(&host).source, source);
         let shown = fork_picker::draw(&mut host, 110, 26);
         assert!(panel(&host).continuous && !panel(&host).tree && panel(&host).side_by_side);
+        assert!(!shown.contains("Recent chat") && panel(&host).chat.enabled);
+        let wide = fork_picker::draw(&mut host, 180, 26);
+        assert!(
+            wide.contains("Recent chat")
+                && !wide.contains("private.txt")
+                && !wide.contains("denied payload"),
+            "{wide}"
+        );
         assert!(panel(&host).files.iter().all(|f| !f.reviewed));
         assert!(
             !shown.contains("private.txt") && !shown.contains("denied payload"),

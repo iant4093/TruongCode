@@ -453,7 +453,9 @@ export function BrowserDiagnostics({
             className="browser-diag-button"
             aria-label={clearLabel}
             title={clearLabel}
-            onClick={() => onClear(tab)}
+            disabled={harBusy}
+            aria-disabled={loading || undefined}
+            onClick={() => { if (!loading) onClear(tab); }}
             data-browser-diag-clear
           >
             <Trash2 size={12} aria-hidden="true" />
