@@ -2,12 +2,15 @@
 // window, with an injected manual scheduler and `vi.useFakeTimers` for the
 // default scheduler. Pure: no React/DOM/Tauri.
 import { describe, expect, it, vi } from 'vitest';
+import { session } from './fixtures';
 import {
   DELETE_UNDO_LABEL,
   DELETE_UNDO_MS,
   DELETE_UNDO_SECONDS,
   SESSION_DELETED_TOAST,
   createPendingDeleteController,
+  deletionReview,
+  deletionStillCurrent,
   type DeleteScheduler,
   type PendingDeleteEntry,
   type PendingDeleteHooks,
@@ -17,8 +20,10 @@ function entry(overrides: Partial<PendingDeleteEntry> = {}): PendingDeleteEntry 
   return {
     sessionId: 's1',
     title: 'First thread',
+    reviewId: 'review',
+    review: deletionReview('/work', [session({ id: 's1', title: 'First thread' })], 's1')!,
     hiddenIds: ['s1'],
-    wasActive: false,
+    restoreId: null,
     ...overrides,
   };
 }
@@ -115,7 +120,7 @@ describe('pending delete controller', () => {
     const clock = manualScheduler();
     const h = harness();
     const controller = createPendingDeleteController(h.hooks, clock.scheduler);
-    const first = entry({ wasActive: true });
+    const first = entry({ restoreId: 's1' });
     await controller.arm(first);
     await expect(controller.undo()).resolves.toBe(true);
     expect(h.events).toEqual(['arm:s1', 'dismiss', 'undo:s1']);
@@ -201,7 +206,7 @@ describe('pending delete controller', () => {
     });
     const clock = manualScheduler();
     const controller = createPendingDeleteController(h.hooks, clock.scheduler);
-    await controller.arm(entry({ wasActive: true }));
+    await controller.arm(entry({ restoreId: 's1' }));
     clock.fireAll();
     await settle();
     expect(controller.pending).toBeNull();
@@ -251,7 +256,7 @@ describe('pending delete controller', () => {
     try {
       const h = harness();
       const controller = createPendingDeleteController(h.hooks);
-      await controller.arm(entry({ sessionId: 'timed', hiddenIds: ['timed'], wasActive: true }));
+      await controller.arm(entry({ sessionId: 'timed', hiddenIds: ['timed'], restoreId: 'timed' }));
       expect(h.commits).toEqual([]);
       await vi.advanceTimersByTimeAsync(7999);
       expect(h.commits).toEqual([]);
@@ -263,4 +268,28 @@ describe('pending delete controller', () => {
       vi.useRealTimers();
     }
   });
+});
+
+it('binds the complete family and parent chain without depending on display order', () => {
+  const root = session({ id: 'top' });
+  const worker = session({ id: 'worker', parent_id: root.id });
+  const child = session({ id: 'child', parent_id: worker.id });
+  const grandchild = session({ id: 'grandchild', parent_id: child.id });
+  const rows = [root, worker, child, grandchild];
+  const review = deletionReview('/work', rows, worker.id)!;
+  expect(review.members.map((row) => row.id).sort()).toEqual(['child', 'grandchild', 'worker']);
+  expect(review.parents.map((row) => row.id)).toEqual(['top']);
+  expect(deletionStillCurrent(review, '/work', [...rows].reverse(), worker.id)).toBe(true);
+  expect(deletionStillCurrent(review, '/other', rows, worker.id)).toBe(false);
+  expect(deletionStillCurrent(review, '/work', rows, child.id)).toBe(false);
+  for (const changed of [
+    [root, worker, child], [...rows, session({ id: 'late', parent_id: child.id })],
+    [root, worker, child, { ...grandchild, parent_id: worker.id }],
+    [{ ...root, created_at: root.created_at + 1 }, worker, child, grandchild],
+    [{ ...root, parent_id: child.id }, worker, child, grandchild],
+    [root, worker, { ...child, title: 'Renamed' }, grandchild],
+    [root, worker, { ...child, updated_at: child.updated_at + 1 }, grandchild],
+  ]) expect(deletionStillCurrent(review, '/work', changed, worker.id)).toBe(false);
+  expect(deletionReview('/work', rows.slice(1), worker.id)).toBeNull();
+  expect(deletionReview('/work', [...rows, worker], worker.id)).toBeNull();
 });

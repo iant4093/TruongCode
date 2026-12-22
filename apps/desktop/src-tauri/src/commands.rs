@@ -904,14 +904,40 @@ pub async fn rewind_session_to_message(
         .await
 }
 
-/// Delete a session in the current workspace; resolves with the refreshed
-/// snapshot (newest remaining thread is active, or the clean new-thread state).
+/// Pin the reviewed session family before enabling confirmation.
+#[tauri::command]
+pub async fn prepare_session_delete(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    review: crate::app::SessionDeleteRequest,
+    pending_review_id: Option<uuid::Uuid>,
+) -> Result<uuid::Uuid, String> {
+    state
+        .inner()
+        .prepare_session_delete(&session_id, review, pending_review_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn discard_session_delete(
+    state: State<'_, Arc<AppRuntime>>,
+    review_id: uuid::Uuid,
+) -> Result<(), String> {
+    state.inner().discard_session_delete(review_id).await;
+    Ok(())
+}
+
+/// Commit one reviewed deletion after the Undo window.
 #[tauri::command]
 pub async fn delete_session(
     state: State<'_, Arc<AppRuntime>>,
     session_id: String,
+    review_id: uuid::Uuid,
 ) -> Result<WorkspaceSnapshot, String> {
-    state.inner().delete_session(&session_id).await
+    state
+        .inner()
+        .delete_reviewed_session(&session_id, review_id)
+        .await
 }
 
 /// Resolve a native-picker file path to a `/`-separated workspace-relative path

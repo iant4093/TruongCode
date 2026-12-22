@@ -2911,14 +2911,29 @@ export function rewindSessionToMessage(
   return invoke<WorkspaceSnapshot>('rewind_session_to_message', { sessionId, messageId });
 }
 
-/**
- * Delete a session in the current workspace (T6.2). The host cancels and
- * awaits a busy turn when deleting the active session, then activates the
- * newest remaining top-level session, or clears to the clean new-thread state
- * (`session: null`) when none remain. Resolves with the refreshed snapshot.
- */
-export function deleteSession(sessionId: string): Promise<WorkspaceSnapshot> {
-  return invoke<WorkspaceSnapshot>('delete_session', { sessionId });
+/** Metadata only. The exact members of a deletion and their ownership
+ * must remain unchanged through confirmation and the Undo window. */
+export type DeleteIdentity = Pick<SessionDto, 'id' | 'parent_id' | 'created_at' | 'updated_at' | 'title'>;
+export interface SessionDeleteRequest {
+  workspace: string;
+  members: DeleteIdentity[];
+  parents: DeleteIdentity[];
+}
+
+/** Only a short-lived opaque token crosses back to the main window. */
+export function prepareSessionDelete(
+  sessionId: string, review: SessionDeleteRequest, pendingReviewId: string | null,
+): Promise<string> {
+  return invoke<string>('prepare_session_delete', { sessionId, review, pendingReviewId });
+}
+
+export function discardSessionDelete(reviewId: string): Promise<void> {
+  return invoke<void>('discard_session_delete', { reviewId });
+}
+
+/** The host repeats the workspace, history, family and idle checks before deleting. */
+export function deleteSession(sessionId: string, reviewId: string): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('delete_session', { sessionId, reviewId });
 }
 
 /**

@@ -118,6 +118,10 @@ impl fmt::Debug for MediaHistory {
 }
 
 impl MediaHistory {
+    pub(super) fn contains(&self, entry: usize) -> bool {
+        self.items.contains_key(&entry)
+    }
+
     pub(super) fn sent_image(&self, entry: usize) -> Option<(&'static str, &Arc<str>)> {
         let sent = self.items.get(&entry)?;
         Some((sent.item.mime, sent.data.as_ref()?))

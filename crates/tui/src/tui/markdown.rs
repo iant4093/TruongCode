@@ -696,7 +696,7 @@ fn heading_parts(trimmed: &str) -> Option<(usize, &str)> {
     Some((hashes, rest.trim()))
 }
 
-fn fence_open(trimmed: &str) -> Option<(String, Option<String>)> {
+pub(super) fn fence_open(trimmed: &str) -> Option<(String, Option<String>)> {
     let first = trimmed.chars().next()?;
     if first != '`' && first != '~' {
         return None;
@@ -718,7 +718,7 @@ fn fence_open(trimmed: &str) -> Option<(String, Option<String>)> {
     Some((marker, lang))
 }
 
-fn fence_closing(trimmed: &str, marker: &str) -> bool {
+pub(super) fn fence_closing(trimmed: &str, marker: &str) -> bool {
     trimmed.starts_with(marker) && trimmed[marker.len()..].trim().is_empty()
 }
 

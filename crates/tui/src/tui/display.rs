@@ -121,6 +121,7 @@ pub(super) struct TranscriptDisplay {
     pub sidebar: bool,
     pub image_previews: bool,
     pub session_images: bool,
+    pub copy_on_select: bool,
     separate_exploration: bool,
     summaries: Summaries,
     pub hide_thinking: bool,
@@ -167,6 +168,7 @@ impl Default for TranscriptDisplay {
             sidebar: false,
             image_previews: false,
             session_images: false,
+            copy_on_select: false,
             separate_exploration: false,
             summaries: Summaries::default(),
             hide_thinking: false,
@@ -220,6 +222,7 @@ pub(super) enum Setting {
     Hints,
     Tabs,
     Mouse,
+    CopySelection,
     Speed,
     Acceleration,
     Leader,
@@ -249,7 +252,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -284,6 +287,7 @@ impl Setting {
         Self::ReviewWrap,
         Self::TabWidth,
         Self::SessionImages,
+        Self::CopySelection,
         Self::MiniReplay,
         Self::MiniReplies,
         Self::MiniFooter,
@@ -311,6 +315,7 @@ impl Setting {
             Self::Hints => "Shortcut hints",
             Self::Tabs => "Tab strip",
             Self::Mouse => "Mouse capture",
+            Self::CopySelection => "Copy selection",
             Self::Speed => "Scroll speed",
             Self::Acceleration => "Scroll acceleration",
             Self::Leader => "Ctrl+X timeout",
@@ -362,7 +367,8 @@ impl Setting {
             Self::Animations => "Turn off moving spinners. Progress and elapsed time still update.",
             Self::Hints => "Hide idle prompt shortcuts. F1 opens help. Prompts for approval and busy controls stay visible.",
             Self::Tabs => "Auto shows two or more open tabs. Ctrl+X T still works with the strip hidden.",
-            Self::Mouse => "Turn off mouse capture to select text in your terminal. PgUp and PgDn still scroll.",
+            Self::Mouse => "Drag within a message and press Ctrl+Y to copy. Turn capture off for terminal selection. PgUp and PgDn still scroll.",
+            Self::CopySelection => "Manual requires Ctrl+Y after selection. On release writes to the clipboard when you finish dragging inside one prompt or reply.",
             Self::Speed => "Lines per wheel tick, from 0.25 to 10. Fractions accumulate until a full line is reached.",
             Self::Acceleration => "Quick wheel gestures scroll farther. Pickers still move one item at a time.",
             Self::CursorShape => "Set the typing cursor in full screen. Default leaves your terminal settings alone.",
@@ -475,6 +481,7 @@ impl TranscriptDisplay {
                 "cursor_blink",
                 "image_previews",
                 "session_images",
+                "copy_on_select",
                 "mini_quiet",
                 "diff_continuous",
                 "review_wrap",
@@ -638,6 +645,13 @@ impl TranscriptDisplay {
                 TabStrip::Hidden => "Hidden",
             },
             Setting::Mouse => toggle(self.mouse_capture),
+            Setting::CopySelection => {
+                if self.copy_on_select {
+                    "On release"
+                } else {
+                    "Manual"
+                }
+            }
             Setting::Speed => return format!("{:.2} lines", f32::from(self.wheel_quarters) / 4.0),
             Setting::Acceleration => toggle(self.acceleration),
             Setting::Leader => return format!("{} ms", self.leader_ms),
@@ -763,6 +777,7 @@ impl TranscriptDisplay {
                 reverse,
             ),
             Setting::Mouse => self.mouse_capture = !self.mouse_capture,
+            Setting::CopySelection => self.copy_on_select = !self.copy_on_select,
             Setting::Speed => {
                 self.wheel_quarters = if reverse {
                     self.wheel_quarters.saturating_sub(1).max(1)

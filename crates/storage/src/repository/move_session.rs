@@ -43,7 +43,7 @@ impl SessionMoveReview {
         self.independent
     }
 
-    fn read(db: &Connection, root: SessionRecord) -> Result<Self, StorageError> {
+    pub(super) fn read(db: &Connection, root: SessionRecord) -> Result<Self, StorageError> {
         let (descendants, mut independent) = descendants(db, &root)?;
         let mut revision = blake3::Hasher::new();
         let mut snapshots = 0usize;

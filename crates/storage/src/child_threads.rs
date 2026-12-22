@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 mod routes;
 
-const LEASE_MS: i64 = 24 * 60 * 60 * 1000;
+pub(crate) const LEASE_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_NAMES: i64 = 64;
 
 pub(crate) fn ensure_table(db: &Connection) -> Result<(), StorageError> {

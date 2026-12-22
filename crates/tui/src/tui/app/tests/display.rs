@@ -69,19 +69,20 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 38 }
+        Overlay::Transcript { selected: 39 }
     ));
-    assert_eq!(Setting::ALL[38], Setting::Colors);
+    assert_eq!(Setting::ALL[39], Setting::Colors);
     press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 37 }
+        Overlay::Transcript { selected: 38 }
     ));
-    assert_eq!(Setting::ALL[37], Setting::TurnSummary);
+    assert_eq!(Setting::ALL[38], Setting::TurnSummary);
     for (index, expected) in [
-        (36, Setting::MiniFooter),
-        (35, Setting::MiniReplies),
-        (34, Setting::MiniReplay),
+        (37, Setting::MiniFooter),
+        (36, Setting::MiniReplies),
+        (35, Setting::MiniReplay),
+        (34, Setting::CopySelection),
         (33, Setting::SessionImages),
         (32, Setting::TabWidth),
         (31, Setting::ReviewWrap),
@@ -132,9 +133,10 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
         (KeyCode::Down, 31, Setting::ReviewWrap, "Review wrap"),
         (KeyCode::Down, 32, Setting::TabWidth, "Tab width"),
         (KeyCode::Down, 33, Setting::SessionImages, "Session images"),
-        (KeyCode::Down, 34, Setting::MiniReplay, "Mini replay"),
-        (KeyCode::Down, 35, Setting::MiniReplies, "Mini replies"),
-        (KeyCode::Down, 36, Setting::MiniFooter, "Mini footer"),
+        (KeyCode::Down, 34, Setting::CopySelection, "Copy selection"),
+        (KeyCode::Down, 35, Setting::MiniReplay, "Mini replay"),
+        (KeyCode::Down, 36, Setting::MiniReplies, "Mini replies"),
+        (KeyCode::Down, 37, Setting::MiniFooter, "Mini footer"),
     ] {
         press(&mut host, key).await;
         let Overlay::Transcript { selected } = host.state.overlay else {
@@ -148,14 +150,14 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::Down).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 37 }
+        Overlay::Transcript { selected: 38 }
     ));
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 38 }
+        Overlay::Transcript { selected: 39 }
     ));
-    assert_eq!(Setting::ALL[38], Setting::Colors);
+    assert_eq!(Setting::ALL[39], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -227,6 +229,7 @@ async fn palette_finds_display_toggles_without_editing_or_sending_drafts() {
         Setting::ReviewWrap,
         Setting::TabWidth,
         Setting::MiniFooter,
+        Setting::CopySelection,
         Setting::MiniReplay,
         Setting::MiniReplies,
         Setting::SessionImages,

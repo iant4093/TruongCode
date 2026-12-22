@@ -101,6 +101,8 @@ mod reload;
 pub use draft_picks::DraftSelection;
 mod move_review;
 mod session_control;
+mod session_delete;
+pub(crate) use session_delete::SessionDeleteRequest;
 pub(crate) mod stats;
 mod task_replay;
 mod terminal_launch;
@@ -596,6 +598,7 @@ struct Inner {
     stats: Option<Box<stats::View>>,
     worker_review: Option<workers::Review>,
     move_slot: move_review::MoveSlot,
+    delete_reviews: session_delete::DeleteReviews,
     proposed_move: Option<session_control::CurrentMove>,
     draft_effort: Option<draft_picks::DraftEffort>,
     runtime: Option<Arc<Runtime>>,
@@ -688,6 +691,7 @@ impl Inner {
             stats: None,
             worker_review: None,
             move_slot: move_review::MoveSlot::default(),
+            delete_reviews: session_delete::DeleteReviews::default(),
             proposed_move: None,
             draft_effort: None,
             runtime: None,
@@ -5382,197 +5386,6 @@ impl AppRuntime {
         self.snapshot().await
     }
 
-    /// Delete a session in the current workspace (T6.2).
-    ///
-    /// Only sessions belonging to the active workspace can be deleted; a
-    /// session from another workspace, an unknown id or a malformed id is a
-    /// clean error. The repository removes the row and (via `ON DELETE
-    /// CASCADE`) its messages, parts, snapshots and subagent children.
-    ///
-    /// * **Active session:** a busy turn is cancelled and awaited first; then
-    ///   the newest remaining top-level session in the workspace is activated.
-    ///   If none remains, the runtime returns to the clean new-thread state
-    ///   (`session: None`, empty sessions/messages) keeping the current mode
-    ///   for the next session.
-    /// * **Non-active session:** the active session, its runner and transcript
-    ///   are kept intact. T70: deleting a non-active session whose **own** turn
-    ///   is running is refused with `Turn is running in this session. Stop it
-    ///   first, then delete.` (no surprise cancellation); an idle session can
-    ///   be deleted even while other sessions' turns run — they keep running.
-    ///   Deleting a parent of the active child removes the child too, so the
-    ///   same replacement logic runs when the active session disappears.
-    pub async fn delete_session(&self, session_id: &str) -> Result<WorkspaceSnapshot, String> {
-        let id = parse_session_id(session_id)?;
-        // T70: whether the deletion removes the displayed session (the target
-        // itself or a parent whose cascade includes the active child). Only then
-        // do we cancel the displayed turn; deleting an idle non-active session
-        // must not disturb a running displayed turn.
-        let removes_active = {
-            let state = self.inner.lock().await;
-            let runtime = match &state.runtime {
-                Some(runtime) => Arc::clone(runtime),
-                None => return Err(state.unavailable_error()),
-            };
-            let target = runtime
-                .repository
-                .get_session(id)
-                .map_err(|error| format!("failed to load session `{id}`: {error}"))?
-                .ok_or_else(|| format!("session `{id}` was not found"))?;
-            if target.workspace_path != runtime.workspace_key {
-                return Err(format!(
-                    "session `{id}` belongs to a different workspace (`{}`)",
-                    target.workspace_path
-                ));
-            }
-            let is_active = state
-                .session
-                .as_ref()
-                .is_some_and(|session| session.id == id);
-            // A non-active running target is refused (never silently cancelled);
-            // an idle target is deletable even while other sessions run.
-            let target_running =
-                state.running.contains_key(&id) || state.pending_turns.contains(&id);
-            if target_running && !is_active {
-                return Err(
-                    "Turn is running in this session. Stop it first, then delete.".to_owned(),
-                );
-            }
-            let mut active_ancestors: Vec<Uuid> = Vec::new();
-            if let Some(active) = &state.session {
-                let all = runtime.repository.list_sessions().unwrap_or_default();
-                let mut cursor = Some(active.id);
-                while let Some(candidate) = cursor {
-                    if candidate == id {
-                        break;
-                    }
-                    let Some(record) = all.iter().find(|session| session.id == candidate) else {
-                        break;
-                    };
-                    cursor = record.parent_id;
-                    if let Some(parent) = cursor {
-                        active_ancestors.push(parent);
-                    }
-                }
-            }
-            is_active || active_ancestors.contains(&id)
-        };
-        if removes_active {
-            self.begin_transition().await?;
-        } else {
-            // Quiet transition: serialize lifecycle work without cancelling any
-            // turn (the displayed turn keeps running while an idle background
-            // session is deleted).
-            let mut state = self.inner.lock().await;
-            if state.retired {
-                return Err("the TruongCode runtime has been shut down".to_owned());
-            }
-            if state.transitioning || state.display_switching {
-                return Err(
-                    "another workspace operation is in progress; try again in a moment".to_owned(),
-                );
-            }
-            state.transitioning = true;
-        }
-        let result: Result<(), String> = async {
-            let runtime = self.require_runtime().await?;
-            let active_before = self.inner.lock().await.session.clone();
-            // T81: stop every background shell owned by the session(s) being
-            // deleted — including children removed by the parent cascade —
-            // before the rows disappear. Shells are session-scoped in memory,
-            // so an idle deleted session would otherwise keep its dev server
-            // running until the whole runtime shuts down.
-            let mut doomed = vec![id];
-            let all_sessions = runtime.repository.list_sessions().unwrap_or_default();
-            loop {
-                let before = doomed.len();
-                for session in &all_sessions {
-                    if session
-                        .parent_id
-                        .is_some_and(|parent| doomed.contains(&parent))
-                        && !doomed.contains(&session.id)
-                    {
-                        doomed.push(session.id);
-                    }
-                }
-                if doomed.len() == before {
-                    break;
-                }
-            }
-            let _ = opencode_core::background_shells::global()
-                .shutdown_sessions(&doomed, std::time::Duration::from_secs(3))
-                .await;
-            let deleted = runtime
-                .repository
-                .delete_session(id)
-                .map_err(|error| format!("failed to delete session `{id}`: {error}"))?;
-            if !deleted {
-                return Err(format!("session `{id}` was not found"));
-            }
-            self.sink.refresh_session(id);
-            // T58: drop any in-memory undo/redo branch for the deleted session
-            // (a cascade may also remove child sessions; their entries rebuild
-            // or clear lazily from the database on the next step).
-            runtime
-                .snapshot_history
-                .clear_session(&runtime.snapshot_manager, id);
-            // The active session is gone when it was the target itself, or when
-            // deleting a parent cascaded to the active subagent child.
-            let active_survived = match &active_before {
-                Some(active) => runtime
-                    .repository
-                    .get_session(active.id)
-                    .map_err(|error| format!("failed to load session `{}`: {error}", active.id))?
-                    .is_some(),
-                None => true,
-            };
-            let mut state = self.inner.lock().await;
-            if state.retired {
-                return Err("the TruongCode runtime has been shut down".to_owned());
-            }
-            if !active_survived {
-                let mut remaining: Vec<SessionRecord> = runtime
-                    .repository
-                    .list_sessions_for_workspace(&runtime.workspace_key, None)
-                    .map_err(|error| format!("failed to list sessions: {error}"))?
-                    .into_iter()
-                    .filter(|session| session.parent_id.is_none())
-                    .collect();
-                remaining.sort_by(|left, right| {
-                    right
-                        .updated_at
-                        .cmp(&left.updated_at)
-                        .then_with(|| right.created_at.cmp(&left.created_at))
-                        .then_with(|| left.id.cmp(&right.id))
-                });
-                match remaining.into_iter().next() {
-                    Some(next) => {
-                        // T65: fall back to the next session's persisted agent.
-                        let agent = persisted_agent(&runtime, &next);
-                        let runner = build_runner(&runtime, &next, &agent, next.mode);
-                        state.mode = next.mode;
-                        state.session = Some(next);
-                        state.runner = Some(Arc::new(runner));
-                        state.agent = agent;
-                    }
-                    None => {
-                        // Clean new-thread state; the next prompt creates a
-                        // fresh session with the current mode/model.
-                        state.draft_effort = None;
-                        state.session = None;
-                        state.runner = None;
-                        state.agent = DEFAULT_AGENT_ID.to_owned();
-                    }
-                }
-            }
-            state.sync_running_summary();
-            Ok(())
-        }
-        .await;
-        self.end_transition().await;
-        result?;
-        self.snapshot().await
-    }
-
     /// Resolve an absolute (or workspace-relative) file path chosen by the
     /// native picker into a `/`-separated path relative to the active
     /// workspace (T6.2 composer "Attach file…"). The target is canonicalized
@@ -9444,7 +9257,16 @@ impl AppRuntime {
     /// displayed session's pending questions are cancelled with it. Refuses
     /// concurrent lifecycle/display switches.
     async fn begin_transition(&self) -> Result<(), String> {
-        let (turn, task, subtree) = {
+        self.begin_checked_transition(|_| Ok(((), true))).await
+    }
+
+    // Claim the transition and decide whether it cancels the displayed turn
+    // under the same lock as the workspace and running-session checks.
+    async fn begin_checked_transition<T>(
+        &self,
+        check: impl FnOnce(&Inner) -> Result<(T, bool), String>,
+    ) -> Result<T, String> {
+        let (claim, turn, task, subtree) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -9455,8 +9277,13 @@ impl AppRuntime {
                     "another workspace operation is in progress; try again in a moment".to_owned(),
                 );
             }
+            let (claim, cancel_displayed) = check(&state)?;
             state.transitioning = true;
-            let displayed = state.session.as_ref().map(|session| session.id);
+            let displayed = state
+                .session
+                .as_ref()
+                .map(|session| session.id)
+                .filter(|_| cancel_displayed);
             let mut turn = None;
             let mut task = None;
             let mut subtree = Vec::new();
@@ -9470,7 +9297,7 @@ impl AppRuntime {
                 }
             }
             state.sync_running_summary();
-            (turn, task, subtree)
+            (claim, turn, task, subtree)
         };
         // T43/T70: only the cancelled displayed turn's pending questions clear;
         // other concurrent sessions' questions stay pending.
@@ -9487,7 +9314,7 @@ impl AppRuntime {
             // frontend, then shut down the turn's own runtime.
             retire_runtime(turn.bridge, Some(turn.runtime)).await;
         }
-        Ok(())
+        Ok(claim)
     }
 
     /// Leave a lifecycle transition started by [`AppRuntime::begin_transition`].

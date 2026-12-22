@@ -353,6 +353,8 @@ pub enum Effect {
         /// Trimmed, non-empty title (at most 120 characters).
         title: String,
     },
+    /// Capture an exact history revision as deletion confirmation opens.
+    PrepareSessionDelete,
     /// T117: delete the session and (through `ON DELETE CASCADE`) its child
     /// sessions, messages, snapshot rows and saved agent choice. The host
     /// refuses to delete the active session while a turn runs and stops the
@@ -1507,6 +1509,7 @@ pub struct AppState {
     /// Coordinate mapping for the last unobscured interactive frame.
     pub(super) scrollbar_input: Option<scrollbar::Pointer>,
     pub(super) tab_pointer: super::render::tab_strip::Pointer,
+    pub(super) selection: super::clipboard::selection::Selection,
     /// Per-entry overrides belong to this replay only, never to settings.
     pub(super) folded_summaries: HashMap<usize, bool>,
     /// Slash-command palette (built-ins + loaded custom commands).
@@ -1707,6 +1710,7 @@ impl AppState {
             wheel: Default::default(),
             scrollbar_input: None,
             tab_pointer: Default::default(),
+            selection: Default::default(),
             folded_summaries: HashMap::new(),
             commands: tui_builtin_commands(),
             agents: Vec::new(),
@@ -1968,6 +1972,7 @@ impl AppState {
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         self.scrollbar_input = None;
         self.tab_pointer.clear();
+        self.selection.clear();
         self.transcript.clear();
         self.restored_rows.clear();
         self.mini_turn = None;
@@ -3707,6 +3712,7 @@ impl AppState {
         self.interrupt_leader();
         self.scrollbar_input = None;
         self.tab_pointer.clear();
+        self.selection.clear();
         self.variant_request = None;
         self.interrupt_queue();
         self.model_menu.invalidate();

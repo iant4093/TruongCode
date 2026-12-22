@@ -1405,6 +1405,41 @@ fn terminal_tab_border_drag_persists_only_on_release_and_keeps_titles_private() 
 }
 
 #[test]
+fn terminal_transcript_selection_cancels_without_a_clipboard_write() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            let mut term = Pty::launch(root.path(), url, &["--replay-limit", "1"]);
+            term.wait("RECENT_REPLY");
+            term.wait("Scrollback on");
+            term.send(F12);
+            term
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(ENTER);
+        term.wait_for_draft_frame("RECENT_REPLY");
+        let (x, y) = if mini { (3, 2) } else { (1, 12) };
+        let end = x + 4;
+        let mouse = format!("\x1b[<0;{x};{y}M\x1b[<32;{end};{y}M\x1b[<0;{end};{y}m");
+        term.send(mouse.as_bytes());
+        term.wait("Ctrl+Y");
+        term.send(b"\x1b");
+        term.wait(if mini { "mini" } else { "opencode-rs" });
+        if mini {
+            term.send(F12);
+            term.wait("Scrollback on");
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert_eq!(public.matches("RECENT_REPLY").count(), usize::from(mini));
+        assert!(!public.contains("Ctrl+Y") && !public.contains("private_question"));
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]52;"));
+    }
+}
+
+#[test]
 fn terminal_vertical_tabs_keep_session_titles_private_across_resize_and_keyboard_switching() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

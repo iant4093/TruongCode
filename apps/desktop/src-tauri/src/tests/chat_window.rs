@@ -74,6 +74,8 @@ async fn detached_chat_is_bound_to_one_primary_and_never_invokes_workbench_comma
         "bootstrap",
         "send_prompt",
         "reply_permission",
+        "prepare_session_delete",
+        "discard_session_delete",
         "delete_session",
         "open_chat_window",
         "terminal_open",

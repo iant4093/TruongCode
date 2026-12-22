@@ -46,7 +46,10 @@ use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::PermissionDecision;
 use opencode_integrations::env_secrets::EnvSecretStore;
-use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository, StorageError};
+use opencode_storage::repository::{
+    DeleteReplacement, NewSession, SessionDeleteReview, SessionRecord, SqliteRepository,
+    StorageError,
+};
 
 use crate::questions::{ChannelQuestionSink, QuestionBroker, QuestionEvent};
 use crate::runtime::{exit_code_for, Runtime, EXIT_ERROR};
@@ -301,6 +304,7 @@ pub(crate) struct Host {
     /// General child is presented on the parent's overlay; questions from any
     /// other (abandoned) session are cancelled immediately.
     turn_children: HashSet<Uuid>,
+    delete_review: Option<SessionDeleteReview>,
 }
 
 impl Drop for Host {
@@ -626,6 +630,7 @@ impl Host {
             secret_store,
             secret_rx,
             turn_children: HashSet::new(),
+            delete_review: None,
         })
     }
 
@@ -864,6 +869,7 @@ impl Host {
                     false
                 };
                 if native {
+                    self.state.selection.clear();
                     self.state.prompt_images = None;
                     self.state.tab_pointer.clear();
                     self.state.scrollbar_input = None;
@@ -1090,6 +1096,23 @@ impl Host {
         }
         let clipboard = self.active_clipboard.is_some();
         if self.interrupt_clipboard(&event) {
+            self.state.selection.clear();
+            return true;
+        }
+        let selected = self.state.selection.active();
+        if clipboard
+            || self.quitting
+            || self.terminal_action.is_some()
+            || self.state.session_id != Some(self.session_id)
+            || self.state.workspace_root != self.runtime.workspace_root
+        {
+            self.state.selection.clear();
+        } else if self
+            .selection_event(&event, super::clipboard::send_reviewed)
+            .await
+        {
+            self.state.tab_pointer.clear();
+            self.state.scrollbar_input = None;
             return true;
         }
         match event {
@@ -1223,7 +1246,8 @@ impl Host {
                         self.state.scrollbar_input = None;
                         return clipboard && self.active_clipboard.is_none();
                     }
-                    return self.state.scrollbar_pointer(mouse);
+                    return self.state.scrollbar_pointer(mouse)
+                        || (selected && !self.state.selection.active());
                 }
                 self.state.handle_mouse(mouse.kind);
                 self.start_preview();
@@ -1752,6 +1776,7 @@ impl Host {
                 source,
             } => self.open_pin(session, slot, source).await,
             Effect::RenameSession { id, title } => self.rename_session(id, title),
+            Effect::PrepareSessionDelete => self.prepare_session_delete(),
             Effect::DeleteSession { id } => self.delete_session(id).await,
             Effect::RefreshSessions => self.refresh_sessions(),
             Effect::Undo => self.undo().await,
@@ -2212,6 +2237,7 @@ impl Host {
     /// empty database still opens the manager so the empty state (with its
     /// Ctrl+N hint) is visible; a list failure becomes an error notice.
     fn open_sessions(&mut self) {
+        self.delete_review = None;
         match self.session_rows() {
             Ok((sessions, archived)) => {
                 self.state.open_sessions(sessions);
@@ -2425,11 +2451,13 @@ impl Host {
     /// keeping the filter query and highlighted session. A list failure stays
     /// inline in the manager so F5 can simply be pressed again.
     fn refresh_sessions(&mut self) {
+        self.delete_review = None;
         match self.session_rows() {
             Ok((sessions, archived)) => {
                 self.state.apply_sessions_refresh(sessions);
                 self.state.set_session_archives(archived);
                 self.load_session_pins(true);
+                self.prepare_session_delete();
             }
             Err(error) => self.state.sessions_refresh_failed(format!(
                 "Could not refresh sessions: {error} — press F5 to retry"
@@ -2437,58 +2465,35 @@ impl Host {
         }
     }
 
-    /// Stage a usable replacement before deleting the displayed transcript.
-    /// In particular, a corrupt next transcript must not leave the runner
-    /// pointing at a deleted row.
-    fn replacement_session(
-        &self,
-        remaining: &[SessionRecord],
-    ) -> Result<(SessionRecord, Vec<Message>), StorageError> {
-        let repo = &self.runtime.repository;
-        if let Some(next) = remaining.iter().find(|row| row.parent_id.is_none()) {
-            return Ok((
-                next.clone(),
-                load_replay(repo, next, self.options.mini_replay)?,
-            ));
+    // Capture the revision when the question opens or the user explicitly
+    // refreshes it. A message append need not change the row timestamp.
+    fn prepare_session_delete(&mut self) {
+        self.delete_review = None;
+        let Overlay::Sessions {
+            action: crate::tui::sessions::SessionAction::ConfirmDelete { session_id, error },
+            ..
+        } = &mut self.state.overlay
+        else {
+            return;
+        };
+        match self
+            .runtime
+            .repository
+            .review_session_delete(*session_id, &self.runtime.workspace_key)
+        {
+            Ok(review) => {
+                *error = None;
+                self.delete_review = Some(review);
+            }
+            Err(reason) => {
+                *error = Some(format!(
+                    "Could not check session: {reason}. Press F5 to refresh."
+                ));
+            }
         }
-        let new = NewSession::new(
-            self.runtime.workspace_key.clone(),
-            self.runtime.model.id.clone(),
-        )
-        .with_mode(self.state.mode);
-        Ok((repo.create_session(&new)?, Vec::new()))
     }
 
     async fn delete_session(&mut self, id: Uuid) {
-        // A session can move projects, or acquire children, while the
-        // confirmation is on screen. Compare with the entire SQLite tree,
-        // including descendants outside the picker's workspace.
-        let all = match self.runtime.repository.list_sessions() {
-            Ok(rows) => rows,
-            Err(error) => {
-                self.state
-                    .session_delete_failed(id, format!("Could not check sessions: {error}"));
-                return;
-            }
-        };
-        let subtree = session_subtree_ids(&all, id);
-        let doomed: HashSet<_> = subtree.iter().copied().collect();
-        let Some(target) = all.iter().find(|row| row.id == id) else {
-            self.refresh_sessions();
-            self.state
-                .sessions_refresh_failed("Session already removed. List refreshed.".to_owned());
-            return;
-        };
-        if all
-            .iter()
-            .any(|row| doomed.contains(&row.id) && row.workspace_path != self.runtime.workspace_key)
-        {
-            self.state.session_delete_failed(
-                id,
-                "Deletion would affect another workspace. Refresh with F5.".to_owned(),
-            );
-            return;
-        }
         let Overlay::Sessions {
             sessions, action, ..
         } = &self.state.overlay
@@ -2503,11 +2508,28 @@ impl Host {
         {
             return;
         }
-        let expected: HashSet<_> = session_subtree_ids(sessions, id).into_iter().collect();
-        if expected != doomed
-            || !sessions
-                .iter()
-                .any(|row| row.id == id && row.title == target.title)
+        let repo = &self.runtime.repository;
+        let Some(review) = self
+            .delete_review
+            .as_ref()
+            .filter(|review| review.root().id == id)
+        else {
+            self.state
+                .session_delete_failed(id, "Review unavailable. Press F5 to refresh.".to_owned());
+            return;
+        };
+        let subtree: Vec<_> = review.sessions().map(|row| row.id).collect();
+        let doomed: HashSet<_> = subtree.iter().copied().collect();
+        // Compare every reviewed row, including hidden descendants. Checking
+        // only the set of IDs misses a worker reparented inside the same tree.
+        let shown: std::collections::HashMap<_, _> =
+            sessions.iter().map(|row| (row.id, row)).collect();
+        if shown.len() != sessions.len()
+            || session_subtree_ids(sessions, id).len() != doomed.len()
+            || review
+                .sessions()
+                .chain(review.ancestors())
+                .any(|row| shown.get(&row.id) != Some(&row))
         {
             self.state.session_delete_failed(
                 id,
@@ -2516,29 +2538,51 @@ impl Host {
             return;
         }
         let removes_active = doomed.contains(&self.session_id);
-        if (self.state.busy || self.active_job.is_some())
-            && (removes_active
-                || !self.turn_children.is_disjoint(&doomed)
-                || self
-                    .subtask
-                    .as_ref()
-                    .is_some_and(|child| doomed.contains(&child.child_session_id))
-                || session_subtree_ids(&all, self.session_id).contains(&id))
+        if std::iter::once(&*self)
+            .chain(self.live_tabs.values().map(Box::as_ref))
+            .any(|host| {
+                (host.state.busy || host.active_job.is_some())
+                    && (doomed.contains(&host.session_id)
+                        || !host.turn_children.is_disjoint(&doomed)
+                        || host
+                            .subtask
+                            .as_ref()
+                            .is_some_and(|child| doomed.contains(&child.child_session_id))
+                        || review
+                            .ancestors()
+                            .iter()
+                            .any(|parent| parent.id == host.session_id))
+            })
         {
             self.state
                 .session_delete_failed(id, SESSION_DELETE_BUSY_MESSAGE.to_owned());
             return;
         }
-        let title = session_display_title(&target.title).to_owned();
-        let remaining: Vec<_> = all
-            .into_iter()
-            .filter(|row| {
-                row.workspace_path == self.runtime.workspace_key && !doomed.contains(&row.id)
-            })
-            .collect();
-        let replacement = if removes_active {
-            match self.replacement_session(&remaining) {
-                Ok(next) => Some(next),
+        let title = session_display_title(&review.root().title).to_owned();
+        let mut remaining =
+            match repo.list_sessions_for_workspace(&self.runtime.workspace_key, None) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    self.state
+                        .session_delete_failed(id, format!("Could not check sessions: {error}"));
+                    return;
+                }
+            };
+        remaining.retain(|row| !doomed.contains(&row.id));
+
+        // Stage a readable fallback before deleting the displayed transcript.
+        // Only create a blank row in the actual deletion transaction.
+        let new = NewSession::new(
+            self.runtime.workspace_key.clone(),
+            self.runtime.model.id.clone(),
+        )
+        .with_mode(self.state.mode);
+        let mut messages = Vec::new();
+        let replacement = if !removes_active {
+            None
+        } else if let Some(next) = remaining.iter().find(|row| row.parent_id.is_none()) {
+            messages = match load_replay(repo, next, self.options.mini_replay) {
+                Ok(messages) => messages,
                 Err(error) => {
                     self.state.session_delete_failed(
                         id,
@@ -2546,15 +2590,23 @@ impl Host {
                     );
                     return;
                 }
-            }
+            };
+            Some(DeleteReplacement::Existing(next))
         } else {
-            None
+            Some(DeleteReplacement::New(&new))
         };
-        if let Err(error) = self.runtime.repository.delete_session(id) {
-            self.state
-                .session_delete_failed(id, format!("Could not delete the session: {error}"));
-            return;
-        }
+        let replacement = match repo.delete_session_if_current(review, replacement) {
+            Ok(next) => next,
+            Err(error) => {
+                self.delete_review = None;
+                self.state.session_delete_failed(
+                    id,
+                    format!("Could not delete the session: {error}. Press F5 to refresh."),
+                );
+                return;
+            }
+        };
+        self.delete_review = None;
         BackgroundShells::global()
             .shutdown_sessions(&subtree, Duration::from_secs(3))
             .await;
@@ -2564,7 +2616,7 @@ impl Host {
                 .snapshot_history
                 .clear_session(&self.runtime.snapshot_manager, removed);
         }
-        if let Some((next, messages)) = replacement {
+        if let Some(next) = replacement {
             if !remaining.iter().any(|row| row.id == next.id) {
                 self.runtime.announce_session(&next);
             }
@@ -3941,7 +3993,9 @@ mod tests {
     mod recent_models;
     mod saved_drafts;
     mod scrollbar;
+    mod selection;
     mod session_control;
+    mod session_delete;
     mod session_settings;
     mod sidebar;
     mod stats;

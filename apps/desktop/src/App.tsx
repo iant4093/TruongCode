@@ -63,6 +63,8 @@ import {
   deleteCustomSkill,
   deleteMcpServer,
   deleteSession,
+  discardSessionDelete,
+  prepareSessionDelete,
   exportSessionJson,
   saveSessionMarkdown,
   type SessionExportTarget,
@@ -751,6 +753,8 @@ import {
   DELETE_UNDO_LABEL,
   SESSION_DELETED_TOAST,
   createPendingDeleteController,
+  deletionReview,
+  deletionStillCurrent,
   type PendingDeleteController,
   type PendingDeleteEntry,
 } from './lib/pendingDelete';
@@ -1149,7 +1153,12 @@ interface AppState {
     pinMove?: PinGesture;
   } | null;
   /** Target of the destructive delete confirmation (T6.2). */
-  deleteTarget: { id: string; title: string } | null;
+  deleteTarget: {
+    id: string;
+    title: string;
+    review: PendingDeleteEntry['review'];
+    reviewId: string | null;
+  } | null;
   deleting: boolean;
   deleteError: string | null;
   /** T31: session tree hidden while its 8 s Undo window is open (not persisted). */
@@ -9254,22 +9263,44 @@ export function App() {
     const session =
       cur.board.sessions.find((entry) => entry.id === sessionId) ??
       (cur.board.activeSession?.id === sessionId ? cur.board.activeSession : null);
-    if (!session) {
-      pushToast('error', 'That session is no longer available.');
+    const review = deletionReview(cur.board.workspacePath, cur.board.sessions, sessionId);
+    if (!session || !review) {
+      pushToast('error', 'That session is no longer available. Refresh the session list.');
       return;
     }
     update((s) => ({
       ...s,
-      deleteTarget: { id: session.id, title: sessionTitle(session) },
+      deleteTarget: { id: session.id, title: sessionTitle(session), review, reviewId: null },
       deleteError: null,
       deleting: false,
       sessionMenu: null,
       projectMenuAnchor: null,
     }));
+    try {
+      const reviewId = await prepareSessionDelete(sessionId, review, cur.pendingDelete?.reviewId ?? null);
+      if (typeof reviewId !== 'string' || !reviewId) throw new Error('Could not prepare deletion.');
+      const { deleteTarget, board, phase } = ref.current;
+      if (deleteTarget?.review !== review || phase !== 'ready' ||
+          !deletionStillCurrent(review, board.workspacePath, board.sessions, sessionId)) {
+        retireDeleteReview(reviewId);
+        throw new Error('The chat or its workers changed. Close and review the deletion again.');
+      }
+      update((s) => ({ ...s, deleteTarget: { ...deleteTarget, reviewId } }));
+    } catch (reason) {
+      if (ref.current.deleteTarget?.review !== review) return;
+      update((s) => ({ ...s, deleteError: describeError(reason) }));
+    }
+  }
+
+  function retireDeleteReview(reviewId: string) {
+    // A dropped cancellation also expires on the host. Never commit on error.
+    void discardSessionDelete(reviewId).catch(() => undefined);
   }
 
   function closeDeleteModal() {
     if (ref.current.deleting) return;
+    const reviewId = ref.current.deleteTarget?.reviewId;
+    if (reviewId) retireDeleteReview(reviewId);
     update((s) => ({
       ...s,
       deleteTarget: null,
@@ -9279,13 +9310,12 @@ export function App() {
   }
 
   /** Build the pending-delete entry for `target` (target + transitive children). */
-  function pendingDeleteEntry(target: { id: string; title: string }): PendingDeleteEntry {
+  function pendingDeleteEntry(target: NonNullable<AppState['deleteTarget']>, reviewId: string): PendingDeleteEntry {
     const cur = ref.current;
-    const hiddenIds = sessionSubtreeIds(cur.board.sessions, target.id);
-    if (!hiddenIds.includes(target.id)) hiddenIds.push(target.id);
-    const wasActive =
-      cur.board.activeSessionId !== null && hiddenIds.includes(cur.board.activeSessionId);
-    return { sessionId: target.id, title: target.title, hiddenIds, wasActive };
+    const hiddenIds = target.review.members.map((row) => row.id);
+    const active = cur.board.activeSessionId;
+    const restoreId = active !== null && hiddenIds.includes(active) ? active : null;
+    return { sessionId: target.id, title: target.title, review: target.review, reviewId, hiddenIds, restoreId };
   }
 
   /**
@@ -9298,19 +9328,25 @@ export function App() {
   async function confirmDeleteSession() {
     const cur = ref.current;
     const target = cur.deleteTarget;
-    if (!target || cur.deleting) return;
+    if (!target?.reviewId || cur.deleting) return;
     if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
       update((s) => ({ ...s, deleteError: 'The workspace is busy; try again in a moment.' }));
       return;
     }
-    if (cur.board.busy || cur.board.cancelling) {
+    if (!deletionStillCurrent(target.review, cur.board.workspacePath, cur.board.sessions, target.id)) {
+      update((s) => ({ ...s, deleteError: 'The chat or its workers changed. Close and review the deletion again.' }));
+      return;
+    }
+    const running = new Set(runningSessionIdsOf(cur.board));
+    if (cur.board.busy || cur.board.cancelling ||
+        [...target.review.members, ...target.review.parents].some((row) => running.has(row.id))) {
       update((s) => ({
         ...s,
         deleteError: 'Turn is running. Stop it first, then delete.',
       }));
       return;
     }
-    const entry = pendingDeleteEntry(target);
+    const entry = pendingDeleteEntry(target, target.reviewId);
     update((s) => ({ ...s, deleting: true, deleteError: null }));
     try {
       pendingDeleteHomeRef.current = null;
@@ -9325,7 +9361,7 @@ export function App() {
       }));
       return;
     }
-    if (entry.wasActive) void navigateAfterPendingDelete(entry);
+    if (entry.restoreId !== null) void navigateAfterPendingDelete(entry);
   }
 
   /**
@@ -9372,17 +9408,18 @@ export function App() {
    */
   async function commitPendingDelete(entry: PendingDeleteEntry): Promise<void> {
     try {
-      const workspace = ref.current.board.workspacePath;
-      const snapshot = await deleteSession(entry.sessionId);
+      const { workspacePath: workspace, sessions } = ref.current.board;
+      if (!deletionStillCurrent(entry.review, workspace, sessions, entry.sessionId)) {
+        retireDeleteReview(entry.reviewId);
+        throw new Error('The chat or its workers changed. Review the deletion again.');
+      }
+      const snapshot = await deleteSession(entry.sessionId, entry.reviewId);
       const survivors = new Set(snapshot.sessions.map((row) => row.id));
       if (snapshot.session) survivors.add(snapshot.session.id);
       if (snapshot.workspace_path !== workspace || survivors.has(entry.sessionId)) {
         throw new Error('Could not confirm the deletion in this workspace. Refresh and try again.');
       }
       const removedIds = new Set(entry.hiddenIds);
-      for (const id of sessionSubtreeIds(ref.current.board.sessions, entry.sessionId)) {
-        removedIds.add(id);
-      }
       for (const id of survivors) removedIds.delete(id);
       const removed = [...removedIds];
       // Retire drafts only after the permanent delete succeeds. Pending
@@ -9434,8 +9471,8 @@ export function App() {
           historyCursor: sameSession ? s.historyCursor : null,
           historyDraft: sameSession ? s.historyDraft : '',
           pendingDelete: null,
-          deleting: false,
-          deleteError: null,
+          deleting: s.deleteTarget ? s.deleting : false,
+          deleteError: s.deleteTarget ? s.deleteError : null,
           ...(navigatedHome && s.view === 'home' ? { view: 'workbench' as const } : null),
           workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
           followLatest: true,
@@ -9453,8 +9490,8 @@ export function App() {
             sessions: s.board.sessions.filter((session) => !removedIds.has(session.id)),
           },
           pendingDelete: null,
-          deleting: false,
-          deleteError: null,
+          deleting: s.deleteTarget ? s.deleting : false,
+          deleteError: s.deleteTarget ? s.deleteError : null,
         }));
       }
       // T20/T31 overlay cleanup happens only now that the delete committed.
@@ -9495,8 +9532,8 @@ export function App() {
       update((s) => ({
         ...s,
         pendingDelete: null,
-        deleting: false,
-        deleteError: null,
+        deleting: s.deleteTarget ? s.deleting : false,
+        deleteError: s.deleteTarget ? s.deleteError : null,
         ...(navigatedHome && s.view === 'home' ? { view: 'workbench' as const } : null),
       }));
       pushToast('error', `Could not delete the session: ${describeError(reason)}`);
@@ -9513,6 +9550,7 @@ export function App() {
    * row is still restored).
    */
   async function undoPendingDelete(entry: PendingDeleteEntry) {
+    retireDeleteReview(entry.reviewId);
     const navigatedHome = pendingDeleteHomeRef.current === entry.sessionId;
     pendingDeleteHomeRef.current = null;
     update((s) => ({
@@ -9521,13 +9559,15 @@ export function App() {
       ...(navigatedHome && s.view === 'home' ? { view: 'workbench' as const } : null),
     }));
     const cur = ref.current;
-    if (cur.board.activeSessionId === entry.sessionId) {
-    if (cur.view !== 'workbench') update((s) => ({ ...s, view: 'workbench' }));
-    return;
-  }
-    if (!entry.wasActive) return;
+    if (entry.restoreId === null || !deletionStillCurrent(
+      entry.review, cur.board.workspacePath, cur.board.sessions, entry.sessionId,
+    )) return;
+    if (cur.board.activeSessionId === entry.restoreId) {
+      if (cur.view !== 'workbench') update((s) => ({ ...s, view: 'workbench' }));
+      return;
+    }
     if (cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy) return;
-    await handleSelectSession(entry.sessionId, { focusComposer: false });
+    await handleSelectSession(entry.restoreId, { focusComposer: false, localOnly: true });
   }
 
   // --- Project switcher / workspace ---------------------------------------
@@ -19594,8 +19634,10 @@ export function App() {
         <DeleteSessionModal
           key={state.deleteTarget.id}
           title={state.deleteTarget.title}
-          isActive={board.activeSessionId === state.deleteTarget.id}
+          isActive={state.deleteTarget.review.members.some((entry) => entry.id === board.activeSessionId)}
           remainingCount={deleteRemainingCount}
+          workerCount={state.deleteTarget.review.members.length - 1}
+          ready={state.deleteTarget.reviewId !== null}
           busy={state.deleting}
           error={state.deleteError}
           onCancel={closeDeleteModal}

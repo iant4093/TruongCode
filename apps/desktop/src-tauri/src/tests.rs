@@ -12432,9 +12432,63 @@ async fn fork_delete_and_workspace_relative_path_ipc_commands_are_registered_wit
     assert_eq!(second_fork["messages"].as_array().map(Vec::len), Some(1));
     assert_eq!(second_fork["sessions"].as_array().map(Vec::len), Some(3));
 
-    // `delete_session` takes `{ sessionId }`: non-active delete keeps the active fork.
-    let after_non_active = invoke_ipc(&webview, "delete_session", json!({"sessionId": fork_id}))
-        .expect("delete non-active over IPC");
+    let deletion = |snapshot: &Value, id: &str| {
+        let row = snapshot["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        let identity = json!({"id":row["id"],"parent_id":row["parent_id"],"created_at":row["created_at"],
+            "updated_at":row["updated_at"],"title":row["title"]});
+        json!({"sessionId":id,"review":{"workspace":snapshot["workspace_path"],"members":[identity],"parents":[]}})
+    };
+    // The WebView cannot omit, truncate, duplicate or change the review.
+    let request = deletion(&second_fork, &fork_id);
+    let mut absent_parent = request.clone();
+    absent_parent["review"]["members"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("parent_id");
+    let mut duplicate = request.clone();
+    duplicate["review"]["members"]
+        .as_array_mut()
+        .unwrap()
+        .push(request["review"]["members"][0].clone());
+    let mut stale = request.clone();
+    stale["review"]["workspace"] = json!("/other");
+    for bad in [
+        json!({"sessionId":fork_id}),
+        absent_parent,
+        duplicate,
+        stale,
+    ] {
+        invoke_ipc(&webview, "prepare_session_delete", bad).expect_err("unreviewed deletion");
+    }
+    invoke_ipc(&webview, "delete_session", request.clone())
+        .expect_err("review metadata cannot replace approval");
+    invoke_ipc(&webview, "delete_session", json!({"sessionId":fork_id}))
+        .expect_err("missing ticket");
+    let confirm = |args: Value| {
+        let id = args["sessionId"].clone();
+        let token = invoke_ipc(&webview, "prepare_session_delete", args).expect("prepare deletion");
+        assert!(Uuid::parse_str(token.as_str().unwrap()).is_ok());
+        json!({"sessionId":id,"reviewId":token})
+    };
+    let cancelled = confirm(request.clone());
+    invoke_ipc(
+        &webview,
+        "discard_session_delete",
+        json!({"reviewId":cancelled["reviewId"]}),
+    )
+    .unwrap();
+    invoke_ipc(&webview, "delete_session", cancelled).expect_err("cancelled review");
+    let request = confirm(request);
+    let replay = request.clone();
+    // A reviewed non-active delete keeps the active fork.
+    let after_non_active =
+        invoke_ipc(&webview, "delete_session", request).expect("delete non-active over IPC");
+    invoke_ipc(&webview, "delete_session", replay).expect_err("replayed ticket");
     assert_eq!(after_non_active["session"]["id"], second_id.as_str());
     assert_eq!(
         after_non_active["sessions"].as_array().map(Vec::len),
@@ -12447,15 +12501,23 @@ async fn fork_delete_and_workspace_relative_path_ipc_commands_are_registered_wit
         .all(|session| session["id"] != fork_id.as_str()));
 
     // Active delete activates the newest remaining top-level thread (source).
-    let after_active = invoke_ipc(&webview, "delete_session", json!({"sessionId": second_id}))
-        .expect("delete active over IPC");
+    let after_active = invoke_ipc(
+        &webview,
+        "delete_session",
+        confirm(deletion(&after_non_active, &second_id)),
+    )
+    .expect("delete active over IPC");
     assert_eq!(after_active["session"]["id"], source_id.as_str());
     assert_eq!(after_active["sessions"].as_array().map(Vec::len), Some(1));
     assert_eq!(after_active["messages"].as_array().map(Vec::len), Some(1));
 
     // Deleting the last session clears to the clean new-thread snapshot.
-    let empty = invoke_ipc(&webview, "delete_session", json!({"sessionId": source_id}))
-        .expect("delete last over IPC");
+    let empty = invoke_ipc(
+        &webview,
+        "delete_session",
+        confirm(deletion(&after_active, &source_id)),
+    )
+    .expect("delete last over IPC");
     assert!(empty["session"].is_null());
     assert_eq!(empty["sessions"].as_array().map(Vec::len), Some(0));
     assert_eq!(empty["messages"].as_array().map(Vec::len), Some(0));
@@ -12464,8 +12526,8 @@ async fn fork_delete_and_workspace_relative_path_ipc_commands_are_registered_wit
     // Unknown / malformed ids are clean IPC errors; camelCase is the contract.
     let unknown = invoke_ipc(
         &webview,
-        "delete_session",
-        json!({"sessionId": Uuid::new_v4().to_string()}),
+        "prepare_session_delete",
+        json!({"sessionId": Uuid::new_v4().to_string(), "review":deletion(&after_active,&source_id)["review"]}),
     )
     .expect_err("unknown delete id");
     assert!(
@@ -12484,8 +12546,12 @@ async fn fork_delete_and_workspace_relative_path_ipc_commands_are_registered_wit
             .contains("invalid session id"),
         "{malformed}"
     );
-    let wrong_case = invoke_ipc(&webview, "delete_session", json!({"session_id": source_id}))
-        .expect_err("snake_case session_id is not the JS invoke contract");
+    let wrong_case = invoke_ipc(
+        &webview,
+        "delete_session",
+        json!({"session_id": source_id, "reviewId":Uuid::new_v4()}),
+    )
+    .expect_err("snake_case session_id is not the JS invoke contract");
     assert!(wrong_case.is_string() || wrong_case.is_object());
 
     // `workspace_relative_path` takes `{ path }` and returns the normalized
@@ -30288,6 +30354,28 @@ async fn deleting_a_session_kills_its_background_shells() {
     #[cfg(unix)]
     assert!(test_process_alive(pid));
 
+    // A change after confirmation must not kill a job, even when a
+    // fresh confirmation could legitimately remove this chat.
+    let owner = accepted.session_id.to_string();
+    let ticket = runtime
+        .prepare_session_delete(
+            &owner,
+            session_delete::request(&fixture, &[accepted.session_id], &[]),
+            None,
+        )
+        .await
+        .unwrap();
+    add_snapshot_row(&fixture, accepted.session_id, "new recovery point", 17);
+    assert!(runtime
+        .delete_reviewed_session(&owner, ticket)
+        .await
+        .is_err());
+    assert!(BackgroundShells::global()
+        .find(accepted.session_id, &workspace, &shell_id)
+        .is_some());
+    #[cfg(unix)]
+    assert!(test_process_alive(pid));
+
     runtime
         .delete_session(&accepted.session_id.to_string())
         .await
@@ -36660,6 +36748,7 @@ mod move_review;
 mod reload;
 mod remote_target;
 mod session_control;
+mod session_delete;
 mod session_effort;
 mod settings_window;
 mod stats;

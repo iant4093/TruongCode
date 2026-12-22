@@ -42,11 +42,15 @@ use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 mod chat_window;
 mod goals;
 mod move_session;
+mod session_delete;
+#[cfg(test)]
+mod session_delete_tests;
 mod worker_tree;
 mod workers;
 pub use chat_window::{ChatWindowHistory, ChatWindowMessage};
 pub use goals::SessionGoal;
 pub use move_session::SessionMoveReview;
+pub use session_delete::{DeleteReplacement, SessionDeleteReview};
 pub use workers::{WorkerInventory, WorkerRecord};
 
 // Read-modify-write transactions reserve the writer slot before their
@@ -86,6 +90,12 @@ pub enum StorageError {
     /// The selected transcript, descendant set or undo history changed during review.
     #[error("the session changed while preparing its move: {0}")]
     SessionMoveChanged(Uuid),
+    /// This session, its parent chain or a descendant changed before deletion.
+    #[error("session changed or belongs to a different workspace: {0}")]
+    SessionDeleteChanged(Uuid),
+    /// A live worker lease in the reviewed family would be removed.
+    #[error("session still has a running worker: {0}")]
+    SessionDeleteBusy(Uuid),
     /// [`SqliteRepository::append_message`] was called with an id that is already stored.
     #[error("message already exists: {0}; use `save_message` to rewrite it")]
     MessageAlreadyExists(Uuid),
@@ -316,6 +326,43 @@ pub struct SessionMoveOutcome {
     pub changed: bool,
 }
 
+fn session_record(new: &NewSession) -> SessionRecord {
+    let now = now_millis();
+    SessionRecord {
+        id: Uuid::new_v4(),
+        parent_id: new.parent_id,
+        title: new.title.clone(),
+        workspace_path: new.workspace_path.clone(),
+        mode: new.mode,
+        model_id: new.model_id.clone(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn insert_session_row(
+    transaction: &Transaction<'_>,
+    record: &SessionRecord,
+) -> Result<(), StorageError> {
+    transaction
+        .prepare(
+            "INSERT INTO sessions
+                    (id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?
+        .insert(params![
+            record.id.to_string(),
+            record.parent_id.map(|parent_id| parent_id.to_string()),
+            record.title,
+            record.workspace_path,
+            record.mode.as_str(),
+            record.model_id,
+            record.created_at,
+            record.updated_at,
+        ])?;
+    Ok(())
+}
+
 impl SqliteRepository {
     /// Persist a new session and return the stored record.
     ///
@@ -368,39 +415,15 @@ impl SqliteRepository {
                 value: "primary chat required".into(),
             });
         }
-        let now = now_millis();
-        let record = SessionRecord {
-            id: Uuid::new_v4(),
-            parent_id: new.parent_id,
-            title: new.title.clone(),
-            workspace_path: new.workspace_path.clone(),
-            mode: new.mode,
-            model_id: new.model_id.clone(),
-            created_at: now,
-            updated_at: now,
-        };
+        let record = session_record(new);
+        let now = record.created_at;
         let mut connection = self.lock()?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(parent_id) = record.parent_id {
             ensure_session_exists(&transaction, parent_id)?;
         }
-        transaction
-            .prepare(
-                "INSERT INTO sessions
-                    (id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )?
-            .insert(params![
-                record.id.to_string(),
-                record.parent_id.map(|parent_id| parent_id.to_string()),
-                record.title,
-                record.workspace_path,
-                record.mode.as_str(),
-                record.model_id,
-                record.created_at,
-                record.updated_at,
-            ])?;
+        insert_session_row(&transaction, &record)?;
         if let Some(agent) = agent {
             transaction
                 .prepare(

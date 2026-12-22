@@ -14,6 +14,8 @@ export function DeleteSessionModal({
   title,
   isActive,
   remainingCount,
+  workerCount,
+  ready,
   busy,
   error,
   onCancel,
@@ -25,6 +27,8 @@ export function DeleteSessionModal({
   isActive: boolean;
   /** Other top-level threads left in the workspace. */
   remainingCount: number;
+  workerCount: number;
+  ready: boolean;
   busy: boolean;
   error: string | null;
   onCancel: () => void;
@@ -108,9 +112,14 @@ export function DeleteSessionModal({
           </span>
           <h3 id="delete-session-title">{copy.heading}</h3>
         </div>
-        <p id="delete-session-desc">{copy.description}</p>
+        <p id="delete-session-desc" role="status">
+          {ready ? copy.description : error ? 'Deletion is unavailable.' : 'Checking the session and its workers…'}
+        </p>
         <p id="delete-session-footnote" className="delete-dialog-footnote">
-          {copy.footnote}
+          {ready && workerCount > 0 && (
+            <>{workerCount} {workerCount === 1 ? 'worker chat' : 'worker chats'} will also be deleted. </>
+          )}
+          {ready && copy.footnote}
         </p>
         {error !== null && (
           <div className="error-banner workspace-inline-error delete-inline-error" role="alert">
@@ -137,7 +146,7 @@ export function DeleteSessionModal({
             type="button"
             className="button button-danger"
             onClick={onConfirm}
-            disabled={busy}
+            disabled={busy || !ready}
             title="Delete this session (undo for 8 seconds)"
           >
             {busy ? <Spinner size={14} /> : <Trash2 size={14} aria-hidden="true" />}

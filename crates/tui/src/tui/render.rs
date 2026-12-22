@@ -30,6 +30,7 @@ use opencode_core::permission::engine::requires_one_time_consent;
 use opencode_core::permission::{PermissionAction, PermissionDecision, PermissionRequest};
 use opencode_core::todo::TodoStatus;
 
+use crate::tui::clipboard::selection::Projection as TextProjection;
 use crate::tui::completions::{BuiltinCommand, FileMatch, MAX_COMPLETION_ITEMS};
 use crate::tui::display::Setting;
 use crate::tui::input::{EDIT_BINDINGS, KEY_BINDINGS};
@@ -101,6 +102,9 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    if !state.selectable_chat() {
+        state.selection.clear();
+    }
     if !state.tab_pointer_ready() {
         state.tab_pointer.clear();
     }
@@ -396,7 +400,11 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
     if let Some(navigation) = modals.navigation {
         navigation.apply(state);
     }
+    if viewport.is_none() {
+        state.selection.clear();
+    }
     if let Some(viewport) = viewport {
+        state.selection.bind(viewport.selection);
         state.transcript_width = viewport.width;
         if let Some(cache) = &mut state.session_images {
             cache.visible = viewport.images;
@@ -415,6 +423,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
 }
 
 struct Viewport {
+    selection: Option<TextProjection>,
     images: Vec<super::media::Source>,
     track: Option<Track>,
     width: usize,
@@ -564,6 +573,15 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
     }
     let surface = Style::new().bg(theme.surface).fg(theme.text);
     frame.render_widget(Block::new().style(surface), area);
+    if state.selectable_chat() && state.selection.active() {
+        let cue = if state.view.copy_on_select {
+            " Release to copy · Esc cancel"
+        } else {
+            " Ctrl+Y copy · Esc cancel"
+        };
+        frame.render_widget(Paragraph::new(cue).style(theme.keycap()), area);
+        return;
+    }
     let badge = theme.mode_badge(state.mode);
     let separator = Style::new().fg(theme.border).bg(theme.surface);
     let workspace_style = Style::new().fg(theme.muted).bg(theme.surface);
@@ -892,11 +910,15 @@ fn render_transcript(
             }
         }
     }
+    let selection = TextProjection::capture(state, content, top, &starts, &lines);
     let visible: Vec<Line<'static>> = lines.into_iter().skip(top).take(height).collect();
     frame.render_widget(
         Paragraph::new(Text::from(visible)).style(theme.base()),
         content,
     );
+    if let Some(map) = &selection {
+        state.selection.highlight(state, frame, map);
+    }
     let visible_images = images.paint(frame, content, state, theme, top);
     let track = if scrollbar && total > height {
         let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
@@ -922,6 +944,7 @@ fn render_transcript(
     // direction immediately scrolls even after holding PageUp.
     let entry = starts.partition_point(|&start| start <= top).checked_sub(1);
     Some(Viewport {
+        selection,
         images: visible_images,
         track,
         width,
@@ -949,7 +972,12 @@ pub fn transcript_lines(
     )
 }
 
-fn message_body(state: &AppState, text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+pub(super) fn message_body(
+    state: &AppState,
+    text: &str,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     if state.view.markdown_source {
         render_text_block(text, width, theme.base(), &[])
     } else {

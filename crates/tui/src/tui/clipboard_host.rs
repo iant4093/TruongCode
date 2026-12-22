@@ -1,12 +1,12 @@
 //! A parsed copy effect is not authorization. Dispatch only from the same
 //! physical Enter that submitted an eligible draft in the foreground chat.
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
 
 use super::{Host, NoticeKind};
 use crate::{
     runtime::aside::Guard,
     tui::{
-        clipboard::{checked, Intent, DIRECT},
+        clipboard::{checked, selection::Action, Intent, DIRECT},
         state::CopyTarget,
     },
 };
@@ -47,6 +47,11 @@ impl Host {
         {
             return Err(DIRECT);
         }
+        checked(&self.state, target, &self.copy_guard()?)
+    }
+
+    fn copy_guard(&self) -> Result<Guard, &'static str> {
+        let state = &self.state;
         const STALE: &str = "Copy requires an idle, visible chat. Your draft was kept.";
         if self.quitting
             || self.active_job.is_some()
@@ -77,8 +82,32 @@ impl Host {
         {
             return Err(STALE);
         }
-        let guard = Guard::new(&self.runtime, &self.secret_store)?;
-        checked(&self.state, target, &guard)
+        Guard::new(&self.runtime, &self.secret_store)
+    }
+
+    pub(super) async fn selection_event(
+        &mut self,
+        event: &Event,
+        send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
+    ) -> bool {
+        match self.state.selection_action(event) {
+            Action::Skip => return false,
+            Action::Changed => return true,
+            Action::Copy => {}
+        }
+        let text = self
+            .copy_guard()
+            .and_then(|guard| self.state.selection.checked(&self.state, &guard));
+        self.state.selection.clear();
+        let (kind, notice) = match text {
+            Err(reason) => (NoticeKind::Warning, reason),
+            Ok(text) => match send(&text).await {
+                Ok(note) => (NoticeKind::Info, note),
+                Err(_) => (NoticeKind::Error, "Clipboard unavailable."),
+            },
+        };
+        self.state.push_notice(kind, notice);
+        true
     }
 
     pub(super) async fn copy_from_key(

@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import type { AgentEvent } from '../contract';
 import { loadDrafts, saveDrafts } from '../lib/drafts';
 import { loadQueueStore, saveQueueStore } from '../lib/followups';
 import { DELETE_UNDO_MS } from '../lib/pendingDelete';
@@ -14,7 +15,13 @@ import { CHILD_SESSION_ID, SESSION_ID_2, session, snapshot } from './fixtures';
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+let receive: ((event: { payload: AgentEvent }) => void) | null = null;
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, listener: typeof receive) => {
+    if (name === 'agent-event') receive = listener;
+    return () => {};
+  },
+}));
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 
 const chat = session();
@@ -28,6 +35,7 @@ const drafts = { [primary]: 'Keep this', [other]: 'Remove this', [worker]: 'Chil
 const queues = { [worker]: [{ id: 'task', text: 'Follow-up', createdAt: 20 }] };
 const book = { entries: [{ workspace: '/work/other', text: 'New draft' }] };
 const remove = vi.fn();
+const prepare = vi.fn();
 const scroll = Element.prototype.scrollIntoView;
 let host: HTMLDivElement;
 let root: Root;
@@ -44,10 +52,13 @@ beforeEach(async () => {
     { id: 'active', sessionId: chat.id }, { id: 'other', sessionId: parent.id },
   ] });
   remove.mockReset().mockResolvedValue(snapshot());
+  prepare.mockReset().mockResolvedValue('review');
   invoke.mockReset().mockImplementation(async (name: string, args) => {
     switch (name) {
       case 'bootstrap': return current;
-      case 'load_session': return { ...current, session: args.sessionId === chat.id ? chat : parent };
+      case 'load_session': return { ...current, session: current.sessions.find((row) => row.id === args.sessionId)! };
+      case 'prepare_session_delete': return prepare(args);
+      case 'discard_session_delete': return;
       case 'delete_session': return remove(args.sessionId);
       case 'get_session_archives': return {};
       case 'set_session_archived': return;
@@ -147,4 +158,90 @@ it.each(['archive', 'hide'])('keeps drafts and queues on %s', async (name) => {
   expect(remove).not.toHaveBeenCalled();
   expect(loadDrafts()).toEqual(drafts);
   expect(loadQueueStore()).toEqual(queues);
+});
+
+
+const confirmButton = () => document.querySelector<HTMLButtonElement>('.delete-dialog .button-danger')!;
+const discarded = () => invoke.mock.calls.filter(([cmd]) => cmd === 'discard_session_delete').map(([, args]) => args.reviewId);
+const renameChild = () => act(async () => {
+  receive?.({ payload: {
+    type: 'session_updated', session_id: child.id, title: 'Changed worker', updated_at: child.updated_at + 1,
+  } });
+});
+
+it('shows the full worker count, sends metadata only and commits with the exact opaque ticket', async () => {
+  await arm();
+  const identity = ({ id, title, created_at, updated_at, parent_id }: typeof parent) =>
+    ({ id, title, created_at, updated_at, parent_id });
+  expect(prepare).toHaveBeenCalledExactlyOnceWith({
+    sessionId: parent.id, pendingReviewId: null,
+    review: { workspace: current.workspace_path, members: [identity(parent), identity(child)], parents: [] },
+  });
+  await expire();
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === 'delete_session'))
+    .toEqual([['delete_session', { sessionId: parent.id, reviewId: 'review' }]]);
+  expect(discarded()).toEqual([]);
+});
+
+it('keeps Cancel available while checking, discards a late ticket and leaves the new dialog alone', async () => {
+  let finish!: (ticket: string) => void;
+  prepare.mockReturnValueOnce(new Promise<string>((done) => { finish = done; }));
+  await action('delete');
+  expect(confirmButton().disabled).toBe(true);
+  expect(document.activeElement?.textContent).toBe('Cancel');
+  expect(document.querySelector('.delete-dialog')?.textContent).toContain('Checking');
+  await click('.delete-dialog .button-danger');
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+  expect(document.querySelector('.delete-dialog')).toBeNull();
+  await action('delete');
+  expect(confirmButton().disabled).toBe(false);
+  expect(document.querySelector('.delete-dialog')?.textContent).toContain('1 worker chat');
+  await act(async () => { finish('cancelled'); });
+  expect(discarded()).toEqual(['cancelled']);
+  await click('.delete-dialog .button:not(.button-danger)');
+  expect(discarded()).toEqual(['cancelled', 'review']);
+  expect(remove).not.toHaveBeenCalled();
+});
+
+it('can close and recheck after a native refusal and discards a confirmed ticket on Undo', async () => {
+  prepare.mockRejectedValueOnce(new Error('Worker is busy'));
+  await action('delete');
+  expect(confirmButton().disabled).toBe(true);
+  expect(document.querySelector('.delete-inline-error')?.textContent).toContain('Worker is busy');
+  await click('.delete-dialog .button:not(.button-danger)');
+  await arm();
+  await click('[aria-label="Undo delete session"]');
+  expect(discarded()).toEqual(['review']);
+  expect(loadDrafts()).toEqual(drafts);
+});
+
+it.each(['preparing', 'confirming', 'undoing'])('rejects a late worker change while %s', async (phase) => {
+  let finish!: (ticket: string) => void;
+  if (phase === 'preparing') prepare.mockReturnValueOnce(new Promise<string>((done) => { finish = done; }));
+  if (phase === 'undoing') await arm();
+  else await action('delete');
+  await renameChild();
+  if (phase === 'preparing') await act(async () => { finish('review'); });
+  if (phase === 'undoing') await expire();
+  else {
+    await click('.delete-dialog .button-danger');
+    expect(document.querySelector('.delete-inline-error')?.textContent).toContain('changed');
+    await click('.delete-dialog .button:not(.button-danger)');
+  }
+  expect(discarded()).toEqual(['review']);
+  expect(remove).not.toHaveBeenCalled();
+  expect(loadDrafts()).toEqual(drafts);
+  expect(loadQueueStore()).toEqual(queues);
+});
+
+
+it('restores the exact active worker when undoing a parent deletion', async () => {
+  await click('.session-row[data-session-id="' + child.id + '"]');
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === 'load_session').at(-1)?.[1]).toMatchObject({ sessionId: child.id });
+  await arm();
+  expect(document.querySelector('.session-row.is-active')?.getAttribute('data-session-id')).toBe(chat.id);
+  await click('[aria-label="Undo delete session"]');
+  expect(document.querySelector('.session-row.is-active')?.getAttribute('data-session-id')).toBe(child.id);
+  expect(loadDrafts()).toEqual(drafts);
+  expect(remove).not.toHaveBeenCalled();
 });

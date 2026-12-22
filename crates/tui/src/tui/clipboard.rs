@@ -1,6 +1,7 @@
 //! Explicit terminal copy commands. Only inspect the already displayed
 //! transcript, never reload history omitted by Mini or copy tool payloads.
 pub(super) mod image;
+pub(super) mod selection;
 #[cfg(any(windows, test))]
 mod windows;
 

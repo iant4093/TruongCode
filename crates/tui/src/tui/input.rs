@@ -166,7 +166,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     #[cfg(unix)]
     ("Ctrl+Z", "Suspend · return with fg"),
     ("F5 or /skills", "Search and insert a skill at the cursor"),
-    ("Mouse wheel", "Scroll the transcript"),
+    ("Mouse wheel", "Scroll the transcript · drag, Ctrl+Y to copy"),
     ("F2 / Shift+F2", "Next / previous recent model"),
     ("Ctrl+X M or /model", "Find a model · Ctrl+F favorite · Ctrl+A connect"),
     ("Ctrl+X I or /media", "View attachments · ← / → to browse"),
@@ -2022,7 +2022,9 @@ impl AppState {
                     }];
                 }
                 KeyCode::Delete => {
-                    self.begin_session_delete();
+                    if self.begin_session_delete() {
+                        return vec![Effect::PrepareSessionDelete];
+                    }
                 }
                 KeyCode::Backspace => {
                     self.backspace_session_filter();

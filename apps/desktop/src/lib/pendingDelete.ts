@@ -14,6 +14,52 @@
 // Pure state machine with injectable timers: no React/DOM/Tauri here so Vitest
 // can drive it with a manual scheduler or `vi.useFakeTimers`.
 
+import type { DeleteIdentity, SessionDeleteRequest, SessionDto } from '../contract';
+import { sessionSubtreeIds } from './sessions';
+
+function identity({ id, parent_id, created_at, updated_at, title }: SessionDto): DeleteIdentity {
+  return { id, parent_id, created_at, updated_at, title };
+}
+
+/** Use the complete workspace list, including hidden and archived workers.
+ * Copy only the review metadata, never the live row or transcript. */
+export function deletionReview(
+  workspace: string, rows: readonly SessionDto[], id: string,
+): SessionDeleteRequest | null {
+  const index = new Map(rows.map((row) => [row.id, row]));
+  const selected = index.get(id);
+  if (!workspace || !selected || index.size !== rows.length) return null;
+  const ids = sessionSubtreeIds(rows, id);
+  const members = ids.map((key) => identity(index.get(key)!));
+  const seen = new Set(ids);
+  const parents: DeleteIdentity[] = [];
+  let parent = selected.parent_id;
+  while (parent !== null) {
+    const row = index.get(parent);
+    if (!row || seen.has(parent)) return null;
+    seen.add(parent);
+    parents.push(identity(row));
+    parent = row.parent_id;
+  }
+  return { workspace, members, parents };
+}
+
+export function deletionStillCurrent(
+  review: SessionDeleteRequest, workspace: string, rows: readonly SessionDto[], id: string,
+): boolean {
+  if (review.workspace !== workspace) return false;
+  const current = deletionReview(workspace, rows, id);
+  if (!current || current.members.length !== review.members.length || current.parents.length !== review.parents.length) {
+    return false;
+  }
+  const index = new Map([...current.members, ...current.parents].map((row) => [row.id, row]));
+  return [...review.members, ...review.parents].every((row) => {
+    const now = index.get(row.id);
+    return now && row.title === now.title && row.created_at === now.created_at &&
+      row.updated_at === now.updated_at && row.parent_id === now.parent_id;
+  });
+}
+
 /** OpenCode's session-delete undo window, 8 seconds. */
 export const DELETE_UNDO_MS = 8000;
 export const DELETE_UNDO_SECONDS = DELETE_UNDO_MS / 1000;
@@ -23,11 +69,13 @@ export const SESSION_DELETED_TOAST = 'Session deleted.';
 /** The session tree hidden while its delete is waiting for the undo window. */
 export interface PendingDeleteEntry {
   sessionId: string;
+  review: SessionDeleteRequest;
+  reviewId: string;
   title: string;
   /** Target + every descendant id hidden from lists while pending. */
   hiddenIds: string[];
-  /** The active session was in the deleted tree when Delete was confirmed. */
-  wasActive: boolean;
+  /** Exact active chat in this tree, including a nested worker. */
+  restoreId: string | null;
 }
 
 /** Minimal timer surface so tests can inject a manual clock. */
