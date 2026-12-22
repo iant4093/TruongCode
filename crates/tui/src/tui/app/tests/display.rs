@@ -69,19 +69,20 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 40 }
+        Overlay::Transcript { selected: 41 }
     ));
-    assert_eq!(Setting::ALL[40], Setting::Colors);
+    assert_eq!(Setting::ALL[41], Setting::Colors);
     press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 39 }
+        Overlay::Transcript { selected: 40 }
     ));
-    assert_eq!(Setting::ALL[39], Setting::TurnSummary);
+    assert_eq!(Setting::ALL[40], Setting::TurnSummary);
     for (index, expected) in [
-        (38, Setting::MiniFooter),
-        (37, Setting::MiniReplies),
-        (36, Setting::MiniReplay),
+        (39, Setting::MiniFooter),
+        (38, Setting::MiniReplies),
+        (37, Setting::MiniReplay),
+        (36, Setting::NewChatLocation),
         (35, Setting::OutputRate),
         (34, Setting::CopySelection),
         (33, Setting::SessionImages),
@@ -136,9 +137,15 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
         (KeyCode::Down, 33, Setting::SessionImages, "Session images"),
         (KeyCode::Down, 34, Setting::CopySelection, "Copy selection"),
         (KeyCode::Down, 35, Setting::OutputRate, "Output rate"),
-        (KeyCode::Down, 36, Setting::MiniReplay, "Mini replay"),
-        (KeyCode::Down, 37, Setting::MiniReplies, "Mini replies"),
-        (KeyCode::Down, 38, Setting::MiniFooter, "Mini footer"),
+        (
+            KeyCode::Down,
+            36,
+            Setting::NewChatLocation,
+            "New chat location",
+        ),
+        (KeyCode::Down, 37, Setting::MiniReplay, "Mini replay"),
+        (KeyCode::Down, 38, Setting::MiniReplies, "Mini replies"),
+        (KeyCode::Down, 39, Setting::MiniFooter, "Mini footer"),
     ] {
         press(&mut host, key).await;
         let Overlay::Transcript { selected } = host.state.overlay else {
@@ -152,14 +159,14 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::Down).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 39 }
+        Overlay::Transcript { selected: 40 }
     ));
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 40 }
+        Overlay::Transcript { selected: 41 }
     ));
-    assert_eq!(Setting::ALL[40], Setting::Colors);
+    assert_eq!(Setting::ALL[41], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -233,6 +240,7 @@ async fn palette_finds_display_toggles_without_editing_or_sending_drafts() {
         Setting::MiniFooter,
         Setting::CopySelection,
         Setting::OutputRate,
+        Setting::NewChatLocation,
         Setting::MiniReplay,
         Setting::MiniReplies,
         Setting::SessionImages,

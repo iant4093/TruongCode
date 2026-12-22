@@ -337,6 +337,10 @@ import { MoveSessionModal } from './components/MoveSessionModal';
 import { NoticeBanner } from './components/Notice';
 import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
+import { ProjectNameDialog, type ProjectNameTarget } from './components/ProjectNameDialog';
+import {
+  loadProjectNames, namedProjects, PROJECT_NAMES_KEY, saveProjectName, validProjectNamePath, type ProjectNames,
+} from './lib/projectNames';
 import { QuickOpen } from './components/QuickOpen';
 import { QuestionBanner, QuestionDock } from './components/QuestionDock';
 import { SecretEditorModal } from './components/SecretEditorModal';
@@ -1077,6 +1081,8 @@ interface AppState {
   mcpBinding: ReturnType<typeof bindMcpDraft>;
   /** Recent projects from session history for the shared project switcher. */
   projects: ProjectDto[];
+  projectNames: ProjectNames;
+  projectNameTarget: ProjectNameTarget | null;
   /** Trigger element of the open recent-project menu (null when closed). */
   projectMenuAnchor: HTMLElement | null;
   /** T37: worktrees of the active Git repository (null before load / non-git). */
@@ -1305,6 +1311,7 @@ const TAB_MENU_ICONS: Record<string, ContextMenuIcon> = {
 };
 const PROJECT_MENU_ICONS: Record<string, ContextMenuIcon> = {
   'project-open': FolderOpen,
+  'project-name': Pencil,
   'project-search': Search,
   'project-read': CheckCircle2,
   'project-switch': ChevronsUpDown,
@@ -1492,6 +1499,15 @@ function sectionActionBlocked(state: AppState) {
     s.renameOpen || s.deleteTarget || s.rewindTarget || s.moveTarget || s.fast?.status === 'confirming';
 }
 
+function ownsProjectName(s: AppState, target: ProjectNameTarget) {
+  if (s.view !== target.view || s.composerOwner !== target.owner || s.board.workspacePath !== target.workspace ||
+      s.overview?.workspace_path !== target.workspace || s.tabSectionDialog || s.settingsProjectAdding ||
+      (target.view === 'settings' && s.settingsTab !== 'projects') ||
+      sectionActionBlocked(s.projectNameTarget ? { ...s, projectNameTarget: null } : s)) return false;
+  const projects = s.overview.projects.filter((row) => row.path === target.path);
+  return projects.length === 1 && projects[0]?.name === target.folder;
+}
+
 function archiveBlocked(s: AppState) {
   return !!(sectionActionBlocked(s) || s.tabSelection || s.tabSectionDialog || s.sessionMenu ||
     s.projectMenuAnchor || s.worktreeMenuAnchor || s.setupFromComposer || s.secretReview ||
@@ -1514,7 +1530,7 @@ function sameFileOwner(a: AppState, b: AppState) {
 }
 
 function displayTransitionLocked(cur: AppState, restoring = false): boolean {
-  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.pinFolderDialog ||
+  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.pinFolderDialog || !!cur.projectNameTarget ||
     !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs || !!cur.workerActivity || !!cur.workspaceStats || !!cur.sideQuestion || !!cur.goalSession ||
     (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
@@ -1859,6 +1875,8 @@ function initialAppState(): AppState {
     composerMenu: null,
     mcpBinding: null,
     projects: [],
+    projectNames: loadProjectNames(),
+    projectNameTarget: null,
     projectMenuAnchor: null,
     worktrees: null,
     worktreesLoading: false,
@@ -2366,6 +2384,9 @@ export function App() {
     if (prior.sessionUi.pinned !== next.sessionUi.pinned ||
         prior.sessionUi.pinFolders !== next.sessionUi.pinFolders ||
         prior.sessionUi.pinOrder !== next.sessionUi.pinOrder) pinRevision.current++;
+    if (next.projectNameTarget && !ownsProjectName(next, next.projectNameTarget)) {
+      next = { ...next, projectNameTarget: null };
+    }
     if (next.pinFolderDialog && (changedOwner || prior.view !== next.view ||
         sectionActionBlocked({ ...next, pinFolderDialog: null }) || !pinDialogCurrent(next, next.pinFolderDialog))) {
       next = { ...next, pinFolderDialog: null };
@@ -4203,6 +4224,15 @@ export function App() {
   // Best-effort: a failed refresh keeps the previous list, and the menu always
   // synthesizes the current workspace so switching can never be blocked. Stale
   // responses from an older request are dropped by sequence number.
+  useEffect(() => {
+    const changed = (event: StorageEvent) => {
+      if (event.key === null || event.key === PROJECT_NAMES_KEY) {
+        update((s) => ({ ...s, projectNames: loadProjectNames() }));
+      }
+    };
+    window.addEventListener('storage', changed);
+    return () => window.removeEventListener('storage', changed);
+  }, [update]);
   const projectsAtRef = useRef(0);
   const projectRequestSeqRef = useRef(0);
   const projectRead = useRef(0);
@@ -11726,6 +11756,38 @@ export function App() {
     });
   }
 
+  function projectNameEditable(s: AppState, target: ProjectNameTarget) {
+    return !document.hidden && !s.overviewLoading && !s.overviewError &&
+      target.anchor.isConnected && target.anchor.matches('button:enabled') &&
+      target.anchor.dataset.projectPath === target.path && validProjectNamePath(target.path) &&
+      s.projectNames.get(target.path) === target.before && ownsProjectName(s, target);
+  }
+
+  function finishProjectName(target: ProjectNameTarget | null, apply: boolean, name?: string) {
+    const cur = ref.current;
+    if (!target || cur.projectNameTarget !== target) return;
+    let projectNames = cur.projectNames;
+    if (apply) {
+      if (cur.overviewLoading) return 'Wait for projects to finish loading, then try again.';
+      const result = projectNameEditable(cur, target)
+        ? saveProjectName(target.path, target.before, name) : 'changed';
+      if (result === 'changed') return 'The project changed. Reopen it to edit the current name.';
+      if (result === 'full') return 'Remove another display name before adding a new one.';
+      if (result === 'failed') return 'Could not save the display name in this profile.';
+      projectNames = result;
+    }
+    update((s) => ({ ...s, projectNames, projectNameTarget: null }));
+    requestAnimationFrame(() => {
+      const latest = ref.current;
+      if (latest.view !== target.view || latest.composerOwner !== target.owner || sectionActionBlocked(latest) ||
+          latest.tabSectionDialog || document.activeElement !== document.body) return;
+      // A new label can remove this row from a filtered Settings list.
+      const fallback = target.view === 'settings' ? '.settings-projects-search input' : '.home-add-project';
+      const anchor = target.anchor.isConnected ? target.anchor : document.querySelector<HTMLElement>(fallback);
+      anchor?.focus({ preventScroll: true });
+    });
+  }
+
   /** Home may also attach the unread rows shown when the menu was opened. */
   function openProjectRowContextMenu(
     project: HomeProject,
@@ -11763,7 +11825,13 @@ export function App() {
         hidden === previousHidden.current;
     };
     const readableCount = targets?.length && current() ? targets.length : 0;
+    const nameTarget: ProjectNameTarget = {
+      owner: cur.composerOwner, workspace: cur.board.workspacePath, view: query === undefined ? 'settings' : 'home',
+      path: project.path, folder: project.name, before: cur.projectNames.get(project.path), anchor,
+    };
+    const canEditName = projectNameEditable(cur, nameTarget);
     const specs = projectMenuSections({
+      canEditName,
       path: project.path,
       isCurrent,
       canOpen,
@@ -11775,6 +11843,13 @@ export function App() {
       'project-open': {
         onSelect: () => {
           handleSelectProject(project.path);
+        },
+      },
+      'project-name': {
+        onSelect: () => {
+          const s = ref.current;
+          if (!canEditName || s.projectNameTarget || !projectNameEditable(s, nameTarget)) return;
+          update((state) => ({ ...state, projectNameTarget: nameTarget }));
         },
       },
       'project-search': {
@@ -11823,14 +11898,14 @@ export function App() {
     showContextMenu({
       x: at.x,
       y: at.y,
-      label: `Project actions for ${project.name}`,
+      label: `Project actions for ${nameTarget.before ?? project.name}`,
       menuId: 'project-context-menu',
       testId: 'context-menu-project',
       width: readableCount ? 248 : 220,
-      estimatedHeight: readableCount ? 176 : offerSearch ? 144 : 112,
+      estimatedHeight: readableCount ? 208 : offerSearch ? 176 : 144,
       anchor,
       fallbackFocus: composerFallback(),
-      header: { title: project.name, meta: project.path },
+      header: { title: nameTarget.before ?? project.name, meta: project.path },
       sections,
     });
   }
@@ -15074,6 +15149,10 @@ export function App() {
         /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
+    if (cur.projectNameTarget) {
+      if (mod && !['a', 'c', 'v', 'x', 'y', 'z'].includes(key)) event.preventDefault();
+      return;
+    }
     const keymap = keymapFor(cur);
     const action = resolveKeymapAction(event, keymap, IS_MAC_PLATFORM);
     if (action !== 'closeTab' && !['Control', 'Meta', 'Alt', 'Shift'].includes(event.key)) {
@@ -16653,6 +16732,8 @@ export function App() {
       collectSidebarProjects(state.projects, state.overview?.projects ?? [], board.workspacePath),
     [state.projects, state.overview?.projects, board.workspacePath],
   );
+  const paletteProjects = useMemo(() => namedProjects(sidebarProjects, state.projectNames),
+    [sidebarProjects, state.projectNames]);
   const sessionScope = effectiveSidebarScope(state.sessionScopeMode, sidebarProjects.length);
   // T66: Inbox inputs shared with the sidebar, palette and unseen shortcuts.
   // Waiting signals are memoized by their source arrays so the memoized
@@ -17000,6 +17081,7 @@ export function App() {
   const modalOpen =
     state.snoozeDialog !== null ||
     state.pinFolderDialog !== null ||
+    state.projectNameTarget !== null ||
     state.tabSectionDialog !== null ||
     state.workspaceAccessDialog !== null ||
     state.secretEditor !== null ||
@@ -17091,6 +17173,7 @@ export function App() {
     setupReconfigure: state.setupReconfigure,
     workspacePath: board.workspacePath,
     sessionTitle: activeTitle,
+    projectName: state.projectNames.get(board.workspacePath),
   });
   const projectMenuOpen = state.projectMenuAnchor !== null;
   const sessionMenuSession =
@@ -18537,6 +18620,8 @@ export function App() {
         setupError={state.settingsSetupError}
         onRefreshSetup={() => void refreshSettingsSetup()}
         homeOverview={state.overview}
+        projectNames={state.projectNames}
+        onProjectMenu={openProjectRowContextMenu}
         homeProjectsLoading={state.overviewLoading}
         homeProjectsError={state.overviewError}
         onRefreshProjects={() => void refreshHomeOverview(true)}
@@ -19130,6 +19215,7 @@ export function App() {
   const homeView = (
     <HomeView
       recentActivity={recentActivity}
+      projectNames={state.projectNames}
       overview={visibleOverview}
       loading={state.overviewLoading}
       error={state.overviewError}
@@ -19170,6 +19256,7 @@ export function App() {
 
   const searchView = (
     <SearchView
+      projectNames={state.projectNames}
       sessions={visibleOverview?.sessions ?? NO_SESSIONS}
       projects={visibleOverview?.workspace_path === board.workspacePath ? visibleOverview.projects : undefined}
       historyOverview={state.overview?.workspace_path === board.workspacePath ? state.overview : undefined}
@@ -19292,6 +19379,7 @@ export function App() {
             overviewError={state.overviewError}
             scope={inboxLayoutActive ? 'current' : sessionScope}
             projects={state.projects}
+            projectNames={state.projectNames}
             // Existing-chat draft text is shown in Inbox only. The side
             // rail keeps its separate new-thread row and empty-session filter.
             drafts={inboxLayoutActive || board.activeSessionId === null ? draftsRef.current : undefined}
@@ -19491,6 +19579,7 @@ export function App() {
           anchor={state.projectMenuAnchor}
           currentPath={board.workspacePath}
           projects={state.projects}
+          projectNames={state.projectNames}
           locked={projectSwitchLocked}
           scope={inboxLayoutActive ? 'current' : sessionScope}
           onSelect={handleSelectScopeProject}
@@ -19744,6 +19833,11 @@ export function App() {
           onChoose={(choice) => chooseSnooze(state.snoozeDialog, choice)}
         />
       )}
+      {state.projectNameTarget && (
+        <ProjectNameDialog target={state.projectNameTarget}
+          onApply={(name) => finishProjectName(state.projectNameTarget, true, name)}
+          onCancel={() => finishProjectName(state.projectNameTarget, false)} />
+      )}
       {state.pinFolderDialog && (
         <PinFolderDialog target={state.pinFolderDialog} owners={pinControls?.owners}
           onCancel={() => finishPinDialog(state.pinFolderDialog)}
@@ -19860,7 +19954,7 @@ export function App() {
           closedSearch={closedHistory?.scope}
           onOpenHistory={pickHistory}
           archived={paletteSessions.archived}
-          projects={sidebarProjects}
+          projects={paletteProjects}
           projectBlocked={board.busy ? 'Finish the current turn' : navigationLocked(state) ? 'Workspace in use' : undefined}
           inventory={paletteInventory}
           onRefreshProjects={() => void refreshHomeOverview(true)}

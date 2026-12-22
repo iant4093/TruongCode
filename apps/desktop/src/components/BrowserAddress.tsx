@@ -4,6 +4,7 @@ import type { BrowserState } from '../contract';
 import { browserSecurity, externalBrowserUrl } from '../lib/browser';
 import { copyToClipboard } from '../lib/clipboard';
 import { isMacPlatform } from '../lib/contextMenu';
+import { useBrowserSuggestions } from './BrowserSuggestions';
 import { getContextMenuRequest, hideContextMenu, showContextMenu } from './ContextMenu';
 
 interface BrowserAddressProps {
@@ -18,14 +19,19 @@ interface BrowserAddressProps {
   editing: boolean;
   review: 'changed' | 'retry' | null;
   keep: () => void;
+  blocked: boolean;
+  choose: (tabId: string, sequence: number) => void;
   edit: (value?: string) => void;
   revert: () => void;
   notice: (message: string) => void;
 }
 
 export function BrowserAddress({
-  input, current, page, enabled, scope, shortcut, value, invalid, editing, review, keep, edit, revert, notice,
+  input, current, page, enabled, scope, shortcut, value, invalid, editing, review, keep, edit, revert, notice, blocked, choose,
 }: BrowserAddressProps) {
+  const suggestions = useBrowserSuggestions({
+    input, current, page, scope, value, choose, notice, enabled: enabled && !blocked && editing && !review,
+  });
   const go = useRef<HTMLButtonElement>(null);
   const keepButton = useRef<HTMLButtonElement>(null);
   const lease = useRef(0);
@@ -133,11 +139,12 @@ export function BrowserAddress({
           ref={input}
           className="browser-url-input"
           value={value}
-          onChange={(event) => edit(event.target.value)}
+          {...suggestions.attributes}
+          onChange={(event) => { edit(event.target.value); suggestions.changed(); }}
           onFocus={() => edit()}
-          onBlur={blur}
+          onBlur={(event) => { suggestions.dismiss(); blur(event); }}
           onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (suggestions.handleKey(event)) return;
             // With macOS keyboard navigation off, WebKit skips buttons on
             // Tab. Keep review reachable without leaving and losing the draft.
             if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
@@ -183,6 +190,7 @@ export function BrowserAddress({
       >
         <ArrowRight size={14} aria-hidden="true" />
       </button>
+      {suggestions.options}
       {review && (
         <div className="browser-notice browser-address-review" data-browser-address-review>
           <span id="browser-address-review" role="status">

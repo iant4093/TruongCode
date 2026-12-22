@@ -126,6 +126,30 @@ impl SqliteRepository {
             return Ok(None);
         }
         let db = self.lock()?;
+        Self::lookup_goal(&db, owner)
+    }
+
+    /// Read a primary chat and its goal in one SQLite snapshot. An absent
+    /// or child chat is distinct from an existing chat without a goal. A
+    /// detached title write must not split the two reads across versions.
+    pub fn session_goal_snapshot(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<(SessionRecord, Option<SessionGoal>)>, StorageError> {
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let Some(owner) = super::select_session(&tx, id)?.filter(primary) else {
+            return Ok(None);
+        };
+        let goal = Self::lookup_goal(&tx, &owner)?;
+        tx.commit()?;
+        Ok(Some((owner, goal)))
+    }
+
+    fn lookup_goal(
+        db: &Connection,
+        owner: &SessionRecord,
+    ) -> Result<Option<SessionGoal>, StorageError> {
         // A writer can upgrade a legacy database while a read-only
         // connection is open. Query the live schema instead of its cache.
         if db.is_readonly(rusqlite::MAIN_DB)?

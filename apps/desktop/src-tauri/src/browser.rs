@@ -96,9 +96,11 @@ use navigation::{Destination, Dispatch};
 pub(crate) use progress::NavigationReport;
 use progress::Receipt;
 mod selection;
+mod stop;
 use capture::BrowserCapture;
 mod target;
 mod toolbar;
+mod viewport;
 pub(crate) use target::BrowserTarget;
 use toolbar::{Action as ToolbarAction, Navigation, Page};
 pub use toolbar::{BrowserControl, BrowserPageReference};
@@ -668,12 +670,17 @@ struct BrowserTab {
     /// Bumped on every accepted top-level navigation so a late `document.title`
     /// callback from the previous page cannot overwrite the new page's title.
     nav_generation: u64,
+    /// (navigation, first snapshot sequence) lets the native host validate a
+    /// suggested tab without sending the page address back through IPC.
+    first_snapshot: Option<(u64, u64)>,
     /// A synchronous native navigation is still awaiting dispatch. Do not
     /// snapshot an unconfirmed destination as another command's starting page.
     dispatching: Option<u64>,
     load: location::Phase,
     request: Option<progress::Request>,
+    stop: Option<stop::Reservation>,
     last_external: Option<(u64, std::time::Instant)>,
+    viewport: Option<viewport::Size>,
     /// A temporary full-page viewport only suppresses sizing for this document.
     capture: Option<frame::CaptureFrame>,
     find: find::FindCursor,
@@ -702,6 +709,8 @@ pub struct BrowserPanelState {
     state: BrowserState,
     sequence: u64,
     navigation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    viewport: Option<viewport::Dimensions>,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -761,7 +770,8 @@ struct BrowserInner {
     location_update_pending: bool,
     /// Last emitted snapshot, so equal consecutive states do not re-emit.
     last_published: BrowserState,
-    last_navigation: Option<u64>,
+    last_navigations: Vec<u64>,
+    last_viewport: Option<viewport::Dimensions>,
     panel_sequence: u64,
 }
 
@@ -775,7 +785,8 @@ impl BrowserInner {
             next_tab_seq: 0,
             location_update_pending: false,
             last_published: BrowserState::default(),
-            last_navigation: None,
+            last_navigations: Vec::new(),
+            last_viewport: None,
             panel_sequence: 0,
         }
     }
@@ -792,10 +803,13 @@ impl BrowserInner {
             history: History::default(),
             state: TabState::default(),
             nav_generation: 0,
+            first_snapshot: None,
             dispatching: None,
             load: location::Phase::Idle,
             request: None,
+            stop: None,
             last_external: None,
+            viewport: None,
             capture: None,
             find: find::FindCursor::default(),
             last_inactive: 0,
@@ -818,13 +832,19 @@ impl BrowserInner {
             tab.last_inactive = self.panel_sequence;
             // Also issue a fresh stamp when a failed open rolls back to
             // an otherwise identical snapshot or two switches overlap.
-            self.last_navigation = None;
+            self.last_navigations.clear();
         }
     }
 
     fn ordered(&mut self, state: BrowserState) -> BrowserPanelState {
         self.panel_sequence = self.panel_sequence.saturating_add(1);
         for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if tab
+                .first_snapshot
+                .is_none_or(|(navigation, _)| navigation != tab.nav_generation)
+            {
+                tab.first_snapshot = Some((tab.nav_generation, self.panel_sequence));
+            }
             if index != self.active {
                 tab.last_inactive = self.panel_sequence;
             }
@@ -833,6 +853,7 @@ impl BrowserInner {
             state,
             sequence: self.panel_sequence,
             navigation: self.active_tab().map(|tab| tab.nav_generation),
+            viewport: self.viewport_dimensions(),
         }
     }
 
@@ -1005,12 +1026,22 @@ fn emit_state(app: &AppHandle, state: &BrowserPanelState) {
 fn take_publish_snapshot(shared: &Arc<Mutex<BrowserInner>>) -> Option<BrowserPanelState> {
     let mut inner = lock_inner(shared);
     let state = inner.snapshot();
-    let navigation = inner.active_tab().map(|tab| tab.nav_generation);
-    if state == inner.last_published && navigation == inner.last_navigation {
+    // A same-address reload in the background retires any pending
+    // suggestion even when the displayed strings have not changed.
+    let same_pages = inner
+        .last_navigations
+        .iter()
+        .copied()
+        .eq(inner.tabs.iter().map(|tab| tab.nav_generation));
+    // Dock resizing can affect the CSS viewport without changing the page.
+    // Publish only when a displayed dimension actually changes.
+    let viewport = inner.viewport_dimensions();
+    if state == inner.last_published && same_pages && viewport == inner.last_viewport {
         return None;
     }
     inner.last_published = state.clone();
-    inner.last_navigation = navigation;
+    inner.last_navigations = inner.tabs.iter().map(|tab| tab.nav_generation).collect();
+    inner.last_viewport = viewport;
     Some(inner.ordered(state))
 }
 
@@ -1314,11 +1345,19 @@ impl BrowserManager {
         tab_id: &str,
         owner: Option<&BrowserControl>,
     ) -> Result<BrowserState, String> {
+        self.focus_tab_when(tab_id, |inner| {
+            owner.map_or(Ok(()), |owner| owner.verify_tabs(inner))
+        })
+    }
+
+    fn focus_tab_when(
+        &self,
+        tab_id: &str,
+        verify: impl FnOnce(&BrowserInner) -> Result<(), String>,
+    ) -> Result<BrowserState, String> {
         let outgoing_find = {
             let mut inner = lock_inner(&self.inner);
-            if let Some(owner) = owner {
-                owner.verify_tabs(&inner)?;
-            }
+            verify(&inner)?;
             let Some(index) = inner.tab_index(tab_id) else {
                 return Err(UNKNOWN_TAB_ERROR.to_owned());
             };
@@ -1378,11 +1417,15 @@ impl BrowserManager {
             self.publish();
             return Err(detail);
         }
-        {
+        let resized = {
             let mut inner = lock_inner(&self.inner);
-            if let Some(index) = inner.tab_index(&tab_id) {
+            inner.tab_index(&tab_id).is_some_and(|index| {
                 inner.tabs[index].state.zoom = new_zoom;
-            }
+                inner.tabs[index].viewport.is_some()
+            })
+        };
+        if resized {
+            self.sync_webviews();
         }
         self.publish();
         Ok(self.state())
@@ -1629,7 +1672,7 @@ impl BrowserManager {
                 tab.issue(navigation::Pending::empty(tab));
                 (
                     tab.label.clone(),
-                    inner.bounds,
+                    inner.page_bounds(index),
                     Some(Receipt::new(&inner.tabs[index])),
                 )
             }
@@ -1878,29 +1921,13 @@ impl BrowserManager {
         Ok(self.state())
     }
 
-    /// Stop the in-flight load (`window.stop()`), leaving the page as rendered.
+    /// Ask the native engine to stop the active load. Scripts may keep running.
     pub fn stop(&self) -> Result<BrowserState, String> {
         self.stop_in(None)
     }
 
     pub fn stop_in(&self, tab_id: Option<&str>) -> Result<BrowserState, String> {
         self.stop_page(Page::Tab(tab_id))
-    }
-
-    fn stop_page(&self, page: Page<'_>) -> Result<BrowserState, String> {
-        let (webview, owner) = {
-            let inner = lock_inner(&self.inner);
-            let index = page.index(&inner)?;
-            let tab = &inner.tabs[index];
-            let webview = tab.webview.clone().ok_or(NO_PAGE_ERROR)?;
-            (webview, BrowserSelectionPage::from_tab(tab))
-        };
-        if webview.eval("window.stop()").is_err() {
-            return Err("Could not stop loading the page.".to_owned());
-        }
-        navigation::finish_stop(&mut lock_inner(&self.inner), &owner)?;
-        self.publish();
-        Ok(self.state())
     }
 
     /// Give keyboard focus to the active tab's native page (used after the user
@@ -1934,7 +1961,8 @@ impl BrowserManager {
             inner.active = 0;
             inner.visible = false;
             inner.last_published = BrowserState::default();
-            inner.last_navigation = None;
+            inner.last_navigations.clear();
+            inner.last_viewport = None;
             webviews
         };
         for webview in webviews {
@@ -2005,16 +2033,19 @@ pub async fn browser_state(
 #[tauri::command]
 pub async fn browser_set_bounds(
     manager: State<'_, Arc<BrowserManager>>,
-    visible: bool,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<BrowserPanelState, String> {
+    // Slot measurements are independent of tab-specific viewport changes.
+    // Never accept a combined request that could also change visibility.
+    const INVALID: &str = "Invalid browser bounds or viewport.";
+    let tauri::ipc::InvokeBody::Json(fields) = request.body() else {
+        return Err(INVALID.into());
+    };
+    let layout = viewport::Layout::deserialize(fields).map_err(|_| INVALID)?;
     let manager = Arc::clone(manager.inner());
     let app = manager.app.clone();
     let apply = move || {
-        manager.apply_frame(visible, BrowserBounds { x, y, w, h })?;
+        layout.apply(&manager)?;
         Ok(manager.panel_state())
     };
     match app {
@@ -2141,8 +2172,13 @@ pub async fn browser_tabs_focus(
     manager: State<'_, Arc<BrowserManager>>,
     tab_id: String,
     owner: Option<BrowserControl>,
+    suggested_at: Option<u64>,
 ) -> Result<BrowserPanelState, String> {
-    manager.focus_tab_guarded(&tab_id, owner.as_ref())?;
+    if let Some(sequence) = suggested_at {
+        manager.focus_suggested_tab(tab_id, owner, sequence).await?;
+    } else {
+        manager.focus_tab_guarded(&tab_id, owner.as_ref())?;
+    }
     Ok(manager.panel_state())
 }
 
@@ -2757,7 +2793,7 @@ impl BrowserManager {
         if inner.tabs[index].webview.is_none() {
             return Err(BrowserToolError::NoPage);
         }
-        let bounds = inner.bounds;
+        let bounds = inner.page_bounds(index);
         if bounds.w < 2 || bounds.h < 2 {
             return Err(BrowserToolError::Unavailable(
                 "The browser view has not been laid out yet — open the Browser panel and try again."
@@ -2802,7 +2838,7 @@ impl BrowserManager {
                 .webview
                 .clone()
                 .ok_or(BrowserToolError::NoPage)?;
-            (webview, inner.bounds)
+            (webview, inner.page_bounds(index))
         };
         if bounds.w < 2 || bounds.h < 2 {
             return Err(BrowserToolError::Unavailable(

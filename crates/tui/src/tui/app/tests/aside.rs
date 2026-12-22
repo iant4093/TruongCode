@@ -593,6 +593,10 @@ impl opencode_core::Provider for Duplex {
 }
 
 async fn foreground() -> (TuiFixture, Host, Arc<Duplex>) {
+    foreground_with(|_| {}).await
+}
+
+async fn foreground_with(setup: impl FnOnce(&mut Host)) -> (TuiFixture, Host, Arc<Duplex>) {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);
     let mut runtime = Runtime::build(fixture.options().runtime_options())
@@ -602,6 +606,7 @@ async fn foreground() -> (TuiFixture, Host, Arc<Duplex>) {
     runtime.provider = provider.clone();
     let mut host = Host::new(runtime, fixture.options()).unwrap();
     host.rename_session(host.session_id, "Named".into());
+    setup(&mut host);
     submit_draft(&mut host, "foreground prompt").await;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1189,4 +1194,88 @@ async fn retry_after_main_turn_can_review_the_new_reply_but_never_auto_send() {
     assert!(screen.contains("STREAMING final answer"), "{screen}");
     assert!(!screen.contains("SIDE final answer"));
     assert_eq!(provider.bodies.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn quiet_side_context_respects_compaction_and_the_frozen_main_prompt() {
+    let (_fixture, mut host, provider) = foreground_with(|host| {
+        host.state.mini_quiet = true;
+        host.state.mini_replay = Some(40);
+        host.state.transcript = vec![
+            TranscriptEntry::User {
+                text: "before summary".into(),
+            },
+            TranscriptEntry::Compaction {
+                summary: "private summary".into(),
+            },
+            TranscriptEntry::User {
+                text: "private document label".into(),
+            },
+            TranscriptEntry::User {
+                text: "previous prompt".into(),
+            },
+        ];
+        host.state.media_history.record(
+            2,
+            Some("private"),
+            "application/pdf",
+            "JVBERi0xLjc=",
+            true,
+        );
+        super::clipboard_text::continued(host, "visible start ", "visible ending");
+    })
+    .await;
+    assert!(host.state.quiet_mini());
+    submit_draft(&mut host, "/btw separate question").await;
+    let Phase::Review(review) = &menu(&host).phase else {
+        panic!("missing quiet context review")
+    };
+    let check = |body: &str| {
+        for visible in [
+            "separate question",
+            "foreground prompt",
+            "previous prompt",
+            "visible start",
+            "visible ending",
+        ] {
+            assert!(body.contains(visible), "missing {visible}");
+        }
+        for omitted in ["before summary", "private", "tool chatter", "STREAMING"] {
+            assert!(!body.contains(omitted), "released {omitted}");
+        }
+    };
+    check(&review.body);
+    side_started(&mut host, &provider).await;
+    check(&provider.bodies.lock().unwrap()[0]);
+    provider.side.notify_one();
+    reply(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    main_finished(&mut host, &provider).await;
+}
+
+#[tokio::test]
+async fn shared_guard_checks_selected_secret_fragments_in_both_question_orders() {
+    use crate::runtime::aside::Guard;
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let host = test_host(&fixture).await;
+    let guard = Guard::new(&host.runtime, &host.secret_store).unwrap();
+    for (first, last) in [("tui-test", "-key"), ("tui-test \n", "\t-key")] {
+        assert!(guard.safe(first) && guard.safe(last));
+        assert!(guard.body(first, [], 8192).is_ok());
+        assert!(guard.body(first, [("user", last)], 8192).is_err());
+        assert!(guard.body(last, [("assistant", first)], 8192).is_err());
+        let history = [("assistant", last), ("tool", "unselected"), ("user", first)];
+        assert!(guard.body("ask", history, 8192).is_err());
+        // Only the reviewed text participates. A hidden fragment cannot
+        // independently block an unrelated question.
+        let (text, count) = guard
+            .body("ask", [("tool", last), ("user", first)], 8192)
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(text.contains("tui-test"));
+        assert!(!text.contains("-key"));
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
 }

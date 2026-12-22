@@ -113,6 +113,39 @@ impl BrowserControl {
         })
     }
 
+    fn suggested_tab<'a>(
+        &self,
+        inner: &'a BrowserInner,
+        tab_id: &str,
+        sequence: u64,
+        actual: Option<&Url>,
+    ) -> Result<&'a super::BrowserTab, String> {
+        self.verify(inner)?;
+        let active = inner.active_tab().ok_or(CHANGED)?;
+        let target = inner.target_tab(Some(tab_id)).ok_or(CHANGED)?;
+        let shown = |tab: &super::BrowserTab| {
+            tab.first_snapshot.is_some_and(|(navigation, first)| {
+                navigation == tab.nav_generation && first <= sequence
+            })
+        };
+        if sequence <= active.last_inactive
+            || sequence > self.sequence
+            || !shown(active)
+            || !shown(target)
+            || active.id == target.id
+            || !target.settled_document()
+            || target.capturing()
+        {
+            return Err(CHANGED.to_owned());
+        }
+        let target_url =
+            super::validate_external_browser_url(&target.state.url).map_err(|_| CHANGED)?;
+        if actual.is_some_and(|url| *url != target_url) {
+            return Err(CHANGED.to_owned());
+        }
+        Ok(target)
+    }
+
     // A capture locks the page, but closing or leaving its tab must still work.
     pub(super) fn verify_tabs(&self, inner: &BrowserInner) -> Result<(), String> {
         let tab = inner.active_tab().ok_or(CHANGED)?;
@@ -179,6 +212,40 @@ pub(super) enum Action {
 }
 
 impl BrowserManager {
+    pub(super) async fn focus_suggested_tab(
+        self: &Arc<Self>,
+        tab_id: String,
+        owner: Option<BrowserControl>,
+        sequence: u64,
+    ) -> Result<(), String> {
+        let owner = owner.ok_or(CHANGED)?;
+        let manager = Arc::clone(self);
+        let run = move || {
+            let view = {
+                let inner = super::lock_inner(&manager.inner);
+                owner
+                    .suggested_tab(&inner, &tab_id, sequence, None)?
+                    .webview
+                    .clone()
+                    .ok_or(CHANGED)?
+            };
+            // Query the top-level native address on the UI thread, outside
+            // the lock. Revalidate under the same lock as the switch.
+            let actual = view.url().map_err(|_| CHANGED)?;
+            manager.focus_tab_when(&tab_id, |inner| {
+                owner
+                    .suggested_tab(inner, &tab_id, sequence, Some(&actual))
+                    .map(|_| ())
+            })?;
+            Ok(())
+        };
+        if let Some(app) = &self.app {
+            frame::on_main(app, run).await
+        } else {
+            run()
+        }
+    }
+
     pub(super) async fn open_external_page(
         self: &Arc<Self>,
         owner: Option<BrowserControl>,
@@ -334,6 +401,122 @@ mod tests {
         }
         assert!(manager.confirm_document(&sheet).is_err());
         assert!(manager.confirm_document(&agent).is_err());
+    }
+
+    fn with_suggestion() -> (BrowserManager, BrowserControl, String, Url) {
+        let manager = BrowserManager::detached();
+        let mut inner = lock_inner(&manager.inner);
+        inner.new_tab();
+        inner.visible = true;
+        let id = inner.new_tab();
+        let url = Url::parse("https://example.invalid/one?q=private#anchor").unwrap();
+        let tab = &mut inner.tabs[1];
+        tab.state.page_open = true;
+        assert!(tab.start_document(&url));
+        assert!(tab.finish_document(&url).is_some());
+        drop(inner);
+        take_publish_snapshot(&manager.inner).unwrap();
+        let control = owner(&lock_inner(&manager.inner));
+        (manager, control, id, url)
+    }
+
+    #[test]
+    fn a_suggestion_tracks_both_documents_across_same_address_reloads_and_coalesced_events() {
+        let (manager, original, id, url) = with_suggestion();
+        let chosen = original.sequence;
+        let mut inner = lock_inner(&manager.inner);
+        assert!(original
+            .suggested_tab(&inner, &id, chosen, Some(&url))
+            .is_ok());
+        // Unrelated snapshots, such as dock resizes, do not change either document.
+        let state = inner.snapshot();
+        inner.ordered(state);
+        let later = owner(&inner);
+        assert!(later.suggested_tab(&inner, &id, chosen, Some(&url)).is_ok());
+        let tab = &mut inner.tabs[1];
+        assert!(tab.start_document(&url));
+        assert!(tab.finish_document(&url).is_some());
+        assert!(later
+            .suggested_tab(&inner, &id, chosen, Some(&url))
+            .is_err());
+        drop(inner);
+        assert!(take_publish_snapshot(&manager.inner).is_some());
+        assert!(take_publish_snapshot(&manager.inner).is_none());
+        let mut inner = lock_inner(&manager.inner);
+        let fresh = owner(&inner);
+        assert!(fresh
+            .suggested_tab(&inner, &id, chosen, Some(&url))
+            .is_err());
+        assert!(fresh
+            .suggested_tab(&inner, &id, fresh.sequence, Some(&url))
+            .is_ok());
+        inner.tabs[0].nav_generation += 1;
+        let state = inner.snapshot();
+        inner.ordered(state);
+        let newest = owner(&inner);
+        assert!(newest
+            .suggested_tab(&inner, &id, fresh.sequence, Some(&url))
+            .is_err());
+        assert!(newest
+            .suggested_tab(&inner, &id, newest.sequence, Some(&url))
+            .is_ok());
+    }
+
+    #[test]
+    fn a_suggestion_fails_closed_if_the_tab_is_unavailable_or_the_native_location_changed() {
+        let (manager, control, id, url) = with_suggestion();
+        let unrelated = Url::parse("https://example.invalid/other").unwrap();
+        let at = control.sequence;
+        let rejects = |inner: &BrowserInner| {
+            assert!(control.suggested_tab(inner, &id, at, Some(&url)).is_err());
+        };
+        {
+            let mut inner = lock_inner(&manager.inner);
+            for seq in [0, at + 1] {
+                assert!(control.suggested_tab(&inner, &id, seq, Some(&url)).is_err());
+            }
+            assert!(control
+                .suggested_tab(&inner, &id, at, Some(&unrelated))
+                .is_err());
+            assert!(control
+                .suggested_tab(&inner, &control.tab_id, at, Some(&url))
+                .is_err());
+            inner.visible = false;
+            rejects(&inner);
+            inner.visible = true;
+            inner.tabs[1].state.loading = true;
+            rejects(&inner);
+            inner.tabs[1].state.loading = false;
+            inner.tabs[1].capture = Some(CaptureFrame {
+                page: BrowserSelectionPage::from_tab(&inner.tabs[1]),
+                ticket: uuid::Uuid::new_v4(),
+            });
+            rejects(&inner);
+            inner.tabs[1].capture = None;
+            for disallowed in [
+                "about:blank",
+                "https://private@invalid.test/",
+                "http://public.test/",
+            ] {
+                inner.tabs[1].state.url = disallowed.to_owned();
+                assert!(control.suggested_tab(&inner, &id, at, None).is_err());
+            }
+            inner.tabs[1].state.url = url.to_string();
+        }
+        manager.focus_tab(&id).unwrap();
+        manager.focus_tab(&control.tab_id).unwrap();
+        manager.panel_state();
+        {
+            let inner = lock_inner(&manager.inner);
+            assert!(owner(&inner)
+                .suggested_tab(&inner, &id, at, Some(&url))
+                .is_err());
+        }
+        manager.close_tab(&id).unwrap();
+        let inner = lock_inner(&manager.inner);
+        assert!(owner(&inner)
+            .suggested_tab(&inner, &id, inner.panel_sequence, Some(&url))
+            .is_err());
     }
 
     #[test]

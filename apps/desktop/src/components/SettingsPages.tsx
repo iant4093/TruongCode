@@ -7,7 +7,8 @@
 // Updates card and external links.
 import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { providerBlurb } from '../lib/onboarding';
-import { Check, ExternalLink, Folder, KeyRound, Play, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
+import type { ProjectNames } from '../lib/projectNames';
+import { Check, ExternalLink, Folder, KeyRound, MoreHorizontal, Play, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
 import type {
   CustomAgentSetting,
   HomeOverview,
@@ -1863,6 +1864,7 @@ export function ProjectsPanel({
   onAddProject,
   onRetry,
   onProjectMenu,
+  projectNames,
 }: {
   overview: HomeOverview | null;
   loading: boolean;
@@ -1875,6 +1877,7 @@ export function ProjectsPanel({
   onAddProject: () => void;
   onRetry: () => void;
   /** T27: right-click a project row for Open project + Copy path. */
+  projectNames?: ProjectNames;
   onProjectMenu?: (
     project: { name: string; path: string },
     anchor: HTMLElement,
@@ -1888,7 +1891,8 @@ export function ProjectsPanel({
   const needle = query.trim().toLowerCase();
   const filtered = needle.length === 0
     ? projects
-    : projects.filter((project) => `${project.name} ${project.path}`.toLowerCase().includes(needle));
+    : projects.filter((project) => [project.name, project.path, projectNames?.get(project.path)]
+      .join(' ').toLowerCase().includes(needle));
   const initialLoading = loading && overview === null;
   return (
     <section aria-labelledby="settings-projects-title">
@@ -1975,6 +1979,7 @@ export function ProjectsPanel({
         <div className="card settings-projects-card">
           <ul className="settings-project-list" aria-label="Projects">
             {filtered.map((project) => {
+              const displayName = projectNames?.get(project.path) ?? project.name;
               const isCurrent = sameProjectPath(project.path, current);
               return (
                 <li key={project.path}>
@@ -2016,13 +2021,14 @@ export function ProjectsPanel({
                     }`}
                     aria-current={isCurrent ? 'true' : undefined}
                     data-project={project.name}
+                    data-project-path={project.path}
                   >
                     <span className="settings-project-icon" aria-hidden="true">
                       <Folder size={15} strokeWidth={1.7} />
                     </span>
                     <span className="settings-project-copy">
                       <span className="settings-project-name-line">
-                        <span className="settings-project-name">{project.name}</span>
+                        <span className="settings-project-name">{displayName}</span>
                         {isCurrent && <span className="settings-project-current">Current</span>}
                       </span>
                       <span className="settings-project-path mono">{project.path}</span>
@@ -2031,6 +2037,14 @@ export function ProjectsPanel({
                       {project.session_count} session{project.session_count === 1 ? '' : 's'}
                     </span>
                   </button>
+                  {onProjectMenu && <button type="button" className="icon-button settings-project-actions"
+                    aria-label={'Project actions for ' + displayName + ' in ' + project.path}
+                    title="Project actions" aria-haspopup="menu" data-project-path={project.path}
+                    disabled={disabled || adding}
+                    onClick={(event) => onProjectMenu({ name: project.name, path: project.path },
+                      event.currentTarget, pointFromElement(event.currentTarget))}>
+                    <MoreHorizontal size={15} aria-hidden="true" />
+                  </button>}
                 </li>
               );
             })}

@@ -6,6 +6,7 @@ use crate::{
     tui::{
         aside::{printable, MAX_QUESTION},
         editor,
+        export::protected_fragments,
     },
 };
 
@@ -94,11 +95,19 @@ impl Guard {
                 break;
             }
             remaining -= size;
-            context.push((role, quoted));
+            context.push((role, quoted, value));
         }
         if !context.is_empty() {
+            // The review prints the question first. In chat order it follows
+            // the latest excerpt. Check both boundaries without the quotes.
+            let parts = context.iter().rev().map(|(_, _, value)| *value);
+            if protected_fragments(&self.0, std::iter::once(question).chain(parts.clone()))
+                || protected_fragments(&self.0, parts.chain(std::iter::once(question)))
+            {
+                return Err(PRIVATE);
+            }
             text.push_str("\n\nVisible chat excerpts, oldest first:");
-            for (role, excerpt) in context.iter().rev() {
+            for (role, excerpt, _) in context.iter().rev() {
                 text.push('\n');
                 text.push_str(role);
                 text.push_str(": ");

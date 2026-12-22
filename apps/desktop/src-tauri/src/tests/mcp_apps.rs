@@ -357,3 +357,24 @@ async fn mcp_app_view_revokes_the_old_turn_before_another_prompt() {
     assert_eq!(live.views(), 0);
     live.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blank_thread_revokes_mcp_view_even_when_the_original_session_returns() {
+    let live = Live::start(true, "allow").await;
+    let id = live.id();
+    let blank = live.runtime.begin_new_thread().await.unwrap();
+    assert!(blank.session.is_none());
+    assert_eq!(live.links(), json!([]));
+    live.runtime
+        .load_session(&live.session.to_string())
+        .await
+        .unwrap();
+    assert_eq!(live.links(), json!([]));
+    assert!(live
+        .runtime
+        .open_mcp_app_view(live.app.handle(), live.session, id)
+        .await
+        .is_err());
+    assert_eq!(live.counts.reads.load(Memory::SeqCst), 0);
+    live.finish().await;
+}

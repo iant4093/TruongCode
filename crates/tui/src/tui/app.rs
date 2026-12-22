@@ -1448,6 +1448,12 @@ impl Host {
         if matches!(effect, Effect::Tab { .. }) && !self.state.overlay.is_none() {
             return;
         }
+        if matches!(effect, Effect::NewSession)
+            && self.state.view.new_chat_launch
+            && Box::pin(self.new_chat_at_launch()).await
+        {
+            return;
+        }
         if self.handle_live_navigation(&effect) {
             return;
         }
@@ -3989,6 +3995,7 @@ mod tests {
     mod mcp_prompt;
     mod media;
     mod move_session;
+    mod new_location;
     mod new_worktree;
     mod open_chat;
     mod palette;

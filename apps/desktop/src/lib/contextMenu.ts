@@ -592,6 +592,8 @@ export interface ProjectMenuOptions {
   path: string;
   /** Search is available on a registered Home project row. */
   offerSearch?: boolean;
+  /** Only verified Home and Settings rows may edit a local display name. */
+  canEditName?: boolean;
   /** Eligible unread chats among this project's visible Home recents. */
   readableCount?: number;
   isCurrent: boolean;
@@ -623,6 +625,12 @@ export function projectMenuSections(options: ProjectMenuOptions): MenuSectionSpe
         description: 'Search this project without switching workspaces',
         enabled: options.canOpen && path.length > 0,
       }] : []),
+      ...(options.canEditName === undefined ? [] : [{
+        id: 'project-name',
+        label: 'Edit project name…',
+        description: 'Choose a display name for this profile',
+        enabled: options.canEditName && options.canOpen && path.length > 0,
+      }]),
       ...(options.offerSearch && Number.isSafeInteger(count) && count > 0 ? [{
         id: 'project-read',
         label: `Mark ${count} recent chat${count === 1 ? '' : 's'} as read`,

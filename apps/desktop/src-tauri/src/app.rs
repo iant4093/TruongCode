@@ -4071,6 +4071,9 @@ impl AppRuntime {
             // runtime model are kept so the composer shows the same model.
             state.draft_effort = None;
             state.session = None;
+            // An empty draft has no session row. Revoke this preview now,
+            // without losing the running summary of the previous chat.
+            state.mcp_preview = None;
             state.runner = None;
             state.agent = DEFAULT_AGENT_ID.to_owned();
         }

@@ -149,6 +149,11 @@ fn renaming_keeps_progress_but_a_model_or_mode_change_requires_a_fresh_writer() 
     let owner = chat(&db);
     let first = save(&db, &owner);
     let renamed = db.update_session_title(owner.id, "new name").unwrap();
+    assert_eq!(
+        db.session_goal_snapshot(owner.id).unwrap(),
+        Some((renamed.clone(), Some(first.clone())))
+    );
+    assert_eq!(db.session_goal_snapshot(Uuid::new_v4()).unwrap(), None);
     let next = goal();
     assert!(db
         .compare_exchange_goal(&owner, Some(first.revision), Some(&next))
@@ -379,9 +384,17 @@ fn legacy_read_only_open_handles_a_live_upgrade_and_rejects_corrupt_rows_safely(
     )
     .unwrap();
     assert_eq!(reader.session_goal(&owner).unwrap(), None);
+    assert_eq!(
+        reader.session_goal_snapshot(owner.id).unwrap(),
+        Some((owner.clone(), None))
+    );
     assert!(!raw.table_exists(None, "session_goals").unwrap());
     let writer = SqliteRepository::open(&path).unwrap();
     let first = save(&writer, &owner);
+    assert_eq!(
+        reader.session_goal_snapshot(owner.id).unwrap(),
+        Some((owner.clone(), Some(first.clone())))
+    );
     assert_eq!(reader.session_goal(&owner).unwrap().as_ref(), Some(&first));
     assert!(reader
         .compare_exchange_goal(&owner, Some(first.revision), None)

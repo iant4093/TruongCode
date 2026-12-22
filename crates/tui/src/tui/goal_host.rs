@@ -257,7 +257,7 @@ impl Host {
             return;
         }
         let status = self.prompt_owner(self.session_id).and_then(|owner| {
-            GoalStatus::read(&self.runtime, &self.secret_store, &owner)
+            GoalStatus::for_display(&self.runtime, &self.secret_store, &owner)
                 .ok()
                 .flatten()
         });

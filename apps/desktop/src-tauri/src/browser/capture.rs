@@ -214,7 +214,11 @@ fn restore(shared: &Arc<Mutex<BrowserInner>>, owner: &CaptureFrame, offset: Opti
         let Some((index, scroll)) = inner.finish_capture(owner) else {
             return;
         };
-        (inner.tabs[index].webview.clone(), inner.bounds, scroll)
+        (
+            inner.tabs[index].webview.clone(),
+            inner.page_bounds(index),
+            scroll,
+        )
     };
     if let Some(view) = view {
         // Also shrink a now-inactive viewport. Never show it here.

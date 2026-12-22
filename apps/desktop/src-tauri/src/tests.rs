@@ -4459,13 +4459,45 @@ async fn browser_chrome_ipc_rejects_a_stale_owner_before_changing_tabs_or_naviga
         "tab_id": blank["active_tab_id"], "navigation": blank["navigation"],
         "url": "", "page_open": false, "loading": false, "sequence": blank["sequence"],
     });
+    let bounds = |value| invoke_ipc(&webview, "browser_set_bounds", value);
+    for request in [
+        json!({"viewport":{"width":390,"height":844}}),
+        json!({"owner":owner,"viewport":{"width":0,"height":844}}),
+        json!({"owner":owner,"viewport":{"width":390,"height":4097}}),
+        json!({"owner":owner,"viewport":{"width":1.5,"height":844}}),
+        json!({"owner":owner,"viewport":{"width":390,"height":844},"visible":false}),
+        json!({"owner":owner,"reset":false}),
+    ] {
+        assert!(bounds(request).is_err());
+    }
+    let sized = bounds(json!({"owner":owner,"viewport":{"width":390,"height":844}})).unwrap();
+    assert_eq!(
+        sized["viewport"],
+        json!({
+            "width":390,"height":844,"rendered_width":390,"rendered_height":480
+        })
+    );
+    let resized = bounds(json!({"visible":true,"x":4,"y":60,"w":280,"h":900})).unwrap();
+    assert_eq!(resized["viewport"]["rendered_width"], 280);
+    assert_eq!(resized["viewport"]["rendered_height"], 844);
+    let reset = bounds(json!({"owner":owner,"reset":true})).unwrap();
+    assert!(reset.get("viewport").is_none());
     let next = invoke_ipc(&webview, "browser_tabs_open", json!({"owner": owner})).unwrap();
+    assert!(bounds(json!({"owner":owner,"viewport":{"width":390,"height":844}})).is_err());
     assert_eq!(next["tabs"].as_array().unwrap().len(), 2);
     for (command, args) in [
         ("browser_tabs_open", json!({"owner": owner})),
         (
             "browser_tabs_focus",
             json!({"owner": owner, "tabId": blank["active_tab_id"]}),
+        ),
+        (
+            "browser_tabs_focus",
+            json!({"owner": owner, "tabId": blank["active_tab_id"], "suggestedAt": owner["sequence"]}),
+        ),
+        (
+            "browser_tabs_focus",
+            json!({"tabId": blank["active_tab_id"], "suggestedAt": next["sequence"]}),
         ),
         (
             "browser_tabs_close",

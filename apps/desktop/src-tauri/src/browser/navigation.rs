@@ -62,7 +62,10 @@ impl Pending {
         tab: &mut BrowserTab,
         destination: Destination,
     ) -> Result<(Self, Option<Url>), String> {
-        if tab.dispatching == Some(tab.nav_generation) || tab.load == Phase::Fragment {
+        if tab.dispatching == Some(tab.nav_generation)
+            || tab.load == Phase::Fragment
+            || tab.stopping()
+        {
             return Err("A browser navigation is starting. Try again.".to_owned());
         }
         // Validate before changing the live cursor. Neither a missing entry
@@ -609,6 +612,222 @@ mod tests {
         let receipt = Receipt::for_page(&pending.owner);
         pending.finish(&mut inner, true).unwrap();
         receipt
+    }
+
+    fn stopping(manager: &BrowserManager) -> crate::browser::stop::Ticket {
+        let mut inner = lock_inner(&manager.inner);
+        inner.visible = true;
+        crate::browser::stop::Ticket::new(
+            &inner.tabs[0],
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+    }
+
+    #[test]
+    fn native_stop_rejects_expired_controls_hidden_pages_and_replaced_loads() {
+        use crate::browser::stop::Ticket;
+        let manager = opened();
+        dispatched(&manager, address(D));
+        let reject = |ticket: Ticket, source| {
+            let before = manager.state();
+            let err = ticket
+                .dispatch(&manager.inner, source, || panic!("stale stop"))
+                .unwrap_err();
+            assert!(!err.contains("private"));
+            assert_eq!(manager.state(), before);
+        };
+        for source in [
+            None,
+            Some(C),
+            Some("javascript:void(0)"),
+            Some("https://private@invalid.test/"),
+        ] {
+            reject(stopping(&manager), source);
+        }
+        let stale = Ticket::new(
+            &lock_inner(&manager.inner).tabs[0],
+            std::time::Instant::now(),
+        );
+        reject(stale, Some(D));
+        let hidden = stopping(&manager);
+        lock_inner(&manager.inner).visible = false;
+        reject(hidden, Some(D));
+
+        let away = stopping(&manager);
+        let back = stopping(&manager);
+        let id = manager.panel_state().state.active_tab_id.unwrap();
+        manager.open_tab(None).unwrap();
+        reject(away, Some(D));
+        manager.focus_tab(&id).unwrap();
+        reject(back, Some(D));
+
+        let old = stopping(&manager);
+        dispatched(&manager, Destination::Reload);
+        reject(old, Some(D));
+        let busy = stopping(&manager);
+        {
+            let mut inner = lock_inner(&manager.inner);
+            let tab = &mut inner.tabs[0];
+            tab.dispatching = Some(tab.nav_generation);
+        }
+        reject(busy, Some(D));
+        lock_inner(&manager.inner).tabs[0].dispatching = None;
+        let capture = stopping(&manager);
+        {
+            let mut inner = lock_inner(&manager.inner);
+            let tab = &mut inner.tabs[0];
+            tab.capture = Some(CaptureFrame {
+                page: BrowserSelectionPage::from_tab(tab),
+                ticket: uuid::Uuid::new_v4(),
+            });
+        }
+        reject(capture, Some(D));
+        lock_inner(&manager.inner).tabs[0].capture = None;
+        let late = stopping(&manager);
+        lock_inner(&manager.inner).tabs[0].state.loading = false;
+        reject(late, Some(D));
+    }
+
+    #[tokio::test]
+    async fn native_stop_restores_previous_page_once_and_cancels_agent_receipt() {
+        for source in [B, D] {
+            let manager = opened();
+            let history = lock_inner(&manager.inner).tabs[0].history.clone();
+            let receipt = dispatched(&manager, address(D));
+            lock_inner(&manager.inner).tabs[0].observe_start(15, D);
+            let duplicate = stopping(&manager);
+            stopping(&manager)
+                .dispatch(&manager.inner, Some(source), || {
+                    assert!(duplicate
+                        .dispatch(&manager.inner, Some(source), || panic!("duplicate"))
+                        .is_err());
+                    let mut inner = lock_inner(&manager.inner);
+                    let tab = &mut inner.tabs[0];
+                    assert!(Pending::begin(tab, Destination::Reload).is_err());
+                    assert!(!tab.observe_idle(15, Some(B), Some(false)));
+                    assert!(tab.state.loading);
+                    Ok(())
+                })
+                .unwrap();
+            {
+                let mut inner = lock_inner(&manager.inner);
+                let tab = &mut inner.tabs[0];
+                assert!(!tab.observe_idle(15, Some(B), Some(false)));
+                assert_eq!(tab.state.url, B);
+                assert_eq!(tab.state.title, "Second page");
+                assert_eq!(tab.history, history);
+                assert!(!tab.state.loading && !tab.stopping());
+                assert!(tab.state.error.is_none());
+            }
+            let err = manager
+                .wait_for_navigation(&receipt, std::time::Duration::ZERO)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("stopped"));
+        }
+    }
+
+    #[tokio::test]
+    async fn synchronous_finish_during_stop_cannot_report_a_committed_success_to_the_agent() {
+        use crate::browser::NavigationReport;
+        use std::time::Duration;
+
+        let manager = opened();
+        let receipt = dispatched(&manager, address(D));
+        let url = validate_browser_url(D).unwrap();
+        {
+            let mut inner = lock_inner(&manager.inner);
+            let tab = &mut inner.tabs[0];
+            tab.observe_start(42, D);
+            assert!(tab.start_document(&url));
+        }
+        let stop = stopping(&manager);
+        let shared = std::sync::Arc::clone(&manager.inner);
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let (release, pending) = std::sync::mpsc::channel();
+        let native = tokio::task::spawn_blocking(move || {
+            stop.dispatch(&shared, Some(D), || {
+                {
+                    let mut inner = lock_inner(&shared);
+                    let tab = &mut inner.tabs[0];
+                    assert!(tab.finish_document(&url).is_some());
+                    assert!(!tab.observe_idle(42, Some(D), Some(false)));
+                    assert!(!tab.settled_document());
+                }
+                started.send(()).unwrap();
+                pending.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+        });
+        wait.await.unwrap();
+        let in_flight = manager.wait_for_navigation(&receipt, Duration::ZERO).await;
+        release.send(()).unwrap();
+        native.await.unwrap().unwrap();
+        assert!(matches!(in_flight, Ok(NavigationReport::Waiting)));
+        let err = manager
+            .wait_for_navigation(&receipt, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("stopped"));
+        let current = manager.state();
+        assert_eq!(current.url, D);
+        assert!(!current.loading && current.error.is_none());
+    }
+
+    #[test]
+    fn rejected_native_stop_replays_only_matching_completion_and_can_retry() {
+        let manager = opened();
+        dispatched(&manager, address(D));
+        lock_inner(&manager.inner).tabs[0].observe_start(23, D);
+        let initial = manager.state();
+        stopping(&manager)
+            .dispatch(&manager.inner, Some(D), || {
+                assert!(!lock_inner(&manager.inner).tabs[0].observe_idle(24, Some(B), Some(false)));
+                Err("unavailable".to_owned())
+            })
+            .unwrap_err();
+        assert_eq!(manager.state(), initial);
+        stopping(&manager)
+            .dispatch(&manager.inner, Some(D), || {
+                assert!(!lock_inner(&manager.inner).tabs[0].observe_idle(23, Some(B), Some(false)));
+                Err("unavailable".to_owned())
+            })
+            .unwrap_err();
+        let current = manager.state();
+        assert_eq!(current.url, B);
+        assert!(current.error.is_some() && !current.loading);
+        assert!(!lock_inner(&manager.inner).tabs[0].stopping());
+    }
+
+    #[test]
+    fn reentrant_navigation_or_close_wins_over_late_stop_results() {
+        for replacement in [Some(D), Some(C), None] {
+            let manager = opened();
+            dispatched(&manager, address(D));
+            let stopped = stopping(&manager);
+            let id = manager.state().active_tab_id.unwrap();
+            let err = stopped
+                .dispatch(&manager.inner, Some(D), || {
+                    if let Some(url) = replacement {
+                        let mut inner = lock_inner(&manager.inner);
+                        let tab = &mut inner.tabs[0];
+                        assert!(tab.start_document(&validate_browser_url(url).unwrap()));
+                    } else {
+                        manager.close_tab(&id).unwrap();
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(err.contains("changed"));
+            let current = manager.state();
+            if let Some(url) = replacement {
+                assert_eq!(current.url, url);
+                assert!(current.loading && current.error.is_none());
+            } else {
+                assert_ne!(current.active_tab_id.as_deref(), Some(id.as_str()));
+            }
+            assert!(!lock_inner(&manager.inner).tabs[0].stopping());
+        }
     }
 
     #[tokio::test(start_paused = true)]

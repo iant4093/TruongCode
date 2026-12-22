@@ -57,18 +57,25 @@ impl fmt::Debug for GoalStatus {
 }
 
 fn saved(runtime: &Runtime, owner: &SessionRecord) -> Result<Option<SessionGoal>> {
-    if owner.workspace_path != runtime.workspace_key
-        || owner.parent_id.is_some()
-        || runtime
-            .repository
-            .get_session(owner.id)
-            .map_err(|_| STALE)?
-            .as_ref()
-            != Some(owner)
-    {
+    let (row, goal) = snapshot(runtime, owner)?;
+    if row != *owner {
         return Err(STALE);
     }
-    runtime.repository.session_goal(owner).map_err(|_| STALE)
+    Ok(goal)
+}
+
+fn snapshot(
+    runtime: &Runtime,
+    owner: &SessionRecord,
+) -> Result<(SessionRecord, Option<SessionGoal>)> {
+    if owner.workspace_path != runtime.workspace_key || owner.parent_id.is_some() {
+        return Err(STALE);
+    }
+    runtime
+        .repository
+        .session_goal_snapshot(owner.id)
+        .map_err(|_| STALE)?
+        .ok_or(STALE)
 }
 
 impl GoalStatus {
@@ -78,7 +85,34 @@ impl GoalStatus {
         store: &EnvSecretStore,
         owner: &SessionRecord,
     ) -> Result<Option<Self>> {
-        let Some(goal) = saved(runtime, owner)? else {
+        Self::project(runtime, store, saved(runtime, owner)?)
+    }
+
+    /// Live progress only. Display rows do not track late title or timestamp
+    /// updates. Require the same primary chat, workspace, creation, mode and
+    /// model. Preparation, approval and clearing still require an exact row.
+    pub fn for_display(
+        runtime: &Runtime,
+        store: &EnvSecretStore,
+        owner: &SessionRecord,
+    ) -> Result<Option<Self>> {
+        let (row, goal) = snapshot(runtime, owner)?;
+        if row.created_at != owner.created_at
+            || row.workspace_path != owner.workspace_path
+            || row.mode != owner.mode
+            || row.model_id != owner.model_id
+        {
+            return Err(STALE);
+        }
+        Self::project(runtime, store, goal)
+    }
+
+    fn project(
+        runtime: &Runtime,
+        store: &EnvSecretStore,
+        goal: Option<SessionGoal>,
+    ) -> Result<Option<Self>> {
+        let Some(goal) = goal else {
             return Ok(None);
         };
         let guard = Guard::new(runtime, store)?;

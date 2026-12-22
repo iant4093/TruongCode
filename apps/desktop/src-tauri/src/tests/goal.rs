@@ -28,6 +28,7 @@ fn approve(request: &Value, preview: &Value) -> Value {
     }})
 }
 
+#[track_caller]
 fn read(view: &WebviewWindow<MockRuntime>, snapshot: &WorkspaceSnapshot) -> Value {
     invoke_ipc(view, "read_goal", json!({"target":target(snapshot)})).unwrap()
 }

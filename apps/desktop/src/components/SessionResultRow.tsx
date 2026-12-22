@@ -62,6 +62,7 @@ function SnippetText({
 
 export function SessionResultRow({
   session,
+  projectLabel,
   now,
   loading = false,
   archived = false,
@@ -79,6 +80,7 @@ export function SessionResultRow({
   onOpenMenu,
 }: {
   session: HomeSession;
+  projectLabel?: string;
   now: number;
   loading?: boolean;
   archived?: boolean;
@@ -104,8 +106,10 @@ export function SessionResultRow({
   onOpenMenu?: (session: HomeSession, anchor: HTMLElement, point: ContextMenuPoint) => void;
 }) {
   const title = homeSessionTitle(session);
-  const project = homeSessionProject(session);
-  const meta = homeSessionMeta(session, now);
+  const project = projectLabel ?? homeSessionProject(session);
+  const meta = projectLabel
+    ? [...new Set([project, session.workspace_path]), formatRelativeTime(session.updated_at, now)].join(' · ')
+    : homeSessionMeta(session, now);
   const matchLabel = search ? matchCountLabel(search.match_count) : '';
   const snippets = search?.snippets ?? [];
   const hasSnippets = snippets.length > 0;

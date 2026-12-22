@@ -33,6 +33,9 @@ impl Setting {
             Self::Animations => "motion spinner progress",
             Self::Hints => "keyboard keybindings footer",
             Self::Tabs => "tab bar visibility",
+            Self::NewChatLocation => {
+                "new chat location session current launch workspace directory cwd inherit ctrl+n"
+            }
             Self::OutputRate => {
                 "output rate speed performance tokens per second tok/s tps throughput"
             }
@@ -111,6 +114,7 @@ impl TranscriptDisplay {
             Setting::Animations => self.animations = initial.animations,
             Setting::Hints => self.prompt_hints = initial.prompt_hints,
             Setting::Tabs => self.tab_strip = initial.tab_strip,
+            Setting::NewChatLocation => self.new_chat_launch = initial.new_chat_launch,
             Setting::OutputRate => self.output_rate = initial.output_rate,
             Setting::CopySelection => self.copy_on_select = initial.copy_on_select,
             Setting::Mouse => self.mouse_capture = initial.mouse_capture,

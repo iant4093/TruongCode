@@ -203,7 +203,7 @@ impl Host {
             }
         };
         next.job_seq = self.job_seq;
-        next.workspaces.parked = std::mem::take(&mut self.workspaces.parked);
+        next.workspaces.inherit(&mut self.workspaces);
         if let Some(mut saved) = next.workspaces.parked.remove(&target.path) {
             next.state.swap_workspace_input(&mut saved.input);
             next.state.park_tab_input(saved.session, 0);

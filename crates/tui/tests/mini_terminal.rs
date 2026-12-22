@@ -530,6 +530,82 @@ fn mini_preferences(root: &Path, limit: usize, quiet: bool) -> std::path::PathBu
 }
 
 #[test]
+fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let prefs = mini_preferences(root.path(), 1, true);
+        fs::write(
+            prefs,
+            r#"{"mini_replay_limit":1,"mini_quiet":true,"new_chat_launch":true}"#,
+        )
+        .unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &[])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let project = canonicalize_workspace(&root.path().join("project")).unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            project.clone(),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let initial = db.list_sessions().unwrap().pop().unwrap();
+        let path = root.path().join("PRIVATE_OTHER_DIRECTORY");
+        fs::create_dir_all(&path).unwrap();
+        let path = canonicalize_workspace(&path).unwrap();
+        let remote = db
+            .create_session(
+                &NewSession::new(normalize_path(&path), "fixture").with_title("OTHER_CHAT"),
+            )
+            .unwrap();
+        db.append_message(&Message::text(
+            remote.id,
+            Role::Assistant,
+            "ZZZZZZZZZZZZZZZZ",
+            remote.created_at,
+        ))
+        .unwrap();
+        term.send(b"\x18p");
+        term.wait("Recent projects");
+        term.send(b"\x1b[200~other_chat\x1b[201~");
+        term.wait("other_chat");
+        term.send(b"\r");
+        term.wait_for_draft_frame("ZZZZZZZZ");
+        // A visible unsent draft fences completion of Ctrl+N without
+        // racing terminal redraws or relying on title cell differences.
+        term.send(b"\x0e\x1b[200~PRIVATE_FRESH_DRAFT\x1b[201~");
+        term.wait_for_draft_frame("PRIVATE_FRESH_DRAFT");
+        let chats = db.list_sessions().unwrap();
+        assert_eq!(chats.len(), 3);
+        let fresh = chats
+            .iter()
+            .find(|chat| chat.id != initial.id && chat.id != remote.id)
+            .unwrap();
+        assert_eq!(fresh.workspace_path, normalize_path(&project));
+        assert!(db.load_messages(fresh.id).unwrap().is_empty());
+        assert_eq!(db.load_messages(remote.id).unwrap().len(), 1);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "OTHER_CHAT",
+            "other_chat",
+            "PRIVATE_OTHER_DIRECTORY",
+            "ZZZZZZZZ",
+            "PRIVATE_FRESH_DRAFT",
+        ] {
+            assert!(!public.contains(hidden), "released {hidden}");
+        }
+    }
+}
+
+#[test]
 fn mini_startup_profile_respects_explicit_replay_and_reply_flags_for_one_launch() {
     for (saved, quiet, args, older, recent, shown_quiet) in [
         (0, true, vec![], false, false, true),
@@ -2304,6 +2380,20 @@ async fn mini_pty_quiet_answers_once_without_hiding_permission_or_enabling_scrol
         term.send(F12);
         let public = if native {
             term.wait("Scrollback on");
+            // Returning to quiet view also revokes access to this step
+            // from the exact text offered for a separate model request.
+            let from = term.mark;
+            term.send(b"\x1b[200~/btw PRIVATE_SIDE_REVIEW\x1b[201~\r");
+            term.wait("Review side question");
+            term.wait("2 chat excerpts");
+            term.wait("Ctrl+Y");
+            assert!(
+                !String::from_utf8_lossy(&term.bytes[from..term.mark]).contains("TOOL_CHAT_HIDDEN")
+            );
+            // Cancel preserves the command for editing. Stash it with F9
+            // to return to the public prompt without submitting anything.
+            term.send(b"\x03\x1b[20~");
+            term.wait("Scrollback on");
             term.resize(31, 78);
             term.wait("Scrollback on");
             term.quit()
@@ -2317,6 +2407,8 @@ async fn mini_pty_quiet_answers_once_without_hiding_permission_or_enabling_scrol
         assert_eq!(public.matches("greeting.txt").count(), usize::from(native));
         for private in [
             "TOOL_CHAT_HIDDEN",
+            "PRIVATE_SIDE_REVIEW",
+            "2 chat excerpts",
             "before reading",
             "No matching messages",
             "MY_PRIVATE_QUESTION",

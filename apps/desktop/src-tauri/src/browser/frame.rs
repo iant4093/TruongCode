@@ -38,7 +38,7 @@ impl BrowserInner {
             // closed. The capture guard reapplies the latest frame on exit.
             Placement::Capture
         } else {
-            Placement::Show(self.bounds)
+            Placement::Show(self.page_bounds(index))
         }
     }
 }

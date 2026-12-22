@@ -13,6 +13,7 @@ import { groupSessionRecents } from '../lib/home';
 import { projectActivityLabel, type HomeProjectActivity } from '../lib/homeUnread';
 import { RESULT_KEYS, useResultKeys } from '../lib/sessionResultKeys';
 import { searchProjectOptions } from '../lib/search';
+import { namedProjects, type ProjectNames } from '../lib/projectNames';
 import { sameProjectPath } from '../lib/projects';
 import { excludeArchived, excludeHidden } from '../lib/sessionState';
 import type { ContextMenuPoint } from '../lib/contextMenu';
@@ -26,6 +27,7 @@ export type HomeProject = Pick<ProjectDto, 'name' | 'path'> & { activity?: HomeP
 
 export function HomeView({
   overview,
+  projectNames,
   loading,
   error,
   currentWorkspacePath,
@@ -56,6 +58,7 @@ export function HomeView({
   recentActivity,
 }: {
   overview: HomeOverview | null;
+  projectNames?: ProjectNames;
   loading: boolean;
   error: string | null;
   currentWorkspacePath: string;
@@ -111,7 +114,8 @@ export function HomeView({
         : [],
   );
   const projects = overview?.projects ?? [];
-  const projectLabels = useMemo(() => searchProjectOptions(overview?.projects ?? []), [overview?.projects]);
+  const projectLabels = useMemo(() => searchProjectOptions(namedProjects(overview?.projects ?? [], projectNames)),
+    [overview?.projects, projectNames]);
   const allSessions = overview?.sessions ?? [];
   const sessions = useMemo(() => {
     const pending = new Set(pendingDeletedIds);
@@ -178,6 +182,7 @@ export function HomeView({
               ) : (
                 <ul className="home-project-list" {...resultKeys}>
                   {projects.map((project) => {
+                    const alias = projectNames?.get(project.path);
                     const isCurrent = sameProjectPath(project.path, current);
                     const activity = byProject?.get(project.path);
                     const status = activity && projectActivityLabel(activity);
@@ -188,6 +193,7 @@ export function HomeView({
                           type="button"
                           className={`home-project-row${isCurrent ? ' is-current' : ''}`}
                           data-result-item=""
+                          data-project-path={project.path}
                           aria-keyshortcuts={RESULT_KEYS}
                           onClick={() => onOpenProject(project.path)}
                           onContextMenu={
@@ -234,9 +240,9 @@ export function HomeView({
                               </span>
                             ) : <Folder size={14} strokeWidth={1.7} />}
                           </span>
-                          {projectLabels.get(project.path) === project.path && project.name !== project.path ? (
+                          {alias || (projectLabels.get(project.path) === project.path && project.name !== project.path) ? (
                             <span className="home-project-copy">
-                              <span className="home-project-name">{project.name}</span>
+                              <span className="home-project-name">{alias ?? project.name}</span>
                               <span className="home-project-path">{project.path}</span>
                             </span>
                           ) : <span className="home-project-name">{project.name}</span>}
@@ -312,6 +318,7 @@ export function HomeView({
                         <SessionResultRow
                           key={session.id}
                           session={session}
+                          projectLabel={projectNames?.size ? projectLabels.get(session.workspace_path) : undefined}
                           now={now}
                           loading={pendingSessionId === session.id}
                           pinned={pinnedIds.includes(session.id)}

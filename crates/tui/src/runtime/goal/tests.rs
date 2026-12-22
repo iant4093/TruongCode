@@ -421,3 +421,41 @@ async fn goal_review_requires_interactive_approval_and_respects_local_policy() {
     assert!(!approved.current(&h.runner));
     assert!(h.status().is_none());
 }
+
+#[tokio::test]
+async fn progress_survives_late_titles_but_reviews_and_structural_changes_stay_guarded() {
+    let h = Session::new(PermissionMode::Interactive).await;
+    h.approve().append_prompt(&h.prompt()).unwrap();
+    let display = h.latest();
+    let status = h.status().unwrap();
+    let row = h
+        .runtime
+        .repository
+        .update_session_title(display.id, "Late title")
+        .unwrap();
+    assert_ne!(display, row);
+    let progress = |row: &SessionRecord| GoalStatus::for_display(&h.runtime, &h.secrets, row);
+    assert_eq!(progress(&display).unwrap(), Some(status.clone()));
+    assert!(GoalStatus::read(&h.runtime, &h.secrets, &display).is_err());
+    assert!(status.clear(&h.runtime, &h.secrets, &display).is_err());
+    assert_eq!(h.status(), Some(status));
+    let mut stale = row.clone();
+    stale.created_at += 1;
+    assert!(progress(&stale).is_err());
+    stale = row.clone();
+    stale.workspace_path.push('/');
+    assert!(progress(&stale).is_err());
+    stale = row.clone();
+    stale.parent_id = Some(Uuid::new_v4());
+    assert!(progress(&stale).is_err());
+    stale = row.clone();
+    stale.model_id.push_str("-other");
+    assert!(progress(&stale).is_err());
+    stale = row;
+    stale.mode = if stale.mode == opencode_core::AgentMode::Plan {
+        opencode_core::AgentMode::Build
+    } else {
+        opencode_core::AgentMode::Plan
+    };
+    assert!(progress(&stale).is_err());
+}

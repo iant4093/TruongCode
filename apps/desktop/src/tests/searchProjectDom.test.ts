@@ -7,6 +7,7 @@ import { hideContextMenu } from '../components/ContextMenu';
 import { SearchView } from '../components/SearchView';
 import { loadPreferences, PREFS_STORAGE_KEY } from '../lib/preferences';
 import { saveDrafts, loadDrafts } from '../lib/drafts';
+import { loadProjectNames, PROJECT_NAMES_KEY, saveProjectName } from '../lib/projectNames';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { saveQueueStore, loadQueueStore } from '../lib/followups';
 import { SEARCH_DEBOUNCE_MS, SEARCH_RESULT_LIMIT } from '../lib/search';
@@ -482,5 +483,134 @@ describe('read visible chats from the Home project menu', () => {
     expect(saved().unread).toEqual(unread);
     expect(document.querySelector('.home-project-row')).toBeNull();
     expect(document.body.textContent).not.toContain('Could not verify the recent chats');
+  });
+});
+
+describe('local project names on verified project rows', () => {
+  const editor = () => document.querySelector<HTMLInputElement>('#project-name-field')!;
+  const rename = '[data-menu-item="project-name"]';
+  const save = '.project-name-dialog [type=submit]';
+  const row = (path: string) => document.querySelector<HTMLButtonElement>('.home-project-row[data-project-path="' + path + '"]')!;
+  const type = (field: HTMLInputElement, value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const home = async () => {
+    await act(async () => root.render(createElement(App)));
+    await key(window, 'b', { ctrlKey: true });
+  };
+  const edit = async (path: string) => {
+    const button = row(path);
+    button.focus();
+    await key(button, 'F10', { shiftKey: true });
+    await click(rename);
+    expect(document.activeElement).toBe(editor());
+    expect(document.querySelector('#project-name-path')?.textContent).toBe(path);
+  };
+
+  it('edits the exact foreign folder from Home, retaining query, draft, active tab and search routing', async () => {
+    const drafts = { ['session:' + a!.id]: 'Stay here' };
+    saveDrafts(drafts);
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'original', sessionId: a!.id }], activeTabId: 'original', interfaceLayout: 'side',
+    }));
+    await home();
+    await type(query(), 'needle');
+    await edit(other);
+    expect(editor().value).toBe('app');
+    const calls = invoke.mock.calls.length;
+    await type(editor(), '  Other project  ');
+    await key(editor(), 't', { ctrlKey: true });
+    await click(save);
+    expect(invoke.mock.calls).toHaveLength(calls);
+    expect(editor()).toBeNull();
+    expect([...loadProjectNames()]).toEqual([[other, 'Other project']]);
+    expect(row(other).textContent).toContain('Other project');
+    expect(row(other).textContent).toContain(other);
+    expect(row(here).textContent).not.toContain('Other project');
+    expect(document.querySelector('.session-group[data-project-path="' + other + '"]')?.textContent).toContain('Other project');
+    expect(document.querySelector('.session-result-project[title="' + other + '"]')?.textContent).toBe('Other project');
+    expect(query().value).toBe('needle');
+    expect(loadPreferences().activeTabId).toBe('original');
+    expect(loadDrafts()).toEqual(drafts);
+    await key(row(other), 'ContextMenu', {});
+    await click('[data-menu-item="project-search"]');
+    expect(scope().value).toBe(other);
+    expect(scope().selectedOptions[0]?.textContent).toBe('Other project');
+    await settle();
+    expect(searchCalls()).toEqual([{ query: 'needle', workspace: other, limit: SEARCH_RESULT_LIMIT }]);
+    expect(projects.map((p) => p.name)).toEqual(['app', 'app']);
+  });
+
+  it('shows paths for duplicate labels, preserves the Settings filter and resets only that project', async () => {
+    for (const path of [here, other]) saveProjectName(path, undefined, 'Two apps');
+    await home();
+    for (const path of [here, other]) {
+      expect(row(path).querySelector('.home-project-name')?.textContent).toBe('Two apps');
+      expect(row(path).querySelector('.home-project-path')?.textContent).toBe(path);
+    }
+    await key(window, ',', { ctrlKey: true, code: 'Comma' });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await click('#settings-tab-projects');
+    const filter = document.querySelector<HTMLInputElement>('.settings-projects-search input')!;
+    await type(filter, 'Two apps');
+    expect(document.querySelectorAll('.settings-project-row')).toHaveLength(2);
+    await click('.settings-project-actions[data-project-path="' + other + '"]');
+    await click(rename);
+    expect(editor().value).toBe('Two apps');
+    expect(document.querySelector('#project-name-path')?.textContent).toBe(other);
+    const calls = invoke.mock.calls.length;
+    const reset = [...document.querySelectorAll<HTMLButtonElement>('.project-name-dialog button')]
+      .find((button) => button.textContent === 'Use folder name')!;
+    await act(async () => reset.click());
+    expect(invoke.mock.calls).toHaveLength(calls);
+    expect([...loadProjectNames()]).toEqual([[here, 'Two apps']]);
+    expect(filter.value).toBe('Two apps');
+    expect(document.querySelector('#settings-tab-projects')?.getAttribute('aria-selected')).toBe('true');
+    expect(document.querySelectorAll('.settings-project-row')).toHaveLength(1);
+    expect(document.querySelector('.settings-project-row')?.getAttribute('data-project-path')).toBe(here);
+    await type(filter, other);
+    const button = document.querySelector<HTMLButtonElement>('.settings-project-row')!;
+    await key(button, 'F10', { shiftKey: true });
+    await click(rename);
+    expect(editor().value).toBe('app');
+    await type(editor(), 'Renamed in Settings');
+    await click(save);
+    expect(loadProjectNames().get(other)).toBe('Renamed in Settings');
+    expect(filter.value).toBe(other);
+  });
+
+  it('leaves a conflicting edit untouched, validates the field and lets Escape cancel', async () => {
+    await home();
+    await edit(other);
+    await type(editor(), 'x\u202ey');
+    expect(editor().getAttribute('aria-invalid')).toBe('true');
+    expect(document.querySelector<HTMLButtonElement>(save)?.disabled).toBe(true);
+    await type(editor(), 'Unsaved');
+    saveProjectName(other, undefined, 'Newer');
+    await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: PROJECT_NAMES_KEY })); });
+    await click(save);
+    expect(editor().value).toBe('Unsaved');
+    expect(document.querySelector('#project-name-error')?.textContent).toContain('project changed');
+    await key(editor(), 'Escape', {});
+    expect(editor()).toBeNull();
+    expect(loadProjectNames().get(other)).toBe('Newer');
+    expect(row(other).textContent).toContain('Newer');
+  });
+
+  it('rejects a detached or retargeted anchor and a stale project context item', async () => {
+    await home();
+    const button = row(other);
+    await key(button, 'F10', { shiftKey: true });
+    button.dataset.projectPath = here;
+    await click(rename);
+    expect(editor()).toBeNull();
+    button.dataset.projectPath = other;
+    await edit(other);
+    await type(editor(), 'Never applied');
+    button.dataset.projectPath = here;
+    await click(save);
+    expect(document.querySelector('#project-name-error')?.textContent).toContain('project changed');
+    expect(loadProjectNames().size).toBe(0);
   });
 });

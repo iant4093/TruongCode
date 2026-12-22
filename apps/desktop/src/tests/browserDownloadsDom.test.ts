@@ -41,6 +41,7 @@ import {
   readBrowserPageReference,
   revealBrowserDownload,
   setBrowserBounds,
+  setBrowserViewport,
   type BrowserDownload,
   type BrowserDownloadStatus,
   type BrowserPageReference,
@@ -62,6 +63,7 @@ vi.mock('../contract', async (importOriginal) => {
     listenBrowserShowPanel: vi.fn(),
     listenBrowserDownload: vi.fn(),
     setBrowserBounds: vi.fn(),
+    setBrowserViewport: vi.fn(),
     focusBrowser: vi.fn(),
     openBrowserTab: vi.fn(),
     navigateBrowser: vi.fn(),
@@ -1393,6 +1395,93 @@ it('keeps the live browser owner if the startup snapshot completes after a tab e
   expect(readBrowserNetwork).toHaveBeenCalledExactlyOnceWith({ owner, tabId: 'tab_live', limit: 250, includeBodies: true });
 });
 
+describe('per-tab responsive viewport', () => {
+  const initial = { ...STATE_ONE, navigation: 7, sequence: 10, zoom: 1.25 };
+  const phone = { width: 390, height: 844, rendered_width: 310, rendered_height: 560 };
+  const sized = { ...initial, sequence: 11, viewport: phone };
+  const button = () => q('[data-browser-viewport-toggle]') as HTMLButtonElement;
+  const field = (name: 'width' | 'height') => q('[data-browser-viewport-' + name + ']') as HTMLInputElement;
+  function type(input: HTMLInputElement, text: string) {
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, text);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+
+  it('opts in for exactly the selected page and reports the native size without changing zoom', async () => {
+    await renderPanel(initial);
+    expect(setBrowserViewport).not.toHaveBeenCalled();
+    expect(q('[data-browser-viewport]')).toBeNull();
+    expect(button().getAttribute('aria-pressed')).toBe('false');
+    vi.mocked(setBrowserViewport).mockResolvedValueOnce(sized);
+    click(button());
+    await settle();
+    expect(setBrowserViewport).toHaveBeenCalledExactlyOnceWith({
+      tab_id: TAB_ONE, navigation: 7, sequence: 10, page_open: true, loading: false, url: initial.url,
+    }, { width: 390, height: 844 });
+    expect(button().getAttribute('aria-expanded')).toBe('true');
+    expect(q('[data-browser-viewport-size]')?.textContent).toBe('Shown 310 × 560');
+    expect(q('[data-browser-viewport-preset="Phone"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(q('[data-browser-zoom]')?.textContent).toContain('125%');
+    vi.mocked(setBrowserViewport).mockResolvedValueOnce({ ...initial, sequence: 12 });
+    act(() => field('width').focus());
+    press(field('width'), 'Escape');
+    await settle();
+    expect(setBrowserViewport).toHaveBeenLastCalledWith(expect.objectContaining({ tab_id: TAB_ONE, sequence: 11 }), null);
+    expect(document.activeElement).toBe(button());
+    expect(q('[data-browser-viewport]')).toBeNull();
+    expect(navigateBrowser).not.toHaveBeenCalled();
+    expect(focusBrowser).not.toHaveBeenCalled();
+  });
+
+  it('keeps edits during geometry changes, validates dimensions and rotates the explicit draft', async () => {
+    await renderPanel(sized);
+    const width = field('width');
+    act(() => width.focus());
+    type(width, '4097');
+    click(q('[data-browser-viewport-apply]')!);
+    expect(width.getAttribute('aria-invalid')).toBe('true');
+    expect(document.activeElement).toBe(width);
+    expect(setBrowserViewport).not.toHaveBeenCalled();
+    press(width, 'Escape', { isComposing: true });
+    expect(width.value).toBe('4097');
+    press(width, 'Escape');
+    expect(width.value).toBe('390');
+    type(width, '380');
+    type(field('height'), '640');
+    act(() => lastStateHandler?.({ ...sized, sequence: 12, viewport: { ...phone, rendered_height: 540 } }));
+    expect(width.value).toBe('380');
+    expect(field('height').value).toBe('640');
+    const rotated = { width: 640, height: 380 };
+    vi.mocked(setBrowserViewport).mockResolvedValueOnce({ ...sized, sequence: 13,
+      viewport: { ...rotated, rendered_width: 600, rendered_height: 380 } });
+    click(q('[data-browser-viewport-rotate]')!);
+    await settle();
+    expect(setBrowserViewport).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sequence: 12 }), rotated);
+    expect(field('width').value).toBe('640');
+    expect(field('height').value).toBe('380');
+    expect(q('[data-browser-viewport-size]')?.textContent).toBe('Shown 600 × 380');
+  });
+
+  it('discards earlier replies and uncommitted edits after a tab switch', async () => {
+    await renderPanel(sized);
+    type(field('width'), '888');
+    let finish!: (next: BrowserState) => void;
+    vi.mocked(setBrowserViewport).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    click(q('[data-browser-viewport-preset="Tablet"]')!);
+    click(q('[data-browser-viewport-preset="Laptop"]')!);
+    expect(setBrowserViewport).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ tab_id: TAB_ONE }),
+      { width: 820, height: 1180 });
+    act(() => lastStateHandler?.({ ...stateFor(TAB_TWO, initial.url, 'Other'), sequence: 14, navigation: 1 }));
+    await act(async () => finish({ ...sized, sequence: 13 }));
+    expect(q('[data-browser-viewport]')).toBeNull();
+    expect(button().getAttribute('aria-busy')).toBe('false');
+    act(() => lastStateHandler?.({ ...sized, sequence: 15 }));
+    expect(field('width').value).toBe('390');
+    expect(focusBrowser).not.toHaveBeenCalled();
+  });
+});
+
 describe('open in system browser', () => {
   const initial = { ...STATE_ONE, url: 'https://example.test/--flag?query=DEMO#hidden',
     sequence: 10, navigation: 8 };
@@ -1783,6 +1872,127 @@ describe('browser address and focus', () => {
       }));
     });
   }
+
+  function typeAddress(text: string) {
+    act(() => {
+      const input = field();
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, text);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+
+  it('shows an open tab after typing with no private URL details and requires an explicit choice', async () => {
+    const target = { ...two.tabs[1], url: 'https://example.org/files/token?x=private#one', title: 'Sensitive title' };
+    await renderPanel({ ...two, tabs: [two.tabs[0], target] });
+    act(() => field().focus());
+    expect(q('[data-browser-suggestions]')).toBeNull();
+    typeAddress('exam');
+    const list = q('[data-browser-suggestions]')!;
+    expect(field().getAttribute('aria-expanded')).toBe('true');
+    expect(field().getAttribute('aria-controls')).toBe(list.id);
+    expect(list.textContent).toContain('https://example.org');
+    expect(list.outerHTML).not.toMatch(/private|files|token|Sensitive|#one/);
+    expect(field().getAttribute('aria-activedescendant')).toBeNull();
+    expect(field().value).toBe('exam');
+    press(field(), 'ArrowDown');
+    expect(q('[data-browser-suggestion]')?.getAttribute('aria-selected')).toBe('true');
+    press(field(), 'Escape');
+    expect(q('[data-browser-suggestion]')?.getAttribute('aria-selected')).toBe('false');
+    press(field(), 'Escape');
+    expect(q('[data-browser-suggestions]')).toBeNull();
+    expect(field().value).toBe('exam');
+    press(field(), 'Escape');
+    expect(field().value).toBe(initial.url);
+    expect(focusBrowserTab).not.toHaveBeenCalled();
+    expect(navigateBrowser).not.toHaveBeenCalled();
+  });
+
+  it('holds the chosen sequence across other browser events without completing the address or navigating', async () => {
+    await renderPanel(two);
+    typeAddress('example');
+    press(field(), 'ArrowUp');
+    const selected = q('[data-browser-suggestion]')!;
+    expect(field().getAttribute('aria-activedescendant')).toBe(selected.id);
+    act(() => lastStateHandler?.({ ...two, sequence: 11, zoom: 1.2 }));
+    expect(field().value).toBe('example');
+    vi.mocked(focusBrowserTab).mockResolvedValueOnce({ ...second, sequence: 12 });
+    press(field(), 'Enter');
+    await settle();
+    expect(focusBrowserTab).toHaveBeenCalledExactlyOnceWith(TAB_TWO, expect.objectContaining({ sequence: 11, tab_id: TAB_ONE }), 10);
+    expect(focusBrowser).toHaveBeenCalledExactlyOnceWith({ tab_id: TAB_TWO, navigation: 8, url: second.url });
+    expect(navigateBrowser).not.toHaveBeenCalled();
+    expect(q('[data-browser-suggestions]')).toBeNull();
+    expect(field().value).toBe(second.url);
+  });
+
+  it('does not fall back to Go on a vanished selection and preserves the draft on native rejection', async () => {
+    await renderPanel(two);
+    typeAddress('example');
+    press(field(), 'ArrowDown');
+    act(() => lastStateHandler?.({ ...initial, sequence: 11 }));
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true, bubbles: true });
+    act(() => { field().dispatchEvent(enter); });
+    expect(enter.defaultPrevented).toBe(true);
+    expect(focusBrowserTab).not.toHaveBeenCalled();
+    expect(navigateBrowser).not.toHaveBeenCalled();
+    expect(field().value).toBe('example');
+    act(() => lastStateHandler?.({ ...two, sequence: 12 }));
+    typeAddress('example.org');
+    vi.mocked(focusBrowserTab).mockRejectedValueOnce(new Error('private/secret'));
+    click(q('[data-browser-suggestion]')!);
+    await settle();
+    expect(focusBrowserTab).toHaveBeenCalledExactlyOnceWith(TAB_TWO, expect.objectContaining({ sequence: 12 }), 12);
+    expect(q('[data-browser-notice]')?.textContent).toContain('That tab changed');
+    expect(container.textContent).not.toContain('private/secret');
+    expect(document.activeElement).toBe(field());
+    expect(field().value).toBe('example.org');
+    expect(focusBrowser).not.toHaveBeenCalled();
+    typeAddress('example');
+    expect(q('[data-browser-notice]')).toBeNull();
+    expect(q('[data-browser-suggestion]')).not.toBeNull();
+  });
+
+  it('keeps IME, Go, and user-directed focus separate from selecting a tab', async () => {
+    await renderPanel(two);
+    typeAddress('ex');
+    act(() => { field().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    typeAddress('exa');
+    press(field(), 'ArrowDown', { isComposing: true });
+    press(field(), 'Enter', { isComposing: true });
+    expect(q('[data-browser-suggestions]')).toBeNull();
+    act(() => { field().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    expect(q('[data-browser-suggestions]')).not.toBeNull();
+    act(() => { window.dispatchEvent(new Event('blur')); });
+    expect(q('[data-browser-suggestions]')).toBeNull();
+    typeAddress('example.org');
+    expect(focusBrowserTab).not.toHaveBeenCalled();
+    let done!: (state: BrowserState) => void;
+    vi.mocked(focusBrowserTab).mockReturnValueOnce(new Promise((resolve) => { done = resolve; }));
+    const row = q('[data-browser-suggestion]')!;
+    const down = new MouseEvent('mousedown', { button: 0, cancelable: true, bubbles: true });
+    act(() => { row.dispatchEvent(down); });
+    expect(down.defaultPrevented).toBe(true);
+    act(() => { row.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true })); });
+    click(go());
+    expect(navigateBrowser).not.toHaveBeenCalled();
+    act(() => { toggle().focus(); });
+    await act(async () => done(second));
+    expect(focusBrowserTab).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(toggle());
+    expect(focusBrowser).not.toHaveBeenCalled();
+  });
+
+  it('Go navigates to the typed site even while the list offers a different page from it', async () => {
+    await renderPanel(two);
+    typeAddress('example.org');
+    expect(q('[data-browser-suggestions]')).not.toBeNull();
+    vi.mocked(navigateBrowser).mockResolvedValueOnce({ ...two, sequence: 11, navigation: 8, url: 'https://example.org/' });
+    click(go());
+    await settle();
+    expect(navigateBrowser).toHaveBeenCalledExactlyOnceWith('https://example.org/', expect.objectContaining({ tab_id: TAB_ONE }));
+    expect(focusBrowserTab).not.toHaveBeenCalled();
+  });
 
   it('submits the edited URL through Go on pointer and keyboard and binds page focus to the reply', async () => {
     await renderPanel(initial);

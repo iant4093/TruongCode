@@ -5,6 +5,7 @@ use std::{fmt, path::PathBuf, sync::Arc};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde::Serialize;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::{
     editor::ProtectedValues,
@@ -80,7 +81,36 @@ struct Transcript {
     entries: Vec<Entry>,
 }
 
-pub(super) fn text_part(entry: &TranscriptEntry) -> Option<(&'static str, &str)> {
+/// Visibility of the active chat only. A tool and its assistant text can be
+/// separated by a review cutoff or the start of a bounded excerpt. Compute
+/// the quiet mask on the whole loaded view before slicing it.
+pub(super) struct VisibleText<'a> {
+    state: &'a AppState,
+    hidden: std::collections::HashSet<Uuid>,
+}
+
+impl<'a> VisibleText<'a> {
+    pub(super) fn new(state: &'a AppState) -> Self {
+        let hidden = if state.quiet_mini() {
+            super::mini::quiet::hidden(state, 0, state.transcript.len())
+        } else {
+            Default::default()
+        };
+        Self { state, hidden }
+    }
+
+    pub(super) fn part(&self, index: usize) -> Option<(&'static str, &'a str)> {
+        let entry = self.state.transcript.get(index)?;
+        if self.state.media_history.contains(index)
+            || matches!(entry, TranscriptEntry::Assistant { message_id, .. } if self.hidden.contains(message_id))
+        {
+            return None;
+        }
+        text_part(entry)
+    }
+}
+
+fn text_part(entry: &TranscriptEntry) -> Option<(&'static str, &str)> {
     match entry {
         TranscriptEntry::User { text } => {
             // The terminal presents sent files as generated prompt rows.
@@ -105,6 +135,35 @@ fn unsafe_character(ch: char) -> bool {
     ch.is_control() || matches!(ch, '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// Headings and JSON quoting separate text that was contiguous before a
+/// continuation. Check the selected fragments in order, both exactly and
+/// with transport whitespace trimmed. Inputs are already bounded and clean.
+pub(super) fn protected_fragments<'a>(
+    protected: &ProtectedValues,
+    parts: impl Iterator<Item = &'a str> + Clone,
+) -> bool {
+    let mut bytes = 0;
+    for part in parts.clone() {
+        if part.len() > MAX_BYTES - bytes {
+            return true;
+        }
+        bytes += part.len();
+    }
+    let mut raw = Zeroizing::new(String::with_capacity(bytes));
+    let mut trimmed = Zeroizing::new(String::with_capacity(bytes));
+    for part in parts {
+        raw.push_str(part);
+        trimmed.push_str(part.trim());
+    }
+    protected.contains_diff_value(&raw)
+        || (trimmed != raw && protected.contains_diff_value(&trimmed))
+}
+
+enum Source {
+    View,
+    Saved,
+}
+
 pub(super) fn document(
     state: &AppState,
     format: Format,
@@ -113,8 +172,10 @@ pub(super) fn document(
     if state.transcript.len() > MAX_ENTRIES {
         return Err(LARGE);
     }
+    let visible = VisibleText::new(state);
     render_document(
-        state.transcript.iter().filter_map(text_part),
+        Source::View,
+        (0..state.transcript.len()).filter_map(|index| visible.part(index)),
         format,
         protected,
     )
@@ -139,10 +200,11 @@ pub(super) fn saved_markdown(
         };
         Some((role, message.text.as_str()))
     });
-    render_document(lines, Format::Markdown, protected).map(|doc| doc.text)
+    render_document(Source::Saved, lines, Format::Markdown, protected).map(|doc| doc.text)
 }
 
 fn render_document<'a>(
+    source: Source,
     lines: impl Iterator<Item = (&'static str, &'a str)>,
     format: Format,
     protected: &ProtectedValues,
@@ -171,6 +233,11 @@ fn render_document<'a>(
     }
     if entries.is_empty() {
         return Err("No visible prompts or replies to export.");
+    }
+    if matches!(source, Source::View)
+        && protected_fragments(protected, entries.iter().map(|entry| entry.text.as_str()))
+    {
+        return Err(UNSAFE);
     }
     let replies = entries.len() - prompts;
     let mut text = String::new();

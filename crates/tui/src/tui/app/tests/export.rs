@@ -489,3 +489,82 @@ fn bounded_export_keeps_model_markdown_inert_and_refuses_inline_data() {
     ];
     assert!(document(&state, Format::Markdown, &protected).is_err());
 }
+
+#[tokio::test]
+async fn projected_exports_follow_quiet_review_and_never_include_generated_media_rows() {
+    use crossterm::event::Event;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.mini_quiet = true;
+    host.state.mini_replay = Some(20);
+    host.state.transcript = vec![
+        TranscriptEntry::User {
+            text: "on screen".into(),
+        },
+        TranscriptEntry::User {
+            text: "private custom media".into(),
+        },
+        TranscriptEntry::User {
+            text: "<background-result>private task</background-result>".into(),
+        },
+        TranscriptEntry::Compaction {
+            summary: "private summary".into(),
+        },
+    ];
+    host.state
+        .media_history
+        .record(1, Some("private"), "application/pdf", "JVBERi0xLjc=", true);
+    super::clipboard_text::continued(&mut host, "first fragment", "second fragment");
+
+    let protected = crate::tui::editor::ProtectedValues::default();
+    let f12 = Event::Key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+    for inspect in [false, true, false] {
+        assert_eq!(host.state.quiet_mini(), !inspect);
+        for format in [Format::Markdown, Format::Plain, Format::Json] {
+            let doc = document(&host.state, format, &protected).unwrap();
+            assert_eq!(doc.prompts, 1);
+            assert_eq!(doc.replies, 2 + usize::from(inspect));
+            for shown in ["on screen", "first fragment", "second fragment"] {
+                assert!(doc.text.contains(shown), "missing {shown}");
+            }
+            assert_eq!(doc.text.contains("tool chatter"), inspect);
+            assert!(!doc.text.contains("private"));
+        }
+        assert!(host.state.toggle_quiet_review(&f12));
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[test]
+fn projected_export_checks_secret_fragments_before_formatting_adds_headings() {
+    let protected = crate::tui::editor::ProtectedValues::from_values(vec![
+        "synthetic-test-value".into(),
+        "first half second half".into(),
+    ]);
+    let mut state = AppState::new(".");
+    for (first, last) in [
+        ("synthetic-test-", "value"),
+        ("synthetic-test-\r\n", "\tvalue"),
+        ("first half ", "second half"),
+        ("synthetic-\u{1b}test-", "value"),
+    ] {
+        state.transcript = vec![
+            TranscriptEntry::User { text: first.into() },
+            TranscriptEntry::Reasoning {
+                message_id: Uuid::new_v4(),
+                text: "not selected".into(),
+            },
+            TranscriptEntry::Assistant {
+                message_id: Uuid::new_v4(),
+                text: last.into(),
+            },
+        ];
+        for format in [Format::Markdown, Format::Plain, Format::Json] {
+            assert!(document(&state, format, &protected).is_err());
+        }
+        state.transcript.pop();
+        assert!(document(&state, Format::Json, &protected).is_ok());
+    }
+}

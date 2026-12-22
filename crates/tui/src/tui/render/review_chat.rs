@@ -7,8 +7,7 @@ use super::{
 };
 use crate::tui::{
     aside,
-    export::text_part,
-    mini,
+    export::VisibleText,
     state::diff::{chat::Pane, Menu},
 };
 
@@ -20,22 +19,13 @@ pub(super) fn available(area: Rect) -> bool {
 fn lines(state: &AppState, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let end = state.transcript.len();
     let start = end.saturating_sub(128);
-    // A tool call for the same assistant can precede the visible tail.
-    // Use the transcript's full visibility mask before clipping to recent rows.
-    let hidden = state
-        .quiet_mini()
-        .then(|| mini::quiet::hidden(state, 0, end));
+    let visible = VisibleText::new(state);
     let mut rest = 64 * 1024usize;
     let mut groups = Vec::new();
     for (index, entry) in state.transcript[start..end].iter().enumerate().rev() {
-        let Some((_, text)) = text_part(entry) else {
+        let Some((_, text)) = visible.part(start + index) else {
             continue;
         };
-        if state.media_history.contains(start + index)
-            || matches!(entry, TranscriptEntry::Assistant{message_id,..} if hidden.as_ref().is_some_and(|set|set.contains(message_id)))
-        {
-            continue;
-        }
         let user = matches!(entry, TranscriptEntry::User { .. });
         let mut group = vec![if user {
             Line::styled("You", theme.user)

@@ -11147,23 +11147,33 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   list-style: none;
 }
 
+.settings-project-list > li {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.settings-project-list > li:last-child { border-bottom: 0; }
+
+.settings-project-list .settings-project-actions {
+  flex: none;
+  margin-right: 8px;
+}
+
 .settings-project-row {
+  min-width: 0;
+  flex: 1;
   display: flex;
   align-items: center;
   gap: 10px;
   width: 100%;
   padding: 9px 13px;
   border: 0;
-  border-bottom: 1px solid var(--border-subtle);
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
   cursor: pointer;
-}
-
-.settings-project-row:last-child {
-  border-bottom: 0;
 }
 
 .settings-project-row:hover:not(:disabled) {
@@ -11211,12 +11221,16 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
 }
 
 .settings-project-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--text-primary);
   font-size: 12.5px;
   font-weight: 500;
 }
 
 .settings-project-current {
+  flex: none;
   padding: 0 5px;
   border-radius: 4px;
   background: rgba(255, 255, 255, 0.08);
@@ -23523,6 +23537,83 @@ html[data-resolved-scheme='light'] .question-banner {
   font-size: 11.5px;
 }
 
+/* The input and its site indicator share one rounded focus ring. */
+.browser-url-field:has(.browser-url-input:focus-visible) {
+  outline: 2px solid var(--text-muted);
+  outline-offset: 1px;
+}
+
+.browser-url-field .browser-url-input:focus-visible {
+  outline: none;
+}
+
+.browser-nav:has(.browser-suggestions) {
+  flex-wrap: wrap;
+}
+
+.browser-suggestions {
+  flex: 1 1 100%;
+  min-width: 0;
+  max-height: min(26vh, 152px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface-input);
+}
+
+@media (max-height: 560px) {
+  .browser-suggestions {
+    max-height: 65px;
+  }
+}
+
+.browser-suggestions > button {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 5px 7px;
+  height: 28px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-align: left;
+}
+
+.browser-suggestions > button:hover {
+  background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+}
+
+.browser-suggestions > button[aria-selected='true'] {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--text-primary) 12%, transparent);
+  outline: 1px solid var(--border-strong);
+  outline-offset: -1px;
+}
+
+.browser-suggestions > button > span {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.browser-suggestions bdi {
+  flex: 1;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .browser-nav:has(.browser-address-review) {
   flex-wrap: wrap;
 }
@@ -23702,6 +23793,19 @@ html[data-resolved-scheme='light'] .session-result-running {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.session-group-label {
+  display: grid;
+  min-width: 0;
+}
+
+.session-group-label bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 10px;
 }
 
 .session-group-current {
@@ -29427,6 +29531,120 @@ html[data-resolved-scheme='light'] .browser-dl-notice.is-error {
   }
 }
 
+/* Responsive previews keep the full dock as the measured surface. The
+   centered child is resized natively, independent of the interface zoom. */
+.browser-content[data-sized='true'] {
+  background: var(--surface-stage);
+}
+
+.browser-viewport {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 5px 10px;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-inspector);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.browser-viewport-presets,
+.browser-viewport-fields {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.browser-viewport-presets .browser-tool-button {
+  padding-inline: 6px;
+}
+
+.browser-viewport-fields input {
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface-input);
+  color: var(--text-primary);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  width: 46px;
+  height: 25px;
+  text-align: center;
+  padding: 0 3px;
+}
+
+.browser-viewport-fields input:focus {
+  outline: 1px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+.browser-viewport-fields input[aria-invalid='true'] {
+  border-color: var(--danger-text);
+}
+
+.browser-viewport [aria-disabled='true'] {
+  opacity: 0.5;
+}
+
+.browser-viewport output {
+  margin-left: auto;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.browser-viewport output[data-constrained='true'] {
+  color: var(--text-primary);
+}
+
+@container browser-panel (max-width: 735px) {
+  .browser-tools [data-browser-viewport-toggle] > span {
+    display: none;
+  }
+}
+
+@container browser-panel (max-width: 575px) {
+  .browser-viewport-presets .browser-tool-button > span {
+    display: none;
+  }
+}
+
+@container browser-panel (max-width: 470px) {
+  .browser-tools [data-browser-quote] > span,
+  .browser-tools [data-browser-add-page] > span {
+    display: none;
+  }
+
+  .browser-viewport {
+    gap: 3px 5px;
+    padding-inline: 7px;
+  }
+
+  .browser-viewport output {
+    min-width: 105px;
+    text-align: right;
+  }
+}
+
+@container browser-panel (max-width: 345px) {
+  .browser-tools,
+  .browser-viewport {
+    padding-inline: 5px;
+    column-gap: 2px;
+  }
+
+  .browser-tools .browser-tool-button,
+  .browser-viewport-presets .browser-tool-button {
+    padding-inline: 5px;
+  }
+
+  .browser-viewport-fields input {
+    width: 40px;
+  }
+}
+
 /* ---------------------------------------------------- T107 Secrets page -- */
 .secrets-section {
   display: flex;
@@ -30517,6 +30735,24 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
 .snooze-list li > div { flex: 1 1 128px; min-width: 0; }
 .snooze-list li > div span,
 .tab-snooze-dialog [role="status"] { color: var(--text-muted); font-size: 12px; }
+
+.project-name-dialog {
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+}
+
+.project-name-dialog label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.project-name-dialog .text-input { width: 100%; }
+.project-name-dialog .dialog-actions { flex-wrap: wrap; }
+#project-name-path { overflow-wrap: anywhere; }
+#project-name-info { color: var(--text-muted); }
+#project-name-error { color: var(--danger-text); }
 
 .tab-section-dialog {
   max-height: calc(100vh - 32px);

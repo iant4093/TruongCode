@@ -123,6 +123,7 @@ pub(super) struct TranscriptDisplay {
     pub session_images: bool,
     pub copy_on_select: bool,
     pub output_rate: bool,
+    pub new_chat_launch: bool,
     separate_exploration: bool,
     summaries: Summaries,
     pub hide_thinking: bool,
@@ -171,6 +172,7 @@ impl Default for TranscriptDisplay {
             session_images: false,
             copy_on_select: false,
             output_rate: false,
+            new_chat_launch: false,
             separate_exploration: false,
             summaries: Summaries::default(),
             hide_thinking: false,
@@ -226,6 +228,7 @@ pub(super) enum Setting {
     Mouse,
     CopySelection,
     OutputRate,
+    NewChatLocation,
     Speed,
     Acceleration,
     Leader,
@@ -255,7 +258,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 42] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -292,6 +295,7 @@ impl Setting {
         Self::SessionImages,
         Self::CopySelection,
         Self::OutputRate,
+        Self::NewChatLocation,
         Self::MiniReplay,
         Self::MiniReplies,
         Self::MiniFooter,
@@ -321,6 +325,7 @@ impl Setting {
             Self::Mouse => "Mouse capture",
             Self::CopySelection => "Copy selection",
             Self::OutputRate => "Output rate",
+            Self::NewChatLocation => "New chat location",
             Self::Speed => "Scroll speed",
             Self::Acceleration => "Scroll acceleration",
             Self::Leader => "Ctrl+X timeout",
@@ -373,6 +378,7 @@ impl Setting {
             Self::Hints => "Hide idle prompt shortcuts. F1 opens help. Prompts for approval and busy controls stay visible.",
             Self::Tabs => "Auto shows two or more open tabs. Ctrl+X T still works with the strip hidden.",
             Self::Mouse => "Drag within a message and press Ctrl+Y to copy. Turn capture off for terminal selection. PgUp and PgDn still scroll.",
+            Self::NewChatLocation => "Ctrl+N, /new and /clear start in the current project or the launch directory. Finish active work before changing projects.",
             Self::OutputRate => "Estimate tokens per second for the final streamed step in /usage and the Detailed Mini footer. No reading on replay.",
             Self::CopySelection => "Manual requires Ctrl+Y after selection. On release writes to the clipboard when you finish dragging inside one prompt or reply.",
             Self::Speed => "Lines per wheel tick, from 0.25 to 10. Fractions accumulate until a full line is reached.",
@@ -489,6 +495,7 @@ impl TranscriptDisplay {
                 "session_images",
                 "copy_on_select",
                 "output_rate",
+                "new_chat_launch",
                 "mini_quiet",
                 "diff_continuous",
                 "review_wrap",
@@ -652,6 +659,13 @@ impl TranscriptDisplay {
                 TabStrip::Hidden => "Hidden",
             },
             Setting::Mouse => toggle(self.mouse_capture),
+            Setting::NewChatLocation => {
+                if self.new_chat_launch {
+                    "Launch"
+                } else {
+                    "Current"
+                }
+            }
             Setting::OutputRate => toggle(self.output_rate),
             Setting::CopySelection => {
                 if self.copy_on_select {
@@ -785,6 +799,7 @@ impl TranscriptDisplay {
                 reverse,
             ),
             Setting::Mouse => self.mouse_capture = !self.mouse_capture,
+            Setting::NewChatLocation => self.new_chat_launch = !self.new_chat_launch,
             Setting::OutputRate => self.output_rate = !self.output_rate,
             Setting::CopySelection => self.copy_on_select = !self.copy_on_select,
             Setting::Speed => {

@@ -253,9 +253,6 @@ pub(in crate::tui) enum Action {
 }
 
 fn source<'a>(state: &'a AppState, row: &Row) -> Option<&'a str> {
-    if state.media_history.contains(row.entry) {
-        return None;
-    }
     let entry = state.transcript.get(row.entry)?;
     let id = match entry {
         TranscriptEntry::User { .. } => None,
@@ -265,7 +262,9 @@ fn source<'a>(state: &'a AppState, row: &Row) -> Option<&'a str> {
     if id != row.reply {
         return None;
     }
-    super::text_part(entry).map(|(_, text)| text)
+    super::VisibleText::new(state)
+        .part(row.entry)
+        .map(|(_, text)| text)
 }
 
 impl Selection {

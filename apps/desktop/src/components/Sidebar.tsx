@@ -27,6 +27,7 @@
 // in-progress ephemeral new-thread draft shows a single "New thread" draft row
 // (text/staged content/non-default choices) that reopens the draft; an untouched
 // New session leaves no row. Staged images/quotes stay in memory (T34/T46).
+import type { ProjectNames } from '../lib/projectNames';
 import {
   Fragment,
   memo,
@@ -169,6 +170,7 @@ function SidebarImpl({
   newThreadDraft = null,
   scope = 'current',
   projects = [],
+  projectNames,
   pinnedIds,
   pinControls,
   archivedIds = [],
@@ -233,6 +235,7 @@ function SidebarImpl({
   scope?: SidebarScope;
   /** Fallback project list from `list_projects` (when overview is absent). */
   projects?: readonly ProjectDto[];
+  projectNames?: ProjectNames;
   /** Pinned top-level session ids (T20): shown first with a small pin icon. */
   pinnedIds: readonly string[];
   pinControls?: PinControls;
@@ -366,7 +369,19 @@ function SidebarImpl({
     return [];
   }, [currentGroup, workspacePath, sessions, pinnedIds]);
   const inboxMode = layout === 'inbox';
-  const projectName = workspaceBasename(workspacePath);
+  const alias = projectNames?.get(workspacePath);
+  const projectName = alias ?? workspaceBasename(workspacePath);
+  const duplicateNames = useMemo(() => {
+    const repeated = new Set<string>();
+    if (!projectNames?.size) return repeated;
+    const seen = new Set<string>();
+    for (const group of model.groups) {
+      const name = projectNames.get(group.path) ?? group.name;
+      if (seen.has(name)) repeated.add(name);
+      seen.add(name);
+    }
+    return repeated;
+  }, [model.groups, projectNames]);
   // T71: the in-progress ephemeral new-thread draft row. Callers normally pass
   // the App-computed `newThreadDraft`; a caller that only passes `drafts` gets
   // the backwards-compatible T66 bare `new` draft while no session is open.
@@ -441,7 +456,7 @@ function SidebarImpl({
     ? pinLayout(rows, pinControls.workspace, pinControls.owners, pinControls.folders, pinControls.order) : undefined,
   [rows, pinControls, inboxMode]);
   const pinDrag = usePinDrag(pinControls, pins?.targets, !ready || pending || locked, !!sessionMenuId);
-  const scopeLabel = sidebarScopeLabel(scope, model.projects, workspacePath);
+  const scopeLabel = scope === 'current' && alias ? alias : sidebarScopeLabel(scope, model.projects, workspacePath);
   const canSwitchProject =
     ready && !projectDisabled && (workspacePath.trim().length > 0 || isAllScope);
   const newSessionBaseTitle = shortcutTitle(
@@ -711,8 +726,8 @@ function SidebarImpl({
     const unread = !row.isChild && unreadIds.includes(row.session.id) && !muted;
     const running = runningIdSet.has(row.session.id);
     const stopping = running && stoppingIdSet.has(row.session.id);
-    const projectSuffix =
-      isAllScope && row.projectName.length > 0 ? ` · ${row.projectName}` : '';
+    const label = projectNames?.get(row.workspacePath) ?? row.projectName;
+    const projectSuffix = isAllScope && label.length ? ' · ' + label : '';
     return (
       <div
         key={row.session.id}
@@ -1089,6 +1104,8 @@ function SidebarImpl({
                     // T71: any group — including the one holding the active
                     // session — can collapse; navigation auto-reveals it again
                     // (the header then shows a quiet active indicator).
+                    const name = projectNames?.get(group.path) ?? group.name;
+                    const duplicate = duplicateNames.has(name);
                     const collapsed = effectiveCollapse.projects.includes(group.path);
                     const listId = `sidebar-group-list-${index}`;
                     const activeHidden = collapsed && hasActive;
@@ -1107,7 +1124,7 @@ function SidebarImpl({
                         }`}
                         data-project-path={group.path}
                         data-testid="sidebar-project-group"
-                        aria-label={`${group.name} sessions`}
+                        aria-label={name + ' sessions' + (duplicate ? ' in ' + group.path : '')}
                       >
                         <div className="session-group-head">
                           <button
@@ -1129,7 +1146,10 @@ function SidebarImpl({
                               <ChevronDown size={12} aria-hidden="true" />
                             )}
                             <Folder size={13} strokeWidth={1.7} aria-hidden="true" />
-                            <span className="session-group-name">{group.name}</span>
+                            {duplicate ? <span className="session-group-label">
+                              <span className="session-group-name">{name}</span>
+                              <bdi dir="ltr">{group.path}</bdi>
+                            </span> : <span className="session-group-name">{name}</span>}
                             {group.isCurrent && (
                               <span className="session-group-current">Current</span>
                             )}

@@ -107,12 +107,14 @@ impl Host {
         } else {
             &[]
         };
+        let visible = menu.include.then(|| export::VisibleText::new(&self.state));
         let excerpts = transcript
             .iter()
+            .enumerate()
             .rev()
             .take(128)
-            .take_while(|row| !matches!(row, TranscriptEntry::Compaction { .. }))
-            .filter_map(export::text_part);
+            .take_while(|(_, row)| !matches!(row, TranscriptEntry::Compaction { .. }))
+            .filter_map(|(index, _)| visible.as_ref()?.part(index));
         let (body, entries) = guard.body(&menu.question, excerpts, budget)?;
         if menu.turn.is_some() {
             // Auto-titling and recency can advance during a running turn.

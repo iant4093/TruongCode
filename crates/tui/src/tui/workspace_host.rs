@@ -5,6 +5,8 @@
 mod chats;
 #[path = "workspace_host/checkout.rs"]
 mod checkout;
+#[path = "workspace_host/launch.rs"]
+mod launch;
 #[path = "workspace_host/move_session.rs"]
 mod move_session;
 
@@ -45,6 +47,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 pub(super) struct Workspaces {
     current: Option<DirectoryId>,
+    launch: Option<(PathBuf, crate::worktrees::WorkspaceDirectory)>,
     parked: HashMap<PathBuf, Parked>,
 }
 
@@ -70,9 +73,17 @@ impl Workspaces {
             || self.parked.values().any(|saved| saved.session == Some(id))
     }
 
+    fn inherit(&mut self, old: &mut Self) {
+        self.launch = old.launch.take();
+        self.parked = std::mem::take(&mut old.parked);
+    }
+
     pub(super) fn new(root: &Path) -> Self {
         Self {
             current: directory_id(root).ok(),
+            launch: crate::worktrees::WorkspaceDirectory::open(root)
+                .ok()
+                .map(|pin| (root.to_owned(), pin)),
             parked: HashMap::new(),
         }
     }
@@ -511,13 +522,31 @@ impl Host {
         reload: bool,
         checkout: Option<&crate::worktrees::ReviewedWorktreeMove>,
     ) -> Result<()> {
+        self.stage_workspace(target, reload, checkout, None).await
+    }
+
+    async fn stage_workspace(
+        &mut self,
+        target: WorkspaceTarget,
+        reload: bool,
+        checkout: Option<&crate::worktrees::ReviewedWorktreeMove>,
+        launch: Option<launch::Request>,
+    ) -> Result<()> {
+        let validate = || async {
+            if let Some(request) = &launch {
+                request.validate(self, &target)?;
+                Ok(None)
+            } else {
+                self.validate_target(&target).await
+            }
+        };
         let current = || {
             checkout
                 .is_none_or(|pin| pin.is_current() && Path::new(pin.destination()) == target.path)
         };
         // Hold both physical directories through configuration and replay.
         let pins = chats::pin_pair(self, &target)?;
-        let chat = self.validate_target(&target).await?;
+        let chat = validate().await?;
         if !current() {
             return Err(STALE);
         }
@@ -565,7 +594,7 @@ impl Host {
         // Keep independent transport handles until Host::open succeeds. Every
         // early return after construction must also reap the staged servers.
         let prepare = async {
-            if runtime.workspace_root != target.path || self.validate_target(&target).await? != chat || !current() {
+            if runtime.workspace_root != target.path || validate().await? != chat || !current() {
                 return Err(STALE);
             }
             if let Some(id) = target.session {
@@ -600,9 +629,15 @@ impl Host {
             if reload && !next.reload_variant(self) {
                 return Err("The selected reasoning effort is unavailable. Check the model configuration first.");
             }
-            Ok(next)
+            let new_chat = if let Some(request) = &launch {
+                request.validate(self, &target)?;
+                Some(next.check_workspace_owner(next.session_id)?)
+            } else {
+                None
+            };
+            Ok((next, new_chat))
         }.await;
-        let mut next = match prepare {
+        let (mut next, new_chat) = match prepare {
             Ok(next) => next,
             Err(error) => {
                 mcp.shutdown().await;
@@ -611,7 +646,7 @@ impl Host {
             }
         };
         next.job_seq = self.job_seq;
-        next.workspaces.parked = std::mem::take(&mut self.workspaces.parked);
+        next.workspaces.inherit(&mut self.workspaces);
         if reload {
             // Preserve the actual in-memory transcript, scroll position, token
             // totals and every unsent input. Only catalogs come from disk.
@@ -659,7 +694,7 @@ impl Host {
                     next.state.park_tab_input(parked.session, 0);
                 }
                 if parked.session.is_none() || parked.session != target.session {
-                    if let Some(row) = &chat {
+                    if let Some(row) = new_chat.as_ref().or(chat.as_ref()) {
                         next.state.enter_tab(row);
                     } else if let Ok(Some(row)) =
                         next.runtime.repository.get_session(next.session_id)

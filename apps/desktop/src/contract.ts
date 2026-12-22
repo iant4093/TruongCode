@@ -4236,6 +4236,16 @@ export interface BrowserTabInfo {
 /** Maximum open browser tabs (mirrors `MAX_BROWSER_TABS` in browser.rs). */
 export const MAX_BROWSER_TABS = 8;
 
+export interface BrowserViewportSize {
+  width: number;
+  height: number;
+}
+
+export interface BrowserViewport extends BrowserViewportSize {
+  rendered_width: number;
+  rendered_height: number;
+}
+
 /**
  * Snapshot of the in-app browser owned by the Rust `BrowserManager`.
  *
@@ -4244,6 +4254,8 @@ export const MAX_BROWSER_TABS = 8;
  * tab inventory.
  */
 export interface BrowserState {
+  /** Present only when the current native tab has a custom viewport. */
+  viewport?: BrowserViewport;
   /** Native capture order shared by browser-state events and IPC replies. */
   sequence?: number;
   /** Active tab navigation counter. Changes even for same-URL reloads. */
@@ -4316,6 +4328,12 @@ export interface BrowserControl extends BrowserSelectionPage {
   loading: boolean;
 }
 
+/** Resize only the reviewed tab. The outer dock frame stays independent. */
+export function setBrowserViewport(owner: BrowserControl, viewport: BrowserViewportSize | null): Promise<BrowserState> {
+  return invoke<BrowserState>('browser_set_bounds', viewport === null ? { owner, reset: true } :
+    { owner, viewport: { width: viewport.width, height: viewport.height } });
+}
+
 export interface BrowserPageReference {
   tab_id: string;
   navigation: number;
@@ -4361,8 +4379,12 @@ export function openBrowserTab(url?: string | null, owner?: BrowserControl): Pro
 }
 
 /** Switch to an existing browser tab (its hidden webview is shown; page state preserved). */
-export function focusBrowserTab(tabId: string, owner: BrowserControl): Promise<BrowserState> {
-  return invoke<BrowserState>('browser_tabs_focus', { tabId, owner });
+export function focusBrowserTab(tabId: string, owner: BrowserControl, suggestedAt?: number): Promise<BrowserState> {
+  if (suggestedAt === undefined) return invoke<BrowserState>('browser_tabs_focus', { tabId, owner });
+  if (!Number.isSafeInteger(suggestedAt) || suggestedAt < 1 || suggestedAt > owner.sequence) {
+    return Promise.reject(new Error('That tab changed. Choose it again.'));
+  }
+  return invoke<BrowserState>('browser_tabs_focus', { tabId, owner, suggestedAt });
 }
 
 /** Close a browser tab (destroys its webview). Closing the last tab leaves a

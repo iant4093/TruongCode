@@ -14,6 +14,7 @@
 //   "Show hidden (N)" includes them with a Hidden badge and an Unhide action;
 //   pending-delete rows are always omitted. Hits render match count +
 //   plain-text snippets with safe highlighted segments.
+import { namedProjects, type ProjectNames } from '../lib/projectNames';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, Eye, Search, X } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
@@ -57,6 +58,7 @@ const NO_PROJECTS: ProjectDto[] = [];
 export function SearchView({
   sessions: recent,
   projects = NO_PROJECTS,
+  projectNames,
   historyOverview,
   historyBoard,
   onPickReference,
@@ -86,6 +88,7 @@ export function SearchView({
 }: {
   sessions: readonly HomeSession[];
   projects?: readonly ProjectDto[];
+  projectNames?: ProjectNames;
   /** Unfiltered Home snapshot for detecting when other projects filled the list. */
   historyOverview?: HomeOverview;
   historyBoard?: HomeBoard;
@@ -135,7 +138,8 @@ export function SearchView({
   );
   const [query, setQuery] = useState(initialQuery);
   const [workspace, setWorkspace] = useState(initialWorkspace);
-  const options = useMemo(() => searchProjectOptions(projects), [projects]);
+  const options = useMemo(() => searchProjectOptions(namedProjects(projects, projectNames)),
+    [projects, projectNames]);
   // A stale or temporarily missing selection must never enlarge the search.
   const unavailable = workspace !== '' && !options.has(workspace);
   const [showArchived, setShowArchived] = useState(false);
@@ -527,6 +531,7 @@ export function SearchView({
                     <div role="listitem" key={session.id}>
                       <SessionResultRow
                         session={session}
+                        projectLabel={projectNames?.size ? options.get(session.workspace_path) : undefined}
                         now={now}
                         loading={pendingSessionId === session.id}
                         archived={archivedSet.has(session.id)}
@@ -624,6 +629,7 @@ export function SearchView({
                   <div role="listitem" key={JSON.stringify([hit.id, hit.workspace_path, hit.created_at])}>
                     <SessionResultRow
                       session={hit}
+                      projectLabel={projectNames?.size ? options.get(hit.workspace_path) : undefined}
                       now={now}
                       loading={pendingSessionId === hit.id}
                       archived={archivedSet.has(hit.id)}

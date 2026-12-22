@@ -65,6 +65,17 @@ async fn copy_requires_a_single_live_physical_gesture_and_filters_generated_rows
         reply(id, "First reply"),
         reply(Uuid::new_v4(), "Last reply"),
     ]);
+    let attachment = host.state.transcript.len();
+    host.state.transcript.push(TranscriptEntry::User {
+        text: "custom PDF label".into(),
+    });
+    host.state.media_history.record(
+        attachment,
+        Some("private"),
+        "application/pdf",
+        "JVBERi0xLjc=",
+        true,
+    );
     host.state.push_notice(NoticeKind::Info, "private command");
     assert_eq!(
         copy(&mut host, "/copy").await.as_deref(),
@@ -195,7 +206,7 @@ async fn no_clipboard_dispatch_from_synthetic_commands_paste_history_queue_or_re
     provider.shutdown();
 }
 
-fn continued(host: &mut Host, first: &str, last: &str) {
+pub(super) fn continued(host: &mut Host, first: &str, last: &str) {
     let state = &mut host.state;
     let final_id = Uuid::new_v4();
     state.begin_mini_turn(73, &host.runner);

@@ -71,7 +71,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
   commands: [['Commands', 'custom slash prompt templates markdown']],
   agents: [['Agents', 'custom definitions tools temperature steps primary subagent roles']],
   skills: [['Skills', 'custom instructions markdown skill.md']],
-  projects: [['Projects', 'folder recent workspace open remove directory']],
+  projects: [['Projects', 'folder recent workspace open remove directory edit rename display name label']],
   worktrees: [
     ['Worktrees', 'git branches checkout remove current last used new chats default destination'],
     ['New worktree', 'create git branch'],

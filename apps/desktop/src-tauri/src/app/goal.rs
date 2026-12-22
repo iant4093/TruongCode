@@ -586,16 +586,15 @@ impl AppRuntime {
     }
 
     pub(crate) async fn read_goal(&self, target: Target) -> Result<View, String> {
-        let (owner, active) = {
+        let (owner, active, row) = {
             let state = self.inner.lock().await;
             let owner = Owner::capture(self, &state, target, Uuid::nil())?;
             let active = owner.active(&state);
-            (owner, active)
+            (owner, active, state.session.clone().ok_or(STALE)?)
         };
         let (owner, status) = tokio::task::spawn_blocking(move || {
             let runtime = owner.runtime.upgrade().ok_or(STALE)?;
-            let row = owner.row(&runtime)?;
-            let status = GoalStatus::read(&runtime, &store(&runtime), &row)?;
+            let status = GoalStatus::for_display(&runtime, &store(&runtime), &row)?;
             Ok::<_, &'static str>((owner, status))
         })
         .await

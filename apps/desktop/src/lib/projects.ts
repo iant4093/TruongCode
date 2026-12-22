@@ -27,6 +27,7 @@ export interface ShellBreadcrumbInput {
   setupReconfigure?: boolean;
   workspacePath: string;
   sessionTitle: string;
+  projectName?: string;
 }
 
 /** What the top bar shows on the left: `project / session title` or a view title. */
@@ -169,5 +170,5 @@ export function shellBreadcrumb(input: ShellBreadcrumbInput): ShellBreadcrumb {
     return { project: null, title: fallback };
   }
   const title = input.sessionTitle.trim();
-  return { project, title: title.length > 0 ? title : 'New thread' };
+  return { project: input.projectName ?? project, title: title.length > 0 ? title : 'New thread' };
 }

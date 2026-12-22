@@ -77,6 +77,9 @@ impl Receipt {
                 request.revision == self.revision && request.document == tab.nav_generation
             })
             .ok_or_else(changed)?;
+        if tab.stopping() {
+            return Ok(deadline_reached.then_some(NavigationReport::Waiting));
+        }
         match request.outcome {
             Outcome::ErrorPage => Err(BrowserToolError::Unavailable(LOAD_ERROR.to_owned())),
             Outcome::Failed => Err(BrowserToolError::Unavailable(NO_DOCUMENT.to_owned())),
@@ -134,6 +137,7 @@ impl BrowserTab {
             && !self.state.loading
             && self.state.error.is_none()
             && self.load == Phase::Idle
+            && !self.stopping()
             && self.dispatching.is_none()
             && self.request.as_ref().is_none_or(|request| {
                 request.outcome == Outcome::Committed
@@ -200,7 +204,7 @@ impl BrowserTab {
         current: Option<&str>,
         success: Option<bool>,
     ) -> bool {
-        let Some(request) = &mut self.request else {
+        let Some(request) = &self.request else {
             return false;
         };
         // A new native child can start its first request before installation.
@@ -219,10 +223,24 @@ impl BrowserTab {
             return false;
         };
         let current = normalized.as_ref().map(tauri::Url::as_str);
-        if request.outcome == Outcome::Committed {
-            if current != Some(self.state.url.as_str()) {
-                return false;
+        let expected = match request.outcome {
+            Outcome::Committed => current == Some(self.state.url.as_str()),
+            Outcome::Waiting => {
+                self.load == Phase::AwaitingStart
+                    && request
+                        .previous
+                        .as_ref()
+                        .is_some_and(|previous| previous.was_showing(current))
             }
+            _ => false,
+        };
+        if !expected || self.defer_idle(key, current, success) {
+            return false;
+        }
+        let Some(request) = &mut self.request else {
+            return false;
+        };
+        if request.outcome == Outcome::Committed {
             request.native = None;
             request.awaiting_first_event = false;
             if success == Some(false) {
@@ -232,15 +250,6 @@ impl BrowserTab {
                 self.load = Phase::Idle;
                 return true;
             }
-            return false;
-        }
-        if self.load != Phase::AwaitingStart || request.outcome != Outcome::Waiting {
-            return false;
-        }
-        let Some(previous) = request.previous.as_ref() else {
-            return false;
-        };
-        if !previous.was_showing(current) {
             return false;
         }
         request.outcome = Outcome::Failed;

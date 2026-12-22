@@ -32,6 +32,9 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import { BrowserAddress } from './BrowserAddress';
+import { BrowserViewportControls } from './BrowserViewport';
+import { BROWSER_VIEWPORT_PRESETS } from '../lib/browserViewport';
+import { BROWSER_SUGGESTION_CHANGED } from '../lib/browserSuggestions';
 import { useBrowserFind } from '../lib/browserFind';
 import { browserControl, browserEditingKey, browserShortcuts, revealBrowserTab } from '../lib/browserShortcuts';
 import { effectiveKeymap, type EffectiveKeymap } from '../lib/keymap';
@@ -51,6 +54,7 @@ import {
   Info,
   Loader2,
   Minus,
+  MonitorSmartphone,
   Plus,
   Quote,
   RotateCw,
@@ -83,6 +87,8 @@ import {
   readBrowserConsole,
   readBrowserNetwork,
   revealBrowserDownload,
+  setBrowserViewport,
+  type BrowserViewportSize,
   type BrowserControl,
   type BrowserConsoleDiagnostics,
   type BrowserNetworkDiagnostics,
@@ -704,10 +710,15 @@ export const BrowserPanel = memo(function BrowserPanel({
     setEditing(false);
   }, []);
 
+  const pendingSuggestion = useRef<BrowserControl | null>(null);
+  useLayoutEffect(() => () => {
+    pendingSuggestion.current = null;
+  }, [canPoll, browser.active_tab_id, browser.navigation, quoteScope]);
+
   const submitUrl = useCallback(
     async (event: FormEvent) => {
       event.preventDefault();
-      if (composing.current || addressReview) return;
+      if (composing.current || addressReview || pendingSuggestion.current) return;
       const control = beginControl();
       if (!control) return;
       const owner = addressOwner.current === undefined ? control.owner : addressOwner.current;
@@ -817,9 +828,17 @@ export const BrowserPanel = memo(function BrowserPanel({
   }, [finishAddressEdit, focusPage]);
 
   const selectTab = useCallback(
-    async (tabId: string, stayInStrip = false) => {
+    async (tabId: string, stayInStrip = false, suggestedAt?: number) => {
       const control = beginControl();
       if (!control) return;
+      if (suggestedAt !== undefined) {
+        const edited = addressOwner.current;
+        if (pendingSuggestion.current || composing.current || addressReview || !edited ||
+            edited.tab_id !== control.owner.tab_id || edited.navigation !== control.owner.navigation ||
+            edited.url !== control.owner.url || tabId === control.owner.tab_id) return;
+        pendingSuggestion.current = control.owner;
+        setNotice('');
+      }
       setError('');
       setDismissedError(null);
       try {
@@ -827,15 +846,20 @@ export const BrowserPanel = memo(function BrowserPanel({
           if (!stayInStrip) focusTab(control.before, false);
           return;
         }
-        const next = await focusBrowserTab(tabId, control.owner);
+        const next = suggestedAt === undefined
+          ? await focusBrowserTab(tabId, control.owner)
+          : await focusBrowserTab(tabId, control.owner, suggestedAt);
         if (!commit(next) || !control.active() || next.active_tab_id !== tabId) return;
         focusTab(next, stayInStrip);
       } catch (reason: unknown) {
         if (!control.samePage()) return;
-        setError(describeBrowserError(reason));
+        if (suggestedAt !== undefined) setNotice(BROWSER_SUGGESTION_CHANGED);
+        else setError(describeBrowserError(reason));
+      } finally {
+        if (pendingSuggestion.current === control.owner) pendingSuggestion.current = null;
       }
     },
-    [beginControl, commit, focusTab],
+    [beginControl, commit, focusTab, addressReview],
   );
 
   const closeTab = useCallback(
@@ -904,6 +928,38 @@ export const BrowserPanel = memo(function BrowserPanel({
     },
     [beginControl, commit],
   );
+
+  const viewportToggle = useRef<HTMLButtonElement>(null);
+  const pendingViewport = useRef<BrowserControl | null>(null);
+  const [viewportBusy, setViewportBusy] = useState(false);
+  useLayoutEffect(() => {
+    setViewportBusy(false);
+    return () => { pendingViewport.current = null; };
+  }, [canPoll, domBlocked, browser.active_tab_id, browser.navigation]);
+  async function resizeViewport(size: BrowserViewportSize | null) {
+    if (pendingViewport.current) return;
+    const control = beginControl();
+    if (!control) return;
+    pendingViewport.current = control.owner;
+    setViewportBusy(true);
+    setNotice('');
+    if (!size && document.activeElement?.closest('[data-browser-viewport]')) {
+      viewportToggle.current?.focus({ preventScroll: true });
+    }
+    try {
+      const next = await setBrowserViewport(control.owner, size);
+      commit(next);
+    } catch {
+      if (pendingViewport.current === control.owner && control.samePage()) {
+        setNotice('Could not resize the current tab. Wait for the page to settle and try again.');
+      }
+    } finally {
+      if (pendingViewport.current === control.owner) {
+        pendingViewport.current = null;
+        setViewportBusy(false);
+      }
+    }
+  }
 
   const pageOrigin = onQuote && canPoll && !domBlocked && !browser.error &&
     !addressReview && addressOwner.current === undefined
@@ -981,6 +1037,7 @@ export const BrowserPanel = memo(function BrowserPanel({
     if (value !== undefined) {
       claimAddress();
       setDraft(value);
+      setNotice((previous) => previous === BROWSER_SUGGESTION_CHANGED ? '' : previous);
       setError('');
     }
   }, [claimAddress]);
@@ -1271,6 +1328,8 @@ export const BrowserPanel = memo(function BrowserPanel({
             editing={editing}
             review={addressReview}
             keep={keepAddress}
+            blocked={domBlocked}
+            choose={(id, sequence) => void selectTab(id, false, sequence)}
             edit={editAddress}
             revert={revertAddress}
             notice={setNotice}
@@ -1425,6 +1484,30 @@ export const BrowserPanel = memo(function BrowserPanel({
               );
             })()}
           </button>
+          <button
+            ref={viewportToggle}
+            type="button"
+            className={'browser-tool-button' + (browser.viewport ? ' is-active' : '')}
+            aria-label="Responsive viewport"
+            aria-pressed={!!browser.viewport}
+            aria-expanded={!!browser.viewport}
+            aria-controls={browser.viewport ? 'browser-viewport' : undefined}
+            aria-busy={viewportBusy}
+            disabled={!canPoll || domBlocked || !browserControl(browser)}
+            title={browser.viewport ? 'Return to full dock size' : 'Preview phone, tablet, laptop or custom page sizes'}
+            onKeyDown={(event) => {
+              if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+            }}
+            onClick={(event) => {
+              if (event.detail > 1) return;
+              const { width, height } = BROWSER_VIEWPORT_PRESETS[0];
+              void resizeViewport(browser.viewport ? null : { width, height });
+            }}
+            data-browser-viewport-toggle
+          >
+            <MonitorSmartphone size={14} aria-hidden="true" />
+            <span>Viewport</span>
+          </button>
           <span className="browser-tools-spacer" />
           <div className="browser-zoom" role="group" aria-label="Page zoom" data-browser-zoom>
             <button
@@ -1497,6 +1580,15 @@ export const BrowserPanel = memo(function BrowserPanel({
             <span>Quote selection</span>
           </button>
         </div>
+
+        {browser.viewport && (
+          <BrowserViewportControls
+            key={browser.active_tab_id}
+            viewport={browser.viewport}
+            busy={viewportBusy}
+            onChange={(size) => void resizeViewport(size)}
+          />
+        )}
 
         {find.open && (
           <div className="browser-find" role="search" aria-label="Find in page" data-browser-find>
@@ -1601,7 +1693,7 @@ export const BrowserPanel = memo(function BrowserPanel({
           </div>
         )}
 
-        <div className="browser-content" ref={contentRef} data-browser-content>
+        <div className="browser-content" ref={contentRef} data-browser-content data-sized={!!browser.viewport}>
           {!browser.page_open ? (
             <div className="browser-empty">
               <div className="browser-empty-icon" aria-hidden="true">

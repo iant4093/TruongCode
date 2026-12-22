@@ -7,6 +7,7 @@
 // preferences, model visibility, projects, providers, links and updates.
 // T18: the active tab is controlled by App so the model picker's Manage models
 // / Connect provider footer actions can deep-link to Models / Providers.
+import type { ProjectNames } from '../lib/projectNames';
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import { SettingsSearch } from './SettingsSearch';
 import type { SettingHit } from '../lib/settingsSearch';
@@ -162,6 +163,7 @@ export function SettingsView({
   onRefreshProjects,
   onOpenProject,
   onProjectMenu,
+  projectNames,
   onAddProject,
   addingProject,
   projectError,
@@ -296,6 +298,7 @@ export function SettingsView({
   onRefreshProjects: () => void;
   onOpenProject: (path: string) => void;
   /** T27: right-click a Settings → Projects row for Open project + Copy path. */
+  projectNames?: ProjectNames;
   onProjectMenu?: (
     project: { name: string; path: string },
     anchor: HTMLElement,
@@ -722,6 +725,7 @@ export function SettingsView({
               }
               onOpenProject={onOpenProject}
               onProjectMenu={onProjectMenu}
+              projectNames={projectNames}
               onAddProject={onAddProject}
               onRetry={onRefreshProjects}
             />

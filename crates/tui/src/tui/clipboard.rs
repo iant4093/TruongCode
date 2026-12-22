@@ -8,7 +8,7 @@ mod windows;
 use std::io::{self, Write};
 
 use super::{
-    export::text_part,
+    export::VisibleText,
     state::{AppState, CopyTarget, NoticeKind, TranscriptEntry},
 };
 use crate::runtime::aside::Guard;
@@ -144,17 +144,12 @@ fn collect(state: &AppState, target: CopyTarget) -> Result<Text, &'static str> {
         return Ok(out);
     }
     let entries = &state.transcript;
-    let hidden = if state.quiet_mini() {
-        super::mini::quiet::hidden(state, 0, entries.len())
-    } else {
-        Default::default()
-    };
-    let visible = |entry: &TranscriptEntry| !matches!(entry, TranscriptEntry::Assistant {message_id,..} if hidden.contains(message_id));
+    let visible = VisibleText::new(state);
     let group = |index, id| state.reply_groups.verified(index, id);
     match target {
         CopyTarget::Chat => {
-            for (index, entry) in entries.iter().enumerate().filter(|(_, e)| visible(e)) {
-                let Some((_, text)) = text_part(entry) else {
+            for (index, entry) in entries.iter().enumerate() {
+                let Some((_, text)) = visible.part(index) else {
                     continue;
                 };
                 match entry {
@@ -167,7 +162,7 @@ fn collect(state: &AppState, target: CopyTarget) -> Result<Text, &'static str> {
             }
         }
         CopyTarget::Reply => {
-            for (index, entry) in entries.iter().enumerate().rev().filter(|(_, e)| visible(e)) {
+            for (index, entry) in entries.iter().enumerate().rev() {
                 match entry {
                     TranscriptEntry::Compaction { summary } if !state.summary_folded(index) => {
                         out.append("", summary, None)?;
@@ -176,7 +171,7 @@ fn collect(state: &AppState, target: CopyTarget) -> Result<Text, &'static str> {
                     TranscriptEntry::Assistant {
                         message_id: last,
                         text,
-                    } if !text.trim().is_empty() => {
+                    } if !text.trim().is_empty() && visible.part(index).is_some() => {
                         let answer = group(index, *last);
                         let first = entries[..index]
                             .iter()
@@ -191,7 +186,7 @@ fn collect(state: &AppState, target: CopyTarget) -> Result<Text, &'static str> {
                             .map_or(0, |i| i + 1);
                         for (n, part) in entries[first..=index].iter().enumerate() {
                             if let TranscriptEntry::Assistant { message_id, text } = part {
-                                if visible(part)
+                                if visible.part(first + n).is_some()
                                     && (message_id == last
                                         || answer.is_some()
                                             && group(first + n, *message_id) == answer)

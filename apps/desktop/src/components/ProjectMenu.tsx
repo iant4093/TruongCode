@@ -16,6 +16,7 @@ import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Folder, FolderOpen, Folders, GitBranch } from 'lucide-react';
 import type { ProjectDto } from '../contract';
+import type { ProjectNames } from '../lib/projectNames';
 import { placePopover } from '../lib/popover';
 import { projectMenuEntries, projectMenuMeta, type ProjectMenuEntry } from '../lib/projects';
 import type { SidebarScope } from '../lib/sidebarProjects';
@@ -27,6 +28,7 @@ export function ProjectMenu({
   anchor,
   currentPath,
   projects,
+  projectNames,
   locked,
   scope = 'current',
   onSelect,
@@ -39,6 +41,7 @@ export function ProjectMenu({
   anchor: HTMLElement;
   currentPath: string;
   projects: readonly ProjectDto[];
+  projectNames?: ProjectNames;
   /** True while a workspace switch/sync/update blocks switching projects. */
   locked: boolean;
   /** T62: which session scope is active (`All projects` vs the current project). */
@@ -273,7 +276,7 @@ export function ProjectMenu({
               </span>
               <span className="project-menu-item-copy">
                 <span className="project-menu-name-row">
-                  <span className="project-menu-name">{entry.name}</span>
+                  <span className="project-menu-name">{projectNames?.get(entry.path) ?? entry.name}</span>
                   {entry.current && <span className="project-menu-current">Current</span>}
                   <span className="project-menu-item-aside">
                     <span className="project-menu-meta">{projectMenuMeta(entry, now)}</span>
