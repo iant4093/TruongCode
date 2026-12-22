@@ -1,8 +1,9 @@
-//! A three-row footer with no paths, drafts, tool names, arguments,
+//! A two- or three-row footer with no paths, drafts, tool names, arguments,
 //! permission text or arbitrary notice content. The native cursor returns
 //! to its first column after each draw, independent of the shell's row.
 use super::history::{Protection, MAX_REPLY};
 use crate::tui::{
+    display::MiniFooter,
     markdown::{char_display_width, truncate_display},
     state::{AppState, NoticeKind, ToolStatus, TranscriptEntry},
 };
@@ -28,6 +29,72 @@ fn tail(line: &str, limit: usize) -> &str {
         start = offset;
     }
     &line[start..]
+}
+
+fn has_notice(state: &AppState) -> bool {
+    matches!(
+        state
+            .transcript
+            .iter()
+            .rev()
+            .find(|entry| !matches!(entry, TranscriptEntry::TurnSummary(_))),
+        Some(TranscriptEntry::Notice {
+            kind: NoticeKind::Warning | NoticeKind::Error,
+            ..
+        })
+    )
+}
+
+fn compact_title(state: &AppState, status: &str, room: usize) -> String {
+    if state.leader_pending() {
+        return format!(" {}   ? guide   Esc cancel", state.view.leader_label());
+    }
+    let (label, short) = if state.mini_quiet {
+        ("Mini quiet", "quiet")
+    } else {
+        ("Mini", "Mini")
+    };
+    let mode = state.mode.as_str();
+    let full = format!(" {label} {mode} {status}");
+    let narrow = format!("{short} {mode} {status}");
+    for keys in [
+        "  F12 chat  Ctrl+R sessions",
+        " F12 Ctrl+R sessions",
+        " F12 Ctrl+R",
+    ] {
+        for title in [&full, &narrow] {
+            if title.len() + keys.len() <= room {
+                return format!("{title}{keys}");
+            }
+        }
+    }
+    narrow
+}
+
+// Only the existing owner-checked meter can supply these labels. Append
+// whole fields in order so a narrow window cannot change a number.
+fn add_meter(title: &mut String, state: &AppState, room: usize) {
+    let Some(meter) = state.meter() else { return };
+    let mut tokens = state.token_label();
+    if state.monochrome() {
+        tokens = tokens.replace('≥', ">=");
+    }
+    let mut width = title.len();
+    for label in [
+        Some(format!("ctx {}", meter.context)),
+        Some(format!("shown {tokens}")),
+        meter.cache.map(|n| format!("cache {n}")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        width += 3 + label.chars().map(char_display_width).sum::<usize>();
+        if width > room {
+            break;
+        }
+        title.push_str("   ");
+        title.push_str(&label);
+    }
 }
 
 impl Preview {
@@ -93,6 +160,7 @@ impl Preview {
         settled: bool,
         protect: &impl Fn() -> Option<Protection>,
     ) -> String {
+        let compact = state.view.mini_footer == MiniFooter::Compact;
         let status = if state.cancelling {
             "Stopping"
         } else if state.goal_active() {
@@ -122,19 +190,10 @@ impl Preview {
                 Some(TurnStopReason::Cancelled) => "Cancelled",
                 Some(TurnStopReason::Error) => "Error",
                 Some(TurnStopReason::MaxSteps) => "Step limit",
+                _ if compact && has_notice(state) => "Notice",
                 _ => "Ready",
             }
         };
-        let first = format!(
-            " {}   {}   {}   F12 transcript",
-            if state.mini_quiet {
-                "Mini quiet"
-            } else {
-                "Mini"
-            },
-            state.mode.as_str(),
-            status
-        );
         const EDIT: &str = " > Type to edit   / commands   F1 help   Ctrl+L clear";
         const SCROLLBACK: &str = " Scrollback on for the starting chat   Ctrl+R sessions";
         const NOTICE: &str = " Notice available   F12 to review   Ctrl+R sessions";
@@ -147,12 +206,63 @@ impl Preview {
         } else if state.goal_active() {
             " Esc pauses   /goal for details"
         } else if state.busy {
-            " Esc cancels   Type to edit a follow-up"
+            if compact {
+                " Esc cancels  Type for a follow-up"
+            } else {
+                " Esc cancels   Type to edit a follow-up"
+            }
+        } else if compact && !settled {
+            " Waiting for the final result"
+        } else if compact {
+            const FULL: &str = " Scrollback on   Type to edit   F1 help   Ctrl+L clear";
+            if room >= FULL.len() {
+                FULL
+            } else {
+                " Scrollback on  Type  Ctrl+L clear  F1"
+            }
         } else if room >= EDIT.len() {
             EDIT
         } else {
             " > Type to edit  F1 help  Ctrl+L clear"
         };
+        let (heading, keys) = if state.monochrome() {
+            ("\x1b[1m", "\x1b[4m")
+        } else {
+            ("\x1b[38;2;255;176;102m", "\x1b[38;2;96;214;199m")
+        };
+        if compact {
+            // A layout change can happen during a stream. Discard any
+            // cached text and never ask for its protection in this layout.
+            *self = Self::default();
+            let title = compact_title(state, status, room);
+            return format!(
+                "{heading}{}\x1b[0m\r\n{keys}{}\x1b[0m\r\x1b[1A",
+                truncate_display(&title, room),
+                truncate_display(action, room)
+            );
+        }
+        let mut first = format!(
+            " {}   {}   {}   F12 transcript",
+            if state.mini_quiet {
+                "Mini quiet"
+            } else {
+                "Mini"
+            },
+            state.mode.as_str(),
+            status
+        );
+        if state.view.mini_footer == MiniFooter::Detailed {
+            if first.len() > room {
+                let mini = if state.mini_quiet {
+                    "Mini quiet"
+                } else {
+                    "Mini"
+                };
+                first = format!(" {mini} {status}  F12 chat");
+            } else {
+                add_meter(&mut first, state, room);
+            }
+        }
         let detail = if leader {
             format!(" {}   ? guide   Esc cancel", state.view.leader_label())
         } else if let Some(partial) = self.partial(state, protect) {
@@ -166,17 +276,7 @@ impl Preview {
             format!(" {mark} Waiting for the current step")
         } else if !settled {
             " Waiting for the final result".to_owned()
-        } else if matches!(
-            state
-                .transcript
-                .iter()
-                .rev()
-                .find(|entry| !matches!(entry, TranscriptEntry::TurnSummary(_))),
-            Some(TranscriptEntry::Notice {
-                kind: NoticeKind::Warning | NoticeKind::Error,
-                ..
-            })
-        ) {
+        } else if has_notice(state) {
             if room >= NOTICE.len() {
                 NOTICE.to_owned()
             } else {
@@ -186,11 +286,6 @@ impl Preview {
             SCROLLBACK.to_owned()
         } else {
             " Scrollback on   Ctrl+R sessions".to_owned()
-        };
-        let (heading, keys) = if state.monochrome() {
-            ("\x1b[1m", "\x1b[4m")
-        } else {
-            ("\x1b[38;2;255;176;102m", "\x1b[38;2;96;214;199m")
         };
         format!(
             "{heading}{}\x1b[0m\r\n{}\r\n{keys}{}\x1b[0m\r\x1b[2A",

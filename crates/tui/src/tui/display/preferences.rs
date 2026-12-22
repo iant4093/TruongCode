@@ -55,6 +55,7 @@ fn old_preference_files_gain_defaults_and_invalid_numeric_values_are_rejected() 
         r#"{"scrollbar":true,"leader_ms":555}"#,
         r#"{"scrollbar":true,"prompt":"must not load"}"#,
         r#"{"scrollbar":true,"diff_layout":"columns"}"#,
+        r#"{"scrollbar":true,"mini_footer":"private details"}"#,
         r#"{"scrollbar":true,"diff_tree":"on"}"#,
     ] {
         std::fs::write(&path, bad).unwrap();
@@ -515,4 +516,42 @@ fn tab_width_follows_every_bounded_keyboard_value_and_rejects_invalid_settings()
         assert!(view.save(dir, Some(base)).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
     }
+}
+
+#[test]
+fn mini_footer_options_merge_across_terminals_and_omit_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SETTINGS);
+    let original = TranscriptDisplay::default();
+    let mut view = original;
+    let footer = Setting::MiniFooter;
+    assert_eq!(view.value(footer), "Standard");
+    view.change(footer, false);
+    assert_eq!(view.value(footer), "Compact");
+    view.save(dir.path(), Some(original)).unwrap();
+    let mut other = original;
+    other.change(Setting::Animations, false);
+    other.save(dir.path(), Some(original)).unwrap();
+    let saved = TranscriptDisplay::load(dir.path());
+    assert_eq!(saved.mini_footer, MiniFooter::Compact);
+    assert_eq!(saved.animations, other.animations);
+    view.change(footer, false);
+    assert_eq!(view.value(footer), "Detailed");
+    let before = TranscriptDisplay {
+        mini_footer: MiniFooter::Compact,
+        ..original
+    };
+    view.save(dir.path(), Some(before)).unwrap();
+    let updated = TranscriptDisplay::load(dir.path());
+    assert_eq!(updated.mini_footer, MiniFooter::Detailed);
+    assert_eq!(updated.animations, other.animations);
+    let previous = view;
+    view.change(footer, false);
+    assert_eq!(view, original);
+    view.save(dir.path(), Some(previous)).unwrap();
+    assert!(!std::fs::read_to_string(path)
+        .unwrap()
+        .contains("mini_footer"));
+    view.change(footer, true);
+    assert_eq!(view, previous);
 }

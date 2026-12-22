@@ -19,6 +19,7 @@ use super::{build_provider, compose_system_prompt, optimize_system_prompt, Runti
 pub(super) struct CatalogModels {
     catalog: ModelCatalog,
     auth: AuthStore,
+    review_check: Box<dyn Fn() -> Option<opencode_core::agent::TaskTextCheck> + Send + Sync>,
     workspace: PathBuf,
     main: (String, Arc<dyn Provider>),
     effort: Option<ReasoningEffort>,
@@ -93,6 +94,7 @@ impl CatalogModels {
             routes: routes(&runtime.loaded.catalog),
             catalog: runtime.loaded.catalog.clone(),
             auth: runtime.loaded.auth_store(),
+            review_check: Box::new(runtime.task_guard()),
             workspace: runtime.workspace_root.clone(),
             main: (parent.model.provider.clone(), parent.provider.clone()),
             effort: runtime
@@ -144,6 +146,35 @@ fn media_summary(model: &ModelSpec) -> Option<String> {
 }
 
 impl ChildModelResolver for CatalogModels {
+    fn review_description(
+        &self,
+        route: &opencode_core::agent::ChildRoute,
+        details: &str,
+        prompt: &str,
+    ) -> Option<String> {
+        let spec = self.catalog.provider(&route.provider)?;
+        let (kind, endpoint) = route.endpoint.as_ref()?;
+        if *kind != spec.kind || endpoint != &spec.base_url {
+            return None;
+        }
+        let url = reqwest::Url::parse(endpoint).ok()?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return None;
+        }
+        let origin = url.origin().ascii_serialization();
+        if origin.len() > 300 {
+            return None;
+        }
+        let description = format!("Destination {origin}\n{details}");
+        let check = (self.review_check)()?;
+        (check(prompt) && check(&description)).then_some(description)
+    }
+
+    fn endpoint(&self, provider: &str) -> Option<(opencode_core::ProviderKind, &str)> {
+        let spec = self.catalog.provider(provider)?;
+        Some((spec.kind, spec.base_url.as_str()))
+    }
+
     fn models(&self) -> Vec<String> {
         let mut available = BTreeMap::new();
         // Match the catalog order within each group. Prefer the parent

@@ -94,6 +94,7 @@ impl Navigation<'_> {
 
 #[derive(Clone, Copy)]
 pub(super) enum Page<'a> {
+    Agent(&'a BrowserTarget),
     Tab(Option<&'a str>),
     Toolbar(Option<&'a BrowserControl>),
 }
@@ -101,6 +102,10 @@ pub(super) enum Page<'a> {
 impl Page<'_> {
     pub(super) fn index(self, inner: &BrowserInner) -> Result<usize, String> {
         match self {
+            Self::Agent(target) => {
+                target.verify(inner, true)?;
+                resolve_page_index(inner, Some(target.id().ok_or(CHANGED)?))
+            }
             Self::Tab(id) => resolve_page_index(inner, id),
             Self::Toolbar(owner) => {
                 let index = resolve_page_index(inner, None)?;

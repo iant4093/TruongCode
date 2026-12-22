@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { Keyboard, Search, X } from 'lucide-react';
+import { focusFilterField } from '../lib/filterField';
 import { formatChord } from '../lib/keymap';
 import { shortcutSearchKey, type ShortcutFilter } from '../lib/keymapSearch';
 
@@ -100,7 +101,7 @@ export function ShortcutsFilter({ field, isMac, disabled, query, count, onFilter
 
   return (
     <div className="shortcut-filter">
-      <div className="search-field shortcut-filter-box">
+      <div className="search-field shortcut-filter-box" onMouseDown={focusFilterField}>
         <Search size={14} className="search-field-icon" aria-hidden="true" />
         <input
           ref={field}

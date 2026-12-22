@@ -162,7 +162,10 @@ mod subagent;
 mod task_list;
 pub use task_list::{latest_todo_arguments, parse_todo_list, todo_text_is_safe, TaskTextCheck};
 mod threads;
-pub use threads::{ChildThreadClaim, ChildThreadResolver, ChildThreadSummary};
+pub use threads::{
+    ChildRoute, ChildRouteReview, ChildThreadClaim, ChildThreadRequest, ChildThreadResolver,
+    ChildThreadSummary,
+};
 mod support;
 mod title;
 pub mod truncate;

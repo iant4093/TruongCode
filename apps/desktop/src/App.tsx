@@ -342,6 +342,7 @@ import { QueuedFollowUps } from './components/QueuedFollowUps';
 import { QuoteSelectionPopover } from './components/QuoteSelectionPopover';
 import { RenameSessionModal } from './components/RenameSessionModal';
 import { RewindConfirmModal } from './components/RewindConfirmModal';
+import { TodoIndicator } from './components/TodoIndicator';
 import { FilesPanel, FileViewer, Inspector, ReviewPanel, SettingsView, SetupView, TerminalPanel } from './components/DeferredPanels';
 import { PinFolderDialog, type PinControls, type PinDialog } from './components/PinFolders';
 import { movePin, type PinDestination, type PinGesture, type PinTarget } from './lib/pinOrder';
@@ -2222,7 +2223,8 @@ export function App() {
         workerParentId(previous.board) !== workerParentId(next.board)) ||
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
     const planJump = next.planJump;
-    if (planJump && (changedOwner || next.paletteOpen || !workbenchInputAvailable(next) ||
+    if (planJump && (changedOwner || previous.board.activeSession?.created_at !== next.board.activeSession?.created_at ||
+        next.paletteOpen || !workbenchInputAvailable(next) ||
         !dockTabOpen(next.workspaceDock, 'inspector') || planJump.tab !== next.preferences.activeTabId ||
         planJump.owner !== next.composerOwner || (previous.planJump === planJump &&
           (next.draft !== previous.draft || next.focusSignal !== previous.focusSignal)))) {
@@ -13799,7 +13801,8 @@ export function App() {
         editingQuoteComment(s.quotes)) return 'Finish the current action first';
   }
 
-  function showWorkingPlan(anchor: HTMLElement | null, consume = false) {
+  function showWorkingPlan(anchor: HTMLElement | null, source: 'palette' | 'command' | 'current' = 'palette') {
+    const consume = source === 'command';
     const cur = ref.current;
     if (workingPlanBlocked(cur) || cur.paletteOpen || document.querySelector('[data-review-comment-input]')) {
       pushToast('info', 'Finish the current action before opening the working plan.');
@@ -13821,7 +13824,14 @@ export function App() {
         if (document.activeElement !== node) return;
         origin = node;
         const panel = node.closest<HTMLElement>('.inspector-panel');
-        if (panel) panel.scrollTop += node.getBoundingClientRect().top - panel.getBoundingClientRect().top - 12;
+        if (!panel) return;
+        const start = node.getBoundingClientRect().top;
+        const row = source === 'current'
+          ? node.querySelector<HTMLElement>('[aria-current="step"]')?.getBoundingClientRect() : undefined;
+        // Only an explicit click on the task moves to the row. Later updates
+        // must not scroll a long plan out from under someone reading it.
+        const top = row && row.bottom - start > panel.clientHeight - 24 ? row.top : start;
+        panel.scrollTop += top - panel.getBoundingClientRect().top - 12;
       },
     };
     if (consume) persistDraftForSession(cur.board.activeSessionId, '');
@@ -14298,7 +14308,7 @@ export function App() {
         const action = desktopAction(cur.draft);
         if (hasCommandControl(cur.draft) || action?.error ||
             (slashQuery(cur.draft) === null && action?.name !== 'todos')) return;
-        showWorkingPlan(document.querySelector<HTMLElement>('.composer-input'), true);
+        showWorkingPlan(document.querySelector<HTMLElement>('.composer-input'), 'command');
         return;
       }
       const busy = selectionDisabledReason(cur.board);
@@ -16307,6 +16317,27 @@ export function App() {
   const workerParent = useMemo(() => workerParentId(board),
     [board.workspacePath, board.activeSessionId, board.activeSession, board.sessions]);
   const primaryAvailable = primaryComposerAvailable(state, workerParent);
+  const planSession = board.activeSessionId;
+  const planCreated = board.activeSession?.created_at;
+  const planWorkspace = board.workspacePath;
+  const planOwner = state.composerOwner;
+  const planTab = state.preferences.activeTabId;
+  const planRows = board.todos;
+  const planSummary = workerParent === null && !!planSession && board.activeSession?.id === planSession &&
+    runningSessionIdFor(board) === planSession && !state.pendingSessionId && !state.workspaceBusy &&
+    !state.navigating && state.view === 'workbench' && !state.shellMode ? board.todoInfo : undefined;
+  const planDisabled = !!planSummary?.current && (!!workingPlanBlocked(state) || state.paletteOpen);
+  const todoIndicator = useMemo(() => {
+    if (!planSummary?.current) return null;
+    return <TodoIndicator summary={planSummary} todos={planRows} disabled={planDisabled} onOpen={(anchor) => {
+      const cur = ref.current;
+      if (planDisabled || cur.composerOwner !== planOwner || cur.preferences.activeTabId !== planTab ||
+          cur.board.activeSessionId !== planSession || cur.board.activeSession?.created_at !== planCreated ||
+          cur.board.workspacePath !== planWorkspace || cur.board.todoInfo !== planSummary ||
+          runningSessionIdFor(cur.board) !== planSession || workerParentId(cur.board) !== null) return;
+      showWorkingPlan(anchor, 'current');
+    }} />;
+  }, [planSummary, planRows, planDisabled, planOwner, planTab, planSession, planCreated, planWorkspace]);
   const family = useMemo(() => workerFamilyFor(state), [
     board.workspacePath, board.activeSessionId, board.activeSession, board.sessions, board.runningSessionIds,
     board.runningSessionId, board.busy, state.sessionUi, state.pendingDelete,
@@ -18612,6 +18643,7 @@ export function App() {
             ) : <Composer
               attachFileRef={attachFileRef}
               goalIndicator={goalIndicator}
+              todoIndicator={todoIndicator}
               composeTarget={composeInput.target}
               ownsDictation={primaryAvailable ? ownsPrimaryPrompt : undefined}
               promptHistory={primaryAvailable ? promptHistory : undefined}

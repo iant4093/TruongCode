@@ -14,7 +14,7 @@ import { saveWorkspaceDrafts } from '../lib/workspaceDrafts';
 import { CHILD_SESSION_ID, MESSAGE_ID, MESSAGE_ID_2, NOW, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 
 const host = vi.hoisted(() => ({
-  invoke: vi.fn(), sidebar: vi.fn(),
+  invoke: vi.fn(), sidebar: vi.fn(), indicator: vi.fn(),
   receive: null as ((event: { payload: AgentEvent }) => void) | null,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: host.invoke }));
@@ -40,6 +40,17 @@ vi.mock('../components/Sidebar', async (original) => {
       host.sidebar();
       return react.createElement(actual.Sidebar, props);
     }),
+  };
+});
+
+vi.mock('../components/TodoIndicator', async (original) => {
+  const actual = await original<typeof import('../components/TodoIndicator')>();
+  const react = await import('react');
+  return {
+    TodoIndicator: (props: ComponentProps<typeof actual.TodoIndicator>) => {
+      host.indicator();
+      return react.createElement(actual.TodoIndicator, props);
+    },
   };
 });
 
@@ -114,6 +125,26 @@ async function mount(layout: 'side' | 'inbox' = 'side', newChat = false, changes
   host.sidebar.mockClear();
   vi.mocked(buildInboxModel).mockClear();
 }
+
+it('keeps the working plan control stable through streaming tokens and draft edits', async () => {
+  await mount();
+  const update = (content: string) => publish({
+    type: 'todo_list_updated', session_id: SESSION_ID, todos: [{ id: 'id', content, status: 'in_progress' }],
+  });
+  await update('Check tests');
+  const control = one('.todo-indicator');
+  expect(control.textContent).toContain('Check tests');
+  host.indicator.mockClear();
+  await delta('Streaming ');
+  await edit('My draft');
+  await delta('the response');
+  expect(host.indicator).not.toHaveBeenCalled();
+  expect(one('.todo-indicator')).toBe(control);
+  await update('Read output');
+  expect(host.indicator).toHaveBeenCalledTimes(1);
+  expect(control.textContent).toContain('Read output');
+  expect(field().value).toBe('My draft');
+});
 
 it('skips unrelated rail work on deltas and existing-chat typing, with an on-demand live unseen list', async () => {
   await mount();

@@ -50,7 +50,7 @@
 //!   module never guesses about DOM state. Only the active tab's webview is
 //!   shown.
 //! * **History** — [`History`] tracks back/forward entries per tab from
-//!   explicit navigations and from `on_navigation` hooks. Back/forward are
+//!   explicit navigations and native top-level URL changes. Back/forward are
 //!   implemented by re-navigating the recorded URL (the child WKWebView's
 //!   `loadRequest` does not add WebKit history entries).
 //!
@@ -70,7 +70,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionResponse};
+use tauri::webview::{DownloadEvent, NewWindowResponse, PermissionResponse};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, Url, Webview, WebviewUrl,
 };
@@ -90,6 +90,9 @@ mod capture;
 mod find;
 pub use find::BrowserFindRequest;
 mod frame;
+mod location;
+mod navigation;
+use navigation::{Destination, Dispatch};
 mod selection;
 use capture::BrowserCapture;
 mod target;
@@ -569,32 +572,45 @@ impl Default for TabState {
 // History model (pure, unit-tested)
 // ---------------------------------------------------------------------------
 
+// Bound both short-link churn and long query strings per open tab.
+const MAX_HISTORY_ENTRIES: usize = 100;
+const MAX_HISTORY_BYTES: usize = 256 * 1024;
+
 /// Back/forward stack for one tab. Entries are normalized URL strings;
 /// duplicates of the current entry are ignored (reload / same-URL navigation do
 /// not grow the stack). Navigating after going back truncates the forward
 /// entries, as a browser does.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct History {
-    entries: Vec<String>,
+    // A synchronous native navigation holds a short-lived rollback snapshot.
+    // Share existing strings with it instead of copying every previous URL.
+    entries: Vec<Arc<str>>,
     index: usize,
 }
 
 impl History {
     /// Replace the whole stack with one URL (used when the webview is created).
     pub fn reset(&mut self, url: &str) {
-        self.entries = vec![url.to_owned()];
-        self.index = 0;
+        self.clear();
+        self.record(url);
     }
 
     /// Record a top-level navigation to `url` unless it is already current.
     pub fn record(&mut self, url: &str) {
-        if self.current() == Some(url) {
+        if url.len() > MAX_HISTORY_BYTES || self.current() == Some(url) {
             return;
         }
         let keep = self.index.saturating_add(1).min(self.entries.len());
         self.entries.truncate(keep);
-        self.entries.push(url.to_owned());
-        self.index = self.entries.len().saturating_sub(1);
+        self.entries.push(Arc::from(url));
+        let mut bytes: usize = self.entries.iter().map(|entry| entry.len()).sum();
+        let mut evict = 0;
+        while self.entries.len() - evict > MAX_HISTORY_ENTRIES || bytes > MAX_HISTORY_BYTES {
+            bytes -= self.entries[evict].len();
+            evict += 1;
+        }
+        self.entries.drain(..evict);
+        self.index = self.entries.len() - 1;
     }
 
     /// Move back one entry and return its URL (`None` at the start).
@@ -616,7 +632,7 @@ impl History {
     }
 
     pub fn current(&self) -> Option<&str> {
-        self.entries.get(self.index).map(String::as_str)
+        self.entries.get(self.index).map(AsRef::as_ref)
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -650,6 +666,10 @@ struct BrowserTab {
     /// Bumped on every accepted top-level navigation so a late `document.title`
     /// callback from the previous page cannot overwrite the new page's title.
     nav_generation: u64,
+    /// A synchronous native navigation is still awaiting dispatch. Do not
+    /// snapshot an unconfirmed destination as another command's starting page.
+    dispatching: Option<u64>,
+    load: location::Phase,
     /// A temporary full-page viewport only suppresses sizing for this document.
     capture: Option<frame::CaptureFrame>,
     find: find::FindCursor,
@@ -733,6 +753,8 @@ struct BrowserInner {
     bounds: BrowserBounds,
     /// Monotonic webview label sequence (`browser-<n>`), never reused.
     next_tab_seq: usize,
+    /// Coalesce bursts of same-document updates before publishing to the shell.
+    location_update_pending: bool,
     /// Last emitted snapshot, so equal consecutive states do not re-emit.
     last_published: BrowserState,
     last_navigation: Option<u64>,
@@ -747,6 +769,7 @@ impl BrowserInner {
             visible: false,
             bounds: clamp_bounds(BrowserBounds::default()),
             next_tab_seq: 0,
+            location_update_pending: false,
             last_published: BrowserState::default(),
             last_navigation: None,
             panel_sequence: 0,
@@ -765,6 +788,8 @@ impl BrowserInner {
             history: History::default(),
             state: TabState::default(),
             nav_generation: 0,
+            dispatching: None,
+            load: location::Phase::Idle,
             capture: None,
             find: find::FindCursor::default(),
             last_inactive: 0,
@@ -1008,152 +1033,24 @@ fn debug_log(message: &str) {
     }
 }
 
-/// `on_navigation` policy + per-tab history/state bookkeeping. Returns whether
-/// the navigation may proceed.
+/// Check every request, including subframes. Only native top-level
+/// observations can commit a location, change history or complete a load.
 fn handle_navigation(
     shared: &Arc<Mutex<BrowserInner>>,
     app: &AppHandle,
     tab_id: &str,
     url: &Url,
 ) -> bool {
-    debug_log(&format!("on_navigation [{tab_id}]"));
-    if !is_allowed_browser_url(url) {
-        let mut inner = lock_inner(shared);
-        if let Some(index) = inner.tab_index(tab_id) {
-            inner.tabs[index].set_error(blocked_navigation(url));
-        }
-        drop(inner);
-        publish_shared(app, shared);
+    let mut inner = lock_inner(shared);
+    let Some(index) = inner.tab_index(tab_id) else {
         return false;
-    }
-    let url_string = url.as_str().to_owned();
-    let (interrupted_capture, outgoing_find) = {
-        let mut inner = lock_inner(shared);
-        let Some(index) = inner.tab_index(tab_id) else {
-            return false;
-        };
-        let tab = &mut inner.tabs[index];
-        tab.state.error = None;
-        if tab.history.current() != Some(url_string.as_str()) {
-            tab.history.record(&url_string);
-        }
-        tab.state.url = url_string;
-        tab.sync_history_flags();
-        tab.nav_generation = tab.nav_generation.wrapping_add(1);
-        (tab.capture.is_some(), tab.retire_find())
     };
-    // Defer out of the WebKit navigation-policy callback: the state snapshot is
-    // already updated, so the event can arrive a moment later with the same
-    // values (and a newer state always wins because we snapshot at emit time).
-    let app = app.clone();
-    let shared = Arc::clone(shared);
-    tauri::async_runtime::spawn(async move {
-        find::retire(outgoing_find);
-        if interrupted_capture {
-            frame::schedule(&app, &shared);
-        }
-        publish_shared(&app, &shared);
-    });
-    true
-}
-
-/// `on_page_load` hook for one tab: tracks loading state and refreshes the
-/// title/final URL from the document after load finishes.
-fn handle_page_load(
-    shared: &Arc<Mutex<BrowserInner>>,
-    app: &AppHandle,
-    tab_id: &str,
-    webview: &Webview,
-    event: PageLoadEvent,
-    url: &Url,
-) {
-    match event {
-        PageLoadEvent::Started => {
-            debug_log(&format!("page load started [{tab_id}]"));
-            let url_string = url.as_str().to_owned();
-            let (interrupted_capture, outgoing_find) = {
-                let mut inner = lock_inner(shared);
-                if let Some(index) = inner.tab_index(tab_id) {
-                    let tab = &mut inner.tabs[index];
-                    // Some WebViews reload the same URL without another
-                    // on_navigation callback. A new document invalidates
-                    // pending title and selection callbacks either way.
-                    tab.nav_generation = tab.nav_generation.wrapping_add(1);
-                    tab.state.loading = true;
-                    tab.state.url = url_string;
-                    (tab.capture.is_some(), tab.retire_find())
-                } else {
-                    (false, None)
-                }
-            };
-            find::retire(outgoing_find);
-            if interrupted_capture {
-                frame::schedule(app, shared);
-            }
-            publish_shared(app, shared);
-        }
-        PageLoadEvent::Finished => {
-            debug_log(&format!("page load finished [{tab_id}]"));
-            // T76 fallback: the initialization script normally installs the
-            // diagnostics bridge at document start. Re-evaluate it once after
-            // load (it is idempotent) so a page whose document-start injection
-            // was skipped still gets bounded console/network capture for the
-            // calls it makes from here on. Never a hard failure.
-            let _ = webview.eval(DIAGNOSTICS_INIT_SCRIPT);
-            let generation = {
-                let mut inner = lock_inner(shared);
-                match inner.tab_index(tab_id) {
-                    Some(index) => {
-                        inner.tabs[index].state.loading = false;
-                        inner.tabs[index].nav_generation
-                    }
-                    None => return,
-                }
-            };
-            // `document.title` and the final (post-redirect) URL are only
-            // accurate once the document finished loading; ask the page and
-            // apply the answer only if no newer navigation started meanwhile.
-            let shared_callback = Arc::clone(shared);
-            let app_callback = app.clone();
-            let tab_id_callback = tab_id.to_owned();
-            let _ = webview.eval_with_callback(
-                "({ url: String(location.href), title: String(document.title || '') })",
-                move |raw| {
-                    let Some(value) = parse_eval_value(&raw) else {
-                        return;
-                    };
-                    let page_url = value
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let title: String = value
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .chars()
-                        .take(300)
-                        .collect();
-                    {
-                        let mut inner = lock_inner(&shared_callback);
-                        let Some(index) = inner.tab_index(&tab_id_callback) else {
-                            return;
-                        };
-                        if inner.tabs[index].nav_generation != generation {
-                            return;
-                        }
-                        if !page_url.is_empty() {
-                            inner.tabs[index].state.url = page_url;
-                        }
-                        inner.tabs[index].state.title = title;
-                        inner.tabs[index].state.loading = false;
-                    }
-                    publish_shared(&app_callback, &shared_callback);
-                },
-            );
-            publish_shared(app, shared);
-        }
+    if inner.tabs[index].allow_request(url) {
+        return true;
     }
+    drop(inner);
+    location::schedule_update(shared, app);
+    false
 }
 
 impl BrowserManager {
@@ -1388,7 +1285,7 @@ impl BrowserManager {
             removed.webview
         };
         if let Some(webview) = removed {
-            let _ = webview.close();
+            location::close(webview);
         }
         self.sync_webviews();
         self.publish();
@@ -1576,7 +1473,7 @@ impl BrowserManager {
             removed.webview
         };
         if let Some(webview) = removed {
-            let _ = webview.close();
+            location::close(webview);
         }
         self.sync_webviews();
         self.publish();
@@ -1597,7 +1494,7 @@ impl BrowserManager {
             webviews
         };
         for webview in webviews {
-            let _ = webview.close();
+            location::close(webview);
         }
         self.publish();
     }
@@ -1658,7 +1555,7 @@ impl BrowserManager {
     ) -> Result<BrowserState, String> {
         // Existing page: record history, update this tab's state synchronously,
         // then ask the platform webview to load the URL.
-        let existing = {
+        {
             let mut inner = lock_inner(&self.inner);
             if let Some(expected) = expected {
                 expected.verify(&inner)?;
@@ -1667,39 +1564,12 @@ impl BrowserManager {
                 .tab_index(tab_id)
                 .ok_or_else(|| UNKNOWN_TAB_ERROR.to_owned())?;
             let tab = &mut inner.tabs[index];
-            if let Some(webview) = tab.webview.clone() {
-                tab.history.record(&url_string);
-                tab.state.url = url_string.clone();
-                tab.state.title.clear();
-                tab.state.loading = true;
-                tab.state.error = None;
-                tab.sync_history_flags();
-                tab.nav_generation = tab.nav_generation.wrapping_add(1);
-                Some((webview, tab.retire_find()))
-            } else {
-                None
+            if tab.webview.is_some() {
+                let dispatch = Dispatch::prepare(tab, Destination::Address(url))?;
+                drop(inner);
+                return dispatch.send(self);
             }
-        };
-        if let Some((webview, outgoing_find)) = existing {
-            debug_log(&format!("navigate existing [{tab_id}]"));
-            // T53: a navigation ends any in-page find; clear its highlight in
-            // the outgoing document (same-document/hash navigations keep it
-            // otherwise). A new document has no find state at all.
-            find::retire(outgoing_find);
-            if webview.navigate(url).is_err() {
-                {
-                    let mut inner = lock_inner(&self.inner);
-                    if let Some(index) = inner.tab_index(tab_id) {
-                        inner.tabs[index].set_error("Could not navigate to the page.".to_owned());
-                    }
-                }
-                self.publish();
-                return Err("Could not navigate to the page.".to_owned());
-            }
-            self.publish();
-            return Ok(self.state());
         }
-
         self.create_webview_for_tab(tab_id, url, url_string, expected)
     }
 
@@ -1735,6 +1605,7 @@ impl BrowserManager {
             } else {
                 let tab = &mut inner.tabs[index];
                 tab.history.reset(&url_string);
+                tab.load = location::Phase::AwaitingStart;
                 tab.state = TabState {
                     page_open: false,
                     url: url_string.clone(),
@@ -1862,7 +1733,7 @@ impl BrowserManager {
             PermissionResponse::Deny
         })
         .on_page_load(move |webview, payload| {
-            handle_page_load(
+            location::page_load(
                 &shared_load,
                 &app_load,
                 &tab_load,
@@ -1898,6 +1769,7 @@ impl BrowserManager {
                     if let Some(index) = inner.tab_index(tab_id) {
                         let tab = &mut inner.tabs[index];
                         tab.history.clear();
+                        tab.load = location::Phase::Idle;
                         tab.state = TabState {
                             page_open: false,
                             error: Some("Could not open the in-app browser view.".to_owned()),
@@ -1914,12 +1786,13 @@ impl BrowserManager {
             let mut inner = lock_inner(&self.inner);
             let Some(index) = inner.tab_index(tab_id) else {
                 drop(inner);
-                let _ = webview.close();
+                location::close(webview);
                 return Err("The browser tab was closed while it was opening.".to_owned());
             };
-            inner.tabs[index].webview = Some(webview);
+            inner.tabs[index].webview = Some(webview.clone());
             inner.tabs[index].state.page_open = true;
         }
+        location::attach(&self.inner, tab_id, &webview);
         // The dock may have moved, closed or changed tabs during add_child.
         self.sync_webviews();
         self.publish();
@@ -1944,90 +1817,36 @@ impl BrowserManager {
         self.move_history(Page::Tab(tab_id), false)
     }
 
+    pub(crate) fn back_bound(&self, target: &BrowserTarget) -> Result<BrowserState, String> {
+        self.move_history(Page::Agent(target), true)
+    }
+
+    pub(crate) fn forward_bound(&self, target: &BrowserTarget) -> Result<BrowserState, String> {
+        self.move_history(Page::Agent(target), false)
+    }
+
     fn move_history(&self, page: Page<'_>, going_back: bool) -> Result<BrowserState, String> {
-        let (webview, target, resolved_id) = {
+        // WKWebView's URL-bar loadRequest omits entries from WebKit history.
+        // Always re-navigate our validated per-tab record on both platforms.
+        let destination = if going_back {
+            Destination::Back
+        } else {
+            Destination::Forward
+        };
+        self.dispatch_page(page, destination)
+    }
+
+    fn dispatch_page(
+        &self,
+        page: Page<'_>,
+        destination: Destination,
+    ) -> Result<BrowserState, String> {
+        let dispatch = {
             let mut inner = lock_inner(&self.inner);
             let index = page.index(&inner)?;
-            let tab = &mut inner.tabs[index];
-            let target = if going_back {
-                tab.history.back()
-            } else {
-                tab.history.forward()
-            };
-            let Some(target) = target else {
-                return Err(if going_back {
-                    "No previous page in the browser history.".to_owned()
-                } else {
-                    "No next page in the browser history.".to_owned()
-                });
-            };
-            tab.state.url = target.clone();
-            tab.nav_generation = tab.nav_generation.wrapping_add(1);
-            tab.state.error = None;
-            tab.state.loading = true;
-            tab.sync_history_flags();
-            let Some(webview) = tab.webview.clone() else {
-                return Err(NO_PAGE_ERROR.to_owned());
-            };
-            (webview, target, tab.id.clone())
+            Dispatch::prepare(&mut inner.tabs[index], destination)?
         };
-        // Back/forward re-navigate the recorded history URL instead of calling
-        // `history.back()`: the child WKWebView is driven by Tauri's
-        // `Webview::navigate` for URL-bar entries, which does not add entries to
-        // WebKit's own back-forward list, so JS history.back() silently did
-        // nothing after a URL-bar navigation (found in live QA). Our [`History`]
-        // model is the single source of truth, per tab.
-        let target_url = match Url::parse(&target) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                {
-                    let mut inner = lock_inner(&self.inner);
-                    if let Some(index) = inner.tab_index(&resolved_id) {
-                        inner.tabs[index]
-                            .set_error(format!("Could not restore the history entry: {error}"));
-                    }
-                }
-                self.publish();
-                return Err(format!("Could not restore the history entry: {error}"));
-            }
-        };
-        debug_log(&format!(
-            "move history {} [{resolved_id}]",
-            if going_back { "back" } else { "forward" }
-        ));
-        if webview.navigate(target_url).is_err() {
-            // Roll the model back so it keeps matching the page on screen.
-            {
-                let mut inner = lock_inner(&self.inner);
-                if let Some(index) = inner.tab_index(&resolved_id) {
-                    let tab = &mut inner.tabs[index];
-                    if going_back {
-                        let _ = tab.history.forward();
-                    } else {
-                        let _ = tab.history.back();
-                    }
-                    if let Some(current) = tab.history.current() {
-                        tab.state.url = current.to_owned();
-                    }
-                    tab.sync_history_flags();
-                    tab.set_error(format!(
-                        "Could not {} in the browser history.",
-                        if going_back { "go back" } else { "go forward" }
-                    ));
-                }
-            }
-            self.publish();
-            return Err(format!(
-                "Could not {} the page.",
-                if going_back {
-                    "go back to"
-                } else {
-                    "go forward to"
-                }
-            ));
-        }
-        self.publish();
-        Ok(self.state())
+        dispatch.send(self)
     }
 
     /// Reload the active tab's page (same history entry).
@@ -2039,32 +1858,12 @@ impl BrowserManager {
         self.reload_page(Page::Tab(tab_id))
     }
 
+    pub(crate) fn reload_bound(&self, target: &BrowserTarget) -> Result<BrowserState, String> {
+        self.reload_page(Page::Agent(target))
+    }
+
     fn reload_page(&self, page: Page<'_>) -> Result<BrowserState, String> {
-        let (webview, resolved_id) = {
-            let mut inner = lock_inner(&self.inner);
-            let index = page.index(&inner)?;
-            let tab = &mut inner.tabs[index];
-            tab.state.loading = true;
-            tab.nav_generation = tab.nav_generation.wrapping_add(1);
-            tab.state.error = None;
-            tab.state.title.clear();
-            let Some(webview) = tab.webview.clone() else {
-                return Err(NO_PAGE_ERROR.to_owned());
-            };
-            (webview, tab.id.clone())
-        };
-        if webview.reload().is_err() {
-            {
-                let mut inner = lock_inner(&self.inner);
-                if let Some(index) = inner.tab_index(&resolved_id) {
-                    inner.tabs[index].set_error("Could not reload the page.".to_owned());
-                }
-            }
-            self.publish();
-            return Err("Could not reload the page.".to_owned());
-        }
-        self.publish();
-        Ok(self.state())
+        self.dispatch_page(page, Destination::Reload)
     }
 
     /// Stop the in-flight load (`window.stop()`), leaving the page as rendered.
@@ -2077,24 +1876,17 @@ impl BrowserManager {
     }
 
     fn stop_page(&self, page: Page<'_>) -> Result<BrowserState, String> {
-        let (webview, resolved_id) = {
+        let (webview, owner) = {
             let inner = lock_inner(&self.inner);
             let index = page.index(&inner)?;
             let tab = &inner.tabs[index];
-            let Some(webview) = tab.webview.clone() else {
-                return Err(NO_PAGE_ERROR.to_owned());
-            };
-            (webview, tab.id.clone())
+            let webview = tab.webview.clone().ok_or(NO_PAGE_ERROR)?;
+            (webview, BrowserSelectionPage::from_tab(tab))
         };
         if webview.eval("window.stop()").is_err() {
             return Err("Could not stop loading the page.".to_owned());
         }
-        {
-            let mut inner = lock_inner(&self.inner);
-            if let Some(index) = inner.tab_index(&resolved_id) {
-                inner.tabs[index].state.loading = false;
-            }
-        }
+        navigation::finish_stop(&mut lock_inner(&self.inner), &owner)?;
         self.publish();
         Ok(self.state())
     }
@@ -2134,7 +1926,7 @@ impl BrowserManager {
             webviews
         };
         for webview in webviews {
-            let _ = webview.close();
+            location::close(webview);
         }
     }
 

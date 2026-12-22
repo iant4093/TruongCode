@@ -2,10 +2,12 @@
 //! transaction. Only a completed run can make a name resumable again.
 
 use crate::repository::{SqliteRepository, StorageError};
-use opencode_core::agent::ChildThreadSummary;
+use opencode_core::agent::{ChildRoute, ChildThreadRequest, ChildThreadSummary};
 use opencode_core::{agent::ChildThreadClaim, now_millis, ToolError};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
+
+mod routes;
 
 const LEASE_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_NAMES: i64 = 64;
@@ -22,6 +24,7 @@ pub(crate) fn ensure_table(db: &Connection) -> Result<(), StorageError> {
             label TEXT NOT NULL,
             agent TEXT NOT NULL,
             model TEXT,
+            route_key TEXT,
             workspace TEXT NOT NULL,
             caller TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
             child TEXT UNIQUE REFERENCES sessions(id) ON DELETE CASCADE,
@@ -45,18 +48,22 @@ pub(crate) fn ensure_table(db: &Connection) -> Result<(), StorageError> {
         END;",
     )?;
     // Upgrade the original label sidecar without changing the frozen schema.
-    let has_model = || {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('child_threads') WHERE name='model')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )
-    };
-    if !has_model()? {
-        if let Err(error) = db.execute_batch("ALTER TABLE child_threads ADD COLUMN model TEXT;") {
-            // Another process may have completed the same upgrade.
-            if !has_model()? {
-                return Err(error.into());
+    for column in ["model", "route_key"] {
+        let exists = || {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('child_threads') WHERE name=?1)",
+                [column],
+                |row| row.get::<_, bool>(0),
+            )
+        };
+        if !exists()? {
+            if let Err(error) = db.execute_batch(&format!(
+                "ALTER TABLE child_threads ADD COLUMN {column} TEXT;"
+            )) {
+                // Another process may have completed the same upgrade.
+                if !exists()? {
+                    return Err(error.into());
+                }
             }
         }
     }
@@ -67,6 +74,22 @@ fn unavailable() -> ToolError {
     ToolError::InvalidInput(
         "Child thread unavailable. Use the same agent, explicit model (if set) and resume=true for a completed thread, or start a fresh child with full context.".into()
     )
+}
+
+// Do not store a base URL: providers can use private paths and query
+// parameters. Hash the complete, unambiguous host selection. API keys
+// never enter this function, so a normal key rotation remains seamless.
+fn route_key(route: &ChildRoute) -> Result<String, ToolError> {
+    let bytes = serde_json::to_vec(&(
+        "worker-route-v1",
+        &route.provider,
+        &route.model_id,
+        route.mode,
+        route.effort,
+        &route.endpoint,
+    ))
+    .map_err(|_| unavailable())?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
 struct Lease {
@@ -91,7 +114,7 @@ impl SqliteRepository {
             caller,
             (workspace, "."),
             (label, None),
-            (agent, None),
+            (agent, None, None),
             resume,
         )
     }
@@ -102,7 +125,7 @@ impl SqliteRepository {
         caller: Uuid,
         (workspace, directory): (&str, &str),
         target: (&str, Option<Uuid>),
-        route: (&str, Option<&str>),
+        route: (&str, Option<&str>, Option<&str>),
         resume: bool,
     ) -> Result<ChildThreadClaim, ToolError> {
         let lease = self
@@ -129,7 +152,7 @@ impl SqliteRepository {
         caller: Uuid,
         workspace: &str,
         (label, expected): (&str, Option<Uuid>),
-        (agent, model): (&str, Option<&str>),
+        (agent, model, key): (&str, Option<&str>, Option<&str>),
         resume: bool,
     ) -> Result<Option<Lease>, StorageError> {
         let mut db = self.lock()?;
@@ -157,10 +180,10 @@ impl SqliteRepository {
             let previous = tx.query_row(
                 "UPDATE child_threads SET lease=?1, updated_at=?2, caller=?3
                  WHERE parent=?4 AND label=?5 AND agent=?6 AND workspace=?7 AND model IS ?8 AND lease IS NULL
-                 AND (?9 IS NULL OR child=?9)
+                 AND (?9 IS NULL OR child=?9) AND route_key IS ?10
                  AND (SELECT seq FROM messages WHERE id=caller)<=(SELECT seq FROM messages WHERE id=?3)
                  RETURNING child",
-                params![token, now, caller, parent, label, agent, workspace,model,expected.map(|id|id.to_string())],
+                params![token, now, caller, parent, label, agent, workspace,model,expected.map(|id|id.to_string()),key],
                 |row| row.get::<_, String>(0),
             ).optional()?;
             let existing = previous.as_deref().and_then(|id| Uuid::parse_str(id).ok());
@@ -174,10 +197,10 @@ impl SqliteRepository {
             }
         } else {
             let inserted = tx.execute(
-                "INSERT OR IGNORE INTO child_threads(parent,label,agent,workspace,caller,lease,updated_at,model)
-                 SELECT ?1,?2,?3,?4,?5,?6,?7,?9
+                "INSERT OR IGNORE INTO child_threads(parent,label,agent,workspace,caller,lease,updated_at,model,route_key)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,?9,?10
                  WHERE (SELECT count(*) FROM child_threads WHERE parent=?1) < ?8",
-                params![parent, label, agent, workspace, caller, token, now, MAX_NAMES,model],
+                params![parent, label, agent, workspace, caller, token, now, MAX_NAMES,model,key],
             )?;
             (inserted == 1).then_some(Lease {
                 token,
@@ -302,13 +325,12 @@ impl SqliteRepository {
     }
 }
 
-impl opencode_core::agent::ChildThreadResolver for SqliteRepository {
-    fn claim(
+impl SqliteRepository {
+    fn claim_from_context(
         &self,
         ctx: &opencode_core::ToolContext,
-        label: &str,
-        agent: &str,
-        model: Option<&str>,
+        target: (&str, Option<Uuid>),
+        route: (&str, Option<&str>, Option<&str>),
         resume: bool,
     ) -> Result<ChildThreadClaim, ToolError> {
         let relative = ctx
@@ -327,28 +349,63 @@ impl opencode_core::agent::ChildThreadResolver for SqliteRepository {
                 &opencode_core::normalize_path(&ctx.workspace_root),
                 &directory,
             ),
-            (label, None),
-            (agent, model),
+            target,
+            route,
             resume,
         )
+    }
+}
+
+impl opencode_core::agent::ChildThreadResolver for SqliteRepository {
+    fn claim(
+        &self,
+        ctx: &opencode_core::ToolContext,
+        label: &str,
+        agent: &str,
+        model: Option<&str>,
+        resume: bool,
+    ) -> Result<ChildThreadClaim, ToolError> {
+        self.claim_from_context(ctx, (label, None), (agent, model, None), resume)
     }
     fn claim_session(
         &self,
         ctx: &opencode_core::ToolContext,
         child: &ChildThreadSummary,
     ) -> Result<ChildThreadClaim, ToolError> {
-        // Existing workers retain their own saved directory. Check the
-        // caller's workspace before acquiring the same exclusive lease.
-        ctx.working_dir
-            .strip_prefix(&ctx.workspace_root)
-            .map_err(|_| unavailable())?;
-        self.claim_routed_thread(
-            ctx.session_id,
-            ctx.message_id,
-            (&opencode_core::normalize_path(&ctx.workspace_root), "."),
+        self.claim_from_context(
+            ctx,
             (&child.label, Some(child.session_id)),
-            (&child.agent, child.model.as_deref()),
+            (&child.agent, child.model.as_deref(), None),
             true,
+        )
+    }
+    fn review_route(
+        &self,
+        ctx: &opencode_core::ToolContext,
+        request: &ChildThreadRequest<'_>,
+    ) -> Result<Option<opencode_core::agent::ChildRouteReview>, ToolError> {
+        self.check_worker_route(ctx, request)
+    }
+
+    fn claim_route(
+        &self,
+        ctx: &opencode_core::ToolContext,
+        request: ChildThreadRequest<'_>,
+    ) -> Result<ChildThreadClaim, ToolError> {
+        if let Some(accepted) = request.review {
+            return self.claim_reviewed_route(ctx, &request, accepted);
+        }
+        // No route key on a pre-upgrade binding is not proof that this
+        // endpoint saw the transcript. It cannot be implicitly adopted.
+        let key = route_key(request.route)?;
+        if request.expected.is_some() && !request.resume {
+            return Err(unavailable());
+        }
+        self.claim_from_context(
+            ctx,
+            (request.label, request.expected),
+            (request.agent, request.requested, Some(&key)),
+            request.resume,
         )
     }
     fn completed(
@@ -389,7 +446,7 @@ mod tests {
             caller,
             "/project",
             ("audit", None),
-            ("explore", None),
+            ("explore", None, None),
             resume,
         )
         .unwrap()
@@ -409,6 +466,130 @@ mod tests {
     }
 
     #[test]
+    fn resolved_bindings_separate_inherited_routes_and_keep_unknown_legacy_bindings_closed() {
+        use opencode_core::{AgentMode, ProviderKind, ReasoningEffort};
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let mut route = ChildRoute {
+            provider: "local".into(),
+            model_id: "test".into(),
+            mode: AgentMode::Explore,
+            effort: None,
+            endpoint: Some((
+                ProviderKind::OpenAiCompat,
+                "https://private.invalid/?s=endpoint-marker".into(),
+            )),
+        };
+        let original = route_key(&route).unwrap();
+        assert_eq!(original.len(), 64);
+        let (legacy, caller, child, _) = completed(&db);
+        assert!(db
+            .reserve_thread(
+                legacy,
+                caller,
+                "/project",
+                ("audit", Some(child)),
+                ("explore", None, Some(&original)),
+                true
+            )
+            .unwrap()
+            .is_none());
+        assert!(claim(&db, legacy, caller, true).unwrap().existing.is_some());
+
+        let parent = session(&db, None, "/project");
+        let caller = turn(&db, parent);
+        let first = db
+            .reserve_thread(
+                parent,
+                caller,
+                "/project",
+                ("audit", None),
+                ("explore", None, Some(&original)),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let child = session(&db, Some(parent), "/project");
+        assert!(db
+            .finish_thread(&first.token, Some((child, turn(&db, child))))
+            .unwrap());
+        let saved: String = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT route_key FROM child_threads WHERE child=?1",
+                [child.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, original);
+        assert!(!saved.contains("endpoint-marker"));
+        let resume = |key: Option<&str>| {
+            db.reserve_thread(
+                parent,
+                caller,
+                "/project",
+                ("audit", Some(child)),
+                ("explore", None, key),
+                true,
+            )
+            .unwrap()
+        };
+        assert!(resume(None).is_none());
+        let changes = [
+            {
+                route.model_id = "spare".into();
+                route_key(&route).unwrap()
+            },
+            {
+                route.model_id = "test".into();
+                route.provider = "another".into();
+                route_key(&route).unwrap()
+            },
+            {
+                route.provider = "local".into();
+                route.mode = AgentMode::Build;
+                route_key(&route).unwrap()
+            },
+            {
+                route.mode = AgentMode::Explore;
+                route.effort = Some(ReasoningEffort::High);
+                route_key(&route).unwrap()
+            },
+            {
+                route.effort = None;
+                route.endpoint = None;
+                route_key(&route).unwrap()
+            },
+            {
+                route.endpoint =
+                    Some((ProviderKind::OpenAiCompat, "https://public.invalid".into()));
+                route_key(&route).unwrap()
+            },
+        ];
+        for key in changes {
+            assert_ne!(original, key);
+            assert!(resume(Some(&key)).is_none());
+        }
+        assert_eq!(resume(Some(&original)).unwrap().existing, Some(child));
+    }
+
+    #[test]
+    fn old_worker_tables_upgrade_twice_without_discarding_the_verified_binding() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let (parent, _, child, _) = completed(&db);
+        {
+            let conn = db.lock().unwrap();
+            conn.execute_batch("ALTER TABLE child_threads DROP COLUMN route_key; ALTER TABLE child_threads DROP COLUMN model;").unwrap();
+            ensure_table(&conn).unwrap();
+            ensure_table(&conn).unwrap();
+        }
+        assert_eq!(
+            db.completed_names(parent, "/project").unwrap()[0].session_id,
+            child
+        );
+    }
+
+    #[test]
     fn explicit_model_is_bound_before_resuming_a_worker() {
         let db = SqliteRepository::open_in_memory().unwrap();
         let parent = session(&db, None, "/project");
@@ -419,7 +600,7 @@ mod tests {
                 caller,
                 "/project",
                 ("parse", None),
-                ("explore", model),
+                ("explore", model, None),
                 resume,
             )
             .unwrap()
@@ -463,7 +644,7 @@ mod tests {
                 caller,
                 "/project",
                 (&stale.label, Some(id)),
-                (&stale.agent, stale.model.as_deref()),
+                (&stale.agent, stale.model.as_deref(), None),
                 true,
             )
             .unwrap()

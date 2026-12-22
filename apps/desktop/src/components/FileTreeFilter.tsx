@@ -4,6 +4,7 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 import { FileText, Loader2, RefreshCw, Search, X } from 'lucide-react';
+import { focusFilterField } from '../lib/filterField';
 import { searchWorkspaceFiles, type WorkspaceFileMatch } from '../contract';
 import { describeError, pluralize } from '../lib/format';
 import { quickOpenEmptyLabel } from '../lib/files';
@@ -115,7 +116,7 @@ export function FileTreeFilter({
 
   return (
     <>
-      <div className="search-field files-filter">
+      <div className="search-field files-filter" onMouseDown={focusFilterField}>
         <Search className="search-field-icon" size={13} aria-hidden="true" />
         <input
           ref={inputRef}

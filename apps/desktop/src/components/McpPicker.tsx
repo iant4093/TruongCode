@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Search, X } from 'lucide-react';
+import { focusFilterField } from '../lib/filterField';
 import type { McpServerSetting } from '../contract';
 
 interface Props {
@@ -56,7 +57,7 @@ export function McpPicker({ servers, loading, failed, locked, onToggle, onManage
             (switches[next] ?? input.current)?.focus();
           }
         }}>
-        <div className="palette-search">
+        <div className="palette-search" onMouseDown={focusFilterField}>
           <Search className="palette-search-icon" size={16} aria-hidden="true" />
           <input ref={input} className="palette-search-input" aria-label="Filter MCP servers"
             placeholder="Filter MCP servers…" value={query} onChange={(e) => setQuery(e.target.value)} />

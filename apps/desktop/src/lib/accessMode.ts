@@ -261,7 +261,34 @@ export function isChatHandoff({ action, target }: PermissionTarget): boolean {
   return action === 'subagent' && target.replaceAll('\\', '/').startsWith('session://');
 }
 
+function completeWorkerReview(target: string, description: string) {
+  const id = /^session:\/\/worker_route\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(target)?.[1];
+  const lines = description.split('\n');
+  if (!id || lines.length !== 7 || !lines[0].startsWith('Destination ')) return false;
+  try {
+    const origin = lines[0].slice('Destination '.length);
+    const url = new URL(origin);
+    if (url.origin !== origin || !['http:', 'https:'].includes(url.protocol)) return false;
+    if (!/^Continue worker [a-zA-Z0-9_-]{1,48} /.test(lines[1]) ||
+        !lines[1].includes(' (' + id + ') in the ') ||
+        !lines[2].startsWith('Previous agent ') || !lines[2].includes(' · model ') ||
+        !lines[3].startsWith('New agent ') || !lines[3].includes(' · provider ') || !lines[3].includes(' · model ') ||
+        !['Build · can change files', 'Explore · read only'].includes(lines[4]) ||
+        !lines[5].includes('tool results') || !lines[6].startsWith('Task ')) return false;
+    const task: unknown = JSON.parse(lines[6].slice('Task '.length));
+    return typeof task === 'string' && !!task.trim();
+  } catch {
+    return false;
+  }
+}
+
 const SESSION_REVIEWS = {
+  worker_route: {
+    title: 'Review worker destination',
+    label: 'Continue worker',
+    description: 'Check the provider, model and file access. Allow once sends this worker’s history and task to the new destination.',
+    missing: 'Worker destination details are missing or inconsistent.',
+  },
   move: {
     title: 'Review chat move',
     label: 'Move chat',
@@ -300,11 +327,12 @@ export function sessionReview(request: PermissionRequest) {
   if (!isChatHandoff(request)) return null;
   const operation = request.target.replaceAll('\\', '/').split('/', 3)[2];
   if (operation !== 'rename' && operation !== 'worktree_list' && operation !== 'worktree_create' &&
-      operation !== 'worktree_remove' && operation !== 'move') return null;
+      operation !== 'worktree_remove' && operation !== 'move' && operation !== 'worker_route') return null;
   const copy = SESSION_REVIEWS[operation];
   const move = operation === 'move' ? readMoveReview(request) : null;
   const missingPreview = typeof request.description !== 'string' || !request.description.trim() ||
     (operation === 'move' && !move) ||
+    (operation === 'worker_route' && !completeWorkerReview(request.target, request.description)) ||
     (operation === 'worktree_remove' && !completeRemoval(request.target, request.description));
   return {
     title: copy.title,

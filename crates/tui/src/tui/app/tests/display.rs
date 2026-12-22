@@ -69,16 +69,17 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 34 }
+        Overlay::Transcript { selected: 35 }
     ));
-    assert_eq!(Setting::ALL[34], Setting::Colors);
+    assert_eq!(Setting::ALL[35], Setting::Colors);
     press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 33 }
+        Overlay::Transcript { selected: 34 }
     ));
-    assert_eq!(Setting::ALL[33], Setting::TurnSummary);
+    assert_eq!(Setting::ALL[34], Setting::TurnSummary);
     for (index, expected) in [
+        (33, Setting::MiniFooter),
         (32, Setting::TabWidth),
         (31, Setting::ReviewWrap),
         (30, Setting::CursorBlink),
@@ -127,6 +128,7 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
         (KeyCode::Down, 30, Setting::CursorBlink, "Cursor blink"),
         (KeyCode::Down, 31, Setting::ReviewWrap, "Review wrap"),
         (KeyCode::Down, 32, Setting::TabWidth, "Tab width"),
+        (KeyCode::Down, 33, Setting::MiniFooter, "Mini footer"),
     ] {
         press(&mut host, key).await;
         let Overlay::Transcript { selected } = host.state.overlay else {
@@ -140,14 +142,14 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::Down).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 33 }
+        Overlay::Transcript { selected: 34 }
     ));
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 34 }
+        Overlay::Transcript { selected: 35 }
     ));
-    assert_eq!(Setting::ALL[34], Setting::Colors);
+    assert_eq!(Setting::ALL[35], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -218,6 +220,7 @@ async fn palette_finds_display_toggles_without_editing_or_sending_drafts() {
         Setting::DiffContinuous,
         Setting::ReviewWrap,
         Setting::TabWidth,
+        Setting::MiniFooter,
         Setting::Bell,
         Setting::ImagePreviews,
         Setting::TurnSummary,

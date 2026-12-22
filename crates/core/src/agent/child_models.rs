@@ -13,6 +13,21 @@ pub struct ChildModel {
 /// are never accepted as tool parameters.
 pub trait ChildModelResolver: Send + Sync {
     fn models(&self) -> Vec<String>;
+    /// The host verifies the selection, adds the public destination origin
+    /// and checks the complete permission preview against trusted secrets.
+    fn review_description(
+        &self,
+        _route: &super::ChildRoute,
+        _details: &str,
+        _prompt: &str,
+    ) -> Option<String> {
+        None
+    }
+    /// Trusted host route for the actual model, including implicit defaults.
+    /// Used only for comparing completed workers, never sent to a provider.
+    fn endpoint(&self, _provider: &str) -> Option<(crate::ProviderKind, &str)> {
+        None
+    }
     /// Serving provider for a listed route. The model's own namespace may
     /// name a different vendor, or the only unambiguous route may be bare.
     fn provider_id(&self, _id: &str) -> Option<&str> {

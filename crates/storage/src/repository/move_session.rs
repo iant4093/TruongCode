@@ -72,7 +72,7 @@ impl SessionMoveReview {
                 WHERE session_id=?1 ORDER BY caller"),
             ("session_manual_cwd", "SELECT workspace, directory FROM session_manual_cwd
                 WHERE session_id=?1"),
-            ("child_threads", "SELECT lease, parent, label, agent, model, workspace, caller, child,
+            ("child_threads", "SELECT lease, parent, label, agent, model, route_key, workspace, caller, child,
                 answer, updated_at FROM child_threads WHERE parent=?1 OR child=?1 ORDER BY parent, label"),
             ("worker_edits", "SELECT e.snapshot_id, e.child FROM worker_edits e
                 JOIN snapshots s ON s.id=e.snapshot_id WHERE s.session_id=?1 ORDER BY e.snapshot_id"),

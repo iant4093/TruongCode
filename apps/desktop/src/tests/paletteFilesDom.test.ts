@@ -578,3 +578,30 @@ describe('Scoped palette keyboard navigation', () => {
     expect(h.input().hasAttribute('aria-activedescendant')).toBe(false);
   });
 });
+
+it('focuses on the search row or shortcut hint and preserves command selection during conversion', () => {
+  const { container, input, type, key, onCommand, onDismiss } = renderPalette();
+  const press = (selector: string) => act(() => {
+    container.querySelector(selector)!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+  });
+  for (const selector of ['.palette-search', '.palette-search-icon', '.palette-kbd']) {
+    act(() => input().blur());
+    press(selector);
+    expect(document.activeElement).toBe(input());
+  }
+  type('new');
+  const selected = input().getAttribute('aria-activedescendant');
+  expect(selected).toBeTruthy();
+  act(() => { input().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  press('.palette-search');
+  key('Enter');
+  expect(input().getAttribute('aria-activedescendant')).toBe(selected);
+  expect(onCommand).not.toHaveBeenCalled();
+  expect(onDismiss).not.toHaveBeenCalled();
+  act(() => {
+    input().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    container.querySelector<HTMLButtonElement>('.palette-clear')!.click();
+  });
+  expect(input().value).toBe('');
+  expect(document.activeElement).toBe(input());
+});

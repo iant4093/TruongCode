@@ -16,6 +16,7 @@
 //   plain-text snippets with safe highlighted segments.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, Eye, Search, X } from 'lucide-react';
+import { focusFilterField } from '../lib/filterField';
 import type { HomeOverview, HomeSession, ProjectDto, SessionSearchHit } from '../contract';
 import { searchSessionTranscripts } from '../contract';
 import { describeError } from '../lib/format';
@@ -409,7 +410,7 @@ export function SearchView({
           )}
         </header>
 
-        <div className={`search-field${filtering ? ' is-filtering' : ''}`}>
+        <div className={`search-field${filtering ? ' is-filtering' : ''}`} onMouseDown={focusFilterField}>
           <Search size={17} className="search-field-icon" aria-hidden="true" />
           <input
             ref={inputRef}

@@ -240,6 +240,14 @@ impl Pty {
         }
     }
 
+    /// For full-screen drafts with the insertion cursor visible. A PTY
+    /// read can stop after the first row of a resize draw. Ratatui writes
+    /// ShowCursor after the changed cells, even on a split terminal write.
+    fn wait_for_draft_frame(&mut self, needle: &str) {
+        self.wait(needle);
+        self.wait("\x1b[?25h");
+    }
+
     fn send(&mut self, bytes: &[u8]) {
         self.master.write_all(bytes).unwrap();
         self.master.flush().unwrap();
@@ -412,6 +420,120 @@ fn mini_pty_cursor_stays_inside_each_private_screen() {
         );
     }
     assert_eq!(public.matches("RECENT_REPLY").count(), 1);
+}
+
+#[test]
+fn compact_mini_footer_supports_review_clear_and_resize_without_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(
+        root.path(),
+        "http://127.0.0.1:1",
+        &["--replay-limit", "1", "--mono"],
+    );
+    term.wait("RECENT_REPLY");
+    term.wait("Scrollback on");
+    term.send(b"/settings mini footer\r");
+    term.wait("Mini footer");
+    // Enter selects the setting in the list. Escape then closes it.
+    term.send(b"\r\x1b[C\x1b");
+    term.wait("F12 chat");
+    term.wait("\r\x1b[1A");
+    term.resize(6, 40);
+    term.wait("Ctrl+R sessions");
+    term.wait("Ctrl+L clear");
+    term.send(b"\x0c");
+    term.wait("\x1b[H\x1b[0m\r\x1b[J");
+    term.wait("Scrollback on");
+    term.send(F12);
+    term.wait(ENTER);
+    term.wait("RECENT_REPLY");
+    term.send(F12);
+    term.wait("Scrollback on");
+    term.send(F12);
+    term.wait(ENTER);
+    term.wait("RECENT_REPLY");
+    term.resize(14, 80);
+    // Wait for the alternate-screen resize before the return key.
+    term.wait("\x1b[14;");
+    term.send(F12);
+    term.wait("Scrollback on");
+    term.resize(5, 39);
+    term.wait(ENTER);
+    term.resize(30, 100);
+    term.wait("Scrollback on");
+    term.send(b"\x12");
+    term.wait("sessions");
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    let public = term.quit();
+    assert_eq!(public.matches("RECENT_REPLY").count(), 1);
+    assert!(!public.contains("Mini footer") && !public.contains("/settings"));
+    assert!(public.matches("\r\x1b[1A").count() >= 4);
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    let saved = fs::read_to_string(paths.data_dir.join("tui-view.json")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&saved).unwrap()["mini_footer"],
+        "compact"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detailed_mini_footer_only_adds_meter_fields_when_they_fit() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    fs::write(
+        paths.data_dir.join("tui-view.json"),
+        r#"{"mini_footer":"detailed","turn_summary":"hide"}"#,
+    )
+    .unwrap();
+    let cassette = root.path().join("turn.jsonl");
+    let final_answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+        .lines()
+        .nth(3)
+        .unwrap();
+    fs::write(&cassette, format!("{final_answer}\n")).unwrap();
+    let server = MockCassetteServer::start(cassette).await;
+    let mut term = Pty::launch(root.path(), server.base_url(), &["--no-replay", "--mono"]);
+    term.wait("Scrollback on");
+    assert!(!String::from_utf8_lossy(&term.bytes).contains("shown tok"));
+    term.send(b"private_prompt\r");
+    term.wait("All done");
+    term.wait("ctx <1%   shown tok 98");
+    term.wait("Scrollback on");
+    term.wait("\r\x1b[2A");
+    term.resize(6, 40);
+    let start = term.mark;
+    term.wait("Ctrl+L clear");
+    let narrow = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+    assert!(
+        narrow.contains("Mini") && !narrow.contains("ctx") && !narrow.contains("tok"),
+        "{narrow:?}"
+    );
+    term.resize(30, 120);
+    term.wait("ctx <1%   shown tok 98");
+    let public = term.quit();
+    for hidden in [
+        "private_prompt",
+        "anthropic",
+        "fixture",
+        "PTY_TEST_KEY",
+        "turn.jsonl",
+        "private_title",
+    ] {
+        assert!(!public.contains(hidden), "{hidden}");
+    }
+    assert_eq!(public.matches("All done").count(), 1);
+    assert_eq!(server.request_count(), 1);
+    server.shutdown().await;
 }
 
 #[test]
@@ -1077,17 +1199,17 @@ fn terminal_vertical_tabs_keep_session_titles_private_across_resize_and_keyboard
         let mut term = Pty::launch_mode(root.path(), url, &["tui"], None, None);
         term.wait(ENTER);
         term.wait("Open tabs · 1");
-        term.wait("RECENT_REPLY");
+        term.wait_for_draft_frame("RECENT_REPLY");
         term.send(b"\x0e");
-        term.wait("New chat");
+        term.wait_for_draft_frame("New chat");
         term.resize(30, 74);
-        term.wait("private_title");
+        term.wait_for_draft_frame("private_title");
         term.resize(30, 120);
-        term.wait("Open tabs · 2");
+        term.wait_for_draft_frame("Open tabs · 2");
         term.send(b"\x18");
-        term.wait("guide");
+        term.wait_for_draft_frame("guide");
         term.send(b"1");
-        term.wait("RECENT_REPLY");
+        term.wait_for_draft_frame("RECENT_REPLY");
         term.shutdown();
         let public = Pty::primary(&term.bytes);
         assert!(!public.contains("private_title") && !public.contains("RECENT_REPLY"));

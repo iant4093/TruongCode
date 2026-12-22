@@ -108,6 +108,23 @@ describe('saved working plan', () => {
     expect(projectTodos([...rows, task('x')], 'live').todos).toEqual([]);
   });
 
+  it('chooses the first running task before pending and counts the whole list without retaining more labels', () => {
+    const rows = [
+      task('Pending'), { ...task('Done'), status: 'completed' },
+      { ...task('First in flight'), status: 'in_progress' }, { ...task('Later'), status: 'in_progress' },
+    ];
+    for (const source of ['history', 'live'] as const) {
+      expect(projectTodos(rows, source).todoInfo?.current).toEqual({ index: 2, running: 2 });
+      expect(projectTodos(rows.slice(0, 2), source).todoInfo?.current).toEqual({ index: 0, running: 0 });
+      expect(projectTodos([rows[1], { ...task('Stopped'), status: 'cancelled' }], source)
+        .todoInfo?.current).toBeUndefined();
+      const limited = projectTodos([...Array(300).fill(rows[1]), rows[2]], source);
+      expect(limited.todoInfo?.current).toEqual({ index: 300, running: 1 });
+      expect(JSON.stringify(limited)).not.toContain('First in flight');
+      expect(projectTodos([], source).todoInfo?.current).toBeUndefined();
+    }
+  });
+
   it('keeps sensitive, bidi and nonprinting labels off both surfaces', () => {
     const unsafe = ['Authorization', 'bearer abc', 'x-api-key', 'private key', 'secret', 'token',
       'ghp_sample', 'https://name@host.example', 'x\u202ey', 'line\tone', 'x\ufeffy', 'x\u200by', '  '];

@@ -531,10 +531,10 @@ impl AppState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn bound() -> AppState {
+    pub(in crate::tui) fn bound() -> AppState {
         let mut state = AppState::new("project").with_model("metered");
         let session = Uuid::new_v4();
         state.session_id = Some(session);

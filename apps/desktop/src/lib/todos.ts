@@ -12,9 +12,16 @@ const encoder = new TextEncoder();
 const unsafeText = /[\p{Cc}\p{Cs}\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufffd]/u;
 const sensitive = /authorization|bearer |api[_-]?key|password|passwd|private key|secret|cookie|token|sk-|ghp_|github_pat_/i;
 
+export interface TodoSummary {
+  done: number;
+  total: number;
+  /** Zero-based position and count, without retaining extra task labels. */
+  current?: { index: number; running: number };
+}
+
 export interface TodoView {
   todos: TodoItem[];
-  todoInfo?: { source: 'history' | 'live' | 'invalid'; done: number; total: number };
+  todoInfo?: TodoSummary & { source: 'history' | 'live' | 'invalid' };
 }
 
 interface TodoOwner {
@@ -48,7 +55,10 @@ export function projectTodos(rows: unknown, source: 'live' | 'history'): TodoVie
   const ids = new Set<string>();
   let bytes = 0;
   let done = 0;
-  for (const row of rows) {
+  let running = 0;
+  let current: number | undefined;
+  let next: number | undefined;
+  for (const [index, row] of rows.entries()) {
     if (!object(row)) return invalid();
     if (Object.hasOwn(row, 'id')) {
       const id = row.id;
@@ -65,13 +75,21 @@ export function projectTodos(rows: unknown, source: 'live' | 'history'): TodoVie
     bytes += size;
     if (size > MAX_LABEL_BYTES || bytes > MAX_LABELS_BYTES) return invalid();
     if (status === 'completed') done++;
+    if (status === 'in_progress') {
+      running++;
+      current ??= index;
+    } else if (status === 'pending') next ??= index;
     // Validate the complete replacement even when displaying only a prefix.
     // Provider IDs never become DOM identities, attributes or visible text.
     if (todos.length < MAX_ROWS) {
       todos.push({ id: String(todos.length + 1), status, content: label(content) });
     }
   }
-  return { todos, todoInfo: { source, total: rows.length, done } };
+  const index = current ?? next;
+  return { todos, todoInfo: {
+    source, total: rows.length, done,
+    current: index === undefined ? undefined : { index, running },
+  } };
 }
 
 type Result = Extract<MessagePart, { type: 'tool_result' }>;

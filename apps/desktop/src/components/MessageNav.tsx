@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Search, X } from 'lucide-react';
+import { focusFilterField } from '../lib/filterField';
 import { filterPrompts, type PromptRow } from '../lib/messageNav';
 
 interface Props {
@@ -46,7 +47,7 @@ export function MessageNav({ rows, onPick, onDismiss }: Props) {
             }
           }
         }}>
-        <div className="palette-search">
+        <div className="palette-search" onMouseDown={focusFilterField}>
           <Search className="palette-search-icon" size={16} aria-hidden="true" />
           <input type="text" role="combobox" aria-label="Search user messages" aria-expanded="true"
             aria-autocomplete="list" aria-controls={id}

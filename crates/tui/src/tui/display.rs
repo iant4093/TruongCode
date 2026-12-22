@@ -91,6 +91,15 @@ pub(super) enum CursorShape {
     Underline,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MiniFooter {
+    #[default]
+    Standard,
+    Compact,
+    Detailed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct TranscriptDisplay {
@@ -117,6 +126,7 @@ pub(super) struct TranscriptDisplay {
     pub file_context: bool,
     pub paste_summary: bool,
     pub colors: ColorMode,
+    pub mini_footer: MiniFooter,
     turn_summary: TurnSummaries,
     pub prompt_hints: bool,
     tab_strip: TabStrip,
@@ -158,6 +168,7 @@ impl Default for TranscriptDisplay {
             file_context: true,
             paste_summary: true,
             colors: ColorMode::Auto,
+            mini_footer: MiniFooter::Standard,
             turn_summary: TurnSummaries::Auto,
             prompt_hints: true,
             tab_strip: TabStrip::default(),
@@ -202,6 +213,7 @@ pub(super) enum Setting {
     Title,
     FileContext,
     PasteSummary,
+    MiniFooter,
     TurnSummary,
     Colors,
     DiffLayout,
@@ -214,7 +226,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -248,7 +260,8 @@ impl Setting {
         Self::CursorBlink,
         Self::ReviewWrap,
         Self::TabWidth,
-        // Keep the Mini controls anchored to End and End, Up.
+        Self::MiniFooter,
+        // Keep the original Mini controls anchored to End and End, Up.
         Self::TurnSummary,
         Self::Colors,
     ];
@@ -286,6 +299,7 @@ impl Setting {
             Self::Bell => "Terminal bell",
             Self::FileContext => "File context",
             Self::PasteSummary => "Paste summary",
+            Self::MiniFooter => "Mini footer",
             Self::TurnSummary => "Mini turn summary",
             Self::Colors => "Terminal colors",
             Self::ImagePreviews => "Image previews",
@@ -334,6 +348,7 @@ impl Setting {
             },
             Self::FileContext => "Show file references and local editor selections. Ctrl+X A reviews saved lines. Ctrl+X H clears the selection.",
             Self::PasteSummary => "Fold large pastes while editing. Ctrl+X V reveals them. The prompt keeps the full text.",
+            Self::MiniFooter => "Compact uses two lines and hides partial replies. Detailed adds current context and visible tokens when available.",
             Self::TurnSummary => "Mini shows time, steps, tokens and final context when reported. Auto hides at low verbosity. Existing scrollback is unchanged.",
             Self::ImagePreviews => "Show staged images in a full-screen prompt when space and color allow. Ctrl+X I opens the full preview.",
             Self::Sidebar => "Usage, task progress and MCP connections on wide primary chats (over 120 columns). Hidden in Mini.",
@@ -401,6 +416,9 @@ impl TranscriptDisplay {
             }
             if values.get("tab_width").and_then(|v| v.as_u64()) == Some(0) {
                 values.remove("tab_width");
+            }
+            if values.get("mini_footer").is_some_and(|v| v == "standard") {
+                values.remove("mini_footer");
             }
             if values.get("cursor_shape").is_some_and(|v| v == "default") {
                 values.remove("cursor_shape");
@@ -519,6 +537,11 @@ impl TranscriptDisplay {
             },
             Setting::FileContext => toggle(self.file_context),
             Setting::PasteSummary => toggle(self.paste_summary),
+            Setting::MiniFooter => match self.mini_footer {
+                MiniFooter::Standard => "Standard",
+                MiniFooter::Compact => "Compact",
+                MiniFooter::Detailed => "Detailed",
+            },
             Setting::TurnSummary => match self.turn_summary {
                 TurnSummaries::Auto => "Auto",
                 TurnSummaries::Show => "Show",
@@ -636,6 +659,15 @@ impl TranscriptDisplay {
             ),
             Setting::FileContext => self.file_context = !self.file_context,
             Setting::PasteSummary => self.paste_summary = !self.paste_summary,
+            Setting::MiniFooter => cycle(
+                &mut self.mini_footer,
+                [
+                    MiniFooter::Standard,
+                    MiniFooter::Compact,
+                    MiniFooter::Detailed,
+                ],
+                reverse,
+            ),
             Setting::TurnSummary => cycle(
                 &mut self.turn_summary,
                 [

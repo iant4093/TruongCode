@@ -72,6 +72,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { focusFilterField } from '../lib/filterField';
 import { searchWorkspaceFiles, type HomeOverview, type HomeSession, type WorkspaceFileMatch } from '../contract';
 import { useProjectChats, type PaletteInventory, type ProjectDrill } from '../lib/paletteProject';
 import { edgeScope, SCOPE_LABELS, type QuickScope } from '../lib/quickSwitch';
@@ -771,7 +772,7 @@ export function CommandPalette({
         onKeyDown={panelKey}
         onMouseDown={(event) => event.stopPropagation()}
       >
-        <div className="palette-search">
+        <div className="palette-search" onMouseDown={focusFilterField}>
           {drill ? (
             <button type="button" className="palette-project-action" title="Back to projects (Esc)"
               aria-label="Back to projects" onMouseDown={(event) => event.preventDefault()} onClick={goBack}>

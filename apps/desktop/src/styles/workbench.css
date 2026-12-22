@@ -5163,6 +5163,10 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   font-size: 12px;
 }
 
+:is(.search-field, .palette-search, .model-picker-search):has(> input:enabled:read-write) {
+  cursor: text;
+}
+
 .search-field {
   display: flex;
   align-items: center;
@@ -30892,14 +30896,19 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   :is(.side-question, .goal-dialog) :is(.aside-body, .goal-body) { padding: 10px; }
 }
 
+.composer-wrap:has(.composer-stop) .composer-status {
+  min-height: 22px;
+}
+.composer-meta:has(.todo-indicator),
 .composer-meta:has(.goal-indicator) {
   gap: 6px;
   flex-wrap: nowrap;
   justify-content: flex-start;
   pointer-events: auto;
 }
-.composer-meta:has(.goal-indicator) .composer-hint { flex: 1 1 auto; }
-.composer-meta:has(.goal-indicator) .composer-status { flex: 0 1 auto; }
+.composer-meta:has(.todo-indicator, .goal-indicator) .composer-hint { flex: 1 1 auto; min-width: 0; }
+.composer-meta:has(.todo-indicator, .goal-indicator) .composer-status { flex: 0 1 auto; }
+.todo-indicator,
 .goal-indicator {
   flex: none;
   display: inline-flex;
@@ -30915,11 +30924,36 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   text-align: start;
   cursor: pointer;
 }
+.todo-indicator {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(48%, 300px);
+  overflow: hidden;
+  white-space: nowrap;
+}
+.composer-meta:has(.goal-indicator) .todo-indicator { max-width: min(42%, 212px); }
+.todo-indicator > :not(bdi) { flex: none; }
+.todo-indicator bdi {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.todo-indicator:disabled { cursor: default; opacity: .65; }
+.todo-indicator:enabled:is(:hover, :focus-visible),
 .goal-indicator:is(:hover, :focus-visible) {
   color: var(--text-primary);
   background: var(--surface-input);
 }
+@container workbench-shell (max-width: 760px) {
+  .composer-meta:has(.todo-indicator) :is(.composer-hint, .goal-indicator .muted) { display: none; }
+}
+@container workbench-shell (max-width: 340px) {
+  .composer-meta:has(.todo-indicator) .goal-indicator span,
+  .todo-indicator .muted { display: none; }
+}
 @container workbench-shell (max-width: 520px) {
+  .composer-meta:has(.goal-indicator) .todo-indicator { flex-shrink: 0; }
+  .composer-meta:has(.goal-indicator) .todo-indicator :is(bdi, .muted),
   .goal-indicator .muted,
   .composer-meta:has(.goal-indicator) .composer-hint { display: none; }
 }

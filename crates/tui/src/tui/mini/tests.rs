@@ -925,3 +925,167 @@ fn z_shortcuts_preserve_the_private_editor_after_undo_and_redo() {
     assert!(state.handle_key(close, now).is_empty());
     assert!(view.eligible(&state, size));
 }
+
+#[test]
+fn compact_footer_erases_previous_text_and_does_not_request_preview_protection() {
+    use crate::tui::display::MiniFooter;
+    let mut state = demo();
+    let id = Uuid::new_v4();
+    state.transcript.push(answer(id, "private partial"));
+    state.stream_assistant = Some(id);
+    state.busy = true;
+    let mut view = Surface::new(&state, true).unwrap();
+    assert!(paint(&mut view, &state, 110).contains("private partial"));
+    state.view.mini_footer = MiniFooter::Compact;
+    let deny = || panic!("compact footer requested protection");
+    let mut out = Vec::new();
+    view.paint(&mut out, &state, false, Size::new(110, 30), deny)
+        .unwrap();
+    let frame = String::from_utf8(out).unwrap();
+    assert!(frame.starts_with(inline::ERASE));
+    assert!(frame.contains("Working") && frame.contains("Esc cancels"));
+    assert!(!frame.contains("private"));
+    assert_eq!(frame.matches("\r\n").count(), 1);
+    assert!(frame.ends_with("\r\x1b[1A"));
+    state.stream_assistant = Some(Uuid::new_v4());
+    state
+        .transcript
+        .push(answer(state.stream_assistant.unwrap(), "never expose"));
+    let frame = view.preview.draw(&state, 40, false, &deny);
+    assert!(!frame.contains("never expose"));
+    assert!(frame.contains("Ctrl+R") && frame.contains("F12"));
+    state.leader_at = Some(std::time::Instant::now());
+    let keys = view.preview.draw(&state, 40, false, &deny);
+    assert!(keys.contains("? guide") && keys.contains("Esc cancel") && keys.contains("T tabs"));
+    state.leader_at = None;
+    state.cancelling = true;
+    assert!(view
+        .preview
+        .draw(&state, 40, false, &deny)
+        .contains("Stopping"));
+    state.busy = false;
+    state.cancelling = false;
+    assert!(view
+        .preview
+        .draw(&state, 40, false, &deny)
+        .contains("Waiting for the final result"));
+    state.quit_armed = true;
+    assert!(view
+        .preview
+        .draw(&state, 40, true, &deny)
+        .contains("again to quit"));
+    state.quit_armed = false;
+    state.mini_quiet = true;
+    let idle = view.preview.draw(&state, 40, true, &deny);
+    for hint in [
+        "quiet build Ready",
+        "F12",
+        "Ctrl+R sessions",
+        "Scrollback on",
+        "Ctrl+L clear",
+        "Type",
+        "F1",
+    ] {
+        assert!(idle.contains(hint), "{hint} not in {idle:?}");
+    }
+    for mode in opencode_core::AgentMode::ALL {
+        state.mode = mode;
+        let title = view.preview.draw(&state, 40, true, &deny);
+        assert!(
+            title.contains(mode.as_str())
+                && title.contains("Ready")
+                && title.contains("F12")
+                && title.contains("Ctrl+R")
+        );
+    }
+    state.push_notice(NoticeKind::Warning, "private notice");
+    let notice = view.preview.draw(&state, 40, true, &deny);
+    assert!(notice.contains("Notice") && notice.contains("F12") && !notice.contains("private"));
+}
+
+#[test]
+fn detailed_footer_requires_current_session_route_and_fits_only_whole_metrics() {
+    use crate::tui::{display::MiniFooter, theme::ColorMode, usage};
+    use opencode_core::TokenUsage;
+    let mut state = usage::tests::bound();
+    state.mini_replay = Some(200);
+    state.view.colors = ColorMode::Never;
+    let mut preview = footer::Preview::default();
+    let mut draw = |state: &AppState, width| {
+        preview.draw(state, width, true, &|| {
+            panic!("metrics requested protection")
+        })
+    };
+    state.usage_step(
+        Uuid::new_v4(),
+        "metered",
+        TokenUsage {
+            input_tokens: 30_000,
+            output_tokens: 20,
+            cache_read_tokens: 10_000,
+            ..TokenUsage::default()
+        },
+        0.12345,
+    );
+    let standard = draw(&state, 120);
+    assert!(!standard.contains("ctx ") && !standard.contains("tok "));
+    state.view.mini_footer = MiniFooter::Detailed;
+    let full = draw(&state, 120);
+    let labels = "   ctx 20%   shown tok 40.0k   cache 25%";
+    assert!(full.contains(labels), "{full:?}");
+    assert_eq!(full.replace(labels, ""), standard);
+    for hidden in ["metered", "test", "project", "0.12345", "anthropic"] {
+        assert!(!full.contains(hidden));
+    }
+    for width in 40..=120 {
+        let narrow = draw(&state, width);
+        let first = narrow.split_once("\r\n").unwrap().0;
+        assert!(
+            !first.contains("ctx") || first.contains("ctx 20%"),
+            "{width} {first:?}"
+        );
+        assert!(
+            !first.contains("tok") || first.contains("tok 40.0k"),
+            "{width} {first:?}"
+        );
+        assert!(
+            !first.contains("cache") || first.contains(labels),
+            "{width} {first:?}"
+        );
+    }
+    state.mini_quiet = true;
+    state.busy = true;
+    let quiet = draw(&state, 40);
+    assert!(
+        quiet.contains("Mini quiet Working")
+            && quiet.contains("F12 chat")
+            && quiet.contains("Esc cancels"),
+        "{quiet:?}"
+    );
+    state.mini_quiet = false;
+    state.busy = false;
+    let session = state.session_id;
+    state.session_id = Some(Uuid::new_v4());
+    assert_eq!(draw(&state, 120), standard);
+    state.session_id = session;
+    state.active_agent = Some("private-agent".into());
+    assert_eq!(draw(&state, 120), standard);
+    state.active_agent = None;
+    state.worker_parent = Some(Uuid::new_v4());
+    assert_eq!(draw(&state, 120), standard);
+    state.worker_parent = None;
+    state.usage.missed();
+    assert_eq!(draw(&state, 120), standard);
+    state.usage_step(
+        Uuid::new_v4(),
+        "metered",
+        TokenUsage {
+            input_tokens: 20,
+            ..Default::default()
+        },
+        0.0,
+    );
+    assert!(draw(&state, 120).contains("tok >=40.0k"));
+    state.workspace_root = "private elsewhere".into();
+    assert_eq!(draw(&state, 120), standard);
+}

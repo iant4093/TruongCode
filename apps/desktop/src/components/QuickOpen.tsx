@@ -14,6 +14,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
+import { focusFilterField } from '../lib/filterField';
 import {
   searchWorkspaceFiles,
   type OpenInEditor,
@@ -302,7 +303,7 @@ export function QuickOpen({
         aria-label="Quick open file"
         data-file-scope={scope}
       >
-        <div className="palette-search quick-open-search">
+        <div className="palette-search quick-open-search" onMouseDown={focusFilterField}>
           <Search size={16} className="palette-search-icon" aria-hidden="true" />
           <input
             ref={inputRef}

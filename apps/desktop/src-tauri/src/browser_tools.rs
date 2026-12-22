@@ -1262,9 +1262,9 @@ impl BrowserTool {
                     .await?;
                 let tab_id = target.id();
                 let result = match op {
-                    BrowserOp::Back => self.bridge.back_in(tab_id),
-                    BrowserOp::Forward => self.bridge.forward_in(tab_id),
-                    _ => self.bridge.reload_in(tab_id),
+                    BrowserOp::Back => self.bridge.back_bound(&target),
+                    BrowserOp::Forward => self.bridge.forward_bound(&target),
+                    _ => self.bridge.reload_bound(&target),
                 };
                 result.map_err(|error| self.map_manager_error(error))?;
                 cancellable(

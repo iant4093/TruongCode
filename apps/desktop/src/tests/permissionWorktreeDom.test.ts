@@ -96,7 +96,44 @@ afterEach(() => {
     'send_prompt', 'cancel_turn', 'new_session']) expect(calls(name)).toHaveLength(0);
 });
 
-it.each([request, { ...removals[0], session_id: owner.id }])(
+const continuation = {
+  ...request, id: 'worker-route', target: 'session://worker_route/' + childId,
+  description: [
+    'Destination https://model.example',
+    'Continue worker audit (' + childId + ') in the foreground.',
+    'Previous agent explore · model local · explore',
+    'New agent general · provider cloud · model spare · effort default',
+    'Build · can change files',
+    'This sends the worker’s saved conversation, including tool results, to the selected provider for a billed turn. Later follow-ups use the new destination.',
+    'Task "Review the report"',
+  ].join('\n'),
+};
+
+it('requires explicit worker approval even in accept-all mode and keeps the destination visible', async () => {
+  await emit({ type: 'permission_requested', request: continuation });
+  expect(calls('reply_permission')).toHaveLength(0);
+  expect(get('#permission-title').textContent).toBe('Review worker destination');
+  expect(get('#permission-preview').textContent).toBe(continuation.description);
+  expect(document.activeElement).toBe(get('[role=alertdialog]'));
+  expect(container.querySelector('[data-decision=allow_always], [data-decision=accept-all]')).toBeNull();
+  await act(async () => get('[data-decision="allow"]').click());
+  expect(calls('reply_permission')).toEqual([['reply_permission', { requestId: continuation.id, decision: 'allow' }]]);
+  await act(async () => finishReply(true));
+});
+
+it.each([['newlines', '\n', '\\n'], ['owner', childId, other.id], ['origin', 'https://model.example', 'https://model.example/private'],
+  ['access', 'Build · can change files', 'Unknown'], ['task', 'Task "Review the report"', 'Task ']])(
+  'blocks worker approval with an invalid %s', async (_, from, to) => {
+    await emit({ type: 'permission_requested', request: {
+      ...continuation, description: continuation.description.replace(from, to),
+    } });
+    expect(container.textContent).toContain('Worker destination details are missing or inconsistent.');
+    expect((get('[data-decision="allow"]') as HTMLButtonElement).disabled).toBe(true);
+    expect(calls('reply_permission')).toHaveLength(0);
+  },
+);
+
+it.each([request, continuation, { ...removals[0], session_id: owner.id }])(
   'blocks stale $target approval during a chat switch and requires a fresh click in the new view', async (pending) => {
     await switchChat();
     expect(calls('load_session')).toHaveLength(1);

@@ -69,16 +69,26 @@ impl SubagentTool {
             .into_iter()
             .find(|child| child.session_id == id)
             .ok_or_else(unavailable)?;
-        if args.agent.as_ref().is_some_and(|name| name != &route.agent)
-            || args
-                .model
-                .as_ref()
-                .is_some_and(|name| Some(name) != route.model.as_ref())
+        // A running worker above never changes roles. For a collected
+        // worker, an explicit role selects that role's default model unless
+        // the user requested an override. Only a persistent host can review
+        // and atomically commit a change to an existing destination.
+        let changed = args.agent.as_ref().is_some_and(|name| name != &route.agent);
+        if self.resolver.is_none()
+            && (changed
+                || args
+                    .model
+                    .as_ref()
+                    .is_some_and(|name| Some(name) != route.model.as_ref()))
         {
             return Err(unavailable());
         }
-        args.agent = Some(route.agent);
-        args.model = route.model;
+        if !changed {
+            args.agent = Some(route.agent);
+            if args.model.is_none() {
+                args.model = route.model;
+            }
+        }
         args.description = None;
         args.thread = Some(route.label);
         args.resume = true;

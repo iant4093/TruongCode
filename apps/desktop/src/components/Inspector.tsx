@@ -26,6 +26,7 @@ import {
   todoProgress,
   type ToolStepView,
 } from '../lib/ledger';
+import type { TodoSummary } from '../lib/todos';
 import { formatDuration, summarizeToolCall } from '../lib/format';
 import { toolStatusLabel, toolStatusTone } from '../lib/view';
 import { DiffView } from './DiffView';
@@ -89,7 +90,7 @@ export interface InspectorProps {
   open: boolean;
   tool: ToolStepView | null;
   todos: readonly TodoItem[];
-  todoSummary?: { done: number; total: number };
+  todoSummary?: TodoSummary;
   revealPlan?: (target: HTMLElement) => void;
   warnings: readonly string[];
   diagnostics: Record<string, LspDiagnostic[]>;
@@ -267,7 +268,7 @@ function InspectorImpl({ open, tool, todos, todoSummary, revealPlan, warnings, d
                 </p>
               )}
             </section>
-          ) : (
+          ) : !revealPlan && (
             <EmptyState
               className="inspector-empty"
               icon={<Wrench size={20} aria-hidden="true" />}
@@ -305,7 +306,8 @@ function InspectorImpl({ open, tool, todos, todoSummary, revealPlan, warnings, d
                   )}
                   <ul className="todo-list">
                     {todos.map((todo, index) => (
-                      <li key={index} className={`todo todo-${todo.status}`}>
+                      <li key={index} className={`todo todo-${todo.status}`}
+                        aria-current={index === todoSummary?.current?.index ? 'step' : undefined}>
                         <span className="todo-icon">
                           <TodoIcon status={todo.status} />
                         </span>

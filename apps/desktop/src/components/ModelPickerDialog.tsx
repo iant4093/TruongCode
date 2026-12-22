@@ -9,6 +9,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ArrowLeft, Boxes, Check, ChevronDown, Clock3, ListOrdered, ListX, Plug, Search, Star, X } from 'lucide-react';
+import { focusFilterField } from '../lib/filterField';
 import { incompatiblePreset, MODEL_SLOTS, type ModelPresetChoice, type ModelSlot } from '../lib/modelPresets';
 import type { RecentModel } from '../lib/modelRecents';
 import type { ModelDto, ReasoningEffort } from '../contract';
@@ -448,7 +449,7 @@ export function ModelPickerDialog({
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={handlePanelKeyDown}
       >
-        <div className="model-picker-search">
+        <div className="model-picker-search" onMouseDown={focusFilterField}>
           <Search size={16} className="model-picker-search-icon" aria-hidden="true" />
           <input
             ref={inputRef}

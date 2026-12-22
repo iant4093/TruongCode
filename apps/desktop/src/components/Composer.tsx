@@ -213,6 +213,7 @@ function ComposerImpl({
   cancelling,
   statusText,
   goalIndicator,
+  todoIndicator,
   canSend: sendAllowed,
   locked,
   keepFocusWhileLocked = false,
@@ -309,6 +310,7 @@ function ComposerImpl({
   cancelling: boolean;
   statusText: string;
   goalIndicator?: ReactNode;
+  todoIndicator?: ReactNode;
   canSend: boolean;
   locked: boolean;
   /** Preserve the already-focused prompt and caret during a temporary refresh. */
@@ -2881,6 +2883,7 @@ function ComposerImpl({
             </div>
           )}
           {goalIndicator}
+          {busy && !showProjectRow && todoIndicator}
           {busy && !locked && keys.busy && (
             <span className="composer-hint" title={keys.busy}>
               {keys.busy}

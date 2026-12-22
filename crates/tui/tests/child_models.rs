@@ -55,6 +55,16 @@ async fn runtime(root: &Path, main: &str, other: &str) -> Runtime {
 }
 
 async fn runtime_with_model(root: &Path, main: &str, other: &str, model: &str) -> Runtime {
+    runtime_with_mode(root, main, other, model, PermissionMode::AutoApprove).await
+}
+
+async fn runtime_with_mode(
+    root: &Path,
+    main: &str,
+    other: &str,
+    model: &str,
+    mode: PermissionMode,
+) -> Runtime {
     let workspace = root.join("project");
     std::fs::create_dir_all(&workspace).unwrap();
     let catalog = root.join("models.toml");
@@ -106,7 +116,7 @@ output_cost_per_mtok=5.5
     Runtime::build(
         RuntimeOptions::new(workspace)
             .with_paths(paths)
-            .with_permission_mode(PermissionMode::AutoApprove)
+            .with_permission_mode(mode)
             .with_state_root(root.join("state"))
             .with_model(model),
     )
@@ -1289,4 +1299,429 @@ async fn model_directory_rechecks_keys_and_stays_out_of_delegated_requests() {
     assert_eq!(other.request_count(), 1);
     assert!(wire_tool(&other.recorded_requests()[0].json(), "models").is_none());
     runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn inherited_worker_does_not_replay_after_a_model_change_and_remains_resumable_on_the_original_route(
+) {
+    let temp = TempDir::new().unwrap();
+    let endpoint = server(
+        temp.path(),
+        "same-host",
+        &[
+            delegate("first", json!({"thread":"inspect","prompt":"first task"})),
+            answer("prior child answer"),
+            answer("parent done"),
+            delegate(
+                "wrong",
+                json!({"thread":"inspect","resume":true,"prompt":"wrong route"}),
+            ),
+            answer("refused"),
+            delegate(
+                "correct",
+                json!({"thread":"inspect","resume":true,"prompt":"right route"}),
+            ),
+            answer("next child answer"),
+            answer("finished"),
+        ],
+    )
+    .await;
+    let mut host = runtime(temp.path(), endpoint.base_url(), endpoint.base_url()).await;
+    run(&host).await;
+    let parent = host
+        .repository
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.parent_id.is_none())
+        .unwrap();
+    assert_eq!(host.explore_model.id, "base");
+    host.explore_model = host.loaded.catalog.model("spare").unwrap().clone();
+    let denied = host
+        .runner_for(&parent)
+        .run_turn("try newer settings")
+        .await
+        .unwrap();
+    assert_eq!(denied.final_text.as_deref(), Some("refused"));
+    assert_eq!(endpoint.request_count(), 5);
+    assert!(endpoint.recorded_requests()[4]
+        .body
+        .contains("Child thread unavailable"));
+    assert!(endpoint
+        .recorded_requests()
+        .iter()
+        .all(|r| r.json()["model"] != "spare"));
+    host.explore_model = host.loaded.catalog.model("base").unwrap().clone();
+    let resumed = host
+        .runner_for(&parent)
+        .run_turn("original settings")
+        .await
+        .unwrap();
+    assert_eq!(resumed.final_text.as_deref(), Some("finished"));
+    let calls = endpoint.recorded_requests();
+    assert_eq!(calls.len(), 8);
+    assert!(calls[6].body.contains("prior child answer"));
+    assert!(calls[6].body.contains("right route"));
+    assert!(!calls[6].body.contains("wrong route"));
+    assert_eq!(host.repository.list_sessions().unwrap().len(), 2);
+    host.shutdown().await;
+    endpoint.shutdown().await;
+}
+
+#[tokio::test]
+async fn same_catalog_names_on_a_changed_provider_endpoint_do_not_receive_worker_history() {
+    let temp = TempDir::new().unwrap();
+    let original = server(
+        temp.path(),
+        "original",
+        &[answer("worker private context"), answer("still here")],
+    )
+    .await;
+    let changed = server(temp.path(), "changed", &[answer("must never be used")]).await;
+    let parent = server(
+        temp.path(),
+        "coordinator",
+        &[
+            delegate(
+                "first",
+                json!({"thread":"audit","model":"vendor/family","prompt":"inspect"}),
+            ),
+            answer("parent done"),
+        ],
+    )
+    .await;
+    let host = runtime(temp.path(), parent.base_url(), original.base_url()).await;
+    run(&host).await;
+    let sessions = host.repository.list_sessions().unwrap();
+    let child = sessions.iter().find(|s| s.parent_id.is_some()).unwrap();
+    let owner = child.parent_id.unwrap();
+    host.shutdown().await;
+    parent.shutdown().await;
+    let follow = server(
+        temp.path(),
+        "follow-up",
+        &[
+            delegate(
+                "wrong",
+                json!({"sessionID":child.id,"prompt":"wrong endpoint"}),
+            ),
+            answer("refused"),
+            delegate(
+                "right",
+                json!({"sessionID":child.id,"prompt":"right endpoint"}),
+            ),
+            answer("finished"),
+        ],
+    )
+    .await;
+    for (url, expected) in [
+        (changed.base_url(), "refused"),
+        (original.base_url(), "finished"),
+    ] {
+        let current = runtime(temp.path(), follow.base_url(), url).await;
+        let session = current.repository.get_session(owner).unwrap().unwrap();
+        let outcome = current
+            .runner_for(&session)
+            .run_turn("carry on")
+            .await
+            .unwrap();
+        assert_eq!(outcome.final_text.as_deref(), Some(expected));
+        assert_eq!(current.repository.list_sessions().unwrap().len(), 2);
+        current.shutdown().await;
+    }
+    assert_eq!(changed.request_count(), 0);
+    assert_eq!(original.request_count(), 2);
+    let calls = original.recorded_requests();
+    assert!(calls[1].body.contains("worker private context"));
+    assert!(!calls[1].body.contains("wrong endpoint"));
+    assert!(calls[1].body.contains("right endpoint"));
+    follow.shutdown().await;
+    changed.shutdown().await;
+    original.shutdown().await;
+}
+
+async fn review_turn(
+    runtime: &Runtime,
+    owner: uuid::Uuid,
+    decision: opencode_core::PermissionDecision,
+    during: impl Fn(&opencode_core::PermissionRequest),
+) -> (String, usize) {
+    use opencode_core::{AgentEvent, PermissionDecision};
+    let mut events = runtime.events.subscribe();
+    let session = runtime.repository.get_session(owner).unwrap().unwrap();
+    let runner = runtime.runner_for(&session);
+    let mut task =
+        tokio::spawn(async move { runner.run_turn("next worker request").await.unwrap() });
+    let mut reviews = 0;
+    tokio::time::timeout(std::time::Duration::from_secs(20),async {
+        loop {
+            tokio::select!{
+                reply=&mut task=>break (reply.unwrap().final_text.unwrap(),reviews),
+                event=events.recv()=>{
+                    let AgentEvent::PermissionRequested{request}=event.unwrap() else {continue;};
+                    let answer=if request.target.starts_with("session://worker_route/"){
+                        assert_eq!(request.session_id,owner);
+                        assert!(!runtime.permission_engine.respond(request.id,PermissionDecision::AllowAlways).await);
+                        reviews+=1;
+                        during(&request);
+                        decision
+                    }else{PermissionDecision::Allow};
+                    assert!(runtime.permission_engine.respond(request.id,answer).await);
+                }
+            }
+        }
+    }).await.unwrap()
+}
+
+#[tokio::test]
+async fn reviewed_worker_reassignment_binds_prior_history_mode_provider_and_next_followup() {
+    use opencode_core::{AgentMode, PermissionDecision};
+    let temp = TempDir::new().unwrap();
+    let worker = server(
+        temp.path(),
+        "former-worker",
+        &[answer("first worker answer")],
+    )
+    .await;
+    let first = server(
+        temp.path(),
+        "first",
+        &[
+            delegate(
+                "new",
+                json!({"thread":"audit","model":"vendor/family","prompt":"Read the log"}),
+            ),
+            answer("parent done"),
+        ],
+    )
+    .await;
+    let initial = runtime(temp.path(), first.base_url(), worker.base_url()).await;
+    run(&initial).await;
+    let rows = initial.repository.list_sessions().unwrap();
+    let child = rows.iter().find(|s| s.parent_id.is_some()).unwrap();
+    let owner = child.parent_id.unwrap();
+    let id = child.id;
+    assert_eq!(child.mode, AgentMode::Explore);
+    initial.shutdown().await;
+    first.shutdown().await;
+    let change = |call: &str, prompt: &str| {
+        delegate(
+            call,
+            json!({
+                "sessionID":id,"prompt":prompt,"model":"main/spare","agent":"general"
+            }),
+        )
+    };
+    let parent = server(
+        temp.path(),
+        "reassign",
+        &[
+            change("denied", "Do not run"),
+            answer("declined"),
+            change("stale", "Do not change the worker"),
+            answer("invalidated"),
+            change("approved", "Continue and repair"),
+            answer("new worker answer"),
+            answer("done"),
+            delegate("again", json!({"sessionID":id,"prompt":"Now verify"})),
+            answer("verified worker response"),
+            answer("resumed"),
+        ],
+    )
+    .await;
+    let host = runtime_with_mode(
+        temp.path(),
+        parent.base_url(),
+        worker.base_url(),
+        "base",
+        PermissionMode::Interactive,
+    )
+    .await;
+    let check = |request: &opencode_core::PermissionRequest| {
+        assert_eq!(request.target, format!("session://worker_route/{id}"));
+        let description = request.description.as_deref().unwrap();
+        for required in [
+            "Destination http://127.0.0.1:",
+            "worker audit",
+            "Previous agent explore",
+            "model vendor/family",
+            "New agent general",
+            "provider main",
+            "model spare",
+            "Build · can change files",
+            "tool results",
+        ] {
+            assert!(description.contains(required), "{description}");
+        }
+        assert!(!description.contains("test-only-"));
+        assert!(!description.contains("first worker answer"));
+    };
+    let result = review_turn(&host, owner, PermissionDecision::Deny, |request| {
+        check(request);
+        assert!(request
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("Do not run"));
+    })
+    .await;
+    assert_eq!(result, ("declined".into(), 1));
+    assert_eq!(
+        host.repository.get_session(id).unwrap().unwrap().model_id,
+        "vendor/family"
+    );
+    let result = review_turn(&host, owner, PermissionDecision::Allow, |request| {
+        check(request);
+        host.repository
+            .update_session_title(id, "Renamed during review")
+            .unwrap();
+    })
+    .await;
+    assert_eq!(result, ("invalidated".into(), 1));
+    assert_eq!(
+        host.repository.get_session(id).unwrap().unwrap().mode,
+        AgentMode::Explore
+    );
+    let result = review_turn(&host, owner, PermissionDecision::Allow, |request| {
+        check(request);
+        assert!(request
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("Continue and repair"));
+    })
+    .await;
+    assert_eq!(result, ("done".into(), 1));
+    let updated = host.repository.get_session(id).unwrap().unwrap();
+    assert_eq!(updated.mode, AgentMode::Build);
+    assert_eq!(updated.model_id, "spare");
+    assert_eq!(updated.parent_id, Some(owner));
+    assert_eq!(updated.title, "Renamed during review");
+    assert_eq!(
+        review_turn(&host, owner, PermissionDecision::Deny, |_| panic!(
+            "same route"
+        ))
+        .await,
+        ("resumed".into(), 0)
+    );
+    let sent = parent.recorded_requests();
+    assert_eq!(sent.len(), 10);
+    for i in [5, 8] {
+        assert_eq!(sent[i].json()["model"], "spare");
+        assert!(sent[i].body.contains("first worker answer"));
+        assert!(sent[i].body.contains("Continue and repair"));
+        assert!(wire_tool(&sent[i].json(), "edit").is_some());
+        assert!(!sent[i].body.contains("Do not run"));
+        assert!(!sent[i].body.contains("Do not change the worker"));
+    }
+    assert!(sent[8].body.contains("new worker answer"));
+    assert!(sent[8].body.contains("Now verify"));
+    assert_eq!(worker.request_count(), 1);
+    assert_eq!(host.repository.list_sessions().unwrap().len(), 2);
+    host.shutdown().await;
+    worker.shutdown().await;
+    parent.shutdown().await;
+}
+
+#[tokio::test]
+async fn worker_route_review_never_approves_secret_prompts_and_can_resume_in_the_background() {
+    use opencode_core::PermissionDecision;
+    let temp = TempDir::new().unwrap();
+    let child = server(
+        temp.path(),
+        "isolated-worker",
+        &[answer("reviewed background result")],
+    )
+    .await;
+    let main = server(
+        temp.path(),
+        "prior",
+        &[
+            delegate("first", json!({"thread":"notes","prompt":"summarize"})),
+            answer("previous answer"),
+            answer("parent done"),
+        ],
+    )
+    .await;
+    let previous = runtime(temp.path(), main.base_url(), child.base_url()).await;
+    run(&previous).await;
+    let sessions = previous.repository.list_sessions().unwrap();
+    let origin = sessions.iter().find(|s| s.parent_id.is_some()).unwrap();
+    let owner = origin.parent_id.unwrap();
+    previous.shutdown().await;
+    main.shutdown().await;
+    let background = |call: &str, prompt: &str| {
+        delegate(
+            call,
+            json!({
+                "sessionID":origin.id, "prompt":prompt,"model":"vendor/family","background":true
+            }),
+        )
+    };
+    let follow = server(
+        temp.path(),
+        "caller",
+        &[
+            background("bad", "read test-only-other"),
+            answer("rejected"),
+            background("ok", "Check once"),
+            delegate("collect", json!({"action":"wait","thread":"notes"})),
+            answer("collected"),
+        ],
+    )
+    .await;
+    let host = runtime_with_mode(
+        temp.path(),
+        follow.base_url(),
+        child.base_url(),
+        "base",
+        PermissionMode::Interactive,
+    )
+    .await;
+    assert_eq!(
+        review_turn(&host, owner, PermissionDecision::Allow, |_| panic!(
+            "secret preview"
+        ))
+        .await,
+        ("rejected".into(), 0)
+    );
+    assert_eq!(child.request_count(), 0);
+    assert_eq!(
+        host.repository
+            .get_session(origin.id)
+            .unwrap()
+            .unwrap()
+            .model_id,
+        "base"
+    );
+    let result = review_turn(&host, owner, PermissionDecision::Allow, |request| {
+        let text = request.description.as_deref().unwrap();
+        for piece in [
+            "in the background",
+            "Explore · read only",
+            "New agent explore",
+            "model vendor/family",
+            "Check once",
+        ] {
+            assert!(text.contains(piece), "{text}");
+        }
+        assert!(!text.contains("test-only-other"));
+    })
+    .await;
+    assert_eq!(result, ("collected".into(), 1));
+    assert_eq!(child.request_count(), 1);
+    let sent = child.recorded_requests();
+    assert!(sent[0].body.contains("previous answer"));
+    assert!(sent[0].body.contains("Check once"));
+    assert!(!sent[0].body.contains("test-only-other"));
+    assert!(wire_tool(&sent[0].json(), "edit").is_none());
+    assert!(follow
+        .recorded_requests()
+        .last()
+        .unwrap()
+        .body
+        .contains("reviewed background result"));
+    host.shutdown().await;
+    child.shutdown().await;
+    follow.shutdown().await;
 }

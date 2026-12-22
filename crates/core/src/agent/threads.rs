@@ -15,8 +15,82 @@ pub struct ChildThreadSummary {
     pub model: Option<String>,
 }
 
+/// Identity of the actual child invocation. A label with no explicit model
+/// still belongs to one model, provider and mode. Endpoints can contain
+/// private data, so this structure must never be logged or serialized.
+#[derive(PartialEq, Eq)]
+pub struct ChildRoute {
+    pub provider: String,
+    pub model_id: String,
+    pub effort: Option<crate::ReasoningEffort>,
+    pub mode: crate::AgentMode,
+    pub endpoint: Option<(crate::ProviderKind, String)>,
+}
+
+/// The old worker's visible identity and a host-only revision. The host
+/// must reject a changed source, destination or transcript before dispatch.
+#[derive(PartialEq, Eq)]
+pub struct ChildRouteReview {
+    pub agent: String,
+    pub model_id: String,
+    pub mode: crate::AgentMode,
+    pub revision: String,
+}
+
+/// An optional exact child ID must be checked inside the same transaction
+/// as the resolved route and the binding to the caller.
+pub struct ChildThreadRequest<'a> {
+    pub label: &'a str,
+    pub agent: &'a str,
+    pub requested: Option<&'a str>,
+    pub resume: bool,
+    pub expected: Option<Uuid>,
+    pub route: &'a ChildRoute,
+    pub review: Option<&'a ChildRouteReview>,
+}
+
 /// Host storage for verified parent-local thread bindings.
 pub trait ChildThreadResolver: Send + Sync {
+    /// Return an exact review for a changed or previously unverified
+    /// destination. Never acquire a lease while a decision is pending.
+    fn review_route(
+        &self,
+        _ctx: &ToolContext,
+        _request: &ChildThreadRequest<'_>,
+    ) -> Result<Option<ChildRouteReview>, ToolError> {
+        Ok(None)
+    }
+    /// Hosts that persist workers should bind even implicitly chosen models.
+    /// The default preserves existing resolver implementations.
+    fn claim_route(
+        &self,
+        ctx: &ToolContext,
+        request: ChildThreadRequest<'_>,
+    ) -> Result<ChildThreadClaim, ToolError> {
+        if request.review.is_some() {
+            return Err(ToolError::InvalidInput(
+                "This host cannot reassign workers.".into(),
+            ));
+        }
+        if let Some(session_id) = request.expected {
+            return self.claim_session(
+                ctx,
+                &ChildThreadSummary {
+                    session_id,
+                    label: request.label.to_owned(),
+                    agent: request.agent.to_owned(),
+                    model: request.requested.map(str::to_owned),
+                },
+            );
+        }
+        self.claim(
+            ctx,
+            request.label,
+            request.agent,
+            request.requested,
+            request.resume,
+        )
+    }
     /// Atomically reserve the requested name for a new or continued turn.
     fn claim(
         &self,

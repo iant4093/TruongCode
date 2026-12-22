@@ -47,6 +47,9 @@ impl Setting {
             }
             Self::FileContext => "editor selection source references",
             Self::PasteSummary => "clipboard multiline folded text",
+            Self::MiniFooter => {
+                "mini footer compact standard detailed status context tokens cache partial replies"
+            }
             Self::TurnSummary => "mini turn summary time elapsed duration steps tokens context",
             Self::Colors => "monochrome mono copper tide color colour no_color no-color contrast",
         }
@@ -113,6 +116,7 @@ impl TranscriptDisplay {
             Setting::Bell => self.bell = initial.bell,
             Setting::FileContext => self.file_context = initial.file_context,
             Setting::PasteSummary => self.paste_summary = initial.paste_summary,
+            Setting::MiniFooter => self.mini_footer = initial.mini_footer,
             Setting::TurnSummary => self.turn_summary = initial.turn_summary,
             Setting::Colors => self.colors = initial.colors,
         }

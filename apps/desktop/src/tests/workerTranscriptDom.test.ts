@@ -2567,6 +2567,58 @@ describe('Quick switcher and scoped actions', () => {
     return section!;
   }
 
+  it('shows a guarded running task in one control, reveals its row and keeps the prompt intact', async () => {
+    await mount(true, false, 'build');
+    const draft = await typeDraft('Still composing');
+    const replace = (todos: Extract<AgentEvent, { type: 'todo_list_updated' }>['todos'], id = owner.id) =>
+      act(async () => bridge.agentEvent?.({ payload: { type: 'todo_list_updated', session_id: id, todos } }));
+    const tasks = [
+      { id: 'later', content: 'Afterwards', status: 'pending' as const },
+      { id: 'private-id', content: 'Verify <img src=x>', status: 'in_progress' as const },
+      { id: 'more', content: 'Check', status: 'in_progress' as const },
+      { id: 'done', content: 'Resolved', status: 'completed' as const },
+    ];
+    const control = () => container.querySelector<HTMLButtonElement>('.todo-indicator');
+    await replace(tasks, worker.id);
+    expect(control()).toBeNull();
+    await replace(tasks);
+    expect(container.querySelectorAll('.todo-indicator')).toHaveLength(1);
+    const trigger = control()!;
+    expect(trigger.textContent).toContain('1/4');
+    expect(trigger.textContent).toContain('Verify <img src=x>');
+    expect(trigger.textContent).toContain('+1');
+    expect(trigger.innerHTML).not.toContain('private-id');
+    expect(trigger.querySelector('img')).toBeNull();
+    expect(trigger.closest('[role="status"],[aria-live]')).toBeNull();
+    await act(async () => trigger.click());
+    const section = await focusedPlan();
+    expect(section.querySelector('[aria-current="step"] .todo-text')?.textContent).toBe('Verify <img src=x>');
+    expect(draft.value).toBe('Still composing');
+    await replace([tasks[0]!]);
+    expect(control()?.getAttribute('aria-label')).toContain('Next task');
+    expect(document.activeElement).toBe(section);
+    await replace([{ ...tasks[0]!, content: 'api_key=redacted' }]);
+    expect(control()?.textContent).toContain('[label hidden]');
+    expect(control()?.outerHTML).not.toContain('redacted');
+    await replace([tasks[3]!]);
+    expect(control()).toBeNull();
+    await replace(tasks);
+    await replace([]);
+    expect(control()).toBeNull();
+    expectNoSubmissions();
+  });
+
+  it.each(['worker', 'idle', 'draft'])('keeps a %s composer free of a stale working plan', async (mode) => {
+    if (mode === 'worker') await mount(true);
+    else await mount(mode === 'draft', false, 'build', mode === 'draft');
+    await act(async () => bridge.agentEvent?.({ payload: {
+      type: 'todo_list_updated', session_id: mode === 'worker' ? worker.id : owner.id,
+      todos: [{ id: 'active', content: 'Do not reuse', status: 'in_progress' }],
+    } }));
+    expect(container.querySelector('.todo-indicator')).toBeNull();
+    expectNoSubmissions();
+  });
+
   it.each([false, true])('opens /todos without sending, steering or stopping the turn (busy %s)', async (busy) => {
     await mount(busy, false, 'build');
     const draft = await typeDraft('/todos');
