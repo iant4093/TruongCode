@@ -1501,7 +1501,16 @@ fn welcome_lines(state: &AppState, theme: &Theme) -> Vec<Line<'static>> {
     out.push(Line::default());
     out.push(Line::from(vec![
         Span::styled(format!("{pad}workspace  "), label),
-        Span::styled(state.workspace_root.display().to_string(), value),
+        Span::styled(
+            if state.file_menu.directory && matches!(state.overlay, Overlay::Files { .. }) {
+                // A relative /cd picker must not expose an absolute location
+                // behind its popup when the conversation is still empty.
+                "workspace root".to_owned()
+            } else {
+                state.workspace_root.display().to_string()
+            },
+            value,
+        ),
     ]));
     let model = if state.model_id.is_empty() {
         "—".to_owned()
@@ -1842,6 +1851,7 @@ fn render_composer(
 /// confirmation, an exit warning or the controls for a running turn.
 fn show_footer(state: &AppState) -> bool {
     state.view.prompt_hints
+        || state.status_location().is_some()
         || state.leader_pending()
         || state.can_close_shell_review()
         || !state.overlay.is_none()
@@ -1860,6 +1870,24 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
         return;
     }
     frame.render_widget(Block::new().style(Style::new().bg(theme.surface)), area);
+    if let Some(folder) = state.status_location() {
+        let width = usize::from(area.width);
+        let prefix = if width >= 44 {
+            " Working directory · "
+        } else {
+            " Cwd "
+        };
+        let suffix = if width >= 26 { "   Esc dismiss" } else { "" };
+        let room = width.saturating_sub(Span::raw(prefix).width() + suffix.len());
+        let value = file_paths::tail(folder, room).into_owned();
+        let line = Line::from(vec![
+            Span::styled(prefix, theme.muted_style()),
+            Span::styled(value, Style::new().fg(theme.accent_soft)),
+            Span::styled(suffix, theme.muted_style()),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
+        return;
+    }
     frame.render_widget(Paragraph::new(footer_line(state, theme)), area);
 }
 
@@ -2794,10 +2822,24 @@ fn render_file_popup(
         } else {
             "Enter typed path"
         };
-        if rect.width < 54 {
+        let usual = if rect.width < 54 {
             format!(" /cd{status} · Tab drill ")
         } else {
             format!(" /cd{status} · Tab drill · ↑↓ choose · {action} ")
+        };
+        if let Some(folder) = state.picker_location().filter(|_| rect.width >= 22) {
+            let full = format!("{usual}· from {folder} ");
+            let room = usize::from(rect.width.saturating_sub(3));
+            if Span::raw(&full).width() <= room {
+                full
+            } else {
+                let prefix = format!(" /cd{status} · from ");
+                let path =
+                    file_paths::tail(folder, room.saturating_sub(Span::raw(&prefix).width() + 1));
+                format!("{prefix}{path} ")
+            }
+        } else {
+            usual
         }
     } else if query.is_empty() {
         format!(" files{status} ")

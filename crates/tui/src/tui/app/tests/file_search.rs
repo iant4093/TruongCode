@@ -985,6 +985,9 @@ async fn cd_search_never_lists_for_custom_commands_disabled_tools_or_blocked_com
     endpoint.shutdown();
 }
 
+#[path = "directory_location.rs"]
+mod directory_location;
+
 #[path = "directory_forget.rs"]
 mod directory_forget;
 

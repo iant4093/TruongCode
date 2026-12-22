@@ -312,9 +312,11 @@ fn review_session_inner(
 
     // 2. Keep only paths that exist in the baseline or in the worktree: a
     //    pathspec that matches neither makes `git add -A` fail.
-    let stageable = select_stageable(workspace_root, &paths, &engine)?;
+    let (stageable, tracked_omitted) = select_stageable(workspace_root, &paths, &engine)?;
     if stageable.is_empty() {
-        return Ok(SessionReview::empty(session_id, Some(baseline)));
+        let mut empty = SessionReview::empty(session_id, Some(baseline));
+        empty.totals.truncated = capped_by_count || tracked_omitted;
+        return Ok(empty);
     }
 
     // 3. Stage the current worktree state of those paths (temporary index only).
@@ -337,7 +339,7 @@ fn review_session_inner(
     ];
     status_args.extend(stageable.iter().map(String::as_str));
     let status_raw = engine.run(&status_args)?;
-    let statuses = parse_name_status(&status_raw)?;
+    let (statuses, names_omitted) = parse_name_status(&status_raw, false)?;
 
     let mut numstat_args: Vec<&str> = vec![
         "diff",
@@ -353,16 +355,18 @@ fn review_session_inner(
     ];
     numstat_args.extend(stageable.iter().map(String::as_str));
     let numstat_raw = engine.run(&numstat_args)?;
-    let numstats = parse_numstat(&numstat_raw)?;
+    let (numstats, stats_omitted) = parse_numstat(&numstat_raw, false)?;
+    let mut any_truncated = capped_by_count || tracked_omitted || names_omitted || stats_omitted;
 
     if statuses.is_empty() {
-        return Ok(SessionReview::empty(session_id, Some(baseline)));
+        let mut empty = SessionReview::empty(session_id, Some(baseline));
+        empty.totals.truncated = any_truncated;
+        return Ok(empty);
     }
 
     // 5. Per-file bounded unified diffs within the total byte budget.
     let mut remaining_total = MAX_REVIEW_TOTAL_DIFF_BYTES;
     let mut files: Vec<ReviewFile> = Vec::with_capacity(statuses.len());
-    let mut any_truncated = capped_by_count;
     for entry in statuses {
         let stat = numstats.get(&entry.path);
         let (additions, deletions, binary) = match stat {
@@ -528,19 +532,16 @@ fn select_stageable(
     workspace_root: &Path,
     paths: &[String],
     engine: &ReviewGit<'_>,
-) -> Result<Vec<String>, SnapshotError> {
+) -> Result<(Vec<String>, bool), SnapshotError> {
     let mut tracked_args: Vec<&str> = vec!["ls-files", "-z", "--"];
     tracked_args.extend(paths.iter().map(String::as_str));
     let tracked_raw = engine.run(&tracked_args)?;
     let mut tracked: BTreeSet<String> = BTreeSet::new();
-    for raw in tracked_raw.split(|byte| *byte == 0) {
-        if raw.is_empty() {
-            continue;
+    let mut records = GitRecords::new(&tracked_raw, false);
+    while let Some(raw) = records.next_token()? {
+        if let Some(path) = records.path(raw) {
+            tracked.insert(path.to_owned());
         }
-        let Ok(path) = std::str::from_utf8(raw) else {
-            continue;
-        };
-        tracked.insert(path.to_owned());
     }
     let mut stageable = Vec::new();
     for path in paths {
@@ -549,7 +550,7 @@ fn select_stageable(
             stageable.push(path.clone());
         }
     }
-    Ok(stageable)
+    Ok((stageable, records.omitted))
 }
 
 /// Reject review paths whose nearest existing parent resolves outside the
@@ -584,113 +585,180 @@ fn ensure_review_parent_inside(workspace_root: &Path, relative: &str) -> Result<
     )))
 }
 
-/// `--name-status -z` parser.
-///
-/// Ordinary entries are `status\0path\0`; rename/copy entries (`R100`, `C094`)
-/// carry two paths: `status\0old\0new\0`. T68 enables rename/copy detection
-/// for Git sources: renames become [`ReviewFileStatus::Renamed`] with the
-/// destination as `path` and the source as `old_path`; copies are reported as
-/// [`ReviewFileStatus::Added`] with `old_path` set (the copy itself is new).
-pub(crate) fn parse_name_status(raw: &[u8]) -> Result<Vec<StatusEntry>, SnapshotError> {
-    let mut entries = Vec::new();
-    let mut chunks = raw
-        .split(|byte| *byte == 0)
-        .filter(|chunk| !chunk.is_empty());
-    while let Some(status_raw) = chunks.next() {
-        let Some(first_path_raw) = chunks.next() else {
-            return Err(SnapshotError::Git(
-                "`git diff --name-status` returned a status without a path".to_owned(),
-            ));
-        };
-        let code = status_raw.first().copied();
-        let mut old_path = None;
-        let path_raw = match code {
-            Some(b'R') | Some(b'C') => {
-                let Some(destination) = chunks.next() else {
-                    return Err(SnapshotError::Git(
-                        "`git diff --name-status` returned a rename without a destination"
-                            .to_owned(),
-                    ));
-                };
-                old_path = Some(String::from_utf8_lossy(first_path_raw).into_owned());
-                destination
-            }
-            _ => first_path_raw,
-        };
-        let status = match code {
-            Some(b'A') => ReviewFileStatus::Added,
-            Some(b'D') => ReviewFileStatus::Deleted,
-            Some(b'M') | Some(b'T') => ReviewFileStatus::Modified,
-            Some(b'R') => ReviewFileStatus::Renamed,
-            Some(b'C') => ReviewFileStatus::Added,
-            _ => {
-                return Err(SnapshotError::Git(format!(
-                    "unexpected `git diff --name-status` code `{}`",
-                    String::from_utf8_lossy(status_raw)
-                )));
-            }
-        };
-        let path = String::from_utf8_lossy(path_raw).into_owned();
-        entries.push(StatusEntry {
-            status,
-            path,
-            old_path,
-        });
-    }
-    Ok(entries)
+/// A cap can cut through a path, its UTF-8 encoding, or a multi-field
+/// rename. Never treat an unterminated suffix as a complete Git token.
+/// A malformed complete record is an error even when the list was cut.
+pub(crate) struct GitRecords<'a> {
+    remaining: &'a [u8],
+    capped: bool,
+    pub(crate) omitted: bool,
 }
 
-/// `--numstat -z` parser (`-` = binary).
-///
-/// Ordinary records are `adds\tdels\tpath\0`; rename/copy records are
-/// `adds\tdels\t\0old\0new\0`, so the stats are keyed by the destination path.
-pub(crate) fn parse_numstat(raw: &[u8]) -> Result<HashMap<String, NumstatEntry>, SnapshotError> {
-    let mut map = HashMap::new();
-    let mut chunks = raw
-        .split(|byte| *byte == 0)
-        .filter(|chunk| !chunk.is_empty());
-    while let Some(chunk) = chunks.next() {
-        let mut fields = chunk.splitn(3, |byte| *byte == b'\t');
-        let Some(adds_raw) = fields.next() else {
-            continue;
-        };
-        let Some(dels_raw) = fields.next() else {
-            continue;
-        };
-        let Some(path_raw) = fields.next() else {
-            continue;
-        };
-        let path = if path_raw.is_empty() {
-            // Rename/copy: skip the source path and key by the destination.
-            let Some(_source_raw) = chunks.next() else {
-                continue;
-            };
-            let Some(destination_raw) = chunks.next() else {
-                continue;
-            };
-            String::from_utf8_lossy(destination_raw).into_owned()
-        } else {
-            String::from_utf8_lossy(path_raw).into_owned()
-        };
-        let binary = adds_raw == b"-" || dels_raw == b"-";
-        let additions = if binary { 0 } else { parse_count(adds_raw)? };
-        let deletions = if binary { 0 } else { parse_count(dels_raw)? };
-        map.insert(
-            path,
-            NumstatEntry {
-                additions,
-                deletions,
-                binary,
-            },
-        );
+impl<'a> GitRecords<'a> {
+    pub(crate) fn new(raw: &'a [u8], capped: bool) -> Self {
+        Self {
+            remaining: raw,
+            capped,
+            omitted: capped,
+        }
     }
-    Ok(map)
+
+    pub(crate) fn next_token(&mut self) -> Result<Option<&'a [u8]>, SnapshotError> {
+        if self.remaining.is_empty() {
+            return Ok(None);
+        }
+        let Some(end) = self.remaining.iter().position(|b| *b == 0) else {
+            self.remaining = &[];
+            return self.incomplete();
+        };
+        if end == 0 {
+            // Empty fields cannot be skipped. The next token could be a
+            // status or the first path of an entirely different record.
+            return Err(invalid_git_list());
+        }
+        let (token, rest) = self.remaining.split_at(end);
+        self.remaining = &rest[1..];
+        Ok(Some(token))
+    }
+
+    fn incomplete(&self) -> Result<Option<&'a [u8]>, SnapshotError> {
+        if self.capped {
+            Ok(None)
+        } else {
+            Err(invalid_git_list())
+        }
+    }
+
+    fn required_path(&mut self) -> Result<Option<&'a [u8]>, SnapshotError> {
+        if self.remaining.is_empty() {
+            return self.incomplete();
+        }
+        self.next_token()
+    }
+
+    pub(crate) fn path(&mut self, raw: &'a [u8]) -> Option<&'a str> {
+        // A lossy replacement could select a different, valid path.
+        match std::str::from_utf8(raw) {
+            Ok(path) => Some(path),
+            Err(_) => {
+                self.omitted = true;
+                None
+            }
+        }
+    }
+}
+
+fn invalid_git_list() -> SnapshotError {
+    SnapshotError::Git("Git returned an invalid file list.".to_owned())
+}
+
+fn status_kind(status: &[u8]) -> Result<ReviewFileStatus, SnapshotError> {
+    match status {
+        b"A" => Ok(ReviewFileStatus::Added),
+        b"D" => Ok(ReviewFileStatus::Deleted),
+        b"M" | b"T" => Ok(ReviewFileStatus::Modified),
+        [code @ (b'R' | b'C' | b'M'), score @ ..]
+            if score.len() == 3
+                && score.iter().all(u8::is_ascii_digit)
+                && score <= b"100".as_slice() =>
+        {
+            Ok(match code {
+                b'R' => ReviewFileStatus::Renamed,
+                b'C' => ReviewFileStatus::Added,
+                _ => ReviewFileStatus::Modified,
+            })
+        }
+        _ => Err(invalid_git_list()),
+    }
+}
+
+/// Ordinary entries are status\0path\0. Renames and copies carry both
+/// endpoints, and a copy is added with the source recorded in old_path.
+pub(crate) fn parse_name_status(
+    raw: &[u8],
+    capped: bool,
+) -> Result<(Vec<StatusEntry>, bool), SnapshotError> {
+    let mut entries = Vec::new();
+    let mut records = GitRecords::new(raw, capped);
+    while let Some(code) = records.next_token()? {
+        let status = status_kind(code)?;
+        let Some(first) = records.required_path()? else {
+            break;
+        };
+        let (old_path, path) = if matches!(code[0], b'R' | b'C') {
+            let Some(dest) = records.required_path()? else {
+                break;
+            };
+            let Some(old) = records.path(first) else {
+                continue;
+            };
+            (Some(old.to_owned()), dest)
+        } else {
+            (None, first)
+        };
+        if let Some(path) = records.path(path) {
+            entries.push(StatusEntry {
+                status,
+                path: path.to_owned(),
+                old_path,
+            });
+        }
+    }
+    Ok((entries, records.omitted))
+}
+
+/// Ordinary records are adds\tdels\tpath\0. A rename/copy has an empty
+/// path field and two separate endpoints. Stats use the destination.
+pub(crate) fn parse_numstat(
+    raw: &[u8],
+    capped: bool,
+) -> Result<(HashMap<String, NumstatEntry>, bool), SnapshotError> {
+    let mut map = HashMap::new();
+    let mut records = GitRecords::new(raw, capped);
+    while let Some(chunk) = records.next_token()? {
+        let mut fields = chunk.splitn(3, |byte| *byte == b'\t');
+        let adds = fields.next().ok_or_else(invalid_git_list)?;
+        let dels = fields.next().ok_or_else(invalid_git_list)?;
+        let path = fields.next().ok_or_else(invalid_git_list)?;
+        let binary = adds == b"-" && dels == b"-";
+        let additions = if binary { 0 } else { parse_count(adds)? };
+        let deletions = if binary { 0 } else { parse_count(dels)? };
+        let path = if path.is_empty() {
+            let Some(source) = records.required_path()? else {
+                break;
+            };
+            let Some(dest) = records.required_path()? else {
+                break;
+            };
+            if records.path(source).is_none() {
+                continue;
+            }
+            dest
+        } else {
+            path
+        };
+        if let Some(path) = records.path(path) {
+            map.insert(
+                path.to_owned(),
+                NumstatEntry {
+                    additions,
+                    deletions,
+                    binary,
+                },
+            );
+        }
+    }
+    Ok((map, records.omitted))
 }
 
 fn parse_count(raw: &[u8]) -> Result<u64, SnapshotError> {
-    let text = String::from_utf8_lossy(raw);
-    text.parse::<u64>()
-        .map_err(|_| SnapshotError::Git(format!("unexpected `git diff --numstat` count `{text}`")))
+    if !raw.iter().all(u8::is_ascii_digit) {
+        return Err(invalid_git_list());
+    }
+    std::str::from_utf8(raw)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(invalid_git_list)
 }
 
 /// Clamp overlong patch lines so one giant minified line cannot dominate the
@@ -1346,7 +1414,8 @@ mod tests {
     fn git_source_parsers_handle_renames_copies_and_legacy_payloads() {
         // `--name-status -z`: ordinary records carry one path, R/C records two.
         let raw = b"R094\0old.txt\0new.txt\0C100\0src.txt\0copy.txt\0M\0plain.txt\0A\0added.txt\0D\0gone.txt\0";
-        let entries = parse_name_status(raw).expect("parse name-status");
+        let (entries, omitted) = parse_name_status(raw, false).expect("parse name-status");
+        assert!(!omitted);
         assert_eq!(entries.len(), 5);
         assert_eq!(entries[0].status, ReviewFileStatus::Renamed);
         assert_eq!(entries[0].path, "new.txt");
@@ -1366,7 +1435,8 @@ mod tests {
         numstat.extend_from_slice(b"0\t0\t\0src.txt\0copy.txt\0");
         numstat.extend_from_slice(b"3\t2\tplain.txt\0");
         numstat.extend_from_slice(b"-\t-\tbin.dat\0");
-        let stats = parse_numstat(&numstat).expect("parse numstat");
+        let (stats, omitted) = parse_numstat(&numstat, false).expect("parse numstat");
+        assert!(!omitted);
         assert_eq!(stats["new.txt"].additions, 1);
         assert_eq!(stats["new.txt"].deletions, 0);
         assert!(!stats["new.txt"].binary);

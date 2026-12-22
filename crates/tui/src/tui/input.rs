@@ -282,6 +282,17 @@ impl AppState {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
+        self.status_typed = false;
+        if self.status_folder.is_some() {
+            let closing = self.status_location().is_some()
+                && key.modifiers.is_empty()
+                && key.code == KeyCode::Esc;
+            self.status_folder = None;
+            if closing {
+                self.suppress_repeat = true;
+                return Vec::new();
+            }
+        }
         let forget = key.modifiers == KeyModifiers::CONTROL
             && matches!(key.code, KeyCode::Char('d' | 'D'))
             && self.file_menu.directory
@@ -947,6 +958,9 @@ impl AppState {
     }
 
     fn note_direct_edit(&mut self, kind: KeyEventKind) {
+        self.status_typed = kind == KeyEventKind::Press
+            && self.composer.chars().len() == 7
+            && self.composer.text().eq_ignore_ascii_case("/status");
         self.record_context_edit(kind == KeyEventKind::Press);
         self.composer.copy_intent = if kind == KeyEventKind::Press {
             super::clipboard::Intent::current(self)

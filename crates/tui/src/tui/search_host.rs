@@ -202,6 +202,9 @@ impl Host {
         {
             return false;
         }
+        if target.directory {
+            return self.directory_owner();
+        }
         let Some(row) = self.prompt_owner(target.session) else {
             return false;
         };
@@ -212,6 +215,149 @@ impl Host {
                 .repository
                 .get_session_agent(target.session)
                 .is_ok_and(|agent| agent == self.active_agent)
+    }
+
+    fn directory_owner(&self) -> bool {
+        let session = self.session_id;
+        let Some(row) = self.prompt_owner(session) else {
+            return false;
+        };
+        self.state.tab_idle()
+            && self.active_job.is_none()
+            && self.state.workspace_root == self.runtime.workspace_root
+            && self.state.active_agent == self.active_agent
+            && self.runner.mode() == self.state.mode
+            && row.mode == self.state.mode
+            && row.model_id == self.state.model_id
+            && self.runner.config().model.id == self.state.displayed_model()
+            && self
+                .state
+                .tabs
+                .find(session)
+                .is_some_and(|tab| tab.owns(&row))
+            && self
+                .runtime
+                .repository
+                .get_session_agent(session)
+                .is_ok_and(|agent| agent == self.active_agent)
+            && self
+                .runtime
+                .repository
+                .unarchived_session_owners(&[session], false)
+                .is_ok_and(|rows| rows == [(session, row.workspace_path, row.created_at)])
+    }
+
+    fn directory_policy(&self) -> impl FnOnce() -> bool + Send + 'static {
+        let paths = self.runtime.loaded.paths.clone();
+        let rules = self.runtime.loaded.config.permission_rules().to_vec();
+        move || {
+            opencode_integrations::config::load_config(&paths)
+                .is_ok_and(|config| config.permission_rules() == rules)
+        }
+    }
+
+    async fn status_caption(&self) -> Option<String> {
+        let access = Access::new(&self.runner)?;
+        let listing = self.directory_listing("", &access)?;
+        let relative = listing.relative.clone();
+        let policy = self.directory_policy();
+        if !self
+            .checked_metadata(move |scope| {
+                policy() && super::directory::visible_folder(scope, &relative)
+            })
+            .await
+            || !self.still_here(&listing)
+        {
+            return None;
+        }
+        let protected = reference_protection(&self.runtime, &self.secret_store).ok()?;
+        listing.caption(&access, &protected)
+    }
+
+    /// A command from the palette, a queued draft, or an internal status
+    /// refresh does not opt into a working directory lookup.
+    pub(super) async fn status_from_key(&mut self) {
+        self.show_status();
+        if self.directory_owner() {
+            let caption = self.status_caption().await;
+            if self.directory_owner() {
+                self.state.show_status_folder(self.session_id, caption);
+            }
+        }
+    }
+
+    pub(super) fn suspend_directory_view(&mut self) {
+        self.state.file_menu.location = None;
+        if self.state.file_menu.directory
+            && matches!(self.state.file_menu.status, Status::Searching)
+        {
+            // A late result must not republish the path while blurred.
+            self.file_index.cancel();
+        }
+    }
+
+    /// A focus transition can coincide with a directory change in
+    /// another terminal. Never attach the old choices to a new location.
+    pub(super) async fn resume_directory_view(&mut self) {
+        if !self.state.file_menu.directory {
+            return;
+        }
+        if matches!(self.state.file_menu.status, Status::Searching)
+            && self.file_index.active.is_none()
+        {
+            self.state.file_menu.status = Status::Idle;
+            self.sync_file_search();
+            return;
+        }
+        if !matches!(self.state.file_menu.status, Status::Ready | Status::Partial) {
+            return;
+        }
+        let Some(target) = self
+            .state
+            .file_target()
+            .filter(|target| self.file_owner(target) && self.current_listing())
+        else {
+            return self.clear_file_results(Status::Unavailable);
+        };
+        let Some(label) = self
+            .status_caption()
+            .await
+            .filter(|_| self.file_owner(&target) && self.current_listing())
+        else {
+            return self.clear_file_results(Status::Unavailable);
+        };
+        self.state.file_menu.location = Some((target, zeroize::Zeroizing::new(label)));
+    }
+
+    async fn fresh_choice(&self, index: usize, label: &str) -> bool {
+        let Some((from, to)) = self.chosen_destination(index, label) else {
+            return false;
+        };
+        let (from, to) = (from.to_owned(), to.to_owned());
+        let policy = self.directory_policy();
+        if !self
+            .checked_metadata(move |scope| {
+                policy()
+                    && super::directory::visible_folder(scope, &from)
+                    && super::directory::visible_folder(scope, &to)
+            })
+            .await
+        {
+            return false;
+        }
+        let Some(access) = Access::new(&self.runner) else {
+            return false;
+        };
+        let Ok(protected) = reference_protection(&self.runtime, &self.secret_store) else {
+            return false;
+        };
+        self.file_index
+            .directories
+            .listing
+            .as_ref()
+            .is_some_and(|listing| {
+                listing.caption(&access, &protected).is_some() && self.still_here(listing)
+            })
     }
 
     fn clear_file_results(&mut self, status: Status) {
@@ -311,6 +457,7 @@ impl Host {
         let query = target.query.clone();
         let folder = target.folder.clone();
         let listing = self.file_index.directories.listing.clone();
+        let policy = listing.as_ref().map(|_| self.directory_policy());
         let task = tokio::spawn(async move {
             tokio::time::sleep(DEBOUNCE).await;
             if worker.cancelled() {
@@ -319,17 +466,21 @@ impl Host {
             let scoped = worker.clone();
             let result = tokio::task::spawn_blocking(move || {
                 if let Some(listing) = listing {
-                    listing.search(&scoped)
+                    if !policy?() || !super::directory::visible_folder(&scoped, &listing.relative) {
+                        return None;
+                    }
+                    Some(listing.search(&scoped))
                 } else if query.is_empty() {
                     let mut files = initial_files(&scoped);
                     files.truncate(MAX_COMPLETION_ITEMS);
-                    (files, false)
+                    Some((files, false))
                 } else {
-                    search_files(&scoped, &query, folder.as_deref(), &seeds)
+                    Some(search_files(&scoped, &query, folder.as_deref(), &seeds))
                 }
             })
             .await
-            .ok();
+            .ok()
+            .flatten();
             if !worker.cancelled() {
                 let _ = sender.send(Background::Files { id, result });
             }
@@ -390,6 +541,12 @@ impl Host {
                 self.clear_file_results(Status::Unavailable);
                 return;
             };
+            let Some(label) = listing.caption(&active.access, &values) else {
+                self.clear_file_results(Status::Unavailable);
+                return;
+            };
+            self.state.file_menu.location =
+                Some((active.target.clone(), zeroize::Zeroizing::new(label)));
             *matches = paths
                 .iter()
                 .take(crate::tui::completions::MAX_COMPLETION_ITEMS)
@@ -493,17 +650,18 @@ impl Host {
             .review_editor_lines(self.session_id, &ctx.path, ctx.lines());
     }
 
-    async fn current_file_candidate(
-        &self,
-        path: &str,
-        guard: impl FnOnce() -> bool + Send + 'static,
-    ) -> bool {
+    async fn current_file_candidate(&self, path: &str) -> bool {
+        let path = path.to_owned();
+        self.checked_metadata(move |scope| included_now(scope, &path))
+            .await
+    }
+
+    async fn checked_metadata(&self, guard: impl FnOnce(&Access) -> bool + Send + 'static) -> bool {
         let Some(access) = Access::new(&self.runner) else {
             return false;
         };
         let scope = access.clone();
-        let path = path.to_owned();
-        let worker = tokio::task::spawn_blocking(move || guard() && included_now(&scope, &path));
+        let worker = tokio::task::spawn_blocking(move || guard(&scope));
         let accepted = matches!(
             tokio::time::timeout(Duration::from_millis(300), worker).await,
             Ok(Ok(true))
@@ -529,18 +687,7 @@ impl Host {
             self.clear_file_results(Status::Unavailable);
             return;
         }
-        let Some(relative) = self.recent_destination(index, label) else {
-            return;
-        };
-        let paths = self.runtime.loaded.paths.clone();
-        let policy = self.runtime.loaded.config.permission_rules().to_vec();
-        let current = self
-            .current_file_candidate(relative, move || {
-                opencode_integrations::config::load_config(&paths)
-                    .is_ok_and(|config| config.permission_rules() == policy)
-            })
-            .await;
-        if !current
+        if !self.fresh_choice(index, label).await
             || !self.file_owner(target)
             || std::time::Instant::now() >= deadline
             || self.forget_directory(index, label).is_none()
@@ -579,7 +726,11 @@ impl Host {
             }
         };
         if target.directory {
-            if !self.file_owner(&target) || self.fill_directory(&target, &path, expand).is_none() {
+            if !self.file_owner(&target)
+                || !self.fresh_choice(index, &path).await
+                || !self.file_owner(&target)
+                || self.fill_directory(&target, &path, expand).is_none()
+            {
                 self.clear_file_results(Status::Unavailable);
                 self.state.push_notice(
                     NoticeKind::Warning,
@@ -605,7 +756,7 @@ impl Host {
         self.file_index.cancel();
         if !self.file_owner(&target)
             || self.check_excerpt_text(&[&path]).is_err()
-            || !self.current_file_candidate(&path, || true).await
+            || !self.current_file_candidate(&path).await
             || !self.file_owner(&target)
             || self.check_excerpt_text(&[&path]).is_err()
         {

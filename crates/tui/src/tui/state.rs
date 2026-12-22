@@ -1540,6 +1540,8 @@ pub struct AppState {
     pub workspace_files: Vec<String>,
     pub(super) editor_context: Option<super::editor_context::Context>,
     pub(super) file_menu: super::file_search::Menu,
+    pub(super) status_typed: bool,
+    pub(super) status_folder: Option<Box<super::file_search::Position>>,
     /// Summed token usage and cost for the active session.
     pub tokens: TokenTotals,
     pub(super) usage: super::usage::Usage,
@@ -1736,6 +1738,8 @@ impl AppState {
             workspace_files: Vec::new(),
             editor_context: None,
             file_menu: Default::default(),
+            status_typed: false,
+            status_folder: None,
             tokens: TokenTotals::default(),
             usage: Default::default(),
             busy: false,
@@ -1987,6 +1991,8 @@ impl AppState {
         // the persisted `session_agents` sidecar after loading (or when a new
         // session explicitly selects one).
         self.active_agent = None;
+        self.status_typed = false;
+        self.status_folder = None;
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         self.scrollbar_input = None;
         self.tab_pointer.clear();
@@ -3742,6 +3748,8 @@ impl AppState {
     }
 
     fn interrupt_review(&mut self) {
+        self.status_typed = false;
+        self.status_folder = None;
         self.interrupt_leader();
         if self.file_menu.directory {
             self.file_menu.invalidate_view();

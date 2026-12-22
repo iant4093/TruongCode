@@ -1,3 +1,5 @@
+mod roundtrip;
+
 use super::*;
 use crate::openai_compat::OpenAiCompatConfig;
 use opencode_core::{

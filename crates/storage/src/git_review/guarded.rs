@@ -347,8 +347,9 @@ pub(super) fn stats(
         if !out.success && !out.truncated {
             return Err(unavailable());
         }
-        *truncated |= out.truncated;
-        stats.extend(parse_numstat(&out.stdout)?);
+        let (parsed, omitted) = parse_numstat(&out.stdout, out.truncated)?;
+        *truncated |= omitted;
+        stats.extend(parsed);
     }
     Ok(stats)
 }

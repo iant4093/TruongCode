@@ -933,11 +933,11 @@ impl Host {
             if self.quitting {
                 break;
             }
-            // A single deadline retires a shortcut hint or the temporary
-            // /cd confirmation even while the terminal is idle.
+            // Retire hints and private location details even while idle.
             let leader = self.state.leader_deadline();
             let forget = self.state.file_menu.forget_deadline();
-            let wake = leader.into_iter().chain(forget).min();
+            let folder = self.state.status_deadline();
+            let wake = leader.into_iter().chain(forget).chain(folder).min();
             tokio::select! {
                 biased;
                 _ = async {
@@ -947,6 +947,7 @@ impl Host {
                 }, if wake.is_some() => {
                     if wake == leader {self.state.leader_at = None;}
                     if wake == forget {self.state.file_menu.cancel_forget();}
+                    if wake == folder {self.state.status_folder = None;}
                     dirty = true;
                 }
                 maybe_input = input.next() => {
@@ -1092,6 +1093,18 @@ impl Host {
             self.state.tab_pointer.clear();
             self.state.scrollbar_input = None;
         }
+        if matches!(event, Event::FocusLost) {
+            self.suspend_directory_view();
+        } else if matches!(event, Event::FocusGained) {
+            Box::pin(self.resume_directory_view()).await;
+        }
+        if matches!(
+            event,
+            Event::Resize(_, _) | Event::FocusLost | Event::Paste(_)
+        ) {
+            self.state.status_typed = false;
+            self.state.status_folder = None;
+        }
         if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
             if matches!(self.state.overlay, Overlay::Files { .. }) {
                 self.state.file_menu.invalidate_view();
@@ -1151,6 +1164,7 @@ impl Host {
                     self.state.close_overlay();
                     return true;
                 }
+                let show_folder = local && !clipboard && self.state.wants_status_folder(key);
                 let effects = self.state.handle_key_with_recall(key, Instant::now(), || {
                     if !local {
                         return Err("This chat is no longer active. Your draft was kept.");
@@ -1172,6 +1186,7 @@ impl Host {
                 self.persist_view(prior_view, reset);
                 for effect in effects {
                     match effect {
+                        Effect::ShowStatus if show_folder => Box::pin(self.status_from_key()).await,
                         Effect::Copy(target) if !clipboard => {
                             self.copy_from_key(key, target, super::clipboard::send_reviewed)
                                 .await

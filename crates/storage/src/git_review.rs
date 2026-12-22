@@ -60,8 +60,8 @@ use uuid::Uuid;
 use opencode_core::snapshot::SnapshotError;
 
 use crate::review::{
-    clamp_diff_lines, parse_name_status, parse_numstat, review_totals, NumstatEntry, ReviewFile,
-    ReviewFileStatus, ReviewSource, SessionReview, StatusEntry, MAX_REVIEW_FILES,
+    clamp_diff_lines, parse_name_status, parse_numstat, review_totals, GitRecords, NumstatEntry,
+    ReviewFile, ReviewFileStatus, ReviewSource, SessionReview, StatusEntry, MAX_REVIEW_FILES,
     MAX_REVIEW_FILE_DIFF_BYTES, MAX_REVIEW_LINE_CHARS, MAX_REVIEW_TOTAL_DIFF_BYTES,
 };
 use crate::snapshots::{git_process, validate_relative_path, GitWorktreePath};
@@ -1073,8 +1073,8 @@ fn collect_tracked(
     if !name_output.success && !name_output.truncated {
         return Err(runner.failure(&name_args, &name_output));
     }
-    let mut truncated = name_output.truncated;
-    let mut entries = parse_name_status_lenient(&name_output.stdout, name_output.truncated)?;
+    let (mut entries, mut truncated) =
+        parse_name_status(&name_output.stdout, name_output.truncated)?;
     // Defense in depth: only workspace-relative paths that pass the shared
     // path validator are ever joined to the workspace or passed to Git.
     let mut visible = 0;
@@ -1133,8 +1133,8 @@ fn collect_tracked(
     if !numstat_output.success && !numstat_output.truncated {
         return Err(runner.failure(&numstat_args, &numstat_output));
     }
-    truncated |= numstat_output.truncated;
-    let stats = parse_numstat(&numstat_output.stdout)?;
+    let (stats, omitted) = parse_numstat(&numstat_output.stdout, numstat_output.truncated)?;
+    truncated |= omitted;
 
     Ok(TrackedChanges {
         entries,
@@ -1143,36 +1143,32 @@ fn collect_tracked(
     })
 }
 
-/// Parse `--name-status -z` output, tolerating a list cut at the output cap by
-/// dropping trailing tokens until the remaining records are complete.
-fn parse_name_status_lenient(
-    raw: &[u8],
-    truncated: bool,
-) -> Result<Vec<StatusEntry>, SnapshotError> {
-    match parse_name_status(raw) {
-        Ok(entries) => Ok(entries),
-        Err(_) if truncated => {
-            let mut tokens: Vec<&[u8]> = raw
-                .split(|byte| *byte == 0)
-                .filter(|token| !token.is_empty())
-                .collect();
-            while !tokens.is_empty() {
-                tokens.pop();
-                let mut candidate = Vec::new();
-                for (index, token) in tokens.iter().enumerate() {
-                    if index > 0 {
-                        candidate.push(0);
-                    }
-                    candidate.extend_from_slice(token);
-                }
-                if let Ok(entries) = parse_name_status(&candidate) {
-                    return Ok(entries);
-                }
-            }
-            Ok(Vec::new())
-        }
-        Err(error) => Err(error),
+/// One porcelain v1 record from status --no-renames. Never skip empty
+/// fields or reinterpret a second path as a separate status.
+fn worktree_status(chunk: &[u8]) -> Result<(&[u8], &[u8]), SnapshotError> {
+    if chunk.len() < 4
+        || chunk[2] != b' '
+        || !matches!(
+            &chunk[..2],
+            b"??"
+                | b"!!"
+                | b"DD"
+                | b"AU"
+                | b"UD"
+                | b"UA"
+                | b"DU"
+                | b"AA"
+                | b"UU"
+                | b"D "
+                | [b' ', b'M' | b'T' | b'D' | b'A']
+                | [b'M' | b'A' | b'T', b' ' | b'M' | b'T' | b'D']
+        )
+    {
+        return Err(SnapshotError::Git(
+            "Git returned an invalid worktree status.".to_owned(),
+        ));
     }
+    Ok((&chunk[..2], &chunk[3..]))
 }
 
 /// Workspace-relative paths from `git status --porcelain=v1 -z`.
@@ -1204,32 +1200,26 @@ fn collect_worktree_paths(
     if !output.success && !output.truncated {
         return Err(runner.failure(&args, &output));
     }
-    let mut truncated = output.truncated;
+    let mut records = GitRecords::new(&output.stdout, output.truncated);
     let mut paths: Vec<String> = Vec::new();
-    for chunk in output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|chunk| !chunk.is_empty())
-    {
+    while let Some(chunk) = records.next_token()? {
         if policy.is_some() && (paths.len() > MAX_REVIEW_FILES || Instant::now() >= runner.deadline)
         {
-            truncated = true;
+            records.omitted = true;
             break;
         }
-        if chunk.len() < 4 {
-            truncated = true;
+        let (code, path) = worktree_status(chunk)?;
+        if code == b"!!" || (untracked_only && code != b"??") {
             continue;
         }
-        let code = &chunk[..2];
-        if untracked_only && code != b"??" {
+        let Some(raw) = records.path(path) else {
             continue;
-        }
-        let raw = String::from_utf8_lossy(&chunk[3..]).into_owned();
+        };
         if raw.contains('\u{FFFD}') {
-            truncated = true;
+            records.omitted = true;
             continue;
         }
-        let Some(relative) = strip_workspace_prefix(repo, &raw) else {
+        let Some(relative) = strip_workspace_prefix(repo, raw) else {
             continue;
         };
         match validate_relative_path(&relative) {
@@ -1242,17 +1232,17 @@ fn collect_worktree_paths(
                 let is_dir = std::fs::symlink_metadata(repo.workspace.join(&relative))
                     .is_ok_and(|metadata| metadata.is_dir());
                 if is_dir {
-                    truncated = true;
+                    records.omitted = true;
                 } else {
                     paths.push(relative);
                 }
             }
-            Err(_) => truncated = true,
+            Err(_) => records.omitted = true,
         }
     }
     paths.sort();
     paths.dedup();
-    Ok((paths, truncated))
+    Ok((paths, records.omitted))
 }
 
 /// Convert a repository-root-relative status path into a workspace-relative
@@ -1497,6 +1487,9 @@ fn upstream_branch(runner: &GitRunner) -> Option<String> {
 // repo under a `TempDir`, configures a local identity under an isolated global
 // config for setup commands and never touches $HOME or the network.
 // ===========================================================================
+#[cfg(test)]
+mod records_tests;
+
 #[cfg(test)]
 mod tests {
     mod base_tests;

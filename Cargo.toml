@@ -18,6 +18,9 @@ license = "MIT"
 authors = ["opencode-rs contributors"]
 
 [workspace.dependencies]
+# Internal test bridge for exercising a provider across a real SQLite restart.
+opencode-storage = { path = "crates/storage", version = "=0.1.0" }
+
 # Async runtime & cancellation
 tokio = { version = "=1.54.2", features = [
     "rt-multi-thread",

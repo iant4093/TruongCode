@@ -7,16 +7,19 @@ export default defineConfig({
   plugins: [react(), {
     name: 'packaged-panel-url',
     apply: 'build',
-    // Reuse each deferred component's hashed chunk on retry. Rolldown
-    // substitutes final hashes in these preliminary file names after render.
+    // Retry only existing, statically imported assets. Rolldown substitutes
+    // final hashes in these preliminary file names after render.
     renderChunk(code, chunk, _options, { chunks }) {
-      if (!code.includes('__packaged_panel__/')) return;
-      return code.replace(/__packaged_panel__\/(\w+)/g, (_, name: string) => {
-        const panel = Object.values(chunks).find((item) =>
-          item.facadeModuleId?.replaceAll('\\', '/').endsWith('/src/components/' + name + '.tsx') &&
+      if (!code.includes('__packaged_')) return;
+      return code.replace(/__packaged_(panel|theme)__\/([\w-]+)/g, (_, kind: string, name: string) => {
+        const suffix = kind === 'theme'
+          ? '/node_modules/@shikijs/themes/dist/' + name + '.mjs'
+          : '/src/components/' + name + '.tsx';
+        const asset = Object.values(chunks).find((item) =>
+          item.facadeModuleId?.replaceAll('\\', '/').endsWith(suffix) &&
           chunk.dynamicImports.includes(item.fileName));
-        if (!panel) return this.error('Missing local panel chunk for ' + name);
-        return '/' + panel.fileName;
+        if (!asset) return this.error('Missing local ' + kind + ' chunk for ' + name);
+        return '/' + asset.fileName;
       });
     },
   }],

@@ -159,6 +159,7 @@ impl Surface {
             return false;
         }
         self.editing = false;
+        state.status_folder = None;
         let closing_shell = std::mem::take(&mut state.mini_shell_review);
         if closing_shell {
             state.suppress_repeat = true;
@@ -186,6 +187,7 @@ impl Surface {
             && !self.review
             && !state.mini_inspect
             && !state.mini_shell_review
+            && state.status_location().is_none()
             && !self.editing
             && !self.history.full()
             && Self::fits(size)

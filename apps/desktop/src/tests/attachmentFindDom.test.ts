@@ -48,7 +48,12 @@ function key(key: string, opts: KeyboardEventInit = {}) {
   return event.defaultPrevented;
 }
 
-it('keeps original text at UTF-16 boundaries and steps from manual pages without a mark per match', () => {
+it.each([0, 8])('keeps original text at UTF-16 boundaries and steps from manual pages without a mark per match (%i ms per slice)', (step) => {
+  // This search spans four chunks. Test immediate and cooperative indexing
+  // independently of how much CPU the current worker receives.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  let now = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => now += step);
   const first = 'x'.repeat(16_383) + '😀';
   const middle = 'y'.repeat(16_383) + '\r\n';
   const last = 'X😀<img src="bad">';
@@ -57,6 +62,11 @@ it('keeps original text at UTF-16 boundaries and steps from manual pages without
   expect(key('f', { ctrlKey: true })).toBe(true);
   expect(document.activeElement).toBe(input());
   type('x😀y');
+  if (step) {
+    expect(status()).toBe('Searching…');
+    expect(hit()).toBeUndefined();
+    act(() => vi.runAllTimers());
+  }
   expect(hit()).toBe('x😀y');
   expect(pre().textContent).toBe(first + 'y');
   expect(pre().childElementCount).toBe(1);

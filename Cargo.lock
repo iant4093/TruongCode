@@ -3947,6 +3947,7 @@ dependencies = [
  "eventsource-stream",
  "futures",
  "opencode-core",
+ "opencode-storage",
  "reqwest",
  "ring",
  "serde",

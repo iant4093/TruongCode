@@ -21,7 +21,10 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'rea
 import type { FC, MouseEvent } from 'react';
 import { observeCodeBlocks } from '../lib/codeBlocks';
 import { copyToClipboard } from '../lib/clipboard';
-import { bundledLanguage, ensureHighlighter, highlightCode, isHighlighterReady } from '../lib/highlight';
+import {
+  bundledLanguage, ensureHighlighter, highlightCode, isHighlighterReady, onThemeRecovery,
+} from '../lib/highlight';
+import { currentShikiTheme } from '../lib/themes';
 import { renderMarkdown, type MarkdownOptions } from '../lib/markdown';
 import { replyTarget, type FileNavigation } from '../lib/fileNavigation';
 import { splitMermaidFences } from '../lib/mermaidFences';
@@ -114,16 +117,24 @@ const MarkdownViewImpl: FC<{
     return { rendered, hasSyntax, pending: [...missing].sort().join(' ') };
   }, [text, renderOptions, mermaid, appearanceTick]);
 
-  // Only committed renders can request code. Keep the same subscription
-  // during streaming while the set of missing languages is unchanged.
+  // Keep the same subscription during streaming unless the missing
+  // languages or active palette change. Never retry on each text delta.
+  const pendingTheme = pending ? currentShikiTheme() : null;
   useEffect(() => {
-    if (!pending) return;
+    if (!pendingTheme) return;
     let cancelled = false;
-    void Promise.all(pending.split(' ').map(ensureHighlighter)).then((loaded) => {
-      if (!cancelled && loaded.some(Boolean)) setAppearanceTick((tick) => tick + 1);
+    let unsubscribe: (() => void) | undefined;
+    const refresh = () => {
+      if (!cancelled && currentShikiTheme() === pendingTheme) setAppearanceTick((tick) => tick + 1);
+    };
+    const languages = pending.split(' ');
+    void Promise.all(languages.map(ensureHighlighter)).then((loaded) => {
+      if (cancelled || currentShikiTheme() !== pendingTheme) return;
+      if (loaded.some(Boolean) || languages.some((lang) => isHighlighterReady(lang, pendingTheme))) refresh();
+      else unsubscribe = onThemeRecovery(pendingTheme, refresh);
     });
-    return () => { cancelled = true; };
-  }, [pending]);
+    return () => { cancelled = true; unsubscribe?.(); };
+  }, [pending, pendingTheme]);
 
   useEffect(() => {
     if (!hasSyntax) return;

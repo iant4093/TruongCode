@@ -370,7 +370,7 @@ impl ReferenceRequest {
 
 // Finder and Explorer can hide otherwise ordinary, non-dot names.
 #[cfg(windows)]
-fn visible(path: &Path) -> bool {
+pub(crate) fn visible(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
     path.symlink_metadata().is_ok_and(|meta| {
@@ -379,14 +379,14 @@ fn visible(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn visible(path: &Path) -> bool {
+pub(crate) fn visible(path: &Path) -> bool {
     use std::os::macos::fs::MetadataExt;
     path.symlink_metadata()
         .is_ok_and(|meta| meta.st_flags() & libc::UF_HIDDEN == 0)
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn visible(_: &Path) -> bool {
+pub(crate) fn visible(_: &Path) -> bool {
     true
 }
 

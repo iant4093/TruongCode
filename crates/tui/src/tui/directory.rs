@@ -6,7 +6,7 @@ use super::{workspace_host::directory_id, Host, NoticeKind, Overlay, Uuid};
 use crate::{
     runtime::cd,
     tui::{
-        completions::{directory_candidates, FileMatch, MAX_COMPLETION_ITEMS},
+        completions::{directory_candidates, included_now, FileMatch, MAX_COMPLETION_ITEMS},
         file_search::{Access, Target, MAX_QUERY},
         state::UserShell,
         workspace::DirectoryId,
@@ -41,6 +41,7 @@ struct Choice {
 pub(super) struct Listing {
     cwd: PathBuf,
     cwd_identity: DirectoryId,
+    pub(super) relative: String,
     parent: PathBuf,
     prefix: String,
     needle: String,
@@ -90,7 +91,65 @@ fn relative_to(cwd: &Path, destination: &Path) -> Option<String> {
     None
 }
 
+/// A label is always workspace-relative, even when the typed /cd
+/// destination starts with ".." or an absolute path.
+fn relative_folder(access: &Access, cwd: &Path) -> Option<String> {
+    let root = &access.ctx.workspace_root;
+    if !access.directory(cwd) || !access.directory(root) {
+        return None;
+    }
+    let path = cwd.strip_prefix(root).ok()?;
+    if path.as_os_str().is_empty() {
+        return Some(".".into());
+    }
+    let mut relative = opencode_core::normalize_path(path);
+    relative.push('/');
+    access.entry(&relative).then_some(relative)
+}
+
+fn visible_components(root: &Path, path: &Path) -> bool {
+    path.starts_with(root)
+        && path
+            .ancestors()
+            .take_while(|part| *part != root)
+            .all(crate::reference::visible)
+}
+
+pub(super) fn visible_folder(access: &Access, relative: &str) -> bool {
+    let root = &access.ctx.workspace_root;
+    if relative == "." {
+        return access.directory(root);
+    }
+    if !included_now(access, relative) {
+        return false;
+    }
+    visible_components(root, &root.join(relative))
+}
+
 impl Listing {
+    pub(super) fn caption(
+        &self,
+        access: &Access,
+        protected: &crate::tui::editor::ProtectedValues,
+    ) -> Option<String> {
+        if relative_folder(access, &self.cwd).as_deref() != Some(&self.relative)
+            || directory_id(&self.cwd).ok()? != self.cwd_identity
+        {
+            return None;
+        }
+        if self.relative == "." {
+            return Some("workspace root".to_owned());
+        }
+        if !visible_components(&access.ctx.workspace_root, &self.cwd)
+            || protected.contains_diff_value(&self.relative)
+            || protected.contains_diff_value(&opencode_core::normalize_path(&self.cwd))
+            || crate::tui::editor::validate(&self.relative, protected).is_err()
+        {
+            return None;
+        }
+        Some(format!("./{}", self.relative))
+    }
+
     pub(super) fn search(&self, access: &Access) -> (Vec<String>, bool) {
         let (mut paths, partial) = directory_candidates(access, &self.parent, &self.recent);
         let root = &access.ctx.workspace_root;
@@ -141,6 +200,9 @@ impl Listing {
             return None;
         }
         let path = access.ctx.workspace_root.join(raw.strip_suffix('/')?);
+        if !visible_components(&access.ctx.workspace_root, &path) {
+            return None;
+        }
         let recent = self.recent.contains(&path);
         let mut label = if recent {
             relative_to(&self.cwd, &path)?
@@ -223,9 +285,7 @@ impl Host {
     pub(super) fn directory_listing(&self, query: &str, access: &Access) -> Option<Listing> {
         let cwd = self.current_cd()?;
         let root = &access.ctx.workspace_root;
-        if !access.directory(&cwd) {
-            return None;
-        }
+        let relative = relative_folder(access, &cwd)?;
         #[cfg(windows)]
         let query = query.replace('\\', "/");
         let quote = if query.starts_with(['\'', '"']) {
@@ -251,6 +311,7 @@ impl Host {
         Some(Listing {
             cwd_identity: directory_id(&cwd).ok()?,
             cwd,
+            relative,
             parent,
             prefix: prefix.to_owned(),
             needle: needle.to_lowercase(),
@@ -260,15 +321,17 @@ impl Host {
         })
     }
 
+    pub(super) fn still_here(&self, listing: &Listing) -> bool {
+        self.current_cd().as_ref() == Some(&listing.cwd)
+            && directory_id(&listing.cwd).ok() == Some(listing.cwd_identity)
+    }
+
     pub(super) fn current_listing(&self) -> bool {
         self.file_index
             .directories
             .listing
             .as_ref()
-            .is_some_and(|listing| {
-                self.current_cd().as_ref() == Some(&listing.cwd)
-                    && directory_id(&listing.cwd).ok() == Some(listing.cwd_identity)
-            })
+            .is_some_and(|listing| self.still_here(listing))
     }
 
     fn verified_destination(
@@ -297,10 +360,10 @@ impl Host {
         destination.to_str().map(str::to_owned)
     }
 
-    pub(super) fn recent_destination(&self, index: usize, label: &str) -> Option<&str> {
+    pub(super) fn chosen_destination(&self, index: usize, label: &str) -> Option<(&str, &str)> {
         let listing = self.file_index.directories.listing.as_ref()?;
         let item = listing.choices.get(index)?;
-        (item.recent && item.label == label).then_some(item.relative.as_str())
+        (item.label == label).then_some((&listing.relative, &item.relative))
     }
 
     pub(super) fn forget_directory(&mut self, index: usize, label: &str) -> Option<()> {

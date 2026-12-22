@@ -1,24 +1,34 @@
 import { useEffect, useState, type CSSProperties } from 'react';
-import { ensureHighlighter, isHighlighterReady } from '../lib/highlight';
+import { ensureHighlighter, isHighlighterReady, onThemeRecovery } from '../lib/highlight';
+import { currentShikiTheme, type CodeThemeId } from '../lib/themes';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
 import { mergeHighlightSegments, type ReviewHighlightSegment } from '../lib/reviewHighlight';
 
 /** Only download syntax grammars for a supported, bounded source or diff. */
 export function useCodeHighlight(language: string | null) {
-  const [failed, setFailed] = useState<string | null>(null);
+  const [failed, setFailed] = useState<{ language: string; theme: CodeThemeId } | null>(null);
   const [appearanceTick, setAppearanceTick] = useState(0);
-  const highlightReady = !!language && isHighlighterReady(language);
+  const theme = language ? currentShikiTheme() : null;
+  const highlightReady = !!language && !!theme && isHighlighterReady(language, theme);
 
   useEffect(() => {
-    if (!language || highlightReady) return;
+    if (!language || !theme || highlightReady) return;
     let cancelled = false;
+    let unsubscribe: (() => void) | undefined;
+    setFailed(null);
+    const refresh = () => {
+      if (!cancelled && currentShikiTheme() === theme) setAppearanceTick((tick) => tick + 1);
+    };
     void ensureHighlighter(language).then((ok) => {
-      if (cancelled) return;
-      if (ok) setAppearanceTick((tick) => tick + 1);
-      else setFailed(language);
+      if (cancelled || currentShikiTheme() !== theme) return;
+      if (ok || isHighlighterReady(language, theme)) refresh();
+      else {
+        setFailed({ language, theme });
+        unsubscribe = onThemeRecovery(theme, refresh);
+      }
     });
-    return () => { cancelled = true; };
-  }, [language, highlightReady]);
+    return () => { cancelled = true; unsubscribe?.(); };
+  }, [language, theme, highlightReady]);
 
   useEffect(() => {
     if (!language || typeof window === 'undefined') return;
@@ -27,7 +37,8 @@ export function useCodeHighlight(language: string | null) {
     return () => window.removeEventListener(APPEARANCE_CHANGE_EVENT, onAppearanceChange);
   }, [language]);
 
-  return { highlightReady, highlightFailed: !!language && failed === language, appearanceTick };
+  const highlightFailed = !highlightReady && failed?.language === language && failed.theme === theme;
+  return { highlightReady, highlightFailed, appearanceTick };
 }
 
 export function tokenStyle(segment: ReviewHighlightSegment): CSSProperties | undefined {

@@ -4,7 +4,7 @@ use super::{markdown, workspace_paths, FileMatch, Line, PathPage, Span, Style, W
 use std::borrow::Cow;
 
 /// Find the longest suffix that fits without slicing a combining sequence.
-fn tail(text: &str, width: usize) -> Cow<'_, str> {
+pub(super) fn tail(text: &str, width: usize) -> Cow<'_, str> {
     let line = Span::raw(text);
     let total = line.width();
     if total <= width {

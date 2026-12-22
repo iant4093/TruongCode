@@ -16,6 +16,8 @@ use super::{
     state::{AppState, Effect, Overlay},
 };
 
+mod location;
+pub(super) use location::Position;
 mod recent;
 pub(super) use recent::Pick;
 
@@ -207,6 +209,7 @@ pub(super) struct Menu {
     /// True only for built-in /cd arguments, never explicit @ mentions.
     pub(super) directory: bool,
     pub(super) forgot_recent: bool,
+    pub(super) location: Option<(Target, zeroize::Zeroizing<String>)>,
     pub(super) status: Status,
     pub(super) navigated: bool,
     pub(super) needs_frame: bool,
@@ -273,6 +276,7 @@ impl Menu {
         self.pick = None;
         self.folder = None;
         self.directory = false;
+        self.location = None;
         self.forgot_recent = false;
         self.status = Status::Idle;
         self.navigated = false;

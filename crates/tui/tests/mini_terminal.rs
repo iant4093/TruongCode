@@ -1338,6 +1338,66 @@ fn find_in_preview_never_sends_or_inserts_and_restores_the_page_in_both_layouts(
 }
 
 #[test]
+fn status_directory_is_private_in_both_layouts_and_cd_ignores_a_replaced_source() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        let source = paths.workspace_root.join("FOCUS_ACTIVE");
+        let child = source.join("PRIVATE_CHILD");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("hidden-body.txt"), "UNREAD_FILE").unwrap();
+        assert!(db
+            .set_manual_directory(row.id, &row.workspace_path, "FOCUS_ACTIVE")
+            .unwrap());
+        term.send(b"/status\r");
+        term.wait_for_draft_frame("FOCUS_ACTIVE/");
+        term.send(b"\x1b");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.send(b"/cd ");
+        term.wait("PRIVATE_CHILD/");
+        term.wait("\x1b[?25l");
+        term.resize(26, 101);
+        term.wait("from ./FOCUS_ACTIVE/");
+        term.wait("PRIVATE_CHILD/");
+        term.wait("\x1b[?25l");
+        fs::rename(&source, paths.workspace_root.join("moved")).unwrap();
+        fs::create_dir_all(&child).unwrap();
+        term.send(b"\t");
+        term.wait("unavailable");
+        term.wait("\x1b[?25l");
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        term.shutdown();
+        let output = String::from_utf8_lossy(&term.bytes);
+        assert!(!output.contains("UNREAD_FILE") && !output.contains("permission required"));
+        let public = Pty::primary(&term.bytes);
+        for marker in ["FOCUS_ACTIVE", "PRIVATE_CHILD", "Working directory", "/cd "] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

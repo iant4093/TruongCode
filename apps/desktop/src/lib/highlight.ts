@@ -5,7 +5,7 @@
 // `wasm-unsafe-eval`), so pure-JS tokenization keeps the strict CSP untouched
 // and avoids shipping a second wasm asset. Language and theme registrations are
 // dynamic imports. A supported code fence, source or diff requests just its
-// language and dependencies. Prose never initializes the tokenizer.
+// active palette, language and dependencies. Prose never initializes the tokenizer.
 //
 // Highlighting is always an enhancement: `highlightCode` returns `null` until
 // the highlighter is ready (or when a language is not in the bundled subset),
@@ -42,17 +42,34 @@ export interface HighlightToken {
   fontStyle?: number;
 }
 
-// Curated theme set: one per dark preset + a dedicated light syntax theme.
-// Loaded with the highlighter (tiny, code-split with the first code block).
-const THEME_LOADERS = {
-  houston: () => import('@shikijs/themes/houston'),
-  'tokyo-night': () => import('@shikijs/themes/tokyo-night'),
-  'github-dark': () => import('@shikijs/themes/github-dark'),
-  'gruvbox-dark-medium': () => import('@shikijs/themes/gruvbox-dark-medium'),
-  'github-light-high-contrast': () => import('@shikijs/themes/github-light-high-contrast'),
-} satisfies Record<CodeThemeId, () => Promise<unknown>>;
+// WebViews can retain failed module records. Only a later request for a
+// missing palette retries its own packaged asset, with a fresh module key.
+// URLs come from the build, never from a load error or a document.
+function themeSource<T>(load: () => Promise<T>, url: string) {
+  return (attempt: number): Promise<T> => attempt && import.meta.env.PROD
+    ? import(/* @vite-ignore */ url + '?retry=' + attempt)
+    : load();
+}
 
-/** Shiki theme ids loaded by `ensureHighlighter` (for tests/diagnostics). */
+const THEME_LOADERS = {
+  'houston': themeSource(
+    () => import('@shikijs/themes/houston'), '__packaged_theme__/houston',
+  ),
+  'tokyo-night': themeSource(
+    () => import('@shikijs/themes/tokyo-night'), '__packaged_theme__/tokyo-night',
+  ),
+  'github-dark': themeSource(
+    () => import('@shikijs/themes/github-dark'), '__packaged_theme__/github-dark',
+  ),
+  'gruvbox-dark-medium': themeSource(
+    () => import('@shikijs/themes/gruvbox-dark-medium'), '__packaged_theme__/gruvbox-dark-medium',
+  ),
+  'github-light-high-contrast': themeSource(
+    () => import('@shikijs/themes/github-light-high-contrast'), '__packaged_theme__/github-light-high-contrast',
+  ),
+} satisfies Record<CodeThemeId, (attempt: number) => Promise<unknown>>;
+
+/** All packaged themes, loaded together only by explicit full preparation. */
 export const SHIKI_THEMES: readonly CodeThemeId[] = Object.keys(THEME_LOADERS) as CodeThemeId[];
 
 // Explicit static import thunks keep Vite/Rollup code-splitting per language.
@@ -102,23 +119,57 @@ let highlighter: Highlighter | null = null;
 let engine: Promise<Highlighter> | null = null;
 const languages = new Map<Language, Promise<boolean>>();
 
-/** One regex engine. Keep all palettes available for synchronous appearance
- * changes while only registering grammars actually used in this window. */
+const themes = new Map<CodeThemeId, Promise<boolean>>();
+const failedThemes = new Map<CodeThemeId, { attempts: number; waiting: Set<() => void> }>();
+
+/** One engine with independent grammar and palette registration. */
 async function createEngine(): Promise<Highlighter> {
-  const [{ createHighlighterCore }, { createJavaScriptRegexEngine }, themes] = await Promise.all([
+  const [{ createHighlighterCore }, { createJavaScriptRegexEngine }] = await Promise.all([
     import('shiki/core'),
     import('shiki/engine/javascript'),
-    Promise.all(Object.values(THEME_LOADERS).map((load) => load())),
   ]);
-  return createHighlighterCore({
-    engine: createJavaScriptRegexEngine(), themes: themes.map((theme) => theme.default), langs: [],
-  });
+  return createHighlighterCore({ engine: createJavaScriptRegexEngine(), themes: [], langs: [] });
 }
 
-/** Readiness is language-specific after a partial load. */
-export function isHighlighterReady(raw?: string): boolean {
-  return highlighter !== null && (raw === undefined ||
-    highlighter.getLoadedLanguages().includes(normalizeLanguage(raw)));
+function loadTheme(id: CodeThemeId): Promise<boolean> {
+  const pending = themes.get(id);
+  if (pending) return pending;
+  const failed = failedThemes.get(id);
+  const request = Promise.all([engine ??= createEngine(), THEME_LOADERS[id](failed?.attempts ?? 0)])
+    .then(([instance, theme]) => {
+      instance.loadThemeSync(theme.default);
+      return instance.getLoadedThemes().includes(id);
+    })
+    .catch(() => false)
+    .then((ready) => {
+      if (!ready) {
+        themes.delete(id);
+        const retry = failed ?? { attempts: 0, waiting: new Set<() => void>() };
+        retry.attempts++;
+        failedThemes.set(id, retry);
+      } else if (failed) {
+        failedThemes.delete(id);
+        for (const notify of failed.waiting) notify();
+      }
+      return ready;
+    });
+  themes.set(id, request);
+  return request;
+}
+
+/** A later code block may recover a palette that an earlier one needed.
+ * Never retain code or start another load from an error callback. */
+export function onThemeRecovery(id: CodeThemeId, refresh: () => void) {
+  const failed = failedThemes.get(id);
+  if (!failed) return;
+  failed.waiting.add(refresh);
+  return () => { failed.waiting.delete(refresh); };
+}
+
+/** Never show a previous theme's colors while the active one is loading. */
+export function isHighlighterReady(raw?: string, theme = currentShikiTheme()): boolean {
+  return highlighter !== null && highlighter.getLoadedThemes().includes(theme) &&
+    (raw === undefined || highlighter.getLoadedLanguages().includes(normalizeLanguage(raw)));
 }
 
 function loadLanguage(lang: Language): Promise<boolean> {
@@ -142,10 +193,16 @@ function loadLanguage(lang: Language): Promise<boolean> {
 export async function ensureHighlighter(raw?: string): Promise<boolean> {
   if (raw === undefined) {
     const all = Object.keys(LANGUAGE_LOADERS) as Language[];
-    return (await Promise.all(all.map(loadLanguage))).every(Boolean);
+    return (await Promise.all([...SHIKI_THEMES.map(loadTheme), ...all.map(loadLanguage)])).every(Boolean);
   }
   const lang = bundledLanguage(raw);
-  return lang !== null && (isHighlighterReady(raw) || await loadLanguage(lang));
+  if (!lang) return false;
+  const theme = currentShikiTheme();
+  // Another language may already have registered this grammar as an
+  // embedded dependency, even when switching to a previously unused theme.
+  if (highlighter?.getLoadedLanguages().includes(normalizeLanguage(raw))) return loadTheme(theme);
+  const [grammar, palette] = await Promise.all([loadLanguage(lang), loadTheme(theme)]);
+  return grammar && palette;
 }
 
 /**
@@ -177,10 +234,9 @@ export function highlightCode(code: string, rawLang: string): string | null {
     return null;
   }
   try {
-    if (!highlighter.getLoadedLanguages().includes(lang)) {
-      return null;
-    }
-    return highlighter.codeToHtml(code, { lang, theme: currentShikiTheme() });
+    const theme = currentShikiTheme();
+    if (!isHighlighterReady(lang, theme)) return null;
+    return highlighter.codeToHtml(code, { lang, theme });
   } catch (error) {
     console.warn(`TruongCode: could not highlight \`${lang}\` code; using plain text.`, error);
     return null;
@@ -212,13 +268,9 @@ export function highlightTokens(
     return null;
   }
   try {
-    if (!highlighter.getLoadedLanguages().includes(lang)) {
-      return null;
-    }
-    const result = highlighter.codeToTokens(code, {
-      lang,
-      theme: themeOverride ?? currentShikiTheme(),
-    });
+    const theme = themeOverride ?? currentShikiTheme();
+    if (!isHighlighterReady(lang, theme)) return null;
+    const result = highlighter.codeToTokens(code, { lang, theme });
     return result.tokens.map((line) =>
       line.map((token) => ({
         content: token.content,

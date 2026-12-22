@@ -222,7 +222,7 @@ export interface BuildReviewHighlightOptions {
   parsed?: readonly DiffFile[];
   /** Override the Shiki theme (tests/diagnostics); defaults to the live theme. */
   theme?: CodeThemeId;
-  /** Readiness override for tests; defaults to `isHighlighterReady()`. */
+  /** Readiness override for tests; defaults to checking this grammar and theme. */
   ready?: boolean;
 }
 
@@ -246,7 +246,7 @@ export function buildReviewHighlight(
 ): ReviewHighlightMap | null {
   const language = reviewLanguageForPath(path);
   if (language === null) return null;
-  if ((options.ready ?? isHighlighterReady()) !== true) return null;
+  if ((options.ready ?? isHighlighterReady(language, options.theme)) !== true) return null;
   const files = options.parsed ?? parseUnifiedDiff(diff);
   if (reviewHighlightFallbackReason(diff, path, files) !== null) return null;
   const map = new Map<string, readonly ReviewHighlightSegment[]>();
