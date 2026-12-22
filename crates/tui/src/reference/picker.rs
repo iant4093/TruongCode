@@ -108,7 +108,14 @@ impl ReferenceRoot {
         }
         validate_user_path(chosen).map_err(|_| UNSUPPORTED)?;
         let path = physical_spelling(chosen);
-        let relative = path.strip_prefix(self.directory()).map_err(|_| DENIED)?;
+        // The picker may preserve the configured Windows profile spelling
+        // or return the expanded parent. Accept only the two pinned roots.
+        let configured = physical_spelling(self.request.entry.directory());
+        let relative = path
+            .strip_prefix(self.directory())
+            .or_else(|_| path.strip_prefix(&configured))
+            .map_err(|_| DENIED)?;
+        let expected = self.directory().join(relative);
         let mut spec = self.request.name().to_owned();
         for part in relative.components() {
             let Component::Normal(value) = part else {
@@ -140,7 +147,7 @@ impl ReferenceRoot {
             return Err(STALE);
         }
         let selected = request.inspect(&self.paths, &policy)?;
-        if selected.path != path || selected.root != self.selected.root {
+        if selected.path != expected || selected.root != self.selected.root {
             return Err(STALE);
         }
         request.read(&self.paths, &policy, &selected, MAX_CONTEXT_BYTES)

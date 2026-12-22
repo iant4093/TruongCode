@@ -554,3 +554,63 @@ fn native_hidden_attributes_block_listing_and_direct_requests() {
     assert_eq!(w.read("help").unwrap().text(), "pages/");
     assert!(w.read("help/unlisted.txt").is_err());
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_reference_ancestors_expand_without_retargeting_picks_or_bypassing_denials() {
+    use opencode_tui::reference::ReferenceRoot;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let w = World::new();
+    let parent = w.outside.join("Reference Books");
+    let root = parent.join("Guides");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("note.md"), "reviewed").unwrap();
+    fs::write(root.join("deny.md"), "private").unwrap();
+    let long = opencode_tui::runtime::canonicalize_workspace(&parent).unwrap();
+    let mut input: Vec<u16> = long.as_os_str().encode_wide().collect();
+    input.push(0);
+    let mut short = [0u16; 4096];
+    // SAFETY: input ends in NUL and capacity is in wide characters.
+    let n = unsafe { GetShortPathNameW(input.as_ptr(), short.as_mut_ptr(), short.len() as u32) }
+        as usize;
+    let mut parents = vec![long.with_file_name("reference books")];
+    if n > 0 && n < short.len() {
+        parents.push(PathBuf::from(std::ffi::OsString::from_wide(&short[..n])));
+    }
+    for spelling in parents {
+        let registered = spelling.join("Guides");
+        let config = format!("[references]\nbooks='{}'\n", registered.display());
+        fs::write(&w.paths.global_config, &config).unwrap();
+        fs::write(
+            &w.paths.project_config,
+            "[permissions]\nread={'**/Reference Books/Guides/deny.md'='deny'}",
+        )
+        .unwrap();
+        assert_eq!(w.read("books").unwrap().text(), "note.md");
+        assert!(w.read("books/deny.md").is_err());
+        for dir in [&registered, &long.join("Guides")] {
+            let picker = ReferenceRoot::prepare(
+                w.paths.clone(),
+                w.ctx().permission_requester,
+                "books",
+                Some(ConfigScope::Global),
+            )
+            .unwrap();
+            assert_eq!(
+                picker
+                    .read_chosen(&dir.join("note.md"), false)
+                    .unwrap()
+                    .text(),
+                "reviewed"
+            );
+        }
+        let rule = format!(
+            "[permissions]\nread={{'**/{}/Guides/note.md'='deny'}}",
+            spelling.file_name().unwrap().to_str().unwrap()
+        );
+        fs::write(&w.paths.project_config, rule).unwrap();
+        assert!(w.read("books/note.md").is_err());
+        assert_eq!(w.read("books").unwrap().text(), "deny.md");
+    }
+}

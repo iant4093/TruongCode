@@ -237,8 +237,21 @@ impl ReferenceRequest {
         validate_user_path(&logical).map_err(|_| UNSUPPORTED)?;
         // Reject links in the configured directory too, including ancestors.
         // OS aliases such as /var on macOS have a known physical spelling.
-        let root = physical_spelling(base);
-        let path = physical_spelling(&logical);
+        let configured = physical_spelling(base);
+        let requested = physical_spelling(&logical);
+        if !requested.starts_with(&configured) || policy.blocked(&logical, &requested) {
+            return Err(DENIED);
+        }
+        let root = registered_root(&configured)?;
+        let path = if requested == configured {
+            root.clone()
+        } else {
+            root.join(
+                requested
+                    .strip_prefix(&configured)
+                    .map_err(|_| UNSUPPORTED)?,
+            )
+        };
         if !path.starts_with(&root) || policy.blocked(&logical, &path) {
             return Err(DENIED);
         }
@@ -324,7 +337,7 @@ impl ReferenceRequest {
         let value = if self.directory {
             let listing = std::fs::read_dir(path).map_err(|_| UNSUPPORTED)?;
             confirm()?;
-            entries = policy.list(listing, path)?;
+            entries = policy.list(listing, path, &self.entry.directory().join(&self.relative))?;
             let names = entries
                 .iter()
                 .map(|item| (item.name.clone(), item.stamp.directory));
@@ -388,6 +401,21 @@ pub(crate) fn visible(path: &Path) -> bool {
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn visible(_: &Path) -> bool {
     true
+}
+
+// A Windows profile or TEMP path may contain 8.3 aliases such as
+// RUNNER~1. Expand only ancestors *above* the configured directory,
+// checking each one for reparse points before following it. The root
+// name and every selected component must still match canonical spelling.
+fn registered_root(configured: &Path) -> Result<PathBuf, &'static str> {
+    #[cfg(windows)]
+    {
+        let parent = configured.parent().ok_or(UNSUPPORTED)?;
+        let physical = crate::worktrees::checked_user_directory(parent).map_err(|_| UNSUPPORTED)?;
+        Ok(physical.join(configured.file_name().ok_or(UNSUPPORTED)?))
+    }
+    #[cfg(not(windows))]
+    Ok(configured.to_owned())
 }
 
 fn physical_spelling(input: &Path) -> PathBuf {
@@ -509,7 +537,12 @@ impl<'a> Policy<'a> {
             .any(|filter| filter.selection_blocked(logical, canonical))
     }
 
-    fn list(&self, entries: std::fs::ReadDir, path: &Path) -> Result<Vec<Child>, &'static str> {
+    fn list(
+        &self,
+        entries: std::fs::ReadDir,
+        path: &Path,
+        logical: &Path,
+    ) -> Result<Vec<Child>, &'static str> {
         let mut found = false;
         let mut names = Vec::new();
         for (index, item) in entries.enumerate() {
@@ -527,7 +560,7 @@ impl<'a> Policy<'a> {
             }
             let child = path.join(&name);
             if validate_user_path(&child).is_err()
-                || self.blocked(&child, &child)
+                || self.blocked(&logical.join(&name), &child)
                 || !visible(&child)
             {
                 continue;

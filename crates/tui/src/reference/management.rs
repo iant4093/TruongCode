@@ -169,6 +169,13 @@ impl ReferenceFolder {
             }
             stamp(parent, true).map_err(|_| UNSUPPORTED)?;
         }
+        #[cfg(windows)]
+        if registered_root(&path)?
+            .iter()
+            .any(|component| component.to_string_lossy().starts_with('.'))
+        {
+            return Err(UNSUPPORTED);
+        }
         if !visible(&path) {
             return Err(UNSUPPORTED);
         }
@@ -198,7 +205,7 @@ impl ReferenceFolder {
         let request = ReferenceRequest::from_catalog(catalog, name)?;
         let policy = Policy::new(paths, Some(live))?;
         let seen = request.inspect_target(paths, &policy)?;
-        if seen.path != self.path || seen.root != self.identity {
+        if seen.path != registered_root(&self.path)? || seen.root != self.identity {
             return Err(STALE);
         }
         let handle = open(&self.path, true).map_err(|_| STALE)?;
