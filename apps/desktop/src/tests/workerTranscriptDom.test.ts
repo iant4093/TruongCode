@@ -2559,6 +2559,77 @@ describe('Quick switcher and scoped actions', () => {
     Element.prototype.scrollIntoView = vi.fn();
   });
 
+  async function focusedPlan() {
+    await act(async () => { await import('../components/Inspector'); });
+    const section = container.querySelector<HTMLElement>('.inspector-plan');
+    expect(section).not.toBeNull();
+    expect(document.activeElement).toBe(section);
+    return section!;
+  }
+
+  it.each([false, true])('opens /todos without sending, steering or stopping the turn (busy %s)', async (busy) => {
+    await mount(busy, false, 'build');
+    const draft = await typeDraft('/todos');
+    draft.focus();
+    await enterDraft();
+    const plan = await focusedPlan();
+    expect(plan.textContent).toContain('No tasks to show for this chat.');
+    expect(draft.value).toBe('');
+    if (busy) {
+      await act(async () => bridge.agentEvent?.({ payload: {
+        type: 'todo_list_updated', session_id: owner.id,
+        todos: [{ id: 'task', content: 'Verify fixes', status: 'in_progress' }],
+      } }));
+      expect(plan.textContent).toContain('Verify fixes');
+      expect(document.activeElement).toBe(plan);
+    }
+    await act(async () => {
+      plan.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('.inspector-panel')?.hasAttribute('hidden')).toBe(true);
+    expect(allCalls('cancel_turn')).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it('keeps custom /todos templates and lets the palette show the plan without replacing a draft', async () => {
+    bridge.commands = [{ name: 'todos', template: 'Write my report', builtin: false, description: 'Mine', hint: null }];
+    await mount(false, false, 'build');
+    const draft = await typeDraft('/todos');
+    await enterDraft();
+    expect(draft.value).toBe('Write my report');
+    expect(container.querySelector('.inspector-plan')).toBeNull();
+    await key('k', true);
+    const action = row('Show working plan')!;
+    await act(async () => action.click());
+    expect(input()).toBeNull();
+    await focusedPlan();
+    expect(draft.value).toBe('Write my report');
+    expectNoSubmissions();
+  });
+
+  it('keeps malformed /todos drafts local, including the direct queue and steer paths', async () => {
+    await mount(true, false, 'build');
+    for (const text of ['/todos extra', '/todos\n/new', '/todos\u202ehidden', '/todos=one']) {
+      const field = await typeDraft(text);
+      await enterDraft();
+      await enterDraft(true);
+      expect(field.value).toBe(text);
+      expect(container.querySelector('.inspector-plan')).toBeNull();
+    }
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it('opens a direct plan on an empty thread without creating a session', async () => {
+    await mount(false, false, 'build', true);
+    const field = await typeDraft(' /TODOS ');
+    await enterDraft();
+    await focusedPlan();
+    expect(field.value).toBe('');
+    expect(allCalls('create_session')).toEqual([]);
+    expectNoSubmissions();
+  });
+
   it.each(['draft', 'worker'])('does not borrow artifact access from a %s', async (kind) => {
     if (kind === 'draft') await mount(false, false, 'build', true);
     else await mount(false);

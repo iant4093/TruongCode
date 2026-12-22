@@ -1051,6 +1051,24 @@ impl Host {
         Ok(self.state.last_exit_code)
     }
 
+    fn persist_view(&mut self, prior_view: super::display::TranscriptDisplay, reset: bool) {
+        if prior_view != self.state.view
+            && self
+                .state
+                .view
+                .save(
+                    &self.runtime.loaded.paths.data_dir,
+                    (!reset).then_some(prior_view),
+                )
+                .is_err()
+        {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Transcript changes are active for this run. Could not save display preferences.",
+            );
+        }
+    }
+
     // The event loop can skip transcript layout for hover, release and
     // repeated drag reports that leave the viewport unchanged.
     async fn handle_terminal_event(&mut self, event: Event) -> bool {
@@ -1110,21 +1128,7 @@ impl Host {
                         .flatten();
                     self.state.recheck_todos(guard.as_ref());
                 }
-                if prior_view != self.state.view
-                    && self
-                        .state
-                        .view
-                        .save(
-                            &self.runtime.loaded.paths.data_dir,
-                            (!reset).then_some(prior_view),
-                        )
-                        .is_err()
-                {
-                    self.state.push_notice(
-                        NoticeKind::Warning,
-                        "Transcript changes are active for this run. Could not save display preferences.",
-                    );
-                }
+                self.persist_view(prior_view, reset);
                 for effect in effects {
                     match effect {
                         Effect::Copy(target) if !clipboard => {
@@ -1166,6 +1170,7 @@ impl Host {
             }
             Event::Paste(text) => self.state.handle_paste(&zeroize::Zeroizing::new(text)),
             Event::Mouse(mouse) => {
+                let prior_view = self.state.view;
                 let wheel = matches!(
                     mouse.kind,
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -1184,6 +1189,7 @@ impl Host {
                     workspace_host::directory_id(&directory).ok()
                 }) {
                     self.state.scrollbar_input = None;
+                    self.persist_view(prior_view, false);
                     for effect in effects {
                         self.execute_effect(effect).await;
                     }

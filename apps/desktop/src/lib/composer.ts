@@ -30,12 +30,12 @@ export const MAX_COMPOSER_ITEMS = 10;
 
 /**
  * Maximum number of slash-command rows rendered in the composer popup. The
- * built-in desktop commands (ending with `/reload`, T69) plus custom
- * commands and a few connected MCP prompts (T57) fit without truncation; the popup
+ * built-in desktop commands, including both speed aliases, fit before
+ * truncation. Custom commands and MCP prompts remain searchable. The popup
  * itself is height-capped and scrolls when the composer sits low in a short
  * viewport (e.g. 940×640 empty state). Typing filters the full command list.
  */
-export const MAX_SLASH_ITEMS = 24;
+export const MAX_SLASH_ITEMS = 25;
 
 /**
  * Maximum number of skill rows offered in the `@` mention popup. Skills are
@@ -658,6 +658,13 @@ export function indexedDirectories(files: readonly string[]): string[] {
 
 /** Fallback definitions for commands the desktop executes directly. */
 const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
+  todos: {
+    name: 'todos',
+    description: 'Show the working plan and task progress for this chat',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
   goal: {
     name: 'goal',
     description: 'Manage a goal for this chat',
@@ -865,6 +872,7 @@ const DESKTOP_ORDER = [
   'cd',
   'terminal',
   'mcp',
+  'todos',
   'goal',
   'reload',
   'btw',

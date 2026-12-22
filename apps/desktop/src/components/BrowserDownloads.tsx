@@ -34,6 +34,7 @@ import {
   downloadActionReasons,
   downloadCopy,
   downloadCounts,
+  downloadsForTab,
   downloadSourceLabel,
   downloadStatusLabel,
   downloadSummaryLabel,
@@ -52,6 +53,11 @@ export interface BrowserDownloadActionBusy {
 export interface BrowserDownloadsProps {
   /** Newest-first entries from the host snapshot / live events. */
   entries: BrowserDownload[];
+  filter?: {
+    tabId: string | null;
+    thisTab: boolean;
+    select: (thisTab: boolean) => void;
+  };
   /** A list read (initial read or refresh) is in flight. */
   loading: boolean;
   /** Clear history is in flight. */
@@ -224,7 +230,8 @@ function DownloadRow({
 }
 
 export function BrowserDownloads({
-  entries,
+  entries: history,
+  filter,
   loading,
   clearing,
   error,
@@ -239,6 +246,8 @@ export function BrowserDownloads({
 }: BrowserDownloadsProps) {
   const windows = isWindowsPlatform();
   const copy = downloadCopy(windows, isMacPlatform());
+  const tabEntries = downloadsForTab(history, filter?.tabId ?? null);
+  const entries = filter?.thisTab ? tabEntries : history;
   const counts = downloadCounts(entries);
   const finishedCount = entries.filter(isFinishedDownload).length;
   const now = Date.now();
@@ -249,7 +258,9 @@ export function BrowserDownloads({
       ? counts.downloading > 0
         ? 'Only in-flight downloads are listed — history clears once they finish.'
         : 'Nothing to clear yet.'
-      : `Clear finished downloads from this list. ${copy.stays}`;
+      : `Clear finished downloads from all tabs. ${copy.stays}`;
+  const clearLabel = filter ? 'Clear all history' : BROWSER_DOWNLOADS_CLEAR_LABEL;
+  const filterBusy = clearing || actionBusy !== null;
 
   return (
     <section
@@ -272,6 +283,32 @@ export function BrowserDownloads({
             {entries.length}
           </span>
         </div>
+        {filter && (
+          <div className="segmented-control browser-dl-filter" role="group" aria-label="Download scope">
+            <button
+              type="button"
+              className="button"
+              aria-pressed={!filter.thisTab}
+              title="Show downloads from all tabs, including closed tabs"
+              disabled={filterBusy}
+              onClick={() => filter.select(false)}
+              data-browser-dl-all
+            >
+              All tabs <span>{history.length}</span>
+            </button>
+            <button
+              type="button"
+              className="button"
+              aria-pressed={filter.thisTab}
+              title={filter.tabId ? 'Follow the active browser tab' : 'No active browser tab'}
+              disabled={!filter.tabId || filterBusy}
+              onClick={() => filter.select(true)}
+              data-browser-dl-tab-only
+            >
+              This tab <span>{tabEntries.length}</span>
+            </button>
+          </div>
+        )}
         <div className="browser-dl-actions">
           <button
             type="button"
@@ -283,23 +320,25 @@ export function BrowserDownloads({
           >
             <RefreshCw size={13} aria-hidden="true" className={loading ? 'spin' : undefined} />
           </button>
-          <button
-            type="button"
-            className="browser-dl-button"
-            aria-label={BROWSER_DOWNLOADS_CLEAR_LABEL}
-            title={clearTitle}
-            disabled={clearDisabled}
-            aria-busy={clearing || undefined}
-            onClick={onClear}
-            data-browser-dl-clear
-          >
-            {clearing ? (
-              <Loader2 size={12} className="spin" aria-hidden="true" />
-            ) : (
-              <Trash2 size={12} aria-hidden="true" />
-            )}
-            <span>{clearing ? 'Clearing…' : BROWSER_DOWNLOADS_CLEAR_LABEL}</span>
-          </button>
+          {!filter?.thisTab && (
+            <button
+              type="button"
+              className="browser-dl-button"
+              aria-label={clearLabel}
+              title={clearTitle}
+              disabled={clearDisabled}
+              aria-busy={clearing || undefined}
+              onClick={onClear}
+              data-browser-dl-clear
+            >
+              {clearing ? (
+                <Loader2 size={12} className="spin" aria-hidden="true" />
+              ) : (
+                <Trash2 size={12} aria-hidden="true" />
+              )}
+              <span>{clearing ? 'Clearing…' : clearLabel}</span>
+            </button>
+          )}
           <button
             type="button"
             className="browser-dl-icon-button"
@@ -343,7 +382,11 @@ export function BrowserDownloads({
         </div>
       )}
 
-      <div className="browser-dl-body" data-browser-dl-body>
+      <div
+        key={filter?.thisTab ? `tab-${filter.tabId}` : 'all'}
+        className="browser-dl-body"
+        data-browser-dl-body
+      >
         {entries.length === 0 ? (
           loading ? (
             <div className="browser-dl-empty" role="status" data-browser-dl-loading>
@@ -355,12 +398,22 @@ export function BrowserDownloads({
               <div className="browser-dl-empty-icon" aria-hidden="true">
                 <Download size={20} />
               </div>
-              <div className="browser-dl-empty-title">{BROWSER_DOWNLOADS_EMPTY_TITLE}</div>
-              <p className="browser-dl-empty-copy">{copy.empty}</p>
+              <div className="browser-dl-empty-title">
+                {filter?.thisTab
+                  ? filter.tabId ? 'No downloads from this tab.' : 'No active browser tab.'
+                  : BROWSER_DOWNLOADS_EMPTY_TITLE}
+              </div>
+              <p className="browser-dl-empty-copy">
+                {filter?.thisTab ? 'Choose All tabs to see downloads from other or closed tabs.' : copy.empty}
+              </p>
             </div>
           )
         ) : (
-          <ul className="browser-dl-list" aria-label="Browser downloads, newest first" data-browser-dl-list>
+          <ul
+            className="browser-dl-list"
+            aria-label={filter?.thisTab ? 'Downloads from this tab, newest first' : 'Browser downloads, newest first'}
+            data-browser-dl-list
+          >
             {entries.map((entry) => (
               <DownloadRow
                 key={entry.id}

@@ -192,7 +192,7 @@ describe('subsequenceMatch', () => {
 
 describe('submitted desktop actions', () => {
   it('recognizes exact local names and leaves custom and MCP command tokens untouched', () => {
-    for (const name of ['agent', 'rename', 'open', 'compact', 'new', 'fast', 'speed', 'reload']) {
+    for (const name of ['agent', 'rename', 'open', 'compact', 'new', 'fast', 'speed', 'reload', 'todos']) {
       expect(desktopAction(' /' + name + '  ')).toEqual({ name, words: '' });
     }
     for (const text of ['/agent-tests', '/agent:run hello', '/renamed', 'explain /agent', '/toString']) {
@@ -391,6 +391,7 @@ describe('desktop command list', () => {
       'cd',
       'terminal',
       'mcp',
+      'todos',
       'goal',
       'reload',
       'btw',
@@ -440,6 +441,7 @@ describe('desktop command list', () => {
       'cd',
       'terminal',
       'mcp',
+      'todos',
       'goal',
       'reload',
       'btw',
@@ -478,6 +480,7 @@ describe('desktop command list', () => {
       'cd',
       'terminal',
       'mcp',
+      'todos',
       'goal',
       'reload',
       'btw',

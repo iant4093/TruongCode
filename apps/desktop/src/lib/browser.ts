@@ -11,7 +11,7 @@
 // immediate inline error without a round trip; a disagreement can never widen
 // what the browser actually loads.
 
-import type { BrowserControl, BrowserPageReference } from '../contract';
+import type { BrowserControl, BrowserPageReference, BrowserState } from '../contract';
 import type { QuoteDraft } from './messageQuotes';
 
 export const BROWSER_MAX_URL_LENGTH = 8192;
@@ -336,6 +336,30 @@ export function activeBrowserTab<T extends { active: boolean }>(
   tabs: readonly T[],
 ): T | null {
   return tabs.find((tab) => tab.active) ?? null;
+}
+
+/** Compare accepted native snapshots directly. Keep only the IDs of
+ * inactive tabs that moved, never a separate history of page addresses. */
+export function backgroundTabChanges(
+  previous: BrowserState,
+  next: BrowserState,
+  marked: readonly string[],
+): readonly string[] {
+  if (previous.sequence === undefined || next.sequence === undefined || next.sequence <= previous.sequence) {
+    return marked;
+  }
+  const active = next.active_tab_id;
+  const ids: string[] = [];
+  if (active && next.tabs.some((tab) => tab.id === active && tab.active)) {
+    for (const tab of next.tabs) {
+      if (tab.active || tab.id === active || !tab.page_open || !tab.url || tab.url === 'about:blank') continue;
+      const prior = previous.tabs.find((candidate) => candidate.id === tab.id);
+      // Fresh tabs have no baseline. Loading, zoom, same-address reloads
+      // and title changes are not evidence of a new background destination.
+      if (prior && (prior.url !== tab.url || marked.includes(tab.id))) ids.push(tab.id);
+    }
+  }
+  return ids.length === marked.length && ids.every((id, index) => marked[index] === id) ? marked : ids;
 }
 
 /** Plain-language status shown next to the title. */

@@ -8,6 +8,7 @@ import {
   focusBrowser, focusBrowserTab, getBrowserState, listenBrowserState, MAX_BROWSER_TABS, openBrowserTab,
   type BrowserState,
 } from '../contract';
+import { backgroundTabChanges } from '../lib/browser';
 import { browserControl, browserShortcuts } from '../lib/browserShortcuts';
 import { effectiveKeymap, type KeymapOverrides } from '../lib/keymap';
 
@@ -81,6 +82,31 @@ function page(id = 'a', sequence = 10, ids = ['a', 'b', 'c']): BrowserState {
   return { ...EMPTY_BROWSER_STATE, ...tabs.find((tab) => tab.active), sequence, navigation: 2, active_tab_id: id,
     can_go_back: true, can_go_forward: true, tabs };
 }
+function moved(sequence: number, active = 'a', destination = 'new'): BrowserState {
+  const next = page(active, sequence);
+  const url = 'https://example.invalid/' + destination + '?key=DEMO';
+  next.tabs = next.tabs.map((tab) => tab.id === 'b' ? { ...tab, url } : tab);
+  if (active === 'b') next.url = url;
+  return next;
+}
+
+it('tracks only the IDs of existing inactive tabs in accepted native order', () => {
+  const initial = page();
+  expect(backgroundTabChanges(EMPTY_BROWSER_STATE, initial, [])).toEqual([]);
+  const update = moved(11);
+  const marked = backgroundTabChanges(initial, update, []);
+  expect(marked).toEqual(['b']);
+  expect(backgroundTabChanges(update, moved(9, 'b'), marked)).toBe(marked);
+  expect(backgroundTabChanges(update, moved(12, 'b'), marked)).toEqual([]);
+  expect(backgroundTabChanges(update, page('a', 12, ['a', 'c']), marked)).toEqual([]);
+  expect(backgroundTabChanges(initial, page('a', 11, ['a', 'b', 'new']), [])).toEqual([]);
+  const blank = moved(12);
+  blank.tabs[1].url = 'about:blank';
+  expect(backgroundTabChanges(update, blank, marked)).toEqual([]);
+  const unordered = { ...update, sequence: undefined };
+  expect(backgroundTabChanges(initial, unordered, [])).toEqual([]);
+});
+
 const url = page().url;
 const owner = { tab_id: 'a', sequence: 10, navigation: 2, url, page_open: true, loading: false };
 
@@ -119,6 +145,75 @@ describe('focused browser chrome', () => {
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
+  });
+
+  it('marks background destinations without stealing focus or reacting to same-URL loads and titles', () => {
+    const indicator = () => tab('b').querySelector('[data-browser-tab-activity]');
+    expect(indicator()).toBeNull();
+    focus(input());
+    input().setSelectionRange(1, 5);
+    const loading = page('a', 11);
+    loading.tabs[1].loading = true;
+    loading.tabs[1].title = 'Refreshing';
+    emit(loading);
+    emit(page('a', 12));
+    expect(indicator()).toBeNull();
+    emit(moved(13));
+    expect(indicator()).not.toBeNull();
+    expect(tab('b').getAttribute('aria-label')).toContain('Page changed in the background');
+    expect(tab('b').getAttribute('aria-label')).not.toContain('DEMO');
+    expect(document.activeElement).toBe(input());
+    expect([input().selectionStart, input().selectionEnd]).toEqual([1, 5]);
+    expect(focusBrowser).not.toHaveBeenCalled();
+    expect(focusBrowserTab).not.toHaveBeenCalled();
+    focus(tab('b'));
+    expect(indicator()).not.toBeNull();
+    emit(moved(14, 'b'));
+    expect(indicator()).toBeNull();
+    expect(tab('b').getAttribute('aria-pressed')).toBe('true');
+    emit(moved(15));
+    expect(indicator()).toBeNull();
+  });
+
+  it('clears activity on tab closure, drawer dismissal and changed chat, ignoring stale replays', () => {
+    const marked = () => host.querySelectorAll('[data-browser-tab-activity]').length;
+    emit(moved(11));
+    expect(marked()).toBe(1);
+    emit(page('a', 12, ['a', 'c']));
+    emit(moved(11));
+    emit(moved(NaN));
+    expect(marked()).toBe(0);
+    expect(tab('b')).toBeNull();
+    emit(page('a', 13));
+    expect(marked()).toBe(0);
+    emit(moved(14));
+    expect(marked()).toBe(1);
+    panel({}, false, false);
+    emit(moved(15, 'a', 'hidden'));
+    panel();
+    expect(marked()).toBe(0);
+    emit(moved(16, 'a', 'again'));
+    expect(marked()).toBe(1);
+    act(() => {
+      root.render(createElement(BrowserPanel, { open: true, active: true, quoteScope: 'other', onClose: vi.fn() }));
+    });
+    expect(marked()).toBe(0);
+    expect(listenBrowserState).toHaveBeenCalledOnce();
+  });
+
+  it('consumes a batched background move and activation before the old focus command returns', async () => {
+    let release!: (state: BrowserState) => void;
+    vi.mocked(focusBrowserTab).mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    await press('9', mod);
+    act(() => {
+      emit(moved(12));
+      emit(moved(13, 'b'));
+      emit(moved(14));
+    });
+    await act(async () => release(moved(11, 'c', 'stale')));
+    expect(host.querySelector('[data-browser-tab-activity]')).toBeNull();
+    expect(tab('a').getAttribute('aria-pressed')).toBe('true');
+    expect(focusBrowser).not.toHaveBeenCalled();
   });
 
   it('uses the rendered owner for history, zoom, reload and tab creation, including blank tabs', async () => {

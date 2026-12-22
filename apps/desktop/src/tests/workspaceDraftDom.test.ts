@@ -11,7 +11,7 @@ import { DRAFTS_STORAGE_KEY, loadDrafts } from '../lib/drafts';
 import { FOLLOWUPS_STORAGE_KEY, loadQueueStore } from '../lib/followups';
 import { setFieldValue } from '../lib/fieldEdit';
 import { NEW_THREAD_DRAFT_STORAGE_KEY } from '../lib/newThreadDraft';
-import { draftAt, loadWorkspaceDrafts, saveWorkspaceDrafts } from '../lib/workspaceDrafts';
+import { WORKSPACE_DRAFTS_KEY, draftAt, loadWorkspaceDrafts, saveWorkspaceDrafts } from '../lib/workspaceDrafts';
 import { model, session, snapshot, SESSION_ID, SESSION_ID_2 } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
@@ -626,6 +626,104 @@ describe('Git draft workspace commands', () => {
       await choose('Current checkout');
       expect(active()).toBe('Current checkout');
       expect(checkoutChoices()).toEqual([]);
+      noImplicitActions();
+    });
+
+    const offer = () => container.querySelector<HTMLElement>('[data-checkout-offer]');
+    const notifyPreference = () => act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', { key: CHECKOUT_CHOICES_KEY }));
+    });
+
+    it('applies a changed preference to the existing empty chat with explicit setup and no focus theft', async () => {
+      const host = checked();
+      await mount();
+      await openSettings();
+      await choose('New worktree');
+      expect(offer()).toBeNull();
+      await click('.settings-back-link');
+      expect(offer()?.textContent).toContain('New worktree for this chat?');
+      expect(menu()).toBeNull();
+      expect(offer()?.contains(document.activeElement)).toBe(false);
+      await click('[data-checkout-offer] .button');
+      expect(offer()).toBeNull();
+      expect(menu()?.getAttribute('data-target')).toBe('create');
+      expect(document.activeElement).toBe(field('name'));
+      expect(host.recall).not.toHaveBeenCalled();
+      expect(await key({ key: 'Escape' })).toBe(true);
+      expect(offer()).toBeNull();
+      expect(input().value).toBe('');
+      expect(checkoutChoices()).toEqual([fresh]);
+      noImplicitActions();
+    });
+
+    it('updates the open blank chat on storage changes and checks the target again before switching', async () => {
+      const host = checked();
+      await mount();
+      input().focus();
+      save();
+      await notifyPreference();
+      expect(offer()?.textContent).toContain(bravo);
+      expect(document.activeElement).toBe(input());
+      expect(host.recall).not.toHaveBeenCalled();
+      noImplicitActions();
+      saveCheckoutChoice(alpha, second, fresh);
+      await click('[data-checkout-offer] .button');
+      expect(host.recall).not.toHaveBeenCalled();
+      expect(offer()).toBeNull();
+      await notifyPreference();
+      expect(offer()?.textContent).toContain('New worktree');
+      saveCheckoutChoice(alpha, fresh, second);
+      await notifyPreference();
+      expect(offer()?.textContent).toContain(bravo);
+      await click('[data-checkout-offer] .button');
+      expect(host.recall).toHaveBeenCalledExactlyOnceWith(second);
+      expect(displayed.workspace_path).toBe(bravo);
+      expect(offer()).toBeNull();
+      noImplicitActions();
+    });
+
+    it('withdraws the option when restored content arrives in another window or the mode turns off', async () => {
+      const host = checked();
+      await mount();
+      saveCheckoutChoice(alpha, undefined, fresh);
+      await notifyPreference();
+      expect(offer()).toBeTruthy();
+      saveCheckoutChoice(alpha, fresh, undefined);
+      await notifyPreference();
+      expect(offer()).toBeNull();
+      saveCheckoutChoice(alpha, undefined, fresh);
+      await notifyPreference();
+      expect(offer()).toBeTruthy();
+      saveWorkspaceDrafts({ entries: [{ workspace: alpha, text: 'Elsewhere' }] });
+      await act(async () => {
+        window.dispatchEvent(new StorageEvent('storage', { key: WORKSPACE_DRAFTS_KEY }));
+      });
+      expect(offer()).toBeNull();
+      expect(host.recall).not.toHaveBeenCalled();
+      noImplicitActions();
+    });
+
+    it('never revives dismissed suggestions or takes over an edited draft', async () => {
+      const host = checked();
+      await mount();
+      saveCheckoutChoice(alpha, undefined, fresh);
+      await notifyPreference();
+      expect(offer()).toBeTruthy();
+      await click('[aria-label="Keep current checkout"]');
+      await notifyPreference();
+      expect(offer()).toBeNull();
+      saveCheckoutChoice(alpha, fresh, second);
+      await notifyPreference();
+      expect(offer()).toBeTruthy();
+      await type('Keep my work');
+      expect(offer()).toBeNull();
+      saveCheckoutChoice(alpha, second, fresh);
+      await notifyPreference();
+      expect(input().value).toBe('Keep my work');
+      await type('');
+      expect(offer()).toBeNull();
+      expect(menu()).toBeNull();
+      expect(host.recall).not.toHaveBeenCalled();
       noImplicitActions();
     });
 

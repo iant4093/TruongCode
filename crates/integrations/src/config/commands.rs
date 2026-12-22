@@ -65,10 +65,10 @@ pub const BUILTIN_AGENT_NAMES: [&str; 4] = ["build", "plan", "explore", "general
 ///
 /// Existing hand-written files with these names still load and can be
 /// removed. The command manager refuses to create or overwrite them.
-pub const RESERVED_COMMAND_NAMES: [&str; 22] = [
+pub const RESERVED_COMMAND_NAMES: [&str; 23] = [
     "plan", "build", "compact", "undo", "redo", "clear", "model", "sessions", "new", "review",
     "init", "settings", "rename", "export", "import", "open", "fork", "terminal", "mcp", "reload",
-    "btw", "goal",
+    "btw", "goal", "todos",
 ];
 
 /// One loaded slash command.
@@ -1872,11 +1872,12 @@ mod tests {
     }
 
     #[test]
-    fn side_questions_and_goals_keep_legacy_templates_readable_but_block_saves() {
+    fn side_questions_goals_and_todos_keep_legacy_templates_readable_but_block_saves() {
         let fixture = Fixture::new();
         for (name, scope, path) in [
             ("btw", ConfigScope::Project, fixture.project_path("btw")),
             ("goal", ConfigScope::Global, fixture.global_path("goal")),
+            ("todos", ConfigScope::Project, fixture.project_path("todos")),
         ] {
             let draft = input(name, scope);
             let blocked = || {

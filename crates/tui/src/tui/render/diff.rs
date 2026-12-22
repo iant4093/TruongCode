@@ -8,7 +8,7 @@ use crate::tui::{
     display::DiffLayout,
     state::diff::{
         files::{Filter, Painted},
-        File, Kind, Menu, Row,
+        wrap, File, Kind, Menu, Row,
     },
 };
 use opencode_storage::review::ReviewSource;
@@ -38,7 +38,17 @@ fn layout(area: Rect, menu: &Menu) -> (bool, usize, usize) {
 }
 
 pub(super) fn prepare(area: Rect, menu: &mut Menu, idle: bool) {
-    (menu.side_by_side, _, menu.page) = layout(area, menu);
+    let (split, tree, page) = layout(area, menu);
+    menu.side_by_side = split;
+    menu.page = page;
+    let width = if page == 0 {
+        0
+    } else {
+        usize::from(area.width).saturating_sub(tree + 4)
+    };
+    if let std::borrow::Cow::Owned(flow) = menu.reflow(width, split) {
+        menu.flow = flow;
+    }
     menu.visible_choice = menu
         .choice
         .filter(|s| menu.page != 0 && (idle || *s == menu.source));
@@ -72,32 +82,41 @@ fn cell(
     width: usize,
     offset: usize,
     before: bool,
+    fragment: Option<&wrap::Line>,
     theme: &Theme,
 ) -> Span<'static> {
+    let blank = || Span::raw(" ".repeat(width));
     let Some(row) = row else {
-        return Span::raw(" ".repeat(width));
+        return blank();
     };
-    let (tag, style) = match row.kind {
-        Kind::Hunk => (' ', Style::new().fg(theme.diff_hunk).bg(theme.diff_hunk_bg)),
-        Kind::Add => ('+', Style::new().fg(theme.diff_add).bg(theme.diff_add_bg)),
-        Kind::Remove => (
-            '-',
-            Style::new().fg(theme.diff_remove).bg(theme.diff_remove_bg),
-        ),
-        Kind::Context => (' ', Style::new().fg(theme.code_fg)),
+    let style = match row.kind {
+        Kind::Hunk => Style::new().fg(theme.diff_hunk).bg(theme.diff_hunk_bg),
+        Kind::Add => Style::new().fg(theme.diff_add).bg(theme.diff_add_bg),
+        Kind::Remove => Style::new().fg(theme.diff_remove).bg(theme.diff_remove_bg),
+        Kind::Context => Style::new().fg(theme.code_fg),
     };
-    let line = if before { row.old } else { row.new.or(row.old) };
-    let mut label = match line {
-        Some(n) if width >= 24 => format!("{n:>4} {tag} "),
-        Some(_) => format!("{tag} "),
-        None => String::new(),
-    };
-    let offset = if row.kind == Kind::Hunk { 0 } else { offset };
-    label.push_str(&window(
-        &row.text,
-        offset,
-        width.saturating_sub(label.len()),
-    ));
+    let mut label = row.gutter(width, before);
+    if let Some(line) = fragment {
+        let part = if before { &line.before } else { &line.after };
+        let Some(part) = part else {
+            return blank();
+        };
+        let Some(text) = row.text.get(part.bytes.clone()) else {
+            return blank();
+        };
+        if part.bytes.start > 0 {
+            // Show each line number and edit marker exactly once.
+            label = " ".repeat(label.len());
+        }
+        label.push_str(text);
+    } else {
+        let offset = if row.kind == Kind::Hunk { 0 } else { offset };
+        label.push_str(&window(
+            &row.text,
+            offset,
+            width.saturating_sub(label.len()),
+        ));
+    }
     label.push_str(&" ".repeat(width.saturating_sub(Span::raw(&label).width())));
     Span::styled(label, style)
 }
@@ -195,12 +214,13 @@ fn sidebar(
 
 /// Use the original source row as the anchor. Files without text get a
 /// selectable placeholder, headers get no cursor, and no patches are copied.
-fn viewport(
-    menu: &Menu,
+fn viewport<'a>(
+    menu: &'a Menu,
+    flow: &'a wrap::Flow,
     split: bool,
     current: usize,
     page: usize,
-) -> impl Iterator<Item = (usize, Option<usize>)> + '_ {
+) -> impl Iterator<Item = (usize, Option<usize>)> + 'a {
     let header = usize::from(menu.continuous);
     let files = menu
         .files
@@ -210,26 +230,29 @@ fn viewport(
     let mut focus = current + header;
     let mut total = 0;
     for (section, file) in files.clone() {
-        let count = header + file.length(split).max(1);
+        let count = header + flow.len(section, file, split);
         total += count;
         if section < menu.selected {
             focus += count;
         }
     }
     let before = if menu.continuous { page / 2 } else { 1 };
-    let start = focus.saturating_sub(before).min(total.saturating_sub(page));
+    let mut start = focus.saturating_sub(before).min(total.saturating_sub(page));
     files
         .flat_map(move |(section, file)| {
-            let count = header + file.length(split).max(1);
-            (0..count).map(move |line| (section, line.checked_sub(header)))
+            let count = header + flow.len(section, file, split);
+            // Jump past whole earlier sections without walking every
+            // wrapped continuation while rendering near the end.
+            let offset = start.min(count);
+            start -= offset;
+            (offset..count).map(move |line| (section, line.checked_sub(header)))
         })
-        .skip(start)
         .take(page)
 }
 
 fn body(
     menu: &Menu,
-    file: &File,
+    flow: &wrap::Flow,
     inner: Rect,
     layout: (bool, usize, usize),
     theme: &Theme,
@@ -242,13 +265,13 @@ fn body(
     } else {
         Vec::new()
     };
-    let current = file.position(split, menu.cursor);
-    let mut rows = viewport(menu, split, current, page);
+    let content = width.saturating_sub(tree + 2);
+    let current = flow.position(menu, split);
+    let mut rows = viewport(menu, flow, split, current, page);
     let first = menu
         .selected
         .saturating_sub(page / 2)
         .min(menu.files.len().saturating_sub(page));
-    let content = width.saturating_sub(tree + 2);
     let mut lines = Vec::with_capacity(page);
     for i in 0..page {
         let mut spans = vec![];
@@ -290,6 +313,8 @@ fn body(
             continue;
         };
         let focus = section == menu.selected && index == current;
+        let fragment = flow.line(section, index);
+        let index = fragment.map_or(index, |row| row.lane);
         let offset = if section == menu.selected {
             menu.offset
         } else {
@@ -313,22 +338,16 @@ fn body(
                 let old = a.and_then(|n| file.rows.get(n));
                 let new = b.and_then(|n| file.rows.get(n));
                 if old.is_some_and(|row| row.kind == Kind::Hunk) {
-                    spans.push(cell(old, content, 0, true, theme));
+                    spans.push(cell(old, content, 0, true, fragment, theme));
                 } else {
-                    let half = content.saturating_sub(1) / 2;
-                    spans.push(cell(old, half, offset, true, theme));
+                    let (left, right) = wrap::columns(content);
+                    spans.push(cell(old, left, offset, true, fragment, theme));
                     spans.push(Span::styled("│", theme.muted_style()));
-                    spans.push(cell(
-                        new,
-                        content.saturating_sub(1 + half),
-                        offset,
-                        false,
-                        theme,
-                    ));
+                    spans.push(cell(new, right, offset, false, fragment, theme));
                 }
             }
         } else if let Some(row) = file.rows.get(index) {
-            spans.push(cell(Some(row), content, offset, false, theme));
+            spans.push(cell(Some(row), content, offset, false, fragment, theme));
         }
         lines.push(Line::from(spans));
     }
@@ -346,7 +365,7 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
         "PgUp PgDn         Page up or down · Ctrl+B / Ctrl+F",
         "Ctrl+U / Ctrl+D   Half page",
         "Home End          First / last line · gg / G",
-        "← →               Pan long lines",
+        "w                 Wrap long lines · ← → pan when unwrapped",
         "[ ]               Previous / next hunk",
         "p n               Previous / next file · Alt+↑ / Alt+↓",
         "v                 Split or unified · narrow windows use unified",
@@ -379,7 +398,7 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
         "n p Files  / Find",
         "[ ]   Prev / next hunk",
         "m Review  M Menu",
-        "v b   Layout / list",
+        "v View  b List  w Wrap",
         "s All d Source B Base",
         "↑↓ Move  ←→ Pan  F7 Hide",
     ];
@@ -655,8 +674,9 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme, idle: bool) ->
     }
     if let Some(file) = menu.current() {
         let reviewed = menu.files.iter().filter(|f| f.reviewed).count();
-        let position = file.position(split, menu.cursor) + 1;
-        let total = file.length(split).max(1);
+        let flow = menu.reflow(width.saturating_sub(tree + 2), split);
+        let position = flow.position(menu, split) + 1;
+        let total = flow.len(menu.selected, file, split);
         let scope = if menu.continuous { "All files · " } else { "" };
         let name = format!(
             "{scope}{}/{} {} {}  {}",
@@ -667,21 +687,22 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme, idle: bool) ->
             file.path
         );
         content.push(Line::styled(window(&name, 0, width), active));
-        let pan = if menu.offset > 0 {
+        let wrapping = if menu.wrap { "Wrap · " } else { "" };
+        let pan = if !menu.wrap && menu.offset > 0 {
             format!(" · offset {}", menu.offset)
         } else {
             String::new()
         };
         content.push(Line::styled(
             format!(
-                "{mode} · {position}/{total} · {} +{} -{} · {reviewed} reviewed{pan}",
+                "{wrapping}{mode} · {position}/{total} · {} +{} -{} · {reviewed} reviewed{pan}",
                 file.operation, file.added, file.removed
             ),
             Style::new().fg(theme.secondary),
         ));
         content.extend(body(
             menu,
-            file,
+            &flow,
             inner,
             (split, tree, page),
             theme,
@@ -742,12 +763,14 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, theme: &Theme, idle: bool) ->
         )
     };
     content.push(status);
-    let hint = if width < 45 {
-        "Esc ? / Find d B Base"
+    let hint = if width < 29 {
+        "Esc ? / w Wrap d B"
+    } else if width < 46 {
+        "Esc ? / Find w Wrap d B Base"
     } else if width < 85 {
-        "Esc ? / Find s One/all d Source B Base"
+        "Esc ? / Find w Wrap s One/all d Source B Base"
     } else {
-        "/ Find  n p File  [ ] Hunk  s One/all  d Source  B Base  v View  m Review  ? Esc"
+        "/ Find  n p File  [ ] Hunk  s One/all  d Source  B Base  v View w Wrap m Review ? Esc"
     };
     content.push(Line::styled(hint, Style::new().fg(theme.accent_soft)));
     frame.render_widget(Paragraph::new(content), inner);

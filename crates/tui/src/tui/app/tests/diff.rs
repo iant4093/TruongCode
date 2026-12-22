@@ -246,6 +246,10 @@ async fn session_diff_hides_credentials_long_lines_and_controls_before_render_or
     assert!(!panel(&host).files[0].reviewed);
     host_key_plain(&mut host, KeyCode::Right).await;
     let panned = screen(&mut host);
+    key(&mut host, 'w').await;
+    let wrapped = screen_at(&mut host, 38, 28);
+    key(&mut host, 'm').await;
+    assert!(!panel(&host).files[0].reviewed && panel(&host).wrap);
     let debug = format!("{:?}", host.state.overlay);
     for fragment in [
         "tui-test-key",
@@ -258,7 +262,10 @@ async fn session_diff_hides_credentials_long_lines_and_controls_before_render_or
         "zzzzzz",
     ] {
         assert!(
-            !shown.contains(fragment) && !panned.contains(fragment) && !debug.contains(fragment)
+            !shown.contains(fragment)
+                && !panned.contains(fragment)
+                && !debug.contains(fragment)
+                && !wrapped.contains(fragment)
         );
     }
     host_key_plain(&mut host, KeyCode::F(7)).await;
@@ -929,6 +936,184 @@ async fn file_navigation_cannot_mark_a_truncated_path_or_log_a_private_filter() 
     host_key_plain(&mut host, KeyCode::F(7)).await;
     assert!(host.state.overlay.is_none() && host.state.view.hide_tool_details);
     assert!(host.state.composer.history().is_empty());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn review_wrap_follows_unicode_continuations_and_preserves_draft_marks_and_pan() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let long = format!(
+        "BEGIN\t{} LAST_MARK",
+        "界 e\u{301} 👩\u{200d}🔬  ".repeat(60)
+    );
+    change(&mut host, "edit", &EDIT.replace("after", &long));
+    host.state.composer.set_text("unfinished review comment");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    let [Effect::Diff(id)] = host.state.request_diff(false)[..] else {
+        panic!("review ticket")
+    };
+    host.open_diff(id);
+    let initial = screen_at(&mut host, 80, 15);
+    assert!(!panel(&host).wrap && !initial.contains("LAST_MARK"));
+    assert!(initial.contains("w Wrap"));
+    host_key_plain(&mut host, KeyCode::Right).await;
+    assert_eq!(panel(&host).offset, 8);
+    use crossterm::event::KeyEventKind;
+    for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+        let event = KeyEvent::new_with_kind(KeyCode::Char('w'), KeyModifiers::NONE, kind);
+        host.handle_terminal_event(Event::Key(event)).await;
+        assert!(!panel(&host).wrap);
+    }
+    key(&mut host, 'w').await;
+    let full = screen_at(&mut host, 90, 36);
+    assert!(
+        full.contains("Wrap · Unified") && full.contains("LAST_MARK"),
+        "{full}"
+    );
+    assert_eq!(full.matches("👩\u{200d}🔬").count(), 60);
+    assert_eq!(full.matches("e\u{301}").count(), 60);
+    assert_eq!(full.matches("1 + BEGIN").count(), 1);
+    assert!(!full.contains("offset 8"));
+    assert!(!host.state.view.review_wrap);
+    key(&mut host, 'm').await;
+    assert!(panel(&host).files[0].reviewed);
+    screen_at(&mut host, 37, 10);
+    key(&mut host, 'G').await;
+    let end = screen_at(&mut host, 37, 10);
+    assert!(end.contains("LAST_MARK") && end.contains("›"), "{end}");
+    let rows = panel(&host).flow.len(0, &panel(&host).files[0], false);
+    assert!(
+        rows > 10 && end.contains(&format!("Wrap · Unified · {rows}/{rows}")),
+        "{end}"
+    );
+    let before = panel(&host).anchor;
+    assert!(before > 100 && panel(&host).cursor == 2);
+    let row = &panel(&host).files[0].rows[2];
+    assert_eq!(row.text, long.replace('\t', "    "));
+    assert!(row.text.is_char_boundary(before));
+    for (w, h) in [(15, 5), (110, 10), (46, 14), (28, 11), (37, 10)] {
+        let changed = screen_at(&mut host, w, h);
+        if w >= 24 {
+            assert!(changed.contains("LAST_MARK"), "{changed}");
+        }
+        assert_eq!((panel(&host).cursor, panel(&host).anchor), (2, before));
+    }
+    host_key_plain(&mut host, KeyCode::PageUp).await;
+    assert!(panel(&host).anchor < before && panel(&host).anchor > 0);
+    host_key_plain(&mut host, KeyCode::PageDown).await;
+    assert_eq!(panel(&host).anchor, before);
+    host_key_plain(&mut host, KeyCode::Left).await;
+    assert_eq!(panel(&host).offset, 8);
+    key(&mut host, 'w').await;
+    assert!(screen(&mut host).contains("offset 8"));
+    assert!(panel(&host).files[0].reviewed && !panel(&host).wrap);
+    key(&mut host, 'w').await;
+    assert!(screen_at(&mut host, 37, 10).contains("LAST_MARK"));
+    assert_eq!(panel(&host).anchor, before);
+    key(&mut host, 'q').await;
+    assert_eq!(host.state.composer.text(), "unfinished review comment");
+    assert_eq!(host.state.composer.cursor(), cursor);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn split_wrapping_aligns_asymmetric_edits_context_and_empty_sections() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let patch=format!("--- a/a.rs\n+++ b/a.rs\n@@ -9999,2 +6,2 @@\n-BEFORE\n+FIRST {} END_NEW\n SAME {} END_CONTEXT\n--- /dev/null\n+++ b/empty.txt\n",
+        "wide 界 ".repeat(16),"context row ".repeat(7));
+    change(&mut host, "apply_patch", &patch);
+    submit_draft(&mut host, "/diff").await;
+    for option in ['w', 'v', 's'] {
+        key(&mut host, option).await;
+    }
+    let split = screen_at(&mut host, 121, 35);
+    assert!(
+        split.contains("Wrap · Split") && split.contains("Empty file"),
+        "{split}"
+    );
+    assert_eq!(split.matches("9999 - BEFORE").count(), 1);
+    assert_eq!(split.matches("6 + FIRST").count(), 1);
+    assert!(
+        split
+            .lines()
+            .any(|line| line.contains("10000   SAME") && line.contains("7   SAME")),
+        "{split}"
+    );
+    assert!(
+        split
+            .lines()
+            .any(|line| line.matches("END_CONTEXT").count() == 2),
+        "{split}"
+    );
+    assert!(split.contains("END_NEW"));
+    host_key_plain(&mut host, KeyCode::Down).await;
+    assert_eq!((panel(&host).cursor, panel(&host).anchor), (1, 0));
+    host_key_plain(&mut host, KeyCode::Down).await;
+    let anchor = panel(&host).anchor;
+    assert_eq!(panel(&host).cursor, 2);
+    assert!(anchor > 0);
+    let unified = screen_at(&mut host, 61, 14);
+    assert!(
+        unified.contains("Wrap · Unified") && unified.contains("wide"),
+        "{unified}"
+    );
+    assert_eq!((panel(&host).cursor, panel(&host).anchor), (2, anchor));
+    screen_at(&mut host, 121, 35);
+    key(&mut host, 'G').await;
+    assert_eq!(
+        (
+            panel(&host).selected,
+            panel(&host).cursor,
+            panel(&host).anchor
+        ),
+        (1, 0, 0)
+    );
+    let empty = screen_at(&mut host, 121, 35);
+    assert!(empty.contains("› Empty file"), "{empty}");
+    host_key_plain(&mut host, KeyCode::Up).await;
+    assert_eq!((panel(&host).selected, panel(&host).cursor), (0, 3));
+    assert!(panel(&host).anchor > 0);
+    key(&mut host, '[').await;
+    assert_eq!((panel(&host).cursor, panel(&host).anchor), (0, 0));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn review_wrap_setting_is_searchable_and_independent_of_inline_diff_preferences() {
+    use crate::tui::display::Setting;
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let initial = host.state.view;
+    submit_draft(&mut host, "/settings review wrap").await;
+    assert!(
+        matches!(&host.state.overlay,Overlay::Settings(menu) if menu.choice()==Some(Setting::ReviewWrap))
+    );
+    assert!(screen(&mut host).contains("Review wrap"));
+    super::display::press(&mut host, KeyCode::Right).await;
+    super::display::press(&mut host, KeyCode::F(3)).await;
+    assert!(host.state.view.review_wrap);
+    assert_eq!(host.state.view.diff_wrap, initial.diff_wrap);
+    drop(host);
+    let mut host = test_host(&f).await;
+    assert!(host.state.view.review_wrap);
+    change(&mut host, "edit", EDIT);
+    submit_draft(&mut host, "/diff").await;
+    assert!(panel(&host).wrap);
+    assert!(rendered_screen(&host.state).contains("Wrap · Unified"));
+    key(&mut host, 'w').await;
+    assert!(!panel(&host).wrap);
+    key(&mut host, 'q').await;
+    submit_draft(&mut host, "/diff").await;
+    assert!(panel(&host).wrap && host.state.view.review_wrap);
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }

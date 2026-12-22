@@ -3,7 +3,7 @@ import {
   EMPTY_BROWSER_DOWNLOADS, EMPTY_BROWSER_STATE, getBrowserState, listenBrowserDownload,
   listenBrowserState, setBrowserBounds, type BrowserControl, type BrowserDownload, type BrowserDownloadsSnapshot, type BrowserState,
 } from '../contract';
-import { describeBrowserError, domOverlayOpen } from '../lib/browser';
+import { backgroundTabChanges, describeBrowserError, domOverlayOpen } from '../lib/browser';
 import { applyDownloadEvent, applyDownloadSnapshot } from '../lib/browserDownloads';
 import { BrowserFrameQueue } from '../lib/browserFrame';
 import { panel } from '../lib/deferredPanel';
@@ -17,13 +17,25 @@ const controls = panel(() => import('./BrowserPanel'), '__packaged_panel__/Brows
 
 // Keep one subscription and frame owner across the first load, a failed
 // import and a retry. No polling or tab creation while controls are absent.
-function useBrowserSession() {
+function useBrowserSession(open: boolean, quoteScope?: string) {
   const [browser, setBrowser] = useState<BrowserState>(EMPTY_BROWSER_STATE);
   const [tabsLoaded, setTabsLoaded] = useState(false);
   const [draft, setDraft] = useState('');
   const [addressReview, setAddressReview] = useState<'changed' | 'retry' | null>(null);
   const [error, setError] = useState('');
   const browserRef = useRef<BrowserState>(EMPTY_BROWSER_STATE);
+  // Update these at event time. A background navigation, activation, and
+  // switch back may all arrive before the next React render.
+  const activityOpen = useRef(open);
+  const activity = useRef<readonly string[]>([]);
+  const [changedTabs, setChangedTabs] = useState(activity.current);
+  useLayoutEffect(() => {
+    activityOpen.current = open;
+    if (activity.current.length) {
+      activity.current = [];
+      setChangedTabs(activity.current);
+    }
+  }, [open, quoteScope]);
   const selectionTicket = useRef(0);
   const editingRef = useRef(false);
   // A focused field follows navigation until actual input. Null owns a
@@ -49,8 +61,16 @@ function useBrowserSession() {
 
   const commit = useCallback((next: BrowserState) => {
     const current = browserRef.current;
+    if (next.sequence !== undefined && (!Number.isSafeInteger(next.sequence) || next.sequence < 1)) return false;
     if (current.sequence !== undefined &&
         (next.sequence === undefined || next.sequence <= current.sequence)) return false;
+    if (activityOpen.current) {
+      const ids = backgroundTabChanges(current, next, activity.current);
+      if (ids !== activity.current) {
+        activity.current = ids;
+        setChangedTabs(ids);
+      }
+    }
     const changed = next.active_tab_id !== current.active_tab_id || next.navigation !== current.navigation ||
       next.page_open !== current.page_open || next.url !== current.url;
     if (changed || next.loading !== current.loading) selectionTicket.current += 1;
@@ -140,7 +160,7 @@ function useBrowserSession() {
   }, [downloadsNotice]);
 
   return {
-    frames, browser, browserRef, commit, tabsLoaded, draft, setDraft, error, setError, selectionTicket, editingRef,
+    frames, browser, browserRef, commit, changedTabs, tabsLoaded, draft, setDraft, error, setError, selectionTicket, editingRef,
     addressOwner, addressReview, setAddressReview,
     downloadList, downloadListRef, commitDownloads, downloadsOpenRef, downloadsSeqRef, downloadsNotice, setDownloadsNotice,
     downloadsNoticeError, setDownloadsNoticeError,
@@ -150,7 +170,7 @@ function useBrowserSession() {
 export type BrowserSession = ReturnType<typeof useBrowserSession>;
 
 export const BrowserPanel = memo(function BrowserPanel(props: BrowserPanelProps) {
-  const session = useBrowserSession();
+  const session = useBrowserSession(props.open, props.quoteScope);
   const { Component, ...loading } = useLocalFeature(controls, props.open);
   const interrupted = useRef(false);
   const { open, active, quoteScope } = props;

@@ -483,3 +483,36 @@ fn cursor_settings_cycle_merge_and_restore_defaults_without_accepting_arbitrary_
         assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
     }
 }
+
+#[test]
+fn tab_width_follows_every_bounded_keyboard_value_and_rejects_invalid_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join(SETTINGS);
+    let base = TranscriptDisplay::default();
+    let mut view = base;
+    assert_eq!(view.value(Setting::TabWidth), "Auto");
+    for width in TAB_WIDTH_MIN..=TAB_WIDTH_MAX {
+        view.change(Setting::TabWidth, false);
+        assert_eq!(view.tab_width, width);
+    }
+    view.change(Setting::TabWidth, false);
+    assert_eq!(view, base);
+    for width in (TAB_WIDTH_MIN..=TAB_WIDTH_MAX).rev() {
+        view.change(Setting::TabWidth, true);
+        assert_eq!(view.tab_width, width);
+    }
+    view.save(dir, None).unwrap();
+    assert_eq!(TranscriptDisplay::load(dir), view);
+    base.save(dir, Some(view)).unwrap();
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("tab_width"));
+    for width in [-1, 1, 4, 73, 65536] {
+        let raw = format!(r#"{{"vertical_tabs":true,"tab_width":{width}}}"#);
+        std::fs::write(&path, &raw).unwrap();
+        assert_eq!(TranscriptDisplay::load(dir), base);
+        assert!(view.save(dir, Some(base)).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+}

@@ -382,6 +382,30 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
   }
 
 
+  it('jumps to the working plan while ordinary Inspector opens still focus its tab', async () => {
+    await mount(false);
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    await act(async () => {
+      field.focus();
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '/todos');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    press(field, 'Enter');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    const plan = element('.inspector-plan');
+    expect(document.activeElement).toBe(plan);
+    expect(state().slice(0, 2)).toEqual(['open', 'inspector']);
+    press(plan, 'Escape');
+    await flushTimer();
+    expect(state()[0]).toBe('closed');
+    await activate('[data-inspector-toggle]');
+    await flushTimer();
+    expect(document.activeElement).toBe(tabButton('inspector'));
+    expect(container.querySelector('.inspector-plan')).toBeNull();
+    expect(native.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+  });
+
   const headerAction = (id: string) =>
     document.querySelector<HTMLButtonElement>('#workspace-header-menu [data-menu-item="' + id + '"]');
 

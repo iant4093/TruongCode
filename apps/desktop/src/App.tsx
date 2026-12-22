@@ -430,6 +430,7 @@ import {
 import {
   buildDesktopCommands,
   desktopAction,
+  slashQuery,
   hasCommandControl,
   buildMcpPromptArguments,
   commandPrefill,
@@ -811,7 +812,7 @@ import {
   type WorktreeStartupReport,
 } from './lib/worktrees';
 import {
-  CHECKOUT_CHOICES_KEY, checkoutChoices, checkoutRoot, recallCheckout,
+  CHECKOUT_CHOICES_KEY, changedDraftCheckout, checkoutChoices, checkoutRoot, recallCheckout,
   sameCheckout, saveCheckoutChoice, validCheckout, checkoutMode, type CheckoutMode, type CheckoutChoice,
 } from './lib/worktreeChoice';
 import {
@@ -1074,6 +1075,7 @@ interface AppState {
   /** Trigger element of the open new-thread worktree picker (null when closed). */
   worktreeMenuAnchor: HTMLElement | null;
   worktreeMenuTarget: WorktreePickerTarget;
+  checkoutOffer?: CheckoutChoice;
   /** Busy worktree action: `create`, `remove:<path>` (null when idle). */
   worktreeBusy: string | null;
   worktreeCreateError: string | null;
@@ -1102,6 +1104,12 @@ interface AppState {
    * can reopen it. `expanded` is the T61 Review full-width state.
    */
   workspaceDock: WorkspaceDockState;
+  planJump?: {
+    owner: number;
+    tab: string | null;
+    anchor: HTMLElement | null;
+    reveal: (node: HTMLElement) => void;
+  };
   chatDocks: ChatDock[];
   /** T72: changed-file count for the Review dock tab badge (null = unknown/empty). */
   reviewChangedFiles: number | null;
@@ -2213,6 +2221,13 @@ export function App() {
       ((previous.board.sessions !== next.board.sessions || previous.board.activeSession !== next.board.activeSession) &&
         workerParentId(previous.board) !== workerParentId(next.board)) ||
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
+    const planJump = next.planJump;
+    if (planJump && (changedOwner || next.paletteOpen || !workbenchInputAvailable(next) ||
+        !dockTabOpen(next.workspaceDock, 'inspector') || planJump.tab !== next.preferences.activeTabId ||
+        planJump.owner !== next.composerOwner || (previous.planJump === planJump &&
+          (next.draft !== previous.draft || next.focusSignal !== previous.focusSignal)))) {
+      next = { ...next, planJump: undefined };
+    }
     const goal = next.goalSession;
     if (goal && (changedOwner || next.paletteOpen || goalBlocked(next, true) || next.sideQuestion ||
         goal.tab !== next.preferences.activeTabId || goal.generation !== next.composerOwner ||
@@ -2303,6 +2318,16 @@ export function App() {
         previous.view !== next.view || previous.shellMode !== next.shellMode ||
         previous.workspaceBusy !== next.workspaceBusy || previous.pendingSessionId !== next.pendingSessionId) {
       next = { ...next, composerRevision: previous.composerRevision + 1 };
+    }
+    // Suggestions only belong to the untouched, still-visible draft. Never
+    // resurface one after the user types, stages context or chooses a checkout.
+    if (next.checkoutOffer && (changedOwner || changedInputs(previous, next) ||
+        next.worktreeMenuAnchor || next.workspaceBusy || next.worktreeBusy || next.shellMode ||
+        next.preferences.activeTabId !== previous.preferences.activeTabId ||
+        next.board.agent !== previous.board.agent || next.board.modelId !== previous.board.modelId ||
+        next.board.mode !== previous.board.mode || next.board.reasoningEffort !== previous.board.reasoningEffort ||
+        (next.view !== 'settings' && next.view !== 'workbench'))) {
+      next = { ...next, checkoutOffer: undefined };
     }
     if (next.workspaceAccess && (next.workspaceAccess.workspace !== next.board.workspacePath ||
         next.phase !== 'ready' || next.setupReconfigure)) {
@@ -4207,7 +4232,13 @@ export function App() {
   const checkoutSavingRef = useRef(false);
   useEffect(() => {
     const changed = (event: StorageEvent) => {
-      if (event.key === null || event.key === WORKSPACE_DRAFTS_KEY) checkoutReading.current++;
+      if (event.key === null || event.key === WORKSPACE_DRAFTS_KEY) {
+        checkoutReading.current++;
+        const cur = ref.current;
+        if (cur.checkoutOffer && draftAt(loadWorkspaceDrafts(), cur.board.workspacePath)) {
+          update((s) => ({ ...s, checkoutOffer: undefined }));
+        }
+      }
       if (event.key !== null && event.key !== CHECKOUT_CHOICES_KEY) return;
       checkoutReading.current++;
       checkoutWrite.current++;
@@ -4224,6 +4255,36 @@ export function App() {
       window.removeEventListener('storage', changed);
     };
   }, []);
+
+  // Changing Settings in this window or another can affect the open new
+  // chat. Offer the new destination inline. Never change the workspace,
+  // open a dialog or take keyboard focus in response to a storage event.
+  const previousCheckouts = useRef(checkoutDefaults);
+  useLayoutEffect(() => {
+    const before = previousCheckouts.current;
+    previousCheckouts.current = checkoutDefaults;
+    const cur = ref.current;
+    const workspace = cur.board.workspacePath;
+    const target = checkoutDefaults.find((row) => row.repo_root === workspace);
+    if (sameCheckout(before.find((row) => row.repo_root === workspace), target)) return;
+    const changed = changedDraftCheckout(cur.worktrees, workspace, before, checkoutDefaults);
+    const draft = cur.view === 'settings' ? { ...cur, view: 'workbench' as const } : cur;
+    const offer = changed && !cur.worktreesError && untouchedCheckoutDraft(draft) &&
+      !draftAt(draftBookRef.current, workspace) && !draftAt(loadWorkspaceDrafts(), workspace)
+      ? changed : undefined;
+    if (offer || cur.checkoutOffer) update((s) => ({ ...s, checkoutOffer: offer }));
+  }, [checkoutDefaults, update]);
+
+  function closeCheckoutOffer(offer: CheckoutChoice, accept: boolean) {
+    const cur = ref.current;
+    if (cur.checkoutOffer !== offer || cur.composerOwner !== state.composerOwner) return;
+    update((s) => ({ ...s, checkoutOffer: undefined }));
+    const workspace = cur.board.workspacePath;
+    if (!accept || workspace !== offer.repo_root || !untouchedCheckoutDraft(cur) ||
+        cur.worktreesError || checkoutRoot(cur.worktrees, workspace) !== workspace ||
+        !sameCheckout(offer, checkoutChoices().find((row) => row.repo_root === workspace))) return;
+    void startWithCheckout(cur, [offer], 'preference');
+  }
 
   function checkoutIntent(cur: AppState) {
     const root = checkoutRoot(cur.worktrees, cur.board.workspacePath);
@@ -4308,11 +4369,13 @@ export function App() {
   function offerProjectWorktree() {
     const choices = checkoutChoices().filter((row) => 'create' in row);
     if (choices.length && untouchedCheckoutDraft(ref.current)) {
-      void startWithCheckout(ref.current, choices, true);
+      void startWithCheckout(ref.current, choices, 'project');
     }
   }
 
-  async function startWithCheckout(cur: AppState, choices: CheckoutChoice[], openedProject = false) {
+  async function startWithCheckout(
+    cur: AppState, choices: CheckoutChoice[], reason: 'new' | 'project' | 'preference' = 'new',
+  ) {
     const request = ++checkoutReading.current;
     const cancel = (event: Event) => {
       if (event.type !== 'blur' || event.target === window) checkoutReading.current++;
@@ -4320,7 +4383,7 @@ export function App() {
     const interrupts = ['keydown', 'pointerdown', 'beforeinput', 'blur'] as const;
     for (const event of interrupts) window.addEventListener(event, cancel, true);
     try {
-      if (!openedProject) await enterNewThread();
+      if (reason === 'new') await enterNewThread();
       const origin = ref.current;
       const workspace = cur.board.workspacePath;
       const ready = () => {
@@ -4353,7 +4416,7 @@ export function App() {
         openWorktreeMenu(anchor, 'create');
         return;
       }
-      if (openedProject || target.path === workspace || !list.worktrees.some((row) =>
+      if (reason === 'project' || target.path === workspace || !list.worktrees.some((row) =>
           row.path === target.path && !row.prunable && !row.is_current)) return;
       const source = await draftCheckout(workspace);
       if (!ready() || !recallCheckout(list, workspace, source, target) ||
@@ -10341,8 +10404,9 @@ export function App() {
   }
 
   /** Restore focus to a remembered element, falling back to the composer. */
-  function restoreShellFocus(anchor: HTMLElement | null) {
+  function restoreShellFocus(anchor: HTMLElement | null, ownsReturn?: () => boolean) {
     deferShellFocus(anchor, () => {
+      if (ownsReturn && !ownsReturn()) return;
       if (anchor && anchor.isConnected && !anchor.closest('[inert]')) {
         anchor.focus();
         return;
@@ -12762,6 +12826,15 @@ export function App() {
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
     switch (id) {
+      case 'show-working-plan': {
+        if (!cur.paletteOpen || state.composerOwner !== cur.composerOwner ||
+            state.preferences.activeTabId !== cur.preferences.activeTabId ||
+            !sameComposerOrigin(state.board, cur.board) || workingPlanBlocked(cur)) return;
+        const anchor = paletteReturnFocusRef.current;
+        closePalette(false);
+        showWorkingPlan(anchor);
+        return;
+      }
       case 'chat-window': return void launchChatWindow('palette');
       case 'reopen-window': return void recoverChatWindow();
       case 'open-project': return switchPalette('quick');
@@ -13699,6 +13772,7 @@ export function App() {
     update((s) => ({
       ...s,
       board: selectTool(s.board, callId),
+      planJump: undefined,
       workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'inspector'),
     }));
   }, [update]);
@@ -13716,6 +13790,48 @@ export function App() {
   const handleOpenSessionLink = useCallback((sessionId: string) => {
     actionsRef.current.openSessionLink(sessionId);
   }, []);
+
+  function workingPlanBlocked(s: AppState): string | undefined {
+    if (s.view !== 'workbench' || !s.board.workspacePath ||
+        (s.board.activeSession?.id ?? null) !== s.board.activeSessionId) return 'Open a workspace chat';
+    if (!workbenchInputAvailable(s, true) || s.attachmentRead || s.worktreeMenuAnchor ||
+        s.secretReview || s.board.cancelling || s.rewinding || s.compacting ||
+        editingQuoteComment(s.quotes)) return 'Finish the current action first';
+  }
+
+  function showWorkingPlan(anchor: HTMLElement | null, consume = false) {
+    const cur = ref.current;
+    if (workingPlanBlocked(cur) || cur.paletteOpen || document.querySelector('[data-review-comment-input]')) {
+      pushToast('info', 'Finish the current action before opening the working plan.');
+      return;
+    }
+    // On a cold open the loading panel holds keyboard focus until the
+    // Inspector arrives. A later user focus or modal always wins.
+    let origin = document.activeElement;
+    const jump = {
+      anchor, owner: cur.composerOwner, tab: cur.preferences.activeTabId,
+      reveal(node: HTMLElement) {
+        const current = ref.current;
+        const active = document.activeElement;
+        if (current.planJump !== jump || workingPlanBlocked(current) || document.hidden ||
+            !node.isConnected || node.closest('[hidden], [inert]') ||
+            document.querySelector('[aria-modal="true"], [data-context-menu]') ||
+            (active && active !== origin && active !== document.body && active !== document.documentElement)) return;
+        node.focus({ preventScroll: true });
+        if (document.activeElement !== node) return;
+        origin = node;
+        const panel = node.closest<HTMLElement>('.inspector-panel');
+        if (panel) panel.scrollTop += node.getBoundingClientRect().top - panel.getBoundingClientRect().top - 12;
+      },
+    };
+    if (consume) persistDraftForSession(cur.board.activeSessionId, '');
+    update((s) => ({
+      ...s,
+      ...(consume ? { draft: '', historyCursor: null, historyDraft: '' } : {}),
+      planJump: jump,
+      workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'inspector'),
+    }));
+  }
 
   const closeInspector = useCallback(() => {
     update((s) => {
@@ -13875,12 +13991,19 @@ export function App() {
       case 'files':
         closeFilesPanel(restoreFocus);
         return;
-      case 'inspector':
+      case 'inspector': {
+        const jump = ref.current.planJump;
         closeInspector();
         if (restoreFocus) {
-          window.requestAnimationFrame(() => focusHeaderAction(inspectorTriggerRef.current));
+          if (jump) {
+            const active = document.activeElement;
+            if (active instanceof HTMLElement && active.closest('.workspace-dock')) active.blur();
+            const closed = ref.current.workspaceDock;
+            restoreShellFocus(jump.anchor, () => ref.current.workspaceDock === closed);
+          } else window.requestAnimationFrame(() => focusHeaderAction(inspectorTriggerRef.current));
         }
         return;
+      }
       default:
         update((s) => ({ ...s, workspaceDock: closeWorkspaceDock(s.workspaceDock) }));
     }
@@ -14167,6 +14290,17 @@ export function App() {
       }
       if (!buildDesktopCommands(cur.composerMenu, true)
         .some((item) => item.builtin && item.name === command.name)) return;
+      if (command.name === 'todos') {
+        if (!cur.composerMenu) {
+          pushToast('info', 'Wait for workspace commands to load, then try again.');
+          return;
+        }
+        const action = desktopAction(cur.draft);
+        if (hasCommandControl(cur.draft) || action?.error ||
+            (slashQuery(cur.draft) === null && action?.name !== 'todos')) return;
+        showWorkingPlan(document.querySelector<HTMLElement>('.composer-input'), true);
+        return;
+      }
       const busy = selectionDisabledReason(cur.board);
       if (busy && !['terminal', 'open', 'settings', 'mcp'].includes(command.name)) {
         pushToast('info', 'Wait for the running turn to finish before using /' + command.name + '.');
@@ -16938,6 +17072,7 @@ export function App() {
     fast: offersFast ? { armed: state.fast?.status === 'armed', blocked: speedBlocked } : undefined,
     artifactsBlocked: artifactsBlocked(state),
     sideQuestion: { blocked: sideQuestionBlocked(state) },
+    workingPlan: { blocked: workingPlanBlocked(state) },
     goal: { blocked: goalBlocked(state) },
     contextUsage: { blocked: usageBlocked(state) },
     workspaceStats: { blocked: statsBlocked(state) },
@@ -17011,6 +17146,9 @@ export function App() {
   const worktreeControl = composerWorktreeControl(state.worktrees, state.worktreesError);
   const currentRoot = checkoutRoot(state.worktrees, board.workspacePath);
   const preferredCheckout = checkoutDefaults.find((row) => row.repo_root === currentRoot);
+  const checkoutOffer = state.checkoutOffer && sameCheckout(state.checkoutOffer, preferredCheckout) &&
+    !state.worktreesError && !state.worktreesLoading && untouchedCheckoutDraft(state)
+    ? state.checkoutOffer : undefined;
   const pickerOpen = state.worktreeMenuAnchor !== null;
   const staleWorktrees = state.worktrees !== null && !worktreesForWorkspace(state.worktrees, board.workspacePath);
   const worktreesError = staleWorktrees ? 'These checkouts no longer match this workspace. Refresh the list.' :
@@ -18414,6 +18552,23 @@ export function App() {
           />
         ) : (
           <>
+            {checkoutOffer && !recovery && (
+              <div className="composer-recovery checkout-offer" data-checkout-offer="">
+                <div role="status">
+                  <strong>{'create' in checkoutOffer ? 'New worktree for this chat?' : 'Use the last checkout?'}</strong>
+                  <span className="muted">{'create' in checkoutOffer
+                    ? 'Choose a name and base branch, or keep working here.'
+                    : checkoutOffer.path}</span>
+                </div>
+                <button className="button" type="button" onClick={() => closeCheckoutOffer(checkoutOffer, true)}>
+                  {'create' in checkoutOffer ? 'Set up' : 'Switch'}
+                </button>
+                <button className="icon-button" type="button" aria-label="Keep current checkout"
+                  title="Keep current checkout" onClick={() => closeCheckoutOffer(checkoutOffer, false)}>
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+            )}
             {recovery && (
               <div className="composer-recovery">
                 <div role="status">
@@ -18754,6 +18909,7 @@ export function App() {
         expanded={state.workspaceDock.expanded}
         reviewCount={state.reviewChangedFiles}
         reviewHasFocusTarget={!!state.reviewChange}
+        inspectorHasFocusTarget={!!state.planJump}
         inspectorReady={hasSelectedTool}
         tabTitles={{
           files: shortcutTitle('Workspace files', shortcuts.files),
@@ -18805,6 +18961,7 @@ export function App() {
           tool={toolSelected}
           todos={board.todos}
           todoSummary={board.todoInfo}
+          revealPlan={state.planJump?.reveal}
           warnings={board.warnings}
           diagnostics={board.diagnostics}
         />

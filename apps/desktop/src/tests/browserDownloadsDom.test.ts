@@ -636,6 +636,113 @@ async function emitDownload(entry: BrowserDownload): Promise<void> {
   await settle(4);
 }
 
+describe('Browser downloads by active tab', () => {
+  const second = stateFor(TAB_TWO, STATE_ONE.url, STATE_ONE.title);
+  const all = () => q('[data-browser-dl-all]') as HTMLButtonElement;
+  const current = () => q('[data-browser-dl-tab-only]') as HTMLButtonElement;
+  const clear = () => q('[data-browser-dl-clear]') as HTMLButtonElement | null;
+  const shown = () => qa('[data-browser-dl-row]').map((el) => el.dataset.browserDlRow);
+  const history = snapshot([
+    makeEntry({ id: 'dl_first' }),
+    makeEntry({ id: 'dl_second', tab_id: TAB_TWO }),
+    makeEntry({ id: 'dl_retired', tab_id: 'closed' }),
+    makeEntry({ id: 'dl_unknown', tab_id: null }),
+  ]);
+  async function start() {
+    await renderPanel(STATE_ONE, {
+      configure: () => vi.mocked(readBrowserDownloads).mockResolvedValue(history),
+    });
+    click(toggle());
+    await settle();
+  }
+  const switchTab = (state: BrowserState) => act(() => { lastStateHandler?.(state); });
+
+  it('filters by ID with identical captions, follows the active tab and keeps the global badge', async () => {
+    await start();
+    expect(all().getAttribute('aria-pressed')).toBe('true');
+    expect(shown()).toEqual(['dl_first', 'dl_second', 'dl_retired', 'dl_unknown']);
+    expect(clear()?.textContent).toContain('Clear all history');
+    expect(clear()?.title).toContain('all tabs');
+    click(current());
+    expect(shown()).toEqual(['dl_first']);
+    expect(clear()).toBeNull();
+    expect(current().textContent).toContain('1');
+    await emitDownload(makeFailed({ id: 'dl_late', tab_id: TAB_TWO }));
+    expect(shown()).toEqual(['dl_first']);
+    expect(all().textContent).toContain('5');
+    expect(q('[data-browser-dl-summary]')?.textContent).toBe('1 completed');
+    expect(toggle().getAttribute('aria-label')).toContain('1 failed');
+    switchTab(second);
+    expect(shown()).toEqual(['dl_late', 'dl_second']);
+    expect(q('[data-browser-dl-summary]')?.textContent).toBe('1 completed · 1 failed');
+    switchTab(stateFor('replacement', STATE_ONE.url, STATE_ONE.title));
+    expect(shown()).toEqual([]);
+    expect(q('[data-browser-dl-empty]')?.textContent).toContain('No downloads from this tab.');
+    click(all());
+    expect(shown()).toHaveLength(5);
+    expect(clearBrowserDownloads).not.toHaveBeenCalled();
+    expect(openBrowserDownload).not.toHaveBeenCalled();
+    expect(revealBrowserDownload).not.toHaveBeenCalled();
+  });
+
+  it('never broadens a missing or ambiguous owner, and defers blank-tab creation until dismissal', async () => {
+    await start();
+    click(current());
+    for (const state of [
+      { ...STATE_ONE, active_tab_id: TAB_TWO },
+      { ...STATE_ONE, tabs: [...STATE_ONE.tabs, ...second.tabs] },
+      { ...STATE_ONE, tabs: [...STATE_ONE.tabs, { ...STATE_ONE.tabs[0], active: false }] },
+      { ...STATE_ONE, tabs: [], active_tab_id: null, page_open: false, url: '' },
+    ]) {
+      switchTab(state);
+      expect(current().disabled).toBe(true);
+      expect(current().getAttribute('aria-pressed')).toBe('true');
+      expect(shown()).toEqual([]);
+      expect(q('[data-browser-dl-empty]')?.textContent).toContain('No active browser tab.');
+      expect(clear()).toBeNull();
+    }
+    expect(openBrowserTab).not.toHaveBeenCalled();
+    click(q('[data-browser-dl-close]')!);
+    await settle();
+    expect(openBrowserTab).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(toggle());
+    click(toggle());
+    await settle();
+    expect(all().getAttribute('aria-pressed')).toBe('true');
+    expect(shown()).toHaveLength(4);
+  });
+
+  it('keeps global clear mutually exclusive with the filter and rejects stale row activation', async () => {
+    await start();
+    const stale = clear()!;
+    act(() => { current().click(); stale.click(); });
+    expect(clearBrowserDownloads).not.toHaveBeenCalled();
+    const reveal = q('[data-browser-dl-reveal]')!;
+    act(() => { lastStateHandler?.(second); reveal.click(); });
+    expect(revealBrowserDownload).not.toHaveBeenCalled();
+    expect(shown()).toEqual(['dl_second']);
+    let reject!: (error: Error) => void;
+    vi.mocked(revealBrowserDownload).mockReturnValueOnce(new Promise((_resolve, fail) => { reject = fail; }));
+    click(q('[data-browser-dl-reveal]')!);
+    expect(revealBrowserDownload).toHaveBeenCalledExactlyOnceWith('dl_second');
+    expect(all().disabled).toBe(true);
+    switchTab(STATE_ONE);
+    expect((q('[data-browser-dl-open]') as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => reject(new Error('old tab')));
+    expect(q('[data-browser-dl-notice]')).toBeNull();
+    click(all());
+    let finish!: (value: BrowserDownloadsSnapshot) => void;
+    vi.mocked(clearBrowserDownloads).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    click(clear()!);
+    expect(current().disabled).toBe(true);
+    click(current());
+    await act(async () => finish(snapshot([])));
+    expect(clearBrowserDownloads).toHaveBeenCalledTimes(1);
+    expect(all().getAttribute('aria-pressed')).toBe('true');
+    expect(shown()).toEqual([]);
+  });
+});
+
 describe('Browser download platform affordances and event races', () => {
   it.each(['Win32', 'MacIntel'])('mirrors native file actions on %s and ignores repeat activations', (platform) => {
     const spy = vi.spyOn(navigator, 'platform', 'get').mockReturnValue(platform);

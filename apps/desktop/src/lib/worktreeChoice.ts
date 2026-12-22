@@ -116,3 +116,18 @@ export function recallCheckout(
     current.project_id === saved.project_id && current.path !== saved.path &&
     list.worktrees.some((row) => row.path === saved.path && !row.prunable && !row.is_current);
 }
+
+/** Only suggest the newly selected mode from the project's main checkout.
+ * A different window recording its latest checkout isn't a settings change. */
+export function changedDraftCheckout(
+  list: WorktreeList | null, workspace: string, before: CheckoutChoice[], after: CheckoutChoice[],
+) {
+  if (!list || checkoutRoot(list, workspace) !== workspace) return;
+  const previous = before.find((row) => row.repo_root === workspace);
+  const next = after.find((row) => row.repo_root === workspace);
+  if (!next || checkoutMode(next) === checkoutMode(previous) ||
+      (previous && next.project_id !== previous.project_id)) return;
+  if ('create' in next) return next;
+  if (next.path !== workspace && validCheckout(next, workspace, next.path) &&
+      list.worktrees.some((row) => row.path === next.path && !row.is_current && !row.prunable)) return next;
+}

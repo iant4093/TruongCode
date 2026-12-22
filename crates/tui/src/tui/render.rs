@@ -478,7 +478,7 @@ fn draw_frame(
     // The vertical layout shares only the transcript. Determine its
     // available width after reserving the complete composer and sidebar.
     let visible = tab_strip_visible(area, state);
-    let tab_width = if visible && state.view.vertical_tabs {
+    let (tab_width, width_limit) = if visible && state.view.vertical_tabs {
         vertical_tab_width(
             Rect {
                 height: remaining.saturating_sub(composer_height),
@@ -487,7 +487,7 @@ fn draw_frame(
             state,
         )
     } else {
-        0
+        (0, 0)
     };
     let tabs_height = u16::from(visible && tab_width == 0);
     let remaining = remaining.saturating_sub(tabs_height);
@@ -524,7 +524,7 @@ fn draw_frame(
         };
         transcript_area.x = column.right();
         transcript_area.width -= tab_width;
-        render_tab_column(frame, column, state, &theme, interactive)
+        render_tab_column(frame, column, width_limit, state, &theme, interactive)
     } else if tabs_height > 0 {
         render_tab_strip(frame, tabs_area, state, &theme, interactive)
     } else {
@@ -3706,9 +3706,9 @@ fn tab_strip_visible(area: Rect, state: &AppState) -> bool {
         && area.width >= 30
 }
 
-fn vertical_tab_width(area: Rect, state: &AppState) -> u16 {
+fn vertical_tab_width(area: Rect, state: &AppState) -> (u16, u16) {
     if area.height < 6 {
-        return 0;
+        return (0, 0);
     }
     let available = Rect {
         width: sidebar::content_width(area, state),
@@ -3716,15 +3716,18 @@ fn vertical_tab_width(area: Rect, state: &AppState) -> u16 {
     };
     // Keep at least 64 text columns after the optional scrollbar. A
     // narrower space uses the existing horizontal strip with no lost tabs.
-    let width = transcript_content(available, state)
+    let limit = transcript_content(available, state)
         .width
         .saturating_sub(64)
-        .min(42);
-    if width >= 24 {
-        width
-    } else {
-        0
-    }
+        .min(super::display::TAB_WIDTH_MAX);
+    let minimum = tab_strip::Projection::minimum(state.tabs.open.len());
+    let width = match state.view.tab_width {
+        0 if limit >= 24 => limit.min(42),
+        0 => 0,
+        width if limit >= minimum => width.clamp(minimum, limit),
+        _ => 0,
+    };
+    (width, limit)
 }
 
 fn tab_label(
@@ -3734,6 +3737,7 @@ fn tab_label(
     tab: &super::tabs::Tab,
     slot: usize,
     interactive: bool,
+    compact: bool,
 ) -> Span<'static> {
     let selected = Some(tab.id) == state.session_id;
     let color = if selected {
@@ -3755,8 +3759,23 @@ fn tab_label(
     };
     let draft = if state.tab_has_draft(tab.id) { "*" } else { "" };
     let worker = if tab.parent.is_some() { "↳ " } else { "" };
-    let title = format!(" {}{draft}{unread} {worker}{}", index + 1, tab.title);
-    let clipped = truncate_display(&title, slot.saturating_sub(1));
+    let clipped = if compact {
+        // Preserve tab identity and the most urgent indicator in four
+        // cells, even without color, mouse capture or enhanced key events.
+        let marker = if selected { ">" } else { " " };
+        let activity = match state.tabs.running.get(&tab.id) {
+            Some(activity) if activity.waiting => "?",
+            Some(_) => "~",
+            None if tab.unread => "!",
+            None if !draft.is_empty() => "*",
+            None if tab.parent.is_some() => "^",
+            None => "",
+        };
+        format!("{marker}{}{activity}", index + 1)
+    } else {
+        let title = format!(" {}{draft}{unread} {worker}{}", index + 1, tab.title);
+        truncate_display(&title, slot.saturating_sub(1))
+    };
     let pad = slot.saturating_sub(Span::raw(&clipped).width());
     let label = format!("{clipped}{}", " ".repeat(pad));
     if interactive && state.tab_pointer.highlighted(tab.id) {
@@ -3768,6 +3787,7 @@ fn tab_label(
 fn render_tab_column(
     frame: &mut Frame,
     area: Rect,
+    width_limit: u16,
     state: &AppState,
     theme: &Theme,
     interactive: bool,
@@ -3776,13 +3796,14 @@ fn render_tab_column(
     let active = tabs
         .iter()
         .position(|tab| Some(tab.id) == state.session_id)?;
-    let block = Block::new()
+    let compact = area.width < super::display::TAB_WIDTH_NAMES;
+    let mut block = Block::new()
         .borders(Borders::RIGHT)
         .border_style(Style::new().fg(theme.border))
         .style(Style::new().bg(theme.surface));
     let inner = block.inner(area);
     let mut map = if interactive {
-        tab_strip::Projection::new(inner, state)
+        tab_strip::Projection::new(inner, frame.area(), width_limit, state)
     } else {
         None
     };
@@ -3793,16 +3814,26 @@ fn render_tab_column(
         .len()
         .min(height.saturating_sub(1 + usize::from(overflow)));
     let start = active.saturating_sub(count / 2).min(tabs.len() - count);
-    let mut header = format!(" Open tabs · {}", tabs.len());
+    let mut header = if compact {
+        "Tabs".to_owned()
+    } else if width < 18 {
+        format!("Tabs {}", tabs.len())
+    } else {
+        format!(" Open tabs · {}", tabs.len())
+    };
     if start > 0 {
-        header.push_str(&format!("  ↑{start}"));
+        if compact {
+            header = format!("↑{start}");
+        } else {
+            header.push_str(&format!("  ↑{start}"));
+        }
     }
     let mut lines = vec![Line::styled(
         header,
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
     )];
     for (index, tab) in tabs.iter().enumerate().skip(start).take(count) {
-        let span = tab_label(state, theme, index, tab, width, map.is_some());
+        let span = tab_label(state, theme, index, tab, width, map.is_some(), compact);
         if let Some(map) = &mut map {
             map.add(index, tab.identity(), 0, lines.len(), span.width());
         }
@@ -3815,10 +3846,24 @@ fn render_tab_column(
         } else {
             format!("↓{below}  ")
         };
-        lines.push(Line::styled(
-            format!(" {more}Ctrl+X T all tabs"),
-            theme.muted_style(),
-        ));
+        let footer = if compact && below != 0 {
+            more
+        } else if width < 10 {
+            "^X T".to_owned()
+        } else {
+            format!(" {more}Ctrl+X T all tabs")
+        };
+        lines.push(Line::styled(footer, theme.muted_style()));
+    }
+    if let Some(proposed) = map.as_ref().and_then(|map| state.tab_pointer.preview(map)) {
+        let style = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+        let text = if compact {
+            format!("↔{proposed}")
+        } else {
+            format!("↔ {proposed} cols")
+        };
+        lines[0] = Line::styled(text, style);
+        block = block.border_style(style);
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
     map
@@ -3836,7 +3881,7 @@ fn render_tab_strip(
         .iter()
         .position(|tab| Some(tab.id) == state.session_id)?;
     let mut map = if interactive {
-        tab_strip::Projection::new(area, state)
+        tab_strip::Projection::new(area, frame.area(), 0, state)
     } else {
         None
     };
@@ -3857,7 +3902,7 @@ fn render_tab_strip(
     let mut column = line.iter().map(Span::width).sum::<usize>();
     for (offset, tab) in tabs.iter().skip(start).take(count).enumerate() {
         let index = start + offset;
-        let span = tab_label(state, theme, index, tab, slot, map.is_some());
+        let span = tab_label(state, theme, index, tab, slot, map.is_some(), false);
         if let Some(map) = &mut map {
             map.add(index, tab.identity(), column, 0, span.width());
         }

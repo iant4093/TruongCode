@@ -1005,6 +1005,48 @@ async fn mini_pty_scrollbar_drag_tracks_only_the_fullscreen_transcript() {
 }
 
 #[test]
+fn terminal_tab_border_drag_persists_only_on_release_and_keeps_titles_private() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    let path = paths.data_dir.join("tui-view.json");
+    let original = r#"{"tab_strip":"always","vertical_tabs":true}"#;
+    fs::write(&path, original).unwrap();
+    let mut term = Pty::launch_mode(root.path(), "http://127.0.0.1:1", &["tui"], None, None);
+    term.wait(ENTER);
+    term.wait("Open tabs · 1");
+    term.wait("RECENT_REPLY");
+    // SGR coordinates are one-based. The initial column is 42 cells.
+    term.send(b"\x1b[<0;42;3M");
+    term.wait("42 cols");
+    term.send(b"\x1b[<32;5;3M");
+    term.wait("5 cols");
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    term.send(b"\x1b[<0;5;3m");
+    term.wait("Tabs");
+    let saved = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&saved).unwrap()["tab_width"],
+        5
+    );
+    assert!(!saved.contains("private_title") && !saved.contains("RECENT_REPLY"));
+    term.resize(30, 68);
+    term.wait("private_title");
+    term.resize(30, 100);
+    term.wait("Tabs");
+    term.wait("RECENT_REPLY");
+    term.shutdown();
+    let public = Pty::primary(&term.bytes);
+    for private in ["RECENT_REPLY", "private_title", "42 cols", "5 cols"] {
+        assert!(!public.contains(private));
+    }
+}
+
+#[test]
 fn terminal_vertical_tabs_keep_session_titles_private_across_resize_and_keyboard_switching() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -1401,12 +1443,8 @@ fn mini_pty_shell_cancel_can_return_by_f12_without_logging_output() {
     }
 }
 
-#[test]
-fn mini_pty_diff_file_navigation_keeps_clicks_and_filter_results_private() {
-    let root = tempfile::tempdir().unwrap();
-    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);
-    term.wait("Scrollback on");
-    let project = root.path().join("project");
+fn review_repository(root: &Path) -> std::path::PathBuf {
+    let project = root.join("project");
     for args in [
         &["init", "-q", "-b", "main"][..],
         &["add", "greeting.txt", "opencode.toml"],
@@ -1416,7 +1454,7 @@ fn mini_pty_diff_file_navigation_keeps_clicks_and_filter_results_private() {
         let status = Command::new("git")
             .current_dir(&project)
             .env_clear()
-            .env("HOME", root.path())
+            .env("HOME", root)
             .env("PATH", "/usr/bin:/bin")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .args([
@@ -1432,6 +1470,69 @@ fn mini_pty_diff_file_navigation_keeps_clicks_and_filter_results_private() {
             .unwrap();
         assert!(status.success());
     }
+    project
+}
+
+#[test]
+fn wrapped_review_reaches_the_tail_after_resizing_in_mini_and_full_screen() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--no-replay"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        let project = review_repository(root.path());
+        let source = format!("FIRSTZZZ {} ENDZZQ\n", "words and spaces ".repeat(21));
+        let file = project.join("PRIVATE_REVIEW.rs");
+        fs::write(&file, &source).unwrap();
+        term.send(b"/diff worktree\r");
+        term.wait("Git worktree changes");
+        term.wait("FIRSTZZZ");
+        term.wait("w Wrap");
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("ENDZZQ"));
+        term.send(b"w");
+        term.wait("ENDZZQ");
+        term.send(b"v");
+        term.wait("Split");
+        term.resize(11, 40);
+        term.wait("Wrap · Unified");
+        term.send(b"G");
+        term.wait("ENDZZQ");
+        term.resize(30, 120);
+        term.wait("Wrap · Split");
+        term.send(b"q");
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "Git worktree changes",
+            "FIRSTZZZ",
+            "PRIVATE_REVIEW",
+            "ENDZZQ",
+        ] {
+            assert!(!public.contains(private));
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), source);
+    }
+}
+
+#[test]
+fn mini_pty_diff_file_navigation_keeps_clicks_and_filter_results_private() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);
+    term.wait("Scrollback on");
+    let project = review_repository(root.path());
     for (dir, content) in [("left", "alpha\n"), ("right", "ZULU\n")] {
         fs::create_dir(project.join(dir)).unwrap();
         fs::write(project.join(dir).join("input.rs"), content).unwrap();

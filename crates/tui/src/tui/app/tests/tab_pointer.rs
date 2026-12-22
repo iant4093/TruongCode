@@ -350,6 +350,16 @@ async fn moving_a_waiting_tab_preserves_its_runner_and_the_pending_question() {
         "{:?}",
         vertical[2]
     );
+    let full = host.state.view;
+    host.state.view.tab_width = 5;
+    host.state.view.colors = crate::tui::theme::ColorMode::Never;
+    let compact = lines(&mut host, W, H);
+    assert!(
+        compact[2].starts_with(" 1?") && compact[3].starts_with(">2*"),
+        "{compact:?}"
+    );
+    assert!(!compact.concat().contains("private live draft"));
+    host.state.view = full;
     host.state.view.vertical_tabs = false;
     let frame = row(&mut host, W, H);
     let from = x(&frame, "Live");
@@ -548,6 +558,174 @@ async fn long_tab_columns_follow_key_selection_without_enabling_hidden_rows() {
     assert!(middle[4].contains("5 Choice 5"), "{middle:?}");
     assert!(!send(&mut host, Down(Left), 6, 1, KeyModifiers::NONE).await);
     assert!(!send(&mut host, Down(Left), 6, 7, KeyModifiers::NONE).await);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn vertical_width_drag_previews_before_commit_and_preserves_profiles_and_drafts() {
+    use crate::tui::display::TranscriptDisplay;
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let (mut host, ids) = vertical(&f).await;
+    let plain = KeyModifiers::NONE;
+    let previous = host.state.view;
+    let mut concurrent = previous;
+    concurrent.terminal_title = true;
+    concurrent.save(&f.paths.data_dir, Some(previous)).unwrap();
+    let cursor = host.state.composer.cursor();
+    lines(&mut host, W, H);
+    assert!(send(&mut host, Down(Left), 39, 3, plain).await);
+    assert!(send(&mut host, Drag(Left), 0, 3, plain).await);
+    assert!(lines(&mut host, W, H)[1].contains("5 cols"));
+    assert_eq!(host.state.view, previous);
+    assert_eq!(TranscriptDisplay::load(&f.paths.data_dir), concurrent);
+    assert!(send(&mut host, Up(Left), 0, 3, plain).await);
+    assert_eq!(host.state.view.tab_width, 5);
+    concurrent.tab_width = 5;
+    assert_eq!(TranscriptDisplay::load(&f.paths.data_dir), concurrent);
+    let compact = lines(&mut host, W, H);
+    assert!(
+        compact[1].starts_with("Tabs│") && compact[4].starts_with(">3*"),
+        "{compact:?}"
+    );
+    assert!(compact[2].starts_with(" 1*") && !compact[2].contains("Wide"));
+    assert_eq!(host.state.transcript_width, 99);
+    assert_eq!(host.state.composer.text(), "private gamma");
+    assert_eq!(host.state.composer.cursor(), cursor);
+    assert_eq!(order(&host), ids);
+    assert_eq!(host.session_id, ids[2]);
+    for kind in [Down(Left), Up(Left)] {
+        assert!(send(&mut host, kind, 1, 3, plain).await);
+    }
+    assert_eq!(host.session_id, ids[1]);
+    assert_eq!(host.state.composer.text(), "private beta");
+    lines(&mut host, 173, 30);
+    assert!(at(&mut host, Down(Left), 4).await);
+    assert!(at(&mut host, Drag(Left), 131).await);
+    assert!(lines(&mut host, 173, 30)[1].starts_with("↔72"));
+    assert!(at(&mut host, Up(Left), 131).await);
+    assert_eq!(host.state.view.tab_width, 72);
+    assert!(lines(&mut host, 173, 30)[1].contains("Open tabs"));
+    assert_eq!(host.state.transcript_width, 101);
+    host.state.view.sidebar = true;
+    host.state.view.scrollbar = true;
+    let limited = lines(&mut host, 131, 30);
+    assert!(limited[1].contains("Open tabs") && limited[1].contains("Session usage"));
+    assert_eq!(host.state.transcript_width, 64);
+    let narrow = lines(&mut host, 69, 20);
+    assert!(narrow[1].contains("Beta"));
+    assert_eq!(host.state.view.tab_width, 72);
+    assert_eq!(order(&host), ids);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tab_resize_requires_an_uninterrupted_matching_press_drag_and_release() {
+    use crate::tui::workspace::DirectoryId;
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let (mut host, ids) = vertical(&f).await;
+    let file = f.paths.data_dir.join("tui-view.json");
+    let original = std::fs::read(&file).unwrap();
+    let plain = KeyModifiers::NONE;
+    for reason in 0..14 {
+        lines(&mut host, W, H);
+        assert!(send(&mut host, Down(Left), 39, 3, plain).await);
+        if reason != 0 {
+            assert!(send(&mut host, Drag(Left), 4, 3, plain).await);
+        }
+        let mut release = Up(Left);
+        let mut modifiers = plain;
+        let mut x = 4;
+        match reason {
+            0 => x = 39,
+            1 => x = 5,
+            2 => release = Up(Right),
+            3 => modifiers = KeyModifiers::SHIFT,
+            4 => {
+                host.handle_terminal_event(Event::Resize(W, H)).await;
+            }
+            5 => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            6 => {
+                lines(&mut host, W + 10, H);
+            }
+            7 => {
+                send(&mut host, MouseEventKind::ScrollDown, 4, 3, plain).await;
+            }
+            8 => host.state.view.mouse_capture = false,
+            9 => host.state.view.alt_arrow_tabs = true,
+            10 => {
+                send(&mut host, Drag(Left), 4, H - 1, plain).await;
+            }
+            11 => {
+                let event = MouseEvent {
+                    kind: Up(Left),
+                    column: 4,
+                    row: 3,
+                    modifiers: plain,
+                };
+                assert_eq!(
+                    host.state.tab_mouse(event, || Some(DirectoryId {
+                        device: u64::MAX,
+                        file: u64::MAX
+                    })),
+                    Some(Vec::new())
+                );
+            }
+            12 => {
+                host.state.transcript_epoch = host.state.transcript_epoch.wrapping_add(1);
+            }
+            _ => host.state.open_help(),
+        }
+        send(&mut host, release, x, 3, modifiers).await;
+        host.state.view.mouse_capture = true;
+        host.state.view.alt_arrow_tabs = false;
+        assert_eq!(
+            host.state.view.tab_width, 0,
+            "unexpected resize at {reason}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(order(&host), ids);
+        assert_eq!(host.session_id, ids[2]);
+    }
+    assert_eq!(host.state.composer.text(), "private gamma");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tab_width_is_keyboard_accessible_without_mouse_and_keeps_numeric_status() {
+    use crate::tui::display::Setting;
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let (mut host, ids) = vertical(&f).await;
+    host.state.view.mouse_capture = false;
+    host.state.composer.clear();
+    submit_draft(&mut host, "/settings tab width").await;
+    assert!(
+        matches!(&host.state.overlay,Overlay::Settings(menu) if menu.choice()==Some(Setting::TabWidth))
+    );
+    assert!(lines(&mut host, W, H).concat().contains("Tab width"));
+    super::display::press(&mut host, KeyCode::Right).await;
+    super::display::press(&mut host, KeyCode::F(3)).await;
+    let compact = lines(&mut host, 69, H);
+    assert!(
+        compact[1].starts_with("Tabs│") && compact[4].starts_with(">3"),
+        "{compact:?}"
+    );
+    assert_eq!(host.state.transcript_width, 64);
+    assert_eq!(host.state.view.tab_width, 5);
+    assert!(!at(&mut host, Down(Left), 4).await);
+    host_key(&mut host, KeyCode::Char('2'), KeyModifiers::CONTROL).await;
+    assert_eq!(host.session_id, ids[1]);
+    assert_eq!(host.state.composer.text(), "private beta");
+    assert!(lines(&mut host, 69, H)[3].starts_with(">2*"));
+    drop(host);
+    assert_eq!(test_host(&f).await.state.view.tab_width, 5);
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }

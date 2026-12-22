@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { DraftCheckout, WorktreeList } from '../contract';
 import {
-  CHECKOUT_CHOICES_KEY, checkoutChoices, checkoutRoot, recallCheckout, saveCheckoutChoice,
+  CHECKOUT_CHOICES_KEY, changedDraftCheckout, checkoutChoices, checkoutRoot, recallCheckout, saveCheckoutChoice,
 } from '../lib/worktreeChoice';
 
 const receipt = (repo_root: string, path = repo_root): DraftCheckout => ({
@@ -37,6 +37,22 @@ describe('per-project new chat checkout selection', () => {
     expect(recallCheckout(inventory(main, linked), main, source, source)).toBe(false);
     expect(checkoutRoot(inventory(main, linked), main + '/subdir')).toBeUndefined();
     expect(checkoutRoot(inventory(main, linked), main.toLowerCase())).toBeUndefined();
+  });
+
+  it('only offers changed destinations from the main checkout and never narrows a linked project', () => {
+    const rows = inventory(root, target);
+    const fresh = { repo_root: root, project_id: current.project_id, create: true as const };
+    expect(changedDraftCheckout(rows, root, [], [fresh])).toEqual(fresh);
+    expect(changedDraftCheckout(rows, root, [fresh], [saved])).toEqual(saved);
+    expect(changedDraftCheckout(rows, root, [fresh], [current])).toBeUndefined();
+    expect(changedDraftCheckout(rows, root, [current], [saved])).toBeUndefined();
+    expect(changedDraftCheckout(rows, root, [current], [{ ...fresh, project_id: '8-8' }])).toBeUndefined();
+    expect(changedDraftCheckout(rows, root, [fresh], [])).toBeUndefined();
+    expect(changedDraftCheckout(rows, root, [], [receipt(other)])).toBeUndefined();
+    expect(changedDraftCheckout(inventory(root, target, target), target, [], [fresh])).toBeUndefined();
+    expect(changedDraftCheckout(rows, root + '/subdir', [], [fresh])).toBeUndefined();
+    rows.worktrees[1]!.prunable = true;
+    expect(changedDraftCheckout(rows, root, [], [saved])).toBeUndefined();
   });
 
   it('rejects stale inventories, removed, renamed and replaced checkouts and other repositories', () => {

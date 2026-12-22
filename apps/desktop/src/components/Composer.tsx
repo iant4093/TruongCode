@@ -1147,6 +1147,9 @@ function ComposerImpl({
       // App clears the slash text (or fills a template) and bumps focusSignal;
       // keep focus here too so the mouse path does not lose the caret.
       onCommand(item.command);
+      // This action moves focus into the Inspector, even when its module
+      // is still loading. Do not move it back to the composer afterward.
+      if (item.command.builtin && item.command.name === 'todos') return;
       queueMicrotask(() => {
         const textarea = textareaRef.current;
         if (editablePrompt(textarea) && !textarea.closest('[inert]')) textarea.focus();

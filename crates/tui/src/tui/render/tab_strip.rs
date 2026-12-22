@@ -1,7 +1,7 @@
 //! Only the unobscured, interactive frame can install pointer targets.
 //! The capture holds IDs and cell coordinates, never titles or draft text.
 use crate::tui::{
-    display::TranscriptDisplay,
+    display::{TranscriptDisplay, TAB_WIDTH_MIN},
     state::{AppState, Effect, TabAction},
     tabs::Identity,
     workspace::DirectoryId,
@@ -20,6 +20,8 @@ struct Hit {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Projection {
     area: Rect,
+    viewport: Rect,
+    width_limit: u16,
     owner: Uuid,
     epoch: u64,
     count: usize,
@@ -28,12 +30,25 @@ pub(super) struct Projection {
 }
 
 impl Projection {
-    pub(super) fn new(area: Rect, state: &AppState) -> Option<Self> {
+    // Reserve the current marker, complete tab number, one status
+    // character and the border even with a three-digit tab index.
+    pub(super) fn minimum(count: usize) -> u16 {
+        TAB_WIDTH_MIN.max(count.to_string().len() as u16 + 3)
+    }
+
+    pub(super) fn new(
+        area: Rect,
+        viewport: Rect,
+        width_limit: u16,
+        state: &AppState,
+    ) -> Option<Self> {
         if !state.tab_pointer_ready() {
             return None;
         }
         Some(Self {
             area,
+            viewport,
+            width_limit,
             owner: state.session_id?,
             epoch: state.transcript_epoch,
             count: state.tabs.open.len(),
@@ -83,6 +98,17 @@ impl Projection {
                     .is_some_and(|tab| tab.identity() == hit.owner)
             })
     }
+    fn width_at(&self, point: Position) -> Option<u16> {
+        let min = Self::minimum(self.count);
+        if self.width_limit < min
+            || !self.viewport.contains(point)
+            || !(self.area.top()..self.area.bottom()).contains(&point.y)
+        {
+            return None;
+        }
+        Some((point.x.saturating_sub(self.area.x) + 1).clamp(min, self.width_limit))
+    }
+
     fn hit(&self, event: MouseEvent) -> Option<Uuid> {
         let cell = Position::new(event.column, event.row);
         self.hits
@@ -100,10 +126,17 @@ struct Press {
     drag: Option<Uuid>,
 }
 
+#[derive(Debug)]
+struct Resize {
+    profile: DirectoryId,
+    target: Option<Position>,
+}
+
 #[derive(Debug, Default)]
 pub(in crate::tui) struct Pointer {
     map: Option<Projection>,
     press: Option<Press>,
+    resize: Option<Resize>,
 }
 
 impl Pointer {
@@ -113,9 +146,22 @@ impl Pointer {
     pub(super) fn bind(&mut self, map: Option<Projection>) {
         if self.map != map {
             self.press = None;
+            self.resize = None;
         }
         self.map = map;
     }
+    pub(super) fn preview(&self, projection: &Projection) -> Option<u16> {
+        let resize = self.resize.as_ref()?;
+        if self.map.as_ref() != Some(projection) {
+            return None;
+        }
+        resize
+            .target
+            .map_or(Some(projection.area.width + 1), |point| {
+                projection.width_at(point)
+            })
+    }
+
     pub(super) fn highlighted(&self, id: Uuid) -> bool {
         self.press
             .as_ref()
@@ -143,6 +189,44 @@ impl AppState {
         if !map.current(self) || !self.tab_pointer_ready() {
             self.tab_pointer.clear();
             return None;
+        }
+        let point = Position::new(event.column, event.row);
+        if let Some(mut resize) = self.tab_pointer.resize.take() {
+            // Keep the geometry frozen while previewing the new width.
+            // Reflow and persist only a matching release after a drag.
+            if event.modifiers.is_empty() {
+                if let Some(width) = map.width_at(point) {
+                    match event.kind {
+                        MouseEventKind::Drag(MouseButton::Left) => {
+                            resize.target = Some(point);
+                            self.tab_pointer.resize = Some(resize);
+                        }
+                        MouseEventKind::Up(MouseButton::Left)
+                            if resize.target == Some(point)
+                                && width != map.area.width + 1
+                                && profile() == Some(resize.profile) =>
+                        {
+                            self.view.tab_width = width;
+                            self.tab_pointer.clear();
+                            self.reanchor_view();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return Some(Vec::new());
+        }
+        if event.kind == MouseEventKind::Down(MouseButton::Left)
+            && event.modifiers.is_empty()
+            && event.column == map.area.right()
+            && map.width_at(point).is_some()
+        {
+            self.tab_pointer.press = None;
+            self.tab_pointer.resize = profile().map(|profile| Resize {
+                profile,
+                target: None,
+            });
+            return Some(Vec::new());
         }
         let id = map.hit(event);
         let pointer = &mut self.tab_pointer;

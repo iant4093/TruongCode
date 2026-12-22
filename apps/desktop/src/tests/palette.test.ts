@@ -851,3 +851,14 @@ it('offers context usage independently from chat edits and workspace reports', (
   expect(usage({ contextUsage: undefined })).toBeUndefined();
   expect(usage({})?.label).toBe('View context usage');
 });
+
+it('finds the working plan during a running turn and carries the current blocking reason', () => {
+  const commands = paletteCommands(commandInput({ workingPlan: {}, busy: true }));
+  const plan = commands.find((item) => item.id === 'show-working-plan');
+  expect(plan).toMatchObject({ label: 'Show working plan', disabled: false });
+  for (const query of ['/todos', 'tasks', 'checklist', 'working plan']) {
+    expect(filterPaletteCommands(commands, query)).toContain(plan);
+  }
+  const blocked = paletteCommands(commandInput({ workingPlan: { blocked: 'Finish editing' } }));
+  expect(blocked.find((item) => item.id === 'show-working-plan')?.disabledReason).toBe('Finish editing');
+});

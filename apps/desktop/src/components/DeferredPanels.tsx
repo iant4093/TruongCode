@@ -76,8 +76,14 @@ export const FilesPanel = memo(function FilesPanel(props: FilesProps) {
 
 export function Inspector(props: ComponentProps<typeof import('./Inspector').Inspector>) {
   const { Component, ...loading } = useLocalFeature(inspector, props.open);
+  // Keep Escape in the dock while loading, including during a running turn.
+  const pending = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (props.open && pending.current) props.revealPlan?.(pending.current);
+  }, [props.open, props.revealPlan]);
   if (Component) return <Component {...props} />;
-  return <section className="dock-panel inspector-panel" id="dock-panel-inspector" role="tabpanel"
+  return <section ref={pending} tabIndex={-1} className="dock-panel inspector-panel"
+    id="dock-panel-inspector" role="tabpanel"
     aria-labelledby="dock-tab-inspector" hidden={!props.open} inert={!props.open} data-dock-panel="inspector">
     {props.open && <PanelStatus name="Inspector" {...loading} />}
   </section>;

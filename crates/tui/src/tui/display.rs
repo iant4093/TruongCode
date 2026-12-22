@@ -14,6 +14,9 @@ pub(super) mod settings;
 const SETTINGS: &str = "tui-view.json";
 const LOCK: &str = ".tui-view.lock";
 const MAX_SETTINGS_BYTES: u64 = 4096;
+pub(super) const TAB_WIDTH_MIN: u16 = 5;
+pub(super) const TAB_WIDTH_MAX: u16 = 72;
+pub(super) const TAB_WIDTH_NAMES: u16 = 12;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,6 +107,7 @@ pub(super) struct TranscriptDisplay {
     pub diff_layout: DiffLayout,
     pub diff_tree: bool,
     pub diff_continuous: bool,
+    pub review_wrap: bool,
     pub keep_position: bool,
     pub animations: bool,
     pub terminal_title: bool,
@@ -117,6 +121,8 @@ pub(super) struct TranscriptDisplay {
     pub prompt_hints: bool,
     tab_strip: TabStrip,
     pub vertical_tabs: bool,
+    // Zero keeps the automatic layout. Explicit widths include the border.
+    pub tab_width: u16,
     pub mouse_capture: bool,
     wheel_quarters: u8,
     acceleration: bool,
@@ -142,6 +148,7 @@ impl Default for TranscriptDisplay {
             diff_layout: DiffLayout::default(),
             diff_tree: true,
             diff_continuous: false,
+            review_wrap: false,
             keep_position: false,
             animations: true,
             terminal_title: false,
@@ -155,6 +162,7 @@ impl Default for TranscriptDisplay {
             prompt_hints: true,
             tab_strip: TabStrip::default(),
             vertical_tabs: false,
+            tab_width: 0,
             mouse_capture: true,
             wheel_quarters: (super::state::MOUSE_SCROLL_LINES * 4) as u8,
             acceleration: false,
@@ -188,6 +196,7 @@ pub(super) enum Setting {
     LeaderDigits,
     AltArrows,
     TabLayout,
+    TabWidth,
     CursorShape,
     CursorBlink,
     Title,
@@ -198,13 +207,14 @@ pub(super) enum Setting {
     DiffLayout,
     DiffTree,
     DiffContinuous,
+    ReviewWrap,
     Bell,
     ImagePreviews,
     Sidebar,
 }
 
 impl Setting {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 35] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -236,6 +246,8 @@ impl Setting {
         Self::TabLayout,
         Self::CursorShape,
         Self::CursorBlink,
+        Self::ReviewWrap,
+        Self::TabWidth,
         // Keep the Mini controls anchored to End and End, Up.
         Self::TurnSummary,
         Self::Colors,
@@ -254,6 +266,7 @@ impl Setting {
             Self::DiffLayout => "Diff layout",
             Self::DiffTree => "Diff file tree",
             Self::DiffContinuous => "Continuous diff",
+            Self::ReviewWrap => "Review wrap",
             Self::OnSend => "Scroll on send",
             Self::Animations => "Animations",
             Self::Hints => "Shortcut hints",
@@ -266,6 +279,7 @@ impl Setting {
             Self::LeaderDigits => "Leader digits",
             Self::AltArrows => "Alt+↑ / ↓",
             Self::TabLayout => "Tab layout",
+            Self::TabWidth => "Tab width",
             Self::CursorShape => "Cursor shape",
             Self::CursorBlink => "Cursor blink",
             Self::Title => "Terminal title",
@@ -292,7 +306,8 @@ impl Setting {
             Self::Thinking => "Low verbosity summarizes thoughts even when shown.",
             Self::Tools => "Hide tool arguments, diffs and results together.",
             Self::Markdown => "Switch replies between rendered Markdown and source.",
-            Self::Diffs => "Wrap at words or columns, or clip lines with an ellipsis.",
+            Self::Diffs => "Wrap inline tool diffs at words or columns, or clip lines with an ellipsis.",
+            Self::ReviewWrap => "Wrap long lines in /diff. Press w in a review to toggle wrapping for that review.",
             Self::DiffLayout => match view.diff_layout {
                 DiffLayout::Unified => "Open /diff in one column. Press v to switch for this review.",
                 DiffLayout::Auto => "Split wide reviews when both columns and the file list fit.",
@@ -327,7 +342,8 @@ impl Setting {
             Self::ExtraLeader => "Also start Ctrl+X shortcuts with F11 if your terminal passes it through. F11 then ? shows the guide.",
             Self::LeaderDigits => "Ctrl+X then 1…9 opens a tab or pinned chat. 0 stays tab 10. Ctrl+digits and Alt+digits stay independent.",
             Self::AltArrows => "Move between sent prompts or open tabs. Alt+Shift+↑ / ↓ still visits unread tabs.",
-            Self::TabLayout => "Vertical lists tabs on the left. Narrow windows use the horizontal strip. Ctrl+X T opens all tabs.",
+            Self::TabLayout => "Vertical lists tabs on the left. Drag the right border or set Tab width. Ctrl+X T opens all tabs.",
+            Self::TabWidth => "For vertical tabs, choose Auto or 5–72 columns. Below 12 shows numbers and activity. Chat keeps 64 columns.",
         }
     }
 }
@@ -342,6 +358,7 @@ impl TranscriptDisplay {
         if (1..=40).contains(&view.wheel_quarters)
             && (250..=10_000).contains(&view.leader_ms)
             && view.leader_ms.is_multiple_of(250)
+            && (view.tab_width == 0 || (TAB_WIDTH_MIN..=TAB_WIDTH_MAX).contains(&view.tab_width))
         {
             Ok(view)
         } else {
@@ -382,6 +399,9 @@ impl TranscriptDisplay {
             if values.get("bell").is_some_and(|v| v == "off") {
                 values.remove("bell");
             }
+            if values.get("tab_width").and_then(|v| v.as_u64()) == Some(0) {
+                values.remove("tab_width");
+            }
             if values.get("cursor_shape").is_some_and(|v| v == "default") {
                 values.remove("cursor_shape");
             }
@@ -389,6 +409,7 @@ impl TranscriptDisplay {
                 "cursor_blink",
                 "image_previews",
                 "diff_continuous",
+                "review_wrap",
                 "f11_leader",
                 "leader_pins",
                 "alt_arrow_tabs",
@@ -476,6 +497,7 @@ impl TranscriptDisplay {
             },
             Setting::DiffTree => toggle(self.diff_tree),
             Setting::DiffContinuous => toggle(self.diff_continuous),
+            Setting::ReviewWrap => toggle(self.review_wrap),
             Setting::Diffs => match self.diff_wrap {
                 DiffWrap::Word => "Word",
                 DiffWrap::Column => "Column",
@@ -512,6 +534,11 @@ impl TranscriptDisplay {
                 CursorShape::Underline => "Underline",
             },
             Setting::CursorBlink => toggle(self.cursor_blink),
+            Setting::TabWidth => match self.tab_width {
+                0 => "Auto",
+                n if n < TAB_WIDTH_NAMES => return format!("Compact {n}"),
+                n => return format!("{n} cols"),
+            },
             Setting::TabLayout => {
                 if self.vertical_tabs {
                     "Vertical"
@@ -593,6 +620,7 @@ impl TranscriptDisplay {
             ),
             Setting::DiffTree => self.diff_tree = !self.diff_tree,
             Setting::DiffContinuous => self.diff_continuous = !self.diff_continuous,
+            Setting::ReviewWrap => self.review_wrap = !self.review_wrap,
             Setting::Diffs => cycle(
                 &mut self.diff_wrap,
                 [DiffWrap::Word, DiffWrap::Column, DiffWrap::Off],
@@ -641,6 +669,15 @@ impl TranscriptDisplay {
             Setting::LeaderDigits => self.leader_pins = !self.leader_pins,
             Setting::AltArrows => self.alt_arrow_tabs = !self.alt_arrow_tabs,
             Setting::TabLayout => self.vertical_tabs = !self.vertical_tabs,
+            Setting::TabWidth => {
+                self.tab_width = match (self.tab_width, reverse) {
+                    (0, true) => TAB_WIDTH_MAX,
+                    (0, false) => TAB_WIDTH_MIN,
+                    (TAB_WIDTH_MIN, true) | (TAB_WIDTH_MAX, false) => 0,
+                    (n, true) => n.saturating_sub(1),
+                    (n, false) => n.saturating_add(1),
+                };
+            }
             Setting::CursorShape => cycle(
                 &mut self.cursor_shape,
                 [
@@ -745,6 +782,7 @@ impl AppState {
                 | Setting::Sidebar
                 | Setting::Tabs
                 | Setting::TabLayout
+                | Setting::TabWidth
                 | Setting::Exploration
                 | Setting::Summaries
                 | Setting::TurnSummary

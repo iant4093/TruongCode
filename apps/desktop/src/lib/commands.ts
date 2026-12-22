@@ -62,6 +62,7 @@ export const RESERVED_COMMAND_NAMES: readonly string[] = [
   'reload',
   'btw',
   'goal',
+  'todos',
 ];
 
 /** Editable state of the New/Edit command dialog. */

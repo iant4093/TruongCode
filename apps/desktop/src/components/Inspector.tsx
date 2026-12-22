@@ -3,7 +3,7 @@
 // output and unified diff) followed by the working plan, LSP diagnostics and
 // workspace warnings. The dock owns the tab strip, close control and width;
 // this panel no longer renders its own heading/close button.
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -90,11 +90,17 @@ export interface InspectorProps {
   tool: ToolStepView | null;
   todos: readonly TodoItem[];
   todoSummary?: { done: number; total: number };
+  revealPlan?: (target: HTMLElement) => void;
   warnings: readonly string[];
   diagnostics: Record<string, LspDiagnostic[]>;
 }
 
-function InspectorImpl({ open, tool, todos, todoSummary, warnings, diagnostics }: InspectorProps) {
+function InspectorImpl({ open, tool, todos, todoSummary, revealPlan, warnings, diagnostics }: InspectorProps) {
+  const planRef = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (open && planRef.current) revealPlan?.(planRef.current);
+  }, [open, revealPlan]);
+
   const [tab, setTab] = useState<InspectorTab>('output');
   const trackedCallId = useRef<string | null>(null);
   const trackedHadDiff = useRef(false);
@@ -270,39 +276,46 @@ function InspectorImpl({ open, tool, todos, todoSummary, warnings, diagnostics }
             />
           )}
 
-          {todos.length > 0 && (
-            <section className="inspector-section" aria-labelledby="inspector-plan-title">
+          {(todos.length > 0 || revealPlan) && (
+            <section ref={planRef} tabIndex={-1} className="inspector-section inspector-plan"
+              aria-labelledby="inspector-plan-title">
               <div className="inspector-section-head">
                 <h3 id="inspector-plan-title">Working plan</h3>
-                <span className="muted tabular">
-                  {plan.done}/{plan.total} done
-                </span>
+                {todos.length > 0 && (
+                  <span className="muted tabular">{plan.done}/{plan.total} done</span>
+                )}
               </div>
-              <div
-                className="progress-bar"
-                role="progressbar"
-                aria-label="Working plan progress"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={planPercent}
-                aria-valuetext={`${plan.done} of ${plan.total} tasks done`}
-              >
-                <div style={{ width: `${planPercent}%` }} />
-              </div>
-              {plan.total > todos.length && (
-                <p className="muted inspector-note">Showing the first {todos.length} tasks.</p>
+              {todos.length === 0 ? (
+                <p className="muted inspector-note" role="status">No tasks to show for this chat.</p>
+              ) : (
+                <>
+                  <div
+                    className="progress-bar"
+                    role="progressbar"
+                    aria-label="Working plan progress"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={planPercent}
+                    aria-valuetext={`${plan.done} of ${plan.total} tasks done`}
+                  >
+                    <div style={{ width: `${planPercent}%` }} />
+                  </div>
+                  {plan.total > todos.length && (
+                    <p className="muted inspector-note">Showing the first {todos.length} tasks.</p>
+                  )}
+                  <ul className="todo-list">
+                    {todos.map((todo, index) => (
+                      <li key={index} className={`todo todo-${todo.status}`}>
+                        <span className="todo-icon">
+                          <TodoIcon status={todo.status} />
+                        </span>
+                        <bdi className="todo-text">{todo.content}</bdi>
+                        <span className="sr-only">{todoStatusLabel(todo.status)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </>
               )}
-              <ul className="todo-list">
-                {todos.map((todo, index) => (
-                  <li key={index} className={`todo todo-${todo.status}`}>
-                    <span className="todo-icon">
-                      <TodoIcon status={todo.status} />
-                    </span>
-                    <bdi className="todo-text">{todo.content}</bdi>
-                    <span className="sr-only">{todoStatusLabel(todo.status)}</span>
-                  </li>
-                ))}
-              </ul>
             </section>
           )}
 

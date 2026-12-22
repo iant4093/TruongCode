@@ -88,6 +88,7 @@ import {
   type BrowserState,
 } from '../contract';
 import {
+  activeDownloadTab,
   downloadActionReasons,
   downloadCopy,
   downloadCounts,
@@ -153,7 +154,7 @@ export const BrowserPanel = memo(function BrowserPanel({
   open, active, onQuote, quoteScope, keymap, onClose, session, interrupted,
 }: BrowserPanelProps & { session: BrowserSession; interrupted: RefObject<boolean> }) {
   const {
-    frames, browser, browserRef, commit, tabsLoaded, draft, setDraft, error, setError, selectionTicket, editingRef,
+    frames, browser, browserRef, commit, changedTabs, tabsLoaded, draft, setDraft, error, setError, selectionTicket, editingRef,
     addressOwner, addressReview, setAddressReview,
     downloadList, downloadListRef, commitDownloads, downloadsOpenRef, downloadsSeqRef, downloadsNotice, setDownloadsNotice,
     downloadsNoticeError, setDownloadsNoticeError,
@@ -177,6 +178,10 @@ export const BrowserPanel = memo(function BrowserPanel({
   const [harBusy, setHarBusy] = useState(false);
   // T95: manager-level Downloads sheet (list, live events, clear/open/reveal).
   const [downloadsOpen, setDownloadsOpen] = useState(false);
+  const [downloadsThisTab, setDownloadsThisTab] = useState(false);
+  const downloadsThisTabRef = useRef(false);
+  const downloadTab = activeDownloadTab(browser);
+  const scopedTab = downloadsOpen && downloadsThisTab ? downloadTab : undefined;
   const [downloadsLoading, setDownloadsLoading] = useState(false);
   const [downloadsClearing, setDownloadsClearing] = useState(false);
   const [downloadsError, setDownloadsError] = useState('');
@@ -192,10 +197,18 @@ export const BrowserPanel = memo(function BrowserPanel({
     return () => { canPollRef.current = false; };
   }, [canPoll]);
   const autoOpenRef = useRef(false);
+  const deferredForDownloads = useRef(false);
   const diagnosticsOpenRef = useRef(false);
   diagnosticsOpenRef.current = diagnosticsOpen;
   downloadsOpenRef.current = downloadsOpen;
   const downloadView = useRef(0);
+  const priorScope = useRef(scopedTab);
+  useLayoutEffect(() => {
+    if (priorScope.current === scopedTab) return;
+    priorScope.current = scopedTab;
+    downloadView.current += 1;
+    setDownloadsNotice('');
+  }, [scopedTab, setDownloadsNotice]);
   useLayoutEffect(() => {
     if (!canPoll || !downloadsOpen) downloadView.current += 1;
   }, [canPoll, downloadsOpen]);
@@ -269,22 +282,35 @@ export const BrowserPanel = memo(function BrowserPanel({
   // fresh blank tab backend-side, so this only runs when zero tabs exist.
   useEffect(() => {
     if (!canPoll || !tabsLoaded || domBlocked || domOverlayOpen(document)) return;
-    if (browserRef.current.tabs.length > 0 || autoOpenRef.current) return;
+    if (browserRef.current.tabs.length > 0) {
+      deferredForDownloads.current = false;
+      return;
+    }
+    // A close-all event while inspecting retained downloads must not open
+    // another tab underneath the sheet or steal focus when it is dismissed.
+    if (downloadsOpen) {
+      deferredForDownloads.current = true;
+      return;
+    }
+    if (autoOpenRef.current) return;
+    const focusAddress = !deferredForDownloads.current;
+    deferredForDownloads.current = false;
     autoOpenRef.current = true;
     const ticket = controlTicket.current;
     openBrowserTab()
       .then((next) => {
         autoOpenRef.current = false;
         if (next.tabs.length > 0 && commit(next)) {
-          if (ticket === controlTicket.current && !interrupted.current && !next.page_open && canPollRef.current &&
-              !editingRef.current && !domOverlayOpen(document)) inputRef.current?.focus();
+          if (focusAddress && !downloadsOpenRef.current && ticket === controlTicket.current &&
+              !interrupted.current && !next.page_open && canPollRef.current && !editingRef.current &&
+              !domOverlayOpen(document)) inputRef.current?.focus();
         }
       })
       .catch((reason: unknown) => {
         autoOpenRef.current = false;
         setError(describeBrowserError(reason));
       });
-  }, [canPoll, domBlocked, tabsLoaded, browser.tabs.length, commit]);
+  }, [canPoll, domBlocked, tabsLoaded, browser.tabs.length, commit, downloadsOpen]);
 
   const find = useBrowserFind({
     browser, current: browserRef, dockOpen: open, enabled: canPoll && !domBlocked, focusPage, notice: setNotice,
@@ -524,6 +550,8 @@ export const BrowserPanel = memo(function BrowserPanel({
     setDiagError('');
     setDownloadsError('');
     setDownloadsNotice('');
+    downloadsThisTabRef.current = false;
+    setDownloadsThisTab(false);
     setDownloadsOpen(true);
   }, []);
 
@@ -532,7 +560,17 @@ export const BrowserPanel = memo(function BrowserPanel({
     else openDownloads();
   }, [closeDownloads, openDownloads]);
 
+  function selectDownloadScope(thisTab: boolean) {
+    if (!canPollRef.current || !windowVisible() || !downloadsOpenRef.current ||
+        domOverlayOpen(document) || downloadsClearingRef.current || downloadActionBusyRef.current ||
+        (thisTab && (!downloadTab || downloadTab !== activeDownloadTab(browserRef.current)))) return;
+    downloadsThisTabRef.current = thisTab;
+    setDownloadsThisTab(thisTab);
+  }
+
   async function handleClearDownloads() {
+    // The native clear command always removes finished rows across all tabs.
+    if (downloadsThisTab || downloadsThisTabRef.current) return;
     if (!canPollRef.current || !windowVisible() || !downloadsOpenRef.current ||
         domOverlayOpen(document) || downloadsClearingRef.current || downloadActionBusyRef.current) return;
     const view = downloadView.current;
@@ -567,12 +605,17 @@ export const BrowserPanel = memo(function BrowserPanel({
 
   async function handleDownloadAction(id: string, action: 'open' | 'reveal') {
     const view = downloadView.current;
+    const tabTicket = selectionTicket.current;
     const active = () => canPollRef.current && windowVisible() && downloadsOpenRef.current &&
-      view === downloadView.current && !domOverlayOpen(document) && !downloadsClearingRef.current;
+      view === downloadView.current && !domOverlayOpen(document) && !downloadsClearingRef.current &&
+      downloadsThisTab === downloadsThisTabRef.current &&
+      (!downloadsThisTab || (downloadTab !== null && tabTicket === selectionTicket.current &&
+        downloadTab === activeDownloadTab(browserRef.current)));
     if (!active() || downloadActionBusyRef.current) return;
     const entry = downloadListRef.current.entries.find((row) => row.id === id);
     const shown = downloadList.entries.find((row) => row.id === id);
-    const reason = !entry || !shown || shown.sequence !== entry.sequence || shown.filename !== entry.filename
+    const reason = !entry || !shown || shown.sequence !== entry.sequence || shown.filename !== entry.filename ||
+      shown.tab_id !== entry.tab_id || (downloadsThisTab && entry.tab_id !== downloadTab)
       ? 'The download changed. Refresh the list before trying again.'
       : downloadActionReasons(entry, isWindowsPlatform())[action];
     if (reason) {
@@ -1066,6 +1109,8 @@ export const BrowserPanel = memo(function BrowserPanel({
             {browser.tabs.map((tab) => {
               const isActive = tab.id === browser.active_tab_id;
               const label = browserTabLabel(tab);
+              const updated = !isActive && changedTabs.includes(tab.id);
+              const activity = updated ? ' · Page changed in the background' : '';
               return (
                 <div
                   key={tab.id}
@@ -1084,8 +1129,8 @@ export const BrowserPanel = memo(function BrowserPanel({
                     aria-pressed={isActive}
                     aria-keyshortcuts="ArrowLeft ArrowRight Home End Delete"
                     onFocus={() => revealBrowserTab(strip.current, tab.id)}
-                    aria-label={`Switch to tab: ${label}`}
-                    title={tab.url.length > 0 ? `${label} — ${tab.url}` : label}
+                    aria-label={`Switch to tab: ${label}${activity}`}
+                    title={(tab.url.length > 0 ? `${label} — ${tab.url}` : label) + activity}
                     onClick={() => void selectTab(tab.id)}
                     data-browser-tab={tab.id}
                   >
@@ -1094,6 +1139,7 @@ export const BrowserPanel = memo(function BrowserPanel({
                     ) : (
                       <Globe2 size={11} aria-hidden="true" />
                     )}
+                    {updated && <span className="browser-tab-activity" data-browser-tab-activity aria-hidden="true" />}
                     <span className="browser-tab-label">{label}</span>
                   </button>
                   <button
@@ -1308,7 +1354,7 @@ export const BrowserPanel = memo(function BrowserPanel({
             aria-expanded={downloadsOpen}
             aria-controls="browser-downloads"
             aria-pressed={downloadsOpen}
-            title="Downloads: files from pages are saved to Downloads/TruongCode — Open, Reveal or clear history"
+            title="Downloads from all tabs. Open, reveal or filter by the active tab."
             onClick={toggleDownloads}
             data-browser-downloads-toggle
           >
@@ -1568,6 +1614,7 @@ export const BrowserPanel = memo(function BrowserPanel({
         {downloadsOpen && (
           <BrowserDownloads
             entries={downloadList.entries}
+            filter={{ tabId: downloadTab, thisTab: downloadsThisTab, select: selectDownloadScope }}
             loading={downloadsLoading}
             clearing={downloadsClearing}
             error={downloadsError}

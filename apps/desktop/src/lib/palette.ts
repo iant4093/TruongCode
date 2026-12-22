@@ -120,6 +120,7 @@ export type PaletteCommandId =
   | 'stop-prompt'
   | 'background-shells'
   | 'side-question'
+  | 'show-working-plan'
   | 'manage-goal'
   | 'view-context-usage'
   | 'workspace-stats'
@@ -180,6 +181,7 @@ export interface PaletteCommandInput {
   canAttachFile?: boolean;
   canBackgroundShells?: boolean;
   sideQuestion?: { blocked?: string };
+  workingPlan?: { blocked?: string };
   goal?: { blocked?: string };
   contextUsage?: { blocked?: string };
   workspaceStats?: { blocked?: string };
@@ -671,6 +673,10 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     ['text-rendering.cycle', 'font rendering'], undefined, locked ?? input.textRenderingBlocked);
   add('open-artifacts', 'Open chat artifacts', 'Browse local files and versions for this chat',
     ['artifact library', 'revisions', 'outputs'], undefined, input.artifactsBlocked ?? primaryOnly ?? locked);
+  if (input.workingPlan) {
+    add('show-working-plan', 'Show working plan', 'Review tasks and progress in the Inspector',
+      ['/todos', 'tasks', 'progress', 'checklist', 'inspector'], undefined, input.workingPlan.blocked ?? locked);
+  }
   if (input.goal) {
     add('manage-goal', 'Manage goal…', 'Review an objective, check progress, pause, resume or clear',
       ['/goal', 'objective', 'progress', 'resume', 'pause'], undefined, input.goal.blocked ?? locked);

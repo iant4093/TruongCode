@@ -17,6 +17,8 @@ pub(in crate::tui) mod bases;
 pub(in crate::tui) mod files;
 #[path = "diff/parse.rs"]
 mod parse;
+#[path = "diff/wrap.rs"]
+pub(in crate::tui) mod wrap;
 pub(in crate::tui) use parse::git::{git_path, GitChanges};
 
 #[derive(Clone, PartialEq)]
@@ -109,6 +111,9 @@ pub struct Menu {
     pub(in crate::tui) layout: DiffLayout,
     pub(in crate::tui) tree: bool,
     pub(in crate::tui) continuous: bool,
+    pub(in crate::tui) wrap: bool,
+    pub(in crate::tui) flow: wrap::Flow,
+    pub(in crate::tui) anchor: usize,
     pub(in crate::tui) filter: Option<files::Filter>,
     pub(in crate::tui) bases: Option<bases::Picker>,
     pub(in crate::tui) base: Option<bases::Base>,
@@ -149,9 +154,12 @@ impl Menu {
         }
         let split = self.side_by_side;
         let mut index = self.selected;
-        let mut line = self.files[index].position(split, self.cursor);
+        let mut line = self.flow.position(self, split);
         loop {
-            let last = self.files[index].length(split).saturating_sub(1);
+            let last = self
+                .flow
+                .len(index, &self.files[index], split)
+                .saturating_sub(1);
             let available = if down {
                 last.saturating_sub(line)
             } else {
@@ -172,12 +180,25 @@ impl Menu {
                 line = 0;
             } else {
                 index -= 1;
-                line = self.files[index].length(split).saturating_sub(1);
+                line = self
+                    .flow
+                    .len(index, &self.files[index], split)
+                    .saturating_sub(1);
             }
         }
         self.select(index);
+        if let Some(part) = self
+            .flow
+            .line(index, line)
+            .and_then(|line| line.selection(self.cursor))
+        {
+            self.cursor = part.row;
+            self.anchor = part.bytes.start;
+            return;
+        }
         let file = &self.files[index];
         if file.position(split, self.cursor) != line {
+            self.anchor = 0;
             self.cursor = if split {
                 file.pairs
                     .get(line)
@@ -192,6 +213,7 @@ impl Menu {
     fn select(&mut self, index: usize) {
         if index != self.selected {
             self.selected = index;
+            self.anchor = 0;
             self.offset = 0;
             self.page = 0;
             self.cursor = 0;
@@ -205,6 +227,7 @@ impl Menu {
         }
         self.select((self.selected + if next { 1 } else { count - 1 }) % count);
         self.cursor = 0;
+        self.anchor = 0;
         self.offset = 0;
         self.page = 0;
     }
@@ -233,6 +256,7 @@ impl Menu {
         if let Some((file, row)) = target {
             self.select(file);
             self.cursor = row;
+            self.anchor = 0;
             self.offset = 0;
         }
     }
@@ -303,10 +327,15 @@ impl Menu {
                 Char('g') => self.first_g = true,
                 Char('n' | 'p') => self.file(key.code == Char('n')),
                 Char('[' | ']') => self.hunk(key.code == Char(']')),
-                Left => self.offset = self.offset.saturating_sub(8),
-                Right => {
+                Char('w') if press => self.toggle_wrap(),
+                Left if !self.wrap => {
+                    self.anchor = 0;
+                    self.offset = self.offset.saturating_sub(8);
+                }
+                Right if !self.wrap => {
                     let last = self.current().map(|file| file.longest).unwrap_or(0);
                     if self.offset + 8 < last {
+                        self.anchor = 0;
                         self.offset += 8;
                     }
                 }
@@ -438,6 +467,9 @@ impl AppState {
             layout: self.view.diff_layout,
             tree: self.view.diff_tree,
             continuous: self.view.diff_continuous,
+            wrap: self.view.review_wrap,
+            flow: Default::default(),
+            anchor: 0,
             filter: None,
             bases: None,
             base: None,
@@ -496,14 +528,14 @@ impl AppState {
         let Some(menu) = self.displayed_diff() else {
             return Vec::new();
         };
-        let view = (menu.layout, menu.tree, menu.continuous);
+        let view = (menu.layout, menu.tree, menu.continuous, menu.wrap);
         if !self.tab_idle() || !self.native_diff("/diff") {
             return Vec::new();
         }
         self.close_overlay();
         let effects = self.request_diff_source(false, source);
         if let Overlay::Diff(menu) = &mut self.overlay {
-            (menu.layout, menu.tree, menu.continuous) = view;
+            (menu.layout, menu.tree, menu.continuous, menu.wrap) = view;
             menu.base = base;
         }
         effects

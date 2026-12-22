@@ -12,6 +12,7 @@ import type {
   BrowserDownload,
   BrowserDownloadStatus,
   BrowserDownloadsSnapshot,
+  BrowserState,
 } from '../contract';
 
 /** Empty-state title (exact copy asserted by DOM tests). */
@@ -73,6 +74,19 @@ export const BROWSER_DOWNLOADS_CLEAR_LABEL = 'Clear history';
 
 /** Download button label. */
 export const BROWSER_DOWNLOADS_TOGGLE_LABEL = 'Downloads';
+
+/** Tab captions can move, repeat, or survive a closed tab. A scoped view
+ * needs exactly one live owner and never treats a missing ID as 'All'. */
+export function activeDownloadTab(browser: Pick<BrowserState, 'active_tab_id' | 'tabs'>): string | null {
+  const id = browser.active_tab_id;
+  if (typeof id !== 'string' || !id.trim()) return null;
+  const candidates = browser.tabs.filter((tab) => tab.active || tab.id === id);
+  return candidates.length === 1 && candidates[0].active && candidates[0].id === id ? id : null;
+}
+
+export function downloadsForTab(entries: BrowserDownload[], id: string | null): BrowserDownload[] {
+  return id ? entries.filter((entry) => entry.tab_id === id) : [];
+}
 
 /** Counts derived from the current entries (manager-level, all tabs). */
 export interface BrowserDownloadCounts {
