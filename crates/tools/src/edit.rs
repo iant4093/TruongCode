@@ -27,8 +27,8 @@
 
 mod lines;
 
+use crate::file_io;
 use std::borrow::Cow;
-use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
@@ -195,16 +195,10 @@ impl Tool for EditTool {
             .await?;
 
         check_text_target(ctx, &args.path, &guarded)?;
-        let raw = match tokio::fs::read(&guarded.canonical).await {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Err(ToolError::NotFound(display));
-            }
-            Err(error) => {
-                return Err(ToolError::Io(format!("failed to read {display}: {error}")));
-            }
-        };
-        let source = String::from_utf8(raw).map_err(|_| {
+        let original = file_io::read(ctx, &guarded, file_io::FILE_LIMIT)
+            .await?
+            .ok_or_else(|| ToolError::NotFound(display.clone()))?;
+        let source = std::str::from_utf8(&original).map_err(|_| {
             ToolError::InvalidInput(format!(
                 "{display} is not valid UTF-8 text and cannot be edited"
             ))
@@ -220,7 +214,7 @@ impl Tool for EditTool {
         }
 
         let (mut new_content, replacements) = replace_in_source(
-            &source,
+            source,
             &args.old_string,
             &args.new_string,
             replace_all,
@@ -245,14 +239,12 @@ impl Tool for EditTool {
         self.formatters
             .apply(ctx, &guarded, &mut new_content, &mut report)
             .await?;
-        let new_content = commit_text(
-            ctx,
-            args.path,
-            guarded,
-            Some(source.as_bytes()),
-            new_content,
-        )
-        .await?;
+        let (new_content, original) =
+            commit_text(ctx, guarded, Some(original), new_content).await?;
+        let source = original
+            .as_deref()
+            .map(String::from_utf8_lossy)
+            .unwrap_or_default();
 
         let hash = blake3_hex(new_content.as_bytes());
         ctx.file_tracker.record(&resolved, &hash);
@@ -284,6 +276,7 @@ fn replace_in_source(
     replace_all: bool,
     display: &str,
 ) -> Result<(String, usize), ToolError> {
+    file_io::check_file_size(new_string.len())?;
     // A request to strip or add carriage returns must bypass normalization
     // and all fuzzy tiers, including the whitespace-trimmed fallback.
     let endings_only = old_string
@@ -333,6 +326,9 @@ fn replace_in_source(
     }
 
     let selected: &[Match] = if replace_all { &matches } else { &matches[..1] };
+    // Reject a large replace-all expansion before allocating its output.
+    // A normalized LF is a lower bound for every emitted line ending.
+    file_io::check_file_size(replacement.len().saturating_mul(selected.len()))?;
     let removed = if view.len() != source.len() {
         removed_cr_offsets(source)
     } else {
@@ -355,8 +351,10 @@ fn replace_in_source(
         } else {
             lines::append(&mut output, &source[start..end], &replacement, file_ending);
         }
+        file_io::check_file_size(output.len())?;
         source_cursor = end;
     }
+    file_io::check_file_size(output.len().saturating_add(source.len() - source_cursor))?;
     output.push_str(&source[source_cursor..]);
     Ok((output, selected.len()))
 }

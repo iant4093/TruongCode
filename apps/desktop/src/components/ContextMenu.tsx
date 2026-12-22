@@ -126,6 +126,8 @@ export interface ContextMenuRequest {
   testId?: string;
   /** DOM id for aria-controls / tests. */
   menuId?: string;
+  /** The application menu handles its own trigger and lone Alt release. */
+  applicationMenu?: boolean;
   className?: string;
   /** Captured at open time (internal). */
   previousFocus?: HTMLElement | null;
@@ -362,7 +364,8 @@ export function ContextMenu({
   // mounted, so there is never a duplicate listener across re-opens.
   useEffect(() => {
     const isInside = (target: EventTarget | null): boolean =>
-      target instanceof Node && Boolean(menuRef.current?.contains(target));
+      target instanceof Node && Boolean(menuRef.current?.contains(target) ||
+        (request.applicationMenu && request.anchor?.contains(target)));
     const onPointerDown = (event: PointerEvent) => {
       if (!isInside(event.target)) dismiss(false);
     };
@@ -378,6 +381,7 @@ export function ContextMenu({
       }
       // Any shell shortcut (⌘/Ctrl/Alt combo) dismisses the menu first and is
       // allowed to continue to the app's global keydown handler.
+      if (request.applicationMenu && event.key === 'Alt' && !event.ctrlKey && !event.metaKey && !event.shiftKey) return;
       if (event.metaKey || event.ctrlKey || event.altKey) {
         dismiss(false);
       }
@@ -403,7 +407,7 @@ export function ContextMenu({
       window.removeEventListener('wheel', onScroll, true);
       window.removeEventListener('blur', onBlur);
     };
-  }, [dismiss, request.id, request.anchor]);
+  }, [dismiss, request.id, request.anchor, request.applicationMenu]);
 
   async function activate(item: ContextMenuItem) {
     if (item.enabled === false) return;

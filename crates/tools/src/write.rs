@@ -4,7 +4,8 @@
 //! file tools (`edit` and `apply_patch`), so they render exactly the same
 //! unified-diff shape.
 
-use std::io::{ErrorKind, Seek, Write};
+use crate::file_io::{self, Change, Original};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -127,74 +128,36 @@ pub(crate) fn check_text_target(
     }
 }
 
-/// Commit against the bytes used to prepare the diff. A new file requires
-/// exclusive creation. For an overwrite verify the opened handle and use
-/// that same handle to truncate and write, preserving permissions and links.
+/// Preserve the encoding marker and commit on the verified handle. Keep the
+/// original available for rendering the exact before/after diff.
 pub(crate) async fn commit_text(
     ctx: &ToolContext,
-    input: String,
     target: GuardedPath,
-    before: Option<&[u8]>,
+    before: Option<Original>,
     mut next: String,
-) -> Result<String, ToolError> {
-    if before.is_some_and(|bytes| bytes.starts_with(b"\xef\xbb\xbf"))
+) -> Result<(String, Option<Original>), ToolError> {
+    if before
+        .as_deref()
+        .is_some_and(|bytes| bytes.starts_with(b"\xef\xbb\xbf"))
         && !next.starts_with('\u{feff}')
     {
         next.insert(0, '\u{feff}');
     }
-    let ctx = ctx.clone();
-    let expected = before.map(blake3::hash);
-    tokio::task::spawn_blocking(move || {
-        let display = display_path(&ctx, &target.logical);
-        let io =
-            |error: std::io::Error| ToolError::Io(format!("failed to write {display}: {error}"));
-        let stale = || {
-            ToolError::StaleFile(format!(
-                "{display} changed during the operation; re-read it before writing"
-            ))
-        };
-        check_text_target(&ctx, &input, &target)?;
-        if expected.is_none() {
-            if let Some(parent) = target.canonical.parent() {
-                std::fs::create_dir_all(parent).map_err(io)?;
-                check_text_target(&ctx, &input, &target)?;
-            }
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options
-            .read(expected.is_some())
-            .write(true)
-            .create_new(expected.is_none());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let mut file = options
-            .open(&target.canonical)
-            .map_err(|error| match error.kind() {
-                ErrorKind::AlreadyExists | ErrorKind::NotFound => stale(),
-                _ => io(error),
-            })?;
-        if let Some(expected) = expected {
-            if !file.metadata().map_err(io)?.is_file()
-                || blake3::Hasher::new()
-                    .update_reader(&mut file)
-                    .map_err(io)?
-                    .finalize()
-                    != expected
-            {
-                return Err(stale());
-            }
-            check_text_target(&ctx, &input, &target)?;
-            file.rewind().map_err(io)?;
-            file.set_len(0).map_err(io)?;
-        }
-        file.write_all(next.as_bytes()).map_err(io)?;
-        Ok(next)
-    })
-    .await
-    .map_err(|error| ToolError::Other(format!("file write task failed: {error}")))?
+    file_io::check_file_size(next.len())?;
+    let change = Change {
+        target,
+        before,
+        after: Some(next),
+        mode: None,
+    };
+    match file_io::commit(ctx, vec![change]).await?.pop() {
+        Some(Change {
+            before,
+            after: Some(content),
+            ..
+        }) => Ok((content, before)),
+        _ => Err(ToolError::Other("missing completed file change".into())),
+    }
 }
 
 /// Creates or overwrites a file.
@@ -293,13 +256,8 @@ impl Tool for WriteTool {
             .await?;
         check_text_target(ctx, &args.path, &guarded)?;
 
-        let existing = match tokio::fs::read(&guarded.canonical).await {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(ToolError::Io(format!("failed to read {display}: {error}")));
-            }
-        };
+        file_io::check_file_size(args.content.len())?;
+        let existing = file_io::read(ctx, &guarded, file_io::FILE_LIMIT).await?;
 
         ctx.snapshots
             .snapshot(
@@ -326,7 +284,7 @@ impl Tool for WriteTool {
         self.formatters
             .apply(ctx, &guarded, &mut proposal, &mut report)
             .await?;
-        let content = commit_text(ctx, args.path, guarded, existing.as_deref(), proposal).await?;
+        let (content, existing) = commit_text(ctx, guarded, existing, proposal).await?;
 
         let existed = existing.is_some();
         let before = existing

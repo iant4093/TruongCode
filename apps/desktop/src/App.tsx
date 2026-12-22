@@ -295,6 +295,7 @@ import {
 } from './lib/modelSelection';
 import { clearRecentModels, loadRecentModels, recordRecentModel, RECENT_MODELS_KEY } from './lib/modelRecents';
 import { fastTarget, sameFastTarget, type FastChoice } from './lib/fast';
+import { ApplicationMenu } from './components/ApplicationMenu';
 import { focusHeaderAction, HeaderActions, HEADER_MENU_ID } from './components/HeaderActions';
 import { BrowserPanel } from './components/BrowserHost';
 import { CommandPalette } from './components/CommandPalette';
@@ -13247,7 +13248,7 @@ export function App() {
     if (restoreFocus) restoreShellFocus(anchor);
   }
 
-  function openModelPicker() {
+  function openModelPicker(returnFocus?: HTMLElement) {
     const cur = ref.current;
     if (cur.modelPickerOpen) return;
     const blocked = pickerBlocked(cur.view === 'workbench' ? cur : { ...cur, view: 'workbench' });
@@ -13255,7 +13256,7 @@ export function App() {
       pushToast('info', blocked);
       return;
     }
-    const active = document.activeElement;
+    const active = returnFocus ?? document.activeElement;
     dismissModelNotice();
     modelPickerReturnFocusRef.current =
       active instanceof HTMLElement && active !== document.body ? active : null;
@@ -18802,6 +18803,26 @@ export function App() {
   const sideLayout = !topLayoutActive;
   const showSidebar = sideLayout && (inboxLayoutActive || state.preferences.sidebarVisible);
   const showRail = sideLayout && !showSidebar;
+  function applicationMenuLocked(cur: AppState) {
+    return settingsActionLocked(cur) || cur.worktreeBusy || cur.fileViewerOpen || cur.attachmentRead ||
+      cur.setupFromComposer || cur.permissionPending || cur.sessionMenu || cur.projectMenuAnchor ||
+      cur.worktreeMenuAnchor || cur.modelPickerOpen || cur.paletteOpen || cur.quickOpenOpen;
+  }
+  const applicationMenu = IS_MAC_PLATFORM || state.phase !== 'ready' || state.setupReconfigure ? null : {
+    owner: state.composerOwner, view: state.view, f10: !currentKeymap.byChord.F10,
+    disabled: modalOpen || !!applicationMenuLocked(state),
+    current: () => {
+      const cur = ref.current;
+      return !applicationMenuLocked(cur) && state.view === cur.view && state.composerOwner === cur.composerOwner &&
+        state.preferences.activeTabId === cur.preferences.activeTabId && sameComposerOrigin(state.board, cur.board);
+    },
+    shortcuts,
+    modelBlocked: pickerBlocked(state.view === 'workbench' ? state : { ...state, view: 'workbench' }),
+    onCommands: (origin: HTMLElement) => openPalette('all', origin),
+    onProject: (origin: HTMLElement) => openPalette('quick', origin),
+    onModel: openModelPicker, onNew: onNewSessionStable, onSearch: onOpenSearchStable,
+    onHome: onOpenHomeStable, onSettings: handleOpenSettings,
+  };
   const frameClass = [
     'app-window-frame studio-shell',
     inboxLayoutActive ? 'layout-inbox' : topLayoutActive ? 'layout-top' : 'layout-side',
@@ -20048,7 +20069,7 @@ export function App() {
               : <AttachmentFindKeymap value={currentKeymap}>{workbenchView}</AttachmentFindKeymap>;
 
   return (
-    <>
+    <ApplicationMenu value={applicationMenu}>
       <div className={frameClass} inert={modalOpen}
         {...(showRail && sidebarPeek.enabled ? sidebarPeek.edgeEvents : {})}
       >
@@ -20855,7 +20876,7 @@ export function App() {
           );
         })}
       </div>
-    </>
+    </ApplicationMenu>
   );
 }
 

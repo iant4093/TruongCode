@@ -902,12 +902,12 @@ impl AppState {
                 }
                 self.composer.insert_char(ch);
                 self.note_direct_edit(key.kind);
-                self.refresh_completion_overlay();
+                self.refresh_after_file_edit();
             }
             KeyCode::Backspace => {
                 self.composer.backspace();
                 self.note_direct_edit(key.kind);
-                self.refresh_completion_overlay();
+                self.refresh_after_file_edit();
             }
             KeyCode::Delete => {
                 self.composer.delete();

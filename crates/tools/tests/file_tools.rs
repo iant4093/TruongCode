@@ -5136,3 +5136,198 @@ async fn patch_path_spaces_never_select_a_trimmed_sibling() {
     assert_eq!(h.read_fixture(" x"), "left\n");
     assert_eq!(h.read_fixture("x "), "right\n");
 }
+
+fn text_replacements() -> [(Box<dyn Tool>, serde_json::Value); 3] {
+    [
+        (
+            Box::new(WriteTool::new()),
+            json!({"path":"note","content":"new\n"}),
+        ),
+        (
+            Box::new(EditTool::new()),
+            json!({"path":"note","old_string":"old","new_string":"new"}),
+        ),
+        (
+            Box::new(ApplyPatchTool::new()),
+            json!({"patch":"--- a/note\n+++ b/note\n@@ -1 +1 @@\n-old\n+new\n"}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn identical_replacement_during_snapshot_is_not_the_reviewed_file() {
+    for (tool, args) in text_replacements() {
+        let h = Harness::new(AgentMode::Build);
+        let file = h.write_fixture("note", "old\n");
+        read_file(&h, "note").await;
+        let original = h.tracker.get(&file);
+        *h.snapshots.before_return.lock().unwrap() = Some(Box::new(move || {
+            std::fs::rename(&file, file.with_extension("saved")).unwrap();
+            std::fs::write(file, "old\n").unwrap();
+        }));
+        let error = tool.execute(args, &h.ctx).await.unwrap_err();
+        assert!(
+            matches!(error, ToolError::StaleFile(_)),
+            "{} {error}",
+            tool.name()
+        );
+        assert_eq!(h.read_fixture("note"), "old\n");
+        assert_eq!(h.read_fixture("note.saved"), "old\n");
+        assert_eq!(h.tracker.get(&h.resolve("note")), original);
+        assert_eq!(h.snapshots.calls().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn text_mutations_reject_hard_links_both_before_and_after_review() {
+    for after in [false, true] {
+        for (tool, args) in text_replacements() {
+            let h = Harness::new(AgentMode::Build);
+            let outside = tempfile::tempdir().unwrap();
+            let external = outside.path().join("external");
+            std::fs::write(&external, "old\n").unwrap();
+            let file = h.write_fixture("note", "old\n");
+            read_file(&h, "note").await;
+            let source = external.clone();
+            let link = move || {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::hard_link(source, file).unwrap();
+            };
+            if after {
+                *h.snapshots.before_return.lock().unwrap() = Some(Box::new(link));
+            } else {
+                link();
+            }
+            let error = tool.execute(args, &h.ctx).await.unwrap_err();
+            assert!(
+                error.to_string().contains("single link"),
+                "{} {error}",
+                tool.name()
+            );
+            assert_eq!(h.snapshots.calls().len(), usize::from(after));
+            assert_eq!(std::fs::read_to_string(&external).unwrap(), "old\n");
+            assert_eq!(h.read_fixture("note"), "old\n");
+        }
+    }
+}
+
+#[tokio::test]
+async fn text_tools_limit_oversized_originals_before_snapshot() {
+    for (tool, args) in text_replacements() {
+        let h = Harness::new(AgentMode::Build);
+        let path = h.write_fixture("note", "old\n");
+        let size = 16 * 1024 * 1024 + 1;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let error = tool.execute(args, &h.ctx).await.unwrap_err();
+        assert!(
+            error.to_string().contains("limit"),
+            "{} {error}",
+            tool.name()
+        );
+        assert!(h.snapshots.calls().is_empty());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+        assert!(h.tracker.get(&path).is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn patches_do_not_wait_for_a_fifo_writer_or_replace_a_pipe() {
+    use std::os::unix::fs::FileTypeExt;
+    let h = Harness::new(AgentMode::Build);
+    let pipe = h.resolve("named");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap()
+        .success());
+    let patch = "*** Begin Patch\n*** Add File: first\n+new\n*** Delete File: named\n*** End Patch";
+    let error = ApplyPatchTool::new()
+        .execute(json!({"patch":patch}), &h.ctx)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("regular file"), "{error}");
+    assert!(h.snapshots.calls().is_empty());
+    assert!(!h.exists("first"));
+    assert!(std::fs::symlink_metadata(pipe)
+        .unwrap()
+        .file_type()
+        .is_fifo());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn patch_confirms_source_permissions_again_before_creating_a_move_target() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new(AgentMode::Build);
+    let source = h.write_fixture("script", "old\n");
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+    *h.snapshots.before_return.lock().unwrap() = Some(Box::new(move || {
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }));
+    let patch =
+        "diff --git a/script b/other\nsimilarity index 100%\nrename from script\nrename to other\n";
+    let error = ApplyPatchTool::new()
+        .execute(json!({"patch":patch}), &h.ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ToolError::StaleFile(_)), "{error}");
+    assert_eq!(h.read_fixture("script"), "old\n");
+    assert!(!h.exists("other"));
+    assert_eq!(
+        std::fs::metadata(h.resolve("script"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[tokio::test]
+async fn multi_file_patch_protects_a_move_destination_created_during_snapshot() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("script", "old\n");
+    h.write_fixture("first", "old\n");
+    let other = h.resolve("other");
+    *h.snapshots.before_return.lock().unwrap() = Some(Box::new(move || {
+        std::fs::write(other, "concurrent").unwrap();
+    }));
+    let patch="--- a/first\n+++ b/first\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/script b/other\nsimilarity index 100%\nrename from script\nrename to other\n";
+    let error = ApplyPatchTool::new()
+        .execute(json!({"patch":patch}), &h.ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ToolError::StaleFile(_)), "{error}");
+    assert_eq!(h.read_fixture("script"), "old\n");
+    assert_eq!(h.read_fixture("first"), "old\n");
+    assert_eq!(h.read_fixture("other"), "concurrent");
+    assert!(h.tracker.get(&h.resolve("first")).is_none());
+}
+
+#[tokio::test]
+async fn edit_bounds_large_replace_all_expansion_before_snapshot_or_output() {
+    let h = Harness::new(AgentMode::Build);
+    let content = "x".repeat(1024);
+    let file = h.write_fixture("note", &content);
+    read_file(&h, "note").await;
+    let original = h.tracker.get(&file);
+    let result = EditTool::new()
+        .execute(
+            json!({
+                "path":"note","old_string":"x","new_string":"y".repeat(16385),"replace_all":true
+            }),
+            &h.ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(result, ToolError::InvalidInput(_)) && result.to_string().contains("limit"));
+    assert_eq!(h.read_fixture("note"), content);
+    assert_eq!(h.tracker.get(&file), original);
+    assert!(h.snapshots.calls().is_empty());
+}

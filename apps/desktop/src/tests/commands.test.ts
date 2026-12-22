@@ -300,6 +300,26 @@ describe('custom command list helpers (T79)', () => {
 });
 
 describe('custom command template expansion (T79)', () => {
+  it('keeps literal quotation marks and apostrophes inside template arguments', () => {
+    for (const [input, expected] of [
+      ["don't change the user's report", "don't|change the user's report"],
+      ["O'Brien src/app.ts", "O'Brien|src/app.ts"],
+      ["'two words' \"three more\" [Image 12]", 'two words|three more [Image 12]'],
+      ["\"Ada's file\" [Image 1]", "Ada's file|[Image 1]"],
+      ["x'y'z a\"b c\"d", "x'y'z|a\"b c\"d"],
+      ["'x'y z", "'x'y|z"],
+      ['"unfinished phrase', '"unfinished|phrase'],
+      ["'alpha\nbeta' gamma", 'alpha\nbeta|gamma'],
+      ['"" end', '|end'],
+      ['🐈.rs\ufeffit’s', '🐈.rs|it’s'],
+    ] as const) {
+      expect(expandCustomCommandTemplate('$1|$2', input), input).toBe(expected);
+    }
+    expect(expandCustomCommandTemplate('$1|$2|$ARGUMENTS', "don't '$2 literal'")).toBe(
+      "don't|$2 literal|don't '$2 literal'",
+    );
+  });
+
   it('replaces every $ARGUMENTS occurrence with the typed text', () => {
     expect(expandCustomCommandTemplate('Review: $ARGUMENTS', 'the diff')).toBe('Review: the diff');
     expect(expandCustomCommandTemplate('$ARGUMENTS then $ARGUMENTS', 'x')).toBe('x then x');

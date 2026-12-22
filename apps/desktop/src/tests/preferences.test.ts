@@ -103,6 +103,20 @@ describe('UI preference defaults', () => {
     expect(loadPreferences(storage).showSources).toBe(false);
   });
 
+  it('folds long prompts by default and preserves saved opt-outs across preference versions', () => {
+    expect(loadPreferences(memoryStorage()).foldUserMessages).toBe(true);
+    for (const key of [LEGACY_PREFS_STORAGE_KEY, PREFS_STORAGE_KEY]) {
+      const older = memoryStorage({ [key]: JSON.stringify({ zoom: 110 }) });
+      expect(loadPreferences(older)).toMatchObject({ zoom: 110, foldUserMessages: true });
+      for (const foldUserMessages of [true, false]) {
+        const saved = memoryStorage({ [key]: JSON.stringify({ foldUserMessages, zoom: 110 }) });
+        expect(loadPreferences(saved)).toMatchObject({ foldUserMessages, zoom: 110 });
+        savePreferences({ ...loadPreferences(saved), zoom: 100 }, saved);
+        expect(loadPreferences(saved)).toMatchObject({ foldUserMessages, zoom: 100 });
+      }
+    }
+  });
+
   it('restores each timeline preference independently and preserves unrelated saved controls', () => {
     const storage = memoryStorage();
     const settings = {
@@ -114,7 +128,7 @@ describe('UI preference defaults', () => {
     expect(loadPreferences(storage)).toMatchObject(settings);
     expect(parsePreferences({ ...settings, timelineWidth: 'full', foldUserMessages: 'yes',
       wrapCodeBlocks: 1, scrollToBottomOnSubmit: 0, findPreviews: 'yes' })).toMatchObject({
-      timelineWidth: 'comfortable', foldUserMessages: false, wrapCodeBlocks: false, scrollToBottomOnSubmit: true,
+      timelineWidth: 'comfortable', foldUserMessages: true, wrapCodeBlocks: false, scrollToBottomOnSubmit: true,
       findPreviews: false,
       zoom: 110, spellcheck: false,
     });
@@ -130,7 +144,7 @@ describe('UI preference defaults', () => {
       timelineWidth: 'comfortable',
       wrapCodeBlocks: false,
       wrapFileLines: false,
-      foldUserMessages: false,
+      foldUserMessages: true,
       scrollToBottomOnSubmit: true,
       findPreviews: false,
       showSources: false,

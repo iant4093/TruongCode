@@ -1,0 +1,129 @@
+//! Hold directory handles without delete sharing while using child paths.
+//! Reject every reparse point, including junctions, and hard-linked files.
+
+use super::{linked, Access, Identity};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+use std::path::{Path, PathBuf};
+use windows_sys::Win32::Storage::FileSystem::{
+    FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE,
+};
+
+pub(crate) struct Directory {
+    path: PathBuf,
+    handles: Vec<File>,
+}
+
+fn pin(path: &Path) -> io::Result<File> {
+    let handle = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let metadata = handle.metadata()?;
+    if !metadata.is_dir() || linked(&metadata) {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    Ok(handle)
+}
+
+impl Directory {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let mut handles = Vec::new();
+        let parents: Vec<_> = path.ancestors().collect();
+        for parent in parents
+            .into_iter()
+            .rev()
+            .filter(|path| path.file_name().is_some())
+        {
+            handles.push(pin(parent)?);
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            handles,
+        })
+    }
+
+    pub(crate) fn child(mut self, name: &OsStr, create: bool, _private: bool) -> io::Result<Self> {
+        self.path.push(name);
+        if create {
+            match fs::create_dir(&self.path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.handles.push(pin(&self.path)?);
+        Ok(self)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn workspace_file(&self, name: &OsStr, access: Access) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        match access {
+            Access::Read => options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE),
+            Access::Remove => options
+                .access_mode(FILE_GENERIC_READ | DELETE)
+                .share_mode(FILE_SHARE_READ),
+            Access::Edit => options.write(true).share_mode(FILE_SHARE_READ),
+            Access::Create { .. } => options
+                .write(true)
+                .create_new(true)
+                .share_mode(FILE_SHARE_READ),
+        };
+        options.open(self.path.join(name))
+    }
+
+    pub(super) fn remove(&self, _name: &OsStr, opened: &File) -> io::Result<()> {
+        // Delete the same file whose contents and identity were verified.
+        // It was opened with DELETE access and without delete sharing.
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: the live handle and initialized structure remain valid
+        // for this synchronous request, with the exact byte size supplied.
+        if unsafe {
+            SetFileInformationByHandle(
+                opened.as_raw_handle(),
+                FileDispositionInfo,
+                std::ptr::from_ref(&disposition).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn identity(file: &File) -> io::Result<Identity> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || linked(&metadata) {
+        return Err(super::invalid_target());
+    }
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: file owns a valid handle and info is writable for the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful call initialized the complete record.
+    let info = unsafe { info.assume_init() };
+    if info.nNumberOfLinks != 1 {
+        return Err(super::invalid_target());
+    }
+    Ok(Identity {
+        volume: u64::from(info.dwVolumeSerialNumber),
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        mode: u32::from(metadata.permissions().readonly()),
+    })
+}

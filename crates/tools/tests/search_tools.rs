@@ -1326,3 +1326,49 @@ async fn literal_search_preserves_pipes_while_regex_allows_alternation() {
     );
     assert_eq!(literal.content, "hay.txt:3: foo|bar");
 }
+
+#[tokio::test]
+async fn grep_reports_unbuildable_single_line_patterns_before_permission_or_traversal() {
+    let temp = TempDir::new().unwrap();
+    let permissions = Permissions::allowing();
+    let ctx = context(temp.path(), permissions.clone());
+    for (pattern, literal) in [
+        ("foo\nbar", false),
+        (r"foo\nbar", false),
+        ("foo\nbar", true),
+        (r"\x0a", false),
+        (r"\p{L}{1000000}", false),
+    ] {
+        let error = GrepTool::new()
+            .execute(json!({"pattern":pattern,"literal":literal}), &ctx)
+            .await
+            .expect_err(pattern);
+        assert!(
+            matches!(error,ToolError::InvalidInput(ref message) if message.contains("invalid regex")),
+            "{pattern:?}: {error}"
+        );
+    }
+    assert!(permissions.requests().is_empty());
+}
+
+#[tokio::test]
+async fn grep_line_anchors_whitespace_and_literal_backslashes_keep_their_meaning() {
+    let temp = TempDir::new().unwrap();
+    write_file(
+        temp.path(),
+        "text.txt",
+        "start\nfoo bar\nfoo\\nbar\nfoo\nbar\nend\n",
+    );
+    let ctx = context(temp.path(), Permissions::allowing());
+    for (pattern, literal, expected) in [
+        (r"^foo bar$", false, "text.txt:2: foo bar"),
+        (r"foo\sbar", false, "text.txt:2: foo bar"),
+        (r"foo\nbar", true, r"text.txt:3: foo\nbar"),
+    ] {
+        let output = GrepTool::new()
+            .execute(json!({"pattern":pattern,"literal":literal}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(output.content.trim(), expected, "{pattern:?}");
+    }
+}

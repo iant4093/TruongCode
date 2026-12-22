@@ -122,6 +122,10 @@ describe('Composer — MCP prompt picker (T57)', () => {
     const rows = Array.from(container.querySelectorAll('[role="option"]'));
     const mcpRow = rows.find((row) => (row.textContent ?? '').includes('/demo:review'));
     expect(mcpRow).toBeTruthy();
+    expect(mcpRow?.getAttribute('aria-label')).toBe('/demo:review');
+    expect(mcpRow?.getAttribute('aria-description')).toBe(
+      'Review a topic with the demo server · MCP · <topic> [style]',
+    );
     const text = mcpRow?.textContent ?? '';
     expect(text).toContain('MCP');
     expect(text).toContain('Review a topic with the demo server');

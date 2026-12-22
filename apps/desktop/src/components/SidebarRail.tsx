@@ -1,6 +1,7 @@
 // T22 Side tabs with the sidebar hidden (⇧⌘B): a slim icon rail keeps the
 // brand/top-left navigation visible and lets the workbench reclaim the width.
-import { Home, Menu, PanelLeftOpen, Plus, Search, Settings as SettingsIcon } from 'lucide-react';
+import { ApplicationMenuButton } from './ApplicationMenu';
+import { Home, PanelLeft, PanelLeftOpen, Plus, Search, Settings as SettingsIcon } from 'lucide-react';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
 import type { SidebarActivity } from '../lib/tabActivity';
@@ -62,6 +63,7 @@ export function SidebarRail({
       >
         <img src="/app-icon.png" width={24} height={24} alt="" draggable={false} />
       </button>
+      <ApplicationMenuButton />
       <nav className="sidebar-rail-nav" aria-label="Primary navigation">
         <button
           type="button"
@@ -138,7 +140,7 @@ export function SidebarRail({
         disabled={disabled}
         onClick={onShowSidebar}
       >
-        <Menu size={16} strokeWidth={1.7} aria-hidden="true" />
+        <PanelLeft size={16} strokeWidth={1.7} aria-hidden="true" />
         {mark && <span className="sidebar-rail-mark" data-sidebar-activity={mark} aria-hidden="true" />}
       </button>
     </aside>

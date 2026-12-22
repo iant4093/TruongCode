@@ -102,6 +102,7 @@ pub(super) struct Ticket {
     start: usize,
     cursor: usize,
     selected: usize,
+    folder: Option<(usize, String)>,
 }
 
 pub(super) fn scope_label(scope: ConfigScope) -> &'static str {
@@ -381,6 +382,7 @@ impl AppState {
             start: token_start,
             cursor,
             selected,
+            folder: self.file_menu.folder.take(),
         };
         self.overlay = Overlay::Excerpt(Box::new(Review {
             ticket,
@@ -405,21 +407,43 @@ impl AppState {
         let same = self.session_id == Some(review.ticket.session)
             && match review.ticket.source {
                 Source::Context { intent, .. } => intent.restore_popup(),
-                Source::Range(_) => true,
+                Source::Range(_) => review.ticket.current(self),
             };
+        let range = (same
+            && matches!(review.ticket.source, Source::Range(_))
+            && review.ticket.start < review.ticket.cursor)
+            .then(|| review.ticket.path.clone());
+        if range.is_some() {
+            self.file_menu.folder.clone_from(&review.ticket.folder);
+        }
         if let Source::Context { intent, .. } = review.ticket.source {
             self.release_reference(intent);
         }
         self.close_overlay();
         self.suppress_repeat = true;
-        if same {
-            self.refresh_completion_overlay();
-            if let Overlay::Files {
-                selected: index,
-                matches,
-                ..
-            } = &mut self.overlay
-            {
+        if !same {
+            return;
+        }
+        self.refresh_completion_overlay();
+        if let Overlay::Files {
+            selected: index,
+            matches,
+            query,
+            ..
+        } = &mut self.overlay
+        {
+            if let Some(path) = range {
+                // Seed the exact path, never the former numeric position.
+                // It stays hidden until a fresh walk verifies it again.
+                let folder = self
+                    .file_menu
+                    .folder
+                    .as_ref()
+                    .map(|(_, name)| name.as_str());
+                *matches = super::file_search::rank(&[path], query, folder);
+                self.file_menu.navigated = true;
+                self.file_menu.needs_frame = self.file_menu.guarded;
+            } else {
                 *index = selected.min(matches.len().saturating_sub(1));
             }
         }

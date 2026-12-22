@@ -227,7 +227,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   timelineWidth: 'comfortable',
   wrapCodeBlocks: false,
   wrapFileLines: false,
-  foldUserMessages: false,
+  foldUserMessages: true,
   scrollToBottomOnSubmit: true,
   findPreviews: false,
   showSources: false,

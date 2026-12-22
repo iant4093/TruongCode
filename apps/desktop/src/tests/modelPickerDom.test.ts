@@ -612,3 +612,18 @@ it('keeps the full list in reading mode and restores the cursor across model fol
   expect(star).not.toHaveBeenCalled();
   expect(select).not.toHaveBeenCalled();
 });
+
+it('keeps the active model name short and exposes route, state and capability details separately', () => {
+  show();
+  const option = host.querySelector('[data-model-id="openai/gpt-6.3-sol"]')!;
+  expect(option.getAttribute('role')).toBe('option');
+  const name = option.querySelector('.model-picker-row-name')!.textContent;
+  expect(option.getAttribute('aria-label')).toBe(name + ' — OpenRouter');
+  const detail = option.getAttribute('aria-description');
+  expect(detail).toContain(alias.id);
+  expect(detail).toContain('Current model');
+  expect(detail).toContain('Favourite');
+  expect(detail).toContain('200k context');
+  expect(detail).toContain(option.querySelector('.model-media-label')!.textContent);
+  expect(detail).not.toContain('Remove');
+});

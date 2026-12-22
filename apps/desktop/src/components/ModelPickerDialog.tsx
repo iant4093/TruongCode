@@ -696,9 +696,11 @@ export function ModelPickerDialog({
                             aria-posinset={windowed ? index + 1 : undefined}
                             aria-setsize={windowed ? rows.length : undefined}
                             aria-selected={active}
-                            aria-label={`${row.name} — ${providerLabel(row.provider)} — ${row.id}${row.free ? ' — Free' : ''}${
-                              row.current ? ' — current model' : ''
-                            }${description ? ' — ' + description : ''}`}
+                            aria-label={row.name + ' — ' + providerLabel(row.provider)}
+                            aria-description={[
+                              row.name !== row.id && row.id, row.current && 'Current model', row.favourite && 'Favourite',
+                              row.free && 'Free', row.contextLabel && row.contextLabel + ' context', description,
+                            ].filter(Boolean).join(' · ') || undefined}
                             className={`model-picker-row${active ? ' is-active' : ''}${
                               row.current ? ' is-current' : ''
                             }`}

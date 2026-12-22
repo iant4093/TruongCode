@@ -1384,3 +1384,22 @@ async fn todowrite_rejects_invalid_ids_and_multiline_or_oversized_labels_without
     assert!(receiver.try_recv().is_err());
     assert!(permissions.requests().is_empty());
 }
+
+#[tokio::test]
+async fn webfetch_markdown_keeps_version_numbers_and_command_flags_in_prose() {
+    let html="<p>1.2.3 and 20.0.1</p><p>--dry-run or -v and +nightly</p><p>See #1234.</p><pre><code>--output -1</code></pre>";
+    let url = spawn_server(ServerConfig::new("200 OK", "text/html", html.as_bytes())).await;
+    let (_temp, ctx) = temp_context(Permissions::allowing());
+    let output = WebfetchTool::new()
+        .execute(json!({"url":url}), &ctx)
+        .await
+        .unwrap();
+    for expected in [
+        "1.2.3 and 20.0.1",
+        "--dry-run or -v and +nightly",
+        "See #1234.",
+        "--output -1",
+    ] {
+        assert!(output.content.contains(expected), "{:?}", output.content);
+    }
+}

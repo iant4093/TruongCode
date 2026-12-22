@@ -94,7 +94,7 @@ const type = (selector: string, text: string) => act(async () => {
 });
 
 it('opens Timeline from the switcher and saves its controls without touching the composer draft', async () => {
-  await mount();
+  await mount({ foldUserMessages: false });
   expect(get('.workbench-shell').dataset.timelineWidth).toBe('comfortable');
   expect(get('.workbench-shell').hasAttribute('data-wrap-code')).toBe(false);
   expect(get('.turn-fold-toggle')).toBeNull();
@@ -523,8 +523,9 @@ it('does not apply a Find return to a new thread after its own focus request has
 
 it('bounds an oversized folded prompt and finds an otherwise unmounted session chip and last line', async () => {
   const text = lines(4600) + '\n@session:' + SESSION_ID + '\nfind-at-the-end';
-  await mount({ foldUserMessages: true }, { text });
+  await mount({}, { text });
   const body = get('.turn-bubble-text');
+  expect(get('.turn-fold-toggle').getAttribute('aria-expanded')).toBe('false');
   expect(body.textContent).toBe(lines(12));
   expect(get('.turn-session-link')).toBeNull();
   await key('f', { code: 'KeyF', ctrlKey: true });

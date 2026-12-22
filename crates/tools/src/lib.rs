@@ -10,6 +10,7 @@ pub mod bash;
 pub mod classify;
 pub mod edit;
 pub mod env_secrets;
+mod file_io;
 pub mod file_tracker;
 pub mod formatter;
 pub mod glob;

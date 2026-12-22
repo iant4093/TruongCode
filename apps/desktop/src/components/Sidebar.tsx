@@ -27,6 +27,7 @@
 // in-progress ephemeral new-thread draft shows a single "New thread" draft row
 // (text/staged content/non-default choices) that reopens the draft; an untouched
 // New session leaves no row. Staged images/quotes stay in memory (T34/T46).
+import { ApplicationMenuButton } from './ApplicationMenu';
 import type { ProjectNames } from '../lib/projectNames';
 import {
   Fragment,
@@ -873,6 +874,7 @@ function SidebarImpl({
           />
           <span className="sidebar-brand-name">{BRAND_NAME}</span>
         </button>
+        <ApplicationMenuButton />
       </div>
       </>)}
       <nav aria-label={onClosePreview ? 'Projects and sessions' : 'Primary navigation'} className="sidebar-nav">

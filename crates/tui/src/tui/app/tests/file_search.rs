@@ -999,3 +999,6 @@ mod file_refresh;
 
 #[path = "file_paths.rs"]
 mod file_paths;
+
+#[path = "file_ranges.rs"]
+mod file_ranges;

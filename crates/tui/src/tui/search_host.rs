@@ -575,6 +575,7 @@ impl Host {
             self.state.file_menu.needs_frame = true;
             return;
         }
+        let retained = self.state.file_menu.row_owner.take().is_some();
         let selected_path = if self.state.file_menu.navigated {
             matches.get(*selected).map(|row| row.path.clone())
         } else {
@@ -600,7 +601,9 @@ impl Host {
         *selected = 0;
         // Retain an explicitly highlighted seed, even when a dozen deep
         // matches outrank it. A delayed result must not retarget Enter.
-        if let Some(path) = selected_path.filter(|p| paths.contains(p)) {
+        if let Some(path) = selected_path.filter(|p| {
+            paths.contains(p) && !(retained && mention_query(query).1 && paths.contains(query))
+        }) {
             if let Some(index) = ranked.iter().position(|row| row.path == path) {
                 *selected = index;
             } else if let Some(row) = matches.iter().find(|row| row.path == path) {
@@ -611,6 +614,7 @@ impl Host {
                 ranked.push(row.clone());
             }
         }
+        self.state.file_menu.row_owner = Some(Box::new(active.target.clone()));
         self.state.file_menu.needs_frame = true;
         *matches = ranked;
     }
@@ -758,7 +762,9 @@ impl Host {
         // A fuzzy name alone cannot insert an unseen suggestion.
         if self.state.file_menu.awaiting_scan()
             && target.query != path
-            && !mention_query(&target.query).1
+            && (!mention_query(&target.query).1
+                || self.state.file_menu.navigated
+                    && self.state.file_menu.row_owner.as_deref() != Some(&target))
         {
             return;
         }
@@ -778,6 +784,9 @@ impl Host {
         }
         self.remember_file(&path);
         self.state.file_menu.reset();
+        if !expand && target.query != path && mention_query(&target.query).1 {
+            self.state.file_menu.folder = target.folder.map(|folder| (target.start, folder));
+        }
         self.state
             .apply_workspace_entry(&target.query, index, target.start, &path, expand);
         // Completing a folder, opening a range review or typing a query

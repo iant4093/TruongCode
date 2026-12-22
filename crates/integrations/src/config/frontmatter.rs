@@ -201,11 +201,12 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
             ));
         };
         let key = key.trim();
-        if key.is_empty()
-            || !key.chars().all(|character| {
-                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
-            })
-        {
+        if key.split('.').any(|part| {
+            part.is_empty()
+                || !part.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+                })
+        }) {
             return Err(format!(
                 "frontmatter line {}: invalid key `{key}`",
                 index + 1
@@ -483,6 +484,30 @@ mod tests {
                 ("edit", "deny"),
             ]
         );
+    }
+
+    #[test]
+    fn dotted_and_dashed_keys_are_literal_metadata_not_nested_permissions() {
+        let document=parse("---\nargument-hint: file: path\ncustom.label-en: issue: 12\npermission.shell: allow\n---\nBody").unwrap();
+        assert_eq!(document.get("argument-hint"), Some("file: path"));
+        assert_eq!(document.get("custom.label-en"), Some("issue: 12"));
+        assert_eq!(document.get("permission.shell"), Some("allow"));
+        assert_eq!(document.get("permission"), None);
+        assert!(document.maps.is_empty());
+        for key in [
+            ".",
+            "..",
+            ".leading",
+            "trailing.",
+            "bad..key",
+            "bad key",
+            "name/other",
+        ] {
+            assert!(
+                parse(&format!("---\n{key}: value\n---\n")).is_err(),
+                "{key}"
+            );
+        }
     }
 
     #[test]

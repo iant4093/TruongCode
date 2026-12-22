@@ -12569,6 +12569,19 @@ html[data-resolved-scheme='light'] .permission-foot .keycap { background: #f0ede
   padding-top: 3px;
 }
 
+.application-menu-button {
+  flex: none;
+}
+
+.application-menu-button[aria-expanded='true'] {
+  background: var(--surface-input);
+  color: var(--text-primary);
+}
+
+.sidebar-brand-row .application-menu-button {
+  margin-left: auto;
+}
+
 .sidebar-brand {
   display: inline-flex;
   align-items: center;

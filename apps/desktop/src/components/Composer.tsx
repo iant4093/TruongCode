@@ -2099,6 +2099,9 @@ function ComposerImpl({
         <div
           key={`command:${item.command.name}:${index}`}
           {...option}
+          aria-label={'/' + item.command.name}
+          aria-description={[item.command.description, item.command.mcp && 'MCP', item.command.hint]
+            .filter(Boolean).join(' · ') || undefined}
           className={`composer-popup-row${selected ? ' is-active' : ''}`}
           onMouseMove={() => setActiveIndex(index)}
           onClick={() => selectItem(index)}

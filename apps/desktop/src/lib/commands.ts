@@ -15,7 +15,7 @@ import type {
   CustomCommandSetting,
   ModelDto,
 } from '../contract';
-import { parseMcpPromptArguments } from './composer';
+import { parseCommandArguments } from './composer';
 import { modelDisplayName } from './format';
 import { providerLabel } from './view';
 
@@ -418,7 +418,7 @@ export function expandCustomCommandTemplate(template: string, argsText: string):
     highest = Math.max(highest, position);
   }
   if (!used) return args ? `${template}\n\n${args}`.trim() : template.trim();
-  const positional = highest > 0 ? parseMcpPromptArguments(args) : [];
+  const positional = highest > 0 ? parseCommandArguments(args, 'template') : [];
   const tail = highest > 0 ? positional.slice(highest - 1).join(' ') : '';
   const output = template.replace(commandArgument, (_match, digits: string | undefined) => {
     if (digits === undefined) return args;

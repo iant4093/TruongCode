@@ -215,6 +215,9 @@ pub(super) struct Menu {
     pub(super) needs_frame: bool,
     pub(super) preview: Option<PathPage>,
     generation: u64,
+    /// The exact lookup behind a verified row. A pending line edit can
+    /// retain that one row, never the rest of a previous search.
+    pub(super) row_owner: Option<Box<Target>>,
     pick: Option<(Uuid, Target, usize, String, Pick)>,
     recents: recent::Recents,
     pub(super) folder: Option<(usize, String)>,
@@ -266,11 +269,16 @@ impl Menu {
             self.invalidate_view();
         }
         self.pick = None;
+        if self.awaiting_scan() {
+            // Arrow input on hidden seeds cannot authorize a range review.
+            self.row_owner = None;
+        }
         self.navigated = has_matches;
         self.forgot_recent = false;
     }
 
     pub(super) fn reset(&mut self) {
+        self.row_owner = None;
         self.generation = self.generation.wrapping_add(1);
         self.recents = Default::default();
         self.pick = None;
@@ -412,6 +420,75 @@ impl AppState {
             cursor,
             generation: self.file_menu.generation,
         })
+    }
+
+    /// Called only after typing or erasing characters in the composer.
+    /// Keep a verified choice through changes to the line suffix alone.
+    /// Normal refresh still invalidates pending picks and lookup IDs.
+    pub(super) fn refresh_after_file_edit(&mut self) {
+        let previous = match &self.overlay {
+            Overlay::Files {
+                query,
+                matches,
+                selected,
+                token_start,
+            } if self.file_menu.guarded
+                && !self.file_menu.directory
+                && (self.file_menu.row_owner.is_some() || self.file_menu.navigated) =>
+            {
+                Some((*token_start, query.clone(), matches.get(*selected).cloned()))
+            }
+            _ => None,
+        };
+        let verified = self.file_menu.row_owner.take();
+        let unseen = self.file_menu.needs_frame;
+        self.refresh_completion_overlay();
+        let Some((start, query, row)) = previous else {
+            return;
+        };
+        let Some(target) = self.file_target() else {
+            return;
+        };
+        let (before, old_range) = mention_query(&query);
+        let (after, new_range) = mention_query(&target.query);
+        if target.directory
+            || target.start != start
+            || before != after
+            || !(old_range || new_range)
+            || target.query == query
+        {
+            return;
+        }
+        let Overlay::Files { matches, .. } = &mut self.overlay else {
+            return;
+        };
+        // An exact literal hash-suffixed filename has its own meaning.
+        if new_range && matches.iter().any(|entry| entry.path == target.query) {
+            return;
+        }
+        matches.clear();
+        self.file_menu.navigated = true;
+        let Some(row) = row else { return };
+        if row.path.ends_with('/') || old_range && row.path == query {
+            return;
+        }
+        if let Some(mut row_owner) = verified {
+            if row_owner.query != query {
+                return;
+            }
+            row_owner.cursor = target.cursor;
+            row_owner.query.clone_from(&target.query);
+            row_owner.generation = row_owner.generation.wrapping_add(1);
+            if *row_owner != target {
+                return;
+            }
+            if !unseen {
+                self.file_menu.row_owner = Some(row_owner);
+            }
+        }
+        // A cancelled review or a selection made before the last frame
+        // remains a hidden seed until the new walk sees the name again.
+        matches.push(row);
     }
 
     pub(super) fn expand_folder(&mut self) -> Option<Vec<Effect>> {

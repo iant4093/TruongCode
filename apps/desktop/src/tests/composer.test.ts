@@ -915,6 +915,13 @@ const mcpPrompt = (overrides: Partial<ComposerMcpPrompt> = {}): ComposerMcpPromp
 
 describe('MCP prompt slash commands (T57)', () => {
   it('parses OpenCode-style positional arguments keeping quoted strings whole', () => {
+    expect(parseMcpPromptArguments("don't \"Ada's book\" user's")).toEqual([
+      "don't", "Ada's book", "user's",
+    ]);
+    expect(parseMcpPromptArguments('"unfinished word')).toEqual(['unfinished', 'word']);
+    expect(parseMcpPromptArguments("'a'b \"two\nlines\" [Image  2]")).toEqual([
+      "'a'b", 'two\nlines', '[Image  2]',
+    ]);
     expect(parseMcpPromptArguments('src/app.ts "fix the bug" \'two words\'')).toEqual([
       'src/app.ts',
       'fix the bug',

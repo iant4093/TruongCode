@@ -7,6 +7,7 @@
 // Side tabs keeps the sidebar (no Open-tabs section, T73) and shows the slim
 // SessionTabsStrip inside the workbench instead. Both strips share the same
 // auto-managed tab model (LRU eviction, protected pinned/running/active tabs).
+import { ApplicationMenuButton } from './ApplicationMenu';
 import { useEffect, useRef, useState } from 'react';
 import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
 import {
@@ -148,6 +149,7 @@ export function TopTabsBar({
           <img src="/app-icon.png" width={18} height={18} alt="" draggable={false} />
           <span>{BRAND_NAME}</span>
         </button>
+        <ApplicationMenuButton />
         <div className="top-tabs-nav" role="group" aria-label="Views">
           <button
             type="button"

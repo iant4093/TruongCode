@@ -101,20 +101,21 @@ it('renders the requested page, follows native retargeting and handles roving fo
 
 it('acknowledges saved values in order without writing storage or borrowing other preferences', async () => {
   await mount();
+  expect(one(label('Collapse long messages')).getAttribute('aria-checked')).toBe('true');
   await click(label('Wrap code blocks'));
   await click(label('Collapse long messages'));
   expect(host.action.mock.calls).toEqual([[{ type: 'change', patch: { wrapCodeBlocks: true } }]]);
   expect(one(label('Wrap code blocks')).getAttribute('aria-checked')).toBe('false');
   await update(updates(null, { wrapCodeBlocks: true, codeFont: 'menlo' }));
-  expect(host.action).toHaveBeenLastCalledWith({ type: 'change', patch: { foldUserMessages: true } });
+  expect(host.action).toHaveBeenLastCalledWith({ type: 'change', patch: { foldUserMessages: false } });
   expect(one(label('Wrap code blocks')).getAttribute('aria-checked')).toBe('true');
   await update(updates(null, { wrapCodeBlocks: true, codeFont: 'menlo' }));
   expect(one('[role=alert]').textContent).toContain('did not save');
-  expect(one(label('Collapse long messages')).getAttribute('aria-checked')).toBe('false');
-  await click(label('Collapse long messages'));
-  await update(updates(null, { wrapCodeBlocks: true, foldUserMessages: true }));
-  expect(one('[role=alert]')).toBeNull();
   expect(one(label('Collapse long messages')).getAttribute('aria-checked')).toBe('true');
+  await click(label('Collapse long messages'));
+  await update(updates(null, { wrapCodeBlocks: true, foldUserMessages: false }));
+  expect(one('[role=alert]')).toBeNull();
+  expect(one(label('Collapse long messages')).getAttribute('aria-checked')).toBe('false');
 });
 
 it('keeps host settings in the workbench and offers inline recovery after IPC failure', async () => {

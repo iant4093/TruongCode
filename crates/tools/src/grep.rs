@@ -136,6 +136,11 @@ impl Tool for GrepTool {
             )));
         }
         let matcher = RegexMatcherBuilder::new()
+            // The sink reports one line at a time. Exclude LF from classes
+            // such as \s and reject patterns that require a literal LF at
+            // build time instead of reporting a misleading empty search.
+            .line_terminator(Some(b'\n'))
+            .multi_line(true)
             .fixed_strings(args.literal)
             .case_insensitive(!args.case_sensitive.unwrap_or(true))
             .build(&args.pattern)

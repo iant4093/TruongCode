@@ -16,28 +16,14 @@ use uuid::Uuid;
 
 #[cfg(unix)]
 mod unix;
-#[cfg(unix)]
-use unix::Directory;
+use crate::file_io::{linked, Directory};
 #[cfg(windows)]
 mod windows;
-#[cfg(windows)]
-use windows::Directory;
 
 enum Access {
     Read,
     Lock,
     New,
-}
-
-fn linked(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    metadata.is_symlink()
 }
 
 fn storage_error(error: io::Error) -> ToolError {

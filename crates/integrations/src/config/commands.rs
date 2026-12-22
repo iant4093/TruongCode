@@ -1259,31 +1259,27 @@ fn image_marker_len(chars: &[char]) -> Option<usize> {
     Some(index + 1)
 }
 
-/// Split the argument text of a custom command into positional arguments.
-///
-/// Mirrors the desktop `parseMcpPromptArguments` regex
-/// `(?:\[Image\s+\d+\]|"[^"]*"|'[^']*'|[^\s"']+)`: `[Image N]` attachment
-/// markers stay whole, quoted strings (either quote style, no escapes) stay
-/// whole with their surrounding quotes stripped, and everything else splits on
-/// whitespace. An unmatched quote is skipped and the following characters are
-/// parsed as an ordinary token, matching the regex engine.
+/// Split a positional prompt into arguments, including standalone quoted
+/// phrases and image markers. MCP historically skips a dangling opener.
+/// Custom templates retain it as literal text, like OpenCode.
 pub fn parse_command_arguments(input: &str) -> Vec<String> {
-    let chars: Vec<char> = input.chars().collect();
+    parse_arguments(input, ArgumentUse::Prompt)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgumentUse {
+    Prompt,
+    Template,
+}
+
+fn parse_arguments(input: &str, usage: ArgumentUse) -> Vec<String> {
+    let chars: Vec<_> = input.chars().collect();
     let mut tokens = Vec::new();
-    let mut index = 0usize;
+    let mut index = 0;
     while index < chars.len() {
         let ch = chars[index];
         if command_whitespace(ch) {
             index += 1;
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            if let Some(offset) = chars[index + 1..].iter().position(|&next| next == ch) {
-                tokens.push(chars[index + 1..index + 1 + offset].iter().collect());
-                index += offset + 2;
-            } else {
-                index += 1;
-            }
             continue;
         }
         if ch == '[' {
@@ -1293,17 +1289,35 @@ pub fn parse_command_arguments(input: &str) -> Vec<String> {
                 continue;
             }
         }
+        // Only a quote at a word boundary may start a group. An apostrophe
+        // inside a filename or a contraction never opens or closes one.
+        let quote = ch == '"' || ch == '\'';
+        if quote && (index == 0 || command_whitespace(chars[index - 1])) {
+            if let Some(offset) = chars[index + 1..].iter().position(|&c| c == ch) {
+                let end = index + 1 + offset;
+                if chars.get(end + 1).is_none_or(|&c| command_whitespace(c)) {
+                    tokens.push(chars[index + 1..end].iter().collect());
+                    index = end + 1;
+                    continue;
+                }
+            }
+        }
         let start = index;
-        while index < chars.len()
-            && !command_whitespace(chars[index])
-            && chars[index] != '"'
-            && chars[index] != '\''
-        {
+        while index < chars.len() && !command_whitespace(chars[index]) {
             index += 1;
         }
-        if index > start {
-            tokens.push(chars[start..index].iter().collect());
-        }
+        let raw = &chars[start..index];
+        let split = if quote && raw.len() >= 2 && raw.last() == Some(&ch) {
+            &raw[1..raw.len() - 1]
+        } else if quote && usage == ArgumentUse::Prompt && !raw[1..].contains(&ch) {
+            if raw.len() == 1 {
+                continue;
+            }
+            &raw[1..]
+        } else {
+            raw
+        };
+        tokens.push(split.iter().collect());
     }
     tokens
 }
@@ -1339,7 +1353,7 @@ pub fn expand_command_template(template: &str, args_text: &str) -> String {
         .filter_map(|part| positional_placeholder(part).map(|(number, _)| number))
         .max();
     let positional = if highest.is_some() {
-        parse_command_arguments(args)
+        parse_arguments(args, ArgumentUse::Template)
     } else {
         Vec::new()
     };
@@ -2591,6 +2605,38 @@ mod tests {
         let manager = load_custom_commands(&fixture.paths).unwrap();
         assert_eq!(strict["demo"].body, "Review $1");
         assert_eq!(manager.commands["demo"].body, "Review $1");
+    }
+
+    #[test]
+    fn positional_templates_keep_literal_punctuation_and_only_group_whole_arguments() {
+        for (raw, expected) in [
+            (
+                "don't change the user's report",
+                "don't|change the user's report",
+            ),
+            ("O'Brien src/app.ts", "O'Brien|src/app.ts"),
+            (
+                "'two words' \"three more\" [Image 12]",
+                "two words|three more [Image 12]",
+            ),
+            ("\"Ada's file\" [Image 1]", "Ada's file|[Image 1]"),
+            ("x'y'z a\"b c\"d", "x'y'z|a\"b c\"d"),
+            ("'x'y z", "'x'y|z"),
+            ("\"unfinished phrase", "\"unfinished|phrase"),
+            ("'alpha\nbeta' gamma", "alpha\nbeta|gamma"),
+            ("\"\" end", "|end"),
+            ("🐈.rs\u{feff}it’s", "🐈.rs|it’s"),
+        ] {
+            assert_eq!(expand_command_template("$1|$2", raw), expected, "{raw}");
+        }
+        assert_eq!(
+            expand_command_template("$1|$2|$ARGUMENTS", "don't '$2 literal'"),
+            "don't|$2 literal|don't '$2 literal'"
+        );
+        assert_eq!(
+            parse_command_arguments("don't \"Ada's book\" user's"),
+            ["don't", "Ada's book", "user's"]
+        );
     }
 
     #[test]

@@ -1754,6 +1754,59 @@ fn timeline_pointer_selects_the_visible_prompt_and_keeps_times_private() {
 }
 
 #[test]
+fn file_line_edit_uses_the_last_selected_path_and_current_lines_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        // Neither spelling is present in the initial workspace sample.
+        let project = root.path().join("project");
+        for name in ["notes-AAAA.txt", "notes-ZZZZ.txt"] {
+            fs::write(project.join(name), "PRIVATE_FILE_BODY\n".repeat(15)).unwrap();
+        }
+        term.send("Inspect 東京 @notes#1".as_bytes());
+        term.wait("AAAA");
+        term.wait("ZZZZ");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[B");
+        term.wait("ZZZZ");
+        term.wait("\x1b[?25l");
+        // Queue Tab with the final digit. A fresh metadata scan is debounced.
+        term.send(b"2\t");
+        term.wait("Read file lines?");
+        term.wait("notes-ZZZZ.txt#12");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("ZZZZ");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_FILE_BODY"));
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "Inspect",
+            "東京",
+            "@notes",
+            "AAAA",
+            "ZZZZ",
+            "#12",
+            "Read file lines?",
+        ] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

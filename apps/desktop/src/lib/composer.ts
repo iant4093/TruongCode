@@ -888,14 +888,34 @@ const DESKTOP_ORDER = [
 const HOST_BUILTIN_ALIASES: Record<string, string> = { clear: 'new' };
 const HIDDEN_HOST_BUILTINS = new Set(['sessions', 'plan', 'build']);
 
-/**
- * Split a command's argument text on whitespace, keeping double- or
- * single-quoted strings and `[Image N]` placeholders whole (OpenCode's
- * `Command.parseArguments` rule). Surrounding quotes are stripped.
- */
+// A quote groups words only when the entire argument is quoted. Keep
+// apostrophes in contractions, identifiers and paths. Image tokens are
+// atomic even when their label contains more than one space.
+const POSITIONAL_ARGUMENT =
+  /\[Image\s+\d+\]|(?<!\S)"[^"]*"(?!\S)|(?<!\S)'[^']*'(?!\S)|\S+/gi;
+
+export function parseCommandArguments(input: string, usage: 'template' | 'prompt'): string[] {
+  const values: string[] = [];
+  for (const argument of input.match(POSITIONAL_ARGUMENT) ?? []) {
+    const first = argument[0];
+    if (first === '"' || first === "'") {
+      if (argument.length >= 2 && argument.endsWith(first)) {
+        values.push(argument.slice(1, -1));
+        continue;
+      }
+      // A dangling opening quote is ignored only in MCP prompt slots.
+      if (usage === 'prompt' && !argument.includes(first, 1)) {
+        if (argument.length > 1) values.push(argument.slice(1));
+        continue;
+      }
+    }
+    values.push(argument);
+  }
+  return values;
+}
+
 export function parseMcpPromptArguments(input: string): string[] {
-  const matches = input.match(/(?:\[Image\s+\d+\]|"[^"]*"|'[^']*'|[^\s"']+)/gi) ?? [];
-  return matches.map((argument) => argument.replace(/^["']|["']$/g, ''));
+  return parseCommandArguments(input, 'prompt');
 }
 
 /** Usage line for an MCP prompt, e.g. `/demo:review <topic> [style]`. */
