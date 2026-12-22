@@ -716,6 +716,7 @@ import type { SessionActionId } from './lib/sessionActions';
 import {
   ATTACHMENT_ERRORS,
   IMAGE_ERRORS,
+  MAX_ATTACHMENT_COUNT,
   attachmentInputs,
   isPendingImage,
   isPendingContext,
@@ -846,6 +847,7 @@ import {
 import {
   canCheckForUpdates,
   canInstallUpdate,
+  confirmedVersion,
   initialUpdateState,
   isUpdateInFlight,
   updateErrorMessage,
@@ -1084,6 +1086,7 @@ interface AppState {
   remoteBusy: boolean;
   /** App-wide command palette (⌘K / ⇧⌘P; Ctrl+K / Ctrl+Shift+P elsewhere). */
   paletteOpen: boolean;
+  paletteReference?: { anchor: HTMLElement | null; phase: 'menu' | 'launch' };
   /** Captured when the menu opens. Never redirect an old action to another chat. */
   chatWindowOrigin: ChatWindowTarget | null;
   openingChatWindow: ChatWindowTarget | null;
@@ -2393,6 +2396,14 @@ export function App() {
         previous.workspaceBusy !== next.workspaceBusy || previous.pendingSessionId !== next.pendingSessionId) {
       next = { ...next, composerRevision: previous.composerRevision + 1 };
     }
+    // A reference command belongs to the exact draft and tab that opened
+    // the palette. A round trip through another tab revokes it permanently.
+    if (next.paletteReference && (next.paletteReference.phase !== (next.paletteOpen ? 'menu' : 'launch') ||
+        previous.composerRevision !== next.composerRevision ||
+        previous.preferences.activeTabId !== next.preferences.activeTabId ||
+        !primaryComposerAvailable(next.paletteOpen ? { ...next, paletteOpen: false } : next))) {
+      next = { ...next, paletteReference: undefined };
+    }
     // Suggestions only belong to the untouched, still-visible draft. Never
     // resurface one after the user types, stages context or chooses a checkout.
     if (next.checkoutOffer && (changedOwner || changedInputs(previous, next) ||
@@ -2587,6 +2598,17 @@ export function App() {
   // memory only. Switching sessions/tabs clears them so an image staged for
   // one thread can never be sent into another; a reload loses them by design.
   const attachFileRef = useRef<(() => Promise<void>) | null>(null);
+  const attachReferenceRef = useRef<((anchor: HTMLElement | null) => boolean) | null>(null);
+
+  // Wait for the palette to unmount. The composer has no attachment
+  // authority while another modal owns the keyboard.
+  useLayoutEffect(() => {
+    const request = state.paletteReference;
+    if (request?.phase !== 'launch' || ref.current.paletteReference !== request) return;
+    update((s) => ({ ...s, paletteReference: undefined }));
+    if (document.hidden || document.querySelector('[aria-modal="true"]')) return;
+    if (!attachReferenceRef.current?.(request.anchor)) restoreShellFocus(request.anchor);
+  }, [state.paletteReference, update]);
 
   // T46: quote cards belong to the thread they were captured in and live in
   // memory only (same per-session containment as pending attachments). Switching
@@ -10561,6 +10583,8 @@ export function App() {
     update((s) => ({
       ...s,
       paletteOpen: true,
+      paletteReference: isTauri() && attachReferenceRef.current && primaryComposerAvailable(cur)
+        ? { anchor: paletteReturnFocusRef.current, phase: 'menu' } : undefined,
       chatWindowOrigin: isTauri() ? chatWindowTarget(cur) : null,
       projectMenuAnchor: null,
       worktreeMenuAnchor: null,
@@ -13136,6 +13160,16 @@ export function App() {
       cur.secretRequests.pending.length > 0;
   }
 
+  function referenceBlocked(cur: AppState): string | undefined {
+    if (cur.paletteReference?.phase === 'menu') return;
+    if (cur.view !== 'workbench' || cur.shellMode || workerParentId(cur.board) !== null) return 'Open a primary chat';
+    if (isPrivateCommand(cur.draft)) return 'Finish the local command first';
+    if (editingQuoteComment(cur.quotes)) return 'Finish the comment first';
+    if (cur.pendingAttachments.length >= MAX_ATTACHMENT_COUNT) return 'Remove an attachment first';
+    if (cur.attachmentRead) return 'Finish the current attachment first';
+    return 'Reopen commands when the chat is ready';
+  }
+
   function settingsActionLocked(cur: AppState) {
     return navigationLocked(cur) || !!cur.questions.pending.length || !!cur.secretRequests.pending.length;
   }
@@ -13150,6 +13184,14 @@ export function App() {
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
     switch (id) {
+      case 'attach-reference': {
+        const target = cur.paletteReference;
+        if (!isTauri() || !cur.paletteOpen || target?.phase !== 'menu' || target !== state.paletteReference ||
+            !primaryComposerAvailable({ ...cur, paletteOpen: false })) return;
+        paletteReturnFocusRef.current = null;
+        update((s) => ({ ...s, paletteOpen: false, paletteReference: { ...target, phase: 'launch' } }));
+        return;
+      }
       case 'show-working-plan': {
         if (!cur.paletteOpen || state.composerOwner !== cur.composerOwner ||
             state.preferences.activeTabId !== cur.preferences.activeTabId ||
@@ -13793,12 +13835,13 @@ export function App() {
     update((s) => ({ ...s, update: updateReducer(s.update, { type: 'install-cancelled' }) }));
   }
 
-  async function handleConfirmInstall() {
-    if (ref.current.update.phase !== 'confirming') return;
+  async function handleConfirmInstall(displayed: string | null) {
+    const version = confirmedVersion(ref.current.update, displayed);
+    if (!version) return;
     update((s) => ({ ...s, update: updateReducer(s.update, { type: 'install-started' }) }));
     try {
       // Resolves only once the host has begun installing/restarting the app.
-      await installNativeUpdate();
+      await installNativeUpdate(version);
       update((s) => ({ ...s, update: updateReducer(s.update, { type: 'install-restarting' }) }));
     } catch (reason) {
       // Re-enable retry with a readable reason; the reducer keeps the feed.
@@ -15973,6 +16016,14 @@ export function App() {
         handleOpenSearch('');
         return;
       }
+      case 'attachReference': {
+        if (busyGuard || !isTauri() || !attachReferenceRef.current || !primaryComposerAvailable(cur) ||
+            document.hidden || document.querySelector('[aria-modal="true"], [role="menu"], .dropdown-menu')) return;
+        const active = document.activeElement;
+        event.preventDefault();
+        if (!event.repeat) attachReferenceRef.current(active instanceof HTMLElement && active !== document.body ? active : null);
+        return;
+      }
       case 'attachFile': {
         if (busyGuard || attachFileBlocked(cur)) return;
         event.preventDefault();
@@ -17512,7 +17563,7 @@ export function App() {
   const accessBlocked = workspaceAccessBlocked(state, workerParent);
   const workspaceChoiceLabel = workspaceAccessLabel(state.workspaceAccess?.enabled ?? null, state.preferences.autoAcceptPermissions);
   const draftBlocked = draftWorktreeBlocked(state);
-  const draftShortcut = (id: 'selectDraftWorkspace' | 'chooseDraftBranch') => {
+  const draftShortcut = (id: 'selectDraftWorkspace' | 'chooseDraftBranch' | 'attachReference') => {
     const binding = currentKeymap.bindings[id][0];
     return binding ? formatChord(binding, IS_MAC_PLATFORM) : '';
   };
@@ -17583,6 +17634,7 @@ export function App() {
     canToggleSidebar: state.preferences.interfaceLayout === 'side',
     canCycleAgent: workerParent === null && board.mode !== 'explore' && board.agents.length > 0,
     canAttachFile: !attachFileBlocked(state),
+    reference: isTauri() ? { blocked: referenceBlocked(state), shortcut: draftShortcut('attachReference') } : undefined,
     canBackgroundShells: !!visibleShells,
     sessionJobs: jobs,
     cancelling: board.cancelling || runningSessionIdFor(board) !== board.activeSessionId,
@@ -18882,7 +18934,7 @@ export function App() {
         onInspectDiagnostics={(anchor) => openDiagnostics('inspect', anchor)}
         onRequestInstall={handleRequestInstall}
         onCancelInstall={handleCancelInstall}
-        onConfirmInstall={() => void handleConfirmInstall()}
+        onConfirmInstall={() => void handleConfirmInstall(state.update.feed?.version ?? null)}
         onOpenWorkspace={openWorkspaceDialog}
         onOpenSetup={() => openProviderSetup(false)}
         onBack={handleOpenWorkbench}
@@ -19077,6 +19129,7 @@ export function App() {
               />
             ) : <Composer
               attachFileRef={attachFileRef}
+              attachReferenceRef={attachReferenceRef}
               viewport={composerViewport}
               goalIndicator={goalIndicator}
               todoIndicator={todoIndicator}

@@ -34,6 +34,21 @@ const BASE: PaletteCommandInput = {
 };
 const commandInput = (overrides: Partial<PaletteCommandInput> = {}) => ({ ...BASE, ...overrides });
 
+it('offers local references only on desktop, with the current custom binding and owner guard', () => {
+  const item = (overrides: Partial<PaletteCommandInput>) =>
+    paletteCommands(commandInput(overrides)).find((entry) => entry.id === 'attach-reference');
+  expect(item({})).toBeUndefined();
+  const enabled = { reference: { shortcut: 'F7' } };
+  expect(item(enabled)).toMatchObject({ label: 'Attach from reference…', shortcut: 'F7', disabled: false });
+  expect(item({ reference: {} })?.shortcut).toBeUndefined();
+  expect(item({ reference: { blocked: 'Finish the comment first' } })).toMatchObject({
+    disabled: true, disabledReason: 'Finish the comment first',
+  });
+  expect(item({ ...enabled, settingsLocked: true })?.disabled).toBe(true);
+  expect(filterPaletteCommands(paletteCommands(commandInput(enabled)), 'reference.attach').map((entry) => entry.id))
+    .toContain('attach-reference');
+});
+
 it('offers background jobs to the active Build chat even while busy', () => {
   const jobs = (patch: Partial<PaletteCommandInput>) =>
     paletteCommands(commandInput({ sessionJobs: {}, ...patch })).find((row) => row.id === 'session-jobs');

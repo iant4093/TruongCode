@@ -30,6 +30,8 @@ let container: HTMLElement;
 let settings: SettingsOverview;
 const originalScroll = Element.prototype.scrollIntoView;
 const save = vi.fn();
+const checkRelease = vi.fn();
+const installRelease = vi.fn();
 const titles = 'Anthropic thinking titles';
 const apps = 'MCP App previews';
 const toggle = (label: string) =>
@@ -50,6 +52,8 @@ beforeEach(() => {
   root = createRoot(container);
   settings = { ...overview };
   save.mockReset();
+  checkRelease.mockReset();
+  installRelease.mockReset();
   host.invoke.mockReset();
 });
 
@@ -58,6 +62,8 @@ async function mount(overrides: Partial<WorkspaceSnapshot> = {}) {
   host.invoke.mockImplementation(async (name: string, args?: { enabled: boolean }) => {
     switch (name) {
       case 'bootstrap': return displayed;
+      case 'check_update_feed': return checkRelease();
+      case 'install_native_update': return installRelease(args);
       case 'get_settings_overview': return settings;
       case 'set_local_feature':
       case 'set_compaction': return save(args);
@@ -410,4 +416,42 @@ it('uses the same first declaration for each model role, group search and provid
   expect(container.querySelector('[data-model="shared"]')?.classList.contains('is-hidden')).toBe(false);
   expect(select().value).toBe('shared');
   expect(save).not.toHaveBeenCalled();
+});
+
+it('asks again for a changed update and sends only the version shown under Restart', async () => {
+  const changed = 'The available release changed. Check for updates again before installing.';
+  checkRelease
+    .mockResolvedValueOnce({ available: true, version: '1.0.1', notes: 'First build' })
+    .mockResolvedValueOnce({ available: true, version: '1.0.2', notes: 'Another build' });
+  installRelease.mockRejectedValueOnce(changed).mockRejectedValueOnce('Download interrupted');
+  await mount();
+  await act(async () => document.getElementById('settings-tab-about')!.click());
+  const button = (label: string) => Array.from(container.querySelectorAll('button'))
+    .find((node) => node.textContent?.trim() === label);
+  const press = (label: string) => act(async () => {
+    const target = button(label);
+    expect(target?.disabled, label).toBe(false);
+    target!.click();
+  });
+  await press('Check for Updates');
+  await press('Download & Install Update');
+  const confirmation = () => container.querySelector('.update-confirm')!.textContent;
+  expect(confirmation()).toContain('Restart and install v1.0.1?');
+  expect(confirmation()).toContain('Unsent attachments and quotes');
+  await press('Cancel');
+  expect(installRelease).not.toHaveBeenCalled();
+  await press('Download & Install Update');
+  await press('Restart & Install');
+  expect(installRelease).toHaveBeenCalledExactlyOnceWith({ expectedVersion: '1.0.1' });
+  expect(container.textContent).toContain(changed);
+  expect(button('Try install again')).toBeUndefined();
+  expect(button('Restart & Install')).toBeUndefined();
+  await press('Check for Updates');
+  await press('Download & Install Update');
+  expect(confirmation()).toContain('Restart and install v1.0.2?');
+  expect(installRelease).toHaveBeenCalledTimes(1);
+  await press('Restart & Install');
+  expect(installRelease).toHaveBeenNthCalledWith(2, { expectedVersion: '1.0.2' });
+  expect(button('Try install again')?.disabled).toBe(false);
+  expect(container.textContent).toContain('Download interrupted');
 });

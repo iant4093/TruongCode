@@ -204,3 +204,50 @@ fn serializable_listing_has_no_private_paths_values_or_hidden_aliases() {
         })
     );
 }
+
+#[test]
+fn edits_reserve_hidden_invalid_case_folded_and_overlapping_names_from_both_layers() {
+    let (_t, p) = fixture();
+    let text = r#"
+[reference]
+both="./legacy"
+docs="./docs"
+[references]
+both="./current"
+private={path="./private",hidden=true}
+modern={path="./new",feature=true}
+bad="https://example.com"
+code="./lib"
+safe="./ok"
+"#;
+    fs::write(&p.global_config, text).unwrap();
+    fs::write(
+        &p.project_config,
+        "[reference]\nCODE='./src'\nproject='./logs'\n",
+    )
+    .unwrap();
+    let catalog = load_references(&p).unwrap();
+    for name in [
+        "both", "private", "modern", "bad", "code", "CODE", "project", "Docs", ".env", "-a", "",
+        "a/b",
+    ] {
+        assert!(!catalog.can_add(name), "{name}");
+        assert!(!catalog.can_remove(name), "{name}");
+    }
+    assert!(catalog.can_remove("docs"));
+    assert!(catalog.can_remove("safe"));
+    assert!(catalog.can_add("new.alias"));
+    assert!(!catalog.can_add(&"é".repeat(41)));
+    let version = catalog.revision();
+    let preview = |s: &str| {
+        opencode_integrations::config::ReferenceCatalog::from_global(&p, Some(s)).unwrap()
+    };
+    assert!(preview(text).revision() == version);
+    assert!(preview(&format!("{text}\n# new")).revision() != version);
+    fs::write(
+        &p.project_config,
+        "# Project changed\n[reference]\nCODE='./src'\nproject='./logs'\n",
+    )
+    .unwrap();
+    assert!(preview(text).revision() != version);
+}

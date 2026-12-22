@@ -117,6 +117,7 @@ export type PaletteCommandId =
   | 'cycle-agent'
   | 'reverse-cycle-agent'
   | 'attach-file'
+  | 'attach-reference'
   | 'stop-prompt'
   | 'background-shells'
   | 'side-question'
@@ -179,6 +180,7 @@ export interface PaletteCommandInput {
   canCycleAgent?: boolean;
   canToggleSidebar?: boolean;
   canAttachFile?: boolean;
+  reference?: { blocked?: string; shortcut?: string };
   canBackgroundShells?: boolean;
   sideQuestion?: { blocked?: string };
   workingPlan?: { blocked?: string };
@@ -705,6 +707,11 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   add('reverse-cycle-agent', 'Previous agent', 'Cycle primary agents in reverse', ['agent.cycle.reverse'], hints.reverseCycleAgent, agentBlocked);
   add('attach-file', 'Attach file…', 'Insert a workspace file into the draft', ['file.attach', 'context'], hints.attachFile,
     locked ?? (input.canAttachFile ? undefined : 'Open the chat composer'));
+  if (input.reference) {
+    add('attach-reference', 'Attach from reference…', 'Choose a text file or folder listing from a named local folder',
+      ['reference.attach', 'reference manager', 'alias', 'context'], input.reference.shortcut || undefined,
+      locked ?? input.reference.blocked);
+  }
   add('stop-prompt', 'Stop response', 'Cancel the current turn', ['prompt.stop', 'interrupt'], 'Esc',
     !busy || input.cancelling ? 'No active turn' : locked);
   if (input.sessionJobs && hasSession && !input.worker && !input.shellMode) {

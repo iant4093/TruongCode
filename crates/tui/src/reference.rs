@@ -23,6 +23,8 @@ use crate::local_context::{
 };
 use crate::runtime::strip_verbatim_prefix;
 
+mod management;
+pub use management::{ReferenceDocument, ReferenceFolder, ReferenceVersion};
 mod picker;
 pub use picker::ReferenceRoot;
 
@@ -168,6 +170,16 @@ impl ReferenceRequest {
         if load_references(paths).map_err(|_| CONFIG)?.get(self.name()) != Some(&self.entry) {
             return Err(STALE);
         }
+        self.inspect_target(paths, policy)
+    }
+
+    // Also used to validate the proposed global registration *before*
+    // writing it. Only inspect() authorizes a subsequent read.
+    fn inspect_target(
+        &self,
+        paths: &ConfigPaths,
+        policy: &Policy<'_>,
+    ) -> Result<Selection, &'static str> {
         let base = self.entry.directory();
         validate_user_path(base).map_err(|_| UNSUPPORTED)?;
         if !base.is_absolute() || base.parent().is_none() {

@@ -213,10 +213,11 @@ export function UpdateSettingsCard({
                         <strong>Restart and install {releaseVersion || 'this update'}?</strong>
                       </div>
                       <div className="update-confirm-text">
-                        TruongCode will close, install the signed update and relaunch.{' '}
+                        Save your work before restarting. Open terminals will close. Unsent attachments and quotes will be cleared.{' '}
                         {busy
                           ? 'A turn is in flight and will be cancelled first.'
-                          : 'Any active turn is cancelled first.'}
+                          : 'Any active turn is cancelled first.'}{' '}
+                        TruongCode will install the signed update and relaunch.
                       </div>
                     </div>
                     <div className="row update-confirm-actions">

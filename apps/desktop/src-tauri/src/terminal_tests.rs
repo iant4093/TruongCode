@@ -1853,3 +1853,35 @@ async fn terminal_launch_and_attach_require_the_displayed_chat_and_its_exact_sav
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test]
+async fn terminal_shutdown_reaps_pending_reader_and_refuses_reopening() {
+    let sink = Arc::new(RecordingSink::default());
+    let manager = Arc::new(TerminalManager::new(sink.clone()));
+    let shell = if cfg!(windows) { "cmd" } else { "sh" };
+    let (_root, workspace) = temp_workspace();
+    let id = manager
+        .open_deferred(
+            &workspace,
+            80,
+            24,
+            Some(shell),
+            "current",
+            Duration::from_secs(15),
+        )
+        .unwrap()
+        .id;
+    let drained = manager.begin_shutdown(WAIT);
+    assert_eq!(
+        manager.open(&workspace, 80, 24).unwrap_err(),
+        "The terminal manager is shutting down."
+    );
+    assert!(drained.await.unwrap());
+    assert!(manager.list().is_empty());
+    assert!(manager.attach(&id, "current").is_err());
+    sink.wait_for_exit(&id, WAIT);
+    assert!(manager.begin_shutdown(WAIT).await.unwrap());
+    assert!(manager
+        .open_deferred(&workspace, 80, 24, Some(shell), "current", WAIT)
+        .is_err());
+}

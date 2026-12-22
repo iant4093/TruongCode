@@ -40,19 +40,14 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
-  BellOff,
   ChevronDown,
   ChevronRight,
   ChevronsUpDown,
-  CornerDownRight,
   FileText,
   Folder,
   Folders,
   Home,
   Loader2,
-  MessageSquare,
-  MoreHorizontal,
-  Pin,
   Plus,
   Search,
   Settings as SettingsIcon,
@@ -85,9 +80,8 @@ import {
 } from '../lib/view';
 import { isTauri } from '../lib/tauri';
 import type { ContextMenuPoint } from '../lib/contextMenu';
-import { pointFromElement } from '../lib/fieldEdit';
 import { PROJECT_MENU_ID } from './ProjectMenu';
-import { SESSION_MENU_ID } from './SessionMenu';
+import { SidebarSession, type SidebarSessionActions } from './SidebarSession';
 import { InboxList } from './Inbox';
 import {
   buildInboxModel,
@@ -708,6 +702,29 @@ function SidebarImpl({
     });
   }
 
+  // Section order, selection and gesture ownership may change even if all
+  // displayed fields are identical. Publish only the latest committed actions.
+  // A replaced chat (including a reused UUID) gets a different row identity.
+  const rowActions = useRef<SidebarSessionActions | null>(null);
+  const rowHandlers = new Map<string, SectionRowProps['handle']>();
+  useLayoutEffect(() => {
+    rowActions.current = {
+      handlers: rowHandlers,
+      select: (id) => {
+        onClosePreview?.();
+        onSelectSession(id);
+      },
+      openMenu: (id, movable, anchor, point) => {
+        const gesture = movable && pinDrag.prepare(id, anchor);
+        if (gesture) onOpenSessionMenu(id, anchor, point, gesture);
+        else if (point) onOpenSessionMenu(id, anchor, point);
+        else onOpenSessionMenu(id, anchor);
+      },
+    };
+    return () => { rowActions.current = null; };
+  });
+  const now = Date.now();
+
   function renderRow(row: SidebarSessionRow, pick: SectionRowProps) {
     const active = view === 'workbench' && row.session.id === activeSessionId;
     const loading = row.session.id === pendingSessionId;
@@ -716,144 +733,40 @@ function SidebarImpl({
     const pinned = !row.isChild && pinnedIds.includes(row.session.id);
     const movable = pinned && ready && !pending && !locked && !pinControls?.blocked &&
       row.workspacePath === pinControls?.workspace && pins?.targets.has(row.session.id);
-    const openMenu = (anchor: HTMLElement, point?: ContextMenuPoint) => {
-      const gesture = movable && pinDrag.prepare(row.session.id, anchor);
-      if (gesture) onOpenSessionMenu(row.session.id, anchor, point, gesture);
-      else if (point) onOpenSessionMenu(row.session.id, anchor, point);
-      else onOpenSessionMenu(row.session.id, anchor);
-    };
     const muted = mutedIds.includes(row.session.id);
     const unread = !row.isChild && unreadIds.includes(row.session.id) && !muted;
     const running = runningIdSet.has(row.session.id);
     const stopping = running && stoppingIdSet.has(row.session.id);
     const label = projectNames?.get(row.workspacePath) ?? row.projectName;
     const projectSuffix = isAllScope && label.length ? ' · ' + label : '';
+    const { session: { id, created_at, parent_id }, workspacePath: path } = row;
+    const identity = JSON.stringify([path, id, created_at, parent_id]);
+    rowHandlers.set(identity, pick.handle);
     return (
-      <div
-        key={row.session.id}
-        className={`session-row-wrap${menuOpen ? ' is-menu-open' : ''}`}
-        data-session-id={row.session.id}
-        data-project-path={row.workspacePath}
-        {...pinDrag.rowProps(row.session.id)}
-        onContextMenu={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          const rowButton =
-            event.currentTarget.querySelector<HTMLElement>('.session-row') ?? event.currentTarget;
-          openMenu(rowButton, {
-            x: event.clientX,
-            y: event.clientY,
-          });
-        }}
-      >
-        <button
-          type="button"
-          className={`nav-item session-row${active ? ' is-active' : ''}${
-            row.isChild ? ' is-child' : ''
-          }${loading ? ' is-loading' : ''}${unread ? ' is-unread' : ''}${
-            muted ? ' is-muted' : ''
-          }${running ? ' is-running' : ''}${stopping ? ' is-stopping' : ''}`}
-          aria-current={active ? 'true' : undefined}
-          data-worker-depth={row.isChild ? row.depth : undefined}
-          data-pin-move={movable || undefined}
-          data-session-id={row.session.id}
-          data-project-path={row.workspacePath}
-          data-unread={unread ? 'true' : undefined}
-          data-muted={muted ? 'true' : undefined}
-          data-running={running ? 'true' : undefined}
-          data-stopping={stopping ? 'true' : undefined}
-          title={`${title}${pinned ? ' · Pinned' : ''}${unread ? ' · Unread' : ''}${
-            muted ? ' · Muted' : ''
-          }${running ? (stopping ? ' · Stopping…' : ' · Running') : ''} — ${
-            loading ? 'Opening…' : `${sessionMeta(row.session)}${projectSuffix}`
-          }`}
-          disabled={!ready || pending || locked}
-          {...pick.attributes}
-          onClick={(event) => {
-            if (pick.handle(event)) return;
-            onClosePreview?.();
-            onSelectSession(row.session.id);
-          }}
-          onKeyDown={(event) => {
-            if (pick.handle(event)) return;
-            if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
-              event.preventDefault();
-              event.stopPropagation();
-              openMenu(event.currentTarget, pointFromElement(event.currentTarget));
-            }
-          }}
-        >
-          <span className="session-row-icon" aria-hidden="true">
-            {loading ? (
-              <Loader2 size={14} className="spin" />
-            ) : row.isChild ? (
-              <CornerDownRight size={14} />
-            ) : (
-              <MessageSquare size={14} />
-            )}
-          </span>
-          {running && !loading && (
-            <span
-              className={`session-row-running${stopping ? ' is-stopping' : ''}`}
-              data-testid={`session-running-${row.session.id}`}
-              data-stopping={stopping ? 'true' : undefined}
-              title={stopping ? 'Stopping…' : 'Turn running'}
-            >
-              <Loader2 size={12} className="spin" aria-hidden="true" />
-              <span className="sr-only">{stopping ? 'Stopping…' : 'Running'}</span>
-              {stopping && (
-                <span
-                  className="session-row-stopping-label"
-                  data-testid={`session-stopping-${row.session.id}`}
-                >
-                  Stopping…
-                </span>
-              )}
-            </span>
-          )}
-          {unread && (
-            <span
-              className="session-row-unread-dot"
-              data-testid={`session-unread-dot-${row.session.id}`}
-              aria-hidden="true"
-            />
-          )}
-          {pick.mark}
-          <span className="session-row-title">{title}</span>
-          {pinned && (
-            <span className="session-row-pin" aria-hidden="true"
-              title={movable ? 'Drag to reorder, or move this pin from Session actions' : 'Pinned'}>
-              <Pin size={11} strokeWidth={1.8} />
-            </span>
-          )}
-          {muted && (
-            <span
-              className="session-row-muted"
-              data-testid={`session-muted-icon-${row.session.id}`}
-              aria-hidden="true"
-              title="Muted"
-            >
-              <BellOff size={11} strokeWidth={1.8} />
-            </span>
-          )}
-        </button>
-        <button
-          type="button"
-          className="icon-button session-row-actions"
-          aria-label={`Session actions for ${title}`}
-          aria-haspopup="menu"
-          aria-expanded={menuOpen}
-          aria-controls={menuOpen ? SESSION_MENU_ID : undefined}
-          title="Session actions"
-          disabled={!ready || pending || locked}
-          onClick={(event) => {
-            event.stopPropagation();
-            openMenu(event.currentTarget);
-          }}
-        >
-          <MoreHorizontal size={14} aria-hidden="true" />
-        </button>
-      </div>
+      <SidebarSession
+        key={identity}
+        identity={identity}
+        actions={rowActions}
+        id={id}
+        path={path}
+        title={title}
+        detail={loading ? 'Opening…' : sessionMeta(row.session, now) + projectSuffix}
+        child={row.isChild}
+        depth={row.depth}
+        active={active}
+        loading={loading}
+        disabled={!ready || pending || locked}
+        menuOpen={menuOpen}
+        pinned={pinned}
+        movable={movable}
+        muted={muted}
+        unread={unread}
+        running={running}
+        stopping={stopping}
+        mark={pick.mark}
+        {...pick.attributes}
+        {...pinDrag.rowProps(id)}
+      />
     );
   }
 

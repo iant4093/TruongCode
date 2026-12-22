@@ -122,7 +122,25 @@ pub async fn check_update_feed<R: Runtime>(app: AppHandle<R>) -> Result<UpdateFe
     }
 }
 
-/// Downloads, verifies, quiesces the runtime, installs, and relaunches the app.
+const RELEASE_CHANGED: &str =
+    "The available release changed. Check for updates again before installing.";
+
+/// The feed can advance between displaying the notes and clicking Restart.
+/// Never download a replacement release under an earlier confirmation.
+fn confirm_release(expected: &str, available: Option<&str>) -> Result<(), String> {
+    if expected.is_empty()
+        || expected.len() > 128
+        || !expected
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+'))
+        || available != Some(expected)
+    {
+        return Err(RELEASE_CHANGED.to_owned());
+    }
+    Ok(())
+}
+
+/// Downloads the confirmed release, verifies, quiesces the runtime, installs, and relaunches the app.
 ///
 /// Progress is emitted as `desktop-update-progress` events shaped
 /// `{ "downloaded": number, "total": number | null, "finished": boolean }`.
@@ -130,6 +148,7 @@ pub async fn check_update_feed<R: Runtime>(app: AppHandle<R>) -> Result<UpdateFe
 pub async fn install_native_update<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, Arc<AppRuntime>>,
+    expected_version: String,
 ) -> Result<(), String> {
     let Some(_update_guard) = state.inner().try_lock_update() else {
         return Err("An update installation is already in progress.".to_owned());
@@ -139,13 +158,15 @@ pub async fn install_native_update<R: Runtime>(
         .updater()
         .map_err(|error| format!("Updater unavailable: {error}"))?;
 
-    let Some(update) = updater
+    let update = updater
         .check()
         .await
-        .map_err(|error| format!("Failed to check for updates: {error}"))?
-    else {
-        return Err("No update available.".to_owned());
-    };
+        .map_err(|error| format!("Failed to check for updates: {error}"))?;
+    confirm_release(
+        &expected_version,
+        update.as_ref().map(|u| u.version.as_str()),
+    )?;
+    let update = update.ok_or(RELEASE_CHANGED)?;
 
     let downloaded = Arc::new(AtomicU64::new(0));
     let last_emitted = Arc::new(AtomicU64::new(0));
@@ -308,6 +329,27 @@ mod tests {
                 "notes": "Update feed unavailable: offline",
             })
         );
+    }
+
+    #[test]
+    fn only_the_exact_confirmed_release_can_start_a_download() {
+        for version in ["0.1.98", "1.0.0-beta.1+arm64"] {
+            assert!(super::confirm_release(version, Some(version)).is_ok());
+        }
+        for (expected, available) in [
+            ("0.1.98", Some("0.1.99")),
+            ("0.1.98", None),
+            ("0.1.98", Some("0.1.98-beta.1")),
+            ("0.1.98", Some("0.1.98+new")),
+            ("", Some("")),
+            (" 0.1.98", Some(" 0.1.98")),
+            ("a\nb", Some("a\nb")),
+        ] {
+            assert_eq!(
+                super::confirm_release(expected, available).unwrap_err(),
+                super::RELEASE_CHANGED
+            );
+        }
     }
 
     #[test]

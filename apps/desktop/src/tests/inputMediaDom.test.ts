@@ -795,6 +795,10 @@ it('disables both native context actions at capacity and restores menu focus bef
   for (let i = 0; i < 8; i++) await textTransfer('drop', 'Memory only ' + i);
   expect(count()).toBe(8);
   vi.stubGlobal('__TAURI_INTERNALS__', {});
+  await searchForReference();
+  expect(referenceCommand()?.getAttribute('aria-disabled')).toBe('true');
+  expect(referenceCommand()?.textContent).toContain('Remove an attachment first');
+  await referenceKey('Escape');
   await click('.composer-plus');
   const items = [...document.querySelectorAll<HTMLButtonElement>('.plus-menu-item')].filter((button) =>
     /Attach text file|Attach folder listing/.test(button.textContent ?? ''));
@@ -915,6 +919,14 @@ it('opens named references only in the main desktop composer and stages a review
   await referenceKey('Enter');
   expect(document.activeElement).toBe(referenceAction());
   expect(picked).toEqual([]);
+  await referenceKey('Tab');
+  expect(document.activeElement?.textContent).toBe('Manage');
+  await referenceKey('Tab');
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Close references');
+  await referenceKey('Tab');
+  expect(document.activeElement).toBe(referenceInput());
+  await referenceKey('Enter');
+  expect(document.activeElement).toBe(referenceAction());
   await act(async () => referenceAction().click());
   expect(picked).toEqual([{ ...owner, name: 'shared', expectedScope: 'global', directory: false }]);
   expect(referenceDialog()).toBeNull();
@@ -968,7 +980,261 @@ it('requires explicit exact names for hidden references and never forwards paths
   expect(JSON.stringify(localStorage)).not.toMatch(/HiddenSource|file\.ts|subfolder/);
 });
 
-it.each(['list', 'pick'])('revokes a pending reference %s on a duplicate tab round trip', async (phase) => {
+const referenceCommand = () => document.querySelector<HTMLElement>('.palette-command-row[aria-label="Attach from reference…"]');
+async function searchForReference() {
+  await mediaKey('k', { shiftKey: true });
+  const field = document.querySelector<HTMLInputElement>('.palette-panel .palette-search-input')!;
+  expect(field).toBeTruthy();
+  await act(async () => {
+    field.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, 'reference.attach');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function referenceBridge() {
+  const calls: string[] = [];
+  const original = bridge.invoke;
+  bridge.invoke = async (name, args) => {
+    if (name.includes('reference')) calls.push(name);
+    if (name === 'list_local_references') return referenceList;
+    if (name === 'pick_local_reference') return textFile('Picked deliberately');
+    return original(name, args);
+  };
+  return calls;
+}
+
+it('opens the chooser after the palette closes, with no automatic lookup, attachment or send', async () => {
+  const calls = referenceBridge();
+  await mount();
+  await type('Draft');
+  await searchForReference();
+  expect(referenceCommand()).toBeNull();
+  await referenceKey('Escape');
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  input().focus();
+  await searchForReference();
+  const command = referenceCommand();
+  expect(command?.getAttribute('aria-selected')).toBe('true');
+  expect(command?.getAttribute('aria-disabled')).toBeNull();
+  await referenceKey('Enter', { isComposing: true });
+  expect(calls).toEqual([]);
+  expect(referenceDialog()).toBeNull();
+  await referenceKey('Enter');
+  expect(document.querySelectorAll('[aria-modal=true]')).toHaveLength(1);
+  expect(referenceDialog()?.open).toBe(true);
+  expect(document.activeElement).toBe(referenceInput());
+  expect(calls).toEqual(['list_local_references']);
+  await referenceKey('Escape');
+  expect(document.activeElement).toBe(input());
+  expect(input().value).toBe('Draft');
+  expect(count()).toBe(0);
+  expect(sent).toHaveLength(0);
+});
+
+it('accepts only an assigned reference key, outside composition, repeat events and private drafts', async () => {
+  savePreferences({ ...DEFAULT_PREFERENCES, keymapOverrides: { attachReference: ['F7'] } });
+  const calls = referenceBridge();
+  await mount();
+  await type('Draft');
+  const key = (event: KeyboardEventInit = {}) => mediaKey('F7', { code: 'F7', ctrlKey: false, ...event });
+  await key();
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  input().focus();
+  await key({ repeat: true });
+  await key({ isComposing: true });
+  await key({ keyCode: 229 });
+  expect(calls).toEqual([]);
+  await searchForReference();
+  expect(referenceCommand()?.querySelector('kbd')?.textContent).toBe('F7');
+  await referenceKey('Escape');
+  await type('/goal Preserve this');
+  await key();
+  await searchForReference();
+  expect(referenceCommand()?.getAttribute('aria-disabled')).toBe('true');
+  expect(referenceCommand()?.textContent).toContain('Finish the local command first');
+  await act(async () => referenceCommand()!.click());
+  await referenceKey('Escape');
+  expect(calls).toEqual([]);
+  await type('Back to draft');
+  input().focus();
+  expect(await key()).toBe(true);
+  expect(document.activeElement).toBe(referenceInput());
+  await referenceKey('F7', { code: 'F7' });
+  expect(calls).toEqual(['list_local_references']);
+  await act(async () => referenceAction().click());
+  expect(calls).toEqual(['list_local_references', 'pick_local_reference']);
+  expect(document.activeElement).toBe(input());
+  expect(input().value).toBe('Back to draft');
+  expect(count()).toBe(1);
+  expect(sent).toHaveLength(0);
+});
+
+it('revokes the palette reference action when a duplicate tab briefly becomes active', async () => {
+  savePreferences({
+    ...DEFAULT_PREFERENCES, interfaceLayout: 'top',
+    openTabs: [{ id: 'original', sessionId: SESSION_ID }, { id: 'duplicate', sessionId: SESSION_ID }],
+    activeTabId: 'original',
+  });
+  const calls = referenceBridge();
+  const strip = vi.spyOn(tabStrip, 'TopTabsBar');
+  let activate: (id: string) => void;
+  try {
+    await mount();
+    await type('Retain');
+    activate = strip.mock.calls.at(-1)![0].onSelectTab;
+  } finally {
+    strip.mockRestore();
+  }
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  await searchForReference();
+  const before = referenceCommand()!;
+  expect(before.getAttribute('aria-disabled')).toBeNull();
+  for (const tab of ['duplicate', 'original']) {
+    await act(async () => activate(tab));
+    expect(document.querySelector('[role=tab][data-tab-id="' + tab + '"]')?.getAttribute('aria-selected')).toBe('true');
+  }
+  expect(!referenceCommand() || referenceCommand()?.getAttribute('aria-disabled') === 'true').toBe(true);
+  await act(async () => before.click());
+  expect(calls).toEqual([]);
+  expect(referenceDialog()).toBeNull();
+  expect(input().value).toBe('Retain');
+  expect(sent).toHaveLength(0);
+});
+
+function managementList(revision: number, added = false) {
+  const name = 'NewGuide';
+  return {
+    ticket: '00000000-1000-4000-8000-' + String(revision).padStart(12, '0'),
+    removable: added ? [name] : [],
+    references: [
+      ...referenceList.references,
+      ...(added ? [{ name, scope: 'global', description: null }] : []),
+    ],
+    omitted: 1,
+  };
+}
+
+async function openManager() {
+  await openReference();
+  await click('.reference-head .button');
+  expect(referenceInput().getAttribute('aria-label')).toBe('Reference name');
+  expect(document.activeElement).toBe(referenceInput());
+}
+
+it('binds add and confirmed removal to each reviewed revision without attaching or sending', async () => {
+  const original = bridge.invoke;
+  const calls: unknown[] = [];
+  let loads = 0;
+  bridge.invoke = async (command, args) => {
+    if (command === 'list_local_references') { loads++; return referenceList; }
+    if (command === 'get_reference_management') { calls.push(args); return managementList(1); }
+    if (command === 'add_global_reference') { calls.push(args); return managementList(2, true); }
+    if (command === 'remove_global_reference') { calls.push(args); return managementList(3); }
+    if (command === 'pick_local_reference') calls.push('pick');
+    return original(command, args);
+  };
+  await mount();
+  await type('Keep this draft');
+  await openManager();
+  const owner = { workspacePath: displayed.workspace_path, sessionId: SESSION_ID };
+  expect(calls).toEqual([owner]);
+  expect(referenceDialog()?.querySelectorAll('.reference-read-only')).toHaveLength(2);
+  expect(referenceDialog()?.querySelector('.reference-managed button')).toBeNull();
+  expect(referenceDialog()?.textContent).not.toMatch(/private|00000000/);
+  for (const invalid of ['Local', 'shared', ' bad']) {
+    await referenceQuery(invalid);
+    expect(referenceAction().disabled).toBe(true);
+  }
+  await referenceQuery('NewGuide');
+  await referenceKey('Enter', { isComposing: true });
+  expect(document.activeElement).toBe(referenceInput());
+  await referenceKey('Enter');
+  expect(document.activeElement).toBe(referenceAction());
+  expect(calls).toEqual([owner]);
+  await act(async () => { referenceAction().click(); referenceAction().click(); });
+  const add = { ...owner, ticket: managementList(1).ticket, name: 'NewGuide' };
+  expect(calls).toEqual([owner, add]);
+  expect(referenceInput().value).toBe('');
+  await click('[aria-label="Remove NewGuide"]');
+  expect(document.activeElement?.textContent).toBe('Keep');
+  await referenceKey('Tab');
+  expect(document.activeElement?.textContent).toBe('Remove reference');
+  await referenceKey('Tab');
+  expect(document.activeElement?.textContent).toBe('Back');
+  await referenceKey('Tab', { shiftKey: true });
+  expect(document.activeElement?.textContent).toBe('Remove reference');
+  await referenceKey('Escape');
+  expect(document.activeElement).toBe(referenceInput());
+  await click('[aria-label="Remove NewGuide"]');
+  const remove = referenceDialog()!.querySelector<HTMLButtonElement>('.button-danger')!;
+  await act(async () => {
+    remove.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }));
+  });
+  expect(calls).toEqual([owner, add]);
+  await act(async () => { remove.click(); remove.click(); });
+  expect(calls).toEqual([owner, add, { ...add, ticket: managementList(2).ticket }]);
+  expect(referenceDialog()?.textContent).toContain('The folder is unchanged.');
+  expect(referenceDialog()?.textContent).not.toContain('NewGuide');
+  await click('.reference-head .button');
+  expect(loads).toBe(2);
+  expect(document.activeElement).toBe(referenceInput());
+  await referenceKey('Escape');
+  expect(input().value).toBe('Keep this draft');
+  expect(send().disabled).toBe(false);
+  expect(count()).toBe(0);
+  expect(sent).toHaveLength(0);
+  expect(JSON.stringify(localStorage)).not.toMatch(/NewGuide|00000000-1000/);
+});
+
+it.each(['cancel', 'changed', 'bad list', 'same ticket', 'missing entry', 'error'])(
+  'preserves the alias draft and requests a fresh list when necessary after %s', async (outcome) => {
+    const original = bridge.invoke;
+    let loads = 0;
+    let adds = 0;
+    bridge.invoke = async (command, args) => {
+      if (command === 'list_local_references') return referenceList;
+      if (command === 'get_reference_management') return managementList(++loads);
+      if (command === 'add_global_reference') {
+        adds++;
+        if (outcome === 'cancel') return null;
+        if (outcome === 'changed') throw 'Reference settings changed. Refresh and try again.';
+        if (outcome === 'bad list') return { ...managementList(2, true), removable: ['local'] };
+        if (outcome === 'same ticket') return managementList(1, true);
+        if (outcome === 'missing entry') return managementList(2);
+        throw new Error('C:/private/username');
+      }
+      return original(command, args);
+    };
+    await mount();
+    await type('No changes');
+    await openManager();
+    await referenceQuery('NewGuide');
+    await act(async () => referenceAction().click());
+    expect(adds).toBe(1);
+    expect(referenceInput().value).toBe('NewGuide');
+    expect(document.activeElement).toBe(referenceInput());
+    expect(referenceDialog()?.textContent).not.toMatch(/private|username/);
+    expect(!!referenceDialog()?.querySelector('[role=alert]')).toBe(outcome !== 'cancel');
+    const stale = !['cancel', 'error'].includes(outcome);
+    expect(referenceAction().disabled).toBe(stale);
+    if (stale) {
+      await referenceQuery('OtherGuide');
+      expect(referenceDialog()?.textContent).toContain('Refresh and try again.');
+      expect(referenceAction().disabled).toBe(true);
+      await click('.reference-picker .palette-search button');
+      expect(loads).toBe(2);
+      expect(referenceInput().value).toBe('OtherGuide');
+      expect(referenceAction().disabled).toBe(false);
+    }
+    await referenceKey('Escape');
+    expect(input().value).toBe('No changes');
+    expect(sent).toHaveLength(0);
+    expect(count()).toBe(0);
+  },
+);
+
+it.each(['list', 'pick', 'manage', 'save'])('revokes a pending reference %s on a duplicate tab round trip', async (phase) => {
   savePreferences({
     ...DEFAULT_PREFERENCES, interfaceLayout: 'top',
     openTabs: [{ id: 'original', sessionId: SESSION_ID }, { id: 'duplicate', sessionId: SESSION_ID }],
@@ -981,6 +1247,8 @@ it.each(['list', 'pick'])('revokes a pending reference %s on a duplicate tab rou
   bridge.invoke = async (name, args) => {
     if (name === 'list_local_references') return phase === 'list' ? wait(referenceList) : referenceList;
     if (name === 'pick_local_reference') { picks++; return wait(textFile('Stale data')); }
+    if (name === 'get_reference_management') return phase === 'manage' ? wait(managementList(1)) : managementList(1);
+    if (name === 'add_global_reference') return wait(managementList(2, true));
     return original(name, args);
   };
   const strip = vi.spyOn(tabStrip, 'TopTabsBar');
@@ -992,7 +1260,15 @@ it.each(['list', 'pick'])('revokes a pending reference %s on a duplicate tab rou
   } finally {
     strip.mockRestore();
   }
-  await openReference();
+  if (phase === 'manage' || phase === 'save') await openManager();
+  else await openReference();
+  if (phase === 'save') {
+    await referenceQuery('NewGuide');
+    await act(async () => referenceAction().click());
+    await referenceKey('Escape');
+    expect(referenceDialog()?.open).toBe(true);
+    expect(referenceDialog()?.querySelectorAll('.reference-head button:disabled')).toHaveLength(2);
+  }
   if (phase === 'pick') {
     await act(async () => { referenceAction().click(); referenceAction().click(); });
   }

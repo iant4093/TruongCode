@@ -10414,8 +10414,20 @@ async fn updater_ipc_commands_are_registered_and_report_unavailable_feed() {
 
     // `install_native_update` is registered and surfaces a clean error when the
     // updater cannot be built; the lock guard must be released on that error.
-    let error = invoke_ipc(&webview, "install_native_update", json!({}))
-        .expect_err("install fails closed without an updater config");
+    let missing = invoke_ipc(&webview, "install_native_update", json!({}))
+        .expect_err("no version was confirmed");
+    assert!(
+        missing
+            .as_str()
+            .is_some_and(|message| message.contains("expectedVersion")),
+        "{missing}"
+    );
+    let error = invoke_ipc(
+        &webview,
+        "install_native_update",
+        json!({"expectedVersion":"0.2.0"}),
+    )
+    .expect_err("install fails closed without an updater config");
     assert!(
         error
             .as_str()
@@ -36849,6 +36861,7 @@ mod markdown_export;
 mod mcp_apps;
 mod model_choice;
 mod move_review;
+mod references;
 mod reload;
 mod remote_target;
 mod request_draft;

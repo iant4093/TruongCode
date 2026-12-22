@@ -11,6 +11,10 @@ use std::sync::{
 use tauri_plugin_dialog::FilePath;
 use uuid::Uuid;
 
+mod management;
+pub(super) use management::Management;
+pub(crate) use management::ManagementView;
+
 const STALE: &str = "The active chat changed. Pick the attachment again.";
 const UNAVAILABLE: &str = "This reference is unavailable. Check its configuration and permissions.";
 const CHOOSE: &str = "Choose a readable file or folder inside the reference.";

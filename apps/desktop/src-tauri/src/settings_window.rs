@@ -492,12 +492,17 @@ mod tests {
         ] {
             assert!(!permitted(view, view, "set_local_feature"));
             for command in [
+                "check_update_feed",
+                "install_native_update",
                 "set_compaction",
                 "list_mcp_app_views",
                 "open_mcp_app_view",
                 "pick_local_context",
                 "list_local_references",
                 "pick_local_reference",
+                "get_reference_management",
+                "add_global_reference",
+                "remove_global_reference",
                 "read_user_draft",
                 "screen_reader_active",
             ] {

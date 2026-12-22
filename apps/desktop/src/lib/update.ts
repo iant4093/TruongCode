@@ -47,6 +47,10 @@ export type UpdateFeedOutcome =
   | { kind: 'up-to-date' }
   | { kind: 'unavailable'; message: string };
 
+/** Matches the native refusal before download when another release is offered. */
+export const UPDATE_RELEASE_CHANGED =
+  'The available release changed. Check for updates again before installing.';
+
 const FALLBACK_MESSAGE = 'The updater did not respond. Try again in a moment.';
 
 /** Browser-preview copy when the Tauri IPC bridge is not present at all. */
@@ -137,10 +141,23 @@ export function canCheckForUpdates(phase: UpdatePhase): boolean {
   );
 }
 
+function releaseVersion(feed: UpdateFeedStatus | null): string | null {
+  const version = feed?.version;
+  return feed?.available && version && version.length <= 128 && !/[^0-9A-Za-z.+-]/.test(version)
+    ? version : null;
+}
+
+/** Capture the version from the displayed decision. A late click from a
+ * previous dialog cannot approve a newer offer. */
+export function confirmedVersion(state: UpdateState, displayed: string | null): string | null {
+  if (state.phase !== 'confirming' || displayed !== releaseVersion(state.feed)) return null;
+  return displayed;
+}
+
 /** An install can start from an available feed, or be retried after a failed install. */
 export function canInstallUpdate(state: UpdateState): boolean {
   if (state.phase === 'available' || state.phase === 'error') {
-    return state.feed?.available === true;
+    return releaseVersion(state.feed) !== null;
   }
   return false;
 }
@@ -173,6 +190,10 @@ export function updateReducer(state: UpdateState, action: UpdateAction): UpdateS
         return state;
       }
       const feed = normalizeUpdateFeed(action.feed);
+      if (feed.available && !releaseVersion(feed)) {
+        const notes = 'This update has no valid version. Check for updates again.';
+        return { phase: 'unavailable', feed: { available: false, version: null, notes }, progress: null, error: null };
+      }
       const outcome = updateFeedOutcome(feed);
       const phase: UpdatePhase =
         outcome?.kind === 'available'
@@ -232,6 +253,9 @@ export function updateReducer(state: UpdateState, action: UpdateAction): UpdateS
     case 'install-failed': {
       if (state.phase !== 'downloading' && state.phase !== 'installing') {
         return state;
+      }
+      if (action.message === UPDATE_RELEASE_CHANGED) {
+        return { phase: 'error', feed: null, progress: null, error: action.message };
       }
       return { ...state, phase: 'error', error: cleanMessage(action.message) };
     }

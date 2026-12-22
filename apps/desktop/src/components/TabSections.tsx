@@ -89,6 +89,8 @@ export interface SectionRowProps {
   handle: (e: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>) => boolean;
 }
 
+const selectedMark = <Check className="tab-section-check" size={12} aria-hidden="true" />;
+
 function interaction(
   controls: TabSectionControls | undefined, surface: SectionSurface, target: SectionTarget | null,
   order: string[], section: TabSection | null,
@@ -104,7 +106,7 @@ function interaction(
       'aria-description': selected ? 'Selected for section actions' :
         section ? 'Section ' + section.name : undefined,
     },
-    mark: selected && <Check className="tab-section-check" size={12} aria-hidden="true" />,
+    mark: selected && selectedMark,
     handle: (e) => {
       if (!controls || e.defaultPrevented) return false;
       const toggle = controls.isMac ? e.metaKey : e.ctrlKey;
@@ -150,7 +152,11 @@ function sectionRows<T>(
   keep: (row: T) => boolean, unread: (row: T) => boolean,
   render: (row: T, props: SectionRowProps) => ReactNode,
 ) {
-  const blocks = sectionBlocks(rows, controls?.sections ?? [], target);
+  // The ungrouped list needs a single range order, without a temporary
+  // one-element block and a repeated ownership lookup for every row.
+  const blocks = controls?.sections.length
+    ? sectionBlocks(rows, controls.sections, target)
+    : [{ section: null, rows }];
   const visible = blocks.map(({ section, rows: members }) => {
     if (!section || !(surface === 'tabs' ? section.folded : section.recentFolded)) return members;
     // Keep the active and running conversations reachable. In Recent, keep

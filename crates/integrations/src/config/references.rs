@@ -5,6 +5,7 @@
 use super::{fs_util, ConfigPaths, ConfigScope};
 use opencode_core::resolve_path;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -46,6 +47,20 @@ impl LocalReference {
 pub struct ReferenceCatalog {
     entries: BTreeMap<String, LocalReference>,
     omitted: usize,
+    // Editing a visible key must never make another spelling or layer take over.
+    names: HashSet<String>,
+    ambiguous: HashSet<String>,
+    unsupported_edits: HashSet<String>,
+    global_count: usize,
+    revision: ReferenceRevision,
+}
+
+/// Opaque, process-local comparison of both source documents, including
+/// unrelated settings. Never serialize this or send it to a WebView.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReferenceRevision {
+    global: Option<[u8; 32]>,
+    project: Option<[u8; 32]>,
 }
 
 /// Path-free view for a user-facing picker or offline CLI. No serialization
@@ -64,6 +79,38 @@ pub struct ReferenceInfo {
 }
 
 impl ReferenceCatalog {
+    pub fn revision(&self) -> ReferenceRevision {
+        self.revision
+    }
+
+    pub fn can_add(&self, name: &str) -> bool {
+        valid_name(name)
+            && self.global_count < MAX_ENTRIES
+            && !self.names.contains(&name.to_lowercase())
+    }
+
+    pub fn can_remove(&self, name: &str) -> bool {
+        self.get(name)
+            .is_some_and(|entry| entry.scope == ConfigScope::Global && !entry.hidden)
+            && !self.ambiguous.contains(&name.to_lowercase())
+            && !self.unsupported_edits.contains(name)
+    }
+
+    /// Preview the exact global text to be written. The project layer is
+    /// still read through the normal workspace guard.
+    pub fn from_global(paths: &ConfigPaths, global: Option<&str>) -> Result<Self, ReferenceError> {
+        let home = directories::BaseDirs::new();
+        let project = fs_util::read_project_text(&paths.workspace_root, &paths.project_config)
+            .map_err(|_| ReferenceError::Unavailable)?
+            .map(Zeroizing::new);
+        load(
+            paths,
+            home.as_ref().map(|base| base.home_dir()),
+            global,
+            project.as_ref().map(|s| s.as_str()),
+        )
+    }
+
     pub fn listing(&self) -> ReferenceList {
         ReferenceList {
             references: self
@@ -96,36 +143,57 @@ struct Document {
 }
 
 pub fn load_references(paths: &ConfigPaths) -> Result<ReferenceCatalog, ReferenceError> {
-    let home = directories::BaseDirs::new();
-    load(paths, home.as_ref().map(|base| base.home_dir()))
+    let global = fs_util::read_optional_text(&paths.global_config)
+        .map_err(|_| ReferenceError::Unavailable)?
+        .map(Zeroizing::new);
+    ReferenceCatalog::from_global(paths, global.as_ref().map(|s| s.as_str()))
 }
 
-fn load(paths: &ConfigPaths, home: Option<&Path>) -> Result<ReferenceCatalog, ReferenceError> {
-    let mut catalog = ReferenceCatalog::default();
+fn load(
+    paths: &ConfigPaths,
+    home: Option<&Path>,
+    global: Option<&str>,
+    project: Option<&str>,
+) -> Result<ReferenceCatalog, ReferenceError> {
+    let digest = |text: &str| Sha256::digest(text.as_bytes()).into();
+    let mut catalog = ReferenceCatalog {
+        revision: ReferenceRevision {
+            global: global.map(digest),
+            project: project.map(digest),
+        },
+        ..ReferenceCatalog::default()
+    };
     let mut reserved = HashSet::new();
-    for (scope, path) in [
-        (ConfigScope::Global, &paths.global_config),
-        (ConfigScope::Project, &paths.project_config),
+    for (scope, path, text) in [
+        (ConfigScope::Global, &paths.global_config, global),
+        (ConfigScope::Project, &paths.project_config, project),
     ] {
-        let text = match scope {
-            ConfigScope::Global => fs_util::read_optional_text(path),
-            ConfigScope::Project => fs_util::read_project_text(&paths.workspace_root, path),
-        }
-        .map_err(|_| ReferenceError::Unavailable)?;
-        let Some(text) = text.map(Zeroizing::new) else {
+        let Some(text) = text else {
             continue;
         };
         let base = path.parent().ok_or(ReferenceError::Unavailable)?;
-        let doc: Document = toml::from_str(&text).map_err(|_| ReferenceError::Unavailable)?;
+        let doc: Document = toml::from_str(text).map_err(|_| ReferenceError::Unavailable)?;
         let mut rows = BTreeMap::new();
         for section in [doc.reference, doc.references].into_iter().flatten() {
             let toml::Value::Table(table) = section else {
                 return Err(ReferenceError::Unavailable);
             };
+            if table.len() > MAX_ENTRIES {
+                return Err(ReferenceError::TooMany);
+            }
+            for name in table.keys() {
+                let key = name.to_lowercase();
+                if !catalog.names.insert(key.clone()) {
+                    catalog.ambiguous.insert(key);
+                }
+            }
             rows.extend(table);
             if rows.len() > MAX_ENTRIES {
                 return Err(ReferenceError::TooMany);
             }
+        }
+        if scope == ConfigScope::Global {
+            catalog.global_count = rows.len();
         }
         for (name, value) in rows {
             // Even a missing, invalid or unsupported global target reserves
@@ -133,6 +201,13 @@ fn load(paths: &ConfigPaths, home: Option<&Path>) -> Result<ReferenceCatalog, Re
             let key = name.to_lowercase();
             if scope == ConfigScope::Global {
                 reserved.insert(key);
+                if value.as_table().is_some_and(|fields| {
+                    fields
+                        .keys()
+                        .any(|k| !matches!(k.as_str(), "path" | "description" | "hidden"))
+                }) {
+                    catalog.unsupported_edits.insert(name.clone());
+                }
             } else if reserved.contains(&key) {
                 catalog.omitted += 1;
                 continue;
@@ -152,6 +227,15 @@ fn unsafe_char(c: char) -> bool {
         || matches!(c, '\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
 }
 
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 80
+        && !name.starts_with(['.', '-'])
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 fn parse(
     name: &str,
     value: &toml::Value,
@@ -160,13 +244,7 @@ fn parse(
     workspace: &Path,
     home: Option<&Path>,
 ) -> Option<LocalReference> {
-    if name.is_empty()
-        || name.len() > 80
-        || name.starts_with(['.', '-'])
-        || !name
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
+    if !valid_name(name) {
         return None;
     }
     let (path, description, hidden) = match value {

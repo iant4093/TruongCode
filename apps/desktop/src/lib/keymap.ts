@@ -69,6 +69,7 @@ export type KeymapActionId =
   | 'selectDraftWorkspace'
   | 'chooseDraftBranch'
   | 'attachFile'
+  | 'attachReference'
   | 'goBack'
   | 'goForward'
   | 'manageMcp'
@@ -265,6 +266,13 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     label: 'Attach file',
     description: 'Insert a workspace file into the chat draft',
     defaults: { mac: ['Mod+U'], other: ['Mod+U'] },
+  },
+  {
+    id: 'attachReference',
+    group: 'general',
+    label: 'Attach from reference',
+    description: 'Choose a text file or folder listing from a local reference',
+    defaults: { mac: [], other: [] },
   },
   {
     id: 'focusComposer',

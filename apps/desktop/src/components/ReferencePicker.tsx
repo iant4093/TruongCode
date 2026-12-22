@@ -4,6 +4,7 @@ import { FileCode, Folder, Search, X } from 'lucide-react';
 import { listLocalReferences, pickLocalReference, type LocalReferenceList, type ReadLocalContext } from '../contract';
 import { filterReferences, referenceError, validReferenceName, visibleReferences } from '../lib/referencePicker';
 import type { AttachmentRead } from '../lib/sendRecovery';
+import { ReferenceManager } from './ReferenceManager';
 
 interface Props {
   workspacePath: string;
@@ -20,6 +21,7 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
   const composing = useRef(false);
   const picking = useRef(false);
   const [busy, setBusy] = useState(false);
+  const [managing, setManaging] = useState(false);
   const [catalog, setCatalog] = useState<LocalReferenceList | null>();
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
@@ -33,16 +35,32 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
   const available = !!catalog && !!name && validReferenceName(name);
   const active = !typed && selected ? id + '-row-' + index : undefined;
 
-  const close = () => finish(null, false);
+  const close = () => {
+    if (!managing || !busy) finish(null, false);
+  };
+  function toggleManagement() {
+    if (busy || composing.current) return;
+    if (!read.current()) return close();
+    setCatalog(undefined);
+    setQuery('');
+    setCursor(null);
+    setError('');
+    setTyped(false);
+    setManaging(!managing);
+  }
   useLayoutEffect(() => {
     const node = dialog.current!;
     if (node.showModal) node.showModal();
     else node.setAttribute('open', '');
-    input.current?.focus({ preventScroll: true });
     return () => { node.close?.(); };
   }, []);
 
+  useLayoutEffect(() => {
+    if (!managing) input.current?.focus({ preventScroll: true });
+  }, [managing]);
+
   useEffect(() => {
+    if (managing) return;
     let live = true;
     // Defer the launch past cleanup of a detached or immediately replaced dialog.
     void Promise.resolve().then(async () => {
@@ -59,7 +77,7 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
       setCatalog(listing);
     });
     return () => { live = false; };
-  }, [read, workspacePath, sessionId]);
+  }, [read, workspacePath, sessionId, managing]);
 
   useLayoutEffect(() => {
     if (active) document.getElementById(active)?.scrollIntoView?.({ block: 'nearest' });
@@ -88,7 +106,8 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
 
   function key(event: KeyboardEvent<HTMLDialogElement>) {
     event.stopPropagation();
-    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || composing.current) return;
+    if (event.defaultPrevented || event.nativeEvent.isComposing ||
+        event.nativeEvent.keyCode === 229 || composing.current) return;
     if (event.repeat && event.target instanceof HTMLButtonElement && (event.key === 'Enter' || event.key === ' ')) {
       event.preventDefault();
       return;
@@ -96,14 +115,14 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
     if (event.key === 'Escape') {
       event.preventDefault();
       close();
-    } else if (event.key === 'Tab') {
-      const controls = event.currentTarget.querySelectorAll<HTMLElement>('button:enabled, input:enabled');
-      const first = controls[0];
-      const last = controls[controls.length - 1];
-      if (event.target === (event.shiftKey ? first : last)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first)?.focus();
-      }
+    } else if (event.key === 'Tab' && !event.altKey && !event.metaKey && !event.ctrlKey) {
+      // WebKit can skip buttons when full keyboard access is off. Keep
+      // the chooser and its confirmation reachable in either direction.
+      event.preventDefault();
+      const controls = [...event.currentTarget.querySelectorAll<HTMLElement>('button:enabled, input:enabled')];
+      const current = controls.findIndex((control) => control === event.target);
+      const next = event.shiftKey ? (current <= 0 ? controls.length - 1 : current - 1) : current + 1;
+      (controls[next] ?? controls[0])?.focus();
     } else if (!busy && event.target === input.current && !event.altKey && !event.ctrlKey && !event.metaKey) {
       if (event.key === 'Enter') {
         // Selecting in the search box never launches the OS file dialog.
@@ -118,22 +137,8 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
     }
   }
 
-  return createPortal(
-    <dialog ref={dialog} className="palette-panel plus-menu reference-picker" aria-modal="true"
-      aria-labelledby={id + '-title'} onKeyDown={key}
-      onCancel={(event) => { event.preventDefault(); if (!composing.current) close(); }}
-      onClick={(event) => {
-        if (event.target !== event.currentTarget) return;
-        const box = event.currentTarget.getBoundingClientRect();
-        if (event.clientX < box.left || event.clientX > box.right ||
-            event.clientY < box.top || event.clientY > box.bottom) close();
-      }}>
-      <div className="reference-head">
-        <strong id={id + '-title'}>Attach from reference</strong>
-        <button type="button" className="icon-button" onClick={close} aria-label="Close references">
-          <X size={15} aria-hidden="true" />
-        </button>
-      </div>
+  const picker = !managing && (
+    <>
       <div className="palette-search">
         <Search size={15} className="palette-search-icon" aria-hidden="true" />
         <input ref={input} className="palette-search-input" type="text" value={query}
@@ -144,8 +149,6 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
           placeholder={typed ? 'Exact name' : 'Name, scope or description'}
           aria-controls={typed ? undefined : id + '-list'} aria-expanded={typed ? undefined : true}
           aria-activedescendant={active} aria-autocomplete={typed ? undefined : 'list'}
-          onCompositionStart={() => { composing.current = true; }}
-          onCompositionEnd={() => { composing.current = false; }}
           onChange={(event) => {
             setQuery(event.currentTarget.value);
             setCursor(null);
@@ -189,7 +192,7 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
           : !rows.length ? (
             <>No visible references. In the project’s <code>opencode.toml</code>, add
               <pre>{'[references]\ndocs = "./docs"'}</pre>
-              Use global configuration for folders outside the project.</>
+              Use Manage to add a folder across all projects.</>
           ) : !matches.length ? 'No visible references match.'
           : 'Choose a UTF-8 text file or a list of names directly inside a folder. Review before sending.'}
         {selected?.scope === 'global' && <div>Global references can point outside this project.</div>}
@@ -206,6 +209,35 @@ export function ReferencePicker({ workspacePath, sessionId, read, finish }: Prop
           <FileCode size={14} aria-hidden="true" /> Text file…
         </button>
       </div>
+    </>
+  );
+
+  return createPortal(
+    <dialog ref={dialog} className="palette-panel plus-menu reference-picker" aria-modal="true"
+      aria-labelledby={id + '-title'} onKeyDown={key}
+      onCompositionStart={() => { composing.current = true; }}
+      onCompositionEnd={() => { composing.current = false; }}
+      onCancel={(event) => { event.preventDefault(); if (!composing.current) close(); }}
+      onClick={(event) => {
+        if (event.target !== event.currentTarget) return;
+        const box = event.currentTarget.getBoundingClientRect();
+        if (event.clientX < box.left || event.clientX > box.right ||
+            event.clientY < box.top || event.clientY > box.bottom) close();
+      }}>
+      <div className="reference-head">
+        <strong id={id + '-title'}>{managing ? 'Manage references' : 'Attach from reference'}</strong>
+        <button type="button" className="button" disabled={busy} onClick={toggleManagement}>
+          {managing ? 'Back' : 'Manage'}
+        </button>
+        <button type="button" className="icon-button" disabled={managing && busy}
+          onClick={close} aria-label="Close references">
+          <X size={15} aria-hidden="true" />
+        </button>
+      </div>
+      {managing ? (
+        <ReferenceManager workspacePath={workspacePath} sessionId={sessionId} read={read}
+          busy={busy} setBusy={setBusy} revoked={() => finish(null, false)} />
+      ) : picker}
     </dialog>,
     document.body,
   );

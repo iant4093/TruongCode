@@ -312,15 +312,28 @@ async fn shutdown_desktop<R: tauri::Runtime>(handle: &tauri::AppHandle<R>, runti
     if let Some(remote) = handle.try_state::<Arc<RemoteControl>>() {
         remote.shutdown().await;
     }
-    if let Some(terminals) = handle.try_state::<Arc<TerminalManager>>() {
-        terminals.close_all();
-        terminals.wait_until_idle(std::time::Duration::from_millis(1200));
-    }
+    let terminals = handle.try_state::<Arc<TerminalManager>>().map(|manager| {
+        manager
+            .inner()
+            .begin_shutdown(std::time::Duration::from_millis(1200))
+    });
     if let Some(browser) = handle.try_state::<Arc<BrowserManager>>() {
         browser.shutdown();
     }
-    runtime.shutdown().await;
-    window_placement::flush(handle).await;
+    // Remote sessions are revoked and new webviews and PTYs are blocked.
+    // These drains are independent. Keep their individual bounds.
+    let wait_for_terminals = async move {
+        if let Some(task) = terminals {
+            if !matches!(task.await, Ok(true)) {
+                tracing::warn!("terminal cleanup did not finish before exit");
+            }
+        }
+    };
+    tokio::join!(
+        runtime.shutdown(),
+        window_placement::flush(handle),
+        wait_for_terminals
+    );
 }
 
 /// Create the single `main` window with the TruongTemplate Codex Dark chrome.
@@ -556,6 +569,9 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             commands::pick_local_context,
             commands::list_local_references,
             commands::pick_local_reference,
+            commands::get_reference_management,
+            commands::add_global_reference,
+            commands::remove_global_reference,
             commands::read_user_draft,
             commands::screen_reader_active,
             commands::list_mcp_app_views,

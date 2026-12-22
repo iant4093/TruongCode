@@ -1650,14 +1650,17 @@ fn tailscale_disable(
     runner: &dyn CommandRunner,
     port: u16,
 ) -> Result<RemoteTailscaleStatus, String> {
+    stop_serve(runner)?;
+    let mut refreshed = probe_tailscale(runner, port);
+    refreshed.serve_enabled = false;
+    refreshed.error = None;
+    refreshed.guidance = None;
+    Ok(refreshed)
+}
+
+fn stop_serve(runner: &dyn CommandRunner) -> Result<(), String> {
     match runner.run("tailscale", &["serve", "--https=443", "off"]) {
-        Ok(output) if output.success => {
-            let mut refreshed = probe_tailscale(runner, port);
-            refreshed.serve_enabled = false;
-            refreshed.error = None;
-            refreshed.guidance = None;
-            Ok(refreshed)
-        }
+        Ok(output) if output.success => Ok(()),
         Ok(output) => {
             let detail = non_empty(&output.stderr)
                 .or_else(|| non_empty(&output.stdout))
@@ -2230,6 +2233,7 @@ struct RunningServer {
 }
 
 struct RemoteInner {
+    retired: bool,
     running: Option<RunningServer>,
     port: u16,
     last_error: Option<String>,
@@ -2331,6 +2335,7 @@ impl RemoteControl {
             runner,
             mdns_enabled,
             inner: Mutex::new(RemoteInner {
+                retired: false,
                 running: None,
                 port: DEFAULT_PORT,
                 last_error: None,
@@ -2396,6 +2401,9 @@ impl RemoteControl {
     /// (Wi-Fi switch, VPN, firewall) is reflected after a refresh.
     pub async fn status(&self) -> RemoteStatus {
         let mut inner = self.inner.lock().await;
+        if inner.retired {
+            return self.build_status_locked(&inner, RemoteTailscaleStatus::default());
+        }
         let running_port = inner.running.as_ref().map(|running| running.port);
         let port = running_port.unwrap_or(inner.port);
         let (lan_ip, lan_check) = match running_port {
@@ -2430,6 +2438,9 @@ impl RemoteControl {
         F: std::future::Future<Output = std::io::Result<BoundListeners>>,
     {
         let mut inner = self.inner.lock().await;
+        if inner.retired {
+            return Err("Remote control is shutting down.".to_owned());
+        }
         if inner.running.is_some() {
             let port = inner
                 .running
@@ -2500,37 +2511,58 @@ impl RemoteControl {
     /// disable Tailscale Serve if this server enabled it. Idempotent.
     pub async fn stop(&self) -> RemoteStatus {
         let mut inner = self.inner.lock().await;
-        let running = inner.running.take();
-        let mut managed_port: Option<u16> = None;
-        if let Some(mut running) = running {
-            running.auth.revoke_all_sessions();
-            running.mdns.shutdown();
-            if running.tailscale_managed {
-                managed_port = Some(running.port);
-            }
-            if let Some(sender) = running.shutdown.take() {
-                let _ = sender.send(true);
-            }
-            for mut task in running.tasks {
-                if tokio::time::timeout(Duration::from_secs(2), &mut task)
-                    .await
-                    .is_err()
-                {
-                    task.abort();
-                }
-            }
+        if inner.retired {
+            return self.build_status_locked(&inner, RemoteTailscaleStatus::default());
         }
-        if let Some(port) = managed_port {
-            if let Err(error) = tailscale_disable(self.runner.as_ref(), port) {
-                tracing::warn!(%error, "failed to disable Tailscale serve after stopping remote control");
-                inner.last_error = Some(error);
-            }
-        }
+        self.stop_running(&mut inner).await;
         let port = inner.port;
         inner.lan_ip = detect_lan_ipv4().map(|ip| ip.to_string());
         inner.lan_check = RemoteLanStatus::unavailable();
         let tailscale = probe_tailscale(self.runner.as_ref(), port);
         self.build_status_locked(&inner, tailscale)
+    }
+
+    /// Shared revocation and teardown. App exit has no status pane, so
+    /// it must not start an extra Tailscale process to probe the result.
+    async fn stop_running(&self, inner: &mut RemoteInner) {
+        let Some(mut running) = inner.running.take() else {
+            return;
+        };
+        running.auth.revoke_all_sessions();
+        if let Some(sender) = running.shutdown.take() {
+            let _ = sender.send(true);
+        }
+        // Unregistering mDNS can block for more than a second. It and
+        // managed Serve cleanup can run while the HTTP tasks drain.
+        let runner = self.runner.clone();
+        let managed = running.tailscale_managed;
+        let mut mdns = running.mdns;
+        let cleanup = tokio::task::spawn_blocking(move || {
+            mdns.shutdown();
+            if managed {
+                stop_serve(runner.as_ref())?;
+            }
+            Ok::<_, String>(())
+        });
+        for mut task in running.tasks {
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
+        }
+        match cleanup.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "failed to disable Tailscale serve after stopping remote control");
+                inner.last_error = Some(error);
+            }
+            Err(_) => {
+                tracing::warn!("remote control cleanup was interrupted");
+                inner.last_error = Some("Remote control cleanup was interrupted.".to_owned());
+            }
+        }
     }
 
     /// Rotate the six-digit pairing PIN and revoke all paired client sessions.
@@ -2572,6 +2604,9 @@ impl RemoteControl {
     /// Disable Tailscale Serve on :443 (`tailscale serve --https=443 off`).
     pub async fn disable_tailscale(&self) -> Result<RemoteStatus, String> {
         let mut inner = self.inner.lock().await;
+        if inner.retired {
+            return Err("Remote control is shutting down.".to_owned());
+        }
         let port = inner
             .running
             .as_ref()
@@ -2606,7 +2641,9 @@ impl RemoteControl {
     /// App-exit cleanup: stop the HTTP server, mDNS and any Tailscale Serve rule
     /// this session enabled. Errors are logged, never propagated.
     pub async fn shutdown(&self) {
-        let _ = self.stop().await;
+        let mut inner = self.inner.lock().await;
+        inner.retired = true;
+        self.stop_running(&mut inner).await;
     }
 }
 

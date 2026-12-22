@@ -135,6 +135,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'cycle-agent': Bot,
   'reverse-cycle-agent': Bot,
   'attach-file': Paperclip,
+  'attach-reference': FolderSearch,
   'stop-prompt': Square,
   'background-shells': SquareTerminal,
   'side-question': MessageSquare,

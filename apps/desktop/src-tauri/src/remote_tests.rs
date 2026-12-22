@@ -2533,3 +2533,52 @@ async fn paired_new_and_rename_validate_the_reviewed_owner_and_title_on_the_wire
         ]
     );
 }
+
+#[tokio::test]
+async fn exit_does_not_probe_a_remote_service_that_was_never_started_or_allow_restart() {
+    let runner = ScriptedTailscale::connected();
+    let control = RemoteControl::with_parts(MockBackend::new(), runner.clone(), false);
+    control.shutdown().await;
+    assert!(!control.status().await.running);
+    assert!(!control.stop().await.running);
+    assert!(control.start(None).await.is_err());
+    assert!(control.disable_tailscale().await.is_err());
+    control.shutdown().await;
+    assert!(runner.calls().is_empty());
+}
+
+#[tokio::test]
+async fn exit_closes_the_listener_and_removes_only_managed_serve_without_reprobing() {
+    for managed in [false, true] {
+        let runner = ScriptedTailscale::connected();
+        let control = RemoteControl::with_parts(MockBackend::new(), runner.clone(), false);
+        let (port, _) = start_ephemeral(&control).await;
+        if managed {
+            control.enable_tailscale().await.unwrap();
+        }
+        let before = runner.calls().len();
+        control.shutdown().await;
+        control.shutdown().await;
+        let calls = runner.calls();
+        if managed {
+            assert_eq!(
+                &calls[before..],
+                &[(
+                    "tailscale".to_owned(),
+                    vec![
+                        "serve".to_owned(),
+                        "--https=443".to_owned(),
+                        "off".to_owned()
+                    ]
+                )]
+            );
+        } else {
+            assert_eq!(calls.len(), before);
+        }
+        assert!(control.start(Some(port)).await.is_err());
+        assert!(!control.status().await.running);
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err());
+    }
+}

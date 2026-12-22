@@ -368,6 +368,7 @@ type ProcessGroup = u32;
 /// Managed as `Arc<TerminalManager>` in Tauri state; safe to call from any
 /// thread. Reader threads are detached and own their shell's `Child` handle.
 pub struct TerminalManager {
+    retired: AtomicBool,
     shared: Arc<Shared>,
     options: TerminalOptions,
 }
@@ -390,6 +391,7 @@ impl TerminalManager {
     /// Create a manager with explicit options (limits, pinned shell).
     pub fn new_with_options(sink: Arc<dyn TerminalEventSink>, options: TerminalOptions) -> Self {
         Self {
+            retired: AtomicBool::new(false),
             shared: Arc::new(Shared {
                 sink,
                 state: Mutex::new(ManagerState {
@@ -503,6 +505,11 @@ impl TerminalManager {
         // Serialize session bookkeeping (limit + title + insertion) so two
         // concurrent opens can never exceed the limit.
         let mut state = self.shared.lock_state();
+        // Check under the registration lock. A concurrent exit will either
+        // observe this launch in close_all or prevent it reaching the PTY.
+        if self.retired.load(Ordering::Acquire) {
+            return Err("The terminal manager is shutting down.".to_owned());
+        }
         if state.sessions.len() >= self.options.limits.max_sessions {
             return Err(format!(
                 "Terminal limit reached ({} sessions). Close a terminal and try again.",
@@ -586,9 +593,11 @@ impl TerminalManager {
             stop: Arc::clone(&stop),
             process_group,
         });
+        // Publish the reader count before close_all can remove this session.
+        // Otherwise app exit can observe zero readers before the thread starts.
+        self.shared.reader_started();
         drop(state);
 
-        self.shared.reader_started();
         let shared = Arc::clone(&self.shared);
         let reader_id = id.clone();
         let reader_stop = Arc::clone(&stop);
@@ -732,6 +741,21 @@ impl TerminalManager {
             }
         }
         closed
+    }
+
+    /// App exit only. Ordinary close_all (including workspace switches) must
+    /// leave the manager reusable. PTY teardown and the condition variable
+    /// wait belong on a worker, outside the async runtime and UI thread.
+    pub(crate) fn begin_shutdown(
+        self: &Arc<Self>,
+        timeout: Duration,
+    ) -> tokio::task::JoinHandle<bool> {
+        self.retired.store(true, Ordering::Release);
+        let manager = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            manager.close_all();
+            manager.wait_until_idle(timeout)
+        })
     }
 
     /// Wait until every reader thread has finished (bounded by `timeout`).

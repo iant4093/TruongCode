@@ -206,6 +206,8 @@ function editablePrompt(field: HTMLTextAreaElement | null): field is HTMLTextAre
   return !!field && !field.disabled && !field.readOnly;
 }
 
+type ReferenceCommand = ((anchor: HTMLElement | null) => boolean) | null;
+
 type PopupItem =
   | { kind: 'command'; command: ComposerCommand }
   | { kind: 'directory'; path: string }
@@ -213,6 +215,7 @@ type PopupItem =
 
 function ComposerImpl({
   attachFileRef,
+  attachReferenceRef,
   viewport,
   composeTarget,
   ownsDictation,
@@ -313,6 +316,7 @@ function ComposerImpl({
   value: string;
   sessionId?: string | null;
   attachFileRef?: Ref<() => Promise<void>>;
+  attachReferenceRef?: Ref<ReferenceCommand>;
   viewport?: ComposerViewport;
   composeTarget?: Ref<ComposeTarget>;
   /** Issued only to a primary prompt. Changes on every owner or input revision. */
@@ -496,8 +500,9 @@ function ComposerImpl({
   const plusRef = useRef<HTMLButtonElement>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   const [plusBusy, setPlusBusy] = useState<PlusMenuAction | null>(null);
-  const [referenceRead, setReferenceRead] = useState<AttachmentRead | null>(null);
-  const referenceFocus = useRef<'plus' | 'editor' | null>(null);
+  const [reference, setReference] = useState<{ read: AttachmentRead; anchor: HTMLElement | null } | null>(null);
+  const referenceRead = reference?.read;
+  const referenceFocus = useRef<HTMLElement | null>(null);
   const [attachmentBusy, setAttachmentBusy] = useState<'image' | 'document' | 'context' | null>(null);
   const previewId = useId();
   const [preview, setPreview] = useState<{ id: string; button: HTMLButtonElement } | null>(null);
@@ -1302,12 +1307,7 @@ function ComposerImpl({
       return;
     }
     if (action === 'attach-reference') {
-      if (!contextEnabled || !isTauri()) return;
-      const read = startRead(true);
-      if (!read) return;
-      setReferenceRead(read);
-      setPlusBusy(action);
-      setAttachmentBusy('context');
+      openReference(plusRef.current);
       return;
     }
     if (action === 'attach-text' || action === 'attach-folder') {
@@ -1330,7 +1330,7 @@ function ComposerImpl({
   const reader = useRef<AttachmentRead | null>(null);
   useLayoutEffect(() => {
     referenceFocus.current = null;
-    setReferenceRead(null);
+    setReference(null);
     setAttachmentBusy(null);
     setPlusBusy(null);
     setPreview(null);
@@ -1342,7 +1342,20 @@ function ComposerImpl({
       reader.current = null;
     };
   }, [sessionId, workspacePath, attachmentHistory]);
+  function openReference(anchor: HTMLElement | null): boolean {
+    if (!contextEnabled || !isTauri() || dragActive || dictation.recording || preview) return false;
+    const read = startRead(true);
+    if (!read) return false;
+    setReference({ read, anchor });
+    setPlusBusy('attach-reference');
+    setAttachmentBusy('context');
+    return true;
+  }
+
   useImperativeHandle(attachFileRef, () => attachFile);
+  useImperativeHandle<ReferenceCommand, ReferenceCommand>(attachReferenceRef, () =>
+    contextEnabled && !dragActive && !dictation.recording && !preview && !plusOpen && !agentOpen && !accessOpen
+      ? openReference : null);
   useImperativeHandle(composeTarget, () => ({
     field: locked || attachmentBusy || plusBusy || dragActive ? null : textareaRef.current,
     addFiles: addAttachmentFiles,
@@ -1435,7 +1448,7 @@ function ComposerImpl({
   useLayoutEffect(() => {
     if (referenceRead) {
       if (!stillReading(referenceRead) || locked || !isTauri()) {
-        setReferenceRead(null);
+        setReference(null);
         finishRead(referenceRead);
       }
       return;
@@ -1444,17 +1457,16 @@ function ComposerImpl({
     referenceFocus.current = null;
     if (!restore || document.hidden || document.activeElement !== document.body ||
         document.querySelector('[aria-modal="true"], [data-question-dock]')) return;
-    const target = restore === 'plus' ? plusRef.current : textareaRef.current;
-    if (target?.isConnected && !target.closest('[inert]')) target.focus({ preventScroll: true });
+    if (restore.isConnected && !restore.closest('[inert]')) restore.focus({ preventScroll: true });
   });
 
   function finishReference(read: AttachmentRead, file: ReadLocalContext | null, directory: boolean) {
     if (reader.current !== read) return;
     if (stillReading(read)) {
       if (file) applyAttachmentResult(stageLocalContext(attachmentsRef.current, file, directory, nextAttachmentId));
-      referenceFocus.current = file ? 'editor' : 'plus';
+      referenceFocus.current = file ? textareaRef.current : reference?.anchor ?? textareaRef.current;
     }
-    setReferenceRead(null);
+    setReference(null);
     finishRead(read);
   }
 

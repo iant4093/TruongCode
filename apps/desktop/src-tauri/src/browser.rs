@@ -758,6 +758,7 @@ impl BrowserSelectionPage {
 }
 
 struct BrowserInner {
+    retired: bool,
     tabs: Vec<BrowserTab>,
     /// Index of the active tab in `tabs` (0 when empty).
     active: usize,
@@ -778,6 +779,7 @@ struct BrowserInner {
 impl BrowserInner {
     fn new() -> Self {
         Self {
+            retired: false,
             tabs: Vec::new(),
             active: 0,
             visible: false,
@@ -1275,6 +1277,9 @@ impl BrowserManager {
         };
         let (tab_id, previous_active) = {
             let mut inner = lock_inner(&self.inner);
+            if inner.retired {
+                return Err("The browser is shutting down.".to_owned());
+            }
             if let Some(owner) = owner {
                 owner.verify_tabs(&inner)?;
             }
@@ -1569,6 +1574,9 @@ impl BrowserManager {
         let url_string = url.as_str().to_owned();
         let (id, created) = {
             let mut inner = lock_inner(&self.inner);
+            if inner.retired {
+                return Err("The browser is shutting down.".to_owned());
+            }
             if let Some(expected) = expected {
                 expected.verify(&inner)?;
             }
@@ -1953,6 +1961,7 @@ impl BrowserManager {
     pub fn shutdown(&self) {
         let webviews = {
             let mut inner = lock_inner(&self.inner);
+            inner.retired = true;
             let webviews: Vec<Webview> = inner
                 .tabs
                 .drain(..)
@@ -3738,6 +3747,23 @@ mod tests {
             assert!(label.starts_with(BROWSER_WEBVIEW_LABEL_PREFIX), "{label}");
             assert_ne!(label, "main");
         }
+    }
+
+    #[test]
+    fn shutdown_permanently_rejects_new_tabs_and_implicit_navigation() {
+        let manager = BrowserManager::detached();
+        manager.open_tab(None).unwrap();
+        manager.shutdown();
+        assert_eq!(manager.state(), BrowserState::default());
+        for result in [
+            manager.open_tab(None),
+            manager.open_tab(Some("https://example.com/")),
+            manager.navigate("https://example.com/"),
+        ] {
+            assert_eq!(result.unwrap_err(), "The browser is shutting down.");
+        }
+        manager.shutdown();
+        assert_eq!(manager.state(), BrowserState::default());
     }
 
     #[test]

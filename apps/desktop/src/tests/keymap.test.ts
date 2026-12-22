@@ -48,7 +48,7 @@ import { composerKey } from '../lib/composerKeys';
 
 const ACTION_IDS = KEYMAP_ACTIONS.map((action) => action.id);
 const optional = (id: KeymapActionId) =>
-  id === 'composerQueueFirst' || id === 'composerInPlace' || id === 'terminalLeader';
+  id === 'composerQueueFirst' || id === 'composerInPlace' || id === 'terminalLeader' || id === 'attachReference';
 
 const CODE_BY_KEY: Readonly<Record<string, string>> = {
   '`': 'Backquote',
@@ -151,6 +151,7 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   chooseDraftBranch: ['⌥⇧⌘B'],
   searchCommands: ['⇧⌘K'],
   attachFile: ['⌘U'],
+  attachReference: [],
   focusComposer: ['⌃L'],
   togglePromptMode: ['⇧⌘X'],
   newSession: ['⌘T', '⌘N'],
@@ -217,6 +218,7 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   chooseDraftBranch: ['Ctrl+Alt+Shift+B'],
   searchCommands: ['Ctrl+Shift+K'],
   attachFile: ['Ctrl+U'],
+  attachReference: [],
   focusComposer: ['Ctrl+L'],
   togglePromptMode: ['Ctrl+Shift+X'],
   newSession: ['Ctrl+T', 'Ctrl+N'],
@@ -271,6 +273,7 @@ describe('action registry', () => {
       'chooseDraftBranch',
       'searchCommands',
       'attachFile',
+      'attachReference',
       'openSettings',
       'findInSession',
       'goBack',
@@ -319,7 +322,8 @@ describe('action registry', () => {
     // T278: Back, Forward, MCP servers and Providers.
     // T285: nine independently rebindable model presets.
     // T516 adds two worker navigation shortcuts.
-    expect(ACTION_IDS).toHaveLength(63);
+    // The reference chooser can be bound without changing the file shortcut.
+    expect(ACTION_IDS).toHaveLength(64);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -1463,7 +1467,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 63, fixed: 10 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 64, fixed: 10 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1478,7 +1482,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 63, fixed: 11 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 64, fixed: 11 });
     expect(other.flatMap((group) => group.rows).find((row) =>
       row.kind === 'fixed' && row.id === 'searchClosedTabs')?.keys).toEqual(['Ctrl+H']);
     for (const group of other) {

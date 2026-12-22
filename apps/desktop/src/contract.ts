@@ -358,6 +358,30 @@ export function listLocalReferences(workspacePath: string, sessionId: string | n
   return invoke<LocalReferenceList>('list_local_references', { workspacePath, sessionId });
 }
 
+/** Only the native chooser can supply a folder. The ticket pins the reviewed configuration. */
+export interface ReferenceManagement extends LocalReferenceList {
+  ticket: string;
+  removable: string[];
+}
+
+export function getReferenceManagement(
+  workspacePath: string, sessionId: string | null,
+): Promise<ReferenceManagement> {
+  return invoke<ReferenceManagement>('get_reference_management', { workspacePath, sessionId });
+}
+
+export function addGlobalReference(
+  workspacePath: string, sessionId: string | null, ticket: string, name: string,
+): Promise<ReferenceManagement | null> {
+  return invoke<ReferenceManagement | null>('add_global_reference', { workspacePath, sessionId, ticket, name });
+}
+
+export function removeGlobalReference(
+  workspacePath: string, sessionId: string | null, ticket: string, name: string,
+): Promise<ReferenceManagement> {
+  return invoke<ReferenceManagement>('remove_global_reference', { workspacePath, sessionId, ticket, name });
+}
+
 export function pickLocalReference(
   workspacePath: string, sessionId: string | null, name: string,
   expectedScope: LocalReference['scope'] | null, directory: boolean,
@@ -3778,8 +3802,8 @@ export function checkUpdateFeed(): Promise<UpdateFeedStatus> {
  * rejects with a string on failure. The host cancels active work (including a
  * running turn) before restarting.
  */
-export function installNativeUpdate(): Promise<void> {
-  return invoke<void>('install_native_update');
+export function installNativeUpdate(expectedVersion: string): Promise<void> {
+  return invoke<void>('install_native_update', { expectedVersion });
 }
 
 /**

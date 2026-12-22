@@ -21,6 +21,7 @@
 //! * none of these writes ever touch project config.
 
 pub(crate) mod compaction;
+pub(crate) mod references;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

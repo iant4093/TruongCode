@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { UpdateFeedStatus } from '../contract';
 import {
   UPDATE_BRIDGE_UNAVAILABLE_MESSAGE,
+  UPDATE_RELEASE_CHANGED,
+  confirmedVersion,
   canCheckForUpdates,
   canCloseUpdateDialog,
   canInstallUpdate,
@@ -653,5 +655,37 @@ describe('update phase predicates', () => {
         run(initialUpdateState(), { type: 'check-started' }, { type: 'check-failed', message: 'x' }),
       ),
     ).toBe(false);
+  });
+});
+
+describe('reviewed update version', () => {
+  it('refuses an old confirmation, including a changed build qualifier', () => {
+    const offer = availableState();
+    expect(confirmedVersion(offer, '0.2.0')).toBeNull();
+    const decision = confirmingState();
+    expect(confirmedVersion(decision, '0.2.0')).toBe('0.2.0');
+    for (const version of ['0.2.1', '0.2.0+different', '', null]) {
+      expect(confirmedVersion(decision, version)).toBeNull();
+    }
+    const started = updateReducer(decision, { type: 'install-started' });
+    expect(confirmedVersion(started, '0.2.0')).toBeNull();
+    const changed = updateReducer(started, { type: 'install-failed', message: UPDATE_RELEASE_CHANGED });
+    expect(changed).toEqual({ phase: 'error', feed: null, error: UPDATE_RELEASE_CHANGED, progress: null });
+    expect(canInstallUpdate(changed)).toBe(false);
+    expect(canCheckForUpdates(changed.phase)).toBe(true);
+    const refreshed = run(changed, { type: 'check-started' },
+      { type: 'check-succeeded', feed: { ...AVAILABLE_FEED, version: '0.2.1' } }, { type: 'install-requested' });
+    expect(confirmedVersion(refreshed, '0.2.0')).toBeNull();
+    expect(confirmedVersion(refreshed, '0.2.1')).toBe('0.2.1');
+  });
+
+  it('keeps an unnamed or malformed offer out of confirmation', () => {
+    for (const version of [null, '', '1.0.0\nwrong', 'a'.repeat(129)]) {
+      const offer = run(initialUpdateState(), { type: 'check-started' },
+        { type: 'check-succeeded', feed: { ...AVAILABLE_FEED, version } });
+      expect(offer.phase).toBe('unavailable');
+      expect(canInstallUpdate(offer)).toBe(false);
+      expect(updateReducer(offer, { type: 'install-requested' })).toBe(offer);
+    }
   });
 });

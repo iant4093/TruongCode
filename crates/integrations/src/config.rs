@@ -245,7 +245,8 @@ pub use prompt::{
     BUNDLED_SYSTEM_PROMPT,
 };
 pub use references::{
-    load_references, LocalReference, ReferenceCatalog, ReferenceError, ReferenceInfo, ReferenceList,
+    load_references, LocalReference, ReferenceCatalog, ReferenceError, ReferenceInfo,
+    ReferenceList, ReferenceRevision,
 };
 pub use settings::{
     apply_websearch_provider, load_config, read_websearch_provider,

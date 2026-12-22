@@ -598,6 +598,7 @@ impl DesktopOptions {
 /// Mutable state guarded by one short-lived Tokio mutex.
 struct Inner {
     context_picker: std::sync::Weak<local_context::Owner>,
+    reference_management: Option<local_context::Management>,
     request_draft: std::sync::Weak<request_draft::Owner>,
     mcp_preview: Option<mcp_apps::Lease>,
     aside: Option<aside::Slot>,
@@ -694,6 +695,7 @@ impl Inner {
     fn new(mode: AgentMode) -> Self {
         Self {
             context_picker: std::sync::Weak::new(),
+            reference_management: None,
             request_draft: std::sync::Weak::new(),
             mcp_preview: None,
             aside: None,
@@ -749,6 +751,13 @@ impl Inner {
             if !owner.owns(self) {
                 owner.invalidate();
             }
+        }
+        if self
+            .reference_management
+            .as_ref()
+            .is_some_and(|review| !review.owns(self))
+        {
+            self.reference_management = None;
         }
         if self
             .mcp_preview
@@ -4092,6 +4101,7 @@ impl AppRuntime {
             if let Some(owner) = state.context_picker.upgrade() {
                 owner.invalidate();
             }
+            state.reference_management = None;
             state.goal_review = None;
             // Only the displayed identity is cleared. `state.mode` (Build on desktop) and the
             // runtime model are kept so the composer shows the same model.

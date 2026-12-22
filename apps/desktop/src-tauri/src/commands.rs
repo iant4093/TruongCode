@@ -1799,6 +1799,58 @@ pub(crate) async fn read_user_draft<R: tauri::Runtime>(
     state.read_user_draft(target).await
 }
 
+/// Management returns only the same public listing and an opaque ticket.
+#[tauri::command]
+pub(crate) async fn get_reference_management(
+    state: State<'_, Arc<AppRuntime>>,
+    workspace_path: String,
+    session_id: Option<uuid::Uuid>,
+) -> Result<crate::app::local_context::ManagementView, String> {
+    state
+        .inner()
+        .get_reference_management(&workspace_path, session_id)
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn add_global_reference<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    workspace_path: String,
+    session_id: Option<uuid::Uuid>,
+    ticket: uuid::Uuid,
+    name: String,
+) -> Result<Option<crate::app::local_context::ManagementView>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let main = app
+        .get_webview_window("main")
+        .ok_or("The main window is unavailable.")?;
+    state
+        .inner()
+        .add_global_reference_with(&workspace_path, session_id, ticket, name, move |reply| {
+            app.dialog()
+                .file()
+                .set_parent(&main)
+                .set_title("Choose a local reference folder")
+                .pick_folder(reply);
+        })
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn remove_global_reference(
+    state: State<'_, Arc<AppRuntime>>,
+    workspace_path: String,
+    session_id: Option<uuid::Uuid>,
+    ticket: uuid::Uuid,
+    name: String,
+) -> Result<crate::app::local_context::ManagementView, String> {
+    state
+        .inner()
+        .remove_global_reference(&workspace_path, session_id, ticket, name)
+        .await
+}
+
 /// List only public alias metadata for the live, primary composer.
 #[tauri::command]
 pub(crate) async fn list_local_references(

@@ -6800,7 +6800,39 @@ html[data-resolved-scheme='light'] .move-target-glyph {
 }
 
 .reference-head { border-bottom: 1px solid var(--border-subtle); }
-.reference-head strong { font-weight: 500; }
+.reference-head strong { margin-right: auto; font-weight: 500; }
+
+.reference-managed {
+  margin: 0;
+  list-style: none;
+}
+
+.reference-managed li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 5px 8px;
+  font-size: 13px;
+}
+
+.reference-managed bdi {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.reference-read-only {
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.reference-confirm {
+  overflow-wrap: anywhere;
+}
+
+.reference-picker .reference-info:empty { display: none; }
+
 .reference-picker .palette-search { height: 48px; }
 .reference-picker .palette-search .button { flex: none; }
 

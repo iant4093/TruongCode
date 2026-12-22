@@ -57,13 +57,13 @@ describe('checkUpdateFeed', () => {
 describe('installNativeUpdate', () => {
   it('invokes install_native_update and resolves when the restart hand-off begins', async () => {
     vi.mocked(invoke).mockResolvedValue(undefined);
-    await expect(installNativeUpdate()).resolves.toBeUndefined();
-    expect(invoke).toHaveBeenCalledWith('install_native_update');
+    await expect(installNativeUpdate('0.2.0')).resolves.toBeUndefined();
+    expect(invoke).toHaveBeenCalledWith('install_native_update', { expectedVersion: '0.2.0' });
   });
 
   it('propagates a rejection string so the dialog can re-enable retry', async () => {
     vi.mocked(invoke).mockRejectedValue('signature verification failed');
-    await expect(installNativeUpdate()).rejects.toBe('signature verification failed');
+    await expect(installNativeUpdate('0.2.0')).rejects.toBe('signature verification failed');
   });
 });
 
