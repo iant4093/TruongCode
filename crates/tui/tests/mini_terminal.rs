@@ -763,6 +763,67 @@ fn file_popup_refresh_honors_new_ignores_before_and_after_paint_in_both_layouts(
 }
 
 #[test]
+fn long_path_preview_distinguishes_file_choices_without_printing_them_to_scrollback() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let project = root.path().join("project");
+        for name in ["AAAAAAAAAAAA", "BBBBBBBBBBBB"] {
+            let folder = project.join("proj").join(name).join(format!(
+                "{}{}",
+                "M".repeat(98),
+                "Q".repeat(34)
+            ));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("widepick.rs"), "PRIVATE_FILE_BODY").unwrap();
+        }
+        term.send(b"@widepick.rs");
+        // Resize an already visible picker. The initial rows and cursor
+        // update verify that Mini has finished entering the private view.
+        term.wait("AAAAAAAA");
+        term.wait("BBBBBBBB");
+        term.wait("\x1b[?25l");
+        term.resize(11, 32);
+        term.wait("PgUp/PgDn");
+        term.wait("AAAAAAAA");
+        term.wait("BBBBBBBB");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[B");
+        term.wait("BBBBBBBB");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[6~");
+        term.wait("QQQQQQQQ");
+        term.wait("\x1b[?25l");
+        term.resize(22, 118);
+        term.wait("proj/BBBBBBBB");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait_for_draft_frame("BBBBBBBB");
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_FILE_BODY"));
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "widepick.rs",
+            "AAAAAAAA",
+            "BBBBBBBB",
+            "QQQQQQQQ",
+            "PgUp/PgDn",
+        ] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

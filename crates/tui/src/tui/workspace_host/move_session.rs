@@ -175,13 +175,15 @@ impl Host {
             selected.workspace_path = runtime.workspace_key.clone();
             // Preparing an existing session must not create a chat, persist a
             // selection, execute a repository startup script, or send a prompt.
-            let next = Host::open(
-                runtime,
-                options,
-                Some(selected.clone()),
-                self.active_agent.clone(),
-            )
-            .map_err(|_| STORAGE)?;
+            let next = Box::new(
+                Host::open(
+                    runtime,
+                    options,
+                    Some(selected.clone()),
+                    self.active_agent.clone(),
+                )
+                .map_err(|_| STORAGE)?,
+            );
             self.check_review(session, &review).await?;
             let outcome = self
                 .runtime
@@ -253,8 +255,7 @@ impl Host {
                 "Some MCP servers could not connect. Check global MCP settings.",
             );
         }
-        let retired = std::mem::replace(self, next);
-        retired.runtime.shutdown().await;
+        self.install_workspace(next).await;
         Ok(())
     }
 }

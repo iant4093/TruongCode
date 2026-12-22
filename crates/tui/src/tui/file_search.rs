@@ -190,6 +190,14 @@ pub(super) enum Status {
     Unavailable,
 }
 
+/// Geometry of the path preview from the last unobscured frame.
+/// No names or terminal coordinates survive in the picker.
+#[derive(Clone, Copy)]
+pub(super) struct PathPage {
+    pub(super) index: usize,
+    pub(super) count: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Menu {
     pub(super) guarded: bool,
@@ -198,6 +206,7 @@ pub(super) struct Menu {
     pub(super) status: Status,
     pub(super) navigated: bool,
     pub(super) needs_frame: bool,
+    pub(super) preview: Option<PathPage>,
     generation: u64,
     pick: Option<(Uuid, Target, usize, String, bool)>,
     pub(super) folder: Option<(usize, String)>,
@@ -216,7 +225,35 @@ impl Menu {
         self.guarded && !self.directory && !matches!(self.status, Status::Ready | Status::Partial)
     }
 
+    pub(super) fn page_path(&mut self, down: bool) -> bool {
+        let Some(page) = self.preview.as_mut().filter(|page| page.count > 1) else {
+            return false;
+        };
+        let index = if down {
+            (page.index + 1).min(page.count - 1)
+        } else {
+            page.index.saturating_sub(1)
+        };
+        if index != page.index {
+            page.index = index;
+            self.pick = None;
+            self.needs_frame = self.guarded;
+        }
+        true
+    }
+
+    pub(super) fn invalidate_view(&mut self) {
+        self.preview = None;
+        self.pick = None;
+        self.needs_frame = self.guarded;
+    }
+
     pub(super) fn navigate(&mut self, has_matches: bool) {
+        // A different selection may replace a wrapped path or move the
+        // window of visible names. Do not accept the old presentation.
+        if self.preview.is_some() {
+            self.invalidate_view();
+        }
         self.pick = None;
         self.navigated = has_matches;
     }
@@ -228,6 +265,7 @@ impl Menu {
         self.directory = false;
         self.status = Status::Idle;
         self.navigated = false;
+        self.preview = None;
         self.needs_frame = false;
     }
 

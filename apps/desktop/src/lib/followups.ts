@@ -418,10 +418,27 @@ export function migrateNewThreadQueue(
 
 /** Collapse whitespace and cap a one/two-line preview (full text stays in `title`). */
 export function queuePreview(text: string, maxLength = 180): string {
-  const collapsed = text.replace(/\s+/g, ' ').trim();
   if (maxLength <= 0) return '';
-  if (collapsed.length <= maxLength) return collapsed;
-  return `${collapsed.slice(0, Math.max(0, maxLength - 1)).trimEnd()}…`;
+  // Stop once the preview is full. An ellipsis needs one extra non-space
+  // character as evidence that the remainder isn't just trailing whitespace.
+  let result = '';
+  let space = false;
+  for (const ch of text) {
+    if (/\s/.test(ch)) {
+      space = result.length > 0;
+      continue;
+    }
+    if (space) result += ' ';
+    space = false;
+    result += ch;
+    if (result.length > maxLength) {
+      let end = Math.max(0, maxLength - 1);
+      const last = result.charCodeAt(end - 1);
+      if (last >= 0xd800 && last <= 0xdbff) end--;
+      return result.slice(0, end).trimEnd() + '…';
+    }
+  }
+  return result;
 }
 
 export interface AutoDrainInput {

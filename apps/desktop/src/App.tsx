@@ -996,6 +996,8 @@ interface AppState {
   /** Bumped only on real history recall/restore so typing never moves the caret. */
   historyNavSignal: number;
   focusSignal: number;
+  /** A navigation pulse for the session title must never reach a remounted editor. */
+  browseEntry?: { signal: number; sessionId: string; ticket: number | null; source: WeakRef<Element> | null };
   /** Monotonic signal from mod+shift+f / Home search: focus the Search input. */
   searchFocusSignal: number;
   /** Initial query handed to the Search sessions view (from Home's field). */
@@ -1553,6 +1555,11 @@ function displayTransitionLocked(cur: AppState, restoring = false): boolean {
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
     cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
     currentPermission(cur.board.permissions) !== null || isUpdateInFlight(cur.update.phase);
+}
+
+function queueControlsLocked(s: AppState): boolean {
+  return displayTransitionLocked(s) || s.view !== 'workbench' || !!s.selection || !!s.switchingEffort ||
+    !!s.questions.pending.length || !!s.secretRequests.pending.length;
 }
 
 function questionObscured(cur: AppState): boolean {
@@ -8232,6 +8239,7 @@ export function App() {
       update((s) => ({
         ...s,
         view: 'workbench',
+        ...returningTabFocus(s),
       }));
       return;
     }
@@ -8250,6 +8258,7 @@ export function App() {
     // another model/workspace without touching the running runtime.
     captureHiddenRunningView();
     update((s) => ({ ...s, pendingSessionId: sessionId }));
+    const entryFocus = sessionEntryFocus();
     const releaseStaleLink = () => {
       const now = ref.current;
       if ((!fork && !worker && !options.localTab) ||
@@ -8318,7 +8327,7 @@ export function App() {
         workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
         followLatest: true,
         showJump: false,
-        focusSignal: focusComposer() ? s.focusSignal + 1 : s.focusSignal,
+        ...(focusComposer() ? entryFocus(s, nextBoard.activeSessionId) : null),
       }));
       // T31: opening a session marks it read.
       clearSessionUnread(sessionId);
@@ -10263,6 +10272,7 @@ export function App() {
     } = {},
   ) {
     const fromMention = options.fromMention === true;
+    const source = document.activeElement;
     const restored = options.restoredTab;
     let cur = ref.current;
     const originOwner = cur.composerOwner;
@@ -10340,6 +10350,7 @@ export function App() {
       sessionMenu: null,
       worktreeMenuAnchor: null,
     }));
+    const entryFocus = sessionEntryFocus(source);
     try {
       const snapshot = await openSessionAnywhere(sessionId, expected && {
         expectedWorkspace: expected.workspace, expectedCreatedAt: expected.createdAt,
@@ -10394,7 +10405,7 @@ export function App() {
         followLatest: true,
         showJump: false,
         searchInitialQuery: '',
-        focusSignal: s.focusSignal + 1,
+        ...entryFocus(s, nextBoard.activeSessionId),
         projectMenuAnchor: null,
         sessionMenu: null,
         worktreeMenuAnchor: null,
@@ -11251,6 +11262,7 @@ export function App() {
       update((s) => ({
         ...s,
         view: 'workbench',
+        ...returningTabFocus(s),
         projectMenuAnchor: null,
         sessionMenu: null,
         searchInitialQuery: '',
@@ -11410,6 +11422,55 @@ export function App() {
   }
 
   const readingKeys = useReadingKeys(state.preferences.screenReader);
+  const readingNow = useRef(readingKeys);
+  useLayoutEffect(() => { readingNow.current = readingKeys; }, [readingKeys]);
+
+  // A tab can take time to load. Consult the latest reader setting, but only
+  // transfer focus from the original control, never a later edit or window.
+  function sessionEntryFocus(source = document.activeElement) {
+    // Capture after marking the load pending, which advances the draft revision.
+    const { composerRevision, focusSignal } = ref.current;
+    const ticket = focusReturnTicket.current;
+    return (s: AppState, sessionId: string | null) => {
+      const signal = s.focusSignal + 1;
+      const reader = s.preferences.screenReader === 'on' ||
+        (s.preferences.screenReader === 'auto' && readingNow.current);
+      const unchanged = s.composerRevision === composerRevision && s.focusSignal === focusSignal;
+      return {
+        focusSignal: signal,
+        browseEntry: sessionId && reader ? {
+          signal, sessionId, ticket: unchanged ? ticket : null, source: source ? new WeakRef(source) : null,
+        } : undefined,
+      };
+    };
+  }
+
+  // Re-selecting an open tab from Settings remounts the composer even when
+  // there is no session load. A previous explicit edit must not focus it again.
+  function returningTabFocus(s: AppState) {
+    if (s.view === 'workbench') return null;
+    const focus = sessionEntryFocus()(s, s.board.activeSessionId);
+    return focus.browseEntry ? focus : null;
+  }
+
+  useLayoutEffect(() => {
+    const entry = state.browseEntry;
+    const cur = ref.current;
+    if (!entry || entry !== cur.browseEntry || entry.signal !== cur.focusSignal ||
+        entry.sessionId !== cur.board.activeSessionId || entry.ticket !== focusReturnTicket.current ||
+        cur.view !== 'workbench' || cur.pendingSessionId || cur.findOpen || cur.fileViewerOpen ||
+        !windowFocusedRef.current || document.hidden || !readingKeys ||
+        document.querySelector('[aria-modal="true"], [data-context-menu], [role="menu"], [data-question-dock]')) return;
+    const current = document.activeElement;
+    if (current && current !== document.body && current !== entry.source?.deref()) return;
+    const title = document.querySelector<HTMLElement>(
+      '.session-panel-header [data-session-heading], .workbench-shell .new-thread-stage[tabindex="-1"]',
+    );
+    if (!title || title.closest('[inert], [hidden], [aria-hidden="true"]')) return;
+    title.focus({ preventScroll: true });
+  }, [state.browseEntry]);
+
+  const editorFocusSignal = state.browseEntry?.signal === state.focusSignal ? 0 : state.focusSignal;
   const composeInput = useTypeToCompose(state, () => {
     const cur = ref.current;
     if (readingKeys || cur.preferences.screenReader === 'on') return null;
@@ -15090,13 +15151,14 @@ export function App() {
       pushToast('info', 'Session deleted.');
       return;
     }
+    const entryFocus = sessionEntryFocus();
     update((s) => ({
       ...s,
       view: 'workbench',
       setupReconfigure: false,
       followLatest: true,
       showJump: false,
-      focusSignal: s.focusSignal + 1,
+      ...entryFocus(s, s.board.activeSessionId),
     }));
   }
 
@@ -16188,21 +16250,6 @@ export function App() {
   const onSteerStable = useCallback((intent?: 'in-place') => {
     if (ownsAction()) void handleSteerDraft(intent);
   }, [ownsAction]);
-  const onQueueRemoveStable = useCallback((id: string) => {
-    handleRemoveQueued(id);
-  }, []);
-  const onQueueMoveStable = useCallback((id: string, direction: QueueDirection) => {
-    handleMoveQueued(id, direction);
-  }, []);
-  const onQueueEditStable = useCallback((id: string, text: string) => {
-    return handleEditQueued(id, text);
-  }, []);
-  const onQueueClearStable = useCallback(() => {
-    handleClearQueued();
-  }, []);
-  const onQueueSendNextStable = useCallback(() => {
-    handleSendNext();
-  }, []);
   const onCancelStable = useCallback(() => {
     void handleCancel();
   }, []);
@@ -16699,7 +16746,31 @@ export function App() {
   // T23: queued follow-ups for the active session (the `new` bucket before any
   // session exists). The strip renders only while non-empty.
   const activeQueue = queueForSession(queues, board.activeSessionId);
-  const queueLocked = state.resyncing || state.pendingSessionId !== null || !!state.selection || !!state.switchingEffort;
+  const queueLocked = queueControlsLocked(state);
+  const queueOwner = state.composerOwner;
+  const queueTab = state.preferences.activeTabId;
+  const queueSession = board.activeSessionId;
+  const queueActions = useMemo(() => {
+    if (!activeQueue.length) return null;
+    // An item ID is only unique in its own immutable bucket. Check that
+    // the user still sees the same queue, including after A → B → A,
+    // auto-drain, reorder and the handoff from a draft to a saved chat.
+    const current = () => {
+      const cur = ref.current;
+      return cur.composerOwner === queueOwner && cur.preferences.activeTabId === queueTab &&
+        cur.board.activeSessionId === queueSession && !queueControlsLocked(cur) &&
+        workerParentId(cur.board) === null && queueForSession(queuesRef.current, queueSession) === activeQueue;
+    };
+    return {
+      onRemove(id: string) { if (current()) handleRemoveQueued(id); },
+      onMove(id: string, direction: QueueDirection) { if (current()) handleMoveQueued(id, direction); },
+      onEdit(id: string, text: string) {
+        return current() ? handleEditQueued(id, text) : 'This queue changed. Review the prompt again.';
+      },
+      onClear() { if (current()) handleClearQueued(); },
+      onSendNext() { if (current()) handleSendNext(); },
+    };
+  }, [activeQueue, queueOwner, queueTab, queueSession]);
   // T36: a rewind is refused while a turn is running or cancelling, while a
   // permission prompt is pending, during a resync/session switch or fork.
   // T78: rewind restores files in the DISPLAYED workspace, so it is also
@@ -18408,6 +18479,10 @@ export function App() {
             </span>
             <span
               className="workspace-crumb-title session-crumb-title"
+              data-session-heading=""
+              role="heading"
+              aria-level={1}
+              tabIndex={-1}
               title={breadcrumb.title}
               aria-current="page"
               data-tauri-drag-region
@@ -18416,7 +18491,8 @@ export function App() {
             </span>
           </>
         ) : (
-          <span className="workspace-title" data-tauri-drag-region>
+          <span className="workspace-title" data-tauri-drag-region data-session-heading=""
+            role="heading" aria-level={1} tabIndex={-1}>
             {breadcrumb.title}
           </span>
         )}
@@ -18980,17 +19056,14 @@ export function App() {
                 </button>
               </div>
             )}
-            {activeQueue.length > 0 && (
+            {queueActions && (
               <QueuedFollowUps
+                key={queueOwner}
                 items={activeQueue}
                 busy={board.busy}
                 cancelling={board.cancelling}
                 locked={queueLocked}
-                onRemove={onQueueRemoveStable}
-                onEdit={onQueueEditStable}
-                onMove={onQueueMoveStable}
-                onClear={onQueueClearStable}
-                onSendNext={onQueueSendNextStable}
+                {...queueActions}
               />
             )}
             {state.shellMode && board.activeSessionId ? (
@@ -18998,7 +19071,7 @@ export function App() {
                 key={board.activeSessionId}
                 sessionId={board.activeSessionId}
                 workspace={board.workspacePath}
-                focusSignal={state.focusSignal}
+                focusSignal={editorFocusSignal}
                 locked={Boolean(shellModeBlocked(state))}
                 onExit={exitShell}
               />
@@ -19020,7 +19093,7 @@ export function App() {
               canSend={canSend}
               locked={state.resyncing}
               keepFocusWhileLocked={state.resyncing && state.keepPromptFocus}
-              focusSignal={state.focusSignal}
+              focusSignal={editorFocusSignal}
               mode={board.mode}
               agents={board.agents}
               agent={board.agent}
@@ -19272,7 +19345,8 @@ export function App() {
           {/* Keep the editor mounted when a handoff adds the first turn. */}
           <section
             className={emptyThread ? 'new-thread-stage' : 'composer-stage'}
-            aria-label={emptyThread ? 'New thread' : undefined}
+            tabIndex={emptyThread && board.activeSessionId ? -1 : undefined}
+            aria-label={emptyThread ? (board.activeSessionId && readingKeys ? breadcrumb.title : 'New thread') : undefined}
           >
             {emptyThread && state.findOpen && (
               <FindBar

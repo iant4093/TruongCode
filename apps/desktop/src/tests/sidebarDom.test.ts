@@ -141,6 +141,24 @@ const switcher = () =>
   container.querySelector<HTMLButtonElement>('.sidebar-project-switcher')!;
 
 describe('Sidebar — All projects grouped scope (T62)', () => {
+  it('keeps all projects in one landmark with named, keyboard-accessible collapsed groups', () => {
+    render();
+    const rail = container.querySelector<HTMLElement>('.session-list')!;
+    expect(rail.getAttribute('role')).toBe('region');
+    expect(rail.getAttribute('aria-label')).toBe('Sessions across all projects');
+    expect(groups().every((group) => group.getAttribute('role') === 'group')).toBe(true);
+    expect(groups().map((group) => group.getAttribute('aria-label')))
+      .toEqual(['aurora sessions', 'borealis sessions', 'cinder sessions']);
+    const toggle = groups()[1]!.querySelector<HTMLButtonElement>('.session-group-toggle')!;
+    act(() => { toggle.focus(); toggle.click(); });
+    expect(document.activeElement).toBe(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(toggle.tabIndex).toBe(0);
+    expect(groups()[1]!.getAttribute('aria-label')).toBe('borealis sessions');
+    expect(rail.querySelectorAll('[role="region"]')).toHaveLength(0);
+  });
+
+
   it('renders one header per visible project in order with the active project marked and counted', () => {
     render();
     const sections = groups();

@@ -990,3 +990,6 @@ mod file_recency;
 
 #[path = "file_refresh.rs"]
 mod file_refresh;
+
+#[path = "file_paths.rs"]
+mod file_paths;

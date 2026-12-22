@@ -564,6 +564,16 @@ describe('preview + auto-drain decision', () => {
     expect(queuePreview('anything', 0)).toBe('');
   });
 
+  it('stops at the preview boundary without splitting supplementary characters or counting trailing blanks', () => {
+    expect(queuePreview('  one\r\n\t two   ', 7)).toBe('one two');
+    expect(queuePreview('  one\r\n\t two   more', 7)).toBe('one tw…');
+    expect(queuePreview('ab🌄cd', 4)).toBe('ab…');
+    expect(queuePreview('ab🌄cd', 5)).toBe('ab🌄…');
+    expect(queuePreview('🌄', 1)).toBe('…');
+    expect(queuePreview('x'.repeat(MAX_QUEUE_PROMPT_LENGTH))).toBe('x'.repeat(179) + '…');
+    expect(queuePreview('a' + ' '.repeat(49_000), 1)).toBe('a');
+  });
+
   it('auto-drains after completed, error and max_steps turns when idle and active', () => {
     expect([...AUTO_DRAIN_STOP_REASONS]).toEqual(['completed', 'error', 'max_steps']);
     for (const reason of ['completed', 'error', 'max_steps']) {

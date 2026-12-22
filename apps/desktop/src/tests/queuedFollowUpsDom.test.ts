@@ -126,3 +126,59 @@ it('keeps a rejected edit open, cancels from its buttons, and drops an auto-drai
   expect(props.onEdit).toHaveBeenCalledTimes(1);
   expect(props.onSendNext).not.toHaveBeenCalled();
 });
+
+it('does not project hidden prompt bodies or rescan other rows on parent and editor changes', () => {
+  let reads = 0;
+  const body = 'entry  '.repeat(7000);
+  const extra = { id: 'long', createdAt: 3, get text() { reads++; return body; } };
+  render({ items: [...props.items, extra] });
+  expect(list().hidden).toBe(true);
+  expect(list().childElementCount).toBe(0);
+  expect(reads).toBe(0);
+  expect(host.querySelector('.followup-queue-count')?.textContent).toBe('Queued (3)');
+  click('toggle');
+  const long = host.querySelector<HTMLElement>('[data-queue-item="long"] [data-queue-text]')!;
+  expect(long.title).toBe(body);
+  expect(long.dataset.queueText?.length).toBeLessThanOrEqual(180);
+  expect(reads).toBeGreaterThan(0);
+  const first = reads;
+  render({ busy: false });
+  render();
+  click('edit');
+  key('Escape', { isComposing: true });
+  expect(document.activeElement).toBe(editor());
+  key('Escape');
+  expect(reads).toBe(first);
+  click('toggle');
+  expect(list().hidden).toBe(true);
+  expect(list().childElementCount).toBe(0);
+});
+
+it('abandons a replaced row even if the same bucket-local ID is immediately reused', () => {
+  short = false;
+  render({ busy: false });
+  click('edit');
+  const old = editor();
+  render({ items: [{ ...props.items[0], text: 'Different prompt' }] });
+  expect(old.isConnected).toBe(false);
+  expect(editor()).toBeNull();
+  expect(list().textContent).toContain('Different prompt');
+  expect(list().textContent).not.toContain('Review');
+  expect(props.onEdit).not.toHaveBeenCalled();
+  expect(props.onSendNext).not.toHaveBeenCalled();
+});
+
+it('keeps an active editor during a refresh and only saves after controls unlock', () => {
+  short = false;
+  render();
+  click('edit');
+  const active = editor();
+  render({ locked: true });
+  expect(button('edit-save').disabled).toBe(true);
+  key('Enter');
+  expect(props.onEdit).not.toHaveBeenCalled();
+  expect(editor()).toBe(active);
+  render({ locked: false });
+  key('Enter');
+  expect(props.onEdit).toHaveBeenCalledExactlyOnceWith('first', 'Review');
+});

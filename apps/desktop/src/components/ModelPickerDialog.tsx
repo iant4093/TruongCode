@@ -96,6 +96,7 @@ export function ModelPickerDialog({
   const [groupFocus, setGroupFocus] = useState<string | null>(null);
   const [presetSlot, setPresetSlot] = useState<ModelSlot | null>(null);
   const pointer = useRef<{ x: number; y: number } | null>(null);
+  const hovered = useRef<typeof cursor>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -137,10 +138,15 @@ export function ModelPickerDialog({
   const activeModel = activeRow && models.find((model) =>
     model.id === activeRow.id && model.provider === activeRow.provider);
   const currentModel = models.find((model) => model.id === currentModelId);
-  function moved(event: React.MouseEvent) {
-    if (pointer.current?.x === event.clientX && pointer.current.y === event.clientY) return false;
-    pointer.current = { x: event.clientX, y: event.clientY };
-    return true;
+  // A wheel or a move over a gap can be the first event inside the dialog.
+  // Observe the whole panel after its rows handle motion, so a row arriving
+  // under a stationary pointer never changes the keyboard selection.
+  function changedPoint({ clientX, clientY }: React.MouseEvent) {
+    return Number.isFinite(clientX) && Number.isFinite(clientY) &&
+      (pointer.current?.x !== clientX || pointer.current.y !== clientY);
+  }
+  function rememberPoint(event: React.MouseEvent) {
+    if (changedPoint(event)) pointer.current = { x: event.clientX, y: event.clientY };
   }
   const activeOptionId = activeIndex >= 0 ? optionDomId(activeIndex) : undefined;
   const countLabel = modelPickerCountLabel(result);
@@ -167,7 +173,9 @@ export function ModelPickerDialog({
   // Keep the active row visible while arrowing, typing, or jumping to the
   // current model on open (the initial cursor starts on the current row).
   useEffect(() => {
-    if (activeOptionId === undefined || document.activeElement?.hasAttribute('data-model-fold')) return;
+    const movedByPointer = cursor && cursor === hovered.current;
+    hovered.current = null;
+    if (movedByPointer || activeOptionId === undefined || document.activeElement?.hasAttribute('data-model-fold')) return;
     const element = listRef.current?.querySelector('#' + activeOptionId);
     element?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [activeOptionId, providerFilter, query, favouriteSignature, recentModels, showPresets]);
@@ -206,10 +214,12 @@ export function ModelPickerDialog({
     inputRef.current?.focus();
   }
 
-  function focusRow(index: number) {
+  function focusRow(index: number, hover = false) {
     if (index < 0 || index >= rows.length) return;
     const { id, provider } = rows[index];
-    setCursor({ id, provider });
+    const target = { id, provider };
+    hovered.current = hover ? target : null;
+    setCursor(target);
   }
 
   function toggleGroup(id: string) {
@@ -380,7 +390,8 @@ export function ModelPickerDialog({
         if (e.target === e.currentTarget) onDismiss();
       }}>
         <div className="model-picker-panel" role="dialog" aria-modal="true"
-          aria-label="Model presets" ref={panelRef} onKeyDown={handlePanelKeyDown}>
+          aria-label="Model presets" ref={panelRef} onKeyDown={handlePanelKeyDown}
+          onMouseMove={rememberPoint} onWheelCapture={rememberPoint}>
           <div className="model-picker-search">
             <button className="icon-button" type="button" ref={presetBack}
               aria-label="Back to models" onClick={() => setShowPresets(false)}>
@@ -401,7 +412,7 @@ export function ModelPickerDialog({
                   <div className="preset-row" key={slot} data-preset-slot={slot}
                     data-active={chosen?.slot === slot || undefined}
                     onFocusCapture={() => setPresetSlot(slot)}
-                    onMouseMove={(event) => { if (moved(event)) setPresetSlot(slot); }}>
+                    onMouseMove={(event) => { if (!event.buttons && changedPoint(event) && chosen?.slot !== slot) setPresetSlot(slot); }}>
                     <span className="preset-number">{slot}</span>
                     <button type="button" className="preset-use" disabled={!item || !!reason}
                       aria-label={'Use preset ' + slot + ' · ' + label}
@@ -446,6 +457,8 @@ export function ModelPickerDialog({
         aria-modal="true"
         aria-label="Model picker"
         data-testid="model-picker-dialog"
+        onMouseMove={rememberPoint}
+        onWheelCapture={rememberPoint}
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={handlePanelKeyDown}
       >
@@ -658,7 +671,7 @@ export function ModelPickerDialog({
                             data-model-id={row.id}
                             title={providerLabel(row.provider) + ' / ' + row.id}
                             onMouseMove={(event) => {
-                              if (moved(event) && !active) focusRow(index);
+                              if (!active && !event.buttons && changedPoint(event)) focusRow(index, true);
                             }}
                             onClick={() => selectRow(row)}
                           >

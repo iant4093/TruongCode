@@ -119,6 +119,43 @@ it('keeps the serving provider on favourites, separates route costs and uses act
   expect(select).toHaveBeenCalledExactlyOnceWith(exact.id);
 });
 
+it('requires motion after a wheel, gaps or dragging and never scrolls the list on hover', () => {
+  show();
+  type('sol6');
+  key('End');
+  expect(active()).toBe(exact.id);
+  const row = '[data-model-id="' + alias.id + '"]';
+  const target = host.querySelector(row)!;
+  const panel = host.querySelector('.model-picker-panel')!;
+  scroll.mockClear();
+  act(() => {
+    panel.dispatchEvent(new WheelEvent('wheel', { bubbles: true, clientX: 18, deltaY: 50 }));
+  });
+  hover(row, 18);
+  expect(active()).toBe(exact.id);
+  hover('.model-picker-search', 25);
+  hover(row, 25);
+  expect(active()).toBe(exact.id);
+  act(() => {
+    target.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, buttons: 1, clientX: 26 }));
+  });
+  hover(row, 26);
+  expect(active()).toBe(exact.id);
+  const invalid = new MouseEvent('mousemove', { bubbles: true, clientX: 23 });
+  Object.defineProperty(invalid, 'clientY', { value: NaN });
+  act(() => { target.dispatchEvent(invalid); });
+  expect(active()).toBe(exact.id);
+  hover(row, 27);
+  expect(active()).toBe(alias.id);
+  expect(scroll).not.toHaveBeenCalled();
+  key('End');
+  expect(active()).toBe(exact.id);
+  expect(scroll).toHaveBeenCalledOnce();
+  hover(row, 27);
+  key('Enter');
+  expect(select).toHaveBeenCalledExactlyOnceWith(exact.id);
+});
+
 it('keeps the cursor visible across keyboard and favourite changes and ignores a stationary pointer', () => {
   show();
   type('sol6');

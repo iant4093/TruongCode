@@ -29,7 +29,7 @@ fn path_text(row: &WorkspaceRow) -> Option<&str> {
 
 // Underline blanks where they could blend into row padding. Preserve
 // the actual path characters so copying still produces the same spaces.
-fn path_line(text: &str) -> Line<'static> {
+pub(super) fn path_line(text: &str) -> Line<'static> {
     let middle = text.trim_start();
     let prefix = &text[..text.len() - middle.len()];
     let body = middle.trim_end();

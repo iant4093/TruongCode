@@ -33,6 +33,7 @@ use opencode_core::todo::TodoStatus;
 use crate::tui::clipboard::selection::Projection as TextProjection;
 use crate::tui::completions::{BuiltinCommand, FileMatch, MAX_COMPLETION_ITEMS};
 use crate::tui::display::Setting;
+use crate::tui::file_search::PathPage;
 use crate::tui::input::{EDIT_BINDINGS, KEY_BINDINGS};
 use crate::tui::markdown::{
     self, char_display_width, render_diff_with, render_markdown_with, render_text_block,
@@ -56,6 +57,7 @@ mod diagnostics;
 mod diff;
 mod excerpt;
 mod export;
+mod file_paths;
 mod fork;
 mod goal;
 pub(super) mod jobs;
@@ -204,17 +206,6 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
         if let Overlay::Credentials(form) = &mut state.overlay {
             form.visible = owner && credentials::fits(frame.area(), form);
         }
-    }
-    if matches!(state.overlay, Overlay::Files { .. }) {
-        // A result may have re-ordered the menu between an input event
-        // and the next frame. Wait until the highlighted row can be seen.
-        let area = frame.area();
-        let available = area
-            .height
-            .saturating_sub(composer_height(state, area.width))
-            .saturating_sub(u16::from(show_footer(state)));
-        state.file_menu.needs_frame =
-            !state.prompt_available() || area.width < 24 || area.height < 6 || available < 4;
     }
     if let Overlay::Stats(menu) = &mut state.overlay {
         if state.pending_permission.is_none()
@@ -397,6 +388,12 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
             && state.pending_secret.is_none();
     }
     let (viewport, modals) = draw_frame(frame, state, true);
+    if matches!(state.overlay, Overlay::Files { .. }) {
+        // Use the actual painted popup. Images and status rows can shrink
+        // its available height independently of the composer's text.
+        state.file_menu.needs_frame = modals.file_path.is_none();
+        state.file_menu.preview = modals.file_path.and_then(|shown| shown.preview);
+    }
     state.bind_scrollbar(viewport.as_ref().and_then(|view| view.track));
     state.tab_pointer.bind(modals.tabs);
     state.permission_view = modals.permission;
@@ -441,6 +438,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    file_path: Option<FilePaint>,
     navigation: Option<super::find::Selection>,
     tabs: Option<tab_strip::Projection>,
     permission: Option<PermissionViewport>,
@@ -468,6 +466,7 @@ fn draw_frame(
         return (
             None,
             ModalLayout {
+                file_path: None,
                 tabs: None,
                 navigation: None,
                 permission: render_permission_modal(frame, area, modal, state, &theme),
@@ -560,8 +559,9 @@ fn draw_frame(
         render_composer(frame, composer_area, state, &theme, images);
     }
     render_footer(frame, footer_area, state, &theme);
-    render_completion_popups(frame, area, composer_area, state, &theme);
+    let file_path = render_completion_popups(frame, area, composer_area, state, &theme);
     let mut modals = render_modal_overlays(frame, area, state, &theme, width);
+    modals.file_path = file_path;
     if let Some(find) = preview {
         modals.navigation = Some(find.selection);
     }
@@ -2495,13 +2495,17 @@ struct PopupChrome {
     composer_area: Rect,
 }
 
+struct FilePaint {
+    preview: Option<PathPage>,
+}
+
 fn render_completion_popups(
     frame: &mut Frame,
     area: Rect,
     composer_area: Rect,
     state: &AppState,
     theme: &Theme,
-) {
+) -> Option<FilePaint> {
     let chrome = PopupChrome {
         area,
         composer_area,
@@ -2518,10 +2522,11 @@ fn render_completion_popups(
             matches,
             ..
         } if state.prompt_available() => {
-            render_file_popup(frame, chrome, state, query, *selected, matches, theme)
+            return render_file_popup(frame, chrome, state, query, *selected, matches, theme);
         }
         _ => {}
     }
+    None
 }
 
 fn popup_rect(area: Rect, composer_area: Rect, width: u16, desired_height: u16) -> Option<Rect> {
@@ -2688,7 +2693,7 @@ fn render_file_popup(
     selected: usize,
     matches: &[FileMatch],
     theme: &Theme,
-) {
+) -> Option<FilePaint> {
     let PopupChrome {
         area,
         composer_area,
@@ -2699,11 +2704,26 @@ fn render_file_popup(
         matches
     };
     let visible_rows = matches.len().clamp(1, MAX_COMPLETION_ITEMS);
+    // Interactive search rejects controls. The public in-memory renderer
+    // can also receive caller-provided rows. Require single-line symbols
+    // before turning grapheme lengths into byte offsets.
+    if matches
+        .iter()
+        .any(|file| file.path.chars().any(char::is_control))
+    {
+        return None;
+    }
     let width = area.width.saturating_sub(4).min(74);
-    let desired_height = u16::try_from(visible_rows + 2).unwrap_or(u16::MAX);
-    let Some(rect) = popup_rect(area, composer_area, width, desired_height) else {
-        return;
-    };
+    let space = popup_rect(area, composer_area, width, u16::MAX)?;
+    let paths = file_paths::Layout::new(
+        matches,
+        selected,
+        usize::from(width.saturating_sub(4)),
+        usize::from(space.height.saturating_sub(2)),
+        state.file_menu.preview.map_or(0, |page| page.index),
+    );
+    let desired_height = u16::try_from(visible_rows + paths.lines.len() + 2).unwrap_or(u16::MAX);
+    let rect = popup_rect(area, composer_area, width, desired_height)?;
     use super::file_search::Status;
     let status = match state.file_menu.status {
         Status::Searching => " · searching",
@@ -2713,7 +2733,14 @@ fn render_file_popup(
     };
     let directory = state.file_menu.directory;
     let picking = !directory || query.is_empty() || state.file_menu.navigated;
-    let title = if directory {
+    let title = if let Some(page) = paths.page.filter(|page| page.count > 1) {
+        let keys = if rect.width < 22 {
+            "Pg↑ Pg↓"
+        } else {
+            "PgUp/PgDn"
+        };
+        format!(" {}/{} {keys}{status} ", page.index + 1, page.count)
+    } else if directory {
         let action = if picking {
             "Enter fill"
         } else {
@@ -2736,10 +2763,10 @@ fn render_file_popup(
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     if inner.width == 0 || inner.height == 0 {
-        return;
+        return None;
     }
     let inner_width = usize::from(inner.width);
-    let inner_height = usize::from(inner.height);
+    let inner_height = usize::from(inner.height).saturating_sub(paths.lines.len());
     let mut lines: Vec<Line<'static>> = Vec::new();
     if matches.is_empty() {
         let message = match state.file_menu.status {
@@ -2763,8 +2790,8 @@ fn render_file_popup(
             let marker = if is_selected { "▸ " } else { "  " };
             let marker_style = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
             let mut spans = vec![Span::styled(marker, marker_style)];
-            let shown = tail_display(&file.path, inner_width.saturating_sub(2));
-            if shown == file.path {
+            let shown = &paths.labels[position];
+            if *shown == file.path {
                 spans.extend(highlighted_path(
                     &file.path,
                     &file.indices,
@@ -2772,7 +2799,7 @@ fn render_file_popup(
                     theme,
                 ));
             } else {
-                spans.push(path_span(shown, false, is_selected, theme));
+                spans.push(path_span(shown.to_string(), false, is_selected, theme));
             }
             let mut line = Line::from(spans);
             if is_selected {
@@ -2788,7 +2815,16 @@ fn render_file_popup(
             lines.push(line);
         }
     }
+    lines.extend(
+        paths
+            .lines
+            .into_iter()
+            .map(|line| line.style(Style::new().fg(theme.accent))),
+    );
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+    Some(FilePaint {
+        preview: paths.page,
+    })
 }
 
 fn highlighted_path(
@@ -3021,6 +3057,7 @@ fn render_modal_overlays(
         render_question_modal(frame, area, modal, theme);
     }
     ModalLayout {
+        file_path: None,
         navigation,
         tabs: None,
         permission: permission

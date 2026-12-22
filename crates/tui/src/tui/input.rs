@@ -716,6 +716,13 @@ impl AppState {
             {
                 return Vec::new();
             }
+            if matches!(self.overlay, Overlay::Files { .. })
+                && key.modifiers.is_empty()
+                && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                && self.file_menu.page_path(key.code == KeyCode::PageDown)
+            {
+                return Vec::new();
+            }
             // /cd keeps plain Enter for a typed path. Only an explicit
             // selection may replace it. An empty argument can be completed
             // but never executed by the same keystroke.

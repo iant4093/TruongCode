@@ -203,10 +203,7 @@ impl Host {
                 .push_notice(NoticeKind::Info, format!("Already using {model_id}"));
             return;
         }
-        match self
-            .switch_model_runtime(&model_id, Some(self.session_id))
-            .await
-        {
+        match Box::pin(self.switch_model_runtime(&model_id, Some(self.session_id))).await {
             Ok(()) => {
                 self.rebuild_runner();
                 self.state.model_menu.stored_model = model_id.clone();

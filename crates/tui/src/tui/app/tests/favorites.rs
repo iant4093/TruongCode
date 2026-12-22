@@ -375,3 +375,22 @@ async fn shortcut_future_leaves_stack_space_for_nested_key_handlers() {
     assert!(size < 16 * 1024, "shortcut future uses {size} bytes");
     endpoint.shutdown();
 }
+
+// Both the synchronous event loop and composed shortcuts retain these
+// futures. A complete staged workspace must stay outside either dispatcher.
+#[tokio::test]
+async fn workspace_and_effect_dispatchers_leave_stack_for_windows_reload() {
+    use crate::tui::workspace::WorkspaceAction;
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let workspace = std::mem::size_of_val(&host.workspace_action(id, WorkspaceAction::Reload));
+    let effect = std::mem::size_of_val(&host.execute_effect(Effect::OpenVariants));
+    assert!(
+        workspace < 8 * 1024,
+        "workspace dispatcher uses {workspace} bytes"
+    );
+    assert!(effect < 4 * 1024, "effect dispatcher uses {effect} bytes");
+    endpoint.shutdown();
+}

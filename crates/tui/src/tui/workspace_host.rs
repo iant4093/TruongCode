@@ -231,7 +231,7 @@ impl Host {
             }
             WorkspaceAction::ReviewMove(target) if target.chat.is_some() => Err(STALE),
             WorkspaceAction::ReviewMove(target) => self.review_move(session, target).await,
-            WorkspaceAction::Move(review) => self.commit_move(session, *review).await,
+            WorkspaceAction::Move(review) => Box::pin(self.commit_move(session, *review)).await,
             WorkspaceAction::Switch(target) => {
                 if self.runtime.workspace_root == target.path {
                     if target.chat.is_some() {
@@ -522,7 +522,9 @@ impl Host {
         reload: bool,
         checkout: Option<&crate::worktrees::ReviewedWorktreeMove>,
     ) -> Result<()> {
-        self.stage_workspace(target, reload, checkout, None).await
+        // Staging can briefly own two complete chat hosts. Keep that future
+        // out of the menu dispatcher and every caller awaiting a switch.
+        Box::pin(self.stage_workspace(target, reload, checkout, None)).await
     }
 
     async fn stage_workspace(
@@ -610,7 +612,7 @@ impl Host {
             } else if let Some(saved) = saved {
                 runtime.snapshot_history = saved.history.clone();
             }
-            let mut next = Host::open(runtime, options, chat.clone(), agent).map_err(|_| STORAGE)?;
+            let mut next = Box::new(Host::open(runtime, options, chat.clone(), agent).map_err(|_| STORAGE)?);
             if !current() {
                 return Err(STALE);
             }
@@ -733,10 +735,16 @@ impl Host {
             );
         }
         next.state.suppress_repeat = true;
-        let retired = std::mem::replace(self, next);
+        self.install_workspace(next).await;
+        Ok(())
+    }
+
+    async fn install_workspace(&mut self, mut next: Box<Self>) {
+        // Keep the retired host in the staging allocation across shutdown.
+        std::mem::swap(self, next.as_mut());
+        let retired = next;
         // Background jobs are process-owned. Never cancel them or acknowledge
         // completion notices while tearing down a transport.
         retired.runtime.shutdown().await;
-        Ok(())
     }
 }

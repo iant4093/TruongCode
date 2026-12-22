@@ -34,11 +34,13 @@ const controls = 'button, a[href], [tabindex="0"]';
 
 function focusIn(group: HTMLElement, transcript: HTMLElement): boolean {
   const candidates = group === transcript ? [transcript] : [
+    ...group.querySelectorAll<HTMLElement>('[data-session-heading]'),
     ...group.querySelectorAll<HTMLElement>('textarea.composer-input, .chat-window-prompt textarea'),
     ...group.querySelectorAll<HTMLElement>(controls),
   ];
   for (const candidate of candidates) {
-    if (candidate.tabIndex < 0 || candidate.closest(inactive)) continue;
+    // Enter the header at its title. Skip it in the ordinary Tab order.
+    if ((candidate.tabIndex < 0 && !candidate.hasAttribute('data-session-heading')) || candidate.closest(inactive)) continue;
     candidate.focus({ preventScroll: true });
     if (candidate.ownerDocument.activeElement === candidate) return true;
   }

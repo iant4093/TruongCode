@@ -1078,6 +1078,7 @@ function SidebarImpl({
         ) : (
         <div
           className="session-list"
+          role="region"
           {...pinDrag.listProps}
           aria-label={isAllScope ? 'Sessions across all projects' : 'Current project sessions'}
           aria-busy={isAllScope && overviewLoading && overview !== null ? 'true' : undefined}
@@ -1123,6 +1124,7 @@ function SidebarImpl({
                           collapsed ? ' is-collapsed' : ''
                         }`}
                         data-project-path={group.path}
+                        role="group"
                         data-testid="sidebar-project-group"
                         aria-label={name + ' sessions' + (duplicate ? ' in ' + group.path : '')}
                       >

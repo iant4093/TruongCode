@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import type { QueuedFollowUpsProps } from '../components/QueuedFollowUps';
 import type { AgentEvent, DraftCheckout, NewThreadSelection, WorkspaceSnapshot, WorktreeCreateResult, WorktreeList } from '../contract';
 import { CHECKOUT_CHOICES_KEY, checkoutChoices, saveCheckoutChoice } from '../lib/worktreeChoice';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
@@ -16,6 +17,7 @@ import { model, session, snapshot, SESSION_ID, SESSION_ID_2 } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(), send: vi.fn(), restore: vi.fn(),
+  queue: null as QueuedFollowUpsProps | null,
   agent: null as null | ((event: { payload: AgentEvent }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }));
@@ -27,6 +29,15 @@ vi.mock('@tauri-apps/api/event', () => ({
   },
 }));
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
+vi.mock('../components/QueuedFollowUps', async (load) => {
+  const actual = await load<typeof import('../components/QueuedFollowUps')>();
+  return {
+    QueuedFollowUps: (props: QueuedFollowUpsProps) => {
+      bridge.queue = props;
+      return createElement(actual.QueuedFollowUps, props);
+    },
+  };
+});
 
 const alpha = '/work/alpha';
 const bravo = '/work/bravo';
@@ -56,6 +67,7 @@ beforeEach(() => {
   localStorage.clear();
   displayed = pending();
   bridge.agent = null;
+  bridge.queue = null;
   bridge.restore.mockReset().mockImplementation((selection: NewThreadSelection) => {
     displayed = {
       ...displayed,
@@ -271,6 +283,49 @@ describe('pending project drafts', () => {
     await click(row(first.id));
     expect(input().value).toBe('');
     expect(loadDrafts()).toEqual({ ['session:' + second.id]: 'short' });
+    expectNoSideEffects();
+  });
+
+  it('scopes inline edits and captured queue actions across Alpha and Bravo with matching local IDs', async () => {
+    const items = (prefix: string) => ['first', 'second'].map((id, i) => ({
+      id, text: prefix + ' ' + id, createdAt: 10 + i,
+    }));
+    saveWorkspaceDrafts({ entries: [
+      { workspace: alpha, queue: items('Alpha') },
+      { workspace: bravo, queue: items('Bravo') },
+    ] });
+    await mount();
+    const fromAlpha = bridge.queue!;
+    await click('[data-queue-edit="first"]');
+    const field = container.querySelector<HTMLTextAreaElement>('.followup-queue-edit-input')!;
+    act(() => { setFieldValue(field, 'Only for Alpha', 14); });
+    expect(field.value).toBe('Only for Alpha');
+    await project(bravo);
+    expect(field.isConnected).toBe(false);
+    expect(container.querySelector('.followup-queue-edit-input')).toBeNull();
+    expect(queueView()?.textContent).toContain('Bravo first');
+    const staleActions = () => {
+      expect(fromAlpha.onEdit('first', 'Unexpected')).toContain('queue changed');
+      fromAlpha.onMove('first', 'down');
+      fromAlpha.onRemove('second');
+      fromAlpha.onSendNext();
+      fromAlpha.onClear();
+    };
+    act(staleActions);
+    expect(bridge.queue!.items).toEqual(items('Bravo'));
+    await project(alpha);
+    act(staleActions);
+    expect(bridge.queue!.items).toEqual(items('Alpha'));
+    const beforeReorder = bridge.queue!;
+    act(() => {
+      beforeReorder.onMove('first', 'down');
+      beforeReorder.onClear();
+      beforeReorder.onSendNext();
+      expect(beforeReorder.onEdit('second', 'Stale')).toContain('queue changed');
+    });
+    expect(bridge.queue!.items).toEqual(items('Alpha').reverse());
+    expect(draftAt(loadWorkspaceDrafts(), bravo)?.queue).toEqual(items('Bravo'));
+    expect(JSON.stringify(localStorage)).not.toMatch(/Only for Alpha|Unexpected|Stale/);
     expectNoSideEffects();
   });
 

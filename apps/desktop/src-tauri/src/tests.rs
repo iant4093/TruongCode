@@ -1254,9 +1254,9 @@ async fn persisted_title(runtime: &AppRuntime, session_id: Uuid) -> Option<Strin
         .map(|session| session.title)
 }
 
-// TurnFinished precedes detached title generation. A move intentionally binds
-// the reviewed title, so a first-turn move must wait for the exact write.
-async fn wait_for_move_title(runtime: &AppRuntime, sink: &RecordingSink, id: Uuid) {
+// TurnFinished precedes detached title generation. Moves and deletions both
+// bind the reviewed title, so wait for the exact first-turn write.
+async fn wait_for_review_title(runtime: &AppRuntime, sink: &RecordingSink, id: Uuid) {
     wait_for_event(
         sink,
         |event| {
@@ -1269,7 +1269,7 @@ async fn wait_for_move_title(runtime: &AppRuntime, sink: &RecordingSink, id: Uui
         EVENT_TIMEOUT,
     )
     .await
-    .expect("first turn's detached title was saved before move review");
+    .expect("first turn's detached title was saved before review");
     assert_eq!(
         persisted_title(runtime, id).await.as_deref(),
         Some("Mock session title")
@@ -30450,6 +30450,7 @@ async fn deleting_a_session_kills_its_background_shells() {
     #[cfg(unix)]
     assert!(test_process_alive(pid));
 
+    wait_for_review_title(&runtime, &sink, accepted.session_id).await;
     // A change after confirmation must not kill a job, even when a
     // fresh confirmation could legitimately remove this chat.
     let owner = accepted.session_id.to_string();
@@ -33413,7 +33414,7 @@ async fn move_session_to_worktree_keeps_history_runs_next_turn_in_target_and_det
     // First turn in the project root: edits old-only.txt and creates a real
     // old-workspace snapshot row.
     let session_id = drive_write_turn(&runtime, &sink, "edit old", "old-only.txt", "old\n").await;
-    wait_for_move_title(&runtime, &sink, session_id).await;
+    wait_for_review_title(&runtime, &sink, session_id).await;
     assert_eq!(fixture.read_workspace_file("old-only.txt"), "old\n");
     assert_eq!(snapshot_rows(&fixture, session_id), 1);
 
@@ -34281,7 +34282,7 @@ async fn moved_session_snapshots_never_restore_old_workspace_files_and_new_rewin
     let (runtime, sink) = start_runtime(&fixture).await;
 
     let session_id = drive_write_turn(&runtime, &sink, "edit A", "a.txt", "a1\n").await;
-    wait_for_move_title(&runtime, &sink, session_id).await;
+    wait_for_review_title(&runtime, &sink, session_id).await;
     assert_eq!(fixture.read_workspace_file("a.txt"), "a1\n");
     assert_eq!(snapshot_rows(&fixture, session_id), 1);
     let old_messages = runtime.bootstrap().await.expect("bootstrap").messages;

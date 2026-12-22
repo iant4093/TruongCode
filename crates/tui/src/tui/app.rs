@@ -1091,6 +1091,9 @@ impl Host {
             self.state.scrollbar_input = None;
         }
         if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
+            if matches!(self.state.overlay, Overlay::Files { .. }) {
+                self.state.file_menu.invalidate_view();
+            }
             if let Overlay::Workspaces(menu) = &mut self.state.overlay {
                 menu.invalidate();
             }
@@ -2395,7 +2398,9 @@ impl Host {
                 .model(&session.model_id)
                 .is_some()
         {
-            if let Err(error) = self.switch_model_runtime(&session.model_id, None).await {
+            // Construct the large runtime future only for a real switch.
+            // Otherwise every tab, fork and key handler must reserve it.
+            if let Err(error) = Box::pin(self.switch_model_runtime(&session.model_id, None)).await {
                 self.state.push_notice(
                     NoticeKind::Warning,
                     format!(

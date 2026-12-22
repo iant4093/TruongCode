@@ -4,7 +4,7 @@
 // "Send next" action for queues held after a manual Stop (or restored after a
 // reload). Auto-drain after a naturally finished turn is orchestrated by App;
 // this component is presentation + local edit state only.
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import {
   ChevronDown,
@@ -43,7 +43,30 @@ export interface QueuedFollowUpsProps {
   onSendNext: () => void;
 }
 
-export function QueuedFollowUps({
+const QueueLabel = memo(function QueueLabel({ item }: { item: QueuedPrompt }) {
+  const preview = queuePreview(item.text);
+  const summary = commandOverrideSummary(item.overrides);
+  return (
+    <span
+      className="followup-queue-text"
+      title={item.text}
+      data-queue-text={preview}
+    >
+      {preview}
+      {summary !== null && (
+        <span
+          className="followup-queue-override"
+          title={`Runs with: ${summary}`}
+        >
+          {' · '}
+          {summary}
+        </span>
+      )}
+    </span>
+  );
+});
+
+export const QueuedFollowUps = memo(function QueuedFollowUps({
   items,
   busy,
   cancelling,
@@ -62,7 +85,10 @@ export function QueuedFollowUps({
     typeof window !== 'undefined' && !!window.matchMedia?.(COMPACT_QUEUE).matches);
   const [expanded, setExpanded] = useState(false);
   const editRef = useRef<HTMLTextAreaElement>(null);
-  const [editingId, setEditingId] = useState<string | null>(null);
+  // IDs are only unique within one bucket. A replacement with the same
+  // ID cannot inherit an editor opened for a previous immutable item.
+  const [editingItem, setEditingItem] = useState<QueuedPrompt | null>(null);
+  const editingId = editingItem && items.includes(editingItem) ? editingItem.id : null;
   const [editText, setEditText] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
 
@@ -91,12 +117,12 @@ export function QueuedFollowUps({
   // A queued prompt can leave the strip while it is being edited (auto-drain
   // after a turn finishes, or a clear): drop the stale editor.
   useEffect(() => {
-    if (editingId !== null && !items.some((item) => item.id === editingId)) {
-      setEditingId(null);
+    if (editingItem !== null && editingId === null) {
+      setEditingItem(null);
       setEditText('');
       setEditError(null);
     }
-  }, [items, editingId]);
+  }, [editingItem, editingId]);
 
   // Focus the inline editor and place the caret at the end once it mounts.
   useEffect(() => {
@@ -120,19 +146,20 @@ export function QueuedFollowUps({
 
   function beginEdit(item: QueuedPrompt) {
     setExpanded(true);
-    setEditingId(item.id);
+    setEditingItem(item);
     setEditText(item.text);
     setEditError(null);
   }
 
   function closeEdit(id: string) {
-    setEditingId(null);
+    setEditingItem(null);
     setEditText('');
     setEditError(null);
     restoreEdit.current = id;
   }
 
   function saveEdit(id: string) {
+    if (locked || id !== editingId) return;
     const text = editText.trim();
     if (text.length === 0) {
       setEditError(EDIT_EMPTY);
@@ -151,6 +178,11 @@ export function QueuedFollowUps({
   }
 
   function handleEditKeyDown(event: KeyboardEvent<HTMLTextAreaElement>, id: string) {
+    if ((event.key === 'Escape' || event.key === 'Enter') &&
+        (event.nativeEvent.isComposing || event.keyCode === 229)) {
+      event.stopPropagation();
+      return;
+    }
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -158,7 +190,6 @@ export function QueuedFollowUps({
       return;
     }
     if (event.key === 'Enter' && !event.shiftKey) {
-      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       event.stopPropagation();
       saveEdit(id);
@@ -247,7 +278,7 @@ export function QueuedFollowUps({
         </div>
       </div>
       <ol id={listId} className="followup-queue-list" hidden={!visible}>
-        {items.map((item, index) => {
+        {visible && items.map((item, index) => {
           const isEditing = editingId === item.id;
           const position = index + 1;
           if (isEditing) {
@@ -287,7 +318,7 @@ export function QueuedFollowUps({
                     type="button"
                     className="button button-primary followup-queue-edit-save"
                     onClick={() => saveEdit(item.id)}
-                    disabled={editText.trim().length === 0}
+                    disabled={locked || editText.trim().length === 0}
                     title="Save · Enter"
                   >
                     Save
@@ -306,29 +337,14 @@ export function QueuedFollowUps({
               <span className="followup-queue-index" aria-hidden="true">
                 {position}
               </span>
-              <span
-                className="followup-queue-text"
-                title={item.text}
-                data-queue-text={queuePreview(item.text)}
-              >
-                {queuePreview(item.text)}
-                {commandOverrideSummary(item.overrides) !== null && (
-                  <span
-                    className="followup-queue-override"
-                    title={`Runs with: ${commandOverrideSummary(item.overrides)}`}
-                  >
-                    {' · '}
-                    {commandOverrideSummary(item.overrides)}
-                  </span>
-                )}
-              </span>
+              <QueueLabel item={item} />
               <div className="followup-queue-row-actions">
                 <button
                   type="button"
                   className="followup-queue-icon followup-queue-move-up"
                   aria-label={`Move queued prompt ${position} up`}
                   title="Move up"
-                  disabled={index === 0 || editing}
+                  disabled={locked || index === 0 || editing}
                   onClick={() => onMove(item.id, 'up')}
                 >
                   <ChevronUp size={13} aria-hidden="true" />
@@ -338,7 +354,7 @@ export function QueuedFollowUps({
                   className="followup-queue-icon followup-queue-move-down"
                   aria-label={`Move queued prompt ${position} down`}
                   title="Move down"
-                  disabled={index === items.length - 1 || editing}
+                  disabled={locked || index === items.length - 1 || editing}
                   onClick={() => onMove(item.id, 'down')}
                 >
                   <ChevronDown size={13} aria-hidden="true" />
@@ -349,7 +365,7 @@ export function QueuedFollowUps({
                   data-queue-edit={item.id}
                   aria-label={`Edit queued prompt ${position}`}
                   title="Edit queued prompt"
-                  disabled={editing}
+                  disabled={locked || editing}
                   onClick={() => beginEdit(item)}
                 >
                   <Pencil size={12} strokeWidth={1.8} aria-hidden="true" />
@@ -359,7 +375,7 @@ export function QueuedFollowUps({
                   className="followup-queue-icon followup-queue-remove"
                   aria-label={`Remove queued prompt ${position}`}
                   title="Remove from queue"
-                  disabled={editing}
+                  disabled={locked || editing}
                   onClick={() => onRemove(item.id)}
                 >
                   <X size={13} strokeWidth={1.9} aria-hidden="true" />
@@ -371,4 +387,4 @@ export function QueuedFollowUps({
       </ol>
     </section>
   );
-}
+});
