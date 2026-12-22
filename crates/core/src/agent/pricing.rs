@@ -32,11 +32,11 @@ pub(super) fn metered_window(model: &ModelSpec) -> u32 {
         ("anthropic", "claude-haiku-5-5") => HAIKU_REGULAR,
         // OpenCode's claude-context-caps.ts limits repeated billing of
         // the full transcript on 1M Claude models even without a surcharge.
-        ("anthropic", "claude-fable-5-2" | "claude-opus-5-5" | "claude-sonnet-5-5")
-            if model.context_window >= 1_000_000 =>
-        {
-            432_000
-        }
+        (
+            "anthropic",
+            "claude-fable-5-2" | "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-opus-5-6"
+            | "claude-sonnet-5-6",
+        ) if model.context_window >= 1_000_000 => 432_000,
         ("xai", "grok-4.7" | "grok-4.6" | "grok-4.5" | "grok-4.3") => GROK_REGULAR,
         ("meta", "muse-ember-1.0") => EMBER_REGULAR,
         _ => return model.context_window,
@@ -71,8 +71,8 @@ pub(super) fn tier_cost_usd(model: &ModelSpec, usage: &TokenUsage, tier: Service
             let write = f64::from(usage.cache_write_tokens);
             let (hit, multiplier) = match id {
                 "claude-fable-5-2" => (0.025, speed),
-                "claude-opus-5-5" => (0.05, speed),
-                "claude-sonnet-5-5" => (0.05, 1.0),
+                "claude-opus-5-5" | "claude-opus-5-6" => (0.05, speed),
+                "claude-sonnet-5-5" | "claude-sonnet-5-6" => (0.05, 1.0),
                 "claude-haiku-5-5" if ordinary + read + write > f64::from(HAIKU_REGULAR) => {
                     (0.10, 5.0)
                 }

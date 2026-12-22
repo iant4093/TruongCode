@@ -197,6 +197,11 @@ pub struct Config {
     /// Explicit opt-in to separately billed classifications on the native
     /// OpenAI route. A workspace can veto but cannot turn this on.
     pub openai_decisions: bool,
+    /// Show progress titles in place of summaries on direct Claude adaptive
+    /// thinking requests. This beta must be enabled in the global config.
+    pub anthropic_thinking_titles: bool,
+    /// Let the desktop offer read-only MCP App views on explicit user action.
+    pub mcp_app_views: bool,
     /// Maximum delegation depth for built-in Build. Defaults to one worker
     /// generation. A global opt-in allows General to request Explore.
     pub subagent_depth: u8,
@@ -237,6 +242,8 @@ impl Default for Config {
             lsp: crate::lsp::LspConfig::default().without_root(),
             local_artifacts: false,
             openai_decisions: false,
+            anthropic_thinking_titles: false,
+            mcp_app_views: false,
             subagent_depth: 1,
             session_control: false,
             terminal_session_control: false,
@@ -396,6 +403,8 @@ struct RawConfig {
     format_on_edit: Option<toml::Value>,
     local_artifacts: Option<toml::Value>,
     openai_decisions: Option<toml::Value>,
+    anthropic_thinking_titles: Option<toml::Value>,
+    mcp_app_views: Option<toml::Value>,
     experimental: Option<toml::Value>,
     session_control: Option<toml::Value>,
     terminal_session_control: Option<toml::Value>,
@@ -450,6 +459,8 @@ struct ConfigLayer {
     mcp_servers: BTreeMap<String, RawMcpServer>,
     local_artifacts: bool,
     openai_decisions: Option<bool>,
+    anthropic_thinking_titles: Option<bool>,
+    mcp_app_views: Option<bool>,
     subagent_depth: Option<u8>,
     session_control: Option<bool>,
     terminal_session_control: Option<bool>,
@@ -480,6 +491,8 @@ fn load_layer(
             lsp: None,
             local_artifacts: false,
             openai_decisions: None,
+            anthropic_thinking_titles: None,
+            mcp_app_views: None,
             subagent_depth: None,
             session_control: None,
             terminal_session_control: None,
@@ -626,6 +639,10 @@ fn parse_layer(
             .openai_decisions
             .as_ref()
             .map(|value| value.as_bool() == Some(true)),
+        anthropic_thinking_titles: raw
+            .anthropic_thinking_titles
+            .map(|v| v.as_bool() == Some(true)),
+        mcp_app_views: raw.mcp_app_views.map(|v| v.as_bool() == Some(true)),
         subagent_depth: raw
             .experimental
             .as_ref()
@@ -859,6 +876,9 @@ fn merge_layers(
         local_artifacts: global.local_artifacts,
         openai_decisions: global.openai_decisions == Some(true)
             && project.openai_decisions != Some(false),
+        anthropic_thinking_titles: global.anthropic_thinking_titles == Some(true)
+            && project.anthropic_thinking_titles != Some(false),
+        mcp_app_views: global.mcp_app_views == Some(true) && project.mcp_app_views != Some(false),
         subagent_depth: global
             .subagent_depth
             .unwrap_or(1)

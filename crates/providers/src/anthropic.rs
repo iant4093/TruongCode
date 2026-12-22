@@ -78,6 +78,7 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 const MESSAGES_PATH: &str = "/v1/messages";
 /// Beta flag required for interleaved / extended thinking.
 const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+const TITLES_BETA: &str = "thinking-display-titles-2026-12-01";
 /// Anthropic's minimum `thinking.budget_tokens`.
 const MIN_THINKING_BUDGET: u32 = 1024;
 /// How much of an error response body is read before giving up on the rest.
@@ -143,6 +144,7 @@ impl Default for RetryPolicy {
 
 /// Native Anthropic Messages API streaming provider.
 pub struct AnthropicProvider {
+    thinking_titles: bool,
     config: AnthropicConfig,
     provider_id: Option<String>,
     retry: RetryPolicy,
@@ -156,10 +158,18 @@ impl AnthropicProvider {
         Self {
             config,
             provider_id: None,
+            thinking_titles: false,
             retry: RetryPolicy::default(),
             client: http_client(),
             timeouts: ProviderTimeouts::default(),
         }
+    }
+
+    /// Opt into progress titles for existing adaptive thinking requests.
+    /// Never enable thinking or change effort just to obtain a title.
+    pub fn with_thinking_titles(mut self, enabled: bool) -> Self {
+        self.thinking_titles = enabled;
+        self
     }
 
     /// Identify the selected catalog entry. Premium processing is available
@@ -337,7 +347,16 @@ impl AnthropicProvider {
         }
         let scope = redacted::Scope::new(self.provider_id.as_deref(), &self.config, request);
         let mut prepared = PreparedRequest::build_scoped(&self.config, request, scope)?;
-        // Fable 5.2 and Opus 5.5 accept the speed field without a beta
+        // This beta replaces summaries, not the signed thinking blocks.
+        // Never send it to relays, for budgeted legacy thinking, or when
+        // the user left reasoning at the provider default.
+        if self.thinking_titles && self.is_direct() {
+            if let Some(WireThinking::Adaptive { display }) = &mut prepared.body.thinking {
+                *display = "titles";
+                prepared.beta_header = Some(TITLES_BETA);
+            }
+        }
+        // Fable 5.2 and eligible Opus models accept speed without a beta
         // header. Anthropic's service_tier field controls a different feature.
         prepared.body.speed = fast.then_some("fast");
         Ok((prepared, eligible))
@@ -716,9 +735,9 @@ impl AdaptiveModel {
         match id {
             "claude-opus-4-6" | "claude-sonnet-4-6" => Some(Self::Claude46),
             "claude-opus-4-7" | "claude-opus-4-8" | "claude-opus-5" | "claude-opus-5-5"
-            | "claude-sonnet-5" | "claude-sonnet-5-5" | "claude-haiku-5-5" | "claude-fable-5"
-            | "claude-fable-5-1" | "claude-fable-5-2" | "claude-mythos-5" | "claude-mythos-5-1"
-            | "claude-mythos-5-2" => Some(Self::Modern),
+            | "claude-opus-5-6" | "claude-sonnet-5" | "claude-sonnet-5-5" | "claude-sonnet-5-6"
+            | "claude-haiku-5-5" | "claude-fable-5" | "claude-fable-5-1" | "claude-fable-5-2"
+            | "claude-mythos-5" | "claude-mythos-5-1" | "claude-mythos-5-2" => Some(Self::Modern),
             _ => None,
         }
     }
@@ -1840,6 +1859,7 @@ mod tests {
         for base in ["https://api.anthropic.com", "https://api.anthropic.com/"] {
             let direct = client("anthropic", base);
             assert!(!direct.supports_fast_mode("claude-sonnet-5-5"));
+            assert!(!direct.supports_fast_mode("claude-sonnet-5-6"));
             assert!(direct.uses_direct_pricing("anthropic"));
             assert!(!direct.uses_direct_pricing("child"));
             assert!(!client("child", base).uses_direct_pricing("anthropic"));
@@ -2017,6 +2037,56 @@ mod tests {
     }
 
     #[test]
+    fn title_beta_requires_an_explicit_direct_adaptive_request_and_preserves_fast_mode() {
+        let direct = "https://api.anthropic.com/";
+        let provider = |url: &str, id, enabled| {
+            AnthropicProvider::new(AnthropicConfig::new(url, ""))
+                .with_provider_id(id)
+                .with_thinking_titles(enabled)
+        };
+        let mut req = request();
+        req.model_id = "claude-opus-5-6".into();
+        req.reasoning_effort = Some(ReasoningEffort::High);
+        for candidate in [
+            provider(direct, "anthropic", false),
+            provider(direct, "alias", true),
+            provider("https://custom.invalid", "anthropic", true),
+        ] {
+            let (prepared, _) = candidate.prepare(&req, false).unwrap();
+            assert!(prepared.beta_header.is_none());
+            assert_eq!(
+                serde_json::to_value(prepared.body).unwrap()["thinking"]["display"],
+                "summarized"
+            );
+        }
+        let enabled = provider(direct, "anthropic", true);
+        for fast in [false, true] {
+            let (prepared, _) = enabled.prepare(&req, fast).unwrap();
+            assert_eq!(
+                prepared.beta_header,
+                Some("thinking-display-titles-2026-12-01")
+            );
+            let body = serde_json::to_value(prepared.body).unwrap();
+            assert_eq!(
+                body["thinking"],
+                json!({"type":"adaptive","display":"titles"})
+            );
+            assert_eq!(body["output_config"]["effort"], "high");
+            assert_eq!(body.get("speed").is_some(), fast);
+        }
+        req.reasoning_effort = None;
+        let (plain, _) = enabled.prepare(&req, false).unwrap();
+        assert!(plain.body.thinking.is_none() && plain.beta_header.is_none());
+        req.reasoning_effort = Some(ReasoningEffort::Low);
+        req.model_id = "claude-haiku-4-5".into();
+        let (legacy, _) = enabled.prepare(&req, false).unwrap();
+        assert_eq!(legacy.beta_header, Some(INTERLEAVED_THINKING_BETA));
+        assert!(serde_json::to_value(legacy.body).unwrap()["thinking"]
+            .get("display")
+            .is_none());
+    }
+
+    #[test]
     fn persistent_never_maps_to_adaptive_or_budgeted_thinking() {
         let mut req = request();
         req.reasoning_effort = Some(ReasoningEffort::Persistent);
@@ -2082,7 +2152,7 @@ mod tests {
         let provider =
             AnthropicProvider::new(AnthropicConfig::new("https://api.anthropic.com/", ""))
                 .with_provider_id("anthropic");
-        for model in ["claude-fable-5-2", "claude-opus-5-5"] {
+        for model in ["claude-fable-5-2", "claude-opus-5-5", "claude-opus-5-6"] {
             let mut req = request();
             req.model_id = model.into();
             req.reasoning_effort = Some(ReasoningEffort::High);
@@ -2178,7 +2248,9 @@ mod tests {
             "claude-opus-4-7",
             "claude-opus-4-8",
             "claude-fable-5-2",
+            "claude-opus-5-6",
             "claude-opus-5-5",
+            "claude-sonnet-5-6",
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
         ] {
@@ -2211,6 +2283,8 @@ mod tests {
             "claude-sonnet-4-5",
             "claude-haiku-4-5",
             "relay/claude-opus-5-5",
+            "relay/claude-opus-5-6",
+            "claude-sonnet-5-6-custom",
             "claude-opus-5-5-custom",
         ] {
             req.model_id = model.to_owned();

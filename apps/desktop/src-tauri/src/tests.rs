@@ -4417,6 +4417,19 @@ async fn browser_ipc_validates_policy_bounds_and_clean_errors_before_a_page_exis
     )
     .is_err());
 
+    // No child is present in this detached manager. A legacy URL cannot
+    // supply a destination even when it is syntactically valid.
+    for payload in [
+        json!({}),
+        json!({"url": "https://example.invalid/"}),
+        json!({"owner": {
+            "tab_id":"closed", "navigation":1, "sequence":1, "loading":false,
+            "page_open":true, "url":"https://example.invalid/"
+        }}),
+    ] {
+        assert!(invoke_ipc(&webview, "browser_open_external", payload).is_err());
+    }
+
     // External open uses the same hardened URL policy (no shell/JS/file).
     for blocked in ["javascript:alert(1)", "file:///etc/passwd", "about:blank"] {
         let error = invoke_ipc(&webview, "browser_open_external", json!({"url": blocked}))

@@ -323,7 +323,7 @@ fn missing_config_files_use_documented_defaults() {
     assert_eq!(loaded.system_prompt.source, SystemPromptSource::Bundled);
     assert_eq!(loaded.system_prompt.path, None);
     assert_eq!(loaded.catalog.providers.len(), 14);
-    assert_eq!(loaded.catalog.models.len(), 110);
+    assert_eq!(loaded.catalog.models.len(), 112);
     assert_eq!(
         loaded
             .catalog
@@ -373,7 +373,7 @@ fn bundled_model_catalog_parses_and_matches_the_bundled_source() {
         .iter()
         .map(|model| model.id.as_str())
         .collect();
-    assert_eq!(model_ids.len(), 110);
+    assert_eq!(model_ids.len(), 112);
     let unique: std::collections::BTreeSet<&str> = model_ids.iter().copied().collect();
     assert_eq!(
         unique.len(),
@@ -498,6 +498,23 @@ fn bundled_model_catalog_parses_and_matches_the_bundled_source() {
     let fable = catalog.model("claude-fable-5-2").expect("fable");
     assert!(fable.supports_thinking);
     assert_eq!(fable.context_window, 1_000_000);
+    for (id, input, output) in [
+        ("claude-opus-5-6", 4.0, 20.0),
+        ("claude-sonnet-5-6", 2.0, 10.0),
+    ] {
+        let model = catalog.model(id).unwrap();
+        assert_eq!(model.provider, "anthropic");
+        assert_eq!(
+            (model.context_window, model.max_output),
+            (1_000_000, 128_000)
+        );
+        assert!(model.supports_thinking && model.supports_caching);
+        assert_eq!(model.reasoning_efforts(), fable.reasoning_efforts());
+        assert_eq!(
+            (model.input_cost_per_mtok, model.output_cost_per_mtok),
+            (input, output)
+        );
+    }
     assert_eq!(
         catalog.model("muse-ember-1.1").expect("muse").provider,
         "meta"
@@ -2081,7 +2098,7 @@ max_output = 1024
     );
     assert_eq!(
         catalog.models.len(),
-        110,
+        112,
         "overriding does not add a duplicate model"
     );
 
@@ -2386,7 +2403,7 @@ fn retired_ids_are_historical_and_available_legacy_routes_remain_selectable() {
         Some("mistral-medium-3-5")
     );
     assert!(!catalog.selectable_models().any(|model| model.id == retired));
-    assert_eq!(catalog.selectable_models().count(), 108);
+    assert_eq!(catalog.selectable_models().count(), 110);
     for id in [
         "mistral-medium-3-5",
         "mistral-medium-2604",
@@ -2574,6 +2591,43 @@ fn custom_provider_routes_do_not_inherit_endpoint_specific_effort_controls() {
         merged.model(id).unwrap().reasoning_efforts(),
         [ReasoningEffort::Minimal]
     );
+}
+
+#[test]
+fn provider_status_and_app_view_preferences_require_separate_trusted_opt_ins() {
+    for (global, project, titles, views) in [
+        ("", "", false, false),
+        ("", "true", false, false),
+        ("false", "true", false, false),
+        ("'bad'", "true", false, false),
+        ("true", "", true, true),
+        ("true", "true", true, true),
+        ("true", "false", false, false),
+        ("true", "'bad'", false, false),
+    ] {
+        let f = Fixture::new();
+        let fields =
+            |value: &str| format!("anthropic_thinking_titles = {value}\nmcp_app_views = {value}\n");
+        if !global.is_empty() {
+            f.write_global(&fields(global));
+        }
+        if !project.is_empty() {
+            f.write_project(&fields(project));
+        }
+        let config = load_config(&f.paths).unwrap();
+        assert_eq!(
+            (config.anthropic_thinking_titles, config.mcp_app_views),
+            (titles, views),
+            "{global} / {project}"
+        );
+    }
+    let f = Fixture::new();
+    f.write_global("mcp_app_views = true\n");
+    let config = load_config(&f.paths).unwrap();
+    assert!(config.mcp_app_views && !config.anthropic_thinking_titles);
+    f.write_global("anthropic_thinking_titles = true\n");
+    let config = load_config(&f.paths).unwrap();
+    assert!(!config.mcp_app_views && config.anthropic_thinking_titles);
 }
 
 #[test]

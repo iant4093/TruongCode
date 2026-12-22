@@ -17,7 +17,7 @@ pub(crate) fn eligible(kind: ProviderKind, id: &str, base: &str, model: &str) ->
             ProviderKind::Anthropic,
             "anthropic",
             "https://api.anthropic.com",
-            "claude-fable-5-2" | "claude-opus-5-5"
+            "claude-fable-5-2" | "claude-opus-5-5" | "claude-opus-5-6"
         ) | (
             ProviderKind::OpenAiCompat,
             "openai",

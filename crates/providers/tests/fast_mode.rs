@@ -48,6 +48,7 @@ fn offline_and_live_fast_checks_require_exact_kind_id_url_and_model() {
         (&openai, "gpt-6.1-terra"),
         (&openai, "gpt-6-luna"),
         (&anthropic, "claude-opus-5-5"),
+        (&anthropic, "claude-opus-5-6"),
         (&anthropic, "claude-fable-5-2"),
     ] {
         let check = |route: &ProviderSpec, name: &str, expected| {
@@ -95,6 +96,7 @@ fn offline_and_live_fast_checks_require_exact_kind_id_url_and_model() {
         "gpt-5.6",
         "claude-opus-5",
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-haiku-5-5",
     ] {
         assert!(!supports_fast_mode(&openai, model));

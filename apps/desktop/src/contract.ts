@@ -4398,8 +4398,8 @@ export function clearBrowserSelection(owner?: BrowserSelectionPage & { capture?:
 
 /** Open the current page in the system default browser via the backend's
  * validated, shell-free OS launcher. */
-export function openBrowserExternal(url: string): Promise<void> {
-  return invoke<void>('browser_open_external', { url });
+export function openBrowserExternal(owner: BrowserControl): Promise<void> {
+  return invoke<void>('browser_open_external', { owner });
 }
 
 // ---------------------------------------------------------------------------

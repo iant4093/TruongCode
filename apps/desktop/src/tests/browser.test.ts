@@ -207,6 +207,12 @@ describe('host + scheme helpers', () => {
   it('offers an external URL only for real http(s) pages', () => {
     expect(externalBrowserUrl('https://example.com/a?b=1')).toBe('https://example.com/a?b=1');
     expect(externalBrowserUrl('http://localhost:3000/')).toBe('http://localhost:3000/');
+    expect(externalBrowserUrl('https://example.test/--flag?x=1&y=2#part'))
+      .toBe('https://example.test/--flag?x=1&y=2#part');
+    expect(externalBrowserUrl('--flag')).toBeNull();
+    expect(externalBrowserUrl('http://example.test/')).toBeNull();
+    expect(externalBrowserUrl('example.test')).toBeNull();
+    expect(externalBrowserUrl('localhost:4000')).toBeNull();
     expect(externalBrowserUrl('about:blank')).toBeNull();
     expect(externalBrowserUrl('')).toBeNull();
     expect(externalBrowserUrl('https://user:pass@example.com/')).toBeNull();

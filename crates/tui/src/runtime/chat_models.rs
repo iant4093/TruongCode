@@ -47,7 +47,12 @@ impl ChatModels {
             .or(loaded.config.reasoning_effort)
             .filter(|effort| model.reasoning_efforts().contains(effort));
         let api_key = loaded.resolve_api_key_for_provider(&provider_spec.id)?;
-        let provider = build_provider(&provider_spec, &api_key, workspace_root);
+        let provider = build_provider(
+            &provider_spec,
+            &api_key,
+            workspace_root,
+            loaded.config.anthropic_thinking_titles,
+        );
 
         // --- cheap explore model/provider (T41) ------------------------------
         // `[agents.explore] model` is the Explore subagent / compaction /

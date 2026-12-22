@@ -136,7 +136,7 @@ fn route_media_constraints_are_specific_to_verified_inputs() {
         .iter()
         .filter_map(|model| model.input_media.as_ref())
         .collect();
-    assert_eq!(entries.len(), 87);
+    assert_eq!(entries.len(), 89);
     assert_eq!(
         entries
             .iter()
@@ -165,6 +165,12 @@ fn route_media_constraints_are_specific_to_verified_inputs() {
     assert_eq!(fireworks.max_encoded_image_bytes.unwrap().get(), 9_999_999);
     assert_eq!(route("openrouter/free").pdf, Some(PdfInput::Gateway));
     assert_eq!(route("claude-fable-5-2").pdf, Some(PdfInput::Native));
+    for id in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+        assert_eq!(route(id).pdf, Some(PdfInput::Native));
+        for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+            assert!(route(id).permits_image(mime));
+        }
+    }
     assert!(catalog.model("big-pickle").unwrap().input_media.is_none());
 }
 

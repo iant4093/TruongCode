@@ -64,7 +64,6 @@ mod webview2_capture;
 
 use std::fmt;
 use std::net::IpAddr;
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -674,6 +673,7 @@ struct BrowserTab {
     dispatching: Option<u64>,
     load: location::Phase,
     request: Option<progress::Request>,
+    last_external: Option<(u64, std::time::Instant)>,
     /// A temporary full-page viewport only suppresses sizing for this document.
     capture: Option<frame::CaptureFrame>,
     find: find::FindCursor,
@@ -795,6 +795,7 @@ impl BrowserInner {
             dispatching: None,
             load: location::Phase::Idle,
             request: None,
+            last_external: None,
             capture: None,
             find: find::FindCursor::default(),
             last_inactive: 0,
@@ -1986,30 +1987,6 @@ pub fn external_open_plan(url: &Url, linux: bool, windows: bool) -> (String, Vec
     }
 }
 
-/// Open a validated http(s) URL in the user's default system browser. The URL
-/// is passed as a single argv element to `open` / `xdg-open` / `explorer` —
-/// never through a shell — and stdio is nulled with a detached reaper.
-pub fn open_external_url(raw: &str) -> Result<(), String> {
-    let url = validate_external_browser_url(raw).map_err(|error| error.to_string())?;
-    let (program, args) =
-        external_open_plan(&url, cfg!(target_os = "linux"), cfg!(target_os = "windows"));
-    let mut command = Command::new(&program);
-    command
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("Could not open the system browser: {error}"))?;
-    let _ = std::thread::Builder::new()
-        .name("tc-browser-open-reaper".to_owned())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Tauri commands (IPC surface used by the Browser panel)
 // ---------------------------------------------------------------------------
@@ -2131,8 +2108,19 @@ pub async fn browser_focus(
 /// shell-free OS launcher (the scoped `openExternalUrl` helper only allows the
 /// fixed GitHub/docs allowlist, which arbitrary pages must not widen).
 #[tauri::command]
-pub async fn browser_open_external(url: String) -> Result<(), String> {
-    open_external_url(&url)
+pub async fn browser_open_external(
+    manager: State<'_, Arc<BrowserManager>>,
+    owner: Option<BrowserControl>,
+    url: Option<String>,
+) -> Result<(), String> {
+    // Legacy calls get a policy error or a request to retry with a live
+    // page. Never accept their standalone URL as a destination.
+    if let Some(raw) = url {
+        validate_external_browser_url(&raw)
+            .map_err(|_| "Only https:// or local http:// pages can open externally.")?;
+        return Err("Open the current page from the Browser panel.".to_owned());
+    }
+    manager.inner().open_external_page(owner).await
 }
 
 /// Open a new browser tab (blank when `url` is omitted) and make it active.

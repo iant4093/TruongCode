@@ -83,6 +83,7 @@ import {
   readBrowserConsole,
   readBrowserNetwork,
   revealBrowserDownload,
+  type BrowserControl,
   type BrowserConsoleDiagnostics,
   type BrowserNetworkDiagnostics,
   type BrowserState,
@@ -135,6 +136,8 @@ import {
 } from './BrowserDiagnostics';
 
 import type { BrowserSession } from './BrowserHost';
+
+const EXTERNAL_OPEN_ERROR = 'Could not open this page in your system browser. Check the page and try again.';
 
 export interface BrowserPanelProps {
   /** Tab visibility (the Browser tab is open in the Workspace dock). */
@@ -760,16 +763,38 @@ export const BrowserPanel = memo(function BrowserPanel({
     [beginControl, commit, focusPage],
   );
 
-  const externalUrl = externalBrowserUrl(browser.url);
-  const openExternal = useCallback(async () => {
-    if (externalUrl === null) return;
-    setError('');
+  const openingExternal = useRef<BrowserControl | null>(null);
+  const [externalPending, setExternalPending] = useState(false);
+  useLayoutEffect(() => {
+    setExternalPending(false);
+    setNotice((previous) => previous === EXTERNAL_OPEN_ERROR ? '' : previous);
+    return () => { openingExternal.current = null; };
+  }, [canPoll, domBlocked, browser.active_tab_id, browser.navigation, browser.url]);
+  const canOpenExternal = canPoll && !domBlocked && !addressReview && addressOwner.current === undefined &&
+    browser.page_open && !browser.loading && !browser.error && !!browserControl(browser) &&
+    externalBrowserUrl(browser.url) !== null;
+  const openExternal = async () => {
+    if (!canOpenExternal || openingExternal.current || addressOwner.current !== undefined) return;
+    const control = beginControl();
+    if (!control) return;
+    openingExternal.current = control.owner;
+    setExternalPending(true);
+    setNotice('');
     try {
-      await openBrowserExternal(externalUrl);
-    } catch (reason: unknown) {
-      setError(describeBrowserError(reason));
+      await openBrowserExternal(control.owner);
+    } catch {
+      const current = browserRef.current;
+      if (openingExternal.current === control.owner && control.active() && control.samePage() &&
+          current.url === control.owner.url && !current.loading && !current.error) {
+        setNotice(EXTERNAL_OPEN_ERROR);
+      }
+    } finally {
+      if (openingExternal.current === control.owner) {
+        openingExternal.current = null;
+        setExternalPending(false);
+      }
     }
-  }, [externalUrl]);
+  };
 
   // T45 tab strip actions. Switching preserves every tab's page (backend hides
   // the old webview and shows the active one); closing the active tab makes
@@ -1252,13 +1277,18 @@ export const BrowserPanel = memo(function BrowserPanel({
               type="button"
               className="icon-button browser-action browser-external-action"
               aria-label="Open in system browser"
-              title={
-                externalUrl === null
-                  ? 'Nothing to open in the system browser yet'
-                  : 'Open this page in the system browser'
-              }
-              disabled={externalUrl === null}
-              onClick={() => void openExternal()}
+              title={canOpenExternal ? 'Open this page in the system browser' :
+                addressReview || addressOwner.current !== undefined ? 'Finish editing the address first.' :
+                browser.loading ? 'Wait for the page to finish loading.' :
+                'Open a supported web page first.'}
+              disabled={!canOpenExternal}
+              aria-busy={externalPending || undefined}
+              aria-disabled={externalPending || undefined}
+              onKeyDown={(event) => {
+                if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+              }}
+              onClick={(event) => { if (event.detail <= 1) void openExternal(); }}
+              data-browser-external
             >
               <ExternalLink size={13} aria-hidden="true" />
             </button>

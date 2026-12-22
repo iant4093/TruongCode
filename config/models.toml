@@ -44,6 +44,32 @@ output_cost_per_mtok = 40
 reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 
 [[models]]
+id = "claude-opus-5-6"
+provider = "anthropic"
+edit_tools = "edit_write"
+input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
+context_window = 1000000
+max_output = 128000
+supports_thinking = true
+supports_caching = true
+input_cost_per_mtok = 4
+output_cost_per_mtok = 20
+reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
+
+[[models]]
+id = "claude-sonnet-5-6"
+provider = "anthropic"
+edit_tools = "edit_write"
+input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
+context_window = 1000000
+max_output = 128000
+supports_thinking = true
+supports_caching = true
+input_cost_per_mtok = 2
+output_cost_per_mtok = 10
+reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
+
+[[models]]
 id = "claude-opus-5-5"
 provider = "anthropic"
 edit_tools = "edit_write"

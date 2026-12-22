@@ -21,6 +21,7 @@ pub(super) struct CatalogModels {
     auth: AuthStore,
     review_check: Box<dyn Fn() -> Option<opencode_core::agent::TaskTextCheck> + Send + Sync>,
     workspace: PathBuf,
+    anthropic_thinking_titles: bool,
     main: (String, Arc<dyn Provider>),
     effort: Option<ReasoningEffort>,
     mcp_section: Option<String>,
@@ -96,6 +97,7 @@ impl CatalogModels {
             auth: runtime.loaded.auth_store(),
             review_check: Box::new(runtime.task_guard()),
             workspace: runtime.workspace_root.clone(),
+            anthropic_thinking_titles: runtime.loaded.config.anthropic_thinking_titles,
             main: (parent.model.provider.clone(), parent.provider.clone()),
             effort: runtime
                 .reasoning_effort
@@ -293,7 +295,7 @@ impl ChildModelResolver for CatalogModels {
                     "Child model provider credentials are missing or unavailable.".into(),
                 )
             })?;
-            build_provider(spec, &key, &self.workspace)
+            build_provider(spec, &key, &self.workspace, self.anthropic_thinking_titles)
         };
         Ok(ChildModel {
             provider,

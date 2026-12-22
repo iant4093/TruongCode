@@ -1437,6 +1437,8 @@ fn compaction_caps_require_an_exact_direct_nonzero_price_and_default_threshold()
         ("openai", "gpt-6-sol", 272_000, 217_600),
         ("openai", "gpt-5.6", 272_000, 217_600),
         ("anthropic", "claude-haiku-5-5", 100_000, 80_000),
+        ("anthropic", "claude-sonnet-5-6", 432_000, 345_600),
+        ("anthropic", "claude-opus-5-6", 432_000, 345_600),
         ("anthropic", "claude-sonnet-5-5", 432_000, 345_600),
         ("anthropic", "claude-opus-5-5", 432_000, 345_600),
         ("anthropic", "claude-fable-5-2", 432_000, 345_600),

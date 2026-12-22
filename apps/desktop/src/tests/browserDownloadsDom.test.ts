@@ -32,6 +32,7 @@ import {
   listenBrowserShowPanel,
   listenBrowserState,
   openBrowserDownload,
+  openBrowserExternal,
   openBrowserTab,
   readBrowserDownloads,
   readBrowserConsole,
@@ -1389,6 +1390,99 @@ it('keeps the live browser owner if the startup snapshot completes after a tab e
   await settle();
   expect(readBrowserConsole).toHaveBeenCalledExactlyOnceWith({ tabId: 'tab_live', limit: 400 });
   expect(readBrowserNetwork).toHaveBeenCalledExactlyOnceWith({ tabId: 'tab_live', limit: 250, includeBodies: true });
+});
+
+describe('open in system browser', () => {
+  const initial = { ...STATE_ONE, url: 'https://example.test/--flag?query=DEMO#hidden',
+    sequence: 10, navigation: 8 };
+  const button = () => q('[data-browser-external]') as HTMLButtonElement;
+  const unavailable = () => q('[data-browser-notice]')?.textContent;
+  const pending = () => {
+    let fail!: (reason: Error) => void;
+    vi.mocked(openBrowserExternal).mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    click(button());
+    return () => act(async () => fail(new Error(initial.url)));
+  };
+
+  it('sends only the active page owner, coalesces activation and hides raw launcher errors', async () => {
+    await renderPanel(initial);
+    expect(button().disabled).toBe(false);
+    expect(button().title).not.toMatch(/flag|DEMO|hidden/);
+    const fail = pending();
+    expect(button().getAttribute('aria-busy')).toBe('true');
+    click(button());
+    expect(openBrowserExternal).toHaveBeenCalledExactlyOnceWith({
+      tab_id: TAB_ONE, url: initial.url, navigation: 8, sequence: 10, page_open: true, loading: false,
+    });
+    await fail();
+    expect(unavailable()).toContain('system browser');
+    expect(unavailable()).not.toMatch(/flag|DEMO|hidden/);
+    expect(button().hasAttribute('aria-busy')).toBe(false);
+    const repeat = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true });
+    act(() => {
+      button().dispatchEvent(repeat);
+      button().dispatchEvent(new MouseEvent('click', { detail: 2, bubbles: true }));
+    });
+    expect(repeat.defaultPrevented).toBe(true);
+    expect(openBrowserExternal).toHaveBeenCalledTimes(1);
+    vi.mocked(openBrowserExternal).mockResolvedValueOnce(undefined);
+    click(button());
+    await settle();
+    expect(openBrowserExternal).toHaveBeenCalledTimes(2);
+    expect(unavailable()).toBeUndefined();
+    expect(focusBrowser).not.toHaveBeenCalled();
+    expect(navigateBrowser).not.toHaveBeenCalled();
+  });
+
+  it('retires stale replies across a reload, another request and a hidden panel', async () => {
+    await renderPanel(initial);
+    const stale = pending();
+    act(() => lastStateHandler?.({ ...initial, sequence: 11, navigation: 9 }));
+    expect(button().hasAttribute('aria-busy')).toBe(false);
+    const current = pending();
+    await stale();
+    expect(unavailable()).toBeUndefined();
+    expect(button().getAttribute('aria-busy')).toBe('true');
+    await current();
+    expect(unavailable()).toContain('system browser');
+    act(() => lastStateHandler?.({ ...initial, sequence: 12, navigation: 10 }));
+    expect(unavailable()).toBeUndefined();
+    const hidden = pending();
+    const render = (active: boolean) => act(() =>
+      root.render(createElement(BrowserPanel, { open: true, active, onClose: () => {} })));
+    render(false);
+    expect(button().disabled).toBe(true);
+    render(true);
+    await hidden();
+    expect(unavailable()).toBeUndefined();
+  });
+
+  it('never opens a pending, failed or unsupported page or the address being edited', async () => {
+    await renderPanel(initial);
+    for (const state of [
+      { ...initial, sequence: 11, url: 'about:blank' },
+      { ...initial, sequence: 12, loading: true },
+      { ...initial, sequence: 13, error: 'failed' },
+      { ...initial, sequence: 14, url: 'http://example.test/' },
+      { ...initial, sequence: 15, url: 'https://user:password@example.test/' },
+    ]) {
+      act(() => lastStateHandler?.(state));
+      expect(button().disabled).toBe(true);
+      click(button());
+    }
+    act(() => lastStateHandler?.({ ...initial, sequence: 16 }));
+    expect(button().disabled).toBe(false);
+    const field = q('[data-browser-url]') as HTMLInputElement;
+    act(() => { field.focus(); });
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(field, 'https://other.test/');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(button().disabled).toBe(true);
+    click(button());
+    expect(openBrowserExternal).not.toHaveBeenCalled();
+    expect(field.value).toBe('https://other.test/');
+  });
 });
 
 describe('explicit browser page notes', () => {

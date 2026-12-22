@@ -273,6 +273,8 @@ mod tests {
         };
         for (name, input, output, hit, write, fast) in [
             ("claude-fable-5-2", 8.0, 40.0, 0.20, 10.0, 2.0),
+            ("claude-opus-5-6", 4.0, 20.0, 0.20, 5.0, 2.0),
+            ("claude-sonnet-5-6", 2.0, 10.0, 0.10, 2.50, 1.0),
             ("claude-opus-5-5", 4.0, 20.0, 0.20, 5.0, 2.0),
             ("claude-sonnet-5-5", 2.0, 10.0, 0.10, 2.50, 1.0),
             ("claude-sonnet-4-5", 3.0, 15.0, 0.30, 3.75, 1.0),

@@ -1457,7 +1457,12 @@ impl Runtime {
                         resolved.provider.id
                     )
                 })?;
-            build_provider(resolved.provider, &key, &self.workspace_root)
+            build_provider(
+                resolved.provider,
+                &key,
+                &self.workspace_root,
+                self.loaded.config.anthropic_thinking_titles,
+            )
         };
         Ok((provider, resolved.model.clone()))
     }
@@ -2538,7 +2543,12 @@ fn resolve_agent_model_wiring(
         let key = loaded
             .resolve_api_key_for_provider(&resolved.provider.id)
             .map_err(|error| error.to_string())?;
-        build_provider(resolved.provider, &key, workspace_root)
+        build_provider(
+            resolved.provider,
+            &key,
+            workspace_root,
+            loaded.config.anthropic_thinking_titles,
+        )
     };
     Ok(ExploreModelWiring {
         provider_spec: resolved.provider.clone(),
@@ -2638,7 +2648,12 @@ fn resolve_title_model(
         let key = loaded
             .resolve_api_key_for_provider(&resolved.provider.id)
             .map_err(|error| error.to_string())?;
-        build_provider(resolved.provider, &key, workspace_root)
+        build_provider(
+            resolved.provider,
+            &key,
+            workspace_root,
+            loaded.config.anthropic_thinking_titles,
+        )
     };
     Ok((provider, resolved.model.clone()))
 }
@@ -2689,11 +2704,13 @@ fn build_provider(
     provider: &ProviderSpec,
     api_key: &str,
     workspace_root: &Path,
+    anthropic_thinking_titles: bool,
 ) -> Arc<dyn Provider> {
     match provider.kind {
         ProviderKind::Anthropic => Arc::new(
             AnthropicProvider::new(AnthropicConfig::new(provider.base_url.clone(), api_key))
-                .with_provider_id(&provider.id),
+                .with_provider_id(&provider.id)
+                .with_thinking_titles(anthropic_thinking_titles),
         ),
         ProviderKind::OpenAiCompat => Arc::new(
             OpenAiCompatProvider::new(OpenAiCompatConfig {

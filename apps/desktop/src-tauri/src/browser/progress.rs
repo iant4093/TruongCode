@@ -129,6 +129,19 @@ impl BrowserTab {
         });
     }
 
+    pub(super) fn external_ready(&self) -> bool {
+        self.state.page_open
+            && !self.state.loading
+            && self.state.error.is_none()
+            && self.load == Phase::Idle
+            && self.dispatching.is_none()
+            && self.request.as_ref().is_none_or(|request| {
+                request.outcome == Outcome::Committed
+                    && request.document == self.nav_generation
+                    && request.native.is_none()
+            })
+    }
+
     pub(super) fn provisional_page(&self) -> Option<&Pending> {
         self.request
             .as_ref()

@@ -5,7 +5,11 @@ use super::{
     BrowserTarget, NO_WINDOW_ERROR,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tauri::Url;
 
 const CHANGED: &str = "The browser tab or page changed. Try the action again.";
 
@@ -35,6 +39,43 @@ impl BrowserControl {
         if inner.active_tab().is_some_and(super::BrowserTab::capturing) {
             return Err(CHANGED.to_owned());
         }
+        Ok(())
+    }
+
+    fn external_address(&self, inner: &BrowserInner) -> Result<Url, String> {
+        self.verify(inner)?;
+        let tab = inner.active_tab().ok_or(CHANGED)?;
+        if !tab.external_ready() {
+            return Err(
+                "Wait for the page to finish loading before opening it externally.".to_owned(),
+            );
+        }
+        super::validate_external_browser_url(&tab.state.url)
+            .map_err(|_| "Only https:// or local http:// pages can open externally.".to_owned())
+    }
+
+    // Run this last check and the shell-free launch in the same critical
+    // section. No webview method may be called while the lock is held.
+    fn open_verified(
+        &self,
+        inner: &mut BrowserInner,
+        actual: &Url,
+        now: Instant,
+        launch: impl FnOnce(&Url) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let address = self.external_address(inner)?;
+        if address != *actual {
+            return Err(CHANGED.to_owned());
+        }
+        let tab = &mut inner.tabs[inner.active];
+        if tab.last_external.is_some_and(|(revision, when)| {
+            revision == tab.nav_generation
+                && now.saturating_duration_since(when) < Duration::from_millis(500)
+        }) {
+            return Ok(());
+        }
+        launch(&address)?;
+        tab.last_external = Some((tab.nav_generation, now));
         Ok(())
     }
 
@@ -125,6 +166,39 @@ pub(super) enum Action {
 }
 
 impl BrowserManager {
+    pub(super) async fn open_external_page(
+        self: &Arc<Self>,
+        owner: Option<BrowserControl>,
+    ) -> Result<(), String> {
+        let owner = owner.ok_or(CHANGED)?;
+        let manager = Arc::clone(self);
+        let run = move || {
+            let view = {
+                let inner = super::lock_inner(&manager.inner);
+                owner.external_address(&inner)?;
+                inner
+                    .active_tab()
+                    .and_then(|tab| tab.webview.clone())
+                    .ok_or(CHANGED)?
+            };
+            // On the UI thread, compare the actual top-level address with
+            // the committed one. A provisional navigation can already have
+            // changed the native address before the next page-load event.
+            let actual = view.url().map_err(|_| CHANGED)?;
+            owner.open_verified(
+                &mut super::lock_inner(&manager.inner),
+                &actual,
+                Instant::now(),
+                crate::open_in::open_browser_page,
+            )
+        };
+        if let Some(app) = &self.app {
+            frame::on_main(app, run).await
+        } else {
+            run()
+        }
+    }
+
     /// Existing native views can be changed on the UI thread. Validate their
     /// identity at dispatch, not when the shortcut was initially received.
     pub(super) async fn toolbar_action(
@@ -194,6 +268,108 @@ mod tests {
             page_open: tab.state.page_open,
             loading: tab.state.loading,
         }
+    }
+
+    fn external_page() -> (BrowserInner, BrowserControl, Url) {
+        let mut inner = BrowserInner::new();
+        inner.new_tab();
+        inner.visible = true;
+        let url = Url::parse("https://example.invalid/one?q=private#anchor").unwrap();
+        let tab = &mut inner.tabs[0];
+        tab.state.page_open = true;
+        assert!(tab.start_document(&url));
+        assert!(tab.finish_document(&url).is_some());
+        inner.ordered(inner.snapshot());
+        let control = owner(&inner);
+        (inner, control, url)
+    }
+
+    #[test]
+    fn external_open_rechecks_the_native_location_and_suppresses_double_activation() {
+        let (mut inner, control, url) = external_page();
+        let now = Instant::now();
+        let actual = Url::parse("https://example.invalid/other").unwrap();
+        let mut opened = Vec::new();
+        let mut fake = |destination: &Url| {
+            opened.push(destination.clone());
+            Ok(())
+        };
+        assert!(control
+            .open_verified(&mut inner, &actual, now, &mut fake)
+            .is_err());
+        assert!(control
+            .open_verified(&mut inner, &url, now, |_| Err("failed".into()))
+            .is_err());
+        control
+            .open_verified(&mut inner, &url, now, &mut fake)
+            .unwrap();
+        control
+            .open_verified(
+                &mut inner,
+                &url,
+                now + Duration::from_millis(499),
+                &mut fake,
+            )
+            .unwrap();
+        control
+            .open_verified(
+                &mut inner,
+                &url,
+                now + Duration::from_millis(500),
+                &mut fake,
+            )
+            .unwrap();
+        assert_eq!(opened, vec![url.clone(), url]);
+    }
+
+    #[test]
+    fn external_open_rejects_hidden_changed_captured_incomplete_and_unsupported_pages() {
+        let (mut inner, control, url) = external_page();
+        let refuse = |panel: &mut BrowserInner, owner: &BrowserControl| {
+            let error = owner
+                .open_verified(panel, &url, Instant::now(), |_| panic!("unexpected launch"))
+                .unwrap_err();
+            assert!(!error.contains("private"));
+        };
+        inner.visible = false;
+        refuse(&mut inner, &control);
+        inner.visible = true;
+        inner.tabs[0].capture = Some(CaptureFrame {
+            page: BrowserSelectionPage::from_tab(&inner.tabs[0]),
+            ticket: uuid::Uuid::new_v4(),
+        });
+        refuse(&mut inner, &control);
+        inner.tabs[0].capture = None;
+        inner.tabs[0].dispatching = Some(inner.tabs[0].nav_generation);
+        refuse(&mut inner, &control);
+        inner.tabs[0].dispatching = None;
+        inner.tabs[0].state.error = Some("failed".to_owned());
+        refuse(&mut inner, &control);
+        inner.tabs[0].state.error = None;
+        assert!(inner.tabs[0].start_document(&url));
+        let loading = owner(&inner);
+        refuse(&mut inner, &loading);
+        assert!(inner.tabs[0].finish_document(&url).is_some());
+        refuse(&mut inner, &control);
+        let before_switch = owner(&inner);
+        inner.new_tab();
+        inner.leaving_active_tab();
+        inner.active = 1;
+        refuse(&mut inner, &before_switch);
+        inner.active = 0;
+        refuse(&mut inner, &before_switch);
+        for blocked in [
+            "about:blank",
+            "file:///tmp/test",
+            "https://a:b@example.invalid/",
+            "http://public.invalid/",
+        ] {
+            inner.tabs[0].state.url = blocked.to_owned();
+            inner.ordered(inner.snapshot());
+            assert!(owner(&inner).external_address(&inner).is_err());
+        }
+        inner.tabs.clear();
+        refuse(&mut inner, &control);
     }
 
     #[test]

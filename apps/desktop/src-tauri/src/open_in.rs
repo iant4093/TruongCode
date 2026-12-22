@@ -624,6 +624,64 @@ fn spawn_launcher(plan: &LaunchPlan, mut command: Command) -> Result<(), String>
     Ok(())
 }
 
+// Use the OS directory directly. A browser URL must never start a program
+// found through a project-controlled PATH, CWD or environment variable.
+#[cfg(windows)]
+fn browser_explorer() -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    const UNAVAILABLE: &str = "Could not find Windows Explorer.";
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: The writable UTF-16 slice has the advertised length, including
+    // room for a terminator. On success the returned count excludes that NUL.
+    let len =
+        unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err(UNAVAILABLE.to_owned());
+    }
+    let directory = PathBuf::from(OsString::from_wide(&buffer[..len]));
+    if !local_editor_path(&directory) {
+        return Err(UNAVAILABLE.to_owned());
+    }
+    let root = fs::canonicalize(directory).map_err(|_| UNAVAILABLE)?;
+    let explorer = root.join("explorer.exe");
+    let verified = fs::canonicalize(&explorer).map_err(|_| UNAVAILABLE)?;
+    if !local_editor_path(&verified)
+        || !verified.is_file()
+        || verified.parent() != Some(root.as_path())
+        || !verified
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+    {
+        return Err(UNAVAILABLE.to_owned());
+    }
+    Ok(verified)
+}
+
+fn browser_page_plan(url: &tauri::Url) -> Result<LaunchPlan, String> {
+    let url = crate::browser::validate_external_browser_url(url.as_str())
+        .map_err(|_| "Only https:// or local http:// pages can open externally.")?;
+    let (name, args) =
+        crate::browser::external_open_plan(&url, cfg!(target_os = "linux"), cfg!(windows));
+    let program = match name.as_str() {
+        #[cfg(windows)]
+        "explorer" => browser_explorer()?,
+        #[cfg(not(windows))]
+        "open" | "xdg-open" => PathBuf::from("/usr/bin").join(name),
+        _ => return Err("The system browser launcher is unavailable.".to_owned()),
+    };
+    Ok(LaunchPlan::new(
+        program,
+        args.into_iter().map(OsString::from),
+    ))
+}
+
+pub(crate) fn open_browser_page(url: &tauri::Url) -> Result<(), String> {
+    spawn_plan(&browser_page_plan(url)?)
+        .map_err(|_| "Could not open the system browser.".to_owned())
+}
+
 /// Refuse a local code.exe planted in a project, including a PATH entry
 /// outside the project pointing into it through a junction. Canonical names
 /// must still identify the executable that was originally allowlisted.
@@ -832,6 +890,38 @@ mod tests {
 
     fn detected(platform: Platform, probe: &Probe) -> Vec<DetectedEditor> {
         detect_editors(platform, probe)
+    }
+
+    #[test]
+    fn browser_launcher_uses_absolute_program_single_address_and_scrubbed_environment() {
+        use std::ffi::OsStr;
+        for raw in [
+            "https://example.invalid/--args?a=1&b=2#anchor",
+            "http://localhost:8080/a%20b?x=%22&run=-flag",
+        ] {
+            let url = tauri::Url::parse(raw).expect("fixture");
+            let plan = browser_page_plan(&url).expect("web address");
+            let command = launcher_command(&plan);
+            assert!(Path::new(command.get_program()).is_absolute());
+            assert_eq!(command.get_args().collect::<Vec<_>>(), [OsStr::new(raw)]);
+            assert!(command
+                .get_envs()
+                .any(|(key, value)| key == "ELECTRON_RUN_AS_NODE" && value.is_none()));
+            assert!(command
+                .get_envs()
+                .all(|(key, value)| !skip_launcher_env(key) || value.is_none()));
+            assert!(skip_launcher_env(OsStr::new("SYNTHETIC_api_key")));
+        }
+        for raw in [
+            "file:///tmp/x",
+            "javascript:alert(1)",
+            "https://u:p@example.invalid/",
+            "about:blank",
+            "http://public.invalid",
+        ] {
+            let url = tauri::Url::parse(raw).expect("blocked fixture");
+            assert!(browser_page_plan(&url).is_err());
+        }
     }
 
     fn probe_with(path_dirs: &[&Path], app_dirs: &[&Path], program_dirs: &[&Path]) -> Probe {
