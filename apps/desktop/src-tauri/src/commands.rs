@@ -658,6 +658,20 @@ pub async fn set_openai_decisions(
     state.inner().set_openai_decisions(enabled).await
 }
 
+/// Change an optional global preference, bound to the visible workspace.
+#[tauri::command]
+pub(crate) async fn set_local_feature(
+    state: State<'_, Arc<AppRuntime>>,
+    workspace_path: String,
+    feature: crate::settings::LocalFeature,
+    enabled: bool,
+) -> Result<SettingsOverview, String> {
+    state
+        .inner()
+        .set_local_feature(&workspace_path, feature, enabled)
+        .await
+}
+
 /// Toggle individually reviewed handoffs between local desktop chats.
 #[tauri::command]
 pub async fn set_session_control(
@@ -1756,4 +1770,27 @@ pub async fn read_clipboard_text() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(crate::clipboard::read_system_clipboard)
         .await
         .map_err(|error| format!("Could not read the clipboard: {error}"))?
+}
+
+/// Only opaque links for successful calls in the main window's current turn.
+#[tauri::command]
+pub(crate) async fn list_mcp_app_views(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: uuid::Uuid,
+) -> Result<Vec<crate::app::mcp_apps::Link>, String> {
+    Ok(state.inner().list_mcp_app_views(session_id).await)
+}
+
+/// No HTML, URI, MCP input or private result is returned to the workbench.
+#[tauri::command]
+pub(crate) async fn open_mcp_app_view<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: uuid::Uuid,
+    view_id: uuid::Uuid,
+) -> Result<(), String> {
+    state
+        .inner()
+        .open_mcp_app_view(&app, session_id, view_id)
+        .await
 }

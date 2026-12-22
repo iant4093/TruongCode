@@ -246,6 +246,7 @@ impl ServerEntry {
 }
 
 mod names;
+mod views;
 
 #[derive(Default)]
 struct ManagerState {
@@ -331,6 +332,7 @@ impl ManagerState {
 /// Shared manager state. The `Drop` here runs only when the last [`McpManager`] clone (and
 /// any tool holding one, such as the MCP resource tools) is dropped.
 struct ManagerInner {
+    app_views: Option<Arc<super::app_views::Store>>,
     startup_timeout: Duration,
     request_timeout: Duration,
     state: StdMutex<ManagerState>,
@@ -419,6 +421,23 @@ impl McpManager {
         Self::with_timeouts(DEFAULT_STARTUP_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
     }
 
+    /// Enable the read-only desktop view extension before connection.
+    /// No resource read occurs until the host requests a particular view.
+    pub fn with_app_views(mut self, enabled: bool) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            if inner
+                .state
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entries
+                .is_empty()
+            {
+                inner.app_views = enabled.then(|| Arc::new(super::app_views::Store::default()));
+            }
+        }
+        self
+    }
+
     /// Create a manager with a custom per-server startup timeout (and the default 30 s
     /// per-call timeout).
     ///
@@ -433,6 +452,7 @@ impl McpManager {
     pub fn with_timeouts(startup_timeout: Duration, request_timeout: Duration) -> Self {
         Self {
             inner: Arc::new(ManagerInner {
+                app_views: None,
                 startup_timeout,
                 request_timeout,
                 state: StdMutex::new(ManagerState::default()),
@@ -1264,6 +1284,7 @@ impl McpManager {
                     transport,
                     config.transport,
                     modern,
+                    self.inner.app_views.clone(),
                 ));
                 let handshake = if modern && retry {
                     tokio::time::timeout(timeout / 2, client.initialize())
@@ -1479,7 +1500,8 @@ impl McpManager {
             McpTransport::StreamableHttp => {
                 // Validate URL/headers first so pre-T67 error messages are
                 // unchanged; then attach the OAuth token provider when enabled.
-                let transport = HttpTransport::new(name, config, None)?;
+                let transport = HttpTransport::new(name, config, None)?
+                    .with_app_views(self.inner.app_views.is_some());
                 let Some(oauth) = self.http_oauth(config, name)? else {
                     return Ok(Arc::new(transport));
                 };

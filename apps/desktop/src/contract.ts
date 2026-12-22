@@ -2051,6 +2051,11 @@ export interface SettingsOverview {
   /** User opt-in and project veto, respectively. Absent on older hosts. */
   openai_decisions?: boolean;
   decisions_blocked?: boolean;
+  /** Explicit global preferences and the active project's restrictions. */
+  anthropic_thinking_titles?: boolean;
+  thinking_titles_blocked?: boolean;
+  mcp_app_views?: boolean;
+  mcp_app_views_blocked?: boolean;
   /** Global handoff opt-in and project veto. Both are absent on older hosts. */
   session_control?: boolean;
   session_control_blocked?: boolean;
@@ -2582,6 +2587,14 @@ export function setCloseToTray(enabled: boolean): Promise<void> {
 
 export function setOpenaiDecisions(enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_openai_decisions', { enabled });
+}
+
+export type LocalFeature = 'anthropic_thinking_titles' | 'mcp_app_views';
+
+export function setLocalFeature(
+  workspacePath: string, feature: LocalFeature, enabled: boolean,
+): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_local_feature', { workspacePath, feature, enabled });
 }
 
 export function setSessionControl(enabled: boolean): Promise<SettingsOverview> {
@@ -3445,6 +3458,26 @@ export function readPdfAttachment(path: string): Promise<ReadPdfAttachment> {
  */
 export function getComposerMenu(): Promise<ComposerMenu> {
   return invoke<ComposerMenu>('get_composer_menu');
+}
+
+/** Opaque, short-lived reference. The workbench never receives a resource
+ * URI, MCP App HTML, private metadata or raw tool input. */
+export interface McpAppLink {
+  id: string;
+  session_id: string;
+  message_id: string;
+  call_id: string;
+  tool: string;
+  server: string;
+  remaining_ms: number;
+}
+
+export function listMcpAppViews(sessionId: string): Promise<McpAppLink[]> {
+  return invoke<McpAppLink[]>('list_mcp_app_views', { sessionId });
+}
+
+export function openMcpAppView(sessionId: string, viewId: string): Promise<void> {
+  return invoke<void>('open_mcp_app_view', { sessionId, viewId });
 }
 
 /** Workbench cache only. Prompt list changes do not require a workspace scan. */

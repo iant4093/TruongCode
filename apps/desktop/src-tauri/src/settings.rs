@@ -1492,6 +1492,60 @@ fn apply_mcp_oauth(
     Ok(())
 }
 
+/// The workbench cannot supply an arbitrary config key or a project path.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LocalFeature {
+    AnthropicThinkingTitles,
+    McpAppViews,
+}
+
+impl LocalFeature {
+    fn key(self) -> &'static str {
+        match self {
+            Self::AnthropicThinkingTitles => "anthropic_thinking_titles",
+            Self::McpAppViews => "mcp_app_views",
+        }
+    }
+
+    fn saved(self, table: &toml::Table) -> bool {
+        table.get(self.key()).and_then(toml::Value::as_bool) == Some(true)
+    }
+
+    /// Edit exactly one TOML value, keeping comments, whitespace, quoting,
+    /// nested keys and multi-line strings byte for byte. Missing booleans
+    /// default off. Never overwrite a malformed or non-boolean preference.
+    pub(crate) fn edit(self, source: &str, enabled: bool) -> Result<Option<String>, &'static str> {
+        const INVALID: &str = "Check your global config before changing this setting.";
+        let body = source.strip_prefix('\u{feff}').unwrap_or(source);
+        let offset = source.len() - body.len();
+        let fields: BTreeMap<String, toml::Spanned<toml::Value>> =
+            toml::from_str(body).map_err(|_| INVALID)?;
+        let key = self.key();
+        let mut updated = source.to_owned();
+        if let Some(item) = fields.get(key) {
+            let old = item.get_ref().as_bool().ok_or(INVALID)?;
+            if old == enabled {
+                return Ok(None);
+            }
+            let span = item.span();
+            if body.get(span.clone()) != Some(if old { "true" } else { "false" }) {
+                return Err(INVALID);
+            }
+            updated.replace_range(
+                offset + span.start..offset + span.end,
+                if enabled { "true" } else { "false" },
+            );
+        } else if enabled {
+            let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
+            updated.insert_str(offset, &format!("{key} = true{newline}"));
+        } else {
+            return Ok(None);
+        }
+        Ok(Some(updated))
+    }
+}
+
 /// Build the settings overview from the global config path + parsed table.
 pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> SettingsOverview {
     SettingsOverview {
@@ -1503,6 +1557,10 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         openai_decisions: table.get("openai_decisions").and_then(toml::Value::as_bool)
             == Some(true),
         decisions_blocked: false,
+        anthropic_thinking_titles: LocalFeature::AnthropicThinkingTitles.saved(table),
+        thinking_titles_blocked: false,
+        mcp_app_views: LocalFeature::McpAppViews.saved(table),
+        mcp_app_views_blocked: false,
         session_control: table.get("session_control").and_then(toml::Value::as_bool) == Some(true),
         session_control_blocked: false,
         formatter_count: 0,

@@ -10,6 +10,7 @@
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import { SettingsSearch } from './SettingsSearch';
 import type { SettingHit } from '../lib/settingsSearch';
+import type { LocalFeatureControls } from '../lib/localFeatures';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   ArrowLeft,
@@ -119,6 +120,7 @@ export function SettingsView({
   decisionsPending,
   decisionsError,
   onSetOpenaiDecisions,
+  localFeatures,
   sessionControlPending,
   sessionControlError,
   onSetSessionControl,
@@ -242,6 +244,7 @@ export function SettingsView({
   decisionsPending?: boolean;
   decisionsError?: string | null;
   onSetOpenaiDecisions?: (enabled: boolean) => void;
+  localFeatures?: Omit<LocalFeatureControls, 'overview'>;
   sessionControlPending?: boolean;
   sessionControlError?: string | null;
   onSetSessionControl?: (enabled: boolean) => void;
@@ -544,6 +547,9 @@ export function SettingsView({
               decisionsPending={decisionsPending || overviewLoading}
               decisionsError={decisionsError}
               onSetOpenaiDecisions={onSetOpenaiDecisions}
+              localFeatures={localFeatures && {
+                ...localFeatures, overview, pending: localFeatures.pending || overviewLoading,
+              }}
               sessionControl={overview?.session_control}
               sessionControlBlocked={overview?.session_control_blocked}
               sessionControlPending={sessionControlPending || overviewLoading}

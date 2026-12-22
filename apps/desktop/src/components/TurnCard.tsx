@@ -34,7 +34,7 @@ import {
   TextSelect,
   X,
 } from 'lucide-react';
-import type { ImageAttachmentInput } from '../contract';
+import type { ImageAttachmentInput, McpAppLink } from '../contract';
 import { imageAltText, imageDataUrl } from '../lib/attachments';
 import { ImageLightbox, type PreviewImage } from './ImageLightbox';
 import { copyToClipboard } from '../lib/clipboard';
@@ -319,6 +319,7 @@ function AttachmentThumb({
 
 function TurnCardImpl({
   turn,
+  appViews,
   selectedCallId,
   onSelectTool,
   onForkHere,
@@ -335,6 +336,7 @@ function TurnCardImpl({
   navigationTarget = false,
 }: {
   turn: TurnView;
+  appViews?: readonly McpAppLink[];
   selectedCallId: string | null;
   onSelectTool: (callId: string) => void;
   /** T36: fork the conversation through the end of this turn into a new session. */
@@ -719,6 +721,7 @@ function TurnCardImpl({
                   <ToolTimeline
                     key={`tools-${item.tools[0]?.callId ?? itemIndex}`}
                     tools={item.tools}
+                    appViews={appViews}
                     navigation={navigation}
                     selectedCallId={selectedCallId}
                     onSelectTool={onSelectTool}

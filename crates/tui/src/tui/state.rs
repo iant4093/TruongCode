@@ -2213,6 +2213,15 @@ impl AppState {
         event: &AgentEvent,
         protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
     ) {
+        self.apply_event_at(event, protect, Instant::now());
+    }
+
+    pub(super) fn apply_event_at(
+        &mut self,
+        event: &AgentEvent,
+        protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
+        now: Instant,
+    ) {
         if let (Some(current), Some(event_session)) = (self.session_id, event_session(event)) {
             self.tabs.observe(event, current, event_session);
             if current != event_session {
@@ -2223,6 +2232,7 @@ impl AppState {
             }
             self.debug.observe(event);
         }
+        self.observe_rate(event, now);
         if matches!(
             event,
             AgentEvent::TextDelta { .. }
@@ -2288,7 +2298,7 @@ impl AppState {
             } => {
                 self.stream_reasoning = None;
                 if self.stream_assistant != Some(*message_id) {
-                    self.stream_text_since = Some(Instant::now());
+                    self.stream_text_since = Some(now);
                 }
                 self.stream_assistant = Some(*message_id);
                 push_or_append_text(&mut self.transcript, *message_id, delta);
@@ -2559,6 +2569,9 @@ impl AppState {
     /// Synthetic completion used when the turn task finished but its
     /// `TurnFinished` event was not observed (for example after a lagged bus).
     pub fn finish_turn_from_outcome(&mut self, outcome: &opencode_core::agent::TurnOutcome) {
+        if self.session_id == Some(outcome.session_id) {
+            self.usage.clear_rate();
+        }
         let event = AgentEvent::TurnFinished {
             session_id: outcome.session_id,
             steps: outcome.steps,
@@ -2570,6 +2583,7 @@ impl AppState {
     /// Finish the active turn after a fatal `AgentError` that came back from
     /// the runner without a `TurnFinished` event.
     pub fn finish_turn_with_error(&mut self, message: &str) {
+        self.usage.clear_rate();
         self.retrying = None;
         self.busy = false;
         self.cancelling = false;

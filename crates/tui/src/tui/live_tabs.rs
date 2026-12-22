@@ -326,6 +326,10 @@ impl Host {
         for peer in self.live_tabs.values_mut() {
             peer.handoff_wait = None;
         }
+        // Draining a parked tab batches its events. Those arrival times
+        // cannot establish a live generation rate.
+        self.state.usage.clear_rate();
+        next.state.usage.clear_rate();
         self.state.exchange_tab_ui(&mut next.state);
         mem::swap(&mut self.workspaces, &mut next.workspaces);
         mem::swap(&mut self.live_tabs, &mut next.live_tabs);

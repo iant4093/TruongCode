@@ -45,6 +45,7 @@ mod move_session;
 mod session_delete;
 #[cfg(test)]
 mod session_delete_tests;
+mod tool_exchange;
 mod worker_tree;
 mod workers;
 pub use chat_window::{ChatWindowHistory, ChatWindowMessage};

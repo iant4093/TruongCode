@@ -5,7 +5,7 @@
 // the composer picker, Projects reads the live Home overview, Providers reads
 // get_setup_info and opens the existing guided setup, About hosts the existing
 // Updates card and external links.
-import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { providerBlurb } from '../lib/onboarding';
 import { Check, ExternalLink, Folder, KeyRound, Play, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
 import type {
@@ -17,6 +17,7 @@ import type {
   WebsearchProviderId,
 } from '../contract';
 import { WebSearchSettings } from './WebSearchSettings';
+import { TOOL_OPT_INS, hasOptInState, type LocalFeatureControls } from '../lib/localFeatures';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
 import type { WorkbenchState } from '../lib/workbench';
@@ -160,6 +161,65 @@ export function ToggleSwitch({
     >
       <span className="toggle-switch-thumb" aria-hidden="true" />
     </button>
+  );
+}
+
+function LocalFeatureRows({ controls, locked }: { controls: LocalFeatureControls; locked: boolean }) {
+  const { overview, pending, error, onSet } = controls;
+  const restore = useRef<HTMLButtonElement | null>(null);
+  // Native disabled buttons can lose keyboard focus until the save settles.
+  // Restore that one switch only if the user hasn't moved on in the meantime.
+  useLayoutEffect(() => {
+    const button = restore.current;
+    if (!button) return;
+    if (!pending) {
+      restore.current = null;
+      if (!locked && button.isConnected && !button.disabled &&
+          document.activeElement === document.body && !document.querySelector('[aria-modal="true"]')) {
+        button.focus({ preventScroll: true });
+      }
+      return;
+    }
+    const moved = () => { restore.current = null; };
+    const events = ['focusin', 'keydown', 'pointerdown'];
+    for (const event of events) document.addEventListener(event, moved, true);
+    return () => {
+      for (const event of events) document.removeEventListener(event, moved, true);
+    };
+  }, [pending, locked]);
+  return (
+    <>
+      {(['anthropic_thinking_titles', 'mcp_app_views'] as const).map((key) => {
+        const { label, veto } = TOOL_OPT_INS[key];
+        const note = key === 'anthropic_thinking_titles'
+          ? 'Replace thinking summaries with brief progress titles in direct Anthropic chats with adaptive thinking and a selected effort. This beta may be unavailable on your account.'
+          : 'Let trusted MCP servers offer app previews on desktop. Open a preview to load it from the same server. Previews have no tools or network access.';
+        const blocked = overview?.[key] === true && overview[veto] === true;
+        const descriptionId = key + '-note';
+        return (
+          <Row
+            key={key}
+            title={label}
+            descriptionId={descriptionId}
+            description={note + (blocked ? ' Enabled globally but disabled in this project.' : ' Applies across projects unless a project opts out.')}
+          >
+            <ToggleSwitch
+              label={label}
+              descriptionId={descriptionId}
+              checked={overview?.[key] === true}
+              disabled={locked || pending || !hasOptInState(overview, key)}
+              onChange={(enabled) => {
+                const active = document.activeElement;
+                restore.current = active instanceof HTMLButtonElement &&
+                  active.getAttribute('aria-describedby') === descriptionId ? active : null;
+                onSet(key, enabled);
+              }}
+            />
+          </Row>
+        );
+      })}
+      {error && <div className="error-banner settings-error-row" role="alert"><span>{error}</span></div>}
+    </>
   );
 }
 
@@ -690,6 +750,7 @@ export function PreferencesPanel({
   decisionsPending,
   decisionsError,
   onSetOpenaiDecisions,
+  localFeatures,
   sessionControl,
   sessionControlBlocked,
   sessionControlPending,
@@ -734,6 +795,7 @@ export function PreferencesPanel({
   decisionsPending?: boolean;
   decisionsError?: string | null;
   onSetOpenaiDecisions?: (enabled: boolean) => void;
+  localFeatures?: LocalFeatureControls;
   sessionControl?: boolean;
   sessionControlBlocked?: boolean;
   sessionControlPending?: boolean;
@@ -864,6 +926,7 @@ export function PreferencesPanel({
         {decisionsError && (
           <div className="error-banner settings-error-row" role="alert"><span>{decisionsError}</span></div>
         )}
+        {localFeatures && <LocalFeatureRows controls={localFeatures} locked={locked || board.busy} />}
         <Row
           title="Chat handoffs"
           descriptionId="chat-handoffs-note"

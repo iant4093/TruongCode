@@ -20,6 +20,8 @@ use super::{McpError, McpTransport};
 /// for naming, permission and error-mapping rules.
 pub struct McpTool {
     active: AtomicBool,
+    pub(super) binding: uuid::Uuid,
+    pub(super) app_uri: Option<String>,
     client: Arc<McpClient>,
     server: String,
     original_name: String,
@@ -39,6 +41,8 @@ impl McpTool {
     ) -> Self {
         Self {
             active: AtomicBool::new(true),
+            binding: uuid::Uuid::new_v4(),
+            app_uri: descriptor.app_uri.clone(),
             client,
             server: server.to_owned(),
             original_name: descriptor.name.clone(),
@@ -55,10 +59,14 @@ impl McpTool {
             && self.original_name == other.original_name
             && self.description == other.description
             && self.parameters == other.parameters
+            && self.app_uri == other.app_uri
     }
 
     pub(super) fn retire(&self) {
         self.active.store(false, Ordering::Release);
+        if let Some(views) = &self.client.app_views {
+            views.forget(self.binding);
+        }
     }
 
     fn ensure_active(&self) -> Result<(), ToolError> {
@@ -132,14 +140,14 @@ impl Tool for McpTool {
         // A list change can remove a tool, change its arguments or
         // restrict it to an app while the approval prompt is open.
         self.ensure_active()?;
-        let call = self.client.call_tool(
-            &self.original_name,
-            Value::Object(arguments),
-            &self.parameters,
-        );
+        let generation = self.client.session_generation();
+        let input = Value::Object(arguments);
+        let call = self
+            .client
+            .call_tool(&self.original_name, &input, &self.parameters);
         // Per-call timeout (T57): a server that stops answering never parks the turn forever.
         let bounded = tokio::time::timeout(self.request_timeout, call);
-        let outcome = tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
             result = bounded => match result {
@@ -152,6 +160,8 @@ impl Tool for McpTool {
                 }
             },
         };
+        let outcome = super::protocol::parse_tool_call_result(&result)
+            .map_err(|error| tool_error_from_mcp(&error))?;
         if outcome.is_error {
             let message = if outcome.content.trim().is_empty() {
                 format!(
@@ -162,6 +172,20 @@ impl Tool for McpTool {
                 outcome.content
             };
             return Err(ToolError::Other(message));
+        }
+        if let Some(views) = &self.client.app_views {
+            if self.app_uri.is_some()
+                && generation == self.client.session_generation()
+                && !ctx.cancel.is_cancelled()
+                && self.ensure_active().is_ok()
+            {
+                views.remember(self, ctx, generation, &input, &result);
+                // A refresh can arrive during serialization. A retired
+                // binding can never be used to read a replacement view.
+                if self.ensure_active().is_err() {
+                    views.forget(self.binding);
+                }
+            }
         }
         Ok(ToolOutput::text(outcome.content))
     }

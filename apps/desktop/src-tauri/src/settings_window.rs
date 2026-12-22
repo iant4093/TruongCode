@@ -483,6 +483,18 @@ mod tests {
         }
         assert!(!permitted("settings", "main", "settings_window_action"));
         assert!(!permitted("main", "settings", "bootstrap"));
+        assert!(permitted("main", "main", "set_local_feature"));
+        for view in [
+            "settings",
+            "browser",
+            "chat-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(!permitted(view, view, "set_local_feature"));
+            for command in ["list_mcp_app_views", "open_mcp_app_view"] {
+                assert!(!permitted(view, view, command));
+                assert!(permitted("main", "main", command));
+            }
+        }
         assert_eq!(bounded_size(None), (954., 724.));
         assert_eq!(bounded_size(Some((f64::NAN, 400.))), (954., 724.));
         assert_eq!(bounded_size(Some((200., 3000.))), (740., 1180.));

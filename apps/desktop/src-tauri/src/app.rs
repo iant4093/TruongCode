@@ -99,6 +99,7 @@ pub(crate) mod jobs;
 pub(crate) mod markdown_export;
 mod reload;
 pub use draft_picks::DraftSelection;
+pub(crate) mod mcp_apps;
 mod move_review;
 mod session_control;
 mod session_delete;
@@ -148,7 +149,7 @@ use crate::settings::{
     canonical_effect, custom_agent_rows, custom_command_settings, custom_skill_rows,
     general_model_setting, mcp_server_settings, permission_setting, remove_mcp_server,
     remove_permission_rule, set_mcp_server_enabled, subagent_model_setting, title_model_setting,
-    validate_general_model, validate_subagent_model, McpServerInput,
+    validate_general_model, validate_subagent_model, LocalFeature, McpServerInput,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, prepare_custom_provider,
@@ -593,6 +594,7 @@ impl DesktopOptions {
 
 /// Mutable state guarded by one short-lived Tokio mutex.
 struct Inner {
+    mcp_preview: Option<mcp_apps::Lease>,
     aside: Option<aside::Slot>,
     goal_review: Option<goal::Ticket>,
     stats: Option<Box<stats::View>>,
@@ -686,6 +688,7 @@ struct Inner {
 impl Inner {
     fn new(mode: AgentMode) -> Self {
         Self {
+            mcp_preview: None,
             aside: None,
             goal_review: None,
             stats: None,
@@ -728,6 +731,13 @@ impl Inner {
     /// the per-session registry and the displayed session. Call after any
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
+        if self
+            .mcp_preview
+            .as_ref()
+            .is_some_and(|lease| !lease.owns(self))
+        {
+            self.mcp_preview = None;
+        }
         if self
             .goal_review
             .as_ref()
@@ -797,9 +807,9 @@ impl Inner {
             .or_else(|| self.goal_review.as_ref().and_then(goal::Ticket::reserved))
     }
 
-    /// Cleanup only runs on an idle host. The displayed busy flag alone
+    /// Maintenance requires an idle host. The displayed busy flag alone
     /// misses background and starting turns, including a reserved first send.
-    fn can_prune_empty_sessions(&self) -> bool {
+    fn idle_for_maintenance(&self) -> bool {
         self.goal_reservation().is_none()
             && !self.retired
             && !self.transitioning
@@ -879,6 +889,7 @@ const TURN_RETIRE_GRACE: std::time::Duration = std::time::Duration::from_millis(
 /// runtime (`Inner::runtime`/`bridge`) is separate; the frontend folds events
 /// by session id.
 struct RunningTurn {
+    document: u64,
     // Only an explicitly reviewed goal gets a marker, set after the prompt
     // and its progress record are committed together.
     goal: Option<Arc<goal::Marker>>,
@@ -1113,6 +1124,9 @@ fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> Settings
     overview.formatter_count = runtime.loaded.config.formatters.len();
     overview.decisions_blocked =
         overview.openai_decisions && !runtime.loaded.config.openai_decisions;
+    overview.thinking_titles_blocked =
+        overview.anthropic_thinking_titles && !runtime.loaded.config.anthropic_thinking_titles;
+    overview.mcp_app_views_blocked = overview.mcp_app_views && !runtime.loaded.config.mcp_app_views;
     overview.session_control_blocked =
         overview.session_control && !runtime.loaded.config.session_control;
     overview
@@ -2924,6 +2938,7 @@ impl AppRuntime {
             state.running.insert(
                 child_session.id,
                 RunningTurn {
+                    document: self.review_window.load(Ordering::Acquire),
                     goal: None,
                     id: Uuid::new_v4(),
                     queued_review: Default::default(),
@@ -3185,6 +3200,7 @@ impl AppRuntime {
         state.running.insert(
             session.id,
             RunningTurn {
+                document: self.review_window.load(Ordering::Acquire),
                 goal: goal.as_ref().map(|turn| Arc::clone(&turn.marker)),
                 id: Uuid::new_v4(),
                 queued_review: Default::default(),
@@ -4099,7 +4115,7 @@ impl AppRuntime {
             .collect();
         let (runtime, active) = {
             let state = self.inner.lock().await;
-            if !state.can_prune_empty_sessions() {
+            if !state.idle_for_maintenance() {
                 return Ok(Vec::new());
             }
             let Some(runtime) = state.runtime.clone() else {
@@ -4124,7 +4140,7 @@ impl AppRuntime {
                 // Hold the guard across just one conditional write so a
                 // switch or send cannot adopt its target between checks.
                 let state = self.inner.lock().await;
-                if !state.can_prune_empty_sessions()
+                if !state.idle_for_maintenance()
                     || state.session.as_ref().map(|s| s.id) != active
                     || !state
                         .runtime
@@ -6203,6 +6219,67 @@ impl AppRuntime {
         .await
     }
 
+    /// An explicit global choice in the main workbench. A project may
+    /// narrow it on reload. Never restart a provider during another turn.
+    pub(crate) async fn set_local_feature(
+        &self,
+        workspace_path: &str,
+        feature: LocalFeature,
+        enabled: bool,
+    ) -> Result<SettingsOverview, String> {
+        const BUSY: &str = "Finish running chats before changing this setting.";
+        const FAILED: &str = "Could not apply this setting. Check the global config and try again.";
+        let runtime = {
+            let mut state = self.inner.lock().await;
+            if !state.idle_for_maintenance() || state.aside.is_some() {
+                return Err(BUSY.to_owned());
+            }
+            let runtime = state
+                .runtime
+                .clone()
+                .ok_or_else(|| state.unavailable_error())?;
+            if workspace_path != runtime.workspace_key {
+                return Err("The project changed. Reopen Settings and try again.".to_owned());
+            }
+            Self::claim_idle_transition(&mut state, &[], BUSY)?;
+            runtime
+        };
+        let result: Result<(), String> = async {
+            let path = &runtime.loaded.paths.global_config;
+            let previous = match std::fs::read_to_string(path) {
+                Ok(text) => Some(text),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return Err(FAILED.to_owned()),
+            };
+            let next = feature.edit(previous.as_deref().unwrap_or_default(), enabled)?;
+            let effective = match feature {
+                LocalFeature::AnthropicThinkingTitles => {
+                    runtime.loaded.config.anthropic_thinking_titles
+                }
+                LocalFeature::McpAppViews => runtime.loaded.config.mcp_app_views,
+            };
+            if next.is_none() && effective == enabled {
+                return Ok(());
+            }
+            // Reload a stale runtime even if an external edit already saved
+            // the requested value. Do not surface config text in IPC errors.
+            self.rebuild_with_config(
+                &runtime,
+                previous.as_deref(),
+                next.as_deref(),
+                "local preference",
+            )
+            .await
+            .map_err(|_| FAILED.to_owned())
+        }
+        .await;
+        self.end_transition().await;
+        result?;
+        self.settings_overview()
+            .await
+            .map_err(|_| FAILED.to_owned())
+    }
+
     /// A global opt-in only enables requests. Each action still needs consent.
     pub async fn set_session_control(&self, enabled: bool) -> Result<SettingsOverview, String> {
         self.mutate_live_config(
@@ -6290,54 +6367,87 @@ impl AppRuntime {
                 return Ok(());
             }
             let serialized = serialize_global_config(&raw)?;
-            write_global_config(&paths.global_config, &serialized)?;
-            let mode = self.inner.lock().await.mode;
-            let model_id = runtime.model.id.clone();
-            let new_runtime = match build_runtime(
-                &self.options,
-                &runtime.workspace_root,
-                Some(model_id),
-                mode,
-                self.shared_repository(),
-                self.shared_snapshot_for(&runtime.workspace_root),
+            self.rebuild_with_config(
+                &runtime,
+                previous_text.as_deref(),
+                Some(&serialized),
+                change_label,
             )
             .await
-            {
-                Ok(new_runtime) => new_runtime,
-                Err(error) => {
-                    let _ = restore_global_config(&paths.global_config, previous_text.as_deref());
-                    return Err(format!("failed to apply the {change_label}: {error}"));
-                }
-            };
-            let (new_runtime, new_bridge) = self.adopt_display_runtime(new_runtime);
-            let (old_runtime, old_bridge) = {
-                let mut state = self.inner.lock().await;
-                if state.retired {
-                    drop(state);
-                    retire_runtime(Some(new_bridge), Some(new_runtime)).await;
-                    let _ = restore_global_config(&paths.global_config, previous_text.as_deref());
-                    return Err("the TruongCode runtime has been shut down".to_owned());
-                }
-                let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
-                let old_bridge = state.bridge.replace(new_bridge);
-                if let Some(session) = state.session.clone() {
-                    // T65: preserve the selected primary agent across every
-                    // runtime rebuild (settings, permissions, MCP, reasoning…).
-                    let runner = build_runner(&new_runtime, &session, &state.agent, state.mode);
-                    state.runner = Some(Arc::new(runner));
-                } else {
-                    state.runner = None;
-                }
-                state.busy = false;
-                (old_runtime, old_bridge)
-            };
-            retire_runtime(old_bridge, old_runtime).await;
-            Ok(())
         }
         .await;
         self.end_transition().await;
         result?;
         self.settings_overview().await
+    }
+
+    /// Called with the idle transition held. Preserve the selected chat,
+    /// model and agent, and restore the previous config if startup fails.
+    async fn rebuild_with_config(
+        &self,
+        runtime: &Runtime,
+        previous_text: Option<&str>,
+        serialized: Option<&str>,
+        change_label: &str,
+    ) -> Result<(), String> {
+        let path = &runtime.loaded.paths.global_config;
+        if let Some(text) = serialized {
+            write_global_config(path, text)?;
+        }
+        let rollback = || {
+            // A later external save owns the file. Never restore over it.
+            if let Some(saved) = serialized {
+                if std::fs::read_to_string(path)
+                    .as_deref()
+                    .is_ok_and(|current| current == saved)
+                {
+                    let _ = restore_global_config(path, previous_text);
+                }
+            }
+        };
+        let mode = self.inner.lock().await.mode;
+        let model_id = runtime.model.id.clone();
+        let new_runtime = match build_runtime(
+            &self.options,
+            &runtime.workspace_root,
+            Some(model_id),
+            mode,
+            self.shared_repository(),
+            self.shared_snapshot_for(&runtime.workspace_root),
+        )
+        .await
+        {
+            Ok(new_runtime) => new_runtime,
+            Err(error) => {
+                rollback();
+                return Err(format!("failed to apply the {change_label}: {error}"));
+            }
+        };
+        let (new_runtime, new_bridge) = self.adopt_display_runtime(new_runtime);
+        let (old_runtime, old_bridge) = {
+            let mut state = self.inner.lock().await;
+            if state.retired {
+                drop(state);
+                retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                rollback();
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+            let old_bridge = state.bridge.replace(new_bridge);
+            if let Some(session) = state.session.clone() {
+                // T65: preserve the selected primary agent across every
+                // runtime rebuild (settings, permissions, MCP, reasoning…).
+                let runner = build_runner(&new_runtime, &session, &state.agent, state.mode);
+                state.runner = Some(Arc::new(runner));
+            } else {
+                state.runner = None;
+            }
+            // Release reviews and view leases belonging to the retired display runtime.
+            state.sync_running_summary();
+            (old_runtime, old_bridge)
+        };
+        retire_runtime(old_bridge, old_runtime).await;
+        Ok(())
     }
 
     /// Add or edit one global MCP server (T13).
@@ -8816,6 +8926,7 @@ impl AppRuntime {
                 return;
             }
             state.retired = true;
+            state.mcp_preview = None;
             state.transitioning = true;
             if let Some((_, runner)) = state.user_shell.take() {
                 runner.cancel();
@@ -9983,6 +10094,7 @@ async fn build_runtime(
     let mut runtime_options = RuntimeOptions::new(workspace_root)
         .with_mode(mode)
         .with_permission_mode(PermissionMode::Interactive);
+    runtime_options.desktop_app_views = true;
     if let Some(repository) = repository {
         runtime_options = runtime_options.with_repository(repository);
     }
@@ -10830,9 +10942,26 @@ async fn finish_running_turn(
         // forward the late `SessionUpdated` title event. The bridge stop then
         // flushes final events (TurnFinished was already published) before the
         // runtime shuts down. Shutdown joins these tasks too.
+        // The receipt and resources belong to this exact turn connection,
+        // never the idle display runtime or a replacement MCP session.
+        let lease = mcp_apps::retain(&mut state, &turn, completed);
+        // Only the title bridge and preview connection outlive a turn.
+        // Release its worktree reservation, runner and goal guards here
+        // so an idle checkout can be switched or removed immediately.
+        let RunningTurn {
+            id,
+            bridge,
+            runtime,
+            ..
+        } = turn;
+        let owner = Arc::downgrade(inner);
         let handle = tokio::spawn(async move {
             tokio::time::sleep(TURN_RETIRE_GRACE).await;
-            retire_runtime(turn.bridge, Some(turn.runtime)).await;
+            if let Some(release) = lease {
+                mcp_apps::retire(owner, id, bridge, runtime, release).await;
+            } else {
+                retire_runtime(bridge, Some(runtime)).await;
+            }
         });
         state.retiring_tasks.push(handle);
     }
@@ -10867,30 +10996,30 @@ async fn join_turn_task(task: JoinHandle<()>) {
 fn empty_session_cleanup_blocks_reservations_even_when_display_is_idle() {
     let mut state = Inner::new(AgentMode::Build);
     let hidden = Uuid::new_v4();
-    assert!(state.can_prune_empty_sessions());
+    assert!(state.idle_for_maintenance());
     state.pending_turns.insert(hidden);
     state.sync_running_summary();
     assert!(!state.busy);
-    assert!(!state.can_prune_empty_sessions());
+    assert!(!state.idle_for_maintenance());
     state.pending_turns.clear();
     state.pending_new_session = true;
-    assert!(!state.can_prune_empty_sessions());
+    assert!(!state.idle_for_maintenance());
     state.pending_new_session = false;
     state.sync_running_summary();
     let handoff = Arc::new(());
     state
         .pending_handoffs
         .push((hidden, Arc::downgrade(&handoff)));
-    assert!(!state.can_prune_empty_sessions());
+    assert!(!state.idle_for_maintenance());
     drop(handoff);
-    assert!(state.can_prune_empty_sessions());
+    assert!(state.idle_for_maintenance());
     state.auto_scheduled.insert(hidden);
-    assert!(!state.can_prune_empty_sessions());
+    assert!(!state.idle_for_maintenance());
     state.auto_scheduled.clear();
     state.display_switching = true;
-    assert!(!state.can_prune_empty_sessions());
+    assert!(!state.idle_for_maintenance());
     state.display_switching = false;
-    assert!(state.can_prune_empty_sessions());
+    assert!(state.idle_for_maintenance());
 }
 
 #[cfg(test)]

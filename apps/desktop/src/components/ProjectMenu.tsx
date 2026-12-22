@@ -52,6 +52,7 @@ export function ProjectMenu({
   onClose: () => void;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
+  const focusedItem = useRef<HTMLElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const callbacks = useRef({ onClose });
   callbacks.current.onClose = onClose;
@@ -110,6 +111,16 @@ export function ProjectMenu({
     // Only on mount: the menu is mounted fresh for each open.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Reordering keyed rows can momentarily drop keyboard focus to the
+  // document. A withdrawn project must never transfer Enter to a different
+  // workspace, so park focus on the menu until the next navigation key.
+  useLayoutEffect(() => {
+    const item = focusedItem.current;
+    if (!item || document.activeElement !== document.body) return;
+    const target = item.isConnected && !item.matches(':disabled') ? item : menuRef.current;
+    target?.focus();
+  }, [entries, locked]);
 
   // Click-away, focus-out and Escape. Pointer-down on the trigger itself is
   // ignored so the trigger's own click handler can toggle the menu closed.
@@ -196,6 +207,7 @@ export function ProjectMenu({
       aria-label="Projects"
       tabIndex={-1}
       style={position}
+      onFocus={(event) => { focusedItem.current = event.target; }}
       onKeyDown={handleMenuKeyDown}
     >
       {allRow && (

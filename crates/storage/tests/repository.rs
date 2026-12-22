@@ -1326,3 +1326,69 @@ fn simultaneous_turn_runtimes_persist_every_message_in_sequence() {
         assert_eq!(*id, message.id);
     }
 }
+
+#[test]
+fn current_tool_exchange_requires_exact_owner_adjacency_and_latest_prompt_without_old_media() {
+    let (_dir, path, repo) = open_temp_repository();
+    let row = repo
+        .create_session(&NewSession::new("/project", "model"))
+        .unwrap();
+    let other = repo
+        .create_session(&NewSession::new("/project", "model"))
+        .unwrap();
+    let message = |role, parts| Message::new(row.id, role, parts, now_millis());
+    let old = message(Role::User, vec![MessagePart::text("old attachment")]);
+    let user = message(Role::User, vec![MessagePart::text("prompt")]);
+    let arg = MessagePart::tool_call("a", "chart", serde_json::json!({"x":2}));
+    let answer = MessagePart::tool_result("a", "chart", "result", false, false);
+    let call = message(
+        Role::Assistant,
+        vec![MessagePart::text("extra"), arg.clone()],
+    );
+    let result = message(Role::Tool, vec![answer.clone()]);
+    for m in [&old, &user, &call, &result] {
+        repo.append_message(m).unwrap();
+    }
+    let db = Connection::open(path).unwrap();
+    db.execute(
+        "UPDATE message_parts SET payload_json='unreadable old data' WHERE message_id=?1",
+        [old.id.to_string()],
+    )
+    .unwrap();
+    assert!(repo.load_messages(row.id).is_err());
+    let read = |id| {
+        repo.current_tool_exchange("/project", row.id, row.created_at, id)
+            .unwrap()
+    };
+    let (a, b) = read(call.id).unwrap();
+    assert_eq!((a.id, b.id), (call.id, result.id));
+    assert_eq!(a.parts.as_slice(), std::slice::from_ref(&arg));
+    assert_eq!(b.parts.as_slice(), std::slice::from_ref(&answer));
+    assert!(read(result.id).is_none());
+    assert!(repo
+        .current_tool_exchange("/project", other.id, row.created_at, call.id)
+        .unwrap()
+        .is_none());
+    assert!(repo
+        .current_tool_exchange("/other", row.id, row.created_at, call.id)
+        .unwrap()
+        .is_none());
+    assert!(repo
+        .current_tool_exchange("/project", row.id, row.created_at + 1, call.id)
+        .unwrap()
+        .is_none());
+    repo.set_session_archived(row.id, true).unwrap();
+    assert!(read(call.id).is_none());
+    repo.set_session_archived(row.id, false).unwrap();
+    assert!(read(call.id).is_some());
+    let next = message(Role::Assistant, vec![arg]);
+    repo.append_message(&next).unwrap();
+    repo.append_message(&message(Role::System, vec![])).unwrap();
+    repo.append_message(&message(Role::Tool, vec![answer]))
+        .unwrap();
+    assert!(read(next.id).is_none());
+    assert!(read(call.id).is_some());
+    repo.append_message(&message(Role::User, vec![MessagePart::text("later")]))
+        .unwrap();
+    assert!(read(call.id).is_none());
+}

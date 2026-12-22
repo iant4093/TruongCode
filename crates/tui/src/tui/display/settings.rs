@@ -33,6 +33,9 @@ impl Setting {
             Self::Animations => "motion spinner progress",
             Self::Hints => "keyboard keybindings footer",
             Self::Tabs => "tab bar visibility",
+            Self::OutputRate => {
+                "output rate speed performance tokens per second tok/s tps throughput"
+            }
             Self::CopySelection => "copy selection clipboard drag manual automatic release ctrl+y",
             Self::Mouse => "selection copy capture pointer",
             Self::Speed => "mouse wheel lines sensitivity",
@@ -108,6 +111,7 @@ impl TranscriptDisplay {
             Setting::Animations => self.animations = initial.animations,
             Setting::Hints => self.prompt_hints = initial.prompt_hints,
             Setting::Tabs => self.tab_strip = initial.tab_strip,
+            Setting::OutputRate => self.output_rate = initial.output_rate,
             Setting::CopySelection => self.copy_on_select = initial.copy_on_select,
             Setting::Mouse => self.mouse_capture = initial.mouse_capture,
             Setting::Speed => self.wheel_quarters = initial.wheel_quarters,

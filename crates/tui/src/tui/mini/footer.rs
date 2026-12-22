@@ -84,6 +84,7 @@ fn add_meter(title: &mut String, state: &AppState, room: usize) {
         Some(format!("ctx {}", meter.context)),
         Some(format!("shown {tokens}")),
         meter.cache.map(|n| format!("cache {n}")),
+        state.output_rate(),
     ]
     .into_iter()
     .flatten()

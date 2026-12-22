@@ -435,6 +435,15 @@ pub struct SettingsOverview {
     pub openai_decisions: bool,
     #[serde(default)]
     pub decisions_blocked: bool,
+    /// Explicit global choices, independent of the project's effective policy.
+    #[serde(default)]
+    pub anthropic_thinking_titles: bool,
+    #[serde(default)]
+    pub thinking_titles_blocked: bool,
+    #[serde(default)]
+    pub mcp_app_views: bool,
+    #[serde(default)]
+    pub mcp_app_views_blocked: bool,
     /// Global permission to request individually reviewed desktop handoffs.
     #[serde(default)]
     pub session_control: bool,

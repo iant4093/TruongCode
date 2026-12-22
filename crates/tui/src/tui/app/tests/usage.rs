@@ -420,3 +420,261 @@ async fn mini_queue_has_one_summary_per_job_and_never_sends_or_replays_them() {
         .any(|entry| matches!(entry, TranscriptEntry::TurnSummary(_))));
     endpoint.shutdown();
 }
+
+fn measure(host: &mut Host, case: &str) {
+    let session = host.session_id;
+    let first = Instant::now();
+    let when = |ms| first + Duration::from_millis(ms);
+    let id = Uuid::new_v4();
+    let state = &mut host.state;
+    state.busy = true;
+    state.turn_finished_seen = false;
+    if case == "worker" {
+        state.worker_parent = Some(Uuid::new_v4());
+    }
+    if case != "replay" {
+        state.begin_mini_turn(9, &host.runner);
+    }
+    if case == "parked" {
+        state.usage.clear_rate();
+    }
+    let prior = case == "multi";
+    if prior {
+        let tool = step(session, Uuid::new_v4(), "test-model", [200, 40, 0, 0], 0.04);
+        state.apply_event_at(&tool, || None, first);
+    }
+    if case != "missing" {
+        state.apply_event_at(
+            &AgentEvent::ReasoningDelta {
+                session_id: session,
+                message_id: id,
+                delta: "private thought".into(),
+            },
+            || None,
+            first,
+        );
+    }
+    let delayed = case == "delayed";
+    state.apply_event_at(
+        &AgentEvent::TextDelta {
+            session_id: session,
+            message_id: if case == "mixed" { Uuid::new_v4() } else { id },
+            delta: if case == "long" {
+                "LONG".repeat(500)
+            } else {
+                "ok".to_owned()
+            },
+        },
+        || None,
+        when(if case == "burst" {
+            0
+        } else if delayed {
+            31_000
+        } else {
+            200
+        }),
+    );
+    if case == "stale" {
+        state.transcript_epoch += 1;
+    }
+    if case == "lagged" {
+        state.usage.missed();
+    }
+    if case == "changed" {
+        state.usage.changed();
+    }
+    if case == "optout" {
+        state.view.output_rate = false;
+    }
+    let steps = if prior { 2 } else { 1 };
+    let model = if case == "model" {
+        "other-model"
+    } else {
+        "test-model"
+    };
+    let output = match case {
+        "zero" => 0,
+        "spike" => 10_000,
+        _ => 20,
+    };
+    let mut report = step(session, id, model, [50, output, 0, 0], 0.01);
+    if let AgentEvent::StepFinished { step, .. } = &mut report {
+        *step = if case == "gap" { 4 } else { steps };
+    }
+    let end = when(if delayed {
+        32_000
+    } else if case == "clock" {
+        150
+    } else {
+        1250
+    });
+    state.apply_event_at(&report, || None, end);
+    if case == "duplicate" {
+        state.apply_event_at(&report, || None, end);
+    }
+    let reason = match case {
+        "cancelled" => TurnStopReason::Cancelled,
+        "limit" => TurnStopReason::MaxSteps,
+        "error" => TurnStopReason::Error,
+        _ => TurnStopReason::Completed,
+    };
+    let done = AgentEvent::TurnFinished {
+        session_id: session,
+        steps,
+        reason,
+    };
+    let outcome = TurnOutcome {
+        session_id: if case == "owner" {
+            Uuid::new_v4()
+        } else {
+            session
+        },
+        steps,
+        reason,
+        final_message_id: Some(if case == "message" {
+            Uuid::new_v4()
+        } else {
+            id
+        }),
+        final_text: Some("ok".into()),
+    };
+    if case == "synthetic" {
+        state.finish_turn_from_outcome(&outcome);
+    } else {
+        state.apply_event_at(&done, || None, end);
+    }
+    assert!(state.output_rate().is_none(), "no receipt yet");
+    state.finish_mini_turn(
+        if case == "job" { 8 } else { 9 },
+        (case != "aborted").then_some(&outcome),
+    );
+    if case == "late" {
+        state.apply_event_at(&report, || None, end);
+    }
+}
+
+#[tokio::test]
+async fn output_rate_uses_provider_counts_and_monotonic_time_for_one_completed_step_only() {
+    use crate::tui::display::{Setting, TranscriptDisplay};
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    assert!(!host.state.view.output_rate);
+    measure(&mut host, "disabled");
+    assert!(host.state.output_rate().is_none());
+    submit_draft(&mut host, "/settings output rate").await;
+    assert!(
+        matches!(&host.state.overlay,Overlay::Settings(menu) if menu.choice()==Some(Setting::OutputRate))
+    );
+    assert!(fork_picker::draw(&mut host, 108, 28).contains("Output rate"));
+    super::display::press(&mut host, KeyCode::Right).await;
+    super::display::press(&mut host, KeyCode::F(3)).await;
+    assert!(TranscriptDisplay::load(&fixture.paths.data_dir).output_rate);
+    for case in ["plain", "long", "multi"] {
+        measure(&mut host, case);
+        assert_eq!(
+            host.state.output_rate().as_deref(),
+            Some("~16.0 tok/s"),
+            "{case}"
+        );
+        submit_draft(&mut host, "/usage").await;
+        let text = notice(&host);
+        assert!(
+            text.contains("Output rate · ~16.0 tok/s · last streamed step"),
+            "{text}"
+        );
+        assert!(!text.contains("LONG") && !text.contains("private thought"));
+    }
+    submit_draft(&mut host, "/settings tps").await;
+    fork_picker::draw(&mut host, 108, 28);
+    super::display::press(&mut host, KeyCode::Left).await;
+    super::display::press(&mut host, KeyCode::F(3)).await;
+    assert!(
+        !host.state.view.output_rate
+            && !TranscriptDisplay::load(&fixture.paths.data_dir).output_rate
+    );
+    assert!(host.state.output_rate().is_none());
+    host.state.view.output_rate = true;
+    assert!(host.state.output_rate().is_none());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn output_rate_rejects_incomplete_lagged_aborted_replayed_or_unreliable_streams() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    for case in [
+        "worker",
+        "replay",
+        "parked",
+        "missing",
+        "mixed",
+        "burst",
+        "delayed",
+        "stale",
+        "lagged",
+        "changed",
+        "optout",
+        "model",
+        "zero",
+        "spike",
+        "gap",
+        "clock",
+        "duplicate",
+        "cancelled",
+        "limit",
+        "error",
+        "owner",
+        "message",
+        "synthetic",
+        "job",
+        "aborted",
+        "late",
+    ] {
+        let mut host = test_host(&fixture).await;
+        host.state.view.output_rate = true;
+        measure(&mut host, case);
+        assert!(host.state.output_rate().is_none(), "{case}");
+        assert!(!host.state.usage_details().contains("tok/s"), "{case}");
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn detailed_mini_output_rate_fits_as_one_field_and_expires_on_replay_or_agent_changes() {
+    use crate::tui::{display::MiniFooter, mini::tests::measured_footer, theme::ColorMode};
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.mini_replay = Some(100);
+    host.state.view.output_rate = true;
+    host.state.view.colors = ColorMode::Never;
+    measure(&mut host, "plain");
+    for mode in [MiniFooter::Standard, MiniFooter::Compact] {
+        host.state.view.mini_footer = mode;
+        assert!(!measured_footer(&host.state, 160).contains("tok/s"));
+    }
+    host.state.view.mini_footer = MiniFooter::Detailed;
+    let detailed = measured_footer(&host.state, 160);
+    assert!(
+        detailed.contains("~16.0 tok/s") && !detailed.contains("private thought"),
+        "{detailed}"
+    );
+    for width in 40..=160 {
+        let shown = measured_footer(&host.state, width);
+        assert!(
+            !shown.contains('~') || shown.contains("~16.0 tok/s"),
+            "{width}: {shown}"
+        );
+    }
+    host.state.active_agent = Some("another".into());
+    assert!(!measured_footer(&host.state, 160).contains("tok/s"));
+    host.state.active_agent = None;
+    host.state
+        .restore_usage(&stored(host.session_id, [50, 20, 0, 0], 0.02));
+    assert!(!measured_footer(&host.state, 160).contains("tok/s"));
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

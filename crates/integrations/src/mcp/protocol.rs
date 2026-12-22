@@ -224,6 +224,7 @@ pub(crate) fn notifications_in_payload(payload: &Value) -> Vec<McpNotification> 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct McpToolDescriptor {
     pub(crate) name: String,
+    pub(crate) app_uri: Option<String>,
     pub(crate) description: String,
     pub(crate) input_schema: Value,
 }
@@ -297,6 +298,7 @@ pub(crate) fn parse_tools_page(result: &Value) -> Result<ToolsPage, McpError> {
         };
         tools.push(McpToolDescriptor {
             name: name.to_owned(),
+            app_uri: super::app_views::resource_uri(raw).map(str::to_owned),
             description,
             input_schema,
         });

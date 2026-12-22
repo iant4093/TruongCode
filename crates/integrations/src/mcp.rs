@@ -143,6 +143,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+mod app_views;
 mod client;
 mod http;
 mod limits;
@@ -157,6 +158,7 @@ mod stdio;
 mod tool;
 mod transport;
 
+pub use app_views::{McpAppDocument, McpAppLink};
 pub use limits::{
     MAX_ARGUMENT_NAME_CHARS, MAX_CURSOR_CHARS, MAX_HINT_CHARS, MAX_INSTRUCTIONS_BYTES,
     MAX_INSTRUCTIONS_TOTAL_BYTES, MAX_LIST_PAGES, MAX_METADATA_CHARS, MAX_MIME_CHARS,

@@ -147,6 +147,7 @@ import {
   setFormatOnEdit,
   setLocalArtifacts,
   setOpenaiDecisions,
+  setLocalFeature,
   setSessionControl,
   setCloseToTray,
   signOutMcp,
@@ -306,6 +307,7 @@ import {
   sameWorkerChoice, workerFamily, workerParentId, type WorkerChoice,
 } from './lib/workerTranscript';
 import { DeleteSessionModal } from './components/DeleteSessionModal';
+import { TOOL_OPT_INS, hasOptInState, type ToolOptIn } from './lib/localFeatures';
 import {
   adoptSourceComments, commentsForSource, loadSourceComments, replaceSourceComments,
   saveSourceComments, type SourceComment, type StoredSourceComment,
@@ -383,6 +385,7 @@ import { SidebarRail } from './components/SidebarRail';
 import { useSidebarPeek } from './lib/sidebarPeek';
 import { TopTabsBar } from './components/TopTabsBar';
 import { TurnCard } from './components/TurnCard';
+import { useMcpAppViews } from './lib/mcpAppViews';
 import {
   WindowsCaptionButtons,
   ensureWindowStateWatcher,
@@ -447,6 +450,7 @@ import {
   matchCustomCommandDraft,
 } from './lib/commands';
 import { normalizeProjectPath, sameProjectPath, shellBreadcrumb } from './lib/projects';
+import { latestProjectListing, listedOverview, type ProjectListing } from './lib/projectListing';
 import {
   TabSectionHistory, saveSectionLayout, sectionVersions, type SectionDirection, type SectionScope,
 } from './lib/tabSectionHistory';
@@ -1016,6 +1020,7 @@ interface AppState {
   artifactsPending: boolean;
   toolOptInPending: boolean;
   decisionsError: string | null;
+  localFeatureError: string | null;
   sessionControlError: string | null;
   artifactsError: string | null;
   autoResumeError: string | null;
@@ -1816,6 +1821,7 @@ function initialAppState(): AppState {
     artifactsPending: false,
     toolOptInPending: false,
     decisionsError: null,
+    localFeatureError: null,
     sessionControlError: null,
     artifactsError: null,
     autoResumeError: null,
@@ -4199,16 +4205,34 @@ export function App() {
   // responses from an older request are dropped by sequence number.
   const projectsAtRef = useRef(0);
   const projectRequestSeqRef = useRef(0);
+  const projectRead = useRef(0);
+  const projectListing = useRef<ProjectListing | null>(null);
+  function acceptProjects(candidate: ProjectListing) {
+    const current = latestProjectListing(projectListing.current, candidate);
+    projectListing.current = current;
+    return current;
+  }
   async function refreshProjects(force = false): Promise<void> {
     if (ref.current.phase !== 'ready') return;
     const now = Date.now();
     if (!force && now - projectsAtRef.current < 1500) return;
     projectsAtRef.current = now;
     const seq = (projectRequestSeqRef.current += 1);
+    const workspace = ref.current.board.workspacePath;
+    const request = ++projectRead.current;
     try {
       const projects = await listProjects();
-      if (seq !== projectRequestSeqRef.current) return;
-      update((s) => (s.phase === 'ready' ? { ...s, projects } : s));
+      const cur = ref.current;
+      if (seq !== projectRequestSeqRef.current || cur.phase !== 'ready' || cur.board.workspacePath !== workspace) return;
+      const listing = acceptProjects({ workspace, request, projects });
+      update((s) => {
+        if (s.projects === listing.projects) return s;
+        const overview = s.overview && listedOverview(s.overview, listing);
+        return {
+          ...s, projects: listing.projects, overview,
+          closedLookup: overview && overview !== s.overview ? retainClosedLookup(s, overview) : s.closedLookup,
+        };
+      });
     } catch {
       // Keep the previous list; the menu still shows the current project and
       // `Open folder…`, so a failed refresh never blocks switching.
@@ -4541,6 +4565,8 @@ export function App() {
     if (!force && now - overviewAtRef.current < 1500) return;
     overviewAtRef.current = now;
     const seq = (overviewSeqRef.current += 1);
+    const workspace = ref.current.board.workspacePath;
+    const read = ++projectRead.current;
     // This refresh also runs at bootstrap, after setup and on focus resync.
     // Keep it independent from overview failures and startup readiness.
     const archives = refreshSessionArchives();
@@ -4555,8 +4581,13 @@ export function App() {
           update((s) => s.phase !== 'ready' || s.closedMetadataReady ? s : { ...s, closedMetadataReady: true });
         }
       });
-      const overview = await request;
-      if (seq !== overviewSeqRef.current) return;
+      const response = await request;
+      if (seq !== overviewSeqRef.current || ref.current.phase !== 'ready') return;
+      if (ref.current.board.workspacePath !== workspace || response.workspace_path !== workspace) {
+        throw new Error('The workspace changed. Refresh recent projects to try again.');
+      }
+      const listing = acceptProjects({ workspace, request: read, projects: response.projects });
+      const overview = listedOverview(response, listing);
       const pending = movedChats.current;
       movedChats.current = new Set();
       update((s) => {
@@ -4567,7 +4598,7 @@ export function App() {
               new Set([...runningSessionIdsOf(board), board.activeSessionId ?? '', s.pendingSessionId ?? '']))
           : null;
         return {
-          ...s, overview, overviewLoading: false, overviewError: null,
+          ...s, projects: listing.projects, overview, overviewLoading: false, overviewError: null,
           closedLookup: retainClosedLookup(s, overview),
           board: departed?.size
             ? { ...board, sessions: board.sessions.filter((row) => !departed.has(row.id)) }
@@ -5053,25 +5084,24 @@ export function App() {
     );
   }
 
-  // Both opt-ins rebuild the idle host and have project-specific vetoes. Only
-  // one may be saving, and neither switch moves until its write is confirmed.
-  async function saveToolOptIn(key: 'openai_decisions' | 'session_control', enabled: boolean) {
+  // The runtime can reload only while idle. Keep all switches at their
+  // last confirmed values and serialize saves across these preferences.
+  async function saveToolOptIn(key: ToolOptIn, enabled: boolean) {
     const cur = ref.current;
     if (cur.view !== 'settings' || settingsActionLocked(cur) || cur.toolOptInPending ||
         cur.artifactsPending || cur.formatPending || cur.settingsLoading ||
         cur.board.busy || runningSessionIdsOf(cur.board).length ||
-        typeof cur.settingsOverview?.[key] !== 'boolean' ||
-        cur.settingsOverview[key] === enabled) return;
+        !hasOptInState(cur.settingsOverview, key) || cur.settingsOverview?.[key] === enabled) return;
 
-    const handoffs = key === 'session_control';
-    if (handoffs && typeof cur.settingsOverview.session_control_blocked !== 'boolean') return;
-    const veto = handoffs ? 'session_control_blocked' : 'decisions_blocked';
-    const error = handoffs ? 'sessionControlError' : 'decisionsError';
+    const { veto, error, label } = TOOL_OPT_INS[key];
+    if (error === 'localFeatureError' && (cur.settingsError || !cur.board.workspacePath)) return;
     const sequence = ++settingsSeqRef.current;
     update((s) => ({ ...s, toolOptInPending: true, [error]: null }));
     try {
-      const saved = await (handoffs ? setSessionControl(enabled) : setOpenaiDecisions(enabled));
-      if (saved[key] !== enabled || (handoffs && typeof saved[veto] !== 'boolean')) throw new Error();
+      const saved = await (key === 'session_control' ? setSessionControl(enabled)
+        : key === 'openai_decisions' ? setOpenaiDecisions(enabled)
+        : setLocalFeature(cur.board.workspacePath, key, enabled));
+      if (!hasOptInState(saved, key) || saved[key] !== enabled) throw new Error();
       if (settingsSeqRef.current !== sequence || ref.current.board.workspacePath !== cur.board.workspacePath) {
         // A project's veto must never appear in another workspace.
         void refreshSettingsOverview();
@@ -5087,8 +5117,10 @@ export function App() {
       }));
     } catch {
       if (ref.current.board.workspacePath === cur.board.workspacePath) {
-        const label = handoffs ? 'chat handoffs' : 'OpenAI classifications';
-        update((s) => ({ ...s, [error]: 'Could not save ' + label + '. Finish any running turns and try again.' }));
+        const hint = error === 'localFeatureError'
+          ? 'Finish any running chats and check your global config before trying again.'
+          : 'Finish any running turns and try again.';
+        update((s) => ({ ...s, [error]: 'Could not save ' + label + '. ' + hint }));
       }
     } finally {
       update((s) => ({ ...s, toolOptInPending: false }));
@@ -16772,6 +16804,10 @@ export function App() {
     [state.overview?.sessions, board.sessions, board.activeSession],
   );
   const turns = board.turns;
+  const previewTurn = !board.busy && !workerParent && !state.workspaceBusy &&
+    state.settingsOverview?.mcp_app_views !== false && !state.settingsOverview?.mcp_app_views_blocked
+    ? turns.at(-1) : undefined;
+  const appViews = useMcpAppViews(board.workspacePath, board.activeSessionId, previewTurn);
   const telemetry = useMemo(() => totalUsage(turns), [turns]);
   const diagnosticsCount = countDiagnostics(board.diagnostics);
   const permissionRequest = currentPermission(board.permissions);
@@ -18455,6 +18491,11 @@ export function App() {
         autoResumePending={state.autoResumePending}
         formatPending={state.formatPending || state.toolOptInPending}
         onSetFormatOnEdit={handleSetFormatOnEdit}
+        localFeatures={{
+          pending: toolOptInLocked || !board.workspacePath || !!state.settingsError,
+          error: state.localFeatureError,
+          onSet: (key, enabled) => void saveToolOptIn(key, enabled),
+        }}
         decisionsPending={toolOptInLocked}
         decisionsError={state.decisionsError}
         onSetOpenaiDecisions={(enabled) => void saveToolOptIn('openai_decisions', enabled)}
@@ -18920,6 +18961,7 @@ export function App() {
                         <TurnCard
                           key={state.composerOwner + ':' + (turn.renderKey ?? turn.id)}
                           turn={turn}
+                          appViews={previewTurn === turn ? appViews : undefined}
                           navigationTarget={state.messageNavAnnouncement?.sessionId === board.activeSessionId &&
                             state.messageNavAnnouncement?.turnId === turn.id}
                           selectedCallId={turnSelectedCallId(turn, board.selectedToolCallId)}

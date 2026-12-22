@@ -3,6 +3,12 @@ use crate::tui::state::{NoticeKind, Overlay, ToolCard, TranscriptEntry, UserShel
 use crossterm::event::KeyEvent;
 use opencode_core::event::TurnStopReason;
 
+pub(in crate::tui) fn measured_footer(state: &AppState, width: u16) -> String {
+    footer::Preview::default().draw(state, width, true, &|| {
+        panic!("metrics requested protection")
+    })
+}
+
 fn demo() -> AppState {
     let mut state = AppState::new("/start");
     state.mini_replay = Some(200);

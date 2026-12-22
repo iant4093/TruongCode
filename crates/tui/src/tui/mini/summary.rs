@@ -231,6 +231,7 @@ impl AppState {
     }
 
     pub(in crate::tui) fn begin_mini_turn(&mut self, job: u64, runner: &AgentRunner) {
+        self.begin_rate(job, runner);
         self.mini_shell_review = false;
         self.mini_inspect = false;
         self.mini_turn = None;
@@ -275,6 +276,7 @@ impl AppState {
     }
 
     pub(in crate::tui) fn finish_mini_turn(&mut self, job: u64, outcome: Option<&TurnOutcome>) {
+        self.finish_rate(job, outcome);
         if self
             .reply_groups
             .pending

@@ -15,6 +15,9 @@ import { summarizeTools } from '../lib/toolSummary';
 import { formatDuration, summarizeToolCall } from '../lib/format';
 import { ToolElapsed } from './ElapsedTime';
 import { ToolResultImageGrid } from './ToolResultImages';
+import type { McpAppLink } from '../contract';
+import { matchingView } from '../lib/mcpAppViews';
+import { McpAppView } from './McpAppView';
 
 const PREVIEW_LINES = 8;
 const PREVIEW_CHARS = 720;
@@ -34,11 +37,13 @@ function previewFor(output: string): { text: string; truncated: boolean } {
 
 export function ToolTimeline({
   tools,
+  appViews,
   selectedCallId,
   onSelectTool,
   navigation,
 }: {
   tools: readonly ToolStepView[];
+  appViews?: readonly McpAppLink[];
   selectedCallId: string | null;
   onSelectTool: (callId: string) => void;
   navigation?: FileNavigation;
@@ -68,14 +73,26 @@ export function ToolTimeline({
   // T75: a run that returned images (for example browser_screenshot) opens by
   // default so the attached thumbnails are visible without an extra click.
   const hasImages = rows.some((tool) => tool.images.length > 0);
+  // Reveal the action, never fetch a document on render. The owner may
+  // expire while this timeline remains mounted.
+  const views = useMemo(() => {
+    if (!appViews?.length || !navigation?.sessionId) return undefined;
+    const matches = new Map<ToolStepView, McpAppLink>();
+    for (const tool of tools) {
+      const link = matchingView(appViews, navigation.sessionId, tool, tools);
+      if (link) matches.set(tool, link);
+    }
+    return matches;
+  }, [tools, appViews, navigation?.sessionId]);
+  const hasView = !!views?.size;
 
   // Abnormal states are never silent: an error auto-reveals the detailed rows
   // (and its group summary keeps a `N failed` marker afterwards).
   useEffect(() => {
-    if (summary.errorCount > 0 || hasImages) {
+    if (summary.errorCount > 0 || hasImages || hasView) {
       setOpen(true);
     }
-  }, [summary.errorCount, hasImages]);
+  }, [summary.errorCount, hasImages, hasView]);
 
   if (summary.total === 0) {
     return null;
@@ -132,6 +149,7 @@ export function ToolTimeline({
             const callSummary = summarizeToolCall(tool.name, tool.arguments);
             const selected = selectedCallId === tool.callId;
             const previewOpen = previews[tool.callId] === true;
+            const app = views?.get(tool);
             const preview = previewFor(tool.output);
             const hasPreview =
               tool.output.length > 0 ||
@@ -229,6 +247,7 @@ export function ToolTimeline({
                   )}
                 </div>
 
+                {app && <McpAppView key={app.id} link={app} />}
                 {choices && navigation && (
                   <PatchChoices
                     key={JSON.stringify([navigation.workspace, navigation.sessionId, tool.messageId, tool.callId])}

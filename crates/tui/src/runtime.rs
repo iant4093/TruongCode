@@ -308,6 +308,8 @@ pub struct RuntimeOptions {
     /// the same workspace (sharing one manager also shares that lock). `None`
     /// builds a manager for the workspace as before.
     pub snapshot_manager: Option<GitSnapshotManager>,
+    /// Only desktop runtimes with an isolated renderer may offer MCP App views.
+    pub desktop_app_views: bool,
 }
 
 impl RuntimeOptions {
@@ -324,6 +326,7 @@ impl RuntimeOptions {
             reasoning_effort: None,
             repository: None,
             snapshot_manager: None,
+            desktop_app_views: false,
         }
     }
 
@@ -898,7 +901,8 @@ impl Runtime {
                 &loaded.skills,
             )));
         }
-        let mcp = McpManager::new();
+        let mcp = McpManager::new()
+            .with_app_views(options.desktop_app_views && loaded.config.mcp_app_views);
         let enabled_servers: Vec<McpServerConfig> =
             loaded.config.enabled_mcp_servers().cloned().collect();
         let mcp_outcomes = if enabled_servers.is_empty() {

@@ -88,6 +88,7 @@ async fn detached_chat_is_bound_to_one_primary_and_never_invokes_workbench_comma
         "begin_dictation",
         "end_dictation",
         "get_settings_overview",
+        "set_local_feature",
         "subscribe_settings_window",
         "read_image_attachment",
         "worktree_create",

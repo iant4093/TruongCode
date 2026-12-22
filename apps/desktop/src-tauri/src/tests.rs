@@ -12755,7 +12755,11 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 24, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 28, "exact overview keys: {object:?}");
+    assert_eq!(overview["anthropic_thinking_titles"], false);
+    assert_eq!(overview["thinking_titles_blocked"], false);
+    assert_eq!(overview["mcp_app_views"], false);
+    assert_eq!(overview["mcp_app_views_blocked"], false);
     assert_eq!(overview["local_artifacts"], false);
     assert_eq!(overview["openai_decisions"], false);
     assert_eq!(overview["decisions_blocked"], false);
@@ -36753,7 +36757,9 @@ mod empty_sessions;
 mod fork_origin;
 mod goal;
 mod jobs;
+mod local_features;
 mod markdown_export;
+mod mcp_apps;
 mod move_review;
 mod reload;
 mod remote_target;

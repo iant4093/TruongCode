@@ -359,6 +359,13 @@ impl AppRuntime {
     pub(crate) fn disconnect_reviews(&self, closing: bool) {
         let previous = self.review_window.fetch_add(1, Ordering::AcqRel);
         let clear = move |state: &mut Inner| {
+            if state
+                .mcp_preview
+                .as_ref()
+                .is_some_and(|lease| lease.document() == previous)
+            {
+                state.mcp_preview = None;
+            }
             for turn in state.running.values() {
                 if turn
                     .goal

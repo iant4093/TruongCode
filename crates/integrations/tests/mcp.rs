@@ -144,7 +144,9 @@ fn run_mock_stdio_server(mode: &str) {
             let _ = out.flush();
             break;
         }
-        let response = if mode == "modern" {
+        let response = if matches!(mode, "app" | "no_app" | "app_modern") {
+            app_reply(mode, &id, method, &params)
+        } else if mode == "modern" {
             modern_reply(&id, method, &params)
         } else if live {
             live_response(mode, &id, method, &params, live_changed)
@@ -398,6 +400,50 @@ fn mock_tools_call_response(id: &Value, params: &Value, label: &str) -> Value {
 }
 
 // --- T87 live catalog mock (notifications + subscriptions) -----------------
+
+fn app_reply(mode: &str, id: &Value, method: &str, params: &Value) -> Value {
+    let offered = mode != "no_app";
+    let modern = mode == "app_modern";
+    if method == "initialize" || modern {
+        let caps = if modern {
+            &params["_meta"]["io.modelcontextprotocol/clientCapabilities"]
+        } else {
+            &params["capabilities"]
+        };
+        let extension = &caps["extensions"]["io.modelcontextprotocol/ui"];
+        if (offered && extension["mimeTypes"] != json!(["text/html;profile=mcp-app"]))
+            || (!offered && !extension.is_null())
+            || (modern && !caps["extensions"]["io.modelcontextprotocol/events"].is_object())
+        {
+            return rpc_error(id, -32001, "invalid UI offer");
+        }
+    }
+    let uri = "ui://weather/widget";
+    let mut body = match method {
+        "server/discover" if modern => {
+            json!({"supportedVersions":["2026-07-28"],"capabilities":{"tools":{},"resources":{}}})
+        }
+        "initialize" if !modern => mock_initialize_response("app"),
+        "tools/list" => json!({"tools":[
+            {"name":"report","inputSchema":{"type":"object","properties":{}},"_meta":{"ui":{"resourceUri":uri}}},
+            {"name":"web","inputSchema":{"type":"object","properties":{}},"_meta":{"ui":{"resourceUri":"https://example.invalid/never"}}},
+            {"name":"secret","inputSchema":{"type":"object","properties":{}},"_meta":{"ui":{"resourceUri":uri,"visibility":["app"]}}}
+        ]}),
+        "tools/call" if params["arguments"]["fail"] == true => error_result("not ready"),
+        "tools/call" => json!({"content":[{"type":"text","text":"model fallback"}],
+            "structuredContent":{"temperature":10}, "_meta":{"private":"view-only"}}),
+        "resources/read" if params["uri"] == uri => json!({"contents":[{
+            "uri":uri, "mimeType":"text/html;profile=mcp-app","text":"<h1>Local app</h1>"
+        }]}),
+        "resources/list" => json!({"resources":[]}),
+        "resources/templates/list" => json!({"resourceTemplates":[]}),
+        _ => return rpc_error(id, -32601, "not available"),
+    };
+    if modern {
+        body["resultType"] = json!("complete");
+    }
+    rpc_result(id, body)
+}
 
 fn live_tool(name: &str) -> Value {
     json!({
@@ -1180,7 +1226,15 @@ async fn handle_http_connection(
                     }
                 }
             } else {
-                json!({ "tools": http_tools() })
+                let mut tools = http_tools();
+                if mode == HttpMode::SessionExpiredRead {
+                    for tool in &mut tools {
+                        if tool["name"] == "echo" {
+                            tool["_meta"] = json!({"ui":{"resourceUri":"ui://echo/view"}});
+                        }
+                    }
+                }
+                json!({ "tools": tools })
             };
             (rpc_result(&id, result), None)
         }
@@ -4265,6 +4319,101 @@ async fn hiding_a_tool_cannot_transfer_its_permission_name_to_a_colliding_tool()
 }
 
 #[tokio::test]
+async fn app_views_are_explicit_live_and_bound_to_the_original_call_and_connection() {
+    for mode in ["no_app", "app", "app_modern"] {
+        let enabled = mode != "no_app";
+        let manager = McpManager::with_timeout(SMALL_TIMEOUT).with_app_views(enabled);
+        let mut config = stdio_config("wx", mode, None);
+        if mode == "app_modern" {
+            config.protocol = Some(opencode_integrations::mcp::McpProtocol::Modern);
+        }
+        let info = connected_info(manager.connect_all(std::slice::from_ref(&config)).await);
+        assert_eq!(info.tool_count, 2);
+        let temp = TempDir::new().unwrap();
+        let (mut ctx, _) = allowing_context(&temp);
+        let report = find_tool(&manager.tools(), "wx_report");
+        let web = find_tool(&manager.tools(), "wx_web");
+        assert!(report.execute(json!({"fail":true}), &ctx).await.is_err());
+        web.execute(json!({}), &ctx).await.unwrap();
+        assert!(manager.app_views(ctx.session_id).is_empty());
+        let output = report
+            .execute(json!({"city":"Vancouver"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(output.content, "model fallback");
+        assert!(!output.metadata.to_string().contains("view-only"));
+        assert!(manager.app_views(Uuid::new_v4()).is_empty());
+        let links = manager.app_views(ctx.session_id);
+        if !enabled {
+            assert!(links.is_empty());
+            manager.shutdown().await;
+            continue;
+        }
+        assert_eq!(links.len(), 1);
+        let link = &links[0];
+        assert_eq!(link.call_id, ctx.call_id);
+        assert_eq!(link.message_id, ctx.message_id);
+        assert_eq!(link.tool, "wx_report");
+        assert_eq!(link.server, "wx");
+        assert_eq!(
+            manager.app_view_target(link).as_deref(),
+            Some("mcp resource: wx:ui://weather/widget")
+        );
+        assert!(manager.app_view_matches(link, &json!({"city":"Vancouver"}), "model fallback"));
+        assert!(!manager.app_view_matches(link, &json!({"city":"Toronto"}), "model fallback"));
+        assert!(!manager.app_view_matches(link, &json!({"city":"Vancouver"}), "edited"));
+        let view = manager.read_app_view(link).await.unwrap();
+        assert_eq!(view.html, "<h1>Local app</h1>");
+        assert_eq!(view.input, json!({"city":"Vancouver"}));
+        assert_eq!(view.result["_meta"]["private"], "view-only");
+        assert_eq!(view.result["structuredContent"]["temperature"], 10);
+        let mut changed = link.clone();
+        changed.session_id = Uuid::new_v4();
+        assert!(manager.read_app_view(&changed).await.is_err());
+        let mut changed = link.clone();
+        changed.tool = "wx_web".into();
+        assert!(manager.read_app_view(&changed).await.is_err());
+        ctx.message_id = Uuid::new_v4();
+        report
+            .execute(json!({"city":"Calgary"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(manager.app_views(ctx.session_id).len(), 2);
+        assert!(manager.disconnect("wx").await);
+        assert!(manager.app_views(ctx.session_id).is_empty());
+        let _ = connected_info(manager.connect_all(&[config]).await);
+        assert!(manager.read_app_view(link).await.is_err());
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn app_view_storage_evicts_old_calls_and_replaces_only_an_exact_repeated_call() {
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT).with_app_views(true);
+    let _ = connected_info(
+        manager
+            .connect_all(&[stdio_config("wx", "app", None)])
+            .await,
+    );
+    let temp = TempDir::new().unwrap();
+    let (mut ctx, _) = allowing_context(&temp);
+    let tool = find_tool(&manager.tools(), "wx_report");
+    tool.execute(json!({}), &ctx).await.unwrap();
+    let original = manager.app_views(ctx.session_id).remove(0);
+    tool.execute(json!({"new":true}), &ctx).await.unwrap();
+    let links = manager.app_views(ctx.session_id);
+    assert_eq!(links.len(), 1);
+    assert!(manager.read_app_view(&original).await.is_err());
+    for i in 0..26 {
+        ctx.call_id = format!("call-{i}");
+        tool.execute(json!({"i":i}), &ctx).await.unwrap();
+    }
+    assert_eq!(manager.app_views(ctx.session_id).len(), 24);
+    assert!(manager.read_app_view(&links[0]).await.is_err());
+    manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn app_only_tools_never_enter_the_model_catalog_even_across_pages() {
     let (manager, info) =
         connected_manager(stdio_config("scope", "audiences", None), SMALL_TIMEOUT).await;
@@ -5675,4 +5824,44 @@ async fn bound_prompt_duplicate_display_names_are_resolved_by_client_id() {
     manager.shutdown().await;
     first.stop().await;
     second.stop().await;
+}
+
+#[tokio::test]
+async fn app_view_cannot_cross_http_session_reinitialization_even_with_reused_id() {
+    for direct in [true, false] {
+        let mock = HttpMock::start(HttpMode::SessionExpiredRead).await;
+        let manager = McpManager::with_timeout(SMALL_TIMEOUT).with_app_views(true);
+        connected_info(manager.connect_all(&[mock.config("remote")]).await);
+        let temp = TempDir::new().unwrap();
+        let (ctx, _) = allowing_context(&temp);
+        let echo = find_tool(&manager.tools(), "remote_echo");
+        echo.execute(json!({"text":"local"}), &ctx).await.unwrap();
+        let link = manager.app_views(ctx.session_id).remove(0);
+        assert!(manager.app_view_target(&link).is_some());
+        if direct {
+            assert!(manager.read_app_view(&link).await.is_err());
+        } else {
+            manager
+                .read_resource("remote", "file:///notes.md")
+                .await
+                .unwrap();
+        }
+        assert!(manager.app_views(ctx.session_id).is_empty());
+        assert!(manager.app_view_target(&link).is_none());
+        assert!(manager.read_app_view(&link).await.is_err());
+        let log = mock.recorded();
+        assert_eq!(
+            log.iter()
+                .filter(|r| r.rpc_method() == Some("initialize"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|r| r.rpc_method() == Some("resources/read"))
+                .count(),
+            if direct { 1 } else { 2 }
+        );
+        manager.shutdown().await;
+    }
 }

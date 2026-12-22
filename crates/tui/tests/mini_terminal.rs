@@ -243,6 +243,7 @@ impl Pty {
         n > 0
     }
 
+    #[track_caller]
     fn wait(&mut self, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
@@ -768,6 +769,45 @@ async fn detailed_mini_footer_only_adds_meter_fields_when_they_fit() {
         assert!(!public.contains(hidden), "{hidden}");
     }
     assert_eq!(public.matches("All done").count(), 1);
+    assert_eq!(server.request_count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detailed_mini_footer_keeps_buffered_steps_and_redraws_free_of_timing_estimates() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    fs::write(
+        paths.data_dir.join("tui-view.json"),
+        r#"{"mini_footer":"detailed","output_rate":true,"turn_summary":"hide"}"#,
+    )
+    .unwrap();
+    let cassette = root.path().join("buffered.jsonl");
+    fs::write(
+        &cassette,
+        include_str!("../../../tests/cassettes/anthropic/same_role_merge.jsonl"),
+    )
+    .unwrap();
+    let server = MockCassetteServer::start(cassette).await;
+    let mut term = Pty::launch(root.path(), server.base_url(), &["--no-replay", "--mono"]);
+    term.wait("Scrollback on");
+    term.send(b"private_request\r");
+    term.wait("merged-ok");
+    term.wait("shown tok 15");
+    term.wait("Scrollback on");
+    term.send(F12);
+    term.wait(ENTER);
+    term.wait("merged-ok");
+    term.send(F12);
+    term.wait("shown tok 15");
+    let public = term.quit();
+    assert_eq!(public.matches("merged-ok").count(), 1);
+    assert!(!public.contains("private_request") && !public.contains("tok/s"));
     assert_eq!(server.request_count(), 1);
     server.shutdown().await;
 }
@@ -2034,14 +2074,22 @@ fn mini_pty_enlarges_shell_permission_without_printing_it_to_scrollback() {
     term.wait("Scrollback on");
     term.send(b"!printf 'PRIVATE_FULLSCREEN_%s\\n' TEST\r");
     term.wait("permission required");
+    // This overlay hides its cursor at the end of each draw. Wait for
+    // the whole frame before resizing or sending the next shortcut, and
+    // distinguish the new bottom border from a pending redraw at the old size.
     term.wait("Full screen");
+    term.wait("\x1b[?25l");
     let opening = term.mark;
     term.send(b"\x06");
     term.wait("Restore");
+    term.wait("\x1b[?25l");
     term.resize(34, 118);
+    term.wait("\x1b[34;1H");
     term.wait("Restore");
+    term.wait("\x1b[?25l");
     term.send(b"\x06");
     term.wait("Full screen");
+    term.wait("\x1b[?25l");
     assert!(!String::from_utf8_lossy(&term.bytes[opening..term.mark]).contains(LEAVE));
     term.send(b"y");
     term.wait("PRIVATE_FULLSCREEN_TEST");

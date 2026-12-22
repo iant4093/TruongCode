@@ -21,6 +21,12 @@ pub(crate) type NotificationHandler = Arc<dyn Fn(McpNotification) + Send + Sync>
 /// JSON-RPC error objects onto [`McpError::Rpc`].
 #[async_trait]
 pub(crate) trait RpcTransport: Send + Sync {
+    /// Changes whenever a stateful HTTP session is replaced, even if the
+    /// peer reuses its session ID. Stdio gets a new transport on restart.
+    fn session_generation(&self) -> u64 {
+        0
+    }
+
     /// Send a request and await the matching response result.
     async fn request(
         &self,

@@ -46,6 +46,7 @@ pub mod export_file;
 mod file_identity;
 pub mod mcp_auth;
 pub mod mcp_import;
+mod mcp_view;
 pub mod open_in;
 pub mod question_tools;
 pub mod questions;
@@ -360,6 +361,7 @@ fn create_main_window<R: tauri::Runtime>(
                 dictation::cancel(window.app_handle());
                 chat_window::disconnect(window.app_handle());
                 settings_window::disconnect(window.app_handle());
+                mcp_view::disconnect(window.app_handle());
                 if let Some(runtime) = window.app_handle().try_state::<Arc<AppRuntime>>() {
                     runtime.disconnect_aside();
                 }
@@ -378,6 +380,7 @@ fn create_main_window<R: tauri::Runtime>(
             trace_window("destroyed");
             chat_window::disconnect(&handle);
             settings_window::disconnect(&handle);
+            mcp_view::disconnect(&handle);
             if let Some(runtime) = handle.try_state::<Arc<AppRuntime>>() {
                 runtime.disconnect_reviews(true);
             }
@@ -391,7 +394,7 @@ fn create_main_window<R: tauri::Runtime>(
 /// Parameterized over the Tauri runtime so the same command table can be
 /// exercised by the mock-runtime IPC tests as well as the real application.
 fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
-    builder
+    mcp_view::attach(builder)
         // The plugins are registered in Rust only: their raw commands are never
         // exposed through `capabilities/default.json`. All update checks,
         // downloads, installs and relaunches go through the two commands below.
@@ -510,6 +513,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             set_auto_resume,
             set_format_on_edit,
             set_openai_decisions,
+            commands::set_local_feature,
             set_session_control,
             set_local_artifacts,
             list_artifacts,
@@ -548,6 +552,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             get_setup_info,
             complete_setup,
             get_composer_menu,
+            commands::list_mcp_app_views,
+            commands::open_mcp_app_view,
             list_mcp_prompts,
             save_custom_command,
             delete_custom_command,

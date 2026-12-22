@@ -122,6 +122,7 @@ pub(super) struct TranscriptDisplay {
     pub image_previews: bool,
     pub session_images: bool,
     pub copy_on_select: bool,
+    pub output_rate: bool,
     separate_exploration: bool,
     summaries: Summaries,
     pub hide_thinking: bool,
@@ -169,6 +170,7 @@ impl Default for TranscriptDisplay {
             image_previews: false,
             session_images: false,
             copy_on_select: false,
+            output_rate: false,
             separate_exploration: false,
             summaries: Summaries::default(),
             hide_thinking: false,
@@ -223,6 +225,7 @@ pub(super) enum Setting {
     Tabs,
     Mouse,
     CopySelection,
+    OutputRate,
     Speed,
     Acceleration,
     Leader,
@@ -252,7 +255,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 41] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -288,6 +291,7 @@ impl Setting {
         Self::TabWidth,
         Self::SessionImages,
         Self::CopySelection,
+        Self::OutputRate,
         Self::MiniReplay,
         Self::MiniReplies,
         Self::MiniFooter,
@@ -316,6 +320,7 @@ impl Setting {
             Self::Tabs => "Tab strip",
             Self::Mouse => "Mouse capture",
             Self::CopySelection => "Copy selection",
+            Self::OutputRate => "Output rate",
             Self::Speed => "Scroll speed",
             Self::Acceleration => "Scroll acceleration",
             Self::Leader => "Ctrl+X timeout",
@@ -368,6 +373,7 @@ impl Setting {
             Self::Hints => "Hide idle prompt shortcuts. F1 opens help. Prompts for approval and busy controls stay visible.",
             Self::Tabs => "Auto shows two or more open tabs. Ctrl+X T still works with the strip hidden.",
             Self::Mouse => "Drag within a message and press Ctrl+Y to copy. Turn capture off for terminal selection. PgUp and PgDn still scroll.",
+            Self::OutputRate => "Estimate tokens per second for the final streamed step in /usage and the Detailed Mini footer. No reading on replay.",
             Self::CopySelection => "Manual requires Ctrl+Y after selection. On release writes to the clipboard when you finish dragging inside one prompt or reply.",
             Self::Speed => "Lines per wheel tick, from 0.25 to 10. Fractions accumulate until a full line is reached.",
             Self::Acceleration => "Quick wheel gestures scroll farther. Pickers still move one item at a time.",
@@ -482,6 +488,7 @@ impl TranscriptDisplay {
                 "image_previews",
                 "session_images",
                 "copy_on_select",
+                "output_rate",
                 "mini_quiet",
                 "diff_continuous",
                 "review_wrap",
@@ -645,6 +652,7 @@ impl TranscriptDisplay {
                 TabStrip::Hidden => "Hidden",
             },
             Setting::Mouse => toggle(self.mouse_capture),
+            Setting::OutputRate => toggle(self.output_rate),
             Setting::CopySelection => {
                 if self.copy_on_select {
                     "On release"
@@ -777,6 +785,7 @@ impl TranscriptDisplay {
                 reverse,
             ),
             Setting::Mouse => self.mouse_capture = !self.mouse_capture,
+            Setting::OutputRate => self.output_rate = !self.output_rate,
             Setting::CopySelection => self.copy_on_select = !self.copy_on_select,
             Setting::Speed => {
                 self.wheel_quarters = if reverse {
@@ -892,6 +901,9 @@ impl AppState {
     }
 
     fn view_changed(&mut self, option: Setting) {
+        if option == Setting::OutputRate {
+            self.usage.clear_rate();
+        }
         if matches!(option, Setting::Verbosity | Setting::Summaries) {
             self.folded_summaries.clear();
         }

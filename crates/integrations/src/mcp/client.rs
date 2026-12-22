@@ -10,7 +10,7 @@ use super::limits::{
     MAX_RESOURCE_TEMPLATES_PER_SERVER,
 };
 use super::prompts::{self, McpPromptInfo, McpPromptResult};
-use super::protocol::{self, McpToolDescriptor, ToolCallOutcome};
+use super::protocol::{self, McpToolDescriptor};
 use super::resources::{self, McpResourceInfo, McpResourceRead, McpResourceTemplateInfo};
 use super::transport::RpcTransport;
 use super::{modern, McpError, McpTransport, MCP_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION};
@@ -36,6 +36,7 @@ pub(crate) struct InitializeOutcome {
 
 /// One initialized MCP session bound to a single server.
 pub(crate) struct McpClient {
+    pub(super) app_views: Option<Arc<super::app_views::Store>>,
     server: String,
     transport: Arc<dyn RpcTransport>,
     pub(super) transport_kind: McpTransport,
@@ -43,13 +44,19 @@ pub(crate) struct McpClient {
 }
 
 impl McpClient {
-    pub(crate) fn new(
+    pub(super) fn session_generation(&self) -> u64 {
+        self.transport.session_generation()
+    }
+
+    pub(super) fn new(
         server: String,
         transport: Arc<dyn RpcTransport>,
         transport_kind: McpTransport,
         modern: bool,
+        app_views: Option<Arc<super::app_views::Store>>,
     ) -> Self {
         Self {
+            app_views,
             server,
             transport,
             transport_kind,
@@ -63,11 +70,20 @@ impl McpClient {
         params: Value,
         schema: Option<&Value>,
     ) -> Result<Value, McpError> {
-        let params = if self.modern {
+        let mut params = if self.modern {
             modern::params(params)
         } else {
             params
         };
+        if self.app_views.is_some() {
+            if self.modern {
+                super::app_views::advertise(
+                    &mut params["_meta"]["io.modelcontextprotocol/clientCapabilities"],
+                );
+            } else if method == "initialize" {
+                super::app_views::advertise(&mut params["capabilities"]);
+            }
+        }
         let result = self.transport.request(method, Some(params), schema).await?;
         if self.modern
             && result
@@ -404,17 +420,20 @@ impl McpClient {
     pub(crate) async fn call_tool(
         &self,
         tool: &str,
-        arguments: Value,
+        arguments: &Value,
         schema: &Value,
-    ) -> Result<ToolCallOutcome, McpError> {
-        let result = self
-            .request(
-                "tools/call",
-                json!({ "name": tool, "arguments": arguments }),
-                Some(schema),
-            )
-            .await?;
-        protocol::parse_tool_call_result(&result)
+    ) -> Result<Value, McpError> {
+        self.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+            Some(schema),
+        )
+        .await
+    }
+
+    pub(super) async fn app_resource(&self, uri: &str) -> Result<Value, McpError> {
+        self.request("resources/read", json!({"uri":uri}), None)
+            .await
     }
 
     pub(crate) async fn close(&self) {

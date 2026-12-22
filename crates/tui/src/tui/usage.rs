@@ -19,6 +19,7 @@ use uuid::Uuid;
 use super::state::{format_tokens, AppState};
 
 pub(super) mod history;
+mod rate;
 
 // Ids must come from an actual model route. History imported from another
 // machine can contain arbitrary strings in StepMeta, even terminal controls.
@@ -81,6 +82,8 @@ impl Route {
 }
 
 struct Step {
+    id: Uuid,
+    rate: Option<rate::Sample>,
     model: String,
     kind: ProviderKind,
     usage: TokenUsage,
@@ -102,6 +105,7 @@ enum Latest {
 
 #[derive(Default)]
 pub(super) struct Usage {
+    clock: Option<rate::Clock>,
     routes: HashMap<String, Profile>,
     pub(super) providers: usize,
     current: Option<Route>,
@@ -148,6 +152,7 @@ impl Usage {
     }
 
     pub(super) fn changed(&mut self) {
+        self.clear_rate();
         self.current = None;
         if matches!(self.latest, Latest::Reading(_)) {
             self.latest = Latest::Changed;
@@ -160,12 +165,14 @@ impl Usage {
 
     pub(super) fn compacted(&mut self, cutoff: Uuid) {
         if self.summaries.insert(cutoff) {
+            self.clear_rate();
             self.latest = Latest::Compacted;
         }
     }
 
     pub(super) fn missed(&mut self) {
         self.partial = true;
+        self.clear_rate();
         self.latest = Latest::Lagged;
     }
 
@@ -321,6 +328,8 @@ impl AppState {
             Latest::Missing
         } else {
             Latest::Reading(Step {
+                id,
+                rate: None,
                 model: model.to_owned(),
                 kind,
                 usage,
@@ -467,6 +476,9 @@ impl AppState {
                 "Prompt cache · {} read · {} written{cache}",
                 step.usage.cache_read_tokens, step.usage.cache_write_tokens
             ));
+            if let Some(rate) = self.output_rate() {
+                lines.push(format!("Output rate · {rate} · last streamed step"));
+            }
         } else {
             let why = if self.worker_parent.is_some() {
                 "worker transcript · view-only"

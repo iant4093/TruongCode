@@ -7,7 +7,7 @@ pub(super) mod quiet;
 pub(super) mod summary;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use super::{
     editor::ProtectedValues,

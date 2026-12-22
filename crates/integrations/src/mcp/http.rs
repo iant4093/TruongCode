@@ -66,6 +66,7 @@ fn session_header(headers: &HeaderMap) -> Option<&str> {
 
 /// Streamable HTTP JSON-RPC transport.
 pub(crate) struct HttpTransport {
+    app_views: bool,
     server: String,
     url: reqwest::Url,
     client: reqwest::Client,
@@ -77,6 +78,7 @@ pub(crate) struct HttpTransport {
     accepted: Arc<AcceptedBearer>,
     auth_order: AtomicU64,
     session_id: StdMutex<Option<String>>,
+    generation: AtomicU64,
     protocol_version: StdMutex<Option<String>>,
     /// T87: handler for server notifications received on SSE/JSON payloads.
     notification_handler: StdMutex<Option<NotificationHandler>>,
@@ -160,9 +162,11 @@ impl HttpTransport {
             client,
             custom_headers,
             oauth,
+            app_views: false,
             accepted: Arc::default(),
             auth_order: AtomicU64::new(0),
             session_id: StdMutex::new(None),
+            generation: AtomicU64::new(0),
             protocol_version: StdMutex::new(None),
             notification_handler: StdMutex::new(None),
             event_stream: StdMutex::new(None),
@@ -174,6 +178,11 @@ impl HttpTransport {
     /// Attach the OAuth token provider after URL validation (T67).
     pub(crate) fn with_oauth(mut self, oauth: Arc<HttpOAuth>) -> Self {
         self.oauth = Some(oauth);
+        self
+    }
+
+    pub(super) fn with_app_views(mut self, enabled: bool) -> Self {
+        self.app_views = enabled;
         self
     }
 
@@ -193,10 +202,14 @@ impl HttpTransport {
 
     fn remember_session(&self, headers: &HeaderMap) {
         if let Some(value) = session_header(headers) {
-            *self
+            let mut current = self
                 .session_id
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(value.to_owned());
+                .unwrap_or_else(PoisonError::into_inner);
+            if current.as_deref() != Some(value) {
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                *current = Some(value.to_owned());
+            }
         }
     }
 
@@ -215,10 +228,14 @@ impl HttpTransport {
     /// Forget the current session so the next request is sent without `Mcp-Session-Id` and
     /// `MCP-Protocol-Version` headers (the 2025-06-18 re-initialization rule).
     fn clear_session(&self) {
-        *self
-            .session_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+        {
+            let mut current = self
+                .session_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            *current = None;
+        }
         *self
             .protocol_version
             .lock()
@@ -232,8 +249,11 @@ impl HttpTransport {
     /// The caller retries the original request exactly once on success.
     async fn reinitialize(&self) -> Result<(), McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let message =
-            protocol::request_message(id, "initialize", Some(protocol::initialize_params()));
+        let mut params = protocol::initialize_params();
+        if self.app_views {
+            super::app_views::advertise(&mut params["capabilities"]);
+        }
+        let message = protocol::request_message(id, "initialize", Some(params));
         let response = self.send_post(&message, "initialize", None).await?;
         let status = response.status();
         if !status.is_success() {
@@ -722,6 +742,10 @@ impl HttpTransport {
 
 #[async_trait]
 impl RpcTransport for HttpTransport {
+    fn session_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     async fn request(
         &self,
         method: &str,
@@ -758,6 +782,15 @@ impl RpcTransport for HttpTransport {
                 );
                 self.clear_session();
                 self.reinitialize().await?;
+                // A view belongs to the original call. Never ask another
+                // session to resolve a private UI URI after a 404.
+                if method == "resources/read"
+                    && message["params"]["uri"]
+                        .as_str()
+                        .is_some_and(super::resources::app_uri)
+                {
+                    return Err(McpError::Protocol("MCP App session expired".into()));
+                }
                 reinitialized = true;
                 continue;
             }
