@@ -16979,6 +16979,54 @@ async fn workspace_file_ipc_commands_search_and_read_are_registered_and_guarded(
     assert_eq!(file["truncated"], false);
     assert_eq!(file["content"], "export function App() {\n  return 1;\n}\n");
 
+    // A location from a language server is always a project-bound text
+    // preview. It cannot silently switch project or fall back to a shell.
+    let workspace = runtime.bootstrap().await.expect("bootstrap").workspace_path;
+    let source = invoke_ipc(
+        &webview,
+        "read_workspace_file",
+        json!({"path": "src/App.tsx", "expectedWorkspace": workspace}),
+    )
+    .expect("bound source");
+    assert_eq!(source, file);
+    std::fs::write(fixture.workspace.join("bytes.txt"), b"binary\0").expect("binary data");
+    for path in ["src", "not-here.rs", "bytes.txt", "../outside.txt"] {
+        invoke_ipc(
+            &webview,
+            "read_workspace_file",
+            json!({"path": path, "expectedWorkspace": workspace}),
+        )
+        .expect_err("unavailable source");
+    }
+    let mixed = invoke_ipc(
+        &webview,
+        "read_workspace_file",
+        json!({
+            "path": "src/App.tsx", "expectedWorkspace": workspace,
+            "terminal": { "id": "demo", "workspace": workspace },
+        }),
+    )
+    .expect_err("mixed sources");
+    assert!(mixed.to_string().contains("single file source"));
+    let next = fixture.add_workspace("other-diagnostics");
+    std::fs::create_dir_all(next.join("src")).expect("second src");
+    std::fs::write(next.join("src/App.tsx"), "different file").expect("second file");
+    runtime
+        .open_workspace(&next.to_string_lossy())
+        .await
+        .expect("switch workspace");
+    for expected in [workspace.as_str(), ""] {
+        for path in ["src/App.tsx", "not-here.rs"] {
+            let stale = invoke_ipc(
+                &webview,
+                "read_workspace_file",
+                json!({"path": path, "expectedWorkspace": expected}),
+            )
+            .expect_err("reject stale project before looking up either file");
+            assert!(stale.to_string().contains("workspace changed"));
+        }
+    }
+
     // Paths escaping the workspace are rejected cleanly over IPC too.
     let error = invoke_ipc(
         &webview,

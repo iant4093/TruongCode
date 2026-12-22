@@ -191,8 +191,8 @@ fn header_tokens(request: &CompletionRequest) -> u64 {
 
 pub(super) fn messages(rows: &[Message]) -> u64 {
     rows.iter()
-        .flat_map(|row| &row.parts)
-        .fold(0_u64, |total, part| {
+        .flat_map(|row| row.parts.iter().map(move |part| (row, part)))
+        .fold(0_u64, |total, (row, part)| {
             let count = match part {
                 MessagePart::Text { text } | MessagePart::Reasoning { text, .. } => {
                     tokens(units(text))
@@ -205,6 +205,11 @@ pub(super) fn messages(rows: &[Message]) -> u64 {
                     .saturating_add(IMAGE_TOKENS.saturating_mul(images.len() as u64)),
                 MessagePart::Image { .. } => IMAGE_TOKENS,
                 MessagePart::Document { .. } => PDF_TOKENS,
+                // The compacted input replaces the visible conversation, unlike
+                // ordinary reasoning receipts which accompany already-counted text.
+                MessagePart::ProviderReplay(state) if super::view::native_row(row) => {
+                    tokens(json_units(&state.data))
+                }
                 MessagePart::StepMeta { .. } | MessagePart::ProviderReplay(_) => 0,
             };
             total.saturating_add(count)

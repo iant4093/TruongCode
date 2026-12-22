@@ -16,6 +16,8 @@ mod deepseek;
 mod google;
 mod interactions;
 mod mistral;
+mod native_compaction;
+pub use native_compaction::supports_native_compaction;
 mod openrouter;
 mod responses_patch;
 mod responses_request;
@@ -114,7 +116,7 @@ impl Protocol {
             Self::Interactions(scope) => return scope.encode(request),
             Self::Mistral(scope) => Some(ChatWire::Mistral(Some(scope))),
             Self::OpenRouter(scope) => Some(ChatWire::OpenRouter(scope)),
-            Self::Responses { scope, .. } => return Ok(responses_request::encode(request, scope)),
+            Self::Responses { scope, .. } => return responses_request::encode(request, scope),
         };
         encode_for_endpoint(request, endpoint, wire)
     }
@@ -123,7 +125,8 @@ impl Protocol {
         match self {
             Self::Responses { scope, .. } => {
                 let encrypted = body["input"].as_array()?.iter().any(|item| {
-                    item["type"] == "reasoning" && item["encrypted_content"].is_string()
+                    matches!(item["type"].as_str(), Some("reasoning" | "compaction"))
+                        && item["encrypted_content"].is_string()
                 });
                 if encrypted {
                     Some(PrivateHistory::Responses)
@@ -522,6 +525,10 @@ impl Provider for OpenAiCompatProvider {
 
     fn uses_direct_pricing(&self, provider: &str) -> bool {
         self.provider_id == provider && usage::direct(provider, &self.config.base_url)
+    }
+
+    fn native_compactor(&self, model: &str) -> Option<&dyn opencode_core::agent::NativeCompactor> {
+        self.compaction_available(model).then_some(self)
     }
 
     fn supports_fast_mode(&self, model: &str) -> bool {

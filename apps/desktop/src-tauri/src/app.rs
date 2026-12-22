@@ -5509,10 +5509,16 @@ impl AppRuntime {
     async fn read_preview<T: Send + 'static>(
         &self,
         path: &str,
+        expected_workspace: Option<&str>,
         read: impl FnOnce(&std::path::Path, &str) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
         let runtime = self.require_runtime().await?;
+        // A diagnostic belongs to the project that produced it. Bind before
+        // queueing, then retain this exact runtime across the wait and read.
+        if expected_workspace.is_some_and(|key| key.is_empty() || key != runtime.workspace_key) {
+            return Err("The workspace changed while opening the preview.".to_owned());
+        }
         let permit = SLOTS
             .acquire()
             .await
@@ -5540,9 +5546,17 @@ impl AppRuntime {
     pub async fn read_workspace_file(
         &self,
         path: &str,
+        expected_workspace: Option<&str>,
     ) -> Result<crate::workspace_files::WorkspaceFileContent, String> {
-        self.read_preview(path, crate::workspace_files::read_file)
-            .await
+        let file = self
+            .read_preview(path, expected_workspace, crate::workspace_files::read_file)
+            .await?;
+        if expected_workspace.is_some()
+            && (file.path != path || file.binary || file.office.is_some())
+        {
+            return Err("The reported source file is unavailable.".to_owned());
+        }
+        Ok(file)
     }
 
     /// T59/T83 FileViewer media preview: read an allowlisted workspace-relative
@@ -5553,7 +5567,7 @@ impl AppRuntime {
         &self,
         path: &str,
     ) -> Result<crate::workspace_files::WorkspaceMedia, String> {
-        self.read_preview(path, crate::workspace_files::read_media)
+        self.read_preview(path, None, crate::workspace_files::read_media)
             .await
     }
 
@@ -11118,7 +11132,8 @@ async fn workspace_files_in_flight_preview_cannot_follow_a_workspace_switch() {
     let task = tokio::spawn({
         let app = Arc::clone(&app);
         async move {
-            app.read_preview("example.txt", move |root, path| {
+            let key = app.bootstrap().await.expect("bootstrap").workspace_path;
+            app.read_preview("example.txt", Some(&key), move |root, path| {
                 let file = crate::workspace_files::read_file(root, path)?;
                 assert_eq!(file.content, "previous");
                 started.send(()).expect("notify");
@@ -11138,7 +11153,7 @@ async fn workspace_files_in_flight_preview_cannot_follow_a_workspace_switch() {
     let error = task.await.expect("task").expect_err("wrong owner");
     assert!(error.contains("workspace changed"));
     assert_eq!(
-        app.read_workspace_file("example.txt")
+        app.read_workspace_file("example.txt", None)
             .await
             .expect("current")
             .content,

@@ -57,14 +57,27 @@ pub(crate) fn provider_visible_messages(history: &[Message]) -> Vec<Message> {
     for (index, message) in history.iter().enumerate() {
         // A prior summary was appended *after* a retained exchange. A
         // later cutoff may therefore precede that superseded summary.
-        if index > cutoff_index
-            && index != compaction_index
-            && !matches!(message.parts.as_slice(), [MessagePart::Compaction { .. }])
-        {
+        if index > cutoff_index && index != compaction_index && !summary_row(message) {
             view.push(message.clone());
         }
     }
     view
+}
+
+/// Native checkpoints exist only in the runner's current history. They
+/// use the same cutoff rules as persisted summaries and a private payload.
+pub(super) fn native_row(message: &Message) -> bool {
+    matches!(
+        message.parts.as_slice(),
+        [
+            MessagePart::Compaction { .. },
+            MessagePart::ProviderReplay(_)
+        ]
+    )
+}
+
+pub(super) fn summary_row(message: &Message) -> bool {
+    matches!(message.parts.as_slice(), [MessagePart::Compaction { .. }]) || native_row(message)
 }
 
 /// An interrupted step can incur a charge without a usable reply. Keep
@@ -164,9 +177,7 @@ pub(crate) fn has_uncompacted_messages(history: &[Message]) -> bool {
                 return true;
             };
             history.iter().enumerate().any(|(index, message)| {
-                index > cutoff_index
-                    && index != compaction_index
-                    && !matches!(message.parts.as_slice(), [MessagePart::Compaction { .. }])
+                index > cutoff_index && index != compaction_index && !summary_row(message)
             })
         }
     }

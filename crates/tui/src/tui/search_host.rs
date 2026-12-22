@@ -23,7 +23,7 @@ use crate::tui::{
         MAX_WORKSPACE_FILES,
     },
     editor,
-    file_search::{mention_query, rank, Access, Status, Target},
+    file_search::{mention_query, rank, Access, Pick, Status, Target},
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(110);
@@ -400,6 +400,7 @@ impl Host {
                 })
                 .collect();
             *selected = 0;
+            self.state.file_menu.recent_rows(listing.recent_rows());
             self.state.file_menu.status = if partial {
                 Status::Partial
             } else {
@@ -492,13 +493,17 @@ impl Host {
             .review_editor_lines(self.session_id, &ctx.path, ctx.lines());
     }
 
-    async fn current_file_candidate(&self, path: &str) -> bool {
+    async fn current_file_candidate(
+        &self,
+        path: &str,
+        guard: impl FnOnce() -> bool + Send + 'static,
+    ) -> bool {
         let Some(access) = Access::new(&self.runner) else {
             return false;
         };
         let scope = access.clone();
         let path = path.to_owned();
-        let worker = tokio::task::spawn_blocking(move || included_now(&scope, &path));
+        let worker = tokio::task::spawn_blocking(move || guard() && included_now(&scope, &path));
         let accepted = matches!(
             tokio::time::timeout(Duration::from_millis(300), worker).await,
             Ok(Ok(true))
@@ -507,8 +512,55 @@ impl Host {
         accepted
     }
 
+    async fn forget_selected_directory(
+        &mut self,
+        target: &Target,
+        index: usize,
+        label: &str,
+        deadline: std::time::Instant,
+    ) {
+        if !target.directory
+            || !target.query.is_empty()
+            || !self.state.file_menu.is_recent(index)
+            || !self.file_owner(target)
+            || !self.current_listing()
+            || std::time::Instant::now() >= deadline
+        {
+            self.clear_file_results(Status::Unavailable);
+            return;
+        }
+        let Some(relative) = self.recent_destination(index, label) else {
+            return;
+        };
+        let paths = self.runtime.loaded.paths.clone();
+        let policy = self.runtime.loaded.config.permission_rules().to_vec();
+        let current = self
+            .current_file_candidate(relative, move || {
+                opencode_integrations::config::load_config(&paths)
+                    .is_ok_and(|config| config.permission_rules() == policy)
+            })
+            .await;
+        if !current
+            || !self.file_owner(target)
+            || std::time::Instant::now() >= deadline
+            || self.forget_directory(index, label).is_none()
+        {
+            self.clear_file_results(Status::Unavailable);
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Directory or permissions changed. Refresh the suggestions.",
+            );
+            return;
+        }
+        self.clear_file_results(Status::Idle);
+        // Keep feedback above the refreshed rows. A transcript notice
+        // could be hidden underneath a still-open directory popup.
+        self.state.file_menu.forgot_recent = true;
+        self.sync_file_search();
+    }
+
     pub(super) async fn choose_workspace_file(&mut self, id: Uuid) {
-        let Some((target, index, path, expand)) = self.state.file_menu.consume(id) else {
+        let Some((target, index, path, pick)) = self.state.file_menu.consume(id) else {
             return;
         };
         if self.state.file_menu.needs_frame
@@ -518,6 +570,14 @@ impl Host {
         {
             return;
         }
+        let expand = match pick {
+            Pick::Fill { expand } => expand,
+            Pick::Forget { deadline } => {
+                self.forget_selected_directory(&target, index, &path, deadline)
+                    .await;
+                return;
+            }
+        };
         if target.directory {
             if !self.file_owner(&target) || self.fill_directory(&target, &path, expand).is_none() {
                 self.clear_file_results(Status::Unavailable);
@@ -545,7 +605,7 @@ impl Host {
         self.file_index.cancel();
         if !self.file_owner(&target)
             || self.check_excerpt_text(&[&path]).is_err()
-            || !self.current_file_candidate(&path).await
+            || !self.current_file_candidate(&path, || true).await
             || !self.file_owner(&target)
             || self.check_excerpt_text(&[&path]).is_err()
         {

@@ -2996,3 +2996,49 @@ fn final_provider_override_controls_inherited_capabilities_and_model_positions()
     assert_eq!(&merged.models[..base.models.len()], &base.models);
     assert_eq!(&merged.models[base.models.len()..], &[replacement, custom]);
 }
+
+#[test]
+fn provider_native_compaction_is_opt_in_and_can_only_be_selected_globally() {
+    let f = Fixture::new();
+    assert!(f.load().config.native_compaction_models.is_empty());
+    f.write_project("[compaction]\nnative_models=['untrusted']");
+    assert!(f.load().config.native_compaction_models.is_empty());
+    f.write_global("[compaction]\nnative_models=['gpt-6.3-astra','gpt-6-luna']");
+    for project in [
+        "native_models=['other']",
+        "native_models=true",
+        "native_models=['*']",
+        "native_models=[]",
+    ] {
+        f.write_project(&format!("[compaction]\n{project}\nauto=false"));
+        let config = f.load().config;
+        assert_eq!(
+            config.native_compaction_models,
+            ["gpt-6.3-astra", "gpt-6-luna"]
+        );
+        assert_eq!(config.auto_compaction, AutoCompaction::Manual);
+    }
+    for bad in [
+        "'all'",
+        "true",
+        "['*']",
+        "['']",
+        "[42]",
+        "[' one']",
+        "['a','a']",
+        "['a/b']",
+        "['private token']",
+    ] {
+        f.write_global(&format!("[compaction]\nnative_models={bad}"));
+        let err = f.load_result().unwrap_err();
+        assert!(!err.to_string().contains("private token"));
+    }
+    let many = (0..33)
+        .map(|i| format!("'model-{i}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    f.write_global(&format!("[compaction]\nnative_models=[{many}]"));
+    assert!(f.load_result().is_err());
+    f.write_global("[compaction]\nnative_models=[]");
+    assert!(f.load().config.native_compaction_models.is_empty());
+}

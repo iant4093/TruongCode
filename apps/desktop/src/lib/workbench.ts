@@ -32,6 +32,7 @@ import type {
   WorkspaceSnapshot,
 } from '../contract';
 import { displaySummary, projectTodos, reconcileTodos, restoreTodos, type TodoView } from './todos';
+import { updateDiagnostics } from './lspDiagnostic';
 import { rootSessionIdFor } from './accessMode';
 import { recentReceipts, validExternalPrompt, type ExternalPrompt, type PromptReceipts } from './sessionHandoff';
 import { afterCompaction, emptyContext, measureStep, restoreContext, type ContextHistory } from './contextUsage';
@@ -941,7 +942,11 @@ export function stateFromSnapshot(
       restoreTodos(displayed?.id ?? null, snapshot.messages),
       fresh || options.resetTodos ? undefined : previous,
     ),
-    diagnostics: fresh ? {} : base.diagnostics,
+    // A same-project resync may still replace the displayed chat, even
+    // when the caller did not request a fresh reset. Never retarget a row.
+    diagnostics: !fresh && displayed && base.workspacePath === snapshot.workspace_path &&
+      base.activeSessionId === displayed.id && base.activeSession?.created_at === displayed.created_at &&
+      activeSession?.created_at === displayed.created_at ? base.diagnostics : {},
     // T70: a resync must not drop permission prompts still pending for other
     // concurrent sessions; prompts are resolved by id through permission events.
     permissions: fresh ? [] : (previous?.permissions ?? []),
@@ -1502,9 +1507,11 @@ export function applyAgentEvent(
       );
     }
     case 'diagnostics_updated':
+      // A late language-server report cannot claim an idle, untitled draft.
+      if (state.activeSessionId === null && !state.busy && state.streamingTurnId === null) return state;
       return {
         ...scoped,
-        diagnostics: { ...scoped.diagnostics, [event.path]: event.diagnostics },
+        diagnostics: updateDiagnostics(scoped.diagnostics, event.path, event.diagnostics),
       };
     case 'context_compacted': {
       if (!acceptsStreamingEvents(scoped)) {

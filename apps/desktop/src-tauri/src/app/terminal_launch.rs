@@ -93,7 +93,7 @@ impl AppRuntime {
         let project = self.terminal_project().await?;
         let original = Arc::clone(&project);
         let file = self
-            .read_preview(path, move |root, raw| {
+            .read_preview(path, Some(&project.workspace_key), move |root, raw| {
                 terminals.read_link(&original, root, &link, raw)
             })
             .await?;

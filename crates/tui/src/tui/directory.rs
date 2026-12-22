@@ -32,6 +32,7 @@ struct Chosen {
 #[derive(Clone)]
 struct Choice {
     label: String,
+    recent: bool,
     relative: String,
     stamp: DirectoryId,
 }
@@ -122,6 +123,14 @@ impl Listing {
         (paths, partial)
     }
 
+    pub(super) fn recent_rows(&self) -> Vec<usize> {
+        self.choices
+            .iter()
+            .enumerate()
+            .filter_map(|(i, choice)| choice.recent.then_some(i))
+            .collect()
+    }
+
     pub(super) fn publish(
         &mut self,
         raw: &str,
@@ -132,7 +141,8 @@ impl Listing {
             return None;
         }
         let path = access.ctx.workspace_root.join(raw.strip_suffix('/')?);
-        let mut label = if self.recent.contains(&path) {
+        let recent = self.recent.contains(&path);
+        let mut label = if recent {
             relative_to(&self.cwd, &path)?
         } else {
             let name = path.file_name()?.to_str()?;
@@ -155,6 +165,7 @@ impl Listing {
         }
         self.choices.push(Choice {
             label: label.clone(),
+            recent,
             relative: raw.to_owned(),
             stamp: directory_id(&path).ok()?,
         });
@@ -284,6 +295,29 @@ impl Host {
             return None;
         }
         destination.to_str().map(str::to_owned)
+    }
+
+    pub(super) fn recent_destination(&self, index: usize, label: &str) -> Option<&str> {
+        let listing = self.file_index.directories.listing.as_ref()?;
+        let item = listing.choices.get(index)?;
+        (item.recent && item.label == label).then_some(item.relative.as_str())
+    }
+
+    pub(super) fn forget_directory(&mut self, index: usize, label: &str) -> Option<()> {
+        let listing = self.file_index.directories.listing.as_ref()?;
+        let item = listing.choices.get(index)?;
+        if !item.recent || item.label != label {
+            return None;
+        }
+        let destination = self.verified_destination(&listing.cwd, listing.cwd_identity, item)?;
+        // Recents live only in this workspace index. An ordinary child
+        // may still be offered by the next scan, without its ranking.
+        let recent = &mut self.file_index.directories.recent;
+        let position = recent
+            .iter()
+            .position(|path| path == Path::new(&destination))?;
+        recent.remove(position);
+        Some(())
     }
 
     pub(super) fn fill_directory(

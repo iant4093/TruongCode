@@ -389,6 +389,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
             && state.pending_secret.is_none();
     }
     let (viewport, modals) = draw_frame(frame, state, true);
+    state.bind_recent(modals.file_path.as_ref().and_then(|shown| shown.recent));
     if matches!(state.overlay, Overlay::Files { .. }) {
         // Use the actual painted popup. Images and status rows can shrink
         // its available height independently of the composer's text.
@@ -1951,8 +1952,13 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         Overlay::Files { .. } if state.file_menu.awaiting_scan() => {
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
-        Overlay::Files { query, .. } if state.file_menu.directory => {
+        Overlay::Files {
+            query, selected, ..
+        } if state.file_menu.directory => {
             add_key_hint(&mut spans, "↑ ↓", "select", theme);
+            if query.is_empty() && state.file_menu.is_recent(*selected) {
+                add_key_hint(&mut spans, "Ctrl+D", "forget recent", theme);
+            }
             add_key_hint(&mut spans, "Tab", "browse folder", theme);
             let action = if state.file_menu.navigated || query.is_empty() {
                 "insert path"
@@ -2512,6 +2518,7 @@ struct PopupChrome {
 
 struct FilePaint {
     preview: Option<PathPage>,
+    recent: Option<bool>,
 }
 
 fn render_completion_popups(
@@ -2748,7 +2755,22 @@ fn render_file_popup(
     };
     let directory = state.file_menu.directory;
     let picking = !directory || query.is_empty() || state.file_menu.navigated;
-    let title = if let Some(page) = paths.page.filter(|page| page.count > 1) {
+    let recent = query.is_empty()
+        && state.file_menu.is_recent(selected)
+        && matches.get(selected).is_some()
+        && rect.width >= 40
+        && paths.page.is_none_or(|page| page.count == 1);
+    let confirm = recent && state.confirming_forget();
+    let title = if confirm {
+        " Ctrl+D again to forget suggestion ".to_owned()
+    } else if directory
+        && state.file_menu.forgot_recent
+        && matches!(state.file_menu.status, Status::Ready | Status::Partial)
+        && paths.page.is_none_or(|page| page.count == 1)
+        && rect.width >= 40
+    {
+        " /cd · Forgot the recent directory ".to_owned()
+    } else if let Some(page) = paths.page.filter(|page| page.count > 1) {
         let keys = if rect.width < 22 {
             "Pg↑ Pg↓"
         } else {
@@ -2817,6 +2839,10 @@ fn render_file_popup(
                 spans.push(path_span(shown.to_string(), false, is_selected, theme));
             }
             let mut line = Line::from(spans);
+            if directory && state.file_menu.is_recent(position) && line.width() + 8 <= inner_width {
+                line.spans
+                    .push(Span::styled("  recent", theme.muted_style()));
+            }
             if is_selected {
                 let padding = inner_width.saturating_sub(line.width());
                 if padding > 0 {
@@ -2839,6 +2865,7 @@ fn render_file_popup(
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
     Some(FilePaint {
         preview: paths.page,
+        recent: (recent && inner_height > 0).then_some(confirm),
     })
 }
 

@@ -282,6 +282,13 @@ impl AppState {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
+        let forget = key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('d' | 'D'))
+            && self.file_menu.directory
+            && matches!(&self.overlay,Overlay::Files{query,..} if query.is_empty());
+        if !forget || !self.prompt_available() {
+            self.file_menu.cancel_forget();
+        }
         self.clear_variant_request();
         self.suppress_repeat &= key.kind == KeyEventKind::Repeat;
         if self.suppress_repeat {
@@ -610,6 +617,13 @@ impl AppState {
                 self.open_navigation(false, "");
             }
             return Vec::new();
+        }
+        if forget {
+            return if key.kind == KeyEventKind::Press {
+                self.forget_recent(now)
+            } else {
+                Vec::new()
+            };
         }
         if self.edit_draft(key, cfg!(windows)) {
             return Vec::new();

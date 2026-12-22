@@ -729,6 +729,24 @@ describe('todos, diagnostics and compaction events', () => {
     expect(state.diagnostics['src/a.rs']).toEqual([]);
   });
 
+  it('never retargets a diagnostic to another project, replacement session or idle draft', () => {
+    const event: AgentEvent = {
+      type: 'diagnostics_updated', session_id: SESSION_ID, path: 'src/lib.rs',
+      diagnostics: [{ path: 'src/lib.rs', line: 2, column: 1, severity: 'error', message: 'unexpected' }],
+    };
+    const current = apply(baseState(), event);
+    expect(current.diagnostics['src/lib.rs']).toHaveLength(1);
+    expect(stateFromSnapshot(snapshot(), current).diagnostics).toBe(current.diagnostics);
+    for (const next of [
+      snapshot({ workspace_path: '/work/other' }),
+      snapshot({ session: session({ id: SESSION_ID_2 }) }),
+      snapshot({ session: session({ created_at: NOW + 1 }) }),
+      snapshot({ session: null, sessions: [] }),
+    ]) expect(stateFromSnapshot(next, current).diagnostics).toEqual({});
+    const draft = stateFromSnapshot(snapshot({ session: null, sessions: [] }));
+    expect(apply(draft, event)).toBe(draft);
+  });
+
   it('appends a compaction block in the current turn', () => {
     let state = beginOptimisticTurn(baseState(), 'Long task', NOW);
     state = apply(state, textDelta('first part'), NOW + 1);

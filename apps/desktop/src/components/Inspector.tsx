@@ -26,6 +26,9 @@ import {
   todoProgress,
   type ToolStepView,
 } from '../lib/ledger';
+import {
+  DIAGNOSTIC_FILES, DIAGNOSTIC_ROWS, diagnosticFile, diagnosticLocation, type DiagnosticTarget,
+} from '../lib/lspDiagnostic';
 import type { TodoSummary } from '../lib/todos';
 import { formatDuration, summarizeToolCall } from '../lib/format';
 import { toolStatusLabel, toolStatusTone } from '../lib/view';
@@ -86,6 +89,100 @@ function todoStatusLabel(status: TodoStatus): string {
   }
 }
 
+interface DiagnosticActions {
+  scope: string;
+  workspace: string;
+  open: (issue: DiagnosticTarget, anchor: HTMLButtonElement) => void;
+}
+
+// Do not reuse a focused or pressed button for a replacement issue at
+// the same list index. Entries disappear with the corresponding report.
+const issueKeys = new WeakMap<LspDiagnostic, number>();
+let nextIssueKey = 0;
+function issueKey(row: LspDiagnostic): number {
+  const key = issueKeys.get(row) ?? ++nextIssueKey;
+  issueKeys.set(row, key);
+  return key;
+}
+
+const PAGE_SIZE = 16;
+const DiagnosticSection = memo(function DiagnosticSection({
+  reports, actions,
+}: { reports: Record<string, LspDiagnostic[]>; actions?: DiagnosticActions }) {
+  const [page, setPage] = useState(0);
+  const { total } = countDiagnostics(reports);
+  if (!total) return null;
+  const number = Math.min(page, Math.ceil(total / PAGE_SIZE) - 1);
+  const first = number * PAGE_SIZE;
+  const last = Math.min(first + PAGE_SIZE, total);
+  const entries = Object.entries(reports);
+  const limited = entries.length >= DIAGNOSTIC_FILES || entries.some(([, list]) => list.length >= DIAGNOSTIC_ROWS);
+  let index = 0;
+  return (
+    <section className="inspector-section" aria-labelledby="inspector-diag-title">
+      <div className="inspector-section-head">
+        <h3 id="inspector-diag-title">Diagnostics</h3>
+        <span className="muted tabular" role="status">
+          {total > PAGE_SIZE && (first + 1) + '–' + last + ' of '}{total} {total === 1 ? 'issue' : 'issues'}
+        </span>
+      </div>
+      {limited && <p className="inspector-note muted">
+        Showing up to {DIAGNOSTIC_ROWS} issues per file from {DIAGNOSTIC_FILES} recent files.
+      </p>}
+      {total > PAGE_SIZE && <div className="row diag-pages">
+        <button className="button button-quiet" type="button" disabled={!number}
+          onClick={() => setPage(number - 1)}>Previous issues</button>
+        <button className="button button-quiet" type="button" disabled={last >= total}
+          onClick={() => setPage(number + 1)}>Next issues</button>
+      </div>}
+      <div className="diag-list">
+        {entries.map(([report, rows]) => {
+          const start = index;
+          index += rows.length;
+          if (!rows.length || start >= last || index <= first) return null;
+          const path = actions && diagnosticFile(actions.workspace, report);
+          return (
+            <div className="diag-group" key={report}>
+              <div className="diag-path mono" title={path ?? undefined}>{path ?? 'Source unavailable'}</div>
+              <ul className="diag-items">
+                {rows.slice(Math.max(0, first - start), last - start).map((row) => {
+                  const key = issueKey(row);
+                  const target = { report, row };
+                  const location = actions && diagnosticLocation(actions.workspace, reports, target);
+                  const label = 'Line ' + row.line + ', column ' + row.column;
+                  return (
+                    <li key={key} className={'diag diag-' + row.severity}>
+                      <span className="diag-icon"><SeverityIcon severity={row.severity} /></span>
+                      <span className="diag-text">
+                        <span className="diag-message" id={'diag-message-' + key}>
+                          {!location && <span className="sr-only">{row.severity} </span>}
+                          {row.message}
+                        </span>
+                        <span className="diag-loc muted">
+                          {location && actions ? (
+                            <button className="diag-open" type="button"
+                              aria-describedby={'diag-message-' + key}
+                              aria-label={'Open ' + location.path + ', ' + label + ' · ' + row.severity}
+                              onClick={(event) => actions.open(target, event.currentTarget)}>
+                              {label}
+                            </button>
+                          ) : label}
+                          {row.source ? ' · ' + row.source : ''}
+                          {row.code ? ' · ' + row.code : ''}
+                        </span>
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+});
+
 export interface InspectorProps {
   open: boolean;
   tool: ToolStepView | null;
@@ -94,9 +191,12 @@ export interface InspectorProps {
   revealPlan?: (target: HTMLElement) => void;
   warnings: readonly string[];
   diagnostics: Record<string, LspDiagnostic[]>;
+  diagnosticActions?: DiagnosticActions;
 }
 
-function InspectorImpl({ open, tool, todos, todoSummary, revealPlan, warnings, diagnostics }: InspectorProps) {
+function InspectorImpl({
+  open, tool, todos, todoSummary, revealPlan, warnings, diagnostics, diagnosticActions,
+}: InspectorProps) {
   const planRef = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     if (open && planRef.current) revealPlan?.(planRef.current);
@@ -116,8 +216,6 @@ function InspectorImpl({ open, tool, todos, todoSummary, revealPlan, warnings, d
         ? 'in flight'
         : '—'
     : '';
-  const diagnosticCounts = countDiagnostics(diagnostics);
-  const diagnosticEntries = Object.entries(diagnostics).filter(([, list]) => list.length > 0);
   const plan = todoSummary ?? todoProgress(todos);
   const planPercent = plan.total > 0 ? Math.round((plan.done / plan.total) * 100) : 0;
   const effectiveTab: InspectorTab = tab === 'diff' && !hasDiff ? 'output' : tab;
@@ -268,7 +366,7 @@ function InspectorImpl({ open, tool, todos, todoSummary, revealPlan, warnings, d
                 </p>
               )}
             </section>
-          ) : !revealPlan && (
+          ) : !revealPlan && !Object.values(diagnostics).some((rows) => rows.length) && (
             <EmptyState
               className="inspector-empty"
               icon={<Wrench size={20} aria-hidden="true" />}
@@ -321,45 +419,8 @@ function InspectorImpl({ open, tool, todos, todoSummary, revealPlan, warnings, d
             </section>
           )}
 
-          {diagnosticEntries.length > 0 && (
-            <section className="inspector-section" aria-labelledby="inspector-diag-title">
-              <div className="inspector-section-head">
-                <h3 id="inspector-diag-title">Diagnostics</h3>
-                <span className="muted tabular">
-                  {diagnosticCounts.total} {diagnosticCounts.total === 1 ? 'issue' : 'issues'}
-                </span>
-              </div>
-              <div className="diag-list">
-                {diagnosticEntries.map(([path, list]) => (
-                  <div className="diag-group" key={path}>
-                    <div className="diag-path mono" title={path}>
-                      {path}
-                    </div>
-                    <ul className="diag-items">
-                      {list.map((diagnostic, index) => (
-                        <li
-                          key={`${path}:${index}`}
-                          className={`diag diag-${diagnostic.severity}`}
-                        >
-                          <span className="diag-icon">
-                            <SeverityIcon severity={diagnostic.severity} />
-                          </span>
-                          <span className="diag-text">
-                            <span className="diag-message">{diagnostic.message}</span>
-                            <span className="diag-loc muted">
-                              line {diagnostic.line}, col {diagnostic.column}
-                              {diagnostic.source ? ` · ${diagnostic.source}` : ''}
-                              {diagnostic.code ? ` · ${diagnostic.code}` : ''}
-                            </span>
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ))}
-              </div>
-            </section>
-          )}
+          {open && <DiagnosticSection key={diagnosticActions?.scope}
+            reports={diagnostics} actions={diagnosticActions} />}
 
           {warnings.length > 0 && (
             <section className="inspector-section" aria-labelledby="inspector-warn-title">

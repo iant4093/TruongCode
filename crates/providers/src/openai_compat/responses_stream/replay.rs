@@ -96,6 +96,18 @@ impl Scope {
         }
     }
 
+    /// The replacement window and its canonical history are authenticated
+    /// separately so encoding a foreground step need not carry the old chat.
+    pub(in crate::openai_compat) fn checkpoint_tag(
+        &self,
+        value: &impl Serialize,
+    ) -> Option<blake3::Hash> {
+        let mut hasher = blake3::Hasher::new_keyed(&self.key);
+        hasher.update(b"TruongCode Responses compacted window v1");
+        serde_json::to_writer(&mut hasher, value).ok()?;
+        Some(hasher.finalize())
+    }
+
     // Bind each payload to the assistant content and calls. Edits and
     // partially saved turns then fall back to ordinary history without
     // stale items. No stable credential fingerprint is stored.

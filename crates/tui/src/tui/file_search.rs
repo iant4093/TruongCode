@@ -16,6 +16,9 @@ use super::{
     state::{AppState, Effect, Overlay},
 };
 
+mod recent;
+pub(super) use recent::Pick;
+
 pub(super) const MAX_QUERY: usize = 2048;
 
 pub(super) fn valid_query(query: &str) -> bool {
@@ -203,12 +206,14 @@ pub(super) struct Menu {
     pub(super) guarded: bool,
     /// True only for built-in /cd arguments, never explicit @ mentions.
     pub(super) directory: bool,
+    pub(super) forgot_recent: bool,
     pub(super) status: Status,
     pub(super) navigated: bool,
     pub(super) needs_frame: bool,
     pub(super) preview: Option<PathPage>,
     generation: u64,
-    pick: Option<(Uuid, Target, usize, String, bool)>,
+    pick: Option<(Uuid, Target, usize, String, Pick)>,
+    recents: recent::Recents,
     pub(super) folder: Option<(usize, String)>,
 }
 
@@ -236,6 +241,7 @@ impl Menu {
         };
         if index != page.index {
             page.index = index;
+            self.clear_recent_view();
             self.pick = None;
             self.needs_frame = self.guarded;
         }
@@ -243,12 +249,14 @@ impl Menu {
     }
 
     pub(super) fn invalidate_view(&mut self) {
+        self.clear_recent_view();
         self.preview = None;
         self.pick = None;
         self.needs_frame = self.guarded;
     }
 
     pub(super) fn navigate(&mut self, has_matches: bool) {
+        self.clear_recent_view();
         // A different selection may replace a wrapped path or move the
         // window of visible names. Do not accept the old presentation.
         if self.preview.is_some() {
@@ -256,20 +264,23 @@ impl Menu {
         }
         self.pick = None;
         self.navigated = has_matches;
+        self.forgot_recent = false;
     }
 
     pub(super) fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.recents = Default::default();
         self.pick = None;
         self.folder = None;
         self.directory = false;
+        self.forgot_recent = false;
         self.status = Status::Idle;
         self.navigated = false;
         self.preview = None;
         self.needs_frame = false;
     }
 
-    pub(super) fn consume(&mut self, id: Uuid) -> Option<(Target, usize, String, bool)> {
+    pub(super) fn consume(&mut self, id: Uuid) -> Option<(Target, usize, String, Pick)> {
         if self
             .pick
             .as_ref()
@@ -277,8 +288,8 @@ impl Menu {
         {
             return None;
         }
-        let (_, target, selection, path, expand) = self.pick.take()?;
-        Some((target, selection, path, expand))
+        let (_, target, selection, path, pick) = self.pick.take()?;
+        Some((target, selection, path, pick))
     }
 }
 
@@ -450,7 +461,7 @@ impl AppState {
             return Vec::new();
         }
         let id = Uuid::new_v4();
-        self.file_menu.pick = Some((id, target, selected, path.to_owned(), expand));
+        self.file_menu.pick = Some((id, target, selected, path.to_owned(), Pick::Fill { expand }));
         vec![Effect::ChooseWorkspaceFile(id)]
     }
 

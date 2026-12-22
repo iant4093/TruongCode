@@ -8,11 +8,13 @@ use super::{
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-pub(super) fn encode(request: &CompletionRequest, scope: &Scope) -> Value {
-    let mut input = Vec::new();
-    let mut start = 0;
+pub(super) fn encode(
+    request: &CompletionRequest,
+    scope: &Scope,
+) -> Result<Value, super::ProviderError> {
+    let (mut input, mut start) = super::native_compaction::restore_input(&request.messages, scope)?;
     let mut custom = HashSet::new();
-    for (index, message) in request.messages.iter().enumerate() {
+    for (index, message) in request.messages.iter().enumerate().skip(start) {
         if let Some(items) = scope.restore(message) {
             let Some(outputs) =
                 responses_patch::paired_outputs(&items, &request.messages[index + 1..])
@@ -26,7 +28,7 @@ pub(super) fn encode(request: &CompletionRequest, scope: &Scope) -> Value {
         }
     }
     ordinary(&mut input, &request.messages[start..], custom);
-    input_body(request, input, scope.patch_session.is_some())
+    Ok(input_body(request, input, scope.patch_session.is_some()))
 }
 
 fn ordinary(input: &mut Vec<Value>, messages: &[Message], mut custom: HashSet<String>) {

@@ -38,7 +38,7 @@ impl AgentRunner {
         budget: CompactionBudget,
         usage: TokenUsage,
     ) -> Option<PreparedSummary> {
-        if !measured(usage) || self.is_cancelled() {
+        if !measured(usage) || self.is_cancelled() || self.native_compactor().is_some() {
             return None;
         }
         let config = self.config();

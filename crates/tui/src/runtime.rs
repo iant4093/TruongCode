@@ -2176,6 +2176,7 @@ impl Runtime {
             route: self.compaction_route.clone(),
             buffer: config.compaction_buffer,
             keep_tokens: config.compaction_keep_tokens,
+            native_models: config.native_compaction_models.clone(),
         }
     }
 

@@ -933,18 +933,20 @@ impl Host {
             if self.quitting {
                 break;
             }
-            // A single deadline wakes an idle terminal to retire the
-            // shortcut hint and restore pointer handling. Other events
-            // never extend the configured window.
+            // A single deadline retires a shortcut hint or the temporary
+            // /cd confirmation even while the terminal is idle.
             let leader = self.state.leader_deadline();
+            let forget = self.state.file_menu.forget_deadline();
+            let wake = leader.into_iter().chain(forget).min();
             tokio::select! {
                 biased;
                 _ = async {
-                    if let Some(deadline) = leader {
+                    if let Some(deadline) = wake {
                         tokio::time::sleep_until(deadline.into()).await;
                     }
-                }, if leader.is_some() => {
-                    self.state.leader_at = None;
+                }, if wake.is_some() => {
+                    if wake == leader {self.state.leader_at = None;}
+                    if wake == forget {self.state.file_menu.cancel_forget();}
                     dirty = true;
                 }
                 maybe_input = input.next() => {

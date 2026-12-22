@@ -3743,6 +3743,9 @@ impl AppState {
 
     fn interrupt_review(&mut self) {
         self.interrupt_leader();
+        if self.file_menu.directory {
+            self.file_menu.invalidate_view();
+        }
         self.scrollbar_input = None;
         self.tab_pointer.clear();
         self.selection.clear();

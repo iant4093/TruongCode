@@ -13,6 +13,7 @@ mod response_error;
 mod timeout;
 
 pub use fast::supports_fast_mode;
+pub use openai_compat::supports_native_compaction;
 pub use timeout::ProviderTimeouts;
 
 use opencode_core::agent::provider_interruption as interruption;

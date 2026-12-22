@@ -574,17 +574,22 @@ impl Decoder {
         {
             chunks.push(charge);
         }
-        if let Some(usage) = response["usage"].as_object() {
-            let count = |n: Option<&Value>| n.and_then(super::value_as_u32).unwrap_or_default();
-            let details = usage.get("input_tokens_details");
-            chunks.push(StreamChunk::Usage(TokenUsage {
-                input_tokens: count(usage.get("input_tokens")),
-                output_tokens: count(usage.get("output_tokens")),
-                cache_read_tokens: count(details.and_then(|d| d.get("cached_tokens"))),
-                cache_write_tokens: count(details.and_then(|d| d.get("cache_write_tokens"))),
-            }));
+        if let Some(usage) = response_usage(response) {
+            chunks.push(usage);
         }
     }
+}
+
+pub(super) fn response_usage(response: &Value) -> Option<StreamChunk> {
+    let usage = response["usage"].as_object()?;
+    let count = |n: Option<&Value>| n.and_then(super::value_as_u32).unwrap_or_default();
+    let details = usage.get("input_tokens_details");
+    Some(StreamChunk::Usage(TokenUsage {
+        input_tokens: count(usage.get("input_tokens")),
+        output_tokens: count(usage.get("output_tokens")),
+        cache_read_tokens: count(details.and_then(|d| d.get("cached_tokens"))),
+        cache_write_tokens: count(details.and_then(|d| d.get("cache_write_tokens"))),
+    }))
 }
 
 fn item_id<'a>(item: &'a Value, mut id: Option<&'a str>) -> Result<Option<&'a str>, String> {

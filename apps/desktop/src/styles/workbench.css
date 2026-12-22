@@ -3285,6 +3285,33 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 
 .diag-loc {
   font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.diag-pages {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.diag-open {
+  min-height: 24px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.diag-open:hover {
+  color: var(--text-primary);
+}
+
+.diag-open:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 1px;
 }
 
 /* -------------------------------------------------------------- diff view -- */

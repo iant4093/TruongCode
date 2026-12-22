@@ -1661,6 +1661,7 @@ impl AgentRunner {
             Err(error) => return Err(self.abort_turn(0, error)),
         };
         self.restore_tasks(&mut history);
+        self.restore_native_context(&mut history);
         // Freeze the set before persisting this turn's prompt. Steers and
         // screenshots returned by tools in this turn are protected as well.
         let mut media = super::media::MediaWindow::new(&history);
@@ -1876,6 +1877,11 @@ impl AgentRunner {
                     &request.messages,
                 );
             }
+            let native_window = request
+                .messages
+                .first()
+                .filter(|row| super::view::native_row(row))
+                .map(|row| row.id);
             let carries_replay = rejected_replay.is_empty()
                 && request.messages.iter().any(|message| {
                     message.role == Role::Assistant && message.parts.iter().any(responses_replay)
@@ -1923,12 +1929,20 @@ impl AgentRunner {
                     // Only pre-stream errors are safe to retry. No partial
                     // assistant message or tool execution has been produced
                     // for this step. The rejected attempt still counts.
-                    if steps < max_steps
-                        && carries_replay
+                    if (carries_replay || native_window.is_some())
                         && matches!(&error, crate::ProviderError::Http {
                             status: 400 | 422, message, ..
                         } if message == "invalid_encrypted_content")
                     {
+                        if let Some(id) = native_window {
+                            self.reject_native_context(&mut history, id);
+                            // Keep a rejected window out of the retry, including
+                            // through an automatic compaction after the repair.
+                            compaction_failed = true;
+                        }
+                        if steps >= max_steps {
+                            return Err(self.abort_turn(steps, AgentError::Provider(error)));
+                        }
                         rejected_replay.extend(
                             history
                                 .iter()
@@ -1940,7 +1954,11 @@ impl AgentRunner {
                         );
                         self.emit(AgentEvent::Error {
                             session_id: Some(session_id),
-                            message: "Provider rejected saved reasoning. Retrying with visible conversation history.".into(),
+                            message: if native_window.is_some() {
+                                "Provider rejected the private context window. Retrying with saved conversation history.".into()
+                            } else {
+                                "Provider rejected saved reasoning. Retrying with visible conversation history.".into()
+                            },
                             fatal: false,
                         });
                         continue;
@@ -2498,7 +2516,7 @@ impl AgentRunner {
     /// Use the same tool list for schema publication and execution. Apply
     /// model preferences only to a full editing suite. Narrow agent policies
     /// and custom registries must retain their explicitly selected tools.
-    fn tools_for_mode(&self, mode: AgentMode) -> Vec<Arc<dyn Tool>> {
+    pub(super) fn tools_for_mode(&self, mode: AgentMode) -> Vec<Arc<dyn Tool>> {
         use crate::EditTools;
         let mut tools: Vec<_> = self
             .config

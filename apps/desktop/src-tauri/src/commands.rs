@@ -1663,10 +1663,17 @@ pub async fn read_workspace_file<R: tauri::Runtime>(
     state: State<'_, Arc<AppRuntime>>,
     path: String,
     terminal: Option<crate::terminal::TerminalFileLink>,
+    expected_workspace: Option<String>,
 ) -> Result<WorkspaceFileContent, String> {
     let Some(link) = terminal else {
-        return state.inner().read_workspace_file(&path).await;
+        return state
+            .inner()
+            .read_workspace_file(&path, expected_workspace.as_deref())
+            .await;
     };
+    if expected_workspace.is_some() {
+        return Err("Choose a single file source.".to_owned());
+    }
     let terminals = app
         .try_state::<Arc<crate::terminal::TerminalManager>>()
         .ok_or("Terminal is unavailable.")?;

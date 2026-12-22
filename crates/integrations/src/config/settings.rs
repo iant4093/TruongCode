@@ -162,6 +162,9 @@ pub struct Config {
     pub compaction_keep_tokens: Option<u32>,
     /// Trusted summary model override. A workspace cannot select the route.
     pub compaction_model: Option<String>,
+    /// Trusted opt-ins to a provider-native private replacement window.
+    /// The adapter must independently verify the active route and model.
+    pub native_compaction_models: Vec<String>,
     /// Effective automatic summary policy after resolving both layers.
     pub auto_compaction: AutoCompaction,
     /// Allow at most one potentially billable advance summary in a primary
@@ -239,6 +242,7 @@ impl Default for Config {
             compaction_buffer: None,
             compaction_keep_tokens: None,
             compaction_model: None,
+            native_compaction_models: Vec::new(),
             auto_compaction: AutoCompaction::default(),
             background_compaction: false,
             max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
@@ -430,6 +434,8 @@ struct RawConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawCompaction {
+    // Do not parse or validate a project attempt to select a paid route.
+    native_models: Option<toml::Value>,
     auto: Option<bool>,
     background: Option<bool>,
     keep: RawKeep,
@@ -440,6 +446,41 @@ struct RawCompaction {
 #[serde(default)]
 struct RawKeep {
     tokens: Option<u32>,
+}
+
+fn native_models(
+    value: Option<toml::Value>,
+    scope: PermissionScope,
+    path: &Path,
+) -> Result<Vec<String>, ConfigError> {
+    let Some(value) = value.filter(|_| scope == PermissionScope::Global) else {
+        return Ok(Vec::new());
+    };
+    let invalid = || ConfigError::Invalid {
+        path: path.to_path_buf(),
+        message: "compaction.native_models must be an array of up to 32 distinct model IDs".into(),
+    };
+    let ids = value
+        .as_array()
+        .filter(|ids| ids.len() <= 32)
+        .ok_or_else(invalid)?;
+    let mut models = Vec::with_capacity(ids.len());
+    for raw in ids {
+        let id = raw
+            .as_str()
+            .filter(|v| {
+                !v.is_empty()
+                    && v.len() <= 200
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+            .ok_or_else(invalid)?;
+        if models.iter().any(|saved| saved == id) {
+            return Err(invalid());
+        }
+        models.push(id.to_owned());
+    }
+    Ok(models)
 }
 
 fn compaction_buffer(value: toml::Value, path: &Path) -> Result<CompactionBuffer, ConfigError> {
@@ -502,6 +543,7 @@ struct ConfigLayer {
     compaction_buffer: Option<CompactionBuffer>,
     compaction_keep_tokens: Option<u32>,
     compaction_model: Option<String>,
+    native_compaction_models: Vec<String>,
     compaction_threshold: Option<f64>,
     auto_compaction: Option<bool>,
     background_compaction: Option<bool>,
@@ -537,6 +579,7 @@ fn load_layer(
             compaction_buffer: None,
             compaction_keep_tokens: None,
             compaction_model: None,
+            native_compaction_models: Vec::new(),
             auto_compaction: None,
             background_compaction: None,
             max_steps_per_turn: None,
@@ -698,6 +741,7 @@ fn parse_layer(
         compaction_threshold,
         compaction_buffer: buffer,
         compaction_keep_tokens: raw.compaction.keep.tokens,
+        native_compaction_models: native_models(raw.compaction.native_models, scope, path)?,
         compaction_model,
         auto_compaction: switch(raw.auto_compaction, raw.compaction.auto),
         background_compaction: switch(raw.background_compaction, raw.compaction.background),
@@ -945,6 +989,7 @@ fn merge_layers(
             .compaction_keep_tokens
             .or(global.compaction_keep_tokens),
         compaction_model: global.compaction_model,
+        native_compaction_models: global.native_compaction_models,
         auto_compaction,
         background_compaction: auto_compaction != AutoCompaction::Manual
             && global.background_compaction == Some(true)

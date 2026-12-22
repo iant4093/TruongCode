@@ -1147,6 +1147,101 @@ fn reference_directory_browse_requires_another_grant_for_a_selected_child_in_bot
 }
 
 #[test]
+fn forget_recent_directory_requires_a_new_confirmation_after_resizing_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        let source = paths.workspace_root.join("first/RECENT_ONLY");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("kept.txt"), "UNREAD_FILE").unwrap();
+        for cmd in ["/cd first/RECENT_ONLY\r", "/cd --reset\r"] {
+            term.send(cmd.as_bytes());
+            term.wait("permission required");
+            term.wait("\x1b[?25l");
+            term.send(b"y");
+            if mini {
+                // Mini keeps directory notices out of native scrollback.
+                term.wait("Scrollback on");
+            } else {
+                term.wait_for_draft_frame("Working directory from the next step");
+            }
+        }
+        // The popup title retains the 'a' in Tab and the space
+        // following “to” during a differential terminal draw.
+        let confirmation = |term: &mut Pty, rows: u16| {
+            let row = rows - if mini { 5 } else { 7 };
+            term.send(b"\x04");
+            term.wait(&format!(
+                "Ctrl+D \x1b[{row};14Hgain to\x1b[{row};22Hforget suggestion "
+            ));
+            term.wait("\x1b[?25l");
+        };
+        term.send(b"/cd ");
+        term.wait("first/RECENT_ONLY/");
+        // The initial differential draw can skip a shared letter in
+        // “forget recent”. The resize below forces the entire hint.
+        term.wait("Ctrl+D");
+        term.wait("\x1b[?25l");
+        confirmation(&mut term, 30);
+        term.resize(25, 106);
+        term.wait("first/RECENT_ONLY/");
+        term.wait("Ctrl+D");
+        term.wait("forget recent");
+        term.wait("browse folder");
+        term.wait("insert path");
+        term.wait("close");
+        term.wait("\x1b[?25l");
+        confirmation(&mut term, 25);
+        term.send(b"\x04");
+        term.wait("first/");
+        term.wait("\x1b[?25l");
+        let start = term.mark;
+        term.resize(26, 107);
+        term.wait("/cd · Forgot the recent directory");
+        term.wait("first/");
+        term.wait("\x1b[?25l");
+        let refreshed = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        assert!(
+            !refreshed.contains("first/RECENT_ONLY/") && !refreshed.contains("forget recent"),
+            "{refreshed}"
+        );
+        assert_eq!(
+            fs::read_to_string(source.join("kept.txt")).unwrap(),
+            "UNREAD_FILE"
+        );
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("UNREAD_FILE"));
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "forget recent",
+            "Ctrl+D again",
+            "first/RECENT_ONLY/",
+            "permission required",
+        ] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

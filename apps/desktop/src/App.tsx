@@ -226,6 +226,7 @@ import {
   getRemoteStatus,
   openBrowserTab,
   readWorkspaceFile,
+  readDiagnosticFile,
   regenerateRemotePin,
   startRemote,
   stopRemote,
@@ -322,6 +323,7 @@ import {
   recentFileMatches, rememberFilePosition, saveFileTabs, validTabPath,
   type FilePosition, type FileTabAction, type FileTabs,
 } from './lib/fileTabs';
+import { diagnosticLocation, diagnosticSource, type DiagnosticTarget } from './lib/lspDiagnostic';
 import type { QuickOpenScope, TabScope } from './lib/quickOpen';
 import { FindBar } from './components/FindBar';
 import { McpPicker } from './components/McpPicker';
@@ -497,6 +499,8 @@ import {
 import {
   createWorkspaceWatchScheduler,
   parseWorkspaceFilesChangedEvent,
+  matchWorkspaceChange,
+  workspacePathMatches,
   workspaceWatchTargets,
   type WorkspaceWatchMatch,
   type WorkspaceWatchScheduler,
@@ -1277,6 +1281,7 @@ interface AppState {
   fileViewerPath: string;
   fileViewerLine?: number;
   fileViewerColumn?: number;
+  fileViewerDiagnosticWorkspace?: string;
   fileViewerEndLine?: number;
   /** One local Markdown jump, never part of persisted file tabs or scroll positions. */
   fileViewerHeading?: {
@@ -1693,7 +1698,7 @@ function ownsWorkspaceStats(s: AppState, review: NonNullable<AppState['workspace
     created_at === (s.board.activeSession?.created_at ?? null);
 }
 
-function browserQuoteOwner(s: AppState) {
+function workspacePanelOwner(s: AppState) {
   return JSON.stringify([s.composerOwner, s.preferences.activeTabId, s.board.workspacePath,
     s.board.activeSessionId, s.board.activeSession?.created_at, s.pendingSessionId, s.view]);
 }
@@ -2204,7 +2209,7 @@ export function App() {
         (!sameFileOwner(ref.current, next) || next.view !== 'workbench' ||
           next.phase !== 'ready' || next.setupReconfigure)) {
       next = {
-        ...next, fileViewerOpen: false, quickOpenOpen: false, fileViewerPath: '',
+        ...next, fileViewerOpen: false, quickOpenOpen: false, fileViewerPath: '', fileViewerDiagnosticWorkspace: undefined,
         fileViewerLine: undefined, fileViewerColumn: undefined, fileViewerEndLine: undefined, fileViewerFile: null, fileViewerLoading: false,
         fileViewerError: null,
       };
@@ -2933,6 +2938,7 @@ export function App() {
   const browserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const reviewWasBusyRef = useRef(false);
   const fileViewerRequestRef = useRef(0);
+  const pendingDiagnostic = useRef<{ workspace: string; path: string; changed: boolean } | null>(null);
   const filePositions = useRef(new Map<string, FilePosition>());
   // T105: debounce scheduler for `workspace-files-changed` matches. Created once;
   // the callbacks read the latest state through `ref` and re-check both the
@@ -6078,6 +6084,9 @@ export function App() {
     const event = parseWorkspaceFilesChangedEvent(rawEvent);
     if (event === null) return;
     const cur = ref.current;
+    const pending = pendingDiagnostic.current;
+    if (pending && workspacePathMatches(event.workspace, pending.workspace) &&
+        matchWorkspaceChange(event, pending.path)) pending.changed = true;
     const targets = workspaceWatchTargets({
       eventWorkspace: event.workspace,
       currentWorkspace: cur.board.workspacePath,
@@ -12772,10 +12781,17 @@ export function App() {
       !cur.deleteTarget && !cur.rewindTarget && !cur.moveTarget && cur.fast?.status !== 'confirming';
   }
 
+  async function readViewerFile(path: string, diagnosticWorkspace?: string) {
+    if (diagnosticWorkspace === undefined) return readWorkspaceFile(path);
+    const file = await readDiagnosticFile(path, diagnosticWorkspace);
+    if (!await diagnosticSource(file, path)) throw new Error('Source unavailable.');
+    return file;
+  }
+
   async function loadFileViewer(
     path: string, line?: number, changedTabs?: FileTabs,
-    { heading, endLine, column, preview }: {
-      heading?: string; endLine?: number; column?: number; preview?: WorkspaceFileContent;
+    { heading, endLine, column, preview, diagnosticWorkspace }: {
+      heading?: string; endLine?: number; column?: number; preview?: WorkspaceFileContent; diagnosticWorkspace?: string;
     } = {},
   ) {
     const cur = ref.current;
@@ -12800,6 +12816,7 @@ export function App() {
       fileViewerPath: path,
       fileViewerLine: line,
       fileViewerColumn: column,
+      fileViewerDiagnosticWorkspace: diagnosticWorkspace,
       fileViewerEndLine: endLine,
       fileViewerHeading: jump,
       fileViewerLoading: !preview,
@@ -12808,7 +12825,7 @@ export function App() {
     }));
     if (preview) return;
     try {
-      const file = await readWorkspaceFile(path);
+      const file = await readViewerFile(path, diagnosticWorkspace);
       if (!current()) return;
       update((s) => ({
         ...s,
@@ -12823,7 +12840,7 @@ export function App() {
         ...s,
         fileViewerLoading: false,
         fileViewerFile: null,
-        fileViewerError: describeError(reason),
+        fileViewerError: diagnosticWorkspace ? 'Could not open that source file in this project.' : describeError(reason),
       }));
     }
   }
@@ -12912,7 +12929,12 @@ export function App() {
   }, []);
 
   function retryFileViewer() {
-    const { fileViewerPath, fileViewerLine, fileViewerColumn, fileViewerEndLine } = ref.current;
+    const { fileViewerPath, fileViewerLine, fileViewerColumn, fileViewerEndLine, fileViewerDiagnosticWorkspace } = ref.current;
+    if (fileViewerDiagnosticWorkspace !== undefined) {
+      // A reappearing file may no longer contain the originally reported line.
+      void loadFileViewer(fileViewerPath, undefined, undefined, { diagnosticWorkspace: fileViewerDiagnosticWorkspace });
+      return;
+    }
     if (fileViewerPath) void loadFileViewer(fileViewerPath, fileViewerLine, undefined,
       { column: fileViewerColumn, endLine: fileViewerEndLine });
   }
@@ -12928,9 +12950,10 @@ export function App() {
     const cur = ref.current;
     const path = cur.fileViewerPath;
     if (!cur.fileViewerOpen || path.length === 0) return null;
+    const diagnosticWorkspace = cur.fileViewerDiagnosticWorkspace;
     const token = ++fileViewerRequestRef.current;
     try {
-      const file = await readWorkspaceFile(path);
+      const file = await readViewerFile(path, diagnosticWorkspace);
       if (
         token !== fileViewerRequestRef.current ||
         !ref.current.fileViewerOpen ||
@@ -12957,7 +12980,7 @@ export function App() {
         ...s,
         fileViewerLoading: false,
         fileViewerFile: null,
-        fileViewerError: describeError(reason),
+        fileViewerError: diagnosticWorkspace ? 'Could not open that source file in this project.' : describeError(reason),
       }));
       return null;
     }
@@ -12975,6 +12998,7 @@ export function App() {
       fileViewerPath: '',
       fileViewerLine: undefined,
       fileViewerColumn: undefined,
+      fileViewerDiagnosticWorkspace: undefined,
       fileViewerEndLine: undefined,
       fileViewerFile: null,
       fileViewerLoading: false,
@@ -17192,7 +17216,7 @@ export function App() {
     ? turns.at(-1) : undefined;
   const appViews = useMcpAppViews(board.workspacePath, board.activeSessionId, previewTurn);
   const telemetry = useMemo(() => totalUsage(turns), [turns]);
-  const diagnosticsCount = countDiagnostics(board.diagnostics);
+  const diagnosticsCount = useMemo(() => countDiagnostics(board.diagnostics), [board.diagnostics]);
   const permissionRequest = currentPermission(board.permissions);
   const localShellRequest = state.shellMode && permissionRequest?.action === 'shell' &&
     permissionRequest.session_id === board.activeSessionId;
@@ -17928,11 +17952,58 @@ export function App() {
   const reviewDockActive = dockTabOpen(state.workspaceDock, 'review');
   const browserDockActive = dockTabOpen(state.workspaceDock, 'browser');
   const inspectorDockActive = dockTabOpen(state.workspaceDock, 'inspector');
-  const browserQuoteScope = browserQuoteOwner(state);
+  const panelScope = workspacePanelOwner(state);
+  const diagnosticActions = useMemo(() => ({
+    scope: panelScope,
+    workspace: board.workspacePath,
+    async open(issue: DiagnosticTarget, anchor: HTMLButtonElement) {
+      const origin = ref.current;
+      const workspace = origin.board.workspacePath;
+      const location = diagnosticLocation(workspace, origin.board.diagnostics, issue);
+      const available = () => {
+        const cur = ref.current;
+        return !!cur.board.activeSessionId && cur.board.activeSession?.id === cur.board.activeSessionId &&
+          cur.phase === 'ready' && !cur.resyncing && !cur.setupReconfigure && !selectionTransition(cur) &&
+          dockTabOpen(cur.workspaceDock, 'inspector') && workbenchInputAvailable(cur) && !getContextMenuRequest() &&
+          sameFileOwner(origin, cur) && workspacePanelOwner(cur) === panelScope &&
+          anchor.isConnected && !anchor.closest('[inert], [hidden]') &&
+          diagnosticLocation(workspace, cur.board.diagnostics, issue)?.path === location?.path;
+      };
+      if (!location || !available()) return;
+      // Safari leaves pointer-activated buttons unfocused. Establish a return
+      // target and never move a later edit or a replacement issue into the viewer.
+      anchor.focus({ preventScroll: true });
+      if (document.activeElement !== anchor || !available()) return;
+      const token = ++fileViewerRequestRef.current;
+      const pending = { workspace, path: location.path, changed: false };
+      pendingDiagnostic.current = pending;
+      const current = () => token === fileViewerRequestRef.current && available() &&
+        document.activeElement === anchor && document.hasFocus();
+      try {
+        const preview = await readDiagnosticFile(location.path, workspace);
+        if (!current()) return;
+        const valid = await diagnosticSource(preview, location.path, issue.row);
+        if (!current()) return;
+        if (pending.changed || !valid) {
+          pushToast('warning', 'That source location is unavailable. The file may have changed.');
+          return;
+        }
+        fileViewerReturnFocusRef.current = anchor;
+        void loadFileViewer(location.path, location.line, undefined, {
+          preview, column: location.column, diagnosticWorkspace: workspace,
+        });
+      } catch {
+        if (current()) pushToast('warning', 'Could not open that source file in this project.');
+      } finally {
+        if (pendingDiagnostic.current === pending) pendingDiagnostic.current = null;
+      }
+    },
+  }), [panelScope, board.workspacePath]);
+
   const handleBrowserQuote = useCallback((draft: QuoteDraft) =>
-    browserQuoteScope === browserQuoteOwner(ref.current) && !quoteCommentLocked(ref.current) &&
+    panelScope === workspacePanelOwner(ref.current) && !quoteCommentLocked(ref.current) &&
       handleAddQuote(draft),
-  [browserQuoteScope, handleAddQuote]);
+  [panelScope, handleAddQuote]);
   const dockScope = state.preferences.rememberChatPanels
     ? JSON.stringify([board.workspacePath, board.activeSessionId, board.activeSession?.id]) : undefined;
   useEffect(() => {
@@ -19502,7 +19573,7 @@ export function App() {
           open={browserDockActive}
           active={browserActive}
           keymap={currentKeymap}
-          quoteScope={browserQuoteScope}
+          quoteScope={panelScope}
           onQuote={quoteCommentLocked(state, workerParent) ? undefined : handleBrowserQuote}
           onClose={onCloseBrowserStable}
         />
@@ -19515,6 +19586,7 @@ export function App() {
           revealPlan={state.planJump?.reveal}
           warnings={board.warnings}
           diagnostics={board.diagnostics}
+          diagnosticActions={diagnosticActions}
         />
       </WorkspaceDock>
     </div>

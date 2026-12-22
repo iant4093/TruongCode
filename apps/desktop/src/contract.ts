@@ -3984,6 +3984,12 @@ export function readWorkspaceFile(path: string, terminal?: TerminalFileLink): Pr
   return invoke<WorkspaceFileContent>('read_workspace_file', terminal ? { path, terminal } : { path });
 }
 
+/** A source location must still belong to the project that reported it. */
+export function readDiagnosticFile(path: string, expectedWorkspace: string): Promise<WorkspaceFileContent> {
+  if (!expectedWorkspace) return Promise.reject(new Error('The project is unavailable.'));
+  return invoke<WorkspaceFileContent>('read_workspace_file', { path, expectedWorkspace });
+}
+
 /** Relative diagnostics default to the host's verified launch directory.
  * A shell's OSC 7 report is untrusted until the native file guard accepts it. */
 export interface TerminalFileLink {

@@ -35,6 +35,7 @@
 
 mod budget;
 mod early;
+mod native;
 mod retention;
 pub use budget::CompactionBuffer;
 
@@ -98,6 +99,9 @@ pub struct CompactionOptions {
     pub buffer: Option<CompactionBuffer>,
     /// Approximate recent tokens to retain, in whole user exchanges.
     pub keep_tokens: Option<u32>,
+    /// Exact chat model IDs opted into native compaction in trusted settings.
+    /// A model must also be supported by the active authenticated adapter.
+    pub native_models: Vec<String>,
 }
 
 /// Effective automatic compaction limits, in tokens. Neither field changes
@@ -403,6 +407,7 @@ impl AgentRunner {
         let session_id = self.config().session_id;
         let mut history = self.config().store.load_messages(session_id)?;
         self.restore_tasks(&mut history);
+        self.restore_native_context(&mut history);
         match self
             .attempt_compaction(&mut history, CompactionTrigger::Explicit, None)
             .await
@@ -429,7 +434,7 @@ impl AgentRunner {
         // A token-based split can move when the in-flight tools finish. Do not
         // spend twice on an automatic summary just to overlap a tool call.
         // Speculative work still has a separate explicit background opt-in.
-        if self.compaction.keep_tokens.is_some() {
+        if self.compaction.keep_tokens.is_some() || self.native_compactor().is_some() {
             return None;
         }
         let view = provider_visible_messages(history);
@@ -483,9 +488,7 @@ impl AgentRunner {
         if !has_uncompacted_messages(history)
             || (trigger == CompactionTrigger::Explicit
                 && self.compaction.keep_tokens.is_some()
-                && history.last().is_some_and(|row| {
-                    matches!(row.parts.as_slice(), [MessagePart::Compaction { .. }])
-                }))
+                && history.last().is_some_and(super::view::summary_row))
         {
             // Repeated /compact must not erode an explicitly retained tail
             // or bill another summary until the conversation advances.
@@ -505,6 +508,11 @@ impl AgentRunner {
         let Some(cutoff) = prefix.last().map(|message| message.id) else {
             return CompactionAttempt::NothingToCompact;
         };
+        if let Some(compactor) = self.native_compactor() {
+            return self
+                .compact_natively(history, prefix, cutoff, compactor)
+                .await;
+        }
         let prepared = match prepared {
             Some(draft) if trigger == CompactionTrigger::Automatic => {
                 draft
@@ -542,6 +550,18 @@ impl AgentRunner {
                 "failed to persist the compaction summary: {error}"
             ));
         }
+        self.publish_compaction(history, message, summary, cutoff, todos)
+    }
+
+    fn publish_compaction(
+        &self,
+        history: &mut Vec<Message>,
+        message: Message,
+        summary: String,
+        cutoff: Uuid,
+        todos: Option<Vec<TodoItem>>,
+    ) -> CompactionAttempt {
+        let session_id = self.session_id();
         self.emit(AgentEvent::ContextCompacted {
             session_id,
             summary: summary.clone(),
@@ -562,32 +582,14 @@ impl AgentRunner {
     }
 }
 
-/// Ask `provider`/`model` to summarize `view` with a clear system instruction.
-///
-/// Makes a normal tool-less `Provider::stream` call: `TextDelta`s are
-/// accumulated, `Done` completes the summary, and every error (launch failure,
-/// stream error, truncated stream, empty summary) becomes
-/// [`SummarizerStop::Failed`] without panicking. Cancellation is observed
-/// while opening the stream and while consuming it.
-async fn summarize(
-    provider: &Arc<dyn Provider>,
-    model: &ModelSpec,
-    view: &[Message],
-    session_id: Uuid,
-    cancel: &CancellationToken,
-    store: &dyn super::MessageStore,
-    events: &crate::EventBus,
-) -> SummarizerStop {
-    if let Some(message) = model.retirement_notice() {
-        return SummarizerStop::Failed(message);
-    }
+/// Both text and native compaction use the same auxiliary privacy policy.
+fn summary_messages(view: &[Message]) -> Vec<Message> {
     // Summarizers may be text-only (the cheap explore model). Never send raw
     // image or PDF bytes to them: replace every Image/Document part with a
     // short text note and strip images off ToolResult parts (recording a short
     // marker in the output) so the summary records that attachments were
     // shared without requiring vision or PDF support.
-    let mut messages: Vec<Message> = view
-        .iter()
+    view.iter()
         .filter(|message| !super::view::accounting_only(message))
         .cloned()
         .map(|mut message| {
@@ -636,7 +638,29 @@ async fn summarize(
             }
             message
         })
-        .collect();
+        .collect()
+}
+
+/// Ask `provider`/`model` to summarize `view` with a clear system instruction.
+///
+/// Makes a normal tool-less `Provider::stream` call: `TextDelta`s are
+/// accumulated, `Done` completes the summary, and every error (launch failure,
+/// stream error, truncated stream, empty summary) becomes
+/// [`SummarizerStop::Failed`] without panicking. Cancellation is observed
+/// while opening the stream and while consuming it.
+async fn summarize(
+    provider: &Arc<dyn Provider>,
+    model: &ModelSpec,
+    view: &[Message],
+    session_id: Uuid,
+    cancel: &CancellationToken,
+    store: &dyn super::MessageStore,
+    events: &crate::EventBus,
+) -> SummarizerStop {
+    if let Some(message) = model.retirement_notice() {
+        return SummarizerStop::Failed(message);
+    }
+    let mut messages = summary_messages(view);
     messages.push(Message::text(
         session_id,
         Role::User,
