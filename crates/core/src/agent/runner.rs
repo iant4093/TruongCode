@@ -2033,7 +2033,16 @@ impl AgentRunner {
                     }
                 }
                 StreamStop::Failed(error) => {
-                    let calls = accumulator.finish_with_tasks(&self.tasks);
+                    // A rejected schema invalidates prior complete blocks too.
+                    // Never finalize tool arguments, synthesize results or
+                    // replay rejected text. Preserve the charge if reported.
+                    let (parts, calls) =
+                        if matches!(error, crate::ProviderError::SchemaEnforcementFailed) {
+                            (Vec::new(), Vec::new())
+                        } else {
+                            let calls = accumulator.finish_with_tasks(&self.tasks);
+                            (accumulator.parts, calls)
+                        };
                     let synthetic =
                         format!("Tool not executed because the provider stream failed: {error}");
                     self.emit(AgentEvent::Error {
@@ -2043,7 +2052,7 @@ impl AgentRunner {
                     });
                     let saved = self.persist_interrupted_message(
                         assistant_id,
-                        accumulator.parts,
+                        parts,
                         &calls,
                         &synthetic,
                         billed,

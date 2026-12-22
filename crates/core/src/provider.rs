@@ -186,6 +186,9 @@ pub enum ProviderError {
     Decode { message: String },
     #[error("provider stream error: {message}")]
     Stream { message: String },
+    /// The provider rejected the entire output, including earlier complete tools.
+    #[error("The provider could not satisfy the output schema (schema_enforcement_failed). The reply and all tool calls were discarded.")]
+    SchemaEnforcementFailed,
     #[error("provider request cancelled")]
     Cancelled,
     #[error("provider does not support this request: {message}")]

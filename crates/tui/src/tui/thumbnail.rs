@@ -1,5 +1,7 @@
 //! Bounded first-frame decoding for the terminal. This module takes only
 //! previously admitted bytes. No path, URI or external renderer is involved.
+pub(super) mod session;
+
 use std::{io::Cursor, path::PathBuf};
 
 use super::state::AppState;

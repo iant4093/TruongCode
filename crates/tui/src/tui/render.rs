@@ -64,6 +64,7 @@ mod media;
 mod models;
 mod move_session;
 mod palette;
+mod session_images;
 mod session_settings;
 mod settings;
 mod sidebar;
@@ -397,6 +398,9 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
     }
     if let Some(viewport) = viewport {
         state.transcript_width = viewport.width;
+        if let Some(cache) = &mut state.session_images {
+            cache.visible = viewport.images;
+        }
         // A live Find preview owns no scroll position. Closing it leaves
         // the original anchor, tool selection and follow mode intact.
         if super::find::active(state) {
@@ -411,6 +415,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
 }
 
 struct Viewport {
+    images: Vec<super::media::Source>,
     track: Option<Track>,
     width: usize,
     height: usize,
@@ -843,7 +848,8 @@ fn render_transcript(
     let width = usize::from(content.width);
     let height = usize::from(area.height);
     let mut starts = Vec::with_capacity(state.transcript.len());
-    let (mut lines, card_ranges) = transcript_layout(state, width, theme, &mut starts);
+    let mut images = session_images::Layout::default();
+    let (mut lines, card_ranges) = transcript_layout(state, width, theme, &mut starts, &mut images);
     let total = lines.len();
     let focused = if preview.is_none() {
         state
@@ -891,6 +897,7 @@ fn render_transcript(
         Paragraph::new(Text::from(visible)).style(theme.base()),
         content,
     );
+    let visible_images = images.paint(frame, content, state, theme, top);
     let track = if scrollbar && total > height {
         let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
@@ -915,6 +922,7 @@ fn render_transcript(
     // direction immediately scrolls even after holding PageUp.
     let entry = starts.partition_point(|&start| start <= top).checked_sub(1);
     Some(Viewport {
+        images: visible_images,
         track,
         width,
         height,
@@ -932,7 +940,13 @@ pub fn transcript_lines(
     width: usize,
     theme: &Theme,
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
-    transcript_layout(state, width, theme, &mut Vec::new())
+    transcript_layout(
+        state,
+        width,
+        theme,
+        &mut Vec::new(),
+        &mut session_images::Layout::default(),
+    )
 }
 
 fn message_body(state: &AppState, text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
@@ -989,6 +1003,7 @@ fn transcript_layout(
     width: usize,
     theme: &Theme,
     starts: &mut Vec<usize>,
+    images: &mut session_images::Layout,
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let width = width.max(1);
     if state.transcript.is_empty() {
@@ -1086,6 +1101,7 @@ fn transcript_layout(
                     Style::new().fg(theme.text),
                     &bar,
                 ));
+                images.reserve(state, entry_index, width, &mut out);
             }
             TranscriptEntry::Assistant { message_id, text } => {
                 let streaming =
@@ -1147,6 +1163,7 @@ fn transcript_layout(
                     || card.message_id.is_none()
                 {
                     render_tool_card(&mut out, card, state, selected, width, theme);
+                    images.reserve(state, entry_index, width, &mut out);
                 }
                 card_ranges.push((start, out.len()));
             }

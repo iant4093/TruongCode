@@ -266,7 +266,13 @@ pub(crate) async fn consume_provider_stream(
             biased;
             _ = cancel.cancelled() => return StreamStop::Cancelled,
             item = stream.next() => match item {
-                Some(Ok(StreamChunk::Done { stop_reason })) => return StreamStop::Done(super::continuation::Finish::classify(&stop_reason)),
+                Some(Ok(StreamChunk::Done { stop_reason })) => {
+                    // A compatible provider may forward the raw terminal marker.
+                    if stop_reason.trim().eq_ignore_ascii_case("schema_enforcement_failed") {
+                        return StreamStop::Failed(ProviderError::SchemaEnforcementFailed);
+                    }
+                    return StreamStop::Done(super::continuation::Finish::classify(&stop_reason));
+                }
                 Some(Ok(chunk)) => {
                     if let Err(error) = accumulator.apply(chunk, session_id, message_id, events) {
                         return StreamStop::Failed(error);

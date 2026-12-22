@@ -714,6 +714,37 @@ async fn read_applies_offset_and_limit() {
 }
 
 #[tokio::test]
+async fn read_requires_a_positive_integer_limit_in_both_schemas_before_permission() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("lines.txt", "one\ntwo\n");
+    for read in [ReadTool::new(), ReadTool::for_agent()] {
+        let definition = read.definition();
+        let field = &definition.parameters["properties"]["limit"];
+        assert_eq!(field["type"], "integer");
+        assert_eq!(field["minimum"], 1);
+        for limit in [json!(-1), json!(0), json!(1.5)] {
+            let error = read
+                .execute(json!({"path":"lines.txt", "limit":limit}), &h.ctx)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                ToolError::InvalidInput(_) | ToolError::InvalidArguments(_)
+            ));
+        }
+        assert!(h.permissions.requests().is_empty());
+    }
+    for read in [ReadTool::new(), ReadTool::for_agent()] {
+        let page = read
+            .execute(json!({"path":"lines.txt", "limit":1}), &h.ctx)
+            .await
+            .unwrap();
+        assert!(page.content.contains("1: one"));
+        assert!(!page.content.contains("2: two"));
+    }
+}
+
+#[tokio::test]
 async fn read_defaults_to_2000_lines() {
     let h = Harness::new(AgentMode::Build);
     let mut body = String::new();

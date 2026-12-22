@@ -4,7 +4,7 @@ use super::{Background, Host, NoticeKind, Overlay, Uuid};
 use crate::tui::{
     media::{Item, MediaAction, Preview},
     render,
-    thumbnail::{self, PromptImages, Thumbnail},
+    thumbnail::{self, session::SessionImages, PromptImages, Thumbnail},
 };
 use opencode_core::agent::UserAttachment;
 use ratatui::layout::Rect;
@@ -118,10 +118,10 @@ impl Host {
         });
     }
 
-    /// Only the live, idle primary may display its pending files. This
-    /// path never resolves their names or queries storage during a redraw.
-    fn prompt_image_owner(&self, session: Uuid) -> bool {
-        self.state.can_preview_images()
+    /// Only an exact live runner can display previews. This path never
+    /// resolves names or queries storage during a redraw.
+    fn image_owner(&self, session: Uuid) -> bool {
+        self.state.session_id == Some(session)
             && !self.quitting
             && self.terminal_action.is_none()
             && self.active_job.is_none()
@@ -132,6 +132,45 @@ impl Host {
             && self.runner.config().session_id == session
             && self.runner.config().workspace_root == self.runtime.workspace_root
             && self.state.workspace_root == self.runtime.workspace_root
+    }
+
+    fn prompt_image_owner(&self, session: Uuid) -> bool {
+        self.state.can_preview_images() && self.image_owner(session)
+    }
+
+    pub(super) fn prepare_session_images(&mut self) {
+        if !self.state.can_show_session_images() || !self.image_owner(self.session_id) {
+            self.state.session_images = None;
+            return;
+        }
+        let mut cache = self
+            .state
+            .session_images
+            .take()
+            .filter(|cache| cache.current(&self.state))
+            .unwrap_or_else(|| SessionImages::new(&self.state, self.session_id));
+        cache.visible.clear();
+        self.state.session_images = Some(cache);
+    }
+
+    /// The painted transcript, never a path or a transcript-wide scan,
+    /// determines which snapshots are eligible for background decoding.
+    pub(super) fn request_session_image(&mut self) {
+        let Some(mut cache) = self.state.session_images.take() else {
+            return;
+        };
+        if !cache.current(&self.state) || !self.image_owner(self.session_id) {
+            return;
+        }
+        cache.retain(&self.state);
+        if !cache.visible.is_empty() {
+            if let Ok(permit) = DECODERS.try_acquire() {
+                if let Some((selection, mime, source)) = cache.next(&self.state) {
+                    self.decode_media(permit, self.session_id, selection, mime, source);
+                }
+            }
+        }
+        self.state.session_images = Some(cache);
     }
 
     /// Called only for dirty alternate-screen frames. Each completion wakes
@@ -225,6 +264,20 @@ impl Host {
         selection: Uuid,
         preview: Option<Thumbnail>,
     ) {
+        if self
+            .state
+            .session_images
+            .as_ref()
+            .is_some_and(|cache| cache.pending(selection))
+        {
+            if let Some(mut cache) = self.state.session_images.take() {
+                if cache.current(&self.state) && self.image_owner(session) {
+                    cache.finish(&self.state, selection, preview);
+                    self.state.session_images = Some(cache);
+                }
+            }
+            return;
+        }
         if self.active_preview != Some(selection) {
             self.finish_prompt_image(session, selection, preview);
             return;

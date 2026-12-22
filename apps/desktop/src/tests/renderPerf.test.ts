@@ -228,6 +228,8 @@ it('leaves measurement to native field sizing on edits and streaming updates', a
   const height = vi.fn(() => 35);
   Object.defineProperty(input, 'scrollHeight', { configurable: true, get: height });
   expect(input.hasAttribute('data-native-size')).toBe(true);
+  const offset = vi.fn(() => 42);
+  Object.defineProperty(input, 'scrollTop', { configurable: true, get: offset });
   for (const prompt of ['Short', 'wrapped '.repeat(100), 'line\n'.repeat(30), 'Short again']) {
     await edit(prompt);
     expect(input.value).toBe(prompt);
@@ -239,6 +241,7 @@ it('leaves measurement to native field sizing on edits and streaming updates', a
   await delta('Still streaming');
   expect([input.selectionStart, input.selectionEnd]).toEqual([1, 4]);
   expect(height).not.toHaveBeenCalled();
+  expect(offset).not.toHaveBeenCalled();
 });
 
 it('measures one scroll height per edit, including wrapping, overflow and shrinking back to one line', async () => {

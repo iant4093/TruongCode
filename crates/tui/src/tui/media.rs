@@ -118,6 +118,11 @@ impl fmt::Debug for MediaHistory {
 }
 
 impl MediaHistory {
+    pub(super) fn sent_image(&self, entry: usize) -> Option<(&'static str, &Arc<str>)> {
+        let sent = self.items.get(&entry)?;
+        Some((sent.item.mime, sent.data.as_ref()?))
+    }
+
     pub(super) fn record(
         &mut self,
         entry: usize,

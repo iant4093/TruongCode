@@ -4424,6 +4424,98 @@ mod provider_limits {
     }
 
     #[tokio::test]
+    async fn schema_failure_discards_the_whole_answer_but_keeps_billing_out_of_band() {
+        for terminal in [
+            Err(ProviderError::SchemaEnforcementFailed),
+            Ok(stop(" schema_enforcement_failed ")),
+        ] {
+            let (tool, calls) =
+                mock_tool_with_output("write", false, Vec::new(), ToolOutput::text("ok"));
+            let mut h = harness(
+                Options::new(vec![
+                    Script::Items(vec![
+                        Ok(reasoning("rejected reasoning")),
+                        Ok(signature("rejected signature")),
+                        Ok(text("rejected text")),
+                        Ok(call_start("complete", "write")),
+                        Ok(call_args("complete", r#"{"path":"rejected file"}"#)),
+                        Ok(call_start("incomplete", "write")),
+                        Ok(call_args("incomplete", "{")),
+                        Ok(usage(90, 7)),
+                        Ok(StreamChunk::ProviderCharge { usd: 0.03125 }),
+                        terminal,
+                    ]),
+                    Script::ok(vec![text("new answer"), done()]),
+                    Script::ok(vec![text("summary"), done()]),
+                ])
+                .with_tools(vec![tool]),
+            );
+            let error = h.run("write").await.unwrap_err();
+            assert!(matches!(
+                error,
+                AgentError::Provider(ProviderError::SchemaEnforcementFailed)
+            ));
+            assert!(!ProviderError::SchemaEnforcementFailed.is_retryable());
+            assert!(error.to_string().contains("schema_enforcement_failed"));
+            assert_single_turn_finished(h.events(), 1, TurnStopReason::Error);
+            assert!(tool_started(h.events()).is_empty());
+            assert!(calls.lock().unwrap().is_empty());
+            assert_eq!(h.requests().len(), 1);
+            let saved = h.messages();
+            assert_eq!(saved.len(), 2);
+            assert_eq!(saved[1].role, Role::Assistant);
+            assert!(matches!(
+                saved[1].parts.as_slice(),
+                [MessagePart::StepMeta {
+                    input_tokens: 90,
+                    output_tokens: 7,
+                    cost_usd: 0.03125,
+                    ..
+                }]
+            ));
+            assert_eq!(
+                h.run("different request")
+                    .await
+                    .unwrap()
+                    .final_text
+                    .as_deref(),
+                Some("new answer")
+            );
+            assert_eq!(
+                h.requests()[1].messages,
+                vec![saved[0].clone(), h.messages()[2].clone()]
+            );
+            assert_eq!(
+                h.runner.compact_now().await.unwrap().unwrap().summary,
+                "summary"
+            );
+            let requests = h.requests();
+            assert_eq!(requests.len(), 3);
+            assert!(!requests[2]
+                .messages
+                .iter()
+                .any(|message| message.id == saved[1].id));
+            assert!(!serde_json::to_string(&h.messages())
+                .unwrap()
+                .contains("rejected"));
+        }
+    }
+
+    #[tokio::test]
+    async fn unbilled_schema_failure_persists_only_the_user_prompt() {
+        let mut h = harness(Options::new(vec![Script::Items(vec![
+            Ok(text("never save")),
+            Err(ProviderError::SchemaEnforcementFailed),
+        ])]));
+        assert!(matches!(
+            h.run("try").await,
+            Err(AgentError::Provider(ProviderError::SchemaEnforcementFailed))
+        ));
+        assert_eq!(h.messages().len(), 1);
+        assert_eq!(h.messages()[0].role, Role::User);
+    }
+
+    #[tokio::test]
     async fn failed_or_unknown_finish_never_dispatches_retries_or_echoes_untrusted_reasons() {
         for reason in [
             "error",

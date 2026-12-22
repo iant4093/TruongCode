@@ -502,6 +502,7 @@ async fn summarize(
     // shared without requiring vision or PDF support.
     let mut messages: Vec<Message> = view
         .iter()
+        .filter(|message| !super::view::accounting_only(message))
         .cloned()
         .map(|mut message| {
             for part in &mut message.parts {

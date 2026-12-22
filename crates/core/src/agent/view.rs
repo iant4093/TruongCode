@@ -67,6 +67,14 @@ pub(crate) fn provider_visible_messages(history: &[Message]) -> Vec<Message> {
     view
 }
 
+/// An interrupted step can incur a charge without a usable reply. Keep
+/// this row for usage accounting and cutoff IDs, but omit the empty turn
+/// when constructing provider requests.
+pub(super) fn accounting_only(message: &Message) -> bool {
+    message.role == crate::Role::Assistant
+        && matches!(message.parts.as_slice(), [MessagePart::StepMeta { .. }])
+}
+
 /// A process can die between persisting an assistant tool batch and its
 /// results. Repair this only in the outbound view. The operation may already
 /// have happened, so never infer success or resubmit it. Match within the

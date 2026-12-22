@@ -118,6 +118,18 @@ export function saveDrafts(
   }
 }
 
+/** Match only named chats. In particular, a missing session identifier
+ * must never translate to the pending new-thread bucket. */
+export function clearSessionDrafts(drafts: DraftMap, removed: ReadonlySet<string>): DraftMap {
+  let next = drafts;
+  for (const key of Object.keys(drafts)) {
+    if (!key.startsWith('session:') || !removed.has(key.slice('session:'.length))) continue;
+    if (next === drafts) next = { ...drafts };
+    delete next[key];
+  }
+  return next;
+}
+
 /** Remove one draft entry; returns the same map when nothing changed. */
 export function clearDraftEntry(drafts: DraftMap, key: string): DraftMap {
   if (!Object.prototype.hasOwnProperty.call(drafts, key)) return drafts;

@@ -619,6 +619,7 @@ import {
 } from './lib/preferences';
 import {
   clearDraftEntry,
+  clearSessionDrafts,
   MAX_DRAFT_LENGTH,
   draftForSessionId,
   draftStorageKey,
@@ -711,6 +712,7 @@ import { reviewMedia, stagedMedia } from './lib/inputMedia';
 import { mcpCatalogRefresh } from './lib/mcpCatalog';
 import { bindMcpDraft, checkedMcpResult, McpDrafts, resolveMcpDraft } from './lib/mcpDraft';
 import type { DirectSubmit, QueueIntent } from './lib/composerKeys';
+import { ComposerScroll } from './lib/composerScroll';
 import {
   defaultSessionExportPath,
   sessionExportSavedToast,
@@ -2019,6 +2021,7 @@ export function App() {
   }
 
   function rememberDraft(patch: Partial<Omit<WorkspaceDraft, 'workspace'>>, workspace = ref.current.board.workspacePath) {
+    if ('text' in patch) composerScroll.forget(workspace, null);
     commitDraftBook(patchDraft(draftBookRef.current, workspace, patch));
   }
 
@@ -2543,6 +2546,9 @@ export function App() {
   // Loaded once synchronously at mount so the first session switch / reload
   // can restore the right draft; every write is defensive (see lib/drafts).
   const draftsRef = useRef<DraftMap>({});
+  const [composerScroll] = useState(() => new ComposerScroll((workspace, session) =>
+    session === null ? draftAt(draftBookRef.current, workspace)?.text ?? '' :
+      draftForSessionId(draftsRef.current, session)));
   const promptHistoryRef = useRef<string[]>([]);
   const draftsLoadedRef = useRef(false);
   // T66: the draft map lives in a ref for async handlers; this revision bumps
@@ -2567,6 +2573,7 @@ export function App() {
       const named = withoutPending(current);
       const next = setDraftEntry(named, draftStorageKey(sessionId), value);
       if (next === named) return;
+      composerScroll.forget(ref.current.board.workspacePath, sessionId);
       draftsRef.current = projectPending(next, current.new);
       saveDrafts(next);
     }
@@ -2639,6 +2646,7 @@ export function App() {
       movedDraft = setDraftEntry(movedDraft, toDraftKey, draftToKeep);
     }
     if (movedDraft !== draftsRef.current) {
+      composerScroll.forget(current.board.workspacePath, sessionId);
       draftsRef.current = movedDraft;
       saveDrafts(withoutPending(movedDraft));
       setDraftsRevision((revision) => revision + 1);
@@ -7994,6 +8002,7 @@ export function App() {
     draftBookRef.current = next;
     setDraftBook(next);
     setDraftStorageFailed(false);
+    composerScroll.forget(workspace, null);
     draftsRef.current = projectPending(draftsRef.current, saved.text);
     setDraftsRevision((revision) => revision + 1);
     queuesRef.current = projectPending(queuesRef.current, saved.queue);
@@ -9363,15 +9372,36 @@ export function App() {
    */
   async function commitPendingDelete(entry: PendingDeleteEntry): Promise<void> {
     try {
+      const workspace = ref.current.board.workspacePath;
       const snapshot = await deleteSession(entry.sessionId);
+      const survivors = new Set(snapshot.sessions.map((row) => row.id));
+      if (snapshot.session) survivors.add(snapshot.session.id);
+      if (snapshot.workspace_path !== workspace || survivors.has(entry.sessionId)) {
+        throw new Error('Could not confirm the deletion in this workspace. Refresh and try again.');
+      }
       const removedIds = new Set(entry.hiddenIds);
       for (const id of sessionSubtreeIds(ref.current.board.sessions, entry.sessionId)) {
         removedIds.add(id);
       }
+      for (const id of survivors) removedIds.delete(id);
       const removed = [...removedIds];
+      // Retire drafts only after the permanent delete succeeds. Pending
+      // deletion, Undo, and failed requests must all keep the editor intact.
+      const cleanedDrafts = clearSessionDrafts(draftsRef.current, removedIds);
+      if (cleanedDrafts !== draftsRef.current) {
+        draftsRef.current = cleanedDrafts;
+        setDraftsRevision((revision) => revision + 1);
+      }
+      // Another view can have changed an unrelated draft during the undo window.
+      const disk = loadDrafts();
+      const keep = clearSessionDrafts(disk, removedIds);
+      if (keep !== disk && !saveDrafts(keep)) {
+        pushToast('error', 'The chat was deleted, but its saved draft could not be removed from this device.');
+      }
       // T23: a deleted tree's queued follow-ups must never linger or send.
       let cleanedQueues = queuesRef.current;
       for (const removedId of removed) {
+        composerScroll.forget(workspace, removedId);
         cleanedQueues = clearQueuedPrompts(cleanedQueues, removedId);
         heldQueuesRef.current.delete(queueStorageKey(removedId));
       }
@@ -16264,6 +16294,9 @@ export function App() {
 
   // --- Derived view state --------------------------------------------------
   const board = state.board;
+  const composerViewport = useMemo(() => composerScroll.viewport(
+    board.workspacePath, board.activeSessionId, board.activeSession?.created_at,
+  ), [composerScroll, board.workspacePath, board.activeSessionId, board.activeSession?.created_at]);
   const goalView = useGoalStatus({
     target: state.view === 'workbench' && !state.shellMode && !state.pendingSessionId ? asideTarget(board) : null,
     owner: JSON.stringify([state.composerOwner, state.preferences.activeTabId]),
@@ -18642,6 +18675,7 @@ export function App() {
               />
             ) : <Composer
               attachFileRef={attachFileRef}
+              viewport={composerViewport}
               goalIndicator={goalIndicator}
               todoIndicator={todoIndicator}
               composeTarget={composeInput.target}

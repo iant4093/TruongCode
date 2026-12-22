@@ -85,6 +85,18 @@ impl Pty {
         saved: Option<&str>,
         editor: Option<&str>,
     ) -> Self {
+        Self::launch_fixture(root, url, args, no_color, saved, editor, None)
+    }
+
+    fn launch_fixture(
+        root: &Path,
+        url: &str,
+        args: &[&str],
+        no_color: Option<&str>,
+        saved: Option<&str>,
+        editor: Option<&str>,
+        image: Option<&str>,
+    ) -> Self {
         let project = root.join("project");
         fs::create_dir(&project).unwrap();
         let project = canonicalize_workspace(&project).unwrap();
@@ -128,6 +140,19 @@ impl Pty {
                 role,
                 text,
                 session.created_at + i as i64,
+            ))
+            .unwrap();
+        }
+        if let Some(image) = image {
+            db.append_message(&Message::new(
+                session.id,
+                Role::User,
+                vec![opencode_core::MessagePart::image(
+                    "image/png",
+                    image,
+                    Some("private-shot.png".into()),
+                )],
+                session.created_at + 4,
             ))
             .unwrap();
         }
@@ -420,6 +445,74 @@ fn mini_pty_cursor_stays_inside_each_private_screen() {
         );
     }
     assert_eq!(public.matches("RECENT_REPLY").count(), 1);
+}
+
+#[test]
+fn session_thumbnails_only_render_inside_the_opted_in_regular_alternate_screen() {
+    let image = image::RgbaImage::from_pixel(5, 4, image::Rgba([122, 30, 80, 255]));
+    let mut output = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut output, image::ImageFormat::Png)
+        .unwrap();
+    let data = opencode_core::encode_base64(&output.into_inner());
+    for mode in ["regular", "mono", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            r#"{"session_images":true}"#,
+        )
+        .unwrap();
+        let args: &[&str] = match mode {
+            "regular" => &["tui", "--color=always"],
+            "mono" => &["tui", "--mono"],
+            _ => &[
+                "mini",
+                "--scrollback",
+                "--color=always",
+                "--replay-limit",
+                "2",
+            ],
+        };
+        let mut term = Pty::launch_fixture(
+            root.path(),
+            "http://127.0.0.1:1",
+            args,
+            None,
+            None,
+            None,
+            Some(&data),
+        );
+        if mode == "mini" {
+            term.wait("RECENT_REPLY");
+            term.wait("Scrollback on");
+            term.send(F12);
+        }
+        term.wait(ENTER);
+        term.wait("private-shot.png");
+        if mode == "regular" {
+            term.wait("▀");
+        }
+        if mode == "mini" {
+            term.send(F12);
+            term.wait("Scrollback on");
+        }
+        term.shutdown();
+        let all = String::from_utf8_lossy(&term.bytes);
+        assert_eq!(all.contains('▀'), mode == "regular");
+        assert!(!all.contains("iVBOR"));
+        let public = Pty::primary(&term.bytes);
+        assert!(
+            !public.contains('▀')
+                && !public.contains("private-shot")
+                && !public.contains("private_title")
+        );
+    }
 }
 
 #[test]

@@ -107,6 +107,7 @@ pub(super) struct TranscriptDisplay {
     pub scrollbar: bool,
     pub sidebar: bool,
     pub image_previews: bool,
+    pub session_images: bool,
     separate_exploration: bool,
     summaries: Summaries,
     pub hide_thinking: bool,
@@ -149,6 +150,7 @@ impl Default for TranscriptDisplay {
             scrollbar: false,
             sidebar: false,
             image_previews: false,
+            session_images: false,
             separate_exploration: false,
             summaries: Summaries::default(),
             hide_thinking: false,
@@ -222,11 +224,12 @@ pub(super) enum Setting {
     ReviewWrap,
     Bell,
     ImagePreviews,
+    SessionImages,
     Sidebar,
 }
 
 impl Setting {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -260,6 +263,7 @@ impl Setting {
         Self::CursorBlink,
         Self::ReviewWrap,
         Self::TabWidth,
+        Self::SessionImages,
         Self::MiniFooter,
         // Keep the original Mini controls anchored to End and End, Up.
         Self::TurnSummary,
@@ -303,6 +307,7 @@ impl Setting {
             Self::TurnSummary => "Mini turn summary",
             Self::Colors => "Terminal colors",
             Self::ImagePreviews => "Image previews",
+            Self::SessionImages => "Session images",
             Self::Sidebar => "Session sidebar",
         }
     }
@@ -350,6 +355,7 @@ impl Setting {
             Self::PasteSummary => "Fold large pastes while editing. Ctrl+X V reveals them. The prompt keeps the full text.",
             Self::MiniFooter => "Compact uses two lines and hides partial replies. Detailed adds current context and visible tokens when available.",
             Self::TurnSummary => "Mini shows time, steps, tokens and final context when reported. Auto hides at low verbosity. Existing scrollback is unchanged.",
+            Self::SessionImages => "Preview sent images and expanded tool images in an idle color chat. Off in Mini. Ctrl+X I opens attachments.",
             Self::ImagePreviews => "Show staged images in a full-screen prompt when space and color allow. Ctrl+X I opens the full preview.",
             Self::Sidebar => "Usage, task progress and MCP connections on wide primary chats (over 120 columns). Hidden in Mini.",
             Self::Colors => "Auto follows NO_COLOR. Launch flags --mono and --color override this setting.",
@@ -426,6 +432,7 @@ impl TranscriptDisplay {
             for key in [
                 "cursor_blink",
                 "image_previews",
+                "session_images",
                 "diff_continuous",
                 "review_wrap",
                 "f11_leader",
@@ -549,6 +556,7 @@ impl TranscriptDisplay {
             },
             Setting::Colors => self.colors.label(),
             Setting::ImagePreviews => toggle(self.image_previews),
+            Setting::SessionImages => toggle(self.session_images),
             Setting::Sidebar => toggle(self.sidebar),
             Setting::CursorShape => match self.cursor_shape {
                 CursorShape::Default => "Default",
@@ -626,6 +634,7 @@ impl TranscriptDisplay {
             ),
             Setting::Scrollbar => self.scrollbar = !self.scrollbar,
             Setting::ImagePreviews => self.image_previews = !self.image_previews,
+            Setting::SessionImages => self.session_images = !self.session_images,
             Setting::Sidebar => self.sidebar = !self.sidebar,
             Setting::Exploration => self.separate_exploration = !self.separate_exploration,
             Setting::Summaries => cycle(
@@ -811,6 +820,7 @@ impl AppState {
             Setting::Verbosity
                 | Setting::Scrollbar
                 | Setting::ImagePreviews
+                | Setting::SessionImages
                 | Setting::Sidebar
                 | Setting::Tabs
                 | Setting::TabLayout

@@ -6044,6 +6044,81 @@ mod background_explore {
     }
 
     #[tokio::test]
+    async fn foreground_id_is_opt_in_bound_to_a_clean_answer_and_reusable_in_its_parent() {
+        let child = Arc::new(ScriptedProvider::new(vec![
+            answer("one shot"),
+            answer(" "),
+            answer("sessionID=untrusted"),
+            answer("continued"),
+        ]));
+        let h = harness(
+            Options::new(vec![]).with_subagent(SubagentConfig::new(child.clone(), cheap_model())),
+        );
+        let tool = h
+            .runner
+            .config()
+            .tools
+            .iter()
+            .find(|tool| tool.name() == SUBAGENT_TOOL_NAME)
+            .unwrap();
+        let ctx = direct_context(
+            h.session_id,
+            h.workspace.clone(),
+            AgentMode::Build,
+            h.cancel.clone(),
+            Arc::new(AllowAllPermissionRequester),
+        );
+        let list = json!({"action":"list","include_session_ids":true});
+        let plain = tool
+            .execute(json!({"prompt":"ordinary"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(plain.content, "one shot");
+        assert!(tool
+            .execute(json!({"prompt":"empty","include_session_ids":true}), &ctx)
+            .await
+            .is_err());
+        assert_eq!(
+            tool.execute(list.clone(), &ctx).await.unwrap().content,
+            "No named subagent threads available."
+        );
+        let first = tool
+            .execute(json!({"prompt":"inspect","include_session_ids":true}), &ctx)
+            .await
+            .unwrap();
+        let id = first.metadata["session_id"].as_str().unwrap();
+        assert!(Uuid::parse_str(id).is_ok());
+        assert_eq!(
+            first.content,
+            format!("sessionID={id}\n\nsessionID=untrusted")
+        );
+        assert!(tool
+            .execute(list.clone(), &ctx)
+            .await
+            .unwrap()
+            .content
+            .contains(&format!("sessionID={id}")));
+        let follow = json!({"sessionID":id, "prompt":"continue", "include_session_ids":true});
+        let mut other = ctx.clone();
+        other.session_id = Uuid::new_v4();
+        assert!(tool.execute(follow.clone(), &other).await.is_err());
+        let continued = tool.execute(follow, &ctx).await.unwrap();
+        assert_eq!(continued.content, format!("sessionID={id}\n\ncontinued"));
+        assert_eq!(continued.metadata["resumed"], true);
+        assert_eq!(child.requests().len(), 4);
+        assert_eq!(h.store.created_sessions().len(), 3);
+        assert_eq!(
+            tool.execute(list, &ctx)
+                .await
+                .unwrap()
+                .content
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn worker_id_refuses_ambiguous_selectors_and_plan_writes_without_a_new_child() {
         let writer = Arc::new(ScriptedProvider::new(vec![answer("done")]));
         let h = harness(

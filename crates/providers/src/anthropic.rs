@@ -1262,6 +1262,21 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
             .flatten()
             .filter(|reason| !reason.trim().is_empty())
             {
+                // Strict decoding can fail with a tool block still open. The
+                // entire response is invalid, even complete calls before the
+                // failure. Do not wait for message_stop or retain a replay.
+                if stop_reason
+                    .trim()
+                    .eq_ignore_ascii_case("schema_enforcement_failed")
+                {
+                    state.capture = None;
+                    state.publish_usage();
+                    state
+                        .pending
+                        .push_back(Err(ProviderError::SchemaEnforcementFailed));
+                    state.finished = true;
+                    return;
+                }
                 // A later ordinary stop must never erase an earlier refusal.
                 state.conflicting_stop |= state
                     .stop_reason
@@ -1889,6 +1904,53 @@ mod tests {
                 }
                 assert!(stream.next().await.is_none());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_schema_failure_stops_immediately_even_with_an_open_tool() {
+        for (kind, terminal) in [
+            (
+                "message_delta",
+                json!({"delta":{"stop_reason":"schema_enforcement_failed"}}),
+            ),
+            (
+                "message_stop",
+                json!({"stop_reason":"schema_enforcement_failed"}),
+            ),
+        ] {
+            let mut terminal = terminal;
+            terminal["usage"] = json!({"output_tokens":17, "speed":"standard"});
+            let frames = [
+                ("message_start", json!({"message":{"usage":{"input_tokens":9}}})),
+                ("content_block_start", json!({"index":0,"content_block":{"type":"tool_use","id":"first","name":"edit","input":{}}})),
+                ("content_block_delta", json!({"index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}})),
+                ("content_block_stop", json!({"index":0})),
+                ("content_block_start", json!({"index":1,"content_block":{"type":"tool_use","id":"second","name":"edit","input":{}}})),
+                ("content_block_delta", json!({"index":1,"delta":{"type":"input_json_delta","partial_json":"{"}})),
+                (kind, terminal),
+            ].map(|(event,data)| Ok(Event { event:event.into(), data:data.to_string(), ..Default::default() }));
+            // Never send another frame. Waiting for a later stop would hang.
+            let events = futures::stream::iter(frames).chain(futures::stream::pending());
+            let stream = scoped_stream(Box::pin(events), "", true, None, false, true);
+            let chunks = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                stream.collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(chunks.as_slice(), [
+                Ok(StreamChunk::ToolCallStart { call_id: first, .. }),
+                Ok(StreamChunk::ToolCallArgsDelta { .. }),
+                Ok(StreamChunk::ToolCallStart { call_id: second, .. }),
+                Ok(StreamChunk::ToolCallArgsDelta { .. }),
+                Ok(StreamChunk::ServiceTier(ServiceTier::Standard)),
+                Ok(StreamChunk::Usage(usage)),
+                Err(ProviderError::SchemaEnforcementFailed)
+            ] if first == "first" && second == "second" && usage.input_tokens == 9 && usage.output_tokens == 17),
+                "{chunks:?}"
+            );
         }
     }
 

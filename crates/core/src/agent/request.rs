@@ -34,7 +34,8 @@ pub(crate) fn build_completion_request(
     tool_definitions: &[ToolDefinition],
     history: &[Message],
 ) -> CompletionRequest {
-    let messages = super::view::pair_interrupted_calls(provider_visible_messages(history));
+    let mut messages = super::view::pair_interrupted_calls(provider_visible_messages(history));
+    messages.retain(|message| !super::view::accounting_only(message));
     let breakpoints = prompt_cache_breakpoints(&config.model, tool_definitions.len(), &messages);
     CompletionRequest {
         model_id: config.model.id.clone(),

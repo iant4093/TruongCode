@@ -895,9 +895,11 @@ impl Host {
                     terminal
                         .draw(|frame| {
                             self.sync_prompt_images(frame.area());
+                            self.prepare_session_images();
                             render::draw_interactive(frame, &mut self.state);
                         })
                         .map_err(TuiError::Io)?;
+                    self.request_session_image();
                 }
                 let mode = if native
                     || self.quitting

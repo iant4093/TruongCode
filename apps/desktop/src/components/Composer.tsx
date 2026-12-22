@@ -184,6 +184,7 @@ import { isTauri } from '../lib/tauri';
 import type { ComposeTarget } from '../lib/typeToCompose';
 import { modelDisplayLabel, workspaceBasename, type ShortcutAria } from '../lib/view';
 import { placeComposerMenu } from '../lib/composerPopover';
+import type { ComposerViewport } from '../lib/composerScroll';
 import { Dropdown } from './Dropdown';
 import { PLUS_MENU_ID, PlusMenu, type PlusMenuAction } from './PlusMenu';
 import { PROJECT_MENU_ID } from './ProjectMenu';
@@ -204,6 +205,7 @@ type PopupItem =
 
 function ComposerImpl({
   attachFileRef,
+  viewport,
   composeTarget,
   ownsDictation,
   sessionId,
@@ -302,6 +304,7 @@ function ComposerImpl({
   value: string;
   sessionId?: string | null;
   attachFileRef?: Ref<() => Promise<void>>;
+  viewport?: ComposerViewport;
   composeTarget?: Ref<ComposeTarget>;
   /** Issued only to a primary prompt. Changes on every owner or input revision. */
   ownsDictation?: () => boolean;
@@ -556,6 +559,23 @@ function ComposerImpl({
   const mediaId = useId();
   const appliedSignal = useRef(-1);
   const pendingCaret = useRef<number | null>(null);
+  const mounted = useRef<{
+    viewport?: ComposerViewport;
+    saved?: ReturnType<ComposerViewport['take']>;
+  } | null>(null);
+  // The ref changes only on navigation. React detaches it before replacing
+  // the textarea value, when its previous scroll range is still available.
+  const bindEditor = useCallback((field: HTMLTextAreaElement | null) => {
+    if (!field) return;
+    textareaRef.current = field;
+    mounted.current = { viewport, saved: viewport?.take(field) };
+    return () => {
+      viewport?.remember(field);
+      mounted.current = null;
+      textareaRef.current = null;
+      pendingCaret.current = null;
+    };
+  }, [viewport]);
   const [caret, setCaret] = useState(value.length);
   const [dismissed, setDismissed] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -959,6 +979,20 @@ function ComposerImpl({
     resize();
   }, [value, resize]);
 
+  useLayoutEffect(() => {
+    const field = textareaRef.current;
+    if (!viewport || !field) return;
+    setComposing(false);
+    const saved = mounted.current?.saved;
+    const end = field.value.length;
+    if (!end) return;
+    // Set selection before the offset. The native scrollTop setter clamps to
+    // the new viewport even when the editor was resized while away.
+    field.setSelectionRange(saved?.start ?? end, saved?.end ?? end, saved?.direction);
+    setCaret(saved?.start ?? end);
+    field.scrollTop = saved?.top ?? 0;
+  }, [viewport]);
+
   // Place the caret after an `@` file insertion once React has written the new
   // draft into the textarea.
   useLayoutEffect(() => {
@@ -991,25 +1025,30 @@ function ComposerImpl({
   }, [nativeSize, resize]);
 
   useEffect(() => {
+    const saved = mounted.current?.saved;
+    if (mounted.current) mounted.current.saved = undefined;
     if (focusSignal === appliedSignal.current) return;
     appliedSignal.current = focusSignal;
     if (focusSignal > 0) {
       queueMicrotask(() => {
         const textarea = textareaRef.current;
-        if (!editablePrompt(textarea) || textarea.closest('[inert]')) return;
+        if (mounted.current?.viewport !== viewport || focusSignal !== appliedSignal.current ||
+            !editablePrompt(textarea) || textarea.closest('[inert]') || textarea.dataset.composing) return;
         // T43: the agent question dock owns focus while it is pending. A send's
         // optimistic focus bump is queued before the question event renders the
         // dock, so without this guard it would steal focus from the first option.
         if (document.querySelector('[data-question-dock]') !== null) return;
-        textarea.focus();
+        textarea.focus(saved ? { preventScroll: true } : undefined);
         const end = textarea.value.length;
-        textarea.setSelectionRange(end, end);
-        setCaret(end);
+        const restore = saved && textarea.value === value ? saved : undefined;
+        textarea.setSelectionRange(restore?.start ?? end, restore?.end ?? end, restore?.direction);
+        setCaret(restore?.start ?? end);
         setDismissed(false);
         resize();
+        if (restore) textarea.scrollTop = restore.top;
       });
     }
-  }, [focusSignal, resize]);
+  }, [focusSignal, resize, viewport]);
 
   // After a prompt-history recall/restore, put the caret at the end of the
   // swapped draft and close any stale slash/@ popup. Typing resets the App's
@@ -2352,7 +2391,7 @@ function ComposerImpl({
           </div>
         )}
         <textarea
-          ref={textareaRef}
+          ref={bindEditor}
           className="composer-input"
           data-native-size={nativeSize || undefined}
           aria-describedby={media?.blocked || media?.warning ? mediaId : undefined}

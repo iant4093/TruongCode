@@ -937,8 +937,8 @@ impl Tool for SubagentTool {
                 "properties": {
                     "action":{"type":"string","enum":["run","list","models","wait","steer","cancel"],"description":"Default run requires prompt. Use list for thread names or models for available overrides. For a background thread, wait collects its answer, steer adds a prompt while running, cancel stops it. Omit thread on wait to collect the next completed job. Other controls require a thread or sessionID."},
                     "description":{"type":"string","description":"Optional short title for a new child session. With background=true, provide a description or a thread name."},
-                    "sessionID":{"type":"string","description":"Direct worker ID from a background launch or list. With prompt, steer a running worker on its existing route, or resume a completed worker. Omit agent and model to keep them. Changing a completed worker requires separate user review in Build. Also valid for wait, steer and cancel. Do not combine with thread, ids or resume."},
-                    "include_session_ids":{"type":"boolean","description":"With action=list, include the sessionID for each worker."},
+                    "sessionID":{"type":"string","description":"Direct worker ID from a launch or list. With prompt, steer a running worker on its existing route, or resume a completed worker. Omit agent and model to keep them. Changing a completed worker requires separate user review in Build. Also valid for wait, steer and cancel. Do not combine with thread, ids or resume."},
+                    "include_session_ids":{"type":"boolean","description":"With run, return a resumable sessionID with the answer even without a thread name. With list, include the sessionID for each worker."},
                     "query":{"type":"string","description":"For action=models, match every space-separated term in the provider and model ID, in any order."},
                     "provider":{"type":"string","maxLength":256,"description":"For action=models only, filter by exact serving provider ID, independent of model vendor or case."},
                     "limit":{"type":"integer","minimum":1,"maximum":50,"description":"Model list page size (default 20)."},
@@ -1021,9 +1021,9 @@ impl Tool for SubagentTool {
                 ));
             }
         }
-        if args.include_session_ids && args.action != Action::List {
+        if args.include_session_ids && !matches!(args.action, Action::Run | Action::List) {
             return Err(ToolError::InvalidArguments(
-                "Use include_session_ids only with action=list.".into(),
+                "Use include_session_ids only with action=run or list.".into(),
             ));
         }
         if ctx.cancel.is_cancelled() {
@@ -1054,8 +1054,10 @@ impl Tool for SubagentTool {
                 "resume requires a thread name".into(),
             ));
         }
-        if args.background && args.thread.is_none() {
-            if args.description.is_none() {
+        // A caller that requests a reusable ID needs the same verified
+        // binding as a named worker. Ordinary one-shot helpers stay unbound.
+        if (args.background || args.include_session_ids) && args.thread.is_none() {
+            if args.background && args.description.is_none() {
                 return Err(ToolError::InvalidArguments(
                     "Background work requires a thread or a short description".into(),
                 ));
@@ -1210,6 +1212,7 @@ impl Tool for SubagentTool {
                             state: progress.clone(),
                             launch,
                         }),
+                        false,
                     )
                     .await;
                 progress.send_replace(State::Done(result.map_err(|error| error.to_string())));
@@ -1240,7 +1243,8 @@ impl Tool for SubagentTool {
             args.session_id,
             review.as_ref(),
         )?;
-        self.named(ctx, &label, &task, claim, None).await
+        self.named(ctx, &label, &task, claim, None, args.include_session_ids)
+            .await
     }
 }
 
@@ -1423,6 +1427,7 @@ impl SubagentTool {
         task: &ChildTask,
         claim: super::ChildThreadClaim,
         progress: Option<Progress>,
+        include_id: bool,
     ) -> Result<ToolOutput, ToolError> {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
@@ -1437,6 +1442,10 @@ impl SubagentTool {
             );
         } else {
             output.metadata["thread"] = json!(label);
+            if include_id {
+                // Put the verified ID before untrusted or truncated prose.
+                output.content.insert_str(0, &format!("sessionID={id}\n\n"));
+            }
         }
         output.metadata["resumed"] = json!(resumed);
         Ok(output)

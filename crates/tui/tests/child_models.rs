@@ -927,6 +927,73 @@ async fn saved_variant_does_not_override_general_or_nested_explore_defaults() {
 }
 
 #[tokio::test]
+async fn foreground_session_id_without_a_thread_can_resume_on_the_original_route_after_restart() {
+    let temp = TempDir::new().unwrap();
+    let child = server(
+        temp.path(),
+        "worker",
+        &[answer("first observation"), answer("confirmed")],
+    )
+    .await;
+    let parent = server(
+        temp.path(),
+        "parent",
+        &[
+            delegate(
+                "inspect",
+                json!({"include_session_ids":true,"model":"vendor/family","prompt":"inspect"}),
+            ),
+            answer("parent done"),
+        ],
+    )
+    .await;
+    let (owner, worker) = {
+        let first = runtime(temp.path(), parent.base_url(), child.base_url()).await;
+        run(&first).await;
+        let sessions = first.repository.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+        let worker = sessions.iter().find(|s| s.parent_id.is_some()).unwrap();
+        let ids = (worker.parent_id.unwrap(), worker.id);
+        let report = &parent.recorded_requests()[1].body;
+        assert!(report.contains(&format!("sessionID={}", worker.id)));
+        assert!(report.contains("first observation"));
+        first.shutdown().await;
+        ids
+    };
+    parent.shutdown().await;
+    let next = server(
+        temp.path(),
+        "reopened",
+        &[
+            delegate(
+                "continue",
+                json!({"sessionID":worker,"prompt":"confirm observation"}),
+            ),
+            answer("done"),
+        ],
+    )
+    .await;
+    let second = runtime(temp.path(), next.base_url(), child.base_url()).await;
+    let original = second.repository.get_session(owner).unwrap().unwrap();
+    let outcome = second
+        .runner_for(&original)
+        .run_turn("finish")
+        .await
+        .unwrap();
+    assert_eq!(outcome.final_text.as_deref(), Some("done"));
+    let requests = child.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].json()["model"], "vendor/family");
+    assert!(requests[1].body.contains("first observation"));
+    assert!(requests[1].body.contains("confirm observation"));
+    assert_eq!(second.repository.list_sessions().unwrap().len(), 2);
+    assert!(next.recorded_requests()[1].body.contains("confirmed"));
+    second.shutdown().await;
+    next.shutdown().await;
+    child.shutdown().await;
+}
+
+#[tokio::test]
 async fn worker_session_id_after_restart_keeps_model_and_discards_foreign_or_ambiguous_prompts() {
     let temp = TempDir::new().unwrap();
     let child = server(

@@ -208,6 +208,72 @@ describe('completed move proposals in an active chat', () => {
 });
 
 describe('pending project drafts', () => {
+  it('restores each blank project’s offsets and selection even with identical text', async () => {
+    const multiline = 'draft line\n'.repeat(40);
+    const original = { entries: [alpha, bravo].map((workspace) => ({ workspace, text: multiline })) };
+    saveWorkspaceDrafts(original);
+    await mount();
+    input().setSelectionRange(12, 25, 'backward');
+    input().scrollTop = 90;
+    await project(bravo);
+    expect(input().value).toBe(multiline);
+    expect(input().scrollTop).toBe(0);
+    expect(input().selectionStart).toBe(multiline.length);
+    input().setSelectionRange(31, 45, 'forward');
+    input().scrollTop = 160;
+    await project(alpha);
+    expect([input().scrollTop, input().selectionStart, input().selectionEnd, input().selectionDirection])
+      .toEqual([90, 12, 25, 'backward']);
+    await project(bravo);
+    expect([input().scrollTop, input().selectionStart, input().selectionEnd, input().selectionDirection])
+      .toEqual([160, 31, 45, 'forward']);
+    expect(loadWorkspaceDrafts()).toEqual({ entries: original.entries.map((entry) => ({
+      ...entry, choice: { agent: 'build', baselineModelId: 'base', modelId: 'base' },
+    })) });
+    expect(loadDrafts()).toEqual({});
+    expectNoSideEffects();
+  });
+
+  it('keeps the current editor location until the delayed session actually opens', async () => {
+    const first = session();
+    const second = session({ id: SESSION_ID_2, title: 'Second' });
+    displayed = pending(alpha, { session: first, sessions: [first, second] });
+    const base = bridge.invoke.getMockImplementation()!;
+    let resume!: () => void;
+    bridge.invoke.mockImplementation(async (name: string, args) => {
+      if (name !== 'load_session') return base(name, args);
+      if (args.sessionId === second.id) await new Promise<void>((done) => { resume = done; });
+      return { ...displayed, session: args.sessionId === second.id ? second : first };
+    });
+    await mount();
+    const text = 'wrapped\n'.repeat(50);
+    await type(text);
+    const row = (id: string) => '.session-row[data-session-id="' + id + '"]';
+    input().scrollTop = 14;
+    await click(row(second.id));
+    expect(input().value).toBe(text);
+    input().setSelectionRange(36, 48, 'backward');
+    input().scrollTop = 119;
+    await act(async () => resume());
+    expect(input().value).toBe('');
+    await type('short');
+    input().setSelectionRange(1, 3, 'forward');
+    input().scrollTop = 0;
+    await click(row(first.id));
+    expect(input().value).toBe(text);
+    expect([input().scrollTop, input().selectionStart, input().selectionEnd, input().selectionDirection])
+      .toEqual([119, 36, 48, 'backward']);
+    await type('');
+    await click(row(second.id));
+    await act(async () => resume());
+    expect([input().value, input().scrollTop, input().selectionStart, input().selectionEnd])
+      .toEqual(['short', 0, 1, 3]);
+    await click(row(first.id));
+    expect(input().value).toBe('');
+    expect(loadDrafts()).toEqual({ ['session:' + second.id]: 'short' });
+    expectNoSideEffects();
+  });
+
   it('swaps text, queue, access and effort before painting another blank project', async () => {
     saveWorkspaceDrafts({ entries: [
       { workspace: alpha, text: 'Alpha only', queue, choice, access: 'acceptEdits' },

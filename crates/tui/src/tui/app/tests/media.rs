@@ -528,3 +528,385 @@ async fn prompt_thumbnails_skip_documents_and_bad_decodes_and_yield_to_permissio
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+fn session_frame(host: &mut Host, width: u16, height: u16) -> String {
+    host.prepare_session_images();
+    let frame = display(host, width, height);
+    host.request_session_image();
+    frame
+}
+
+async fn session_image_event(host: &mut Host) -> Background {
+    let event = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let Background::Media {
+        session, selection, ..
+    } = &event
+    else {
+        panic!("unexpected event")
+    };
+    assert_eq!(*session, host.session_id);
+    assert!(host
+        .state
+        .session_images
+        .as_ref()
+        .unwrap()
+        .pending(*selection));
+    event
+}
+
+fn sent_images(host: &mut Host, names: &[&str]) {
+    let row = host
+        .runtime
+        .repository
+        .get_session(host.session_id)
+        .unwrap()
+        .unwrap();
+    let encoded = opencode_core::encode_base64(&png(5, 3));
+    let messages = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            Message::new(
+                host.session_id,
+                Role::User,
+                vec![MessagePart::image(
+                    "image/png",
+                    &encoded,
+                    Some(name.to_string()),
+                )],
+                index as i64,
+            )
+        })
+        .collect::<Vec<_>>();
+    host.state.begin_session(&row, &messages);
+    host.state.colors.choice = Some(crate::tui::theme::ColorMode::Always);
+}
+
+#[tokio::test]
+async fn session_thumbnails_need_an_independent_opt_in_and_never_follow_names() {
+    use crate::tui::{
+        display::{Setting, TranscriptDisplay},
+        theme::ColorMode,
+    };
+    let _media = MEDIA_TEST.lock().await;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_workspace_file("tui-view.json", r#"{"session_images":true}"#);
+    let mut host = test_host(&fixture).await;
+    sent_images(&mut host, &["../outside/private-shot.png"]);
+    assert!(!host.state.view.session_images);
+    host.state.view.image_previews = true;
+    let off = session_frame(&mut host, 80, 24);
+    assert!(off.contains("[image: private-shot.png]") && !off.contains("outside"));
+    assert!(host.state.session_images.is_none());
+    host.state.view.image_previews = false;
+    submit_draft(&mut host, "/settings session images").await;
+    assert!(
+        matches!(&host.state.overlay,Overlay::Settings(menu) if menu.choice()==Some(Setting::SessionImages))
+    );
+    assert!(session_frame(&mut host, 90, 28).contains("Session images"));
+    super::display::press(&mut host, KeyCode::Right).await;
+    let saved = TranscriptDisplay::load(&fixture.paths.data_dir);
+    assert!(saved.session_images && !saved.image_previews);
+    super::display::press(&mut host, KeyCode::Esc).await;
+    super::display::press(&mut host, KeyCode::Esc).await;
+    assert!(host.state.overlay.is_none());
+    host.state.composer.set_text("keep my draft");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    host.state.colors.choice = Some(ColorMode::Never);
+    assert!(!session_frame(&mut host, 80, 24).contains('▀'));
+    assert!(host.state.session_images.is_none());
+    host.state.colors.choice = Some(ColorMode::Always);
+    for (w, h) in [(1, 1), (17, 28), (80, 4)] {
+        assert!(!session_frame(&mut host, w, h).contains('▀'));
+        assert!(host.bg_rx.try_recv().is_err());
+    }
+    let initial = session_frame(&mut host, 80, 24);
+    assert!(!initial.contains('▀'));
+    let geometry = (
+        host.state.viewport_entry,
+        host.state.viewport_line,
+        host.state.scroll_back,
+    );
+    let next = session_image_event(&mut host).await;
+    host.handle_background(next).await;
+    let screen = session_frame(&mut host, 80, 24);
+    assert!(screen.contains('▀') && screen.contains("private-shot.png"));
+    assert!(!screen.contains("outside") && !screen.contains("iVBOR"));
+    let debug = format!("{:?}", host.state.session_images);
+    assert!(!debug.contains("private") && !debug.contains("iVBOR"));
+    assert_eq!(
+        geometry,
+        (
+            host.state.viewport_entry,
+            host.state.viewport_line,
+            host.state.scroll_back
+        )
+    );
+    assert_eq!(host.state.composer.text(), "keep my draft");
+    assert_eq!(host.state.composer.cursor(), cursor);
+    assert!(host.bg_rx.try_recv().is_err());
+    host.state.open_navigation(false, "private-shot");
+    assert!(
+        matches!(&host.state.overlay, Overlay::Navigation {matches,..} if matches.as_slice()==[0])
+    );
+    assert!(!session_frame(&mut host, 80, 24).contains('▀'));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.state.open_navigation(false, "iVBOR");
+    assert!(matches!(&host.state.overlay, Overlay::Navigation {matches,..} if matches.is_empty()));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    session_frame(&mut host, 80, 24);
+    assert_eq!(
+        geometry,
+        (
+            host.state.viewport_entry,
+            host.state.viewport_line,
+            host.state.scroll_back
+        )
+    );
+    let next = session_image_event(&mut host).await;
+    host.state.view.session_images = false;
+    host.handle_background(next).await;
+    assert!(host.state.session_images.is_none());
+    assert!(!session_frame(&mut host, 80, 24).contains('▀'));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_images_ignore_late_results_after_permission_workspace_epoch_or_owner_changes() {
+    let _media = MEDIA_TEST.lock().await;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    sent_images(&mut host, &["still.png"]);
+    host.state.view.session_images = true;
+    let root = host.state.workspace_root.clone();
+    for veto in 0..7 {
+        assert!(!session_frame(&mut host, 80, 24).contains('▀'));
+        let event = session_image_event(&mut host).await;
+        match veto {
+            0 => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: host.session_id,
+                action: PermissionAction::Read,
+                target: "denied.png".into(),
+                description: None,
+            }),
+            1 => host.state.session_id = Some(Uuid::new_v4()),
+            2 => host.state.workspace_root = fixture.workspace.join("replacement"),
+            3 => host.state.worker_parent = Some(Uuid::new_v4()),
+            4 => host.state.busy = true,
+            5 => host.state.mini_replay = Some(200),
+            _ => host.state.transcript_epoch += 1,
+        }
+        host.handle_background(event).await;
+        assert!(host.state.session_images.is_none(), "{veto}");
+        assert!(!display(&mut host, 80, 24).contains('▀'));
+        if veto != 6 {
+            assert!(!session_frame(&mut host, 80, 24).contains('▀'));
+            assert!(host.state.session_images.is_none(), "{veto}");
+        }
+        host.state.pending_permission = None;
+        host.state.session_id = Some(host.session_id);
+        host.state.worker_parent = None;
+        host.state.workspace_root = root.clone();
+        host.state.mini_replay = None;
+        host.state.busy = false;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_image_requests_stop_at_visible_rows_and_bound_cached_pixels() {
+    use crate::tui::thumbnail::session::{Status, MAX_VISIBLE};
+    let _media = MEDIA_TEST.lock().await;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    sent_images(
+        &mut host,
+        &[
+            "one.png",
+            "two.png",
+            "three.png",
+            "four.png",
+            "five.png",
+            "six.png",
+        ],
+    );
+    host.state.view.session_images = true;
+    session_frame(&mut host, 80, 90);
+    for _ in 0..MAX_VISIBLE {
+        let event = session_image_event(&mut host).await;
+        host.handle_background(event).await;
+        session_frame(&mut host, 80, 90);
+    }
+    let cache = host.state.session_images.as_ref().unwrap();
+    assert_eq!(cache.visible.len(), MAX_VISIBLE);
+    assert!(cache
+        .visible
+        .iter()
+        .all(|source| matches!(cache.preview(&host.state, *source), Some(Status::Ready(_)))));
+    assert!(host.bg_rx.try_recv().is_err());
+    let bottom = session_frame(&mut host, 80, 13);
+    assert!(bottom.contains("six.png") && !bottom.contains("one.png") && !bottom.contains('▀'));
+    let event = session_image_event(&mut host).await;
+    host.state.follow_latest = false;
+    host.state.pending_jump = Some(0);
+    let first = session_frame(&mut host, 80, 13);
+    assert!(first.contains("one.png") && !first.contains("six.png"));
+    host.handle_background(event).await;
+    assert!(!display(&mut host, 80, 13).contains('▀'));
+    let current = session_image_event(&mut host).await;
+    host.handle_background(current).await;
+    assert!(session_frame(&mut host, 80, 13).contains('▀'));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_tool_images_require_visible_success_and_revalidate_exact_bytes() {
+    use crate::tui::state::{ToolStatus, TranscriptEntry};
+    let _media = MEDIA_TEST.lock().await;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let row = host.runtime.repository.get_session(id).unwrap().unwrap();
+    let image = opencode_core::encode_base64(&png(4, 3));
+    let messages = [
+        Message::new(
+            id,
+            Role::Assistant,
+            vec![MessagePart::tool_call("snapshot", "read", json!({}))],
+            1,
+        ),
+        Message::new(
+            id,
+            Role::Tool,
+            vec![MessagePart::tool_result_with_images(
+                "snapshot",
+                "read",
+                "",
+                false,
+                false,
+                vec![
+                    ToolResultImage::new("image/png", &image, Some("snapshot.png".into())),
+                    ToolResultImage::new("image/png", "iVBORw0KGgo=", Some("bad.png".into())),
+                ],
+            )],
+            2,
+        ),
+        Message::new(
+            id,
+            Role::User,
+            vec![MessagePart::document(
+                "application/pdf",
+                "JVBERi0xLjc=",
+                Some("notes.pdf".into()),
+            )],
+            3,
+        ),
+    ];
+    host.state.begin_session(&row, &messages);
+    host.state.colors.choice = Some(crate::tui::theme::ColorMode::Always);
+    host.state.view.session_images = true;
+    let card = host
+        .state
+        .transcript
+        .iter()
+        .position(|entry| matches!(entry, TranscriptEntry::Tool(_)))
+        .unwrap();
+    let first = session_frame(&mut host, 90, 36);
+    assert!(first.contains("snapshot.png") && first.contains("notes.pdf"));
+    let event = session_image_event(&mut host).await;
+    let TranscriptEntry::Tool(tool) = &mut host.state.transcript[card] else {
+        unreachable!()
+    };
+    tool.images[0].data = opencode_core::encode_base64(&png(3, 4));
+    host.handle_background(event).await;
+    assert!(!session_frame(&mut host, 90, 36).contains('▀'));
+    for valid in [true, false] {
+        let event = session_image_event(&mut host).await;
+        assert_eq!(
+            matches!(
+                &event,
+                Background::Media {
+                    preview: Some(_),
+                    ..
+                }
+            ),
+            valid
+        );
+        host.handle_background(event).await;
+        assert!(session_frame(&mut host, 90, 36).contains('▀'));
+    }
+    assert_eq!(host.state.session_images.as_ref().unwrap().visible.len(), 2);
+    assert!(host.bg_rx.try_recv().is_err());
+    host.state.view.hide_tool_details = true;
+    let hidden = session_frame(&mut host, 90, 36);
+    assert!(!hidden.contains('▀') && !hidden.contains("snapshot.png"));
+    host.state.view.hide_tool_details = false;
+    for (expanded, status) in [
+        (false, ToolStatus::Completed),
+        (true, ToolStatus::Error),
+        (true, ToolStatus::Running),
+    ] {
+        let TranscriptEntry::Tool(tool) = &mut host.state.transcript[card] else {
+            unreachable!()
+        };
+        tool.status = status;
+        tool.expanded = expanded;
+        assert!(!session_frame(&mut host, 90, 36).contains('▀'));
+        assert!(host
+            .state
+            .session_images
+            .as_ref()
+            .unwrap()
+            .visible
+            .is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn live_session_images_survive_file_removal_but_do_not_cross_chat_switches() {
+    let _media = MEDIA_TEST.lock().await;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let first = host.session_id;
+    host.rename_session(first, "named".into());
+    host.state.view.session_images = true;
+    host.state.colors.choice = Some(crate::tui::theme::ColorMode::Always);
+    let path = fixture.workspace.join("sent.png");
+    std::fs::write(&path, png(6, 2)).unwrap();
+    submit_draft(&mut host, "/attach sent.png").await;
+    assert!(host.state.has_files());
+    assert!(!session_frame(&mut host, 100, 40).contains('▀'));
+    submit_draft(&mut host, "describe the image").await;
+    assert!(!session_frame(&mut host, 100, 40).contains('▀'));
+    next_turn(&mut host).await;
+    std::fs::remove_file(&path).unwrap();
+    assert!(session_frame(&mut host, 100, 40).contains("[image: sent.png]"));
+    let event = session_image_event(&mut host).await;
+    host.new_session();
+    assert_ne!(host.session_id, first);
+    host.handle_background(event).await;
+    assert!(!session_frame(&mut host, 100, 40).contains('▀'));
+    host.load_session(first).await;
+    assert!(!session_frame(&mut host, 100, 40).contains('▀'));
+    let event = session_image_event(&mut host).await;
+    host.handle_background(event).await;
+    assert!(session_frame(&mut host, 100, 40).contains('▀'));
+    assert!(!path.exists() && !host.state.has_files());
+    assert_eq!(provider.turn_requests().len(), 1);
+    provider.shutdown();
+}

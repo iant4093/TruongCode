@@ -1604,6 +1604,7 @@ pub struct AppState {
     pub(super) media_history: super::media::MediaHistory,
     pub(super) pending_files: crate::cli::attachments::PendingFiles,
     pub(super) prompt_images: Option<super::thumbnail::PromptImages>,
+    pub(super) session_images: Option<super::thumbnail::session::SessionImages>,
     stash: stash::Stash,
     /// First press time of an idle Esc / Ctrl+C double-tap.
     pub last_interrupt_at: Option<Instant>,
@@ -1761,6 +1762,7 @@ impl AppState {
             media_history: Default::default(),
             pending_files: Default::default(),
             prompt_images: None,
+            session_images: None,
             stash: Default::default(),
             last_interrupt_at: None,
             quit_armed: false,
@@ -1970,6 +1972,7 @@ impl AppState {
         self.restored_rows.clear();
         self.mini_turn = None;
         self.media_history = Default::default();
+        self.session_images = None;
         self.folded_summaries.clear();
         self.tokens = TokenTotals::default();
         self.usage.reset();
