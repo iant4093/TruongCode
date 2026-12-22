@@ -182,6 +182,9 @@ import { ReviewDiff } from './ReviewDiff';
 import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
 import type { EffectiveKeymap } from '../lib/keymap';
 import { useReviewLayout } from '../lib/reviewLayoutView';
+import { firstFileIndices, type PrepareFileMention } from '../lib/fileMention';
+import { useFileMention } from './FileMention';
+import { showContextMenu } from './ContextMenu';
 import { fileTargetLabel, reviewFileTarget, type FileNavigation } from '../lib/fileNavigation';
 import { NoticeBanner } from './Notice';
 import { Spinner } from './ui';
@@ -197,6 +200,7 @@ export interface ReviewPanelProps {
    */
   workspacePath?: string;
   navigation?: FileNavigation;
+  prepareMention?: PrepareFileMention;
   keymap?: EffectiveKeymap;
   change?: ToolChangeRequest & { anchor: HTMLElement };
   /** Bumped by the shell after undo / a finished turn so an open review refreshes. */
@@ -251,6 +255,7 @@ export function ReviewPanel({
   sessionId,
   workspacePath,
   navigation,
+  prepareMention,
   keymap,
   change,
   refreshKey,
@@ -548,15 +553,16 @@ export function ReviewPanel({
   const files = review?.files ?? [];
   const groups = useMemo(() => groupReviewFiles(files), [files]);
   const flat = useMemo(() => flattenReviewFiles(files), [files]);
-  const selected = useMemo(
-    () => flat.find((file) => file.path === selectedPath) ?? null,
-    [flat, selectedPath],
-  );
-  const activeIndex = selected === null ? -1 : flat.findIndex((file) => file.path === selected.path);
+  const indices = useMemo(() => firstFileIndices(flat), [flat]);
+  const activeIndex = selectedPath === null ? -1 : indices.get(selectedPath) ?? -1;
+  const selected = flat[activeIndex] ?? null;
   const fileTarget = useMemo(() => selected && navigation && workspace === navigation.workspace
     ? reviewFileTarget(selected, workspace) : null, [selected, workspace, navigation]);
   const canOpenFile = open && phase === 'ready' && loadedFor.current?.sessionId === sessionId &&
     loadedFor.current.workspace === workspace && (!sessionId || review?.session_id === sessionId);
+
+  const mentionReady = canOpenFile && !expanded && !composer && !confirmDeleteId && !patchBusy;
+  const mentions = useFileMention(mentionReady ? prepareMention : undefined, 'review', workspace, flat);
 
   // --- T77: inline review comments -----------------------------------------
   // Anchors come from the selected file's real parsed diff; comments are
@@ -2221,6 +2227,15 @@ export function ReviewPanel({
               role="listbox"
               tabIndex={0}
               aria-label="Changed files"
+              aria-keyshortcuts={prepareMention && mentionReady && selected && selected.status !== 'deleted'
+                ? 'Shift+Enter' : undefined}
+              aria-description={prepareMention ? 'Shift+Enter adds an existing file path to the prompt.' : undefined}
+              onClickCapture={mentions.click}
+              onKeyDown={(event) => {
+                if (prepareMention && event.target === event.currentTarget && selected && selected.status !== 'deleted') {
+                  mentions.key(event, selected.path);
+                }
+              }}
               aria-activedescendant={activeIndex >= 0 ? `review-file-${activeIndex}` : undefined}
             >
               {groups.map((group) => {
@@ -2238,7 +2253,8 @@ export function ReviewPanel({
                       <span className="review-group-count tabular">{group.files.length}</span>
                     </div>
                     {group.files.map((file) => {
-                      const index = flat.findIndex((entry) => entry.path === file.path);
+                      const index = indices.get(file.path) ?? -1;
+                      const mention = prepareMention && mentionReady && file.status !== 'deleted';
                       const active = file.path === selectedPath;
                       return (
                         <button
@@ -2252,6 +2268,19 @@ export function ReviewPanel({
                           className={`review-row${active ? ' is-active' : ''}`}
                           tabIndex={-1}
                           title={file.old_path ? `${file.old_path} → ${file.path}` : file.path}
+                          onPointerDown={mention ? (event) => mentions.start(event, file.path) : undefined}
+                          onKeyDown={mention ? (event) => { mentions.key(event, file.path); } : undefined}
+                          onContextMenu={mention ? (event) => {
+                            const item = mentions.item(event.currentTarget, file.path);
+                            if (!item) return;
+                            event.preventDefault();
+                            event.stopPropagation();
+                            showContextMenu({
+                              x: event.clientX, y: event.clientY, anchor: listRef.current,
+                              label: 'Changed file actions', header: { title: file.path },
+                              sections: [{ id: 'prompt', items: [item] }],
+                            });
+                          } : undefined}
                           onClick={() => chooseFile(file.path)}
                         >
                           <span

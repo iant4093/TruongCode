@@ -96,6 +96,7 @@ import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { AttachmentHistory, type MediaSelection } from '../lib/attachmentHistory';
 import { canReadTextDrop, contextPickError } from '../lib/localContext';
 import { AttachmentContext } from './AttachmentContext';
+import { fileMentionEdit, type FileMentionTarget } from '../lib/fileMention';
 import { ReferencePicker } from './ReferencePicker';
 import {
   ATTACHMENT_ERRORS,
@@ -216,6 +217,8 @@ type PopupItem =
 function ComposerImpl({
   attachFileRef,
   attachReferenceRef,
+  fileMentionRef,
+  fileMentionOwner,
   viewport,
   composeTarget,
   ownsDictation,
@@ -317,6 +320,8 @@ function ComposerImpl({
   sessionId?: string | null;
   attachFileRef?: Ref<() => Promise<void>>;
   attachReferenceRef?: Ref<ReferenceCommand>;
+  fileMentionRef?: Ref<(path: string) => FileMentionTarget | null>;
+  fileMentionOwner?: string | null;
   viewport?: ComposerViewport;
   composeTarget?: Ref<ComposeTarget>;
   /** Issued only to a primary prompt. Changes on every owner or input revision. */
@@ -526,8 +531,12 @@ function ComposerImpl({
   const choices = useMemo(() => attachmentChoices(attachments), [attachments]);
   const hasMarks = attachments.some((file) => file.mentions?.length);
   const [composing, setComposing] = useState(false);
-  const beforeInput = useRef<{ value: string; start: number; end: number } | null>(null);
-  const mediaEdit = useRef<{ operation: MediaEdit; before: MediaSelection; applied: boolean } | null>(null);
+  const beforeInput = useRef<{
+    value: string; start: number; end: number; direction?: MediaSelection['direction'];
+  } | null>(null);
+  const mediaEdit = useRef<{
+    operation: MediaEdit; before: MediaSelection; applied: boolean; kind: 'native' | 'path';
+  } | null>(null);
   const [attachmentHistory] = useState(() => new AttachmentHistory());
   const restoreSelection = useRef<{
     files: readonly PendingAttachment[]; text: string; selection?: MediaSelection;
@@ -546,13 +555,17 @@ function ComposerImpl({
   }, [attachments, value, historyCursor, attachmentHistory]);
   useLayoutEffect(() => {
     const field = textareaRef.current;
-    if (!field || !hasMarks) return;
+    if (!field) return;
     function capture(event: Event) {
       if (!field || mediaEdit.current) return;
       const type = (event as InputEvent).inputType;
+      if (type === 'historyUndo') attachmentHistory.observeUndo(field.value);
+      const trackSelection = attachmentHistory.tracksPath();
+      if (!hasMarks && !trackSelection) return;
       // Browser history edits are unrelated to the current selection.
       beforeInput.current = type === 'historyUndo' || type === 'historyRedo' ? null : {
         value: field.value, start: field.selectionStart, end: field.selectionEnd,
+        direction: trackSelection ? field.selectionDirection : undefined,
       };
     }
     field.addEventListener('beforeinput', capture);
@@ -560,7 +573,8 @@ function ComposerImpl({
       field.removeEventListener('beforeinput', capture);
       beforeInput.current = null;
     };
-  }, [hasMarks, sessionId, workspacePath]);
+  }, [hasMarks, sessionId, workspacePath, fileMentionOwner, attachmentHistory]);
+  useLayoutEffect(() => () => attachmentHistory.clear(), [fileMentionOwner, attachmentHistory]);
   const queueErrors = attachments.every(isPendingImage) ? IMAGE_ERRORS : ATTACHMENT_ERRORS;
   const [accessOpen, setAccessOpen] = useState(false);
   const [menuPosition, setMenuPosition] = useState<CSSProperties>({});
@@ -1094,11 +1108,15 @@ function ComposerImpl({
     }
   }
 
-  function editPrompt(next: string, range?: { start: number; end: number }, position?: number) {
+  function editPrompt(next: string, range?: { start: number; end: number; direction?: MediaSelection['direction'] }, position?: number) {
     const moved = hasMarks ? moveAttachmentMarks(attachments, value, next,
       changedRange(value, next, range, position)) : null;
     if (historyCursor === null) {
-      attachmentHistory.record({ text: value, files: attachments }, { text: next, files: moved ?? attachments }, 'typing');
+      const selection = range?.direction && { start: range.start, end: range.end, direction: range.direction };
+      attachmentHistory.record({ text: value, files: attachments, selection }, {
+        text: next, files: moved ?? attachments,
+        selection: selection && position !== undefined ? { start: position, end: position, direction: 'none' } : undefined,
+      }, 'typing');
     }
     if (moved) onChange(next, { draft: value, source: attachments, next: moved });
     else onChange(next);
@@ -1124,7 +1142,7 @@ function ComposerImpl({
       attachmentHistory.record(
         { text: value, files: attachments, selection: current.before },
         { text: edit.value, files: edit.attachments, selection: { ...edit.selection, direction: current.before.direction } },
-        'native',
+        current.kind,
       );
     } else attachmentHistory.clear();
     onChange(edit.value, { draft: value, source: attachments, next: edit.attachments });
@@ -1132,11 +1150,11 @@ function ComposerImpl({
 
   // Make the replacement a single native undo step even for several removed
   // occurrences. Publish the ranges together with the controlled input event.
-  function applyMediaEdit(field: HTMLTextAreaElement, edit: MediaEdit) {
+  function applyMediaEdit(field: HTMLTextAreaElement, edit: MediaEdit, kind: 'native' | 'path' = 'native') {
     const direction = field.selectionDirection;
     setDismissed(true);
     mediaEdit.current = {
-      operation: edit, applied: false,
+      operation: edit, applied: false, kind,
       before: { start: field.selectionStart, end: field.selectionEnd, direction },
     };
     beforeInput.current = null;
@@ -1351,6 +1369,36 @@ function ComposerImpl({
     setAttachmentBusy('context');
     return true;
   }
+
+  // Capture both ends of the selection before a pointer press or menu
+  // can move focus. Keep an internal path insertion on the same undo stack
+  // as typed text, including the offsets of any existing attachment links.
+  const mentionReady = localContextEnabled && !locked && !composing && !editingComment && !local &&
+    !preview && !plusOpen && !agentOpen && !accessOpen && !popupOpen && !searching && !attachmentBusy &&
+    !plusBusy && !dragActive && !dictation.status && historyCursor === null;
+  const mentionVersion = useRef(0);
+  useLayoutEffect(() => () => { mentionVersion.current++; }, [mentionReady, workspacePath, sessionId, value, attachments]);
+  useImperativeHandle(fileMentionRef, () => (path) => {
+    const field = textareaRef.current;
+    const card = field?.closest<HTMLElement>('.composer-card');
+    if (!mentionReady || !editablePrompt(field) || !card || field.value !== value) return null;
+    const { selectionStart, selectionEnd, selectionDirection } = field;
+    const at = selectionDirection === 'backward' ? selectionStart : selectionEnd;
+    const version = mentionVersion.current;
+    const current = () => mentionVersion.current === version && !reader.current &&
+      field === textareaRef.current && editablePrompt(field) && field.isConnected && !field.dataset.composing &&
+      !field.closest('[hidden],[inert]') && field.value === value && field.selectionStart === selectionStart &&
+      field.selectionEnd === selectionEnd && field.selectionDirection === selectionDirection;
+    if (!current()) return null;
+    return {
+      card, current,
+      insert() {
+        if (!current()) return;
+        const edit = fileMentionEdit(value, at, path, attachments);
+        if (edit) applyMediaEdit(field, edit, 'path');
+      },
+    };
+  });
 
   useImperativeHandle(attachFileRef, () => attachFile);
   useImperativeHandle<ReferenceCommand, ReferenceCommand>(attachReferenceRef, () =>
@@ -1813,8 +1861,8 @@ function ComposerImpl({
       if (!event.repeat) dictation.finish();
       return;
     }
-    // Native undo/redo owns every text change. Intercept only a file-only
-    // removal at the top of this exact editor's undo or redo stack.
+    // Leave ordinary typing to native history. A card-only edit and the
+    // remaining parts of a coalesced path insertion have no native step.
     const key = event.key.toLowerCase();
     const undoKey = key === 'z' || (!keymap.isMac && key === 'y' && !event.shiftKey);
     const platform = keymap.isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
@@ -1823,7 +1871,7 @@ function ComposerImpl({
         !event.currentTarget.closest('[inert]') && !document.querySelector('[aria-modal="true"], [role="menu"]') &&
         !resolveKeymapAction(event.nativeEvent, keymap, keymap.isMac)) {
       const redo = key === 'y' || event.shiftKey;
-      if (attachmentHistory.hasCard(redo) && replayMedia(redo)) {
+      if ((attachmentHistory.hasCard(redo) || attachmentHistory.hasSplit(redo)) && replayMedia(redo)) {
         event.preventDefault();
         event.stopPropagation();
         return;

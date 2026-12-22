@@ -7,8 +7,8 @@ use zeroize::Zeroizing;
 
 pub(in crate::tui) const USAGE: &str =
     "Preview /context file PATH or /context dir PATH. Use . for the project folder.";
-pub(in crate::tui) const REFERENCE_USAGE:&str=
-    "Use /reference to list aliases, /reference NAME/file for text or /reference NAME/dir/ for a folder.";
+pub(in crate::tui) const REFERENCE_USAGE: &str =
+    "Use /reference to list aliases or choose NAME/file, NAME/file#7-12 or NAME/dir/.";
 pub(in crate::tui) const DIRECT: &str =
     "Type /context or /reference directly in an idle primary chat.";
 

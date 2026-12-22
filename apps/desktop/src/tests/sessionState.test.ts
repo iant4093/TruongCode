@@ -302,6 +302,44 @@ describe('showsUnreadIndicator / isSessionSilenced', () => {
     ];
     expect(isSessionSilenced(ui({ muted: ['zzz'] }), 'a', cyclic)).toBe(false);
   });
+
+  it('uses board parents first, then the displayed chat and the first matching recent row', () => {
+    const mute = ui({ muted: ['muted'] });
+    const active = { id: 'child', parent_id: 'muted' };
+    const recent = [
+      { id: 'child', parent_id: 'other' },
+      { id: 'parent', parent_id: 'muted' },
+      { id: 'parent', parent_id: 'other' },
+    ];
+    const rows = [{ id: 'child', parent_id: null as string | null }];
+    expect(isSessionSilenced(mute, 'child', rows, active, recent)).toBe(false);
+    expect(isSessionSilenced(mute, 'child', [], active, recent)).toBe(true);
+    expect(isSessionSilenced(mute, 'child', [], null, recent)).toBe(false);
+    rows[0]!.parent_id = 'parent';
+    expect(isSessionSilenced(mute, 'child', rows, null, recent)).toBe(true);
+    // Reparenting, cycles across sources and updated mutes take effect on
+    // the next event, even if the inventory objects themselves are reused.
+    recent[1]!.parent_id = 'child';
+    expect(isSessionSilenced(mute, 'child', rows, null, recent)).toBe(false);
+    mute.muted.push('parent');
+    expect(isSessionSilenced(mute, 'child', rows, null, recent)).toBe(true);
+    expect(isSessionSilenced(mute, 'child', [...rows, { id: 'child' }], active, recent)).toBe(false);
+  });
+
+  it('skips ancestry when possible and processes overlapping inventories in a single pass', () => {
+    let reads = 0;
+    const make = (offset: number, length: number) => Array.from({ length }, (_, i) => ({
+      get id() { reads++; return String(offset + i); },
+      parent_id: String(offset + i + 1),
+    }));
+    const rows = make(0, 1600);
+    const recent = make(1500, 200);
+    expect(isSessionSilenced(ui({ muted: [] }), '0', rows, null, recent)).toBe(false);
+    expect(isSessionSilenced(ui({ muted: ['0'] }), '0', rows, null, recent)).toBe(true);
+    expect(reads).toBe(0);
+    expect(isSessionSilenced(ui({ muted: ['1700'] }), '0', rows, null, recent)).toBe(true);
+    expect(reads).toBeLessThanOrEqual((rows.length + recent.length) * 2);
+  });
 });
 
 describe('shouldMarkUnreadOnTurnFinish', () => {

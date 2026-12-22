@@ -88,7 +88,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Chooser, theme: &Theme)
     }
     let accent = Style::new().fg(theme.accent_soft);
     let mut lines = vec![Line::styled(
-        "Type NAME, NAME/file or NAME/dir/",
+        "NAME · NAME/file#7-12 · NAME/dir/",
         theme.muted_style(),
     )];
     lines.extend(query.into_iter().map(|line| line.style(accent)));

@@ -360,6 +360,8 @@ export function forgetSessions(
   });
 }
 
+type SessionParent = { id: string; parent_id?: string | null };
+
 /**
  * True when `sessionId` or any ancestor is muted. OpenCode silences a session
  * muted itself or through its root (`preferences::silenced`), so a subagent's
@@ -369,16 +371,24 @@ export function forgetSessions(
 export function isSessionSilenced(
   state: Pick<SessionUiState, 'muted'>,
   sessionId: string | null | undefined,
-  sessions: readonly { id: string; parent_id?: string | null }[],
+  sessions: readonly SessionParent[],
+  active?: SessionParent | null,
+  recent: readonly SessionParent[] = [],
 ): boolean {
-  if (typeof sessionId !== 'string' || sessionId.length === 0) return false;
+  if (typeof sessionId !== 'string' || !sessionId || !state.muted.length) return false;
   const muted = new Set(state.muted);
+  if (muted.has(sessionId)) return true;
+
+  // Preserve the local board's parent links, including explicit roots.
+  // The active row and then Home can only supply missing identities.
   const parents = new Map<string, string | null>();
-  for (const session of sessions) {
-    parents.set(session.id, session.parent_id ?? null);
+  for (const row of sessions) parents.set(row.id, row.parent_id ?? null);
+  if (active && !parents.has(active.id)) parents.set(active.id, active.parent_id ?? null);
+  for (const row of recent) {
+    if (!parents.has(row.id)) parents.set(row.id, row.parent_id ?? null);
   }
-  const seen = new Set<string>();
-  let current: string | null = sessionId;
+  const seen = new Set([sessionId]);
+  let current = parents.get(sessionId) ?? null;
   while (current !== null && !seen.has(current)) {
     if (muted.has(current)) return true;
     seen.add(current);

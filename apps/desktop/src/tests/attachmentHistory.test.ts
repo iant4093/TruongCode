@@ -104,3 +104,55 @@ it('bounds retained text and step count, including after undo then a new removal
     expect(history.hasCard(false)).toBe(false);
   }
 });
+
+it('splits native WebKit undo groups only at observed path edits in the same editor', () => {
+  const h = new AttachmentHistory();
+  const files = [pdf];
+  const prompt = { text: 'Keep', files, selection: { start: 1, end: 4, direction: 'forward' as const } };
+  const first = { text: 'Keep @one ', files };
+  const second = { text: 'Keep @one @two ', files };
+  const typed = { text: 'Keep @one @two !', files };
+  h.record(prompt, first, 'path');
+  h.record(first, second, 'path');
+  h.record(second, typed, 'typing');
+  expect(h.hasSplit(false)).toBe(false);
+  for (const position of [typed, second, first, prompt]) h.observeUndo(position.text);
+  const undoTyping = h.replay(typed.text, files, false, '')!;
+  expect(undoTyping).toEqual(second);
+  expect(h.hasSplit(false)).toBe(true);
+  const undoTwo = h.replay(second.text, undoTyping.files, false)!;
+  expect(undoTwo).toEqual(first);
+  const undoOne = h.replay(first.text, undoTwo.files, false)!;
+  expect(undoOne).toEqual(prompt);
+  expect(h.hasSplit(false)).toBe(false);
+  const redoOne = h.replay(prompt.text, undoOne.files, true)!;
+  expect(redoOne).toEqual(first);
+  const redoTwo = h.replay(first.text, redoOne.files, true)!;
+  expect(redoTwo).toEqual(second);
+  const redoTyping = h.replay(second.text, redoTwo.files, true)!;
+  expect(redoTyping).toEqual(typed);
+  expect(h.hasSplit(true)).toBe(false);
+  h.clear();
+  expect(h.hasSplit(false)).toBe(false);
+  expect(h.replay(typed.text, redoTyping.files, false)).toBeUndefined();
+});
+
+it('leaves native undo intact outside observed paths and forgets a split on any owner or file change', () => {
+  const h = new AttachmentHistory();
+  const mentioned = { text: '@path @first.pdf ', files: [{ ...pdf, mentions: [{ start: 6, label: 'first.pdf' }] }] };
+  h.record(before, mentioned, 'path');
+  expect(h.replay(mentioned.text, mentioned.files, false, '')).toBeUndefined();
+  h.record(before, mentioned, 'path');
+  h.observeUndo(mentioned.text);
+  h.observeUndo(before.text);
+  const restored = h.replay(mentioned.text, mentioned.files, false, '')!;
+  expect(restored).toEqual(before);
+  expect(h.hasSplit(true)).toBe(true);
+  expect(h.replay(restored.text, [...restored.files], true)).toBeUndefined();
+  expect(h.hasSplit(true)).toBe(false);
+  h.record(before, mentioned, 'path');
+  h.observeUndo(mentioned.text);
+  const ordinary = h.replay(mentioned.text, mentioned.files, false, before.text)!;
+  expect(ordinary).toEqual(before);
+  expect(h.hasSplit(true)).toBe(false);
+});

@@ -32,7 +32,7 @@ pub(super) fn list(json: bool) -> Result<i32, CliError> {
         }
         writeln!(
             out,
-            "\nUse run --reference NAME for a listing or --reference NAME/file.txt for text."
+            "\nUse run --reference NAME for a listing, NAME/file.txt for text or NAME/file.txt#7-12 for selected lines."
         )?;
     }
     if listing.omitted > 0 {

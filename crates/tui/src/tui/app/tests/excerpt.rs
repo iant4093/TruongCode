@@ -4,6 +4,9 @@ mod context;
 #[path = "excerpt_inline.rs"]
 mod inline;
 
+#[path = "excerpt_ranges.rs"]
+mod ranges;
+
 #[path = "excerpt_reference.rs"]
 mod reference;
 

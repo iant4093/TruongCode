@@ -6,6 +6,9 @@ import { App } from '../App';
 import type { AgentEvent, WorkspaceSnapshot } from '../contract';
 import * as access from '../lib/accessMode';
 import * as background from '../lib/backgroundSessions';
+import * as nativeNotify from '../lib/nativeNotify';
+import * as sessionState from '../lib/sessionState';
+import * as sounds from '../lib/sounds';
 import * as workers from '../lib/workerTranscript';
 import { setFieldValue } from '../lib/fieldEdit';
 import { buildInboxModel } from '../lib/inbox';
@@ -261,6 +264,34 @@ it('measures one scroll height per edit, including wrapping, overflow and shrink
   height.mockClear();
   await delta('No editor measurement');
   expect(height).not.toHaveBeenCalled();
+});
+
+it.each(['audible', 'muted', 'quiet', 'chime', 'desktop'] as const)('resolves one current mute chain for completion alerts (%s)', async (mode) => {
+  const muted = mode === 'muted' ? [SESSION_ID_2] : [CHILD_SESSION_ID];
+  localStorage.setItem(sessionState.SESSION_STATE_STORAGE_KEY, JSON.stringify({ muted }));
+  const child = session({ title: 'Visible worker', parent_id: SESSION_ID_2 });
+  await mount('side', false, { session: child, sessions: [child, session({ id: SESSION_ID_2 })] });
+  const foreground = mode === 'chime' || mode === 'quiet';
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(!foreground);
+  if (foreground) await act(async () => { window.dispatchEvent(new Event('focus')); });
+  if (mode === 'desktop' || mode === 'quiet') vi.spyOn(sounds, 'soundEnabled').mockReturnValue(false);
+  const resolve = vi.spyOn(sessionState, 'isSessionSilenced');
+  const sound = vi.spyOn(sounds, 'playSoundForPreferences').mockReturnValue(true);
+  const notify = vi.spyOn(nativeNotify, 'sendDesktopNotification').mockResolvedValue({
+    status: 'sent', content: { title: 'Done', body: '' },
+  });
+  await publish({ type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 });
+  if (mode === 'quiet') expect(resolve).not.toHaveBeenCalled();
+  else {
+    expect(resolve).toHaveBeenCalledOnce();
+    expect(resolve).toHaveReturnedWith(mode === 'muted');
+  }
+  const chime = mode === 'audible' || mode === 'chime';
+  const desktop = mode === 'audible' || mode === 'desktop';
+  expect(sound).toHaveBeenCalledTimes(chime ? 1 : 0);
+  expect(notify).toHaveBeenCalledTimes(desktop ? 1 : 0);
+  if (chime) expect(sound).toHaveBeenCalledWith('agent', expect.anything());
+  if (desktop) expect(notify).toHaveBeenCalledWith('agent', { sessionTitle: 'Visible worker' });
 });
 
 it('reuses parent, root and workspace membership between edits but still resolves each running owner', async () => {

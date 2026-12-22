@@ -20252,6 +20252,35 @@ html[data-resolved-scheme='light'] .settings-worktree-startup-output > pre {
   position: relative;
 }
 
+[data-file-mention-source] {
+  cursor: copy;
+  outline: 1px dashed var(--border-strong);
+  outline-offset: -1px;
+}
+
+.composer-card[data-file-mention-target] {
+  outline: 1px dashed var(--text-secondary);
+  outline-offset: 2px;
+}
+
+.composer-card[data-file-mention-target="over"] {
+  outline: 2px solid var(--text-primary);
+}
+
+.composer-card[data-file-mention-target]::after {
+  content: "Drop to add a file path";
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--surface-card) 90%, transparent);
+  color: var(--text-primary);
+  border-radius: inherit;
+  font-size: 13px;
+}
+
 .composer-card.is-drop-target {
   border-color: rgba(255, 255, 255, 0.48);
   background: rgba(255, 255, 255, 0.075);

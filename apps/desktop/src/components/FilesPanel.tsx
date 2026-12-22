@@ -25,6 +25,8 @@ import type { OpenInEditor } from '../contract';
 import { listWorkspaceTree } from '../contract';
 import { describeError, pluralize } from '../lib/format';
 import { workspaceBasename } from '../lib/view';
+import type { PrepareFileMention } from '../lib/fileMention';
+import { useFileMention } from './FileMention';
 import { FileTreeFilter } from './FileTreeFilter';
 import {
   FILES_EMPTY_LABEL,
@@ -51,6 +53,7 @@ import {
   showContextMenu,
   toContextSections,
   type ContextMenuIcon,
+  type ContextMenuItem,
 } from './ContextMenu';
 
 const TREE_ICONS: Record<string, ContextMenuIcon> = {
@@ -88,6 +91,7 @@ interface FilesPanelProps {
   revealLabel: string;
   onClose: () => void;
   onOpenFile: (path: string) => void;
+  prepareMention?: PrepareFileMention;
   onOpenInEditor: (path: string | null, editorId: string | null) => void;
   onReveal: (path: string | null) => void;
 }
@@ -107,6 +111,7 @@ function WorkspaceFiles({
   revealLabel,
   onClose,
   onOpenFile,
+  prepareMention,
   onOpenInEditor,
   onReveal,
 }: FilesPanelProps) {
@@ -131,6 +136,9 @@ function WorkspaceFiles({
 
   const tree = useMemo(() => buildFileTree(files), [files]);
   const rows = useMemo(() => visibleTreeRows(tree, expanded), [tree, expanded]);
+
+  const mentions = useFileMention(open && !loading && !filter.trim() && !error ? prepareMention : undefined,
+    'files', workspacePath, rows);
 
   const selectTreePath = useCallback((path: string | null) => {
     activeTreePathRef.current = path;
@@ -223,6 +231,7 @@ function WorkspaceFiles({
     event: ReactMouseEvent<HTMLDivElement>,
     row: Pick<FileTreeRow, 'name' | 'path' | 'kind'>,
     filtered = false,
+    filteredMention?: ContextMenuItem | null,
   ) => {
     event.preventDefault();
     event.stopPropagation();
@@ -231,6 +240,7 @@ function WorkspaceFiles({
     const at = { x: event.clientX, y: event.clientY };
     const defaultEditorId = defaultOpenInEditor(editors);
     const isFile = row.kind === 'file';
+    const mention = filtered ? filteredMention : isFile ? mentions.item(anchor, row.path) : null;
     const specs = isFile
       ? quickOpenMenuSections({ editors, revealLabel })
       : openInMenuSections({ editors, defaultEditorId, revealLabel });
@@ -276,12 +286,15 @@ function WorkspaceFiles({
       menuId: 'files-tree-context-menu',
       testId: 'context-menu-files-tree',
       width: 236,
-      estimatedHeight: (isFile ? 160 : 220) + (terminalOptions[0]?.items.length ?? 0) * 36,
+      estimatedHeight: (isFile ? (mention ? 200 : 160) : 220) + (terminalOptions[0]?.items.length ?? 0) * 36,
       anchor: filtered ? filterRef.current : anchor,
       header: { title: row.name, meta: isFile ? 'File' : 'Folder' },
-      sections: toContextSections(specs, TREE_ICONS, handlers),
+      sections: [
+        ...(mention ? [{ id: 'prompt', items: [mention] }] : []),
+        ...toContextSections(specs, TREE_ICONS, handlers),
+      ],
     });
-  }, [selectTreePath, editors, revealLabel, onOpenInEditor, onOpenFile, onReveal, terminalOptions]);
+  }, [selectTreePath, editors, revealLabel, onOpenInEditor, onOpenFile, onReveal, terminalOptions, mentions]);
 
   function openProjectTerminalMenu(anchor: HTMLButtonElement) {
     const bounds = anchor.getBoundingClientRect();
@@ -386,7 +399,9 @@ function WorkspaceFiles({
         refreshTick={refreshTick}
         onRefresh={refresh}
         onOpenFile={onOpenFile}
-        onMenu={(event, file) => openRowMenu(event, { ...file, kind: 'file' }, true)}
+        workspace={workspacePath}
+        prepareMention={prepareMention}
+        onMenu={(event, file, mention) => openRowMenu(event, { ...file, kind: 'file' }, true, mention)}
       />
         <div className="files-body" hidden={Boolean(filter.trim())}>
           {error !== null ? (
@@ -420,11 +435,13 @@ function WorkspaceFiles({
                 aria-label="Workspace files"
                 aria-busy={loading}
                 onKeyDown={handleTreeKeyDown}
+                onClickCapture={mentions.click}
                 data-files-tree
               >
                 {rows.map((row) => (
                   <TreeItem key={row.path} row={row} active={row.path === activeTreePath}
                     selected={row.path === activePath} nodes={rowRefs}
+                    mentions={prepareMention && row.kind === 'file' ? mentions : undefined}
                     onFocus={selectTreePath} onActivate={activateRow} onMenu={openRowMenu} />
                 ))}
               </div>
@@ -437,7 +454,8 @@ function WorkspaceFiles({
 
 // Roving focus and viewer changes affect at most two rows. Keep the remaining
 // icons and refs intact, including while the file filter is being edited.
-const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus, onActivate, onMenu }: {
+const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus, onActivate, onMenu, mentions }: {
+  mentions?: ReturnType<typeof useFileMention>;
   row: FileTreeRow;
   active: boolean;
   selected: boolean;
@@ -468,6 +486,10 @@ const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus,
       data-tree-expanded={
         isDirectory ? (row.expanded ? 'true' : 'false') : undefined
       }
+      aria-keyshortcuts={mentions ? 'Shift+Enter' : undefined}
+      aria-description={mentions ? 'Shift+Enter adds this file path to the prompt.' : undefined}
+      onPointerDown={mentions && ((event) => mentions.start(event, row.path))}
+      onKeyDown={mentions && ((event) => { mentions.key(event, row.path); })}
       onFocus={() => onFocus(row.path)}
       onClick={() => onActivate(row)}
       onContextMenu={(event) => onMenu(event, row)}

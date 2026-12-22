@@ -847,6 +847,181 @@ it('never accepts a stale picker on a round trip through another tab of the same
   expect(sent).toHaveLength(0);
 });
 
+const fileRow = () => container.querySelector<HTMLElement>('[data-tree-path="file notes.ts"]')!;
+
+function mockProjectFiles() {
+  const original = bridge.invoke;
+  const calls: string[] = [];
+  bridge.invoke = async (name, args) => {
+    if (name === 'list_workspace_tree') return {
+      files: [{ path: 'file notes.ts', name: 'file notes.ts', dir: '' }], limit: 2000, truncated: false,
+    };
+    if (['send_prompt', 'read_workspace_file', 'open_in_editor', 'pick_local_context',
+      'list_local_references', 'open_session_anywhere'].includes(name)) calls.push(name);
+    return original(name, args);
+  };
+  return calls;
+}
+
+function fileMenuAction() {
+  let action: (() => void | Promise<void>) | undefined;
+  act(() => {
+    fileRow().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    const item = getContextMenuRequest()?.sections.flatMap((section) => section.items)
+      .find((entry) => entry.id === 'file-mention');
+    expect(item?.enabled).toBe(true);
+    expect(item?.label).toBe('Add to prompt');
+    action = item?.onSelect;
+    hideContextMenu();
+  });
+  return action!;
+}
+
+it('adds a literal workspace path at the moving end without replacing text or uploading contents', async () => {
+  const calls = mockProjectFiles();
+  await mount();
+  await type('A selection stays');
+  await mediaKey('\\', { code: 'Backslash' });
+  await act(async () => { await vi.dynamicImportSettled(); });
+  await act(async () => {
+    input().focus();
+    input().setSelectionRange(2, 11, 'backward');
+    fileRow().focus();
+  });
+  await referenceKey('Enter', { shiftKey: true, isComposing: true });
+  await referenceKey('Enter', { shiftKey: true, repeat: true });
+  expect(input().value).toBe('A selection stays');
+  await referenceKey('Enter', { shiftKey: true });
+  expect(input().value).toBe('A @file notes.ts selection stays');
+  expect(document.activeElement).toBe(input());
+  expect(input().selectionStart).toBe('A @file notes.ts '.length);
+  const add = fileMenuAction();
+  await act(async () => { add(); add(); });
+  expect(input().value).toBe('A @file notes.ts @file notes.ts selection stays');
+  expect(count()).toBe(0);
+  expect(calls).toEqual([]);
+});
+
+it.each(['typing', 'caret', 'refresh', 'duplicate'])('revokes a prepared file menu action after %s', async (change) => {
+  savePreferences({
+    ...DEFAULT_PREFERENCES, interfaceLayout: 'top',
+    openTabs: [{ id: 'original', sessionId: SESSION_ID }, { id: 'duplicate', sessionId: SESSION_ID }],
+    activeTabId: 'original',
+  });
+  const calls = mockProjectFiles();
+  await mount();
+  await type('Draft');
+  await mediaKey('\\', { code: 'Backslash' });
+  await act(async () => { await vi.dynamicImportSettled(); });
+  await act(async () => input().setSelectionRange(3, 3));
+  const add = fileMenuAction();
+  if (change === 'typing') { await type('Typing'); await type('Draft'); }
+  if (change === 'caret') await act(async () => input().setSelectionRange(1, 1));
+  if (change === 'refresh') await click('[aria-label="Refresh files"]');
+  if (change === 'duplicate') {
+    for (const tab of ['duplicate', 'original']) {
+      const selector = '[role=tab][data-tab-id="' + tab + '"]';
+      await click(selector);
+      expect(document.querySelector(selector)?.getAttribute('aria-selected')).toBe('true');
+    }
+  }
+  await act(async () => { add(); });
+  expect(input().value).toBe('Draft');
+  expect(count()).toBe(0);
+  expect(calls).toEqual([]);
+});
+
+it('keeps attachments and draft selection through grouped path undo and discards redo on a tab switch', async () => {
+  savePreferences({
+    ...DEFAULT_PREFERENCES, interfaceLayout: 'top',
+    openTabs: [{ id: 'original', sessionId: SESSION_ID }, { id: 'duplicate', sessionId: SESSION_ID }],
+    activeTabId: 'original',
+  });
+  const calls = mockProjectFiles();
+  await mount();
+  await type('Keep notes');
+  await textTransfer('drop', 'Staged only');
+  expect(count()).toBe(1);
+  await mediaKey('\\', { code: 'Backslash' });
+  await act(async () => { await vi.dynamicImportSettled(); });
+  await act(async () => {
+    input().focus();
+    input().setSelectionRange(0, 4, 'forward');
+  });
+  const add = fileMenuAction();
+  await act(async () => { add(); });
+  expect(input().value).toBe('Keep @file notes.ts  notes');
+  await act(async () => {
+    const before = () => input().dispatchEvent(new InputEvent('beforeinput', {
+      inputType: 'historyUndo', bubbles: true, cancelable: true,
+    }));
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    before();
+    set.call(input(), 'Keep notes');
+    before();
+    set.call(input(), '');
+    input().dispatchEvent(new InputEvent('input', { inputType: 'historyUndo', bubbles: true }));
+  });
+  expect(input().value).toBe('Keep notes');
+  expect([input().selectionStart, input().selectionEnd]).toEqual([0, 4]);
+  expect(count()).toBe(1);
+  expect(await mediaKey('z', { shiftKey: true })).toBe(true);
+  expect(input().value).toBe('Keep @file notes.ts  notes');
+  expect(await mediaKey('z')).toBe(true);
+  expect(input().value).toBe('Keep notes');
+  for (const tab of ['duplicate', 'original']) {
+    const selector = '[role=tab][data-tab-id="' + tab + '"]';
+    await click(selector);
+    expect(document.querySelector(selector)?.getAttribute('aria-selected')).toBe('true');
+  }
+  await act(async () => input().focus());
+  expect(await mediaKey('z', { shiftKey: true })).toBe(false);
+  expect(input().value).toBe('Keep notes');
+  expect(calls).toEqual([]);
+});
+
+it('restores the exact selection when paste after a path is coalesced with the path by WebKit', async () => {
+  const calls = mockProjectFiles();
+  await mount();
+  await type('Keep note');
+  await mediaKey('\\', { code: 'Backslash' });
+  await act(async () => { await vi.dynamicImportSettled(); });
+  await act(async () => { input().setSelectionRange(4, 4); });
+  const add = fileMenuAction();
+  await act(async () => { add(); });
+  const pathDraft = 'Keep @file notes.ts  note';
+  expect(input().value).toBe(pathDraft);
+  const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+  const change = (type: string, inputType: string) => input().dispatchEvent(new InputEvent(type, {
+    inputType, bubbles: true, cancelable: type === 'beforeinput',
+  }));
+  await act(async () => {
+    input().setSelectionRange(0, 4, 'backward');
+    change('beforeinput', 'insertFromPaste');
+    set.call(input(), 'Paste' + pathDraft.slice(4));
+    input().setSelectionRange(5, 5);
+    change('input', 'insertFromPaste');
+  });
+  expect(input().value).toBe('Paste' + pathDraft.slice(4));
+  await act(async () => {
+    change('beforeinput', 'historyUndo');
+    set.call(input(), pathDraft);
+    change('beforeinput', 'historyUndo');
+    set.call(input(), 'Keep note');
+    change('input', 'historyUndo');
+  });
+  expect(input().value).toBe(pathDraft);
+  expect([input().selectionStart, input().selectionEnd, input().selectionDirection]).toEqual([0, 4, 'backward']);
+  expect(await mediaKey('z')).toBe(true);
+  expect(input().value).toBe('Keep note');
+  expect(await mediaKey('z', { shiftKey: true })).toBe(true);
+  expect(input().value).toBe(pathDraft);
+  expect(await mediaKey('z', { shiftKey: true })).toBe(true);
+  expect(input().value).toBe('Paste' + pathDraft.slice(4));
+  expect(input().selectionStart).toBe(5);
+  expect(calls).toEqual([]);
+});
+
 const referenceDialog = () => document.querySelector<HTMLDialogElement>('.reference-picker');
 const referenceInput = () => referenceDialog()!.querySelector<HTMLInputElement>('input')!;
 const referenceAction = (directory = false) =>

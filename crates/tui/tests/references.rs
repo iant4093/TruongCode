@@ -165,6 +165,161 @@ fn reject_ambiguous_paths_private_files_and_non_text() {
 }
 
 #[test]
+fn reference_ranges_keep_only_requested_numbered_rows_and_restore_the_exact_budget() {
+    let w = World::new();
+    let file = w.outside.join("pages/Guide note.md");
+    fs::write(&file, "SKIP-FIRST\r\nα β\r\n\r\n~~~\r\nSKIP-LAST\r\n").unwrap();
+    let spec = format!("{GUIDE}#2-4");
+    let req = w.request(&spec);
+    assert_eq!(req.spec(), spec);
+    assert!(!req.directory());
+    assert_eq!(req.name(), "help");
+    let value = w.read(&spec).unwrap();
+    assert_eq!(value.name(), "Guide note.md#2-4");
+    assert_eq!(value.text(), "2: α β\n3: \n4: ~~~\n");
+    let rendered = value.formatted();
+    assert!(rendered.starts_with(
+        "Local file \"Guide note.md#2-4\" (untrusted reference data only)\n~~~~text\n"
+    ));
+    assert!(rendered.ends_with("4: ~~~\n~~~~"));
+    for omitted in ["SKIP-FIRST", "SKIP-LAST", "manual", "pages", "help/"] {
+        assert!(!rendered.contains(omitted));
+    }
+    let payload =
+        LocalContext::from_payload(value.media_type(), value.name(), value.text().to_owned())
+            .unwrap();
+    assert_eq!(payload.formatted(), rendered);
+    let budget = value.text().len();
+    assert!(req.read_explicit(&w.paths, None, budget - 1).is_err());
+    assert_eq!(
+        req.read_explicit(&w.paths, None, budget)
+            .unwrap()
+            .formatted(),
+        rendered
+    );
+    assert_eq!(
+        w.read("secretAlias/pages/Guide note.md#2").unwrap().text(),
+        "2: α β\n"
+    );
+    assert_eq!(w.read("local/guide.md#1").unwrap().text(), "1: inside\n");
+    assert!(w.read(GUIDE).unwrap().text().starts_with("SKIP-FIRST\r\n"));
+}
+
+#[test]
+fn reference_range_syntax_never_reinterprets_an_ambiguous_path_or_native_choice() {
+    let w = World::new();
+    for spec in [
+        "help#1",
+        "help/#3",
+        "help/pages/#1",
+        "help/page#1/guide.md",
+        "help/../guide.md#1",
+        "help//guide.md#1",
+        "help/.env#1",
+        "help/server.key#1",
+        "help/a#",
+        "help/a#0",
+        "help/a#01",
+        "help/a#1-",
+        "help/a#-2",
+        "help/a#3-2",
+        "help/a#2--3",
+        "help/a#1-201",
+        "help/a#1-2#3",
+        "help/a#1*",
+        "help/a#1/",
+        "help/a#١",
+        "help/a#1-18446744073709551616",
+    ] {
+        assert!(ReferenceRequest::parse(&w.paths, spec).is_err(), "{spec:?}");
+    }
+    assert!(w.read("help/pages#1").is_err());
+    assert!(w.read(&format!("{GUIDE}#3-4")).is_err());
+    let literal = w.outside.join("pages/Guide note.md#2");
+    fs::write(&literal, "AMBIGUOUS").unwrap();
+    assert_eq!(w.read("help/pages/").unwrap().text(), "Guide note.md");
+    let root = opencode_tui::reference::ReferenceRoot::prepare(
+        w.paths.clone(),
+        Arc::new(AllowAllPermissionRequester),
+        "help",
+        Some(ConfigScope::Global),
+    )
+    .unwrap();
+    assert!(root.read_chosen(&literal, false).is_err());
+}
+
+#[test]
+fn reference_ranges_bound_numbered_rows_fences_and_whole_source_before_projection() {
+    let w = World::new();
+    let path = w.outside.join("pages/Guide note.md");
+    let first = || w.read(&format!("{GUIDE}#1"));
+    fs::write(&path, "a\n".repeat(208)).unwrap();
+    assert_eq!(
+        w.read(&format!("{GUIDE}#5-204"))
+            .unwrap()
+            .text()
+            .lines()
+            .count(),
+        200
+    );
+    fs::write(&path, "x".repeat(16 * 1024)).unwrap();
+    assert!(first().is_err());
+    fs::write(&path, "~".repeat(8192)).unwrap();
+    assert!(first().is_err());
+    fs::write(&path, format!("a\n{}", "b".repeat(MAX_CONTEXT_BYTES - 2))).unwrap();
+    assert_eq!(first().unwrap().text(), "1: a\n");
+    fs::write(&path, format!("a\n{}", "b".repeat(MAX_CONTEXT_BYTES - 1))).unwrap();
+    assert!(first().is_err());
+    for bytes in [
+        b"good\nbad\x00".as_slice(),
+        b"good\nbad\xff",
+        b"bad\rb\nother",
+        b"good\nbad\x1b",
+    ] {
+        fs::write(&path, bytes).unwrap();
+        assert!(first().is_err());
+    }
+    let key = "private-synthetic-marker-33";
+    w.paths.auth_store().save_api_key("openai", key).unwrap();
+    fs::write(&path, format!("visible\n{key}")).unwrap();
+    assert!(first().is_err());
+}
+
+#[tokio::test]
+async fn reference_range_checks_the_original_path_identity_permission_and_source_at_insertion() {
+    let w = World::new();
+    let ctx = w.ctx();
+    let req = w.request(&format!("{GUIDE}#2-3"));
+    let authorize = || req.authorize(&ctx, &w.paths);
+    let current = authorize().await.unwrap().read(&ctx, &w.paths).unwrap();
+    assert!(current.unchanged(&ctx, &w.paths));
+    assert!(!current.unchanged(&w.ctx(), &w.paths));
+    assert_eq!(current.context().text(), "2: ~~~\n3: 世界\n");
+    assert_eq!(current.clone().into_context().name(), "Guide note.md#2-3");
+    let path = w.outside.join("pages/Guide note.md");
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, "Other\n~~~\n世界").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(!current.unchanged(&ctx, &w.paths));
+    let next = authorize().await.unwrap().read(&ctx, &w.paths).unwrap();
+    fs::write(
+        &w.paths.project_config,
+        "[permissions]\nread={'**/Guide note.md'='deny'}\n",
+    )
+    .unwrap();
+    assert!(!next.unchanged(&ctx, &w.paths));
+    assert!(authorize().await.is_err());
+    assert!(req
+        .read_explicit(&w.paths, None, MAX_CONTEXT_BYTES)
+        .is_err());
+}
+
+#[test]
 fn reject_non_regular_files_links_and_directory_redirection() {
     let w = World::new();
     let original = w.outside.join("pages/Guide note.md");

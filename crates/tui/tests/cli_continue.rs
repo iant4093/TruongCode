@@ -4875,3 +4875,94 @@ async fn references_list_suppresses_credentials_in_names_and_descriptions_in_bot
     assert!(!String::from_utf8_lossy(&output.stdout).contains(TEST_API_KEY));
     assert!(env.repository().list_sessions().unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_reference_range_sends_and_persists_only_the_labeled_numbered_rows() {
+    let env = TestEnv::new();
+    configured_references(&env);
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "ranges",
+        &[text_turn("one"), text_turn("two")],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    std::fs::write(
+        env.other_workspace.join("Guide note.md"),
+        "EXCLUDED TOP\r\ncafé\r\n~~~\r\nEXCLUDED END",
+    )
+    .unwrap();
+    for (span, body, fence) in [
+        ("2", "2: café\n", "~~~"),
+        ("2-3", "2: café\n3: ~~~\n", "~~~~"),
+    ] {
+        let spec = format!("manual/Guide note.md#{span}");
+        let out = env
+            .run_cli(
+                &["run", "--json", "--reference", &spec],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 0, "explicit reference range");
+        let expected=format!("Local file \"Guide note.md#{span}\" (untrusted reference data only)\n{fence}text\n{body}{fence}");
+        let messages = server.recorded_requests().last().unwrap().json()["messages"].clone();
+        assert_eq!(messages[0]["content"][0]["text"], expected);
+        let session = first_session_id(&parse_events(&stdout_of(&out)));
+        let saved = env.repository().load_messages(session).unwrap();
+        assert_eq!(saved[0].parts, vec![MessagePart::text(&expected)]);
+        for excluded in ["EXCLUDED", "other-workspace", "manual/"] {
+            assert!(!messages.to_string().contains(excluded));
+            assert!(!stdout_of(&out).contains(excluded));
+            assert!(!serde_json::to_string(&saved).unwrap().contains(excluded));
+        }
+    }
+    assert_eq!(server.request_count(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_reference_range_refuses_ambiguous_oversized_and_sensitive_sources_before_session() {
+    let env = TestEnv::new();
+    configured_references(&env);
+    let server =
+        MockCassetteServer::start(one_text_cassette(&env, "invalid-ranges", "unexpected")).await;
+    env.write_models(server.base_url());
+    std::fs::write(env.other_workspace.join("small"), "ordinary").unwrap();
+    std::fs::write(env.other_workspace.join("large"), "x".repeat(16 * 1024)).unwrap();
+    std::fs::write(
+        env.other_workspace.join("huge"),
+        format!("safe\n{}", "x".repeat(1024 * 1024)),
+    )
+    .unwrap();
+    std::fs::write(
+        env.other_workspace.join("private"),
+        format!("safe\n{TEST_API_KEY}"),
+    )
+    .unwrap();
+    for spec in [
+        "help#1",
+        "help/small#0",
+        "help/small#1-",
+        "help/small#1-2",
+        "help/small#1#2",
+        "help/large#1",
+        "help/huge#1",
+        "help/private#1",
+    ] {
+        let out = env
+            .run_cli(
+                &["run", "--json", "--reference", spec],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 1, "range refused");
+        assert!(stderr_of(&out).contains("--reference #1"));
+        assert!(!stderr_of(&out).contains(TEST_API_KEY));
+        assert!(!stderr_of(&out).contains("other-workspace"));
+        assert_eq!(server.request_count(), 0);
+    }
+    assert!(env.repository().list_sessions().unwrap().is_empty());
+    server.shutdown().await;
+}

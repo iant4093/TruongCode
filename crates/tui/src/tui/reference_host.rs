@@ -218,6 +218,9 @@ impl Host {
     ) -> Result<(), &'static str> {
         let request = ticket.reference.as_ref().ok_or(STALE)?;
         let context = preview.value.context();
+        if let Some(plain) = preview.value.unnumbered() {
+            self.validate_context_text(&[plain])?;
+        }
         self.validate_context_text(&[
             request.spec(),
             context.name(),

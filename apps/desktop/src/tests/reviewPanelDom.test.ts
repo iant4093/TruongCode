@@ -15,6 +15,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { ReviewPanel, type ReviewPanelProps } from '../components/ReviewPanel';
 import type { ReviewFile, SessionReview } from '../contract';
 import { normalizeQuoteDetail, type QuoteDraft } from '../lib/messageQuotes';
@@ -182,6 +183,42 @@ afterEach(() => {
 });
 
 describe('ReviewPanel — contained drawer + Expand / Restore (T61)', () => {
+
+  it('offers mentions only for existing Review paths and revokes a menu when the inventory refreshes', async () => {
+    const insert = vi.fn();
+    const prepare = vi.fn(() => ({ card: container, current: () => true, insert }));
+    await renderPanel({ workspacePath: '/project', prepareMention: prepare });
+    const list = container.querySelector<HTMLElement>('.review-groups')!;
+    const first = container.querySelector<HTMLElement>('.review-row')!;
+    const removed = container.querySelector<HTMLElement>('[data-review-path="src/legacy/removed.ts"]')!;
+    const key = (node: HTMLElement, extra: KeyboardEventInit = {}) => {
+      act(() => {
+        node.focus();
+        node.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Enter', shiftKey: true, bubbles: true, cancelable: true, ...extra,
+        }));
+      });
+    };
+    key(removed);
+    key(list, { isComposing: true });
+    key(list, { repeat: true });
+    expect(prepare).not.toHaveBeenCalled();
+    key(list);
+    expect(prepare).toHaveBeenCalledWith('review', '/project', LONG_PATH);
+    expect(insert).toHaveBeenCalledTimes(1);
+    let stale: (() => void | Promise<void>) | undefined;
+    act(() => {
+      first.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      stale = getContextMenuRequest()?.sections[0]?.items[0]?.onSelect;
+      hideContextMenu();
+    });
+    expect(stale).toBeTypeOf('function');
+    await rerender({ refreshKey: 2 });
+    await act(async () => { stale!(); });
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(onQuote).not.toHaveBeenCalled();
+  });
+
   it('renders long paths and a long diff line with every header action available', async () => {
     await renderPanel();
     expect(reviewChanges).toHaveBeenCalledWith('session', null, SESSION_ID);

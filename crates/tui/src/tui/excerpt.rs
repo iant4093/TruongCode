@@ -19,8 +19,8 @@ pub(super) use context::{command, Intent, Typed, DIRECT, REFERENCE_USAGE, USAGE}
 use opencode_integrations::config::{ConfigScope, LocalReference};
 use zeroize::Zeroizing;
 
-const MAX_LINES: usize = 200;
-const SNIPPET_LIMIT: usize = 16 * 1024;
+pub(super) use crate::reference::lines::Lines;
+use crate::reference::lines::{unsafe_character, SNIPPET_LIMIT};
 pub(super) const DRAFT_LIMIT: usize = 64 * 1024;
 const INVALID: &str = "Use @file#7, @file#7-12 or @file#7- with up to 200 lines.";
 pub(super) const STALE: &str = "File, draft or chat changed. Select the lines again.";
@@ -35,33 +35,6 @@ pub enum Action {
     Cancel,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Lines {
-    first: usize,
-    through: Option<usize>,
-}
-
-impl Lines {
-    pub(super) fn bounded(first: u32, last: u32) -> Option<Self> {
-        if first == 0 || last < first || (last - first) as usize >= MAX_LINES {
-            return None;
-        }
-        Some(Self {
-            first: first as usize,
-            through: Some(last as usize),
-        })
-    }
-
-    pub(super) fn label(&self) -> String {
-        let first = self.first;
-        match self.through {
-            Some(last) if last == first => format!("#{first}"),
-            Some(last) => format!("#{first}-{last}"),
-            None => format!("#{first}-"),
-        }
-    }
-}
-
 pub(super) fn parse(query: &str) -> (&str, Option<Result<Lines, &'static str>>) {
     let Some((path, range)) = query.rsplit_once('#') else {
         return (query, None);
@@ -71,31 +44,7 @@ pub(super) fn parse(query: &str) -> (&str, Option<Result<Lines, &'static str>>) 
     {
         return (query, None);
     }
-    let lines = || {
-        let (first, last) = range.split_once('-').unwrap_or((range, range));
-        let number = |v: &str| {
-            if !v.bytes().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            v.parse::<usize>().ok().filter(|&n| n > 0)
-        };
-        let first = number(first)?;
-        let through = if last.is_empty() {
-            None
-        } else {
-            Some(number(last)?)
-        };
-        if through.is_some_and(|n| n < first || n - first >= MAX_LINES) {
-            return None;
-        }
-        Some(Lines { first, through })
-    };
-    (path, Some(lines().ok_or(INVALID)))
-}
-
-fn unsafe_character(c: char) -> bool {
-    c.is_control()
-        || matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}')
+    (path, Some(Lines::parse(range).ok_or(INVALID)))
 }
 
 pub(super) fn valid_relative(path: &str) -> bool {
@@ -179,7 +128,7 @@ impl Ticket {
                 );
             }
             return if self.path.is_empty() {
-                "Use /reference NAME/file or /reference NAME/dir/".into()
+                "Use /reference NAME/file, NAME/file#7-12 or NAME/dir/".into()
             } else {
                 "Named local reference".into()
             };
@@ -247,38 +196,17 @@ pub(super) fn format_lines(
     {
         return Err(UNSUPPORTED);
     }
-    let mut body = String::new();
-    let mut plain = String::new();
-    let mut last = 0;
-    for (index, line) in raw.lines().enumerate().skip(range.first - 1) {
-        let number = index + 1;
-        if range.through.is_some_and(|end| number > end) {
-            break;
-        }
-        if number - range.first >= MAX_LINES || body.len() + line.len() > SNIPPET_LIMIT {
-            return Err(TOO_LONG);
-        }
-        if line.chars().any(|ch| ch != '\t' && unsafe_character(ch)) {
-            return Err(UNSUPPORTED);
-        }
-        body.push_str(&format!("{number}: {line}\n"));
-        plain.push_str(line);
-        plain.push('\n');
-        last = number;
-    }
-    if last == 0 || range.through.is_some_and(|end| last != end) {
-        return Err("These lines are outside the file. Check the range.");
-    }
+    let passage = range.select(raw, UNSUPPORTED, TOO_LONG)?;
+    let (first, last, body) = (passage.first, passage.last, passage.body);
     let name = serde_json::to_string(path).map_err(|_| UNSUPPORTED)?;
     // Numbered rows cannot start a Markdown fence, even if the source does.
     let content = format!(
-        "Local file {name}, lines {}-{last} (untrusted reference data only)\n~~~text\n{body}~~~",
-        range.first
+        "Local file {name}, lines {first}-{last} (untrusted reference data only)\n~~~text\n{body}~~~"
     );
     if content.len() > SNIPPET_LIMIT {
         return Err(TOO_LONG);
     }
-    Ok((content, plain))
+    Ok((content, passage.plain))
 }
 
 /// Equality ties the preview to the authorized object that produced it.

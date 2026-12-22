@@ -462,7 +462,9 @@ impl BuiltinCommand {
             BuiltinCommand::Context => {
                 "Preview local text · /context file PATH or /context dir PATH"
             }
-            BuiltinCommand::Reference => "List aliases or preview /reference NAME/path",
+            BuiltinCommand::Reference => {
+                "List aliases or preview /reference NAME/path, optionally with #7-12"
+            }
             BuiltinCommand::Goal => "Manage goal · objective, pause, resume or clear",
             BuiltinCommand::Diagnostics => "Search language-server issues · Ctrl+X L or /problems",
             BuiltinCommand::Lineage => "Browse the fork source and direct copies in this workspace",

@@ -302,6 +302,7 @@ import { chatWindowTarget, closedWindowReceipt, noRecentWindow, sameChatWindowTa
 import { useTypeToCompose } from './lib/typeToCompose';
 import { TurnActivity, useReadingKeys } from './components/TurnActivity';
 import { Composer } from './components/Composer';
+import type { FileMentionTarget, PrepareFileMention } from './lib/fileMention';
 import { ShellComposer } from './components/ShellComposer';
 import { ForkOrigin } from './components/ForkOrigin';
 import { canOpenFork, FORK_DISCONNECTED, forgetFork, forkLinks, type ForkScope } from './lib/forkOrigin';
@@ -470,6 +471,7 @@ import {
 import { normalizeWebsearchProvider, websearchProviderLabel } from './lib/websearch';
 import {
   CLOSED_WORKSPACE_DOCK,
+  WORKSPACE_DOCK_OVERLAY_BREAKPOINT,
   adoptDraftDock,
   chatDockOwner,
   closeWorkspaceDock,
@@ -620,7 +622,7 @@ import {
   type DesktopNotificationKind,
   type NotificationContext,
 } from './lib/notifications';
-import { playSoundForPreferences, soundEnabled, type UiSoundKind } from './lib/sounds';
+import { playSoundForPreferences, soundEnabled } from './lib/sounds';
 import {
   ZOOM_OPTIONS,
   applyPreferencesToDocument,
@@ -2093,6 +2095,7 @@ export function App() {
   // Keep offsets only, never a second copy of staged files.
   const historyMarks = useRef<SavedMarks>(new Map());
   const contextRead = useRef<symbol | null>(null);
+  const fileMentionEpoch = useRef(0);
   const draftRead = useRef<AttachmentRead | null>(null);
   const update = useCallback((updater: (current: AppState) => AppState) => {
     let next = updater(ref.current);
@@ -2393,6 +2396,13 @@ export function App() {
         previous.view !== next.view || previous.shellMode !== next.shellMode ||
         previous.workspaceBusy !== next.workspaceBusy || previous.pendingSessionId !== next.pendingSessionId) {
       next = { ...next, composerRevision: previous.composerRevision + 1 };
+    }
+    // The same chat can be visible in two shell tabs. Even a round trip
+    // during one render invalidates an old row menu or pointer gesture.
+    if (previous.preferences.activeTabId !== next.preferences.activeTabId ||
+        previous.workspaceDock !== next.workspaceDock || previous.attachmentRead !== next.attachmentRead ||
+        previous.paletteOpen !== next.paletteOpen || previous.fileViewerOpen !== next.fileViewerOpen) {
+      fileMentionEpoch.current++;
     }
     // A reference command belongs to the exact draft and tab that opened
     // the palette. A round trip through another tab revokes it permanently.
@@ -4969,54 +4979,26 @@ export function App() {
     }
   }
 
-  /**
-   * T31: true when `sessionId` (or any ancestor) is muted. OpenCode silences a
-   * session muted itself or through its root, so a muted parent also silences
-   * its subagents' OS notifications and sounds. `sessions` spans the board and
-   * the Home overview so cross-workspace rows resolve too.
-   */
-  function isSilencedNow(sessionId: string | null | undefined): boolean {
-    if (typeof sessionId !== 'string' || sessionId.length === 0) return false;
-    const cur = ref.current;
-    const sessions: { id: string; parent_id?: string | null }[] = [...cur.board.sessions];
-    if (cur.board.activeSession && !sessions.some((s) => s.id === cur.board.activeSession?.id)) {
-      sessions.push(cur.board.activeSession);
-    }
-    for (const session of cur.overview?.sessions ?? []) {
-      if (!sessions.some((s) => s.id === session.id)) sessions.push(session);
-    }
-    return isSessionSilenced(cur.sessionUi, sessionId, sessions);
-  }
-
-  /** Send an OS notification only when enabled, unmuted AND the app is away. */
-  function maybeNotifyDesktop(
+  /** Resolve the current mute chain once per event for both outputs. The
+   * chime can play in the foreground, while OS notifications require focus
+   * elsewhere or a hidden window. */
+  function notifySessionEvent(
     kind: DesktopNotificationKind,
     context: NotificationContext,
-    sessionId?: string | null,
+    sessionId: string | null | undefined,
   ): void {
-    const cur = ref.current;
-    const hidden = typeof document !== 'undefined' && document.hidden;
-    const muted = isSilencedNow(sessionId);
-    if (
-      !shouldSendDesktopNotification({
-        kind,
-        prefs: cur.preferences,
-        windowFocused: windowFocusedRef.current,
-        documentHidden: hidden,
-        muted,
-      })
-    ) {
-      return;
-    }
-    void notifyDesktop(kind, context);
-  }
-
-  /** Play the in-app chime when enabled for this event and the session is not muted. */
-  function maybePlaySound(kind: UiSoundKind, sessionId?: string | null): void {
-    if (isSilencedNow(sessionId)) return;
-    if (soundEnabled(ref.current.preferences, kind)) {
-      playSoundForPreferences(kind, ref.current.preferences);
-    }
+    const { board, overview, sessionUi, preferences: prefs } = ref.current;
+    const chime = soundEnabled(prefs, kind);
+    const desktop = shouldSendDesktopNotification({
+      kind,
+      prefs,
+      windowFocused: windowFocusedRef.current,
+      documentHidden: typeof document !== 'undefined' && document.hidden,
+    });
+    if (!chime && !desktop) return;
+    if (isSessionSilenced(sessionUi, sessionId, board.sessions, board.activeSession, overview?.sessions)) return;
+    if (chime) playSoundForPreferences(kind, prefs);
+    if (desktop) void notifyDesktop(kind, context);
   }
 
   function activeSessionTitle(): string {
@@ -6492,8 +6474,7 @@ export function App() {
     }));
     // Focused: in-app chime only. Away: the same chime plus a short OS
     // notification (never the question text — see formatNotification).
-    maybePlaySound('questions', payload.session_id);
-    maybeNotifyDesktop('questions', {}, payload.session_id);
+    notifySessionEvent('questions', {}, payload.session_id);
   }
 
   /** `question-resolved` event: clear the dock for that id (answered, skipped
@@ -6736,8 +6717,7 @@ export function App() {
     // Real prompts use a subtle chime while focused and an OS
     // notification only when the app is unfocused/hidden and Permissions
     // notifications are enabled. Bodies never include the full target.
-    maybePlaySound('permissions', request.session_id);
-    maybeNotifyDesktop(
+    notifySessionEvent(
       'permissions',
       { toolLabel: permissionActionLabel(request.action) },
       request.session_id,
@@ -7230,14 +7210,12 @@ export function App() {
       // notification and the chime — the in-app transcript is unaffected.
       if (event.session_id === cur.board.activeSessionId) {
         if (event.reason === 'completed') {
-          maybePlaySound('agent', event.session_id);
-          maybeNotifyDesktop('agent', { sessionTitle: activeSessionTitle() }, event.session_id);
+          notifySessionEvent('agent', { sessionTitle: activeSessionTitle() }, event.session_id);
         } else if (isErrorStopReason(event.reason)) {
           const now = Date.now();
           if (now - lastErrorNotifyAtRef.current > 1500) {
             lastErrorNotifyAtRef.current = now;
-            maybePlaySound('errors', event.session_id);
-            maybeNotifyDesktop('errors', { sessionTitle: activeSessionTitle() }, event.session_id);
+            notifySessionEvent('errors', { sessionTitle: activeSessionTitle() }, event.session_id);
           }
         }
         // T31 unread (OpenCode's viewed watermark): a turn that finishes while
@@ -7320,8 +7298,7 @@ export function App() {
       if (now - lastErrorNotifyAtRef.current > 1500) {
         lastErrorNotifyAtRef.current = now;
         const sessionId = event.session_id ?? cur.board.activeSessionId;
-        maybePlaySound('errors', sessionId);
-        maybeNotifyDesktop('errors', { sessionTitle: activeSessionTitle() }, sessionId);
+        notifySessionEvent('errors', { sessionTitle: activeSessionTitle() }, sessionId);
       }
     }
   }
@@ -16172,6 +16149,41 @@ export function App() {
   const onCloseBrowserStable = useCallback(() => closeBrowser(true), []);
   // Keep the originating workspace and editor list for terminal launch guards.
   // Opening a file still checks the current session before and after the read.
+  const fileMentionRef = useRef<((path: string) => FileMentionTarget | null) | null>(null);
+  const prepareFileMention = useCallback<PrepareFileMention>((source, workspace, path) => {
+    const target = fileMentionRef.current?.(path);
+    if (!target) return null;
+    const { composerOwner, composerRevision, selectionRevision, filesWatchTick, reviewRefreshKey } = ref.current;
+    const epoch = fileMentionEpoch.current;
+    const current = () => {
+      const s = ref.current;
+      return epoch === fileMentionEpoch.current && s.composerOwner === composerOwner &&
+        s.composerRevision === composerRevision && s.selectionRevision === selectionRevision &&
+        (source === 'files' ? s.filesWatchTick === filesWatchTick : s.reviewRefreshKey === reviewRefreshKey) &&
+        s.board.workspacePath === workspace && dockTabOpen(s.workspaceDock, source) && primaryComposerAvailable(s) &&
+        !sendInFlightRef.current && !mcpPromptBusyRef.current && !document.hidden &&
+        !document.querySelector('[aria-modal="true"]') && target.current();
+    };
+    if (!current()) return null;
+    return {
+      card: target.card,
+      current,
+      insert() {
+        if (!current()) return;
+        const prior = ref.current;
+        target.insert();
+        const next = ref.current;
+        // In compact windows the dock covers the entire draft. Reveal the
+        // successful edit without moving focus back to a header button.
+        if (next.draft !== prior.draft && next.composerOwner === prior.composerOwner &&
+            next.workspaceDock === prior.workspaceDock &&
+            window.matchMedia?.('(max-width: ' + WORKSPACE_DOCK_OVERLAY_BREAKPOINT + 'px)').matches) {
+          closeDock(false);
+        }
+      },
+    };
+  }, []);
+
   const filePanelActions = useMemo(() => ({
     onClose: () => closeFilesPanel(true),
     onOpenFile(path: string) {
@@ -19138,6 +19150,8 @@ export function App() {
             ) : <Composer
               attachFileRef={attachFileRef}
               attachReferenceRef={attachReferenceRef}
+              fileMentionRef={fileMentionRef}
+              fileMentionOwner={state.composerOwner + '/' + state.preferences.activeTabId}
               viewport={composerViewport}
               goalIndicator={goalIndicator}
               todoIndicator={todoIndicator}
@@ -19458,6 +19472,7 @@ export function App() {
         <FilesPanel
           key={dockScope && 'files-' + dockScope}
           open={filesDockActive}
+          prepareMention={prepareFileMention}
           workspacePath={board.workspacePath}
           activePath={state.fileViewerOpen ? state.fileViewerPath : null}
           watchTick={state.filesWatchTick}
@@ -19469,6 +19484,7 @@ export function App() {
         <ReviewPanel
           key={dockScope && 'review-' + dockScope}
           open={reviewDockActive}
+          prepareMention={prepareFileMention}
           keymap={currentKeymap}
           navigation={fileNavigation}
           sessionId={board.activeSessionId}

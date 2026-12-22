@@ -4,6 +4,9 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 import { FileText, Loader2, RefreshCw, Search, X } from 'lucide-react';
+import type { PrepareFileMention } from '../lib/fileMention';
+import type { ContextMenuItem } from './ContextMenu';
+import { useFileMention } from './FileMention';
 import { focusFilterField } from '../lib/filterField';
 import { searchWorkspaceFiles, type WorkspaceFileMatch } from '../contract';
 import { describeError, pluralize } from '../lib/format';
@@ -28,6 +31,8 @@ export function FileTreeFilter({
   refreshTick,
   onRefresh,
   onOpenFile,
+  workspace = '',
+  prepareMention,
   onMenu,
 }: {
   inputRef: RefObject<HTMLInputElement | null>;
@@ -39,7 +44,9 @@ export function FileTreeFilter({
   refreshTick: number;
   onRefresh: () => void;
   onOpenFile: (path: string) => void;
-  onMenu: (event: MouseEvent<HTMLDivElement>, file: WorkspaceFileMatch) => void;
+  workspace?: string;
+  prepareMention?: PrepareFileMention;
+  onMenu: (event: MouseEvent<HTMLDivElement>, file: WorkspaceFileMatch, mention?: ContextMenuItem | null) => void;
 }) {
   const listId = useId();
   const query = value.trim();
@@ -81,6 +88,8 @@ export function FileTreeFilter({
   const files = response?.files ?? [];
   const index = Math.max(0, files.findIndex((file) => file.path === pickedPath));
   const optionId = (i: number) => listId + '-' + i;
+  const mentions = useFileMention(visible && !loading && !composing ? prepareMention : undefined,
+    'files', workspace, request);
   const activeId = visible && !loading && files[index] ? optionId(index) : undefined;
 
   useEffect(() => {
@@ -104,6 +113,7 @@ export function FileTreeFilter({
       event.stopPropagation();
       return;
     }
+    if (activeId && mentions.key(event, files[index].path)) return;
     if (!visible || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const direction = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
     if (!direction && event.key !== 'Enter') return;
@@ -133,6 +143,8 @@ export function FileTreeFilter({
           aria-expanded={visible}
           aria-controls={visible ? listId : undefined}
           aria-activedescendant={activeId}
+          aria-keyshortcuts={activeId && prepareMention ? 'Shift+Enter' : undefined}
+          aria-description={activeId && prepareMention ? 'Shift+Enter adds the matching file path to the prompt.' : undefined}
           value={value}
           onChange={(event) => edit(event.currentTarget.value)}
           onCompositionStart={() => setComposing(true)}
@@ -178,7 +190,7 @@ export function FileTreeFilter({
             </div>
           )}
           <div id={listId} role="listbox" className="files-tree files-filter-results"
-            aria-label="Matching files" aria-busy={loading}>
+            aria-label="Matching files" aria-busy={loading} onClickCapture={mentions.click}>
             {files.map((file, i) => {
               const selected = !loading && i === index;
               const current = file.path === activePath;
@@ -193,6 +205,7 @@ export function FileTreeFilter({
                   aria-label={file.path}
                   title={file.path}
                   className={'files-row is-file' + (selected ? ' is-active' : '') + (current ? ' is-open' : '')}
+                  onPointerDown={(event) => mentions.start(event, file.path)}
                   onMouseDown={(event) => event.preventDefault()}
                   onMouseMove={() => { if (!loading) setPickedPath(file.path); }}
                   onClick={() => pick(file)}
@@ -201,7 +214,7 @@ export function FileTreeFilter({
                     event.stopPropagation();
                     if (loading) return;
                     setPickedPath(file.path);
-                    onMenu(event, file);
+                    onMenu(event, file, mentions.item(event.currentTarget, file.path));
                   }}
                 >
                   <span className="files-row-icon" aria-hidden="true">

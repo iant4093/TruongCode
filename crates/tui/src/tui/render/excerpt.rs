@@ -5,12 +5,17 @@ use super::{
 use crate::tui::excerpt::{Phase, Review};
 
 fn confirmation(review: &Review) -> &'static str {
-    if review
-        .ticket
-        .reference
-        .as_ref()
-        .is_some_and(|target| target.scope() == opencode_integrations::config::ConfigScope::Global)
-    {
+    let request = review.ticket.reference.as_ref();
+    let global = request
+        .is_some_and(|target| target.scope() == opencode_integrations::config::ConfigScope::Global);
+    if request.is_some_and(|target| target.ranged()) {
+        return if global {
+            "This global file may be outside the project. Enter checks the full file. Only selected lines appear in the preview. Ctrl+Y adds them to your draft. Nothing is sent."
+        } else {
+            "Enter checks the full file. Only selected lines appear in the preview. Ctrl+Y adds them to your draft. Nothing is sent."
+        };
+    }
+    if global {
         return if review.ticket.source.directory() {
             "This global folder may be outside the project. Enter previews names only. Ctrl+Y adds the listing to your draft. Nothing is sent."
         } else {

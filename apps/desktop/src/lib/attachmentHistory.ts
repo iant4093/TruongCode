@@ -15,8 +15,8 @@ interface Position {
   files: Files;
   selection?: MediaSelection;
 }
-type Kind = 'native' | 'card' | 'typing';
-interface Step { before: Position; after: Position; kind: Kind }
+type Kind = 'native' | 'card' | 'typing' | 'path';
+interface Step { before: Position; after: Position; kind: Kind; split?: symbol }
 const STEPS = 64;
 const TEXT_UNITS = 256 * 1024;
 
@@ -31,11 +31,13 @@ export class AttachmentHistory {
   private steps: Step[] = [];
   private cursor = 0;
   private expected?: Position;
+  private crossedPath?: number;
 
   clear() {
     this.steps = [];
     this.cursor = 0;
     this.expected = undefined;
+    this.crossedPath = undefined;
   }
 
   // Every controlled edit reports its next array. A new owner, send, file
@@ -45,6 +47,7 @@ export class AttachmentHistory {
   }
 
   record(before: Position, after: Position, kind: Kind) {
+    this.crossedPath = undefined;
     this.check(before.text, before.files);
     if (!this.expected && kind === 'typing') return;
     if (!valid(before) || !valid(after) ||
@@ -82,20 +85,64 @@ export class AttachmentHistory {
     return step.before;
   }
 
+  // WebKit can emit several beforeinput events, then a single final
+  // string for the entire undo. Only split a group when we observed the
+  // browser cross an exact, still-owned path edit. Never keep the extra
+  // native strings or scan across a card removal or another media edit.
+  observeUndo(text: string) {
+    if (!this.expected || text === this.expected.text) {
+      this.crossedPath = undefined;
+      return;
+    }
+    for (let i = this.cursor - 1; i >= 0; i--) {
+      const step = this.steps[i];
+      if (step.kind !== 'path' && step.kind !== 'typing') break;
+      if (step.kind === 'path' && (step.before.text === text || step.after.text === text)) {
+        this.crossedPath = i;
+      }
+    }
+  }
+
+  tracksPath() {
+    return this.steps.some((step) => step.kind === 'path');
+  }
+
+  hasSplit(redo: boolean) {
+    return !!this.steps[redo ? this.cursor : this.cursor - 1]?.split;
+  }
+
+  private splitGroup(start: number) {
+    let typing: symbol | undefined;
+    for (let i = start; i < this.cursor; i++) {
+      const step = this.steps[i];
+      if (step.kind === 'path') typing = undefined;
+      else typing ??= Symbol();
+      step.split = typing ?? Symbol();
+    }
+  }
+
   /** Follow the browser's actual inputType and resulting string. The browser
    * may group ordinary keystrokes, but never skip past a media edit to find a
    * matching filename. If history diverged only the native text survives. */
   replay(text: string, files: Files, redo: boolean, nativeText?: string) {
     this.check(text, files);
-    const card = nativeText === undefined;
-    if (!this.expected || this.hasCard(redo) !== card) return;
+    const crossed = this.crossedPath;
+    this.crossedPath = undefined;
+    if (!this.expected) return;
     let index = redo ? this.cursor : this.cursor - 1;
+    if (!redo && nativeText !== undefined && crossed !== undefined && crossed <= index &&
+        nativeText !== this.steps[index].before.text) this.splitGroup(crossed);
+    const split = this.steps[index]?.split;
+    if (split) {
+      const direction = redo ? 1 : -1;
+      while (this.steps[index + direction]?.split === split) index += direction;
+    } else if (this.hasCard(redo) !== (nativeText === undefined)) return;
     const typing = this.steps[index]?.kind === 'typing';
     while (index >= 0 && index < this.steps.length) {
       const step = this.steps[index];
       const target = redo ? step.after : step.before;
       if (typing && step.kind !== 'typing') break;
-      if (target.text === (nativeText ?? text)) {
+      if (split || target.text === (nativeText ?? text)) {
         this.cursor = redo ? index + 1 : index;
         const after = { ...target, files: [...target.files] };
         this.expected = after;

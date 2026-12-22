@@ -995,6 +995,71 @@ fn inline_reference_preserves_unsent_drafts_and_private_review_in_both_layouts()
 }
 
 #[test]
+fn reference_ranges_never_print_adjacent_lines_or_inject_them_into_a_draft() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        let source = paths.workspace_root.join("source_folder");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("Selected.md"),
+            "OMIT_HEAD\r\nRANGE_FIRST\r\nRANGE_LAST\r\nOMIT_TAIL\r\n",
+        )
+        .unwrap();
+        let old = fs::read_to_string(&paths.project_config).unwrap();
+        fs::write(
+            &paths.project_config,
+            format!("{old}\n[references]\nREFRANGE='./source_folder'\n"),
+        )
+        .unwrap();
+        let start = term.mark;
+        term.send(b"/reference REFRANGE/Selected.md#2-3\r");
+        term.wait("Read");
+        term.wait("Selected.md#2-3");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("permission required");
+        term.send(b"y");
+        term.wait("RANGE_FIRST");
+        term.wait("RANGE_LAST");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19");
+        term.wait_for_draft_frame("RANGE_LAST");
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        term.shutdown();
+        let review = String::from_utf8_lossy(&term.bytes[start..]);
+        assert!(!review.contains("OMIT_HEAD") && !review.contains("OMIT_TAIL"));
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "REFRANGE",
+            "Selected.md",
+            "RANGE_FIRST",
+            "RANGE_LAST",
+            "permission required",
+        ] {
+            assert!(!public.contains(marker), "released {marker}");
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

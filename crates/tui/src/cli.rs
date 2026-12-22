@@ -280,6 +280,8 @@ pub struct RunArgs {
     /// Attach a named local reference as text or a shallow folder listing.
     ///
     /// Use NAME or NAME/dir/ to send names only, or NAME/file.txt for text.
+    /// Add #7 or #7-12 to a file for numbered lines (up to 200 lines,
+    /// 16 KiB formatted, from a UTF-8 file up to 1 MiB).
     /// Repeat to attach more items. Shares the --context-file limits and
     /// history. Resolves in the invoking workspace, even with --worktree.
     /// Run opencode-rs references to list configured names.

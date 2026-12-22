@@ -4,6 +4,8 @@
 //!
 //! Only an explicit user action may call this API. Catalog loading and reads
 //! are blocking, so use a worker outside a UI event loop.
+pub(crate) mod lines;
+
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -42,6 +44,7 @@ pub struct ReferenceRequest {
     entry: LocalReference,
     spec: String,
     relative: PathBuf,
+    range: Option<lines::Lines>,
     directory: bool,
 }
 
@@ -65,7 +68,20 @@ pub struct Permit {
 #[derive(Clone)]
 pub struct Reviewed {
     permit: Permit,
-    context: Arc<LocalContext>,
+    snapshot: Arc<Snapshot>,
+}
+
+struct Snapshot {
+    context: LocalContext,
+    range: Option<RangeSource>,
+}
+
+// A selected span must still belong to the exact source file. Keep
+// the complete bytes private and erase them after the last review.
+#[derive(PartialEq, Eq)]
+struct RangeSource {
+    complete: zeroize::Zeroizing<String>,
+    plain: zeroize::Zeroizing<String>,
 }
 
 fn valid_component(s: &str) -> bool {
@@ -85,7 +101,8 @@ impl ReferenceRequest {
         if spec.len() > 2048 {
             return Err(INVALID);
         }
-        let (name, rest) = spec.split_once('/').unwrap_or((spec, ""));
+        let (path, range) = lines::split(spec)?;
+        let (name, rest) = path.split_once('/').unwrap_or((path, ""));
         let entry = catalog.get(name).ok_or(INVALID)?.clone();
         let directory = rest.is_empty() || rest.ends_with('/');
         let relative = rest.strip_suffix('/').unwrap_or(rest);
@@ -99,6 +116,7 @@ impl ReferenceRequest {
             entry,
             spec: spec.to_owned(),
             relative: PathBuf::from(relative),
+            range,
             directory,
         })
     }
@@ -108,6 +126,9 @@ impl ReferenceRequest {
     }
     pub fn spec(&self) -> &str {
         &self.spec
+    }
+    pub(crate) fn ranged(&self) -> bool {
+        self.range.is_some()
     }
     pub fn directory(&self) -> bool {
         self.directory
@@ -249,8 +270,24 @@ impl ReferenceRequest {
         selected: &Selection,
         budget: usize,
     ) -> Result<LocalContext, &'static str> {
+        self.snapshot(paths, policy, selected, budget)
+            .map(|item| item.context)
+    }
+
+    fn snapshot(
+        &self,
+        paths: &ConfigPaths,
+        policy: &Policy<'_>,
+        selected: &Selection,
+        budget: usize,
+    ) -> Result<Snapshot, &'static str> {
         let limit = budget.min(MAX_CONTEXT_BYTES);
-        if !self.directory && selected.target.length > limit as u64 {
+        let read_limit = if self.ranged() {
+            MAX_CONTEXT_BYTES
+        } else {
+            limit
+        };
+        if limit == 0 || !self.directory && selected.target.length > read_limit as u64 {
             return Err(TOO_LARGE);
         }
         policy.check()?;
@@ -269,25 +306,37 @@ impl ReferenceRequest {
             let names = policy.list(entries, path)?;
             LocalContext::directory(name, names).map_err(|_| UNSUPPORTED)?
         } else {
-            let bytes =
-                crate::cli::attachments::read_opened(&handle, limit).map_err(|_| UNSUPPORTED)?;
+            let bytes = crate::cli::attachments::read_opened(&handle, read_limit)
+                .map_err(|_| UNSUPPORTED)?;
             let text = String::from_utf8(bytes).map_err(|_| UNSUPPORTED)?;
             LocalContext::file(name, text).map_err(|_| UNSUPPORTED)?
         };
-        if value.text().len() > limit {
-            return Err(TOO_LARGE);
-        }
         confirm()?;
         if self.inspect(paths, policy)? != *selected {
             return Err(STALE);
         }
         let check = crate::runtime::reference_text_check(paths)
             .ok_or("Could not check for saved credentials.")?;
+        const SECRET: &str = "This reference contains a saved credential and cannot be attached.";
         if !check(self.spec()) || !check(value.name()) || !check(value.text()) {
-            return Err("This reference contains a saved credential and cannot be attached.");
+            return Err(SECRET);
+        }
+        let (context, range) = if let Some(lines) = self.range {
+            let (selected, plain) = lines.project(&value)?;
+            let plain = zeroize::Zeroizing::new(plain);
+            if !check(&plain) || !check(selected.name()) || !check(selected.text()) {
+                return Err(SECRET);
+            }
+            let complete = zeroize::Zeroizing::new(value.text().to_owned());
+            (selected, Some(RangeSource { complete, plain }))
+        } else {
+            (value, None)
+        };
+        if context.text().len() > limit {
+            return Err(TOO_LARGE);
         }
         policy.check()?;
-        Ok(value)
+        Ok(Snapshot { context, range })
     }
 }
 
@@ -327,13 +376,13 @@ fn physical_spelling(input: &Path) -> PathBuf {
 
 impl Permit {
     pub fn read(self, ctx: &ToolContext, paths: &ConfigPaths) -> Result<Reviewed, &'static str> {
-        let context = Arc::new(self.load(ctx, paths)?);
+        let snapshot = Arc::new(self.load(ctx, paths)?);
         Ok(Reviewed {
             permit: self,
-            context,
+            snapshot,
         })
     }
-    fn load(&self, ctx: &ToolContext, paths: &ConfigPaths) -> Result<LocalContext, &'static str> {
+    fn load(&self, ctx: &ToolContext, paths: &ConfigPaths) -> Result<Snapshot, &'static str> {
         if ctx.session_id != self.session || paths != &self.paths {
             return Err(STALE);
         }
@@ -342,16 +391,22 @@ impl Permit {
             return Err(STALE);
         }
         self.request
-            .read(paths, &policy, &self.selection, MAX_CONTEXT_BYTES)
+            .snapshot(paths, &policy, &self.selection, MAX_CONTEXT_BYTES)
     }
 }
 
 impl Reviewed {
     pub fn context(&self) -> &LocalContext {
-        &self.context
+        &self.snapshot.context
+    }
+    pub(crate) fn unnumbered(&self) -> Option<&str> {
+        self.snapshot.range.as_ref().map(|data| data.plain.as_str())
     }
     pub fn into_context(self) -> LocalContext {
-        Arc::unwrap_or_clone(self.context)
+        match Arc::try_unwrap(self.snapshot) {
+            Ok(snapshot) => snapshot.context,
+            Err(shared) => shared.context.clone(),
+        }
     }
 
     /// Recheck permissions and bytes, including the permitted subset of names
@@ -359,9 +414,10 @@ impl Reviewed {
     /// insufficient proof that the text is unchanged.
     pub fn unchanged(&self, ctx: &ToolContext, paths: &ConfigPaths) -> bool {
         self.permit.load(ctx, paths).is_ok_and(|candidate| {
-            candidate.text() == self.context.text()
-                && candidate.name() == self.context.name()
-                && candidate.media_type() == self.context.media_type()
+            candidate.range == self.snapshot.range
+                && candidate.context.text() == self.context().text()
+                && candidate.context.name() == self.context().name()
+                && candidate.context.media_type() == self.context().media_type()
         })
     }
 }
