@@ -282,3 +282,37 @@ fn guarded_review_limits_visible_files_after_filtering_and_rechecks_before_reads
     assert_eq!(review.files[0].path, "bulk/0002");
     assert_eq!(review.totals.additions, (MAX_REVIEW_FILES - 1) as u64);
 }
+
+#[test]
+fn autocrlf_probe_is_scoped_bounded_and_rejects_unrecognized_values() {
+    let fixture = changed_fixture();
+    fixture.git(&["config", "core.autocrlf", "input"]);
+    let repo = detect_repo(&fixture.workspace, Instant::now() + MAX_REVIEW_GIT_TIME)
+        .unwrap()
+        .unwrap();
+    assert!(!git_base_commands_allowed(None, |cmd| !cmd.contains("core.autocrlf")));
+    let runner = &repo.runner;
+    runner.load_autocrlf().unwrap();
+    assert_eq!(runner.autocrlf.get(), Some(&"core.autocrlf=input"));
+    for verb in ["status", "diff"] {
+        let command = runner.command(&[verb]);
+        assert!(command.get_args().any(|arg| arg == "core.autocrlf=input"));
+        let vars = command.get_envs().collect::<Vec<_>>();
+        assert!(!vars
+            .iter()
+            .any(|(key, _)| *key == "HOME" || *key == "USERPROFILE"));
+        assert!(vars
+            .iter()
+            .any(|(key, value)| *key == "GIT_CONFIG_NOSYSTEM" && value.is_some_and(|v| v == "1")));
+    }
+    for value in ["private-value", &"x".repeat(300)] {
+        std::fs::write(
+            fixture.workspace.join(".git/config"),
+            format!("[core]\n autocrlf = {value}\n"),
+        )
+        .unwrap();
+        let error = listed_git_status(&fixture.workspace, &["tracked.txt"], |_| true, |_| true)
+            .unwrap_err();
+        assert!(!error.to_string().contains(value));
+    }
+}

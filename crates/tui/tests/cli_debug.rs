@@ -291,3 +291,38 @@ fn debug_config_reports_language_server_count_without_programs_arguments_or_opti
     let report: Value = serde_json::from_str(&lab.run(&["config", "--json"])).unwrap();
     assert_eq!(report["effective"]["language_servers"], 0);
 }
+
+#[cfg(windows)]
+#[test]
+fn debug_paths_uses_local_data_and_profile_fallback_without_shell_cache_discovery() {
+    let lab = Lab::new();
+    for local in [true, false] {
+        let root = lab.root.path();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-rs"));
+        command
+            .args(["debug", "paths", "--json"])
+            .current_dir(&lab.paths.workspace_root)
+            .env_remove("XDG_CACHE_HOME")
+            .env("APPDATA", root.join("cfg"))
+            .env("USERPROFILE", root)
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env_remove("OPENCODE_RS_MODELS");
+        let expected = if local {
+            command.env("LOCALAPPDATA", root.join("explicit-local"));
+            root.join("explicit-local")
+        } else {
+            command.env_remove("LOCALAPPDATA");
+            root.join("AppData").join("Local")
+        }
+        .join("opencode-rs");
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+        let paths: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(paths["cache"], json!(expected));
+        assert_eq!(paths["cache"], paths["data"]);
+        assert!(!expected.exists());
+    }
+}

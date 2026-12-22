@@ -139,6 +139,7 @@ fn read_status(
             "git",
             "git config",
             "git config --local --no-includes --null --name-only --list",
+            &super::isolation::text_command(),
             "git status",
             "git status --porcelain=v1",
         ]
@@ -155,6 +156,7 @@ fn read_status(
         prefix: String::new(),
         deadline,
         metadata: managed.map_or(Ok(Metadata::Direct), managed::Link::metadata)?,
+        autocrlf: Default::default(),
     };
     let mut changes = Vec::new();
     let mut partial = false;
@@ -193,8 +195,12 @@ fn read_status(
         if !shell(&format!("git {}", batch.join(" "))) || !trusted() {
             return Err(unavailable());
         }
-        // Config inspection is a separate child. Recheck ownership and
-        // both metadata links after it exits, before dispatching status.
+        // Recheck ownership and both metadata links between config
+        // inspection and each subsequent child, including status.
+        runner.load_autocrlf().map_err(|_| unavailable())?;
+        if !trusted() {
+            return Err(unavailable());
+        }
         runner.check_config().map_err(|_| unavailable())?;
         if !trusted() {
             return Err(unavailable());

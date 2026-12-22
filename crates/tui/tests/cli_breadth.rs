@@ -1921,6 +1921,42 @@ async fn review_session_source_lists_changed_files_with_counts_and_baseline() {
     );
 }
 
+#[tokio::test]
+async fn review_git_honors_checkout_crlf_without_running_global_filters() {
+    let env = CliEnv::new();
+    git(&env.workspace, &["init", "-q", "-b", "main"]);
+    env.write_workspace_file(".gitattributes", "*.txt filter=never\n");
+    env.write_workspace_file("original.txt", "first\nsecond\n");
+    env.write_workspace_file("modified.txt", "before\n");
+    git(&env.workspace, &["-c", "core.autocrlf=false", "add", "-A"]);
+    git(&env.workspace, &["commit", "-q", "-m", "initial"]);
+    // Simulate a Windows checkout under a user-scope line-ending policy.
+    // The policy must survive isolation, but a user filter must not run.
+    std::fs::write(env.home.join(".gitconfig"),"[core]\n autocrlf = true\n[filter \"never\"]\n clean = echo unsafe > filter-ran\n required = true\n").unwrap();
+    env.write_workspace_file("original.txt", "first\r\nsecond\r\n");
+    env.write_workspace_file("modified.txt", "after\r\n");
+    let review = env
+        .run_json(&["review", "--source", "uncommitted", "--json"], &[])
+        .await;
+    assert_eq!(review["files"].as_array().unwrap().len(), 1, "{review}");
+    let changed = find_file(&review, "modified.txt");
+    assert_eq!(changed["additions"], 1);
+    assert_eq!(changed["deletions"], 1);
+    assert!(!env.workspace.join("filter-ran").exists());
+    assert_eq!(
+        std::fs::read(env.workspace.join("original.txt")).unwrap(),
+        b"first\r\nsecond\r\n"
+    );
+
+    // The repository's own explicit false has priority over the host.
+    git(&env.workspace, &["config", "core.autocrlf", "false"]);
+    let literal = env
+        .run_json(&["review", "--source", "uncommitted", "--json"], &[])
+        .await;
+    assert_eq!(find_file(&literal, "original.txt")["status"], "modified");
+    assert!(!env.workspace.join("filter-ran").exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_git_uncommitted_and_branch_sources_are_real_and_read_only() {
     let env = CliEnv::new();

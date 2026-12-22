@@ -54,6 +54,44 @@ pub(super) fn harden(command: &mut Command) {
         ]);
 }
 
+pub(super) const AUTOCRLF_QUERY: &[&str] = &[
+    "config",
+    "--no-includes",
+    "--null",
+    "--type=bool-or-str",
+    "--default",
+    "false",
+    "--get",
+    "core.autocrlf",
+];
+
+pub(super) fn text_command() -> String {
+    format!("git {}", AUTOCRLF_QUERY.join(" "))
+}
+
+/// Git for Windows commonly enables autocrlf in the system configuration.
+/// Only the built-in, single-key, no-includes config reader may see the
+/// standard configuration locations. Do not pass inherited GIT_* redirects
+/// or a home directory to status, diff or other repository commands.
+pub(super) fn text_config_environment(cmd: &mut Command) {
+    cmd.env_remove("GIT_CONFIG_NOSYSTEM")
+        .env_remove("GIT_CONFIG_GLOBAL");
+    for name in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "PROGRAMDATA",
+    ] {
+        if let Some(value) =
+            std::env::var_os(name).filter(|v| std::path::Path::new(v).is_absolute())
+        {
+            cmd.env(name, value);
+        }
+    }
+}
+
 fn unsafe_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     matches!(
@@ -76,6 +114,26 @@ fn refused() -> SnapshotError {
 }
 
 impl GitRunner {
+    /// Keep line-ending conversion in agreement with the checkout without
+    /// enabling global filters, hooks, includes or arbitrary config values.
+    pub(super) fn load_autocrlf(&self) -> Result<(), SnapshotError> {
+        if self.autocrlf.get().is_some() {
+            return Ok(());
+        }
+        let output = self.run_command(AUTOCRLF_QUERY, 32)?;
+        if !output.success || output.truncated || !output.stderr.is_empty() {
+            return Err(refused());
+        }
+        let value = match output.stdout.to_ascii_lowercase().as_slice() {
+            b"true\0" => "core.autocrlf=true",
+            b"false\0" => "core.autocrlf=false",
+            b"input\0" => "core.autocrlf=input",
+            _ => return Err(refused()),
+        };
+        let _ = self.autocrlf.set(value);
+        Ok(())
+    }
+
     /// Never rely on an inherited repository or config source. Read keys
     /// only, without expanding includes. Missing/invalid output is a refusal.
     pub(super) fn check_config(&self) -> Result<(), SnapshotError> {

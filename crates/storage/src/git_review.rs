@@ -155,12 +155,21 @@ struct GitRunner {
     deadline: Instant,
     /// The opt-in Files listing cannot discover a repository above its root.
     metadata: Metadata,
+    /// Resolve once per review or listing, never once per file.
+    autocrlf: std::sync::OnceLock<&'static str>,
 }
 
 impl GitRunner {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = git_process(Some(self.checkout.as_path()));
         isolation::harden(&mut command);
+        if args == isolation::AUTOCRLF_QUERY {
+            isolation::text_config_environment(&mut command);
+        } else if matches!(args.first(), Some(&"status" | &"diff")) {
+            if let Some(value) = self.autocrlf.get() {
+                command.args(["-c", value]);
+            }
+        }
         let explicit = match &self.metadata {
             Metadata::Discover => None,
             Metadata::Direct => Some((Path::new(".git"), Path::new(".git"))),
@@ -204,6 +213,7 @@ impl GitRunner {
     fn run_output(&self, args: &[&str], cap: usize) -> Result<GitOutput, SnapshotError> {
         // Another process can enable a filter after repository discovery.
         if matches!(args.first(), Some(&"diff" | &"status")) {
+            self.load_autocrlf()?;
             self.check_config()?;
         }
         self.run_command(args, cap)
@@ -395,6 +405,7 @@ fn detect_repo(
         prefix: String::new(),
         deadline,
         metadata: Metadata::Discover,
+        autocrlf: Default::default(),
     };
     let top = runner.run_output(&["rev-parse", "--show-toplevel"], 64 * 1024)?;
     if !top.success || top.truncated {
@@ -1857,6 +1868,7 @@ mod tests {
         for denied in [
             "git",
             "git config",
+            "core.autocrlf",
             "git status",
             "git status --porcelain=v1",
             " -- src/example",

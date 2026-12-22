@@ -79,9 +79,14 @@ fn show_paths(paths: &ConfigPaths, name: Option<&str>, json: bool) -> Result<i32
     let base = directories::BaseDirs::new();
     let home = env_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .or_else(|| base.as_ref().map(|b| b.home_dir().to_owned()));
-    let cache = env_path("XDG_CACHE_HOME")
-        .or_else(|| base.as_ref().map(|b| b.cache_dir().to_owned()))
-        .map(|dir| dir.join(APP_DIR));
+    let cache = env_path("XDG_CACHE_HOME").map(|dir| dir.join(APP_DIR));
+    // Windows uses LocalAppData for both data and cache. ConfigPaths
+    // already resolves LOCALAPPDATA and the USERPROFILE fallback without
+    // requiring the shell's Known Folders APIs to be available.
+    #[cfg(windows)]
+    let cache = Some(cache.unwrap_or_else(|| paths.data_dir.clone()));
+    #[cfg(not(windows))]
+    let cache = cache.or_else(|| base.as_ref().map(|b| b.cache_dir().join(APP_DIR)));
     let state = opencode_storage::snapshots::default_state_root().map(|dir| dir.join(APP_DIR));
     let bin = std::env::current_exe()
         .ok()

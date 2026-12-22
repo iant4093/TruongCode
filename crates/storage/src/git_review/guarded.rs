@@ -149,6 +149,7 @@ pub fn git_base_commands_allowed(
     [
         "git rev-parse --show-toplevel",
         "git config --local --no-includes --null --name-only --list",
+        &super::isolation::text_command(),
         "git rev-parse --verify --quiet --end-of-options HEAD^{commit}",
         "git symbolic-ref --quiet HEAD",
     ]
