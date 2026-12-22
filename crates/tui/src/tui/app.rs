@@ -670,6 +670,11 @@ impl Host {
                 .push_notice(NoticeKind::Warning, super::clipboard::DIRECT);
             return;
         }
+        if super::excerpt::command(prompt) {
+            self.state
+                .push_notice(NoticeKind::Warning, super::excerpt::DIRECT);
+            return;
+        }
         if super::goal::command(prompt) {
             self.state
                 .push_notice(NoticeKind::Warning, super::goal::DIRECT);
@@ -2019,6 +2024,11 @@ impl Host {
                 .push_notice(NoticeKind::Warning, super::clipboard::DIRECT);
             return;
         }
+        if super::excerpt::command(&self.state.composer.text()) {
+            self.state
+                .push_notice(NoticeKind::Warning, super::excerpt::DIRECT);
+            return;
+        }
         if super::goal::command(&self.state.composer.text()) {
             self.state
                 .push_notice(NoticeKind::Warning, super::goal::DIRECT);
@@ -2052,6 +2062,11 @@ impl Host {
         if super::clipboard::command(&prompt) {
             self.state
                 .push_notice(NoticeKind::Warning, super::clipboard::DIRECT);
+            return;
+        }
+        if super::excerpt::command(&prompt) {
+            self.state
+                .push_notice(NoticeKind::Warning, super::excerpt::DIRECT);
             return;
         }
         if super::goal::command(&prompt) {
@@ -3096,6 +3111,11 @@ impl Host {
             || super::clipboard::command(&invocation.prompt)
         {
             self.fail_command(&invocation, super::clipboard::DIRECT);
+            return;
+        }
+        if super::excerpt::command(&invocation.draft) || super::excerpt::command(&invocation.prompt)
+        {
+            self.fail_command(&invocation, super::excerpt::DIRECT);
             return;
         }
         if super::goal::command(&invocation.draft) || super::goal::command(&invocation.prompt) {

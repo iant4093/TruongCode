@@ -32,13 +32,21 @@ pub(super) fn media_type(path: &Path) -> Option<&'static str> {
     })
 }
 
-pub(super) fn load(paths: &[PathBuf]) -> Result<Vec<UserAttachment>, CliError> {
+pub(super) fn load(
+    paths: &[PathBuf],
+    context_bytes: usize,
+) -> Result<Vec<UserAttachment>, CliError> {
     if paths.len() > MAX_MESSAGE_ATTACHMENTS {
         return Err(too_many());
     }
     let mut staged = PendingFiles::default();
     for path in paths {
         staged.append(path)?;
+    }
+    if context_bytes > staged.remaining_budget().0 {
+        return Err(CliError::Message(
+            "Text and media attachments exceed 20 MiB in total.".into(),
+        ));
     }
     Ok(staged.take())
 }
@@ -269,11 +277,12 @@ fn too_many() -> CliError {
     ))
 }
 
-pub(super) fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    crate::local_context::validate_user_path(path)?;
     // Check before opening to avoid blocking on a FIFO, then check the
     // opened file as well. Reject symlinks at the selected filename.
     let selected = fs::symlink_metadata(path)?;
-    if !selected.is_file() {
+    if !selected.is_file() || crate::local_context::is_link(&selected) {
         return Err(io::Error::other("expected a regular file"));
     }
     let mut options = File::options();
@@ -284,9 +293,15 @@ pub(super) fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() {
+    if !metadata.is_file() || crate::local_context::is_link(&metadata) {
         return Err(io::Error::other("expected a regular file"));
     }
     #[cfg(unix)]

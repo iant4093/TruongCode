@@ -125,6 +125,8 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ),
     ("Ctrl+X ?", "Show shortcuts · Esc cancels a prefix"),
     ("Ctrl+X Enter", "Queue plain text during a turn · same as Ctrl+Q"),
+    ("Ctrl+X ↓ / ↑", "First worker / parent chat"),
+    ("Ctrl+X ← / →", "Previous / next sibling worker"),
     ("Ctrl+X Q or /queue", "Pause and review prompts · type to filter"),
     ("Shift+↑ / ↓ in /queue", "Move prompt · PgUp / PgDn to read"),
     ("Enter or Ctrl+U in /queue", "Restore draft · Del twice removes"),
@@ -135,8 +137,6 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X [ / ]", "Previous / next tab"),
     ("Alt+Shift+↑ / ↓", "Previous / next unread tab"),
     ("Ctrl+X D / U", "Close / reopen tab · /tabs closed to search"),
-    ("Ctrl+X ↓ / ↑", "First worker / parent chat"),
-    ("Ctrl+X ← / →", "Previous / next sibling worker"),
     ("Ctrl+X { / }", "Tab history · /tabs back or /tabs forward"),
     ("Ctrl+W / Alt+Backspace", "Delete previous word"),
     ("Ctrl+L / Ctrl+R", "Sessions · Ctrl+F pin · Alt+1…9 open a pinned chat"),
@@ -175,6 +175,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X B or /fork", "Branch before a prompt · /fork N copies through N"),
     ("/copy", "Copy the last reply · /copy id or /copy chat"),
     ("/goal", "Review an objective · /goal pause, resume or clear"),
+    ("/context", "File text or folder names · . lists the project"),
     ("/lineage", "Open a fork’s source or a direct copy"),
     ("Ctrl+X L or /problems", "Filter live diagnostics · Tab by severity"),
     ("Ctrl+X . or Ctrl+F2", "Next favorite model"),
@@ -669,6 +670,12 @@ impl AppState {
                 }
                 return self.copy_request();
             }
+            if super::excerpt::command(&self.composer.text()) {
+                if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
+                    self.request_context();
+                }
+                return Vec::new();
+            }
             if super::goal::command(&self.composer.text()) {
                 if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
                     return Vec::new();
@@ -916,6 +923,7 @@ impl AppState {
     }
 
     fn note_direct_edit(&mut self, kind: KeyEventKind) {
+        self.record_context_edit(kind == KeyEventKind::Press);
         self.composer.copy_intent = if kind == KeyEventKind::Press {
             super::clipboard::Intent::current(self)
         } else {
@@ -1060,6 +1068,7 @@ impl AppState {
     pub(super) fn take_direct_prompt(&mut self) -> Option<String> {
         if super::clipboard::command(&self.composer.text())
             || super::goal::command(&self.composer.text())
+            || super::excerpt::command(&self.composer.text())
             || super::mcp_prompt::command(&self.composer.text()).is_some()
             || super::credentials::reserved(&self.composer.text())
             || self.composer.rejected_setup

@@ -138,6 +138,7 @@ describe('UI preference defaults', () => {
       themePreset: 'default',
       zoom: 100,
       reduceMotion: 'system',
+      screenReader: 'auto',
       textRendering: 'default',
   uiFont: 'system',
   codeFont: 'system',

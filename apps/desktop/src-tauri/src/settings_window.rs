@@ -15,7 +15,7 @@ const CLOSED: &str = "The settings window is closed.";
 const FAILED: &str = "Could not reach the settings window. Reopen it from the workbench.";
 const INVALID: &str = "Invalid settings window request.";
 const DENIED: &str = "This command is unavailable from this window.";
-const PREFERENCE_COUNT: usize = 16;
+const PREFERENCE_COUNT: usize = 17;
 
 fn valid_value(key: &str, value: &Value) -> bool {
     let one_of = |values: &[&str]| value.as_str().is_some_and(|s| values.contains(&s));
@@ -27,6 +27,7 @@ fn valid_value(key: &str, value: &Value) -> bool {
         "textRendering" => one_of(&["default", "legibility", "precision", "system"]),
         "zoom" => matches!(value.as_u64(), Some(90 | 100 | 110 | 120)),
         "reduceMotion" => one_of(&["system", "on", "off"]),
+        "screenReader" => one_of(&["auto", "on", "off"]),
         "timelineWidth" => one_of(&["focused", "comfortable", "wide"]),
         "interfaceLayout" => one_of(&["side", "top", "inbox"]),
         "wrapCodeBlocks"
@@ -490,7 +491,12 @@ mod tests {
             "chat-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ] {
             assert!(!permitted(view, view, "set_local_feature"));
-            for command in ["list_mcp_app_views", "open_mcp_app_view"] {
+            for command in [
+                "list_mcp_app_views",
+                "open_mcp_app_view",
+                "pick_local_context",
+                "screen_reader_active",
+            ] {
                 assert!(!permitted(view, view, command));
                 assert!(permitted("main", "main", command));
             }

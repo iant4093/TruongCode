@@ -1,6 +1,7 @@
 // Textarea offsets are UTF-16 code units. Only picker/chip insertions create
 // marks. Ordinary typing, paste and history text can never create a link.
 import type { PendingAttachment } from './attachments';
+import { isContextType } from './localContext';
 
 export interface AttachmentMark {
   start: number;
@@ -39,6 +40,8 @@ function filename(file: PendingAttachment): string {
   const basename = file.name.split(/[\\/]/).pop()?.normalize('NFC') ?? '';
   const label = basename.replace(/[^\p{L}\p{M}\p{N}._-]+/gu, '-').replace(/^-+|-+$/g, '');
   if (!/[\p{L}\p{N}]/u.test(label)) {
+    if (file.media_type === 'text/plain') return 'context.txt';
+    if (file.media_type === 'text/x-directory-list') return 'folder';
     return file.media_type === 'application/pdf' ? 'document.pdf' : 'image.' + file.media_type.slice(6);
   }
   const chars = Array.from(label);
@@ -228,9 +231,16 @@ export function removeAttachmentMentions(
 /** Number media in the same mixed order as attachmentInputs. A filename alone
  * cannot identify an image to providers that receive only its media type. */
 export function attachmentPrompt(value: string, files: Files, expanded?: string): string {
-  const links = files.flatMap((file, index) => {
+  // The host appends local text before media, preserving the order within
+  // each group. Keep image/PDF ordinals relative to actual media parts.
+  const contexts = files.filter((file) => isContextType(file.media_type)).length;
+  let contextIndex = 0;
+  let mediaIndex = 0;
+  const links = files.flatMap((file) => {
     const kind = file.media_type === 'application/pdf' ? 'PDF' : 'image';
-    const note = `[attachment ${index + 1} of ${files.length}, ${kind}]`;
+    const note = isContextType(file.media_type)
+      ? '[local context ' + ++contextIndex + ' of ' + contexts + (file.media_type === 'text/plain' ? ', file]' : ', folder listing]')
+      : '[attachment ' + ++mediaIndex + ' of ' + (files.length - contexts) + ', ' + kind + ']';
     return (file.mentions ?? []).filter((mark) => intact(value, mark)).map((mark) => ({ mark, note }));
   });
   if (!links.length) return expanded ?? value;

@@ -37,6 +37,8 @@ import {
 import type { ImageAttachmentInput, McpAppLink } from '../contract';
 import { imageAltText, imageDataUrl } from '../lib/attachments';
 import { ImageLightbox, type PreviewImage } from './ImageLightbox';
+import { StoredPrompt } from './AttachmentContext';
+import { historyContext } from '../lib/localContextHistory';
 import { copyToClipboard } from '../lib/clipboard';
 import { estimateContextMenuHeight, messageMenuSections } from '../lib/contextMenu';
 import { composerFallback, findCodeBlockText, selectElementText } from '../lib/fieldEdit';
@@ -334,6 +336,7 @@ function TurnCardImpl({
   onQuote,
   sendingImage = false,
   navigationTarget = false,
+  loadedPosition,
 }: {
   turn: TurnView;
   appViews?: readonly McpAppLink[];
@@ -362,6 +365,7 @@ function TurnCardImpl({
    */
   sendingImage?: boolean;
   navigationTarget?: boolean;
+  loadedPosition?: string;
 }) {
   const feed = useMemo(() => turnFeed(turn), [turn]);
   const selectPrompt = useRef<(() => void) | null>(null);
@@ -383,7 +387,8 @@ function TurnCardImpl({
     turn.tools.length === 0 &&
     turn.notices.length === 0;
   const attachments = turn.request?.attachments ?? turn.request?.images ?? [];
-  const hasPdf = attachments.some((file) => 'kind' in file);
+  const history = turn.request && historyContext(turn.request);
+  const hasFiles = attachments.some((file) => 'kind' in file);
   const sendingImages = sendingImage && attachments.length > 0;
   // Only the trailing text block of a still-streaming turn is in progress;
   // earlier text blocks (before a tool/compaction/another message) are final
@@ -532,7 +537,7 @@ function TurnCardImpl({
       'select-all': {
         onSelect: () => {
           const bubble = target.closest('.turn-bubble');
-          if (isRequest && bubble?.isConnected && bubble.querySelector('.turn-fold-toggle') && selectPrompt.current) {
+          if (isRequest && bubble?.isConnected && (history || bubble.querySelector('.turn-fold-toggle')) && selectPrompt.current) {
             selectPrompt.current();
             return;
           }
@@ -578,10 +583,23 @@ function TurnCardImpl({
       onOpenSessionLink={onOpenSessionLink} />
   );
 
+  const visibleText = history?.prompt ?? turn.request?.text;
+  const content = visibleText && (foldUserMessages ? (
+    <FoldablePrompt text={visibleText} reveal={revealPrompts} onResize={onPromptResize}
+      selectAll={history ? null : selectPrompt} messageId={revealPrompts ? turn.request?.id ?? undefined : undefined}>
+      {prompt}
+    </FoldablePrompt>
+  ) : (
+    <div className="turn-bubble-text" data-find-message-id={revealPrompts ? turn.request?.id : undefined}>
+      {prompt(visibleText)}
+    </div>
+  ));
+
   return (
     <article
       className={`turn${streaming ? ' is-streaming' : ''}`}
       data-turn-id={turn.id}
+      aria-label={loadedPosition}
       data-prompt-turn={turn.request && !turn.steerPending ? '' : undefined}
       aria-current={navigationTarget ? 'true' : undefined}
       onContextMenu={handleTurnContextMenu}
@@ -609,13 +627,13 @@ function TurnCardImpl({
               <div
                 className="turn-attachments"
                 role="group"
-                aria-label={`Attached ${hasPdf ? 'files' : 'images'} (${attachments.length})`}
+                aria-label={`Attached ${hasFiles ? 'files' : 'images'} (${attachments.length})`}
               >
                 {attachments.map((image, index) => 'kind' in image ? (
                   <span key={index} className="turn-document" data-testid="turn-document" title={image.name}>
                     <FileText size={16} aria-hidden="true" />
                     <span>{image.name}</span>
-                    <strong>PDF</strong>
+                    <strong>{image.kind === 'pdf' ? 'PDF' : image.kind === 'text' ? 'Text' : 'Folder'}</strong>
                   </span>
                 ) : (
                   <AttachmentThumb
@@ -626,16 +644,10 @@ function TurnCardImpl({
                 ))}
               </div>
             )}
-            {turn.request.text && (foldUserMessages ? (
-              <FoldablePrompt text={turn.request.text} reveal={revealPrompts} onResize={onPromptResize}
-                selectAll={selectPrompt} messageId={revealPrompts ? turn.request.id ?? undefined : undefined}>
-                {prompt}
-              </FoldablePrompt>
-            ) : (
-              <div className="turn-bubble-text" data-find-message-id={revealPrompts ? turn.request.id : undefined}>
-                {prompt(turn.request.text)}
-              </div>
-            ))}
+            {history ? (
+              <StoredPrompt request={turn.request} history={history} finding={revealPrompts}
+                onResize={onPromptResize} selectAll={selectPrompt}>{content}</StoredPrompt>
+            ) : content}
           </div>
         </div>
       )}
@@ -654,10 +666,10 @@ function TurnCardImpl({
               <span />
               <span />
             </span>
-            <span className="muted">{hasPdf ? 'Sending attachments…' : 'Sending image…'}</span>
+            <span className="muted">{hasFiles ? 'Sending attachments…' : 'Sending image…'}</span>
           </div>
         ) : waiting ? (
-          <div className="thinking-row" role="status">
+          <div className="thinking-row" role="status" aria-live="off">
             <span className="thinking-dots" aria-hidden="true">
               <span />
               <span />

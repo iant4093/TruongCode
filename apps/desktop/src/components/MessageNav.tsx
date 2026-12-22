@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { Search, X } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
 import { filterPrompts, type PromptRow } from '../lib/messageNav';
+import { loadedLabel } from '../lib/transcript';
 
 interface Props {
   rows: readonly PromptRow[];
@@ -63,7 +64,8 @@ export function MessageNav({ rows, onPick, onDismiss }: Props) {
             <div key={row.turnId} role="option" aria-selected={i === index} id={`${id}-${i}`}
               className={`palette-row${i === index ? ' is-active' : ''}`}
               onMouseDown={(e) => e.preventDefault()} onClick={() => onPick(row.turnId)}>
-              <span className="message-number">#{row.number}</span>
+              <span aria-hidden="true" className="message-number">#{row.number}</span>
+              <span className="sr-only">{loadedLabel('Prompt', row.number, rows.length)}</span>
               <span className="palette-row-label" dir="auto">{row.label.slice(0, 240)}</span>
             </div>
           ))}

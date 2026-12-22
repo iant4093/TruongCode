@@ -57,7 +57,7 @@ tauri = { workspace = true, features = ["tray-icon"] }
 webview2-com.workspace = true
 if-addrs.workspace = true
 windows-sys = { workspace = true, features = [
-    "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Com",
+    "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Com", "Win32_UI_WindowsAndMessaging",
     "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Power",
     "Win32_Security", "Win32_System_SystemServices",
 ] }
@@ -70,7 +70,7 @@ libc.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true
 objc2.workspace = true
-objc2-app-kit.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSAccessibility", "NSWorkspace"] }
 objc2-foundation = { workspace = true, features = ["NSProcessInfo", "NSString"] }
 objc2-web-kit.workspace = true
 

@@ -3922,6 +3922,68 @@ async fn auto_compaction_uses_the_configured_cheap_explore_model() {
 // ===========================================================================
 
 #[tokio::test]
+async fn compaction_summarizer_excludes_local_context_but_preserves_the_primary_prompt() {
+    let probe = ProbeTool::new("probe");
+    let cheap = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("SUMMARY"),
+        done(),
+    ])]));
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("c1", "probe"),
+                call_args("c1", "{}"),
+                usage(700, 100),
+                done(),
+            ]),
+            Script::ok(vec![text("final"), usage(10, 5), done()]),
+        ])
+        .with_model(model_with_context(1000))
+        .with_compaction_threshold(0.8)
+        .with_tools(vec![probe.tool()])
+        .with_subagent(SubagentConfig::new(
+            Arc::clone(&cheap) as Arc<dyn Provider>,
+            cheap_model(),
+        )),
+    );
+    let mut prompt = "inspect this".to_owned();
+    opencode_core::agent::append_local_context(
+        &mut prompt,
+        "PRIVATE_NAME",
+        "~~~\nPRIVATE_BODY",
+        false,
+    );
+    opencode_core::agent::append_local_context(
+        &mut prompt,
+        "PRIVATE_FOLDER",
+        "PRIVATE_LIST/",
+        true,
+    );
+    assert_eq!(
+        h.run(&prompt).await.unwrap().reason,
+        TurnStopReason::Completed
+    );
+    assert_eq!(text_of(&h.messages(h.session_id)[0]), prompt);
+    assert!(h.requests()[0]
+        .messages
+        .iter()
+        .any(|message| text_of(message) == prompt));
+    let requests = cheap.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0]
+        .messages
+        .iter()
+        .all(|m| !text_of(m).contains("PRIVATE_")));
+    assert!(
+        requests[0]
+            .messages
+            .iter()
+            .any(|m| text_of(m)
+                == "inspect this\n\n[Local file attachment]\n\n[Local folder listing]")
+    );
+}
+
+#[tokio::test]
 async fn compaction_summarizer_replaces_image_parts_with_text_notes() {
     let probe = ProbeTool::new("probe");
     let cheap_model = cheap_model();

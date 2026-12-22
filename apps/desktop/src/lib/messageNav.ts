@@ -1,4 +1,5 @@
 import type { TurnView } from './ledger';
+import { historyContext } from './localContextHistory';
 
 export interface PromptRow {
   turnId: string;
@@ -20,8 +21,10 @@ export function promptRows(turns: readonly Pick<TurnView, 'id' | 'request' | 'st
     const prompt = turn.request;
     if (!prompt || turn.steerPending) continue;
     const attachments = prompt.attachments ?? prompt.images ?? [];
-    const text = prompt.text.trim().replace(/\s+/g, ' ');
-    const label = text || attachments[0]?.name || (attachments.length ? 'Image attachment' : 'User message');
+    const history = historyContext(prompt);
+    const text = (history?.prompt ?? prompt.text).trim().replace(/\s+/g, ' ');
+    const label = text || history?.files[0]?.name || attachments[0]?.name ||
+      (attachments.length ? 'Image attachment' : 'User message');
     rows.push({ turnId: turn.id, number: rows.length + 1, label });
   }
   return rows;

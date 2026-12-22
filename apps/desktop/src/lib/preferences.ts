@@ -76,6 +76,7 @@ export type { TerminalCursorStyle, TerminalFontFamilyId } from './terminalAppear
 export type { TerminalPalettePreference } from './terminalPalette';
 
 export type ColorSchemePref = 'dark' | 'light' | 'system';
+export type ScreenReaderPref = 'auto' | 'on' | 'off';
 export type ReduceMotionPref = 'system' | 'on' | 'off';
 export type ZoomPercent = 90 | 100 | 110 | 120;
 export type UiFontId = 'system' | 'sans' | 'serif';
@@ -140,6 +141,8 @@ export interface UiPreferences {
   zoom: ZoomPercent;
   /** System follows prefers-reduced-motion; On disables animations app-wide; Off allows them. */
   reduceMotion: ReduceMotionPref;
+  /** Optional turn cues and screen-reader keyboard navigation. */
+  screenReader: ScreenReaderPref;
   /** Interface font stack (System/Sans/Serif). */
   uiFont: UiFontId;
   /** Code font stack (System Mono/Menlo/SF Mono/Consolas/Courier New). */
@@ -232,6 +235,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   themePreset: DEFAULT_THEME_PRESET,
   zoom: 100,
   reduceMotion: 'system',
+  screenReader: 'auto',
   uiFont: 'system',
   codeFont: 'system',
   textRendering: 'default',
@@ -314,6 +318,12 @@ export const ZOOM_OPTIONS: ReadonlyArray<readonly [ZoomPercent, string]> = [
   [100, '100%'],
   [110, '110%'],
   [120, '120%'],
+];
+
+export const SCREEN_READER_OPTIONS: ReadonlyArray<readonly [ScreenReaderPref, string]> = [
+  ['auto', 'Auto'],
+  ['on', 'On'],
+  ['off', 'Off'],
 ];
 
 export const REDUCE_MOTION_OPTIONS: ReadonlyArray<readonly [ReduceMotionPref, string]> = [
@@ -479,6 +489,8 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
       raw.reduceMotion === 'on' || raw.reduceMotion === 'off' || raw.reduceMotion === 'system'
         ? raw.reduceMotion
         : DEFAULT_PREFERENCES.reduceMotion,
+    screenReader: raw.screenReader === 'on' || raw.screenReader === 'off'
+      ? raw.screenReader : DEFAULT_PREFERENCES.screenReader,
     uiFont: uiFontOk ? (raw.uiFont as UiFontId) : DEFAULT_PREFERENCES.uiFont,
     codeFont: codeFontOk ? (raw.codeFont as CodeFontId) : DEFAULT_PREFERENCES.codeFont,
     textRendering: normalizeTextRendering(raw.textRendering),

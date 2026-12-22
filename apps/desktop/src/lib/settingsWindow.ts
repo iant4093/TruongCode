@@ -6,7 +6,7 @@ import { SETTINGS_TABS, type SettingsTabId } from './settings';
 // The workbench's UiPreferences also contains auto-accept, keybindings and tabs.
 // Never send that record (or a copy with selected fields removed) to a child.
 const DISPLAY_FIELDS = [
-  'colorScheme', 'themePreset', 'uiFont', 'codeFont', 'textRendering', 'zoom', 'reduceMotion',
+  'colorScheme', 'themePreset', 'uiFont', 'codeFont', 'textRendering', 'zoom', 'reduceMotion', 'screenReader',
   'timelineWidth', 'wrapCodeBlocks', 'wrapFileLines', 'foldUserMessages', 'scrollToBottomOnSubmit',
   'findPreviews', 'interfaceLayout', 'sidebarVisible', 'rememberChatPanels',
 ] as const satisfies readonly (keyof UiPreferences)[];

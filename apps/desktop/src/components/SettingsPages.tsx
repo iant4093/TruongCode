@@ -45,6 +45,7 @@ import {
   questionSubmitKeyOptions,
   COLOR_SCHEME_OPTIONS,
   REDUCE_MOTION_OPTIONS,
+  SCREEN_READER_OPTIONS,
   UI_FONT_OPTIONS,
   ZOOM_OPTIONS,
   modelVisibilityCounts,
@@ -1317,6 +1318,21 @@ export function AppearancePanel({ preferences, onChangePreferences }: DisplayPan
             value={String(preferences.zoom)}
             options={zoomSegments}
             onChange={(next) => onChangePreferences({ zoom: Number(next) as ZoomPercent })}
+          />
+        </Row>
+        <Row
+          title="Screen reader"
+          description={preferences.screenReader === 'on'
+            ? 'Announce turn progress and keep typing shortcuts out of the transcript.'
+            : preferences.screenReader === 'off'
+              ? 'Skip extra turn announcements and allow typing to focus the prompt.'
+              : 'Announce turn progress. Choose On if reading shortcuts move focus to the prompt.'}
+        >
+          <SegmentedControl
+            label="Screen reader"
+            value={preferences.screenReader}
+            options={SCREEN_READER_OPTIONS}
+            onChange={(screenReader) => onChangePreferences({ screenReader })}
           />
         </Row>
         <Row

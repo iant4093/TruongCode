@@ -50,6 +50,7 @@ import {
   type TurnView,
   normalizeToolResultImages,
 } from './ledger';
+import { trackPendingContext } from './localContextHistory';
 import { permissionActionLabel, permissionDecisionLabel } from './permission';
 import {
   sessionSubtreeIds,
@@ -611,7 +612,8 @@ function beginRequest(
 ): WorkbenchState {
   const counter = state.counter + 1;
   const id = `${origin}-${counter}`;
-  const request = { id: requestId, text: prompt, createdAt: now, ...requestAttachments(attachments) };
+  const request = { id: requestId, text: prompt, createdAt: now, ...requestAttachments(attachments, origin === 'optimistic') };
+  if (origin === 'optimistic') trackPendingContext(request, state.activeSessionId, attachments);
   const turn = createTurn(id, request, now);
   // T70: optimistically include the displayed session in the running set (it
   // may already contain other sessions' turns). A fresh draft has no id yet;

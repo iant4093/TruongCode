@@ -315,3 +315,44 @@ it.each(['missing', 'contradictory'])('keeps %s worker ancestry read-only with n
   expect(one('.permission-dialog').textContent).not.toMatch(/Accept all in this chat|Always allow/i);
   expect(host.invoke.mock.calls.some(([name]) => name === 'reply_permission')).toBe(false);
 });
+
+it('moves keyboard focus across chat regions and announces only loaded prompt positions', async () => {
+  await mount('side', false, {
+    busy: false, running_session_id: null, running_session_ids: [],
+    messages: [userMessage(MESSAGE_ID, 'Private original', NOW), userMessage(MESSAGE_ID_2, 'Sensitive revision', NOW + 2)],
+  });
+  const scroller = one('.workbench-scroll');
+  const cards = Array.from(scroller.querySelectorAll('article[data-turn-id]'));
+  expect(scroller.getAttribute('role')).toBe('region');
+  expect(scroller.getAttribute('aria-keyshortcuts')).toBe('F6 Shift+F6');
+  expect(cards.map((row) => row.getAttribute('aria-label'))).toEqual(['Turn 1 of 2 loaded', 'Turn 2 of 2 loaded']);
+  const status = () => Array.from(document.querySelectorAll('[role="status"]')).map((row) => row.textContent);
+  const press = async (key: string, options: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
+    await act(async () => { document.activeElement?.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+  };
+  await act(async () => { field().focus(); });
+  await press('F6', { shiftKey: true });
+  expect(document.activeElement).toBe(scroller);
+  const previous = () => press('[', { ctrlKey: true, altKey: true, code: 'BracketLeft' });
+  const next = () => press(']', { ctrlKey: true, altKey: true, code: 'BracketRight' });
+  scroller.scrollTo = vi.fn();
+  await previous();
+  expect(status()).toContain('Prompt 2 of 2 loaded');
+  expect(status().join(' ')).not.toMatch(/Private original|Sensitive revision/);
+  expect(cards[1].getAttribute('aria-current')).toBe('true');
+  await previous();
+  await previous();
+  expect(status()).toContain('Prompt 1 of 2 loaded');
+  expect(cards[0].getAttribute('aria-current')).toBe('true');
+  expect(cards[1].hasAttribute('aria-current')).toBe(false);
+  await next();
+  await next();
+  expect(scroller.scrollTo).toHaveBeenCalledTimes(1);
+  expect(status()).toContain('Latest message');
+  expect(scroller.querySelector('article[aria-current]')).toBeNull();
+  await press('F6');
+  expect(document.activeElement).toBe(field());
+  expect(host.sidebar).not.toHaveBeenCalled();
+});

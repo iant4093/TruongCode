@@ -23,6 +23,7 @@ import type {
 import { toolKey, type NoticeKind, type NoticeView, type ToolStepView, type TurnView } from './ledger';
 import type { WorkbenchState } from './workbench';
 import { displaySummary, reconcileTodos } from './todos';
+import { isPendingLocalRequest, matchesPendingContext } from './localContextHistory';
 import { sameProjectPath } from './projects';
 
 /** Why a background turn ended, as shown by the background-finish toast. */
@@ -235,7 +236,10 @@ function enqueue<Key>(queues: Queues<Key>, key: Key, index: number) {
  * turn. All keys share the used bitmap. Each queue entry is skipped at most
  * once, including repeated prompts and mixed optimistic/injected steers.
  */
-function indexLiveTurns(live: readonly TurnView[], used: Uint8Array) {
+function indexLiveTurns(
+  live: readonly TurnView[], used: Uint8Array, messages: readonly MessageDto[], sessionId?: string | null,
+) {
+  let localMessages: Map<string, MessageDto | null> | undefined;
   const turnIds: Queues = new Map();
   const requestIds: Queues = new Map();
   const prompts: Queues = new Map();
@@ -243,8 +247,19 @@ function indexLiveTurns(live: readonly TurnView[], used: Uint8Array) {
   const collisions = new Map<string, Queues<string | null>>();
   for (let i = live.length - 1; i >= 0; i--) {
     const turn = live[i];
-    enqueue(turnIds, turn.id, i);
     const request = turn.request;
+    if (request && isPendingLocalRequest(request)) {
+      // This turn has no persisted ID yet and the placeholder prompt does
+      // not include the upload. Exclude it from all loose text/ID matches.
+      if (!localMessages) {
+        localMessages = new Map();
+        for (const message of messages) {
+          localMessages.set(message.id, localMessages.has(message.id) ? null : message);
+        }
+      }
+      continue;
+    }
+    enqueue(turnIds, turn.id, i);
     if (!request) continue;
     if (request.id !== null) enqueue(requestIds, request.id, i);
     else enqueue(request.steered ? steers : prompts, request.text, i);
@@ -256,7 +271,7 @@ function indexLiveTurns(live: readonly TurnView[], used: Uint8Array) {
     return queue.length ? queue[queue.length - 1] : -1;
   }
 
-  return (turn: TurnView): number => {
+  return (turn: TurnView, position: number): number => {
     const id = turn.request?.id ?? null;
     const candidates = turnIds.get(turn.id);
     const direct = first(candidates);
@@ -279,6 +294,10 @@ function indexLiveTurns(live: readonly TurnView[], used: Uint8Array) {
     if (id !== null) {
       const match = first(requestIds.get(id));
       if (match !== -1) return match;
+      const message = localMessages?.get(id);
+      const expected = live[position]?.request;
+      if (message && expected && turn.request && !used[position] &&
+          matchesPendingContext(expected, turn.request, message, sessionId)) return position;
     }
     const request = turn.request;
     return request ? first((request.steered ? steers : prompts).get(request.text)) : -1;
@@ -403,7 +422,7 @@ function mergeTurn(
 export function mergeLiveTurns(
   persistedMessages: readonly MessageDto[],
   persistedTurns: readonly TurnView[],
-  live: Pick<LiveRunningView, 'turns' | 'streamingTurnId'> | null,
+  live: (Pick<LiveRunningView, 'turns' | 'streamingTurnId'> & Partial<Pick<LiveRunningView, 'activeSessionId'>>) | null,
 ): MergedLiveTranscript {
   if (live === null) {
     return { turns: [...persistedTurns], streamingTurnId: null };
@@ -412,12 +431,12 @@ export function mergeLiveTurns(
   const persistedCompactions = compactionSummariesOf(persistedMessages);
   const calls = indexToolCalls(persistedTurns, live.turns);
   const usedLive = new Uint8Array(live.turns.length);
-  const matchLiveTurn = indexLiveTurns(live.turns, usedLive);
+  const matchLiveTurn = indexLiveTurns(live.turns, usedLive, persistedMessages, live.activeSessionId);
   let streamingTurnId: string | null = null;
   const turns: TurnView[] = [];
 
   for (const persisted of persistedTurns) {
-    const liveIndex = matchLiveTurn(persisted);
+    const liveIndex = matchLiveTurn(persisted, turns.length);
     if (liveIndex < 0) {
       turns.push(persisted);
       continue;

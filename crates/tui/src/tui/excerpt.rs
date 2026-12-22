@@ -8,7 +8,10 @@ use uuid::Uuid;
 
 use super::state::{AppState, Effect, NoticeKind, Overlay};
 
+#[path = "local_context.rs"]
+mod context;
 pub(super) mod file;
+pub(super) use context::{command, Intent, DIRECT, USAGE};
 
 const MAX_LINES: usize = 200;
 const SNIPPET_LIMIT: usize = 16 * 1024;
@@ -98,12 +101,34 @@ pub(super) fn valid_relative(path: &str) -> bool {
             .all(|part| !part.is_empty() && !part.starts_with('.') && part.trim() == part)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    Range(Lines),
+    Context { intent: Intent, directory: bool },
+}
+
+impl Source {
+    pub(super) fn directory(self) -> bool {
+        matches!(
+            self,
+            Self::Context {
+                directory: true,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn context(self) -> bool {
+        matches!(self, Self::Context { .. })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Ticket {
     pub(super) id: Uuid,
     pub(super) session: Uuid,
     pub(super) path: String,
-    pub(super) lines: Lines,
+    pub(super) source: Source,
     pub(super) model: String,
     workspace: PathBuf,
     agent: Option<String>,
@@ -116,7 +141,15 @@ pub(super) struct Ticket {
 
 impl Ticket {
     pub(super) fn label(&self) -> String {
-        format!("{}{}", self.path, self.lines.label())
+        match self.source {
+            Source::Range(lines) => format!("{}{}", self.path, lines.label()),
+            Source::Context {
+                directory: true, ..
+            } => format!("Workspace folder · {}", self.path),
+            Source::Context {
+                directory: false, ..
+            } => format!("Workspace file · {}", self.path),
+        }
     }
 
     pub(super) fn current(&self, state: &AppState) -> bool {
@@ -135,7 +168,10 @@ impl Ticket {
                 .iter()
                 .copied()
                 .eq(self.draft.chars())
-            && state.workspace_files.contains(&self.path)
+            && match self.source {
+                Source::Range(_) => state.workspace_files.contains(&self.path),
+                Source::Context { intent, .. } => intent.matches(state),
+            }
     }
 }
 
@@ -146,6 +182,7 @@ pub(super) struct Snippet {
     // multiline credential and could conceal the match from redaction.
     pub(super) plain: Arc<str>,
     pub(super) stamp: file::Stamp,
+    pub(super) children: Arc<[opencode_tools::path_guard::GuardedPath]>,
 }
 
 pub(super) fn format_lines(
@@ -275,7 +312,14 @@ impl AppState {
             );
             return;
         }
-        self.show_excerpt(session, path, lines, token_start, selected, draft);
+        self.show_excerpt(
+            session,
+            path,
+            Source::Range(lines),
+            token_start,
+            selected,
+            draft,
+        );
     }
 
     pub(super) fn review_editor_lines(&mut self, session: Uuid, path: &str, lines: Lines) {
@@ -298,14 +342,14 @@ impl AppState {
         }
         // Empty replacement span. Cancelling leaves every draft character,
         // pasted fold, attachment and file reference intact.
-        self.show_excerpt(session, path, lines, cursor, 0, draft);
+        self.show_excerpt(session, path, Source::Range(lines), cursor, 0, draft);
     }
 
     fn show_excerpt(
         &mut self,
         session: Uuid,
         path: &str,
-        lines: Lines,
+        source: Source,
         token_start: usize,
         selected: usize,
         draft: String,
@@ -315,7 +359,7 @@ impl AppState {
             id: Uuid::new_v4(),
             session,
             path: path.to_owned(),
-            lines,
+            source,
             model: self.displayed_model().to_owned(),
             workspace: self.workspace_root.clone(),
             agent: self.active_agent.clone(),
@@ -368,11 +412,17 @@ impl AppState {
         }
         let prefix = if ticket.start > 0 { "\n\n" } else { "" };
         let replacement = format!("{prefix}{content}\n\n");
-        if ticket.draft.len() + replacement.len() > DRAFT_LIMIT
-            || ticket.draft.lines().count() + replacement.lines().count() > 1000
+        let retained = if ticket.source.context() {
+            ""
+        } else {
+            &ticket.draft
+        };
+        if retained.len() + replacement.len() > DRAFT_LIMIT
+            || retained.lines().count() + replacement.lines().count() > 1000
         {
             return Err("The combined draft exceeds 64 KiB or 1,000 lines. Choose fewer lines.");
         }
+        self.composer.typed_context = None;
         self.composer
             .replace_token(ticket.start, ticket.cursor, &replacement);
         self.composer

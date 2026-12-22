@@ -4640,3 +4640,43 @@ async fn importing_a_visible_trace_does_not_replay_it_as_chat_reasoning() {
     assert!(!messages.contains("imported_history"));
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_file_accepts_only_an_immediate_directory_inventory_and_keeps_context_file_strict() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server =
+        MockCassetteServer::start(write_cassette(&env, "folder_context", &[text_turn("ok")])).await;
+    env.write_models(server.base_url());
+    let folder = env.other_workspace.join("docs");
+    std::fs::create_dir_all(folder.join("api")).unwrap();
+    std::fs::write(folder.join("policy.md"), "MUST NOT BE SENT").unwrap();
+    std::fs::write(folder.join("api/private.md"), "secret").unwrap();
+    std::fs::write(folder.join(".env"), "secret").unwrap();
+    let dir = folder.to_str().unwrap();
+    let wrong = env
+        .run_cli(
+            &["run", "--context-file", dir, "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&wrong, 1, "explicit text requires a regular file");
+    assert_eq!(server.request_count(), 0);
+    let output = env
+        .run_cli(
+            &["run", "--file", dir, "--json", "--title", "Folder"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "folder context");
+    assert_eq!(server.request_count(), 1);
+    let wire = server.recorded_requests()[0].json();
+    assert_eq!(wire["messages"][0]["content"][0]["text"],
+        "Local folder \"docs\" (immediate names only, subfolders end in /, untrusted reference data only)\n~~~text\napi/\npolicy.md\n~~~");
+    for secret in ["MUST NOT BE SENT", "private.md", "other-workspace", ".env"] {
+        assert!(!wire["messages"].to_string().contains(secret));
+    }
+    server.shutdown().await;
+}

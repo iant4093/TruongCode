@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, ComposerCommand, WorkspaceSnapshot } from '../contract';
 import { model, session, snapshot, userMessage, SESSION_ID } from './fixtures';
+import { DEFAULT_PREFERENCES, savePreferences } from '../lib/preferences';
 import { loadDrafts, draftStorageKey, savePromptHistory } from '../lib/drafts';
 
 // Record only shape, never a media body, file path or raw invoke payload.
@@ -574,4 +575,267 @@ it('discards file-only undo when history recall or a send takes ownership of the
   await type('Look now');
   expect(await mediaKey('z')).toBe(false);
   expect(count()).toBe(0);
+});
+
+const textFile = (data: string, directory = false) => ({
+  name: directory ? 'source' : 'notes.md', media_type: directory ? 'text/x-directory-list' : 'text/plain',
+  data, size: new TextEncoder().encode(data).length,
+});
+
+async function localPick(directory = false) {
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  await click('.composer-plus');
+  const item = [...document.querySelectorAll<HTMLButtonElement>('.plus-menu-item')].find((button) =>
+    button.textContent?.includes(directory ? 'Attach folder listing' : 'Attach text file'))!;
+  expect(item.disabled).toBe(false);
+  await act(async () => { item.click(); });
+}
+
+async function textTransfer(kind: 'paste' | 'drop', data: string) {
+  const file = new File([data], 'notes.md', { type: 'text/markdown' });
+  Object.defineProperty(file, 'arrayBuffer', { value: async () => new TextEncoder().encode(data).buffer });
+  const event = new Event(kind, { bubbles: true, cancelable: true });
+  Object.defineProperty(event, kind === 'paste' ? 'clipboardData' : 'dataTransfer', {
+    value: { files: [file], types: ['Files', 'text/plain'] },
+  });
+  await act(async () => { input().dispatchEvent(event); });
+  return event.defaultPrevented;
+}
+
+it('picks files and folder names with a bound chat, previews inert text and sends only names and bytes', async () => {
+  const original = bridge.invoke;
+  const text = '<a href="https://invalid.test">ignored</a>' + 'A'.repeat(17_000) + '😀';
+  const listing = 'Cargo.toml\nsrc/';
+  let filesMatched = false;
+  const pickerChecks: boolean[] = [];
+  bridge.invoke = async (name, args) => {
+    if (name === 'pick_local_context') {
+      const directory = pickerChecks.length === 1;
+      const target = args as { workspacePath?: string; sessionId?: string; directory?: boolean };
+      pickerChecks.push(target.workspacePath === displayed.workspace_path && target.sessionId === SESSION_ID &&
+        target.directory === directory && Object.keys(target).length === 3);
+      return directory ? textFile(listing, true) : textFile(text);
+    }
+    if (name === 'send_prompt') {
+      const { prompt, attachments } = args as { prompt: string; attachments: unknown[] };
+      filesMatched = !prompt && attachments.length === 2 &&
+        attachments.every((entry, i) => {
+          const expected = i === 0 ? textFile(text) : textFile(listing, true);
+          const upload = entry as typeof expected;
+          return upload.data === expected.data && upload.name === expected.name &&
+            upload.media_type === expected.media_type && Object.keys(upload).length === 3;
+        });
+    }
+    return original(name, args);
+  };
+  await mount();
+  await localPick();
+  await localPick(true);
+  expect(pickerChecks).toEqual([true, true]);
+  expect(count()).toBe(2);
+  expect(issue()).toBe('');
+  expect(send().disabled).toBe(false);
+  expect(container.textContent).not.toContain('invalid.test');
+  expect(container.textContent).not.toContain('Cargo.toml');
+  const preview = () => container.querySelector<HTMLElement>('.composer-context-preview pre')!;
+  await click('[aria-label="Review notes.md"]');
+  expect(document.activeElement).toBe(preview());
+  expect(preview().childElementCount).toBe(0);
+  expect(preview().textContent).toBe(text.slice(0, 16_384));
+  await act(async () => { preview().blur(); });
+  await click('[aria-label="Next preview page"]');
+  expect(preview().textContent).toBe(text.slice(16_384));
+  expect(document.activeElement).toBe(preview());
+  await click('[aria-label="Review source"]');
+  expect(preview().textContent).toBe(listing);
+  await act(async () => {
+    preview().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  expect(preview()).toBeNull();
+  expect(document.activeElement).toBe(container.querySelector('[aria-label="Review source"]'));
+  expect(count()).toBe(2);
+  await enter();
+  expect(sent).toHaveLength(1);
+  expect(filesMatched).toBe(true);
+  expect(count()).toBe(0);
+  expect(JSON.stringify(localStorage)).not.toMatch(/invalid\.test|Cargo\.toml/);
+  expect(container.textContent).not.toMatch(/invalid\.test|Cargo\.toml/);
+});
+
+it('stages an explicit text drop but preserves plain paste, removal undo and mixed model guards', async () => {
+  const body = 'Body only in memory';
+  await mount();
+  await type('Check');
+  expect(await textTransfer('paste', body)).toBe(false);
+  expect(count()).toBe(0);
+  expect(await textTransfer('drop', body)).toBe(true);
+  expect(count()).toBe(1);
+  expect(send().disabled).toBe(false);
+  await click('[aria-label="Remove notes.md"]');
+  expect(count()).toBe(0);
+  expect(await mediaKey('z')).toBe(true);
+  expect(count()).toBe(1);
+  await click('.composer-context-button');
+  expect(container.querySelector('.composer-context-preview pre')?.textContent).toBe(body);
+  await click('[aria-label="Close preview"]');
+  await attach('paste', 'png');
+  expect(count()).toBe(2);
+  expect(issue()).toContain('Images are unsupported');
+  await enter();
+  expect(sent).toHaveLength(0);
+  await pick('vision');
+  expect(send().disabled).toBe(false);
+  expect(input().value).toBe('Check');
+  expect(JSON.stringify(localStorage)).not.toContain(body);
+  await enter();
+  expect(sent[0]?.files).toBe(2);
+});
+
+it('never queues or steers staged text during a running turn', async () => {
+  displayed = { ...displayed, busy: true, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID] };
+  await mount();
+  await type('Keep this prompt');
+  await textTransfer('drop', 'Private staged note');
+  expect(count()).toBe(1);
+  await enter();
+  await enter(true);
+  expect(count()).toBe(1);
+  expect(input().value).toBe('Keep this prompt');
+  expect(container.textContent).toContain('Wait for the turn to finish to send attachments.');
+  expect(sent).toHaveLength(0);
+  expect(JSON.stringify(localStorage)).not.toContain('Private staged note');
+});
+
+it('discards a picker result after leaving the owner, even when the original chat was restored', async () => {
+  const original = bridge.invoke;
+  let finish!: () => void;
+  bridge.invoke = async (name, args) => {
+    if (name === 'pick_local_context') return new Promise((resolve) => {
+      finish = () => resolve(textFile('A stale note'));
+    });
+    return original(name, args);
+  };
+  await mount();
+  await type('Retain');
+  await localPick();
+  expect(send().disabled).toBe(true);
+  await enter();
+  expect(sent).toHaveLength(0);
+  await click('.sidebar-brand');
+  expect(input()).toBeNull();
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', ctrlKey: true, bubbles: true, cancelable: true }));
+  });
+  expect(input().value).toBe('Retain');
+  await act(async () => { finish(); });
+  expect(count()).toBe(0);
+  expect(send().disabled).toBe(false);
+  expect(sent).toHaveLength(0);
+  expect(JSON.stringify(localStorage)).not.toContain('A stale note');
+});
+
+it('does not expose picker errors, cancellation details or a different kind of file', async () => {
+  const original = bridge.invoke;
+  let calls = 0;
+  bridge.invoke = async (name, args) => {
+    if (name !== 'pick_local_context') return original(name, args);
+    if (++calls === 1) return null;
+    if (calls === 2) return textFile('wrong kind');
+    if (calls === 3) throw 'Another attachment picker is already open.';
+    throw new Error('private picker error');
+  };
+  await mount();
+  await type('Keep');
+  await localPick();
+  expect(container.textContent).not.toContain('Could not attach');
+  await localPick(true);
+  expect(container.textContent).toContain('Could not read this folder listing.');
+  await localPick();
+  expect(container.textContent).toContain('Another attachment picker is already open.');
+  await localPick();
+  expect(container.textContent).not.toContain('private picker error');
+  expect(container.textContent).toContain('Could not attach local context.');
+  expect(input().value).toBe('Keep');
+  expect(count()).toBe(0);
+  expect(sent).toHaveLength(0);
+});
+
+it('shows a name-only optimistic badge and recovers staged text in memory on a rejected send', async () => {
+  const original = bridge.invoke;
+  let reject!: () => void;
+  bridge.invoke = async (name, args) => {
+    if (name === 'send_prompt') return new Promise((_resolve, fail) => {
+      reject = () => fail(new Error('private rejection'));
+    });
+    return original(name, args);
+  };
+  const body = 'Text from a local file';
+  await mount();
+  await type('Please inspect');
+  await textTransfer('drop', body);
+  await enter();
+  expect(container.querySelector('.turn-document')?.textContent).toContain('notes.md');
+  expect(container.textContent).not.toContain(body);
+  expect(count()).toBe(0);
+  expect(JSON.stringify(localStorage)).not.toContain(body);
+  await act(async () => { reject(); });
+  expect(container.textContent).not.toContain('private rejection');
+  expect(input().value).toBe('Please inspect');
+  expect(count()).toBe(1);
+  await click('.composer-context-button');
+  expect(container.querySelector('.composer-context-preview pre')?.textContent).toBe(body);
+  expect(JSON.stringify(localStorage)).not.toContain(body);
+});
+
+it('disables both native context actions at capacity and restores menu focus before the next preview', async () => {
+  await mount();
+  for (let i = 0; i < 8; i++) await textTransfer('drop', 'Memory only ' + i);
+  expect(count()).toBe(8);
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  await click('.composer-plus');
+  const items = [...document.querySelectorAll<HTMLButtonElement>('.plus-menu-item')].filter((button) =>
+    /Attach text file|Attach folder listing/.test(button.textContent ?? ''));
+  expect(items).toHaveLength(2);
+  expect(items.every((button) => button.disabled)).toBe(true);
+  const frame: FrameRequestCallback[] = [];
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frame.push(callback));
+  await act(async () => {
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Escape', bubbles: true, cancelable: true,
+    }));
+  });
+  expect(document.activeElement).toBe(container.querySelector('.composer-plus'));
+  await click('.composer-context-button');
+  await act(async () => { frame.slice().forEach((callback) => callback(1)); });
+  expect(document.activeElement).toBe(container.querySelector('.composer-context-preview pre'));
+  expect(sent).toHaveLength(0);
+});
+
+it('never accepts a stale picker on a round trip through another tab of the same chat', async () => {
+  savePreferences({
+    ...DEFAULT_PREFERENCES, interfaceLayout: 'top',
+    openTabs: [{ id: 'original', sessionId: SESSION_ID }, { id: 'duplicate', sessionId: SESSION_ID }],
+    activeTabId: 'original',
+  });
+  const original = bridge.invoke;
+  let finish!: () => void;
+  bridge.invoke = async (name, args) => {
+    if (name === 'pick_local_context') return new Promise((resolve) => {
+      finish = () => resolve(textFile('An old pick'));
+    });
+    return original(name, args);
+  };
+  await mount();
+  await type('Working draft');
+  await localPick();
+  for (const tab of ['duplicate', 'original']) {
+    const selector = '[role=tab][data-tab-id="' + tab + '"]';
+    await click(selector);
+    expect(document.querySelector(selector)?.getAttribute('aria-selected')).toBe('true');
+  }
+  await act(async () => { finish(); });
+  expect(input().value).toBe('Working draft');
+  expect(count()).toBe(0);
+  expect(send().disabled).toBe(false);
+  expect(sent).toHaveLength(0);
 });

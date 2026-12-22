@@ -62,6 +62,32 @@ impl Host {
         {
             return Err(STALE);
         }
+        if ticket.source.context() {
+            if !self
+                .state
+                .tabs
+                .find(session)
+                .is_some_and(|tab| tab.owns(&row))
+                || !self.live_tabs.is_empty()
+                || self
+                    .runtime
+                    .repository
+                    .unarchived_session_owners(&[session], false)
+                    .map_err(|_| STALE)?
+                    != [(session, row.workspace_path.clone(), row.created_at)]
+            {
+                return Err(STALE);
+            }
+            if ticket.source.directory()
+                && !config.tools.iter().any(|tool| {
+                    tool.name() == "list"
+                        && tool.is_read_only()
+                        && tool.permission_action() == Some(PermissionAction::Read)
+                })
+            {
+                return Err("The current agent does not expose the list tool.");
+            }
+        }
         if !config.tools.iter().any(|tool| {
             tool.name() == "read"
                 && tool.is_read_only()
@@ -79,6 +105,31 @@ impl Host {
         let secrets = reference_protection(&self.runtime, &self.secret_store)?;
         text.iter()
             .try_for_each(|value| editor::validate(value, &secrets))
+    }
+
+    fn validate_snippet(&self, ticket: &Ticket, snippet: &Snippet) -> Result<(), &'static str> {
+        let values = [
+            ticket.path.as_str(),
+            snippet.plain.as_ref(),
+            snippet.content.as_ref(),
+        ];
+        if !ticket.source.context() {
+            return self.check_excerpt_text(&values);
+        }
+        let secrets = reference_protection(&self.runtime, &self.secret_store)?;
+        for text in values {
+            // Validate CRLF text as displayed. Keep the approved UTF-8 source
+            // and its original line endings for the actual insertion.
+            let rendered = zeroize::Zeroizing::new(text.replace("\r\n", "\n"));
+            if !crate::tui::aside::printable(&rendered)
+                || secrets.contains_diff_value(text)
+                || secrets.contains_diff_value(&rendered)
+            {
+                return Err("Local context contains protected text or hidden controls.");
+            }
+            editor::validate(&rendered, &secrets)?;
+        }
+        Ok(())
     }
 
     fn fail_excerpt(&mut self, id: Uuid, error: &'static str) {
@@ -134,11 +185,11 @@ impl Host {
             Err(error) => return self.fail_excerpt(id, error),
         };
         if let Some(snippet) = snippet {
-            if !file::unchanged(&ctx, &ticket.path, snippet.stamp) {
+            if !file::unchanged(&ctx, &ticket.path, &snippet) {
                 return self.fail_excerpt(id, STALE);
             }
             if let Err(error) = self
-                .check_excerpt_text(&[&ticket.path, &snippet.plain, &snippet.content])
+                .validate_snippet(&ticket, &snippet)
                 .and_then(|()| self.state.insert_excerpt(&snippet.content))
             {
                 self.fail_excerpt(id, error);
@@ -154,7 +205,7 @@ impl Host {
         let sender = self.bg_tx.clone();
         let context = ctx.clone();
         let task = tokio::spawn(async move {
-            let update = file::authorize(&context, ticket.path)
+            let update = file::authorize(&context, ticket.path, ticket.source)
                 .await
                 .map(Update::Allowed);
             let _ = sender.send(Background::Excerpt { id, update });
@@ -198,7 +249,7 @@ impl Host {
                 let sender = self.bg_tx.clone();
                 let task = tokio::task::spawn_blocking(move || {
                     let update =
-                        file::read(&ctx, &ticket.path, ticket.lines, stamp).map(Update::Loaded);
+                        file::read(&ctx, &ticket.path, ticket.source, stamp).map(Update::Loaded);
                     let _ = sender.send(Background::Excerpt { id, update });
                 });
                 active.task = task.abort_handle();
@@ -207,14 +258,12 @@ impl Host {
                 if !self
                     .active_excerpt
                     .as_ref()
-                    .is_some_and(|active| file::unchanged(&active.ctx, &ticket.path, snippet.stamp))
+                    .is_some_and(|active| file::unchanged(&active.ctx, &ticket.path, &snippet))
                 {
                     return self.fail_excerpt(id, STALE);
                 }
                 self.active_excerpt = None;
-                if let Err(error) =
-                    self.check_excerpt_text(&[&ticket.path, &snippet.plain, &snippet.content])
-                {
+                if let Err(error) = self.validate_snippet(&ticket, &snippet) {
                     return self.fail_excerpt(id, error);
                 }
                 if let Overlay::Excerpt(review) = &mut self.state.overlay {

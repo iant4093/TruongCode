@@ -159,17 +159,21 @@ export interface TurnRequest {
    */
   images?: ImageAttachmentInput[];
   /** Mixed files in their original order. Document bytes stay out of the view model. */
-  attachments?: (ImageAttachmentInput | { kind: 'pdf'; name: string })[];
+  attachments?: (ImageAttachmentInput | { kind: 'pdf' | 'text' | 'folder'; name: string })[];
 }
 
 /** Build the same display payload for a live send and a restored transcript. */
-export function requestAttachments(files: readonly AttachmentInput[]): Pick<TurnRequest, 'images' | 'attachments'> {
+export function requestAttachments(files: readonly AttachmentInput[], optimistic = false): Pick<TurnRequest, 'images' | 'attachments'> {
   const images: ImageAttachmentInput[] = [];
   const attachments: NonNullable<TurnRequest['attachments']> = [];
   for (const file of files) {
     if (typeof file.data !== 'string' || !file.data || typeof file.media_type !== 'string') continue;
     if (file.media_type === 'application/pdf') {
       attachments.push({ kind: 'pdf', name: displayDocumentName(file.name) });
+    } else if (optimistic && (file.media_type === 'text/plain' || file.media_type === 'text/x-directory-list')) {
+      // The committed message will contain the native fenced text. Until
+      // acceptance only a label belongs in the transcript and copy actions.
+      attachments.push({ kind: file.media_type === 'text/plain' ? 'text' : 'folder', name: file.name ?? 'Context' });
     } else if (file.media_type.startsWith('image/')) {
       const image = { media_type: file.media_type, data: file.data, ...(file.name ? { name: file.name } : {}) };
       images.push(image);

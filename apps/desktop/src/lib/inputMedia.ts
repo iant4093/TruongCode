@@ -1,5 +1,5 @@
 import type { CommandOverrides, InputMedia } from '../contract';
-import { ALLOWED_IMAGE_TYPES, isPendingDocument, type ImageMime, type PendingAttachment } from './attachments';
+import { ALLOWED_IMAGE_TYPES, isPendingContext, isPendingDocument, type ImageMime, type PendingAttachment } from './attachments';
 import type { WorkbenchState } from './workbench';
 
 const formats: Record<ImageMime, string> = {
@@ -56,12 +56,14 @@ export interface StagedMedia {
   images: ImageMime[];
   encodedBytes: number;
   documents: number;
+  context?: number;
 }
 
 export function stagedMedia(files: readonly PendingAttachment[]): StagedMedia {
   const result: StagedMedia = { images: [], encodedBytes: 0, documents: 0 };
   for (const file of files) {
-    if (isPendingDocument(file)) result.documents++;
+    if (isPendingContext(file)) result.context = (result.context ?? 0) + 1;
+    else if (isPendingDocument(file)) result.documents++;
     else {
       result.images.push(file.media_type);
       result.encodedBytes += file.data.length;
@@ -116,7 +118,7 @@ export function reviewMedia(
   const model = board.models.find((entry) => entry.id === target);
   const input = model?.input_media;
   let blocked: string | null = null;
-  if (files.documents || files.images.length) {
+  if (files.documents || files.images.length || files.context) {
     if (overrides?.subtask) {
       blocked = 'Subtask commands are text-only. Remove the attachments or use a different command.';
     } else if (!model && (overrides?.model || agentModel)) {

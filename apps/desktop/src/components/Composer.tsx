@@ -73,6 +73,7 @@ import {
 } from 'lucide-react';
 import {
   pickImageFiles,
+  pickLocalContext,
   pickPdfFiles,
   pickWorkspaceFile,
   readImageAttachment,
@@ -92,22 +93,27 @@ import type { MediaReview } from '../lib/inputMedia';
 import { composerKey, composerKeyHints, defaultComposerKeys, type DirectSubmit, type QueueIntent } from '../lib/composerKeys';
 import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { AttachmentHistory, type MediaSelection } from '../lib/attachmentHistory';
+import { canReadTextDrop, contextPickError } from '../lib/localContext';
+import { AttachmentContext } from './AttachmentContext';
 import {
   ATTACHMENT_ERRORS,
   IMAGE_ACCEPT,
   IMAGE_ERRORS,
   MAX_ATTACHMENT_COUNT,
   PDF_ACCEPT,
+  attachmentKind,
   clipboardAttachmentFiles,
   droppedFiles,
   formatImageSize,
   imageOptimizationNote,
   imageOptimizationSummary,
-  isPendingDocument,
+  isPendingContext,
+  isPendingImage,
   isPdfFile,
   removePendingAttachment,
   resolveImageQueueAction,
   stageAttachmentFiles,
+  stageLocalContext,
   stageReadDocuments,
   stageReadImageAttachments,
   transferHasFiles,
@@ -293,6 +299,7 @@ function ComposerImpl({
   attachments,
   onAttachmentsChange,
   onBeginAttachmentRead,
+  localContextEnabled = false,
   media,
   quotes,
   onQuoteComment,
@@ -456,11 +463,12 @@ function ComposerImpl({
   spellcheck?: boolean;
   /** Model ids hidden in Settings → Models; filtered from the dropdown only. */
   hiddenModelIds?: readonly string[];
-  /** Staged images + PDFs for this session (in-memory only, T34/T115). */
+  /** Staged media and text context stay in memory for this chat only. */
   attachments: readonly PendingAttachment[];
   /** Replace the staged attachment list (remove, picker, paste, drop, send-clear). */
   onAttachmentsChange: (next: PendingAttachment[]) => void;
-  onBeginAttachmentRead?: () => AttachmentRead | null;
+  onBeginAttachmentRead?: (context?: boolean) => AttachmentRead | null;
+  localContextEnabled?: boolean;
   media?: MediaReview;
   /** T46: quote cards attached to this composer (in-memory, per session). */
   quotes: readonly MessageQuote[];
@@ -486,10 +494,17 @@ function ComposerImpl({
   const plusRef = useRef<HTMLButtonElement>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   const [plusBusy, setPlusBusy] = useState<PlusMenuAction | null>(null);
-  // T63/T115: which kind is being read before it enters the staged strip:
-  // `'image'` while images are read/downscaled/re-encoded, `'document'` while
-  // PDFs are read; null when idle.
-  const [attachmentBusy, setAttachmentBusy] = useState<'image' | 'document' | null>(null);
+  const [attachmentBusy, setAttachmentBusy] = useState<'image' | 'document' | 'context' | null>(null);
+  const previewId = useId();
+  const [preview, setPreview] = useState<{ id: string; button: HTMLButtonElement } | null>(null);
+  const previewFile = preview && attachments.find((file) => file.id === preview.id);
+  useLayoutEffect(() => {
+    if (preview && !previewFile) setPreview(null);
+  }, [preview, previewFile]);
+  function closePreview() {
+    setPreview(null);
+    if (preview?.button.isConnected) preview.button.focus({ preventScroll: true });
+  }
   const [dragActive, setDragActive] = useState(false);
   const dragDepthRef = useRef(0);
   const attachmentIdRef = useRef(0);
@@ -537,14 +552,7 @@ function ComposerImpl({
       beforeInput.current = null;
     };
   }, [hasMarks, sessionId, workspacePath]);
-  const imageCount = attachments.filter(
-    (attachment) => !isPendingDocument(attachment),
-  ).length;
-  const documentCount = attachments.length - imageCount;
-  // T55/T23: attachment prompts are never silently steered/queued. Keep the
-  // exact T34 image copy when only images are staged; say "attachments" once a
-  // PDF is in the mix.
-  const queueErrors = documentCount > 0 ? ATTACHMENT_ERRORS : IMAGE_ERRORS;
+  const queueErrors = attachments.every(isPendingImage) ? IMAGE_ERRORS : ATTACHMENT_ERRORS;
   const [accessOpen, setAccessOpen] = useState(false);
   const [menuPosition, setMenuPosition] = useState<CSSProperties>({});
   const accessRef = useRef<HTMLDivElement>(null);
@@ -774,6 +782,8 @@ function ComposerImpl({
   const goal = goalCommand(value) !== null;
   const review = goal ? 'Manage goal' : aside ? 'Review side question' : null;
   const local = !!setup || !!review;
+  const contextEnabled = localContextEnabled && !!workspacePath && !locked && !composing && !editingComment &&
+    !local && !attachmentBusy && !plusBusy && attachments.length < MAX_ATTACHMENT_COUNT;
   const trigger = useMemo(() => {
     if (dismissed || composing || locked || (setup && !setup.bare) ||
         (aside && value.toLowerCase() !== '/btw') ||
@@ -1287,6 +1297,10 @@ function ComposerImpl({
       applyInsert(start, end, `${spaceBefore(base, start)}@`, base);
       return;
     }
+    if (action === 'attach-text' || action === 'attach-folder') {
+      void pickContext(action === 'attach-folder');
+      return;
+    }
     if (action === 'attach-image') {
       void attachImage();
       return;
@@ -1304,6 +1318,7 @@ function ComposerImpl({
   useLayoutEffect(() => {
     setAttachmentBusy(null);
     setPlusBusy(null);
+    setPreview(null);
     setAccessOpen(false);
     setComposing(false);
     attachmentHistory.clear();
@@ -1318,9 +1333,9 @@ function ComposerImpl({
     addFiles: addAttachmentFiles,
   }));
 
-  function startRead(): AttachmentRead | null {
+  function startRead(context = false): AttachmentRead | null {
     if (reader.current) return null;
-    reader.current = onBeginAttachmentRead ? onBeginAttachmentRead() : {
+    reader.current = onBeginAttachmentRead ? onBeginAttachmentRead(context) : {
       current: () => true, release: () => {},
     };
     return reader.current;
@@ -1371,25 +1386,57 @@ function ComposerImpl({
   }
 
   function applyAttachmentResult(result: AttachmentStageResult): void {
-    onAttachmentsChange(result.attachments);
+    if (result.attachments.length !== attachmentsRef.current.length) onAttachmentsChange(result.attachments);
     for (const error of result.errors) {
       onAttachError(error);
     }
   }
 
   /** Read browser `File`s (drop, paste, browser-preview picker) and stage them. */
-  async function addAttachmentFiles(files: readonly File[], stillAllowed?: () => boolean): Promise<void> {
+  async function addAttachmentFiles(files: readonly File[], stillAllowed?: () => boolean, drop = false): Promise<void> {
     if (files.length === 0 || locked || attachmentBusy) return;
-    const read = startRead();
+    const textDrop = drop && files.some(canReadTextDrop);
+    if (textDrop && !contextEnabled) {
+      if (attachments.length >= MAX_ATTACHMENT_COUNT) onAttachError(ATTACHMENT_ERRORS.tooMany);
+      return;
+    }
+    const read = startRead(textDrop);
     if (!read) return;
-    setAttachmentBusy(files.some(isPdfFile) ? 'document' : 'image');
+    setAttachmentBusy(textDrop ? 'context' : files.some(isPdfFile) ? 'document' : 'image');
     try {
-      const result = await stageAttachmentFiles(attachmentsRef.current, files, nextAttachmentId);
+      const result = await stageAttachmentFiles(attachmentsRef.current, files, nextAttachmentId, textDrop);
       if (stillReading(read) && (!stillAllowed || stillAllowed())) applyAttachmentResult(result);
     } catch (reason) {
-      if (stillReading(read) && (!stillAllowed || stillAllowed())) onAttachError(`Could not attach the file: ${describeError(reason)}`);
+      if (stillReading(read) && (!stillAllowed || stillAllowed())) {
+        onAttachError(textDrop ? contextPickError(reason) : `Could not attach the file: ${describeError(reason)}`);
+      }
     } finally {
       finishRead(read);
+    }
+  }
+
+  async function pickContext(directory: boolean) {
+    if (!contextEnabled || !isTauri()) return;
+    const read = startRead(true);
+    if (!read) return;
+    setPlusBusy(directory ? 'attach-folder' : 'attach-text');
+    setAttachmentBusy('context');
+    try {
+      const file = await pickLocalContext(workspacePath, sessionId ?? null, directory);
+      if (file !== null && stillReading(read)) {
+        applyAttachmentResult(stageLocalContext(attachmentsRef.current, file, directory, nextAttachmentId));
+      }
+    } catch (reason) {
+      if (stillReading(read)) onAttachError(contextPickError(reason));
+    } finally {
+      const owned = stillReading(read);
+      finishRead(read);
+      if (owned) {
+        const field = textareaRef.current;
+        if (field?.isConnected && document.activeElement === document.body && !field.closest('[inert]')) {
+          field.focus({ preventScroll: true });
+        }
+      }
     }
   }
 
@@ -1513,7 +1560,7 @@ function ComposerImpl({
     dragDepthRef.current = 0;
     setDragActive(false);
     if (event.target instanceof Element && event.target.closest('.quote-comment-editor')) return;
-    void addAttachmentFiles(droppedFiles(event.dataTransfer));
+    void addAttachmentFiles(droppedFiles(event.dataTransfer), undefined, true);
   }
 
   // A drop outside the composer must never leave the highlight stuck on.
@@ -1533,7 +1580,9 @@ function ComposerImpl({
 
   function closePlus(restoreFocus = true) {
     setPlusOpen(false);
-    if (restoreFocus) requestAnimationFrame(() => plusRef.current?.focus());
+    // Restore before returning from Escape. A later frame would steal
+    // focus from a preview, the editor or the next control the user chose.
+    if (restoreFocus) plusRef.current?.focus({ preventScroll: true });
   }
 
   function accessControlDisabled(): boolean {
@@ -1963,7 +2012,7 @@ function ComposerImpl({
     }
     if (item.kind === 'attachment') {
       const { attachment, label, position } = item.choice;
-      const pdf = isPendingDocument(attachment);
+      const image = isPendingImage(attachment);
       return (
         <div
           key={`attachment:${attachment.id}`}
@@ -1976,10 +2025,10 @@ function ComposerImpl({
           onClick={() => selectItem(index)}
           title={`${attachment.name} · Insert @${label}`}
         >
-          {pdf ? <FileText size={16} className="composer-popup-icon" aria-hidden="true" /> :
-            <img src={attachment.previewUrl} alt="" draggable={false} />}
+          {image ? <img src={attachment.previewUrl} alt="" draggable={false} /> :
+            <FileText size={16} className="composer-popup-icon" aria-hidden="true" />}
           <span className="composer-popup-name mono">@{label}</span>
-          <span className="composer-popup-badge">{pdf ? 'PDF' : 'Image'} · {position}</span>
+          <span className="composer-popup-badge">{attachmentKind(attachment)} · {position}</span>
           <span className="composer-popup-description">{formatImageSize(attachment.size)}</span>
         </div>
       );
@@ -2082,6 +2131,7 @@ function ComposerImpl({
           anchor={plusRef.current}
           media={media?.input}
           attaching={plusBusy}
+          contextEnabled={isTauri() ? contextEnabled : undefined}
           dictation={dictation.available}
           onSelect={selectPlusAction}
           onClose={(restoreFocus) => closePlus(restoreFocus)}
@@ -2172,7 +2222,7 @@ function ComposerImpl({
         />
         {dragActive && (
           <div className="composer-drop-hint" aria-hidden="true">
-            Drop images or PDFs to attach
+            Drop text files, images or PDFs to attach
           </div>
         )}
         {quotes.length > 0 && (
@@ -2281,7 +2331,8 @@ function ComposerImpl({
               <span />
               <span />
             </span>
-            <span>{attachmentBusy === 'document' ? 'Reading PDF…' : 'Optimizing image…'}</span>
+            <span>{attachmentBusy === 'context' ? 'Reading local context…' :
+              attachmentBusy === 'document' ? 'Reading PDF…' : 'Optimizing image…'}</span>
           </div>
         )}
         {attachments.length > 0 && (
@@ -2292,27 +2343,39 @@ function ComposerImpl({
             data-testid="composer-attachments"
           >
             {choices.map(({ attachment, label, position }) =>
-              isPendingDocument(attachment) ? (
+              !isPendingImage(attachment) ? (
                 <div
                   className="composer-attachment composer-attachment-document"
                   key={attachment.id}
-                  data-testid="composer-document"
-                  data-kind="document"
+                  data-testid={isPendingContext(attachment) ? 'composer-local-context' : 'composer-document'}
+                  data-kind={isPendingContext(attachment) ? 'context' : 'document'}
                 >
-                  <span className="composer-document-icon" aria-hidden="true">
-                    <FileText size={18} strokeWidth={1.7} />
-                  </span>
+                  {isPendingContext(attachment) ? (
+                    <button type="button" className="composer-context-button"
+                      aria-label={'Review ' + label} title={'Review ' + attachment.name}
+                      aria-expanded={previewFile === attachment}
+                      aria-controls={previewFile === attachment ? previewId : undefined}
+                      onClick={(event) => setPreview(previewFile === attachment ? null :
+                        { id: attachment.id, button: event.currentTarget })}>
+                      {attachment.media_type === 'text/plain' ? <FileText size={14} /> : <Folder size={14} />}
+                      Review
+                    </button>
+                  ) : (
+                    <span className="composer-document-icon" aria-hidden="true">
+                      <FileText size={18} strokeWidth={1.7} />
+                    </span>
+                  )}
                   <span className="composer-attachment-meta">
                     {attachmentButton(choices[position - 1])}
                     <span className="composer-attachment-size">
-                      PDF · {formatImageSize(attachment.size)}
+                      {attachmentKind(attachment)} · {formatImageSize(attachment.size)}
                     </span>
                   </span>
                   <button
                     type="button"
                     className="composer-attachment-remove"
                     aria-label={`Remove ${label}`}
-                    title="Remove PDF"
+                    title={'Remove ' + attachmentKind(attachment)}
                     disabled={locked || composing || attachmentBusy !== null}
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={() => removeAttachment(attachment.id)}
@@ -2375,6 +2438,8 @@ function ComposerImpl({
             </span>
           </div>
         )}
+        {previewFile && isPendingContext(previewFile) &&
+          <AttachmentContext key={previewFile.id} file={previewFile} id={previewId} close={closePreview} />}
         {media && (media.blocked || media.warning) && (
           <div id={mediaId} className="composer-media-review" role={media.blocked ? 'alert' : 'status'}>
             <div>
@@ -2929,7 +2994,7 @@ function ComposerImpl({
             </span>
           )}
           {(busy || locked) && (
-            <span className="composer-status" role="status" aria-live="polite">
+            <span className="composer-status" role="status" aria-live="off">
               {busy ? (
                 <>
                   <span className="pulse-dot" aria-hidden="true" />

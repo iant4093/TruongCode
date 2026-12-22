@@ -1772,6 +1772,33 @@ pub async fn read_clipboard_text() -> Result<String, String> {
         .map_err(|error| format!("Could not read the clipboard: {error}"))?
 }
 
+/// Choose one UTF-8 file or a shallow folder listing for review. This
+/// command intentionally has no path argument for the chosen resource.
+#[tauri::command]
+pub(crate) async fn pick_local_context<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    workspace_path: String,
+    session_id: Option<uuid::Uuid>,
+    directory: bool,
+) -> Result<Option<crate::app::local_context::PickedContext>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let main = app
+        .get_webview_window("main")
+        .ok_or("The main window is unavailable.")?;
+    state
+        .inner()
+        .pick_local_context_with(&workspace_path, session_id, directory, move |reply| {
+            let picker = app.dialog().file().set_parent(&main);
+            if directory {
+                picker.set_title("Attach folder listing").pick_folder(reply);
+            } else {
+                picker.set_title("Attach text file").pick_file(reply);
+            }
+        })
+        .await
+}
+
 /// Only opaque links for successful calls in the main window's current turn.
 #[tauri::command]
 pub(crate) async fn list_mcp_app_views(
@@ -1793,4 +1820,37 @@ pub(crate) async fn open_mcp_app_view<R: tauri::Runtime>(
         .inner()
         .open_mcp_app_view(&app, session_id, view_id)
         .await
+}
+
+/// Used only for printable-key handling in Auto mode. Many assistive
+/// technologies (including Narrator) do not advertise their presence.
+/// Ordinary accessibility semantics never depend on this hint.
+#[tauri::command]
+pub(crate) fn screen_reader_active() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().isVoiceOverEnabled()
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETSCREENREADER,
+        };
+        let mut reported: windows_sys::core::BOOL = 0;
+        // SAFETY: This read-only action writes one BOOL to the supplied
+        // aligned local. No pointers or handles are retained.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETSCREENREADER,
+                0,
+                std::ptr::addr_of_mut!(reported).cast(),
+                0,
+            )
+        };
+        ok != 0 && reported != 0
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        false
+    }
 }

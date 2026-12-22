@@ -1,3 +1,6 @@
+#[path = "excerpt_context.rs"]
+mod context;
+
 use super::*;
 use crate::tui::excerpt::{format_lines, parse, valid_relative, Phase, Review, STALE};
 use crossterm::event::KeyEventKind;

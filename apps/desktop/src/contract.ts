@@ -308,8 +308,26 @@ export interface DocumentAttachmentInput {
   data: string;
 }
 
-/** Any chat attachment accepted by `send_prompt` (T34 images + T115 PDFs). */
-export type AttachmentInput = ImageAttachmentInput | DocumentAttachmentInput;
+/** Local context is literal UTF-8 text. No paths or base64 decoding. */
+export interface LocalContextInput {
+  media_type: 'text/plain' | 'text/x-directory-list';
+  name: string;
+  data: string;
+}
+
+export interface ReadLocalContext extends LocalContextInput {
+  /** Exact byte length of the UTF-8 data. */
+  size: number;
+}
+
+export type AttachmentInput = ImageAttachmentInput | DocumentAttachmentInput | LocalContextInput;
+
+/** The native picker owns the selection, file access and owner checks. */
+export function pickLocalContext(
+  workspacePath: string, sessionId: string | null, directory: boolean,
+): Promise<ReadLocalContext | null> {
+  return invoke<ReadLocalContext | null>('pick_local_context', { workspacePath, sessionId, directory });
+}
 
 /**
  * Result of `read_pdf_attachment` for a dialog-selected PDF file: already
@@ -4934,4 +4952,9 @@ export function removeEnvSecret(
   workspacePath: string | null = null,
 ): Promise<EnvSecretsOverview> {
   return invoke<EnvSecretsOverview>('remove_env_secret', { name, scope, workspacePath });
+}
+
+/** System hint for Auto keyboard behavior, never persisted or forwarded. */
+export async function screenReaderActive(): Promise<boolean> {
+  return isTauri() && await invoke<boolean>('screen_reader_active') === true;
 }

@@ -5,7 +5,7 @@ use tauri::{ipc::InvokeResponseBody, EventTarget};
 fn display() -> Value {
     json!({
         "colorScheme":"dark","themePreset":"default","uiFont":"system","codeFont":"system",
-        "textRendering":"default","zoom":100,"reduceMotion":"system","timelineWidth":"focused",
+        "textRendering":"default","zoom":100,"reduceMotion":"system","screenReader":"auto","timelineWidth":"focused",
         "wrapCodeBlocks":false,"wrapFileLines":true,"foldUserMessages":false,
         "scrollToBottomOnSubmit":true,"findPreviews":true,"interfaceLayout":"side",
         "sidebarVisible":true,"rememberChatPanels":true
@@ -196,4 +196,21 @@ async fn even_local_child_webviews_cannot_invoke_workbench_commands_or_plugins()
     assert!(workbench_target(&EventTarget::webview("main")));
     assert!(!workbench_target(&EventTarget::webview(LABEL)));
     assert!(!workbench_target(&EventTarget::webview("browser-1")));
+}
+
+#[test]
+fn screen_reader_detection_belongs_to_the_main_window_only() {
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let child = WebviewWindowBuilder::new(&app, LABEL, Default::default())
+        .build()
+        .unwrap();
+    assert!(invoke_ipc(&main, "screen_reader_active", json!({}))
+        .unwrap()
+        .is_boolean());
+    assert!(invoke_ipc(&child, "screen_reader_active", json!({})).is_err());
 }

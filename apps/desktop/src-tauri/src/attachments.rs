@@ -6,7 +6,7 @@
 //! on the persisted user message. The rules are deliberately small and
 //! explicit:
 //!
-//! * at most [`MAX_ATTACHMENTS`] files per message (images + PDFs combined);
+//! * at most [`MAX_ATTACHMENTS`] files per message (including local text and folder listings);
 //! * at most [`MAX_IMAGE_COUNT`] images, only [`ALLOWED_IMAGE_TYPES`]
 //!   (`image/png`, `image/jpeg`, `image/webp`, `image/gif`);
 //! * image data is raw base64 (no `data:` URL prefix), decoding to at most
@@ -16,7 +16,7 @@
 //! * PDFs are `application/pdf` only: strict padded base64, `%PDF-` magic in
 //!   the leading 1024 bytes, at most [`MAX_PDF_BYTES`] per PDF (T115; rules
 //!   live in [`opencode_core::document`]);
-//! * images + PDFs together are capped at [`MAX_TOTAL_ATTACHMENT_BYTES`]
+//! * all attachments together are capped at [`MAX_TOTAL_ATTACHMENT_BYTES`]
 //!   (20 MiB raw, so a maximum-size message still fits the 32 MiB session
 //!   export/import cap);
 //! * `name` is a display hint only — path components, control characters and
@@ -46,7 +46,9 @@ use opencode_core::document::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Maximum number of attachments (images + PDFs) accepted on one user message.
+pub(crate) mod context;
+
+/// Maximum number of attachments accepted on one user message.
 pub const MAX_ATTACHMENTS: usize = MAX_MESSAGE_ATTACHMENTS;
 /// Maximum number of images accepted on one user message (T34, unchanged).
 pub const MAX_IMAGE_COUNT: usize = MAX_MESSAGE_IMAGES;
@@ -77,9 +79,10 @@ pub const ERR_TOO_MANY_ATTACHMENTS: &str = "You can attach up to 8 files.";
 pub const ERR_TOTAL_TOO_LARGE: &str = "Attached images are too large together (max 16 MB).";
 pub const ERR_ATTACHMENTS_TOO_LARGE: &str = "Attached files are too large together (max 20 MB).";
 
-/// One image or PDF attachment sent with `send_prompt` from the WebView.
+/// One media, text or folder attachment sent with `send_prompt` from the WebView.
 ///
-/// `data` is raw standard base64 (no `data:<mime>;base64,` prefix); `name` is
+/// `data` is raw UTF-8 for text and listings, standard base64 without a URL
+/// prefix for media. `name` is
 /// an optional display filename hint, never a path. Wire field names are
 /// snake_case, matching the other DTO payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,7 +121,7 @@ fn pdf_error(error: DocumentError) -> String {
     }
 }
 
-/// Validate raw attachment inputs and convert them to ordered user attachments.
+/// Validate media only. Session import must never treat text as an image or PDF.
 ///
 /// An empty slice is valid and returns an empty vector (text-only sends are
 /// unchanged). Every error is a short, clean user-facing string. Borrowed
@@ -136,13 +139,20 @@ pub fn validate_attachments(inputs: &[AttachmentInput]) -> Result<Vec<UserAttach
 pub fn validate_attachments_owned(
     inputs: Vec<AttachmentInput>,
 ) -> Result<Vec<UserAttachment>, String> {
+    validate_media(inputs, 0)
+}
+
+fn validate_media(
+    inputs: Vec<AttachmentInput>,
+    context_bytes: usize,
+) -> Result<Vec<UserAttachment>, String> {
     if inputs.len() > MAX_ATTACHMENTS {
         return Err(ERR_TOO_MANY_ATTACHMENTS.to_owned());
     }
     let mut attachments = Vec::with_capacity(inputs.len());
     let mut image_count: usize = 0;
     let mut image_bytes: usize = 0;
-    let mut total_bytes: usize = 0;
+    let mut total_bytes = context_bytes;
     for input in inputs {
         let media_type = input.media_type.trim().to_ascii_lowercase();
         if media_type == PDF_MEDIA_TYPE {

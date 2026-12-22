@@ -721,6 +721,7 @@ pub(super) mod workers;
 pub struct Composer {
     pub(super) rejected_setup: bool,
     pub(super) typed_goal: Option<Box<super::goal::Typed>>,
+    pub(super) typed_context: Option<super::excerpt::Intent>,
     pub(super) copy_intent: Option<Box<super::clipboard::Intent>>,
     marks: marks::Marks,
     draft_marks: marks::Marks,
@@ -793,6 +794,7 @@ impl Composer {
     pub fn set_text(&mut self, text: &str) {
         self.rejected_setup = false;
         self.typed_goal = None;
+        self.typed_context = None;
         self.copy_intent = None;
         self.marks = Default::default();
         self.draft_marks = Default::default();
@@ -808,6 +810,7 @@ impl Composer {
     pub fn clear(&mut self) {
         self.rejected_setup = false;
         self.typed_goal = None;
+        self.typed_context = None;
         self.copy_intent = None;
         self.marks = Default::default();
         self.draft_marks = Default::default();
@@ -4505,7 +4508,10 @@ impl AppState {
                         self.suppress_repeat = true;
                         Vec::new()
                     }
-                    BuiltinCommand::Rename | BuiltinCommand::Attach | BuiltinCommand::Detach => {
+                    BuiltinCommand::Rename
+                    | BuiltinCommand::Attach
+                    | BuiltinCommand::Context
+                    | BuiltinCommand::Detach => {
                         self.composer.set_text(&format!("/{} ", builtin.name()));
                         Vec::new()
                     }

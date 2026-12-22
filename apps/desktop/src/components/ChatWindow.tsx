@@ -5,6 +5,7 @@ import {
   chatMatches, chatPromptError, QUERY_LIMIT, watchChatWindow, type ChatIdentity, type ChatMatch,
 } from '../lib/chatWindow';
 import { setupCommand } from '../lib/secretCommands';
+import { loadedLabel, moveTranscriptFocus, transcriptShortcuts } from '../lib/transcript';
 import { CaptionButtons, isWindowsPlatform } from './WindowControls';
 
 type Control = Parameters<typeof chatWindowControl>[0];
@@ -168,6 +169,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
   useEffect(() => {
     function key(event: KeyboardEvent) {
       if (event.defaultPrevented || event.isComposing || event.altKey || (event.metaKey && event.ctrlKey)) return;
+      if (!find && moveTranscriptFocus(event, log.current)) return;
       const mod = event.metaKey || event.ctrlKey;
       const letter = event.key.toLowerCase();
       if (mod && !event.shiftKey && letter === 'f') {
@@ -235,7 +237,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
         </div>
       )}
       <div className="chat-window-log" role="region" aria-label="Chat transcript" ref={log}
-        tabIndex={0} onScroll={scrolled}>
+        tabIndex={0} aria-keyshortcuts={transcriptShortcuts()} onScroll={scrolled}>
         <div className="chat-window-column">
           {data.truncated && <p className="chat-window-note">Earlier messages are available in the workbench.</p>}
           {!data.messages.length && (
@@ -245,8 +247,9 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
               <span>New messages from the workbench will appear here.</span>
             </div>
           )}
-          {data.messages.map((message) => (
-            <article className="chat-window-message" key={message.id} data-role={message.role}>
+          {data.messages.map((message, position) => (
+            <article className="chat-window-message" key={message.id} data-role={message.role}
+              aria-label={loadedLabel('Message', position + 1, data.messages.length)}>
               <h2>{message.role === 'user' ? 'You' : 'Assistant'}</h2>
               <div className="chat-window-text">
                 <MessageText message={message} marks={grouped.get(message.id)} selected={index} />
@@ -412,7 +415,7 @@ export function ChatWindow() {
   }
 
   return (
-    <div className="chat-window">
+    <main className="chat-window" aria-label="Chat">
       <TitleBar title={data ? metadata(data.title) || 'Untitled chat' : 'Chat'} onError={onError} />
       {controlError && (
         <div className="display-settings-error" role="alert">
@@ -437,6 +440,6 @@ export function ChatWindow() {
         </div>
       )}
       <ChatPrompt data={data} refreshing={refreshing} send={send} />
-    </div>
+    </main>
   );
 }

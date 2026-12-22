@@ -10,9 +10,9 @@ const preferences = displayPrefs({
   openTabs: [{ id: 'tab', sessionId: 'private' }], activeTabId: 'tab',
 });
 
-it('exports exactly the sixteen presentation fields and accepts each valid full update and patch', () => {
+it('exports exactly the seventeen presentation fields and accepts each valid full update and patch', () => {
   expect(Object.keys(preferences).sort()).toEqual([
-    'colorScheme', 'themePreset', 'uiFont', 'codeFont', 'textRendering', 'zoom', 'reduceMotion',
+    'colorScheme', 'themePreset', 'uiFont', 'codeFont', 'textRendering', 'zoom', 'reduceMotion', 'screenReader',
     'timelineWidth', 'wrapCodeBlocks', 'wrapFileLines', 'foldUserMessages', 'scrollToBottomOnSubmit',
     'findPreviews', 'interfaceLayout', 'sidebarVisible', 'rememberChatPanels',
   ].sort());
@@ -30,7 +30,7 @@ it('exports exactly the sixteen presentation fields and accepts each valid full 
 it('rejects the whole input for unknown, inherited, corrupt, privileged, partial and mixed values', () => {
   for (const patch of [
     null, [], {}, { zoom: true }, { zoom: 0 }, { zoom: '110' }, { wrapCodeBlocks: 1 },
-    { colorScheme: 'neutral' }, { timelineWidth: null }, { themePreset: 'invalid' },
+    { colorScheme: 'neutral' }, { screenReader: true }, { screenReader: 'enabled' }, { timelineWidth: null }, { themePreset: 'invalid' },
     { autoAcceptPermissions: true }, { zoom: 110, closeToTray: true }, { activeTabId: 'other' },
     { openTabs: [] }, { keymapOverrides: {} }, { hiddenModels: ['private'] }, { terminalShell: 'cmd' },
     Object.create({ zoom: 120 }), JSON.parse('{"__proto__":{"autoAcceptPermissions":true},"zoom":110}'),

@@ -50,6 +50,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Text rendering', 'display font smoothing macos kerning ligatures legibility geometric precision'],
     ['Zoom', 'size scale interface'],
     ['Reduce motion', 'animation accessibility'],
+    ['Screen reader', 'accessibility voiceover narrator NVDA keyboard navigation spoken activity announcements'],
   ],
   notifications: [
     ['Desktop notifications', 'agent questions permissions errors system alerts'],

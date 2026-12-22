@@ -59,6 +59,7 @@ describe('message navigation', () => {
       expect(document.activeElement).toBe(input);
       const selected = () => document.getElementById(input.getAttribute('aria-activedescendant') ?? '');
       expect(selected()?.textContent).toContain('Specs.pdf');
+      expect(selected()?.textContent).toContain('Prompt 3 of 3 loaded');
       key('ArrowUp');
       expect(selected()?.textContent).toContain('Fix the imports');
       key('Enter');
@@ -73,6 +74,7 @@ describe('message navigation', () => {
       expect(onPick).toHaveBeenCalledTimes(1);
       search('test');
       expect(container.querySelectorAll('[role=option]')).toHaveLength(1);
+      expect(selected()?.textContent).toContain('Prompt 2 of 3 loaded');
       act(() => selected()?.click());
       expect(onPick).toHaveBeenLastCalledWith('two');
       key('Tab');

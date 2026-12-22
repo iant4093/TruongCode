@@ -2777,6 +2777,7 @@ fn first_user_prompt(history: &[Message]) -> Option<String> {
         }
         message_text(message)
             .filter(|text| !text.trim().is_empty())
+            .map(|text| super::local_context::auxiliary(&text).unwrap_or(text))
             .or_else(|| attachment_title_hint(message))
     })
 }

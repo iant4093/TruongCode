@@ -93,6 +93,7 @@ impl Row {
             Queue => ("Review queued prompts", "Prompt", "Ctrl+X Q"),
             Skills => ("Insert a skill", "Prompt", "F5"),
             Attach => ("Attach an image or PDF", "Prompt", ""),
+            Context => ("Preview workspace file or folder", "Prompt", ""),
             PasteImage => ("Paste image from clipboard", "Prompt", "Ctrl+X Y"),
             Detach => ("Remove an attachment", "Prompt", ""),
             Media => ("Browse images and PDFs", "Prompt", "Ctrl+X I"),
@@ -131,6 +132,7 @@ impl Row {
                         | Plan
                         | Build
                         | Attach
+                        | Context
                         | PasteImage
                         | Detach
                         | Cd
@@ -300,7 +302,10 @@ impl Row {
             && (!state.composer.is_empty()
                 || state.composer.has_recall_draft()
                 || state.has_files()
-                    && !matches!(self.action, Action::Native(Attach | PasteImage | Detach)))
+                    && !matches!(
+                        self.action,
+                        Action::Native(Attach | Context | PasteImage | Detach)
+                    ))
         {
             return Some("Draft kept. Finish editing or use F9 to stash first.");
         }
@@ -316,6 +321,7 @@ impl Row {
             Action::Locate(_) => "Find this exact session ID in the current workspace.",
             Action::OpenChats => "Search recent primary chats by title, ID or folder.",
             Action::McpPrompts => "Browse connected servers. Fetch and send require separate confirmation.",
+            Action::Native(Builtin::Context) => super::excerpt::USAGE,
             Action::Native(Builtin::PasteImage) => {
                 "Press Enter again to read the local clipboard. Ctrl+X Y keeps your draft."
             }
@@ -698,7 +704,7 @@ impl AppState {
         if row.prepare() {
             let arguments = matches!(
                 row.action,
-                Action::Custom(_) | Action::Native(Cd | Rename | Attach | Detach)
+                Action::Custom(_) | Action::Native(Cd | Rename | Attach | Context | Detach)
             );
             self.composer.set_text(&format!(
                 "/{}{}",

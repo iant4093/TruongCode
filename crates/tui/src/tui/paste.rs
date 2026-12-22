@@ -220,6 +220,7 @@ impl AppState {
         if self.user_shell == super::state::UserShell::Off {
             if !self.composer.rejected_setup {
                 self.composer.typed_goal = None;
+                self.composer.typed_context = None;
                 self.composer.copy_intent = None;
                 self.composer.insert_paste(&text);
                 self.discard_inline_credentials();

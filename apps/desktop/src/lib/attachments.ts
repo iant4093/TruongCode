@@ -12,10 +12,12 @@
 // send and retained when `send_prompt` rejects.
 
 import type { AttachmentMark } from './attachmentMentions';
+import { canReadTextDrop, CONTEXT_ERRORS, contextError, isContextType, MAX_CONTEXT_BYTES, readTextDrop } from './localContext';
 import type {
   AttachmentInput,
   DocumentAttachmentInput,
   ReadImageAttachment,
+  ReadLocalContext,
   ReadPdfAttachment,
 } from '../contract';
 import {
@@ -170,8 +172,29 @@ export interface PendingDocument {
   data: string;
 }
 
-/** One staged composer attachment: an image or a PDF document (T115). */
-export type PendingAttachment = PendingImage | PendingDocument;
+export interface PendingContext extends ReadLocalContext {
+  id: string;
+  mentions?: readonly AttachmentMark[];
+}
+
+export type PendingAttachment = PendingImage | PendingDocument | PendingContext;
+
+export function isPendingContext(file: PendingAttachment): file is PendingContext {
+  return isContextType(file.media_type);
+}
+
+export function isPendingImage(file: PendingAttachment): file is PendingImage {
+  return !isPendingDocument(file) && !isPendingContext(file);
+}
+
+export function attachmentKind(file: PendingAttachment): string {
+  switch (file.media_type) {
+    case 'application/pdf': return 'PDF';
+    case 'text/plain': return 'Text';
+    case 'text/x-directory-list': return 'Folder';
+    default: return 'Image';
+  }
+}
 
 /** Any incoming validated attachment before staging. */
 export type IncomingAttachment = IncomingImage | IncomingDocument;
@@ -441,9 +464,9 @@ export function stageAttachments(
 ): AttachmentStageResult {
   const attachments = existing.slice();
   const errors: string[] = [];
-  let imageCount = attachments.filter((attachment) => !isPendingDocument(attachment)).length;
+  let imageCount = attachments.filter(isPendingImage).length;
   let imageBytes = attachments.reduce(
-    (sum, attachment) => sum + (isPendingDocument(attachment) ? 0 : attachment.size),
+    (sum, attachment) => sum + (isPendingImage(attachment) ? attachment.size : 0),
     0,
   );
   let total = attachments.reduce((sum, attachment) => sum + attachment.size, 0);
@@ -537,9 +560,7 @@ export function stageImages(
 ): StageResult {
   const result = stageAttachments(existing, incoming, makeId);
   return {
-    images: result.attachments.filter((attachment): attachment is PendingImage =>
-      !isPendingDocument(attachment),
-    ),
+    images: result.attachments.filter(isPendingImage),
     errors: result.errors,
   };
 }
@@ -829,6 +850,28 @@ export async function readAttachmentFiles(files: readonly File[]): Promise<{
   return { attachments, errors: uniqueErrors(errors) };
 }
 
+function remainingContext(files: readonly PendingAttachment[]) {
+  return MAX_CONTEXT_BYTES - files.reduce((size, file) => size + (isPendingContext(file) ? file.size : 0), 0);
+}
+
+/** Explicit selections only. A host response can never change picker kind or
+ * smuggle unreviewed fields into the pending tray. */
+export function stageLocalContext(
+  existing: readonly PendingAttachment[], file: ReadLocalContext, directory: boolean, makeId: () => string,
+): AttachmentStageResult {
+  const attachments = existing.slice();
+  const error = contextError(file, directory);
+  if (error) return { attachments, errors: [error] };
+  if (existing.length >= MAX_ATTACHMENT_COUNT) return { attachments, errors: [ATTACHMENT_ERRORS.tooMany] };
+  if (file.size > remainingContext(existing)) return { attachments, errors: [CONTEXT_ERRORS.size] };
+  if (existing.reduce((size, item) => size + item.size, file.size) > MAX_TOTAL_ATTACHMENT_BYTES) {
+    return { attachments, errors: [ATTACHMENT_ERRORS.totalTooLarge] };
+  }
+  const { media_type, name, data, size } = file;
+  attachments.push({ id: makeId(), media_type, name, data, size });
+  return { attachments, errors: [] };
+}
+
 /**
  * Read + stage mixed `File` objects in one step (the composer's drop / paste /
  * browser-picker path): combines read errors with staging errors (caps/total).
@@ -837,6 +880,7 @@ export async function stageAttachmentFiles(
   existing: readonly PendingAttachment[],
   files: readonly File[],
   makeId: (index: number) => string,
+  textDrop = false,
 ): Promise<AttachmentStageResult> {
   let attachments = existing.slice();
   const errors: string[] = [];
@@ -844,6 +888,16 @@ export async function stageAttachmentFiles(
     if (attachments.length >= MAX_ATTACHMENT_COUNT) {
       errors.push(ATTACHMENT_ERRORS.tooMany);
       break;
+    }
+    if (textDrop && canReadTextDrop(file)) {
+      const context = await readTextDrop(file, remainingContext(attachments));
+      if (typeof context === 'string') errors.push(context);
+      else {
+        const staged = stageLocalContext(attachments, context, false, () => makeId(index));
+        attachments = staged.attachments;
+        errors.push(...staged.errors);
+      }
+      continue;
     }
     const read = await readAttachmentFiles([file]);
     const staged = stageAttachments(attachments, read.attachments, () => makeId(index));
@@ -921,7 +975,7 @@ export function clipboardAttachmentFiles(
   return transferFiles(transfer).filter((file) => isImageFile(file) || isPdfFile(file));
 }
 
-/** All files from a drop transfer (non-images become a type error toast). */
+/** Explicit file drops may also carry local UTF-8 text. */
 export function droppedFiles(transfer: FileTransferLike | null | undefined): File[] {
   return transferFiles(transfer);
 }

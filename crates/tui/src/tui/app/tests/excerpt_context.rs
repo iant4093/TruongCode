@@ -1,0 +1,334 @@
+use super::*;
+use crate::local_context::LocalContext;
+
+async fn start(host: &mut Host, command: &str) {
+    host.state.composer.clear();
+    host.state.close_overlay();
+    submit_draft(host, command).await;
+    assert!(matches!(review(host).phase, Phase::Confirm));
+    assert_eq!(host.state.composer.text(), command);
+    assert!(host.active_excerpt.is_none());
+}
+
+async fn read(host: &mut Host) {
+    let screen = display(host, 106, 26);
+    assert!(
+        screen.contains("Read this file?") || screen.contains("List this folder?"),
+        "{screen}"
+    );
+    host_key_plain(host, KeyCode::Enter).await;
+}
+
+async fn preview(host: &mut Host, command: &str) {
+    start(host, command).await;
+    read(host).await;
+    finish(host).await;
+    let screen = display(host, 108, 29);
+    assert!(screen.contains("Preview local context"), "{screen}");
+}
+
+#[tokio::test]
+async fn whole_file_is_user_reviewed_preserves_unicode_crlf_and_never_sends_on_insert() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nread = \"ask\"\n");
+        let body = "hello λ\r\n\t世界\r\n~~~~\r\n# heading\n";
+        fixture.write_workspace_file("notes/file one.rs", body);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(0);
+        host.state.mini_quiet = mini;
+        let command = "/context file \"notes/file one.rs\"";
+        start(&mut host, command).await;
+        for (width, height) in [(29, 7), (80, 6)] {
+            display(&mut host, width, height);
+            host_key_plain(&mut host, KeyCode::Enter).await;
+            assert!(host.active_excerpt.is_none());
+        }
+        read(&mut host).await;
+        approval(&mut host).await;
+        let request = &host.state.pending_permission.as_ref().unwrap().request;
+        assert_eq!(request.action, PermissionAction::Read);
+        assert!(request.target.ends_with("/notes/file one.rs"));
+        assert!(display(&mut host, 105, 25).contains("permission required"));
+        host_key_plain(&mut host, KeyCode::Char('y')).await;
+        finish(&mut host).await;
+        assert!(matches!(review(&host).phase, Phase::Preview(_)));
+        insert(&mut host).await;
+        assert_eq!(host.state.composer.text(), command);
+        let screen = display(&mut host, 109, 26);
+        for expected in ["Preview local context", "hello λ", "Ctrl+Y"] {
+            assert!(screen.contains(expected), "{screen}");
+        }
+        let repeated = KeyEvent::new_with_kind(
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        );
+        assert!(host.state.handle_key(repeated, Instant::now()).is_empty());
+        assert_eq!(host.state.composer.text(), command);
+        insert(&mut host).await;
+        assert!(host.state.overlay.is_none());
+        let formatted = LocalContext::file("file one.rs", body.into())
+            .unwrap()
+            .formatted();
+        assert_eq!(host.state.composer.text(), format!("{formatted}\n\n"));
+        assert!(!host.state.busy && host.state.composer.history().is_empty());
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn directory_context_lists_only_authorized_immediate_names_and_rechecks_the_snapshot() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("[permissions]\nread = \"allow\"\n");
+    f.write_workspace_file("opencode.toml", &(f.read_workspace_file("opencode.toml") + "\n[permissions]\nread = { \"**/private-dir\" = \"deny\", \"**/denied.rs\" = \"deny\" }\nglob = { \"**/skip.txt\" = \"deny\" }\n"));
+    for path in [
+        "z.rs",
+        "folder space/secret-child",
+        "private-dir/private-child",
+        ".hidden",
+        "denied.rs",
+        "skip.txt",
+        "a.txt",
+    ] {
+        f.write_workspace_file(&format!("src/{path}"), "NO-FILE-BODIES");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(f._root.path(), f.workspace.join("src/external")).unwrap();
+    let mut host = test_host(&f).await;
+    let command = "/context dir src";
+    preview(&mut host, command).await;
+    let screen = display(&mut host, 94, 28);
+    for hidden in [
+        "NO-FILE-BODIES",
+        "private-dir",
+        "secret-child",
+        "external",
+        "denied.rs",
+        ".hidden",
+        "skip.txt",
+    ] {
+        assert!(!screen.contains(hidden), "leaked {hidden}");
+    }
+    f.write_workspace_file("src/new.txt", "never share");
+    insert(&mut host).await;
+    assert!(matches!(review(&host).phase, Phase::Failed(_)));
+    assert_eq!(host.state.composer.text(), command);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    preview(&mut host, command).await;
+    insert(&mut host).await;
+    let expected = LocalContext::directory(
+        "src",
+        [
+            ("z.rs".into(), false),
+            ("a.txt".into(), false),
+            ("new.txt".into(), false),
+            ("folder space".into(), true),
+        ],
+    )
+    .unwrap()
+    .formatted();
+    assert_eq!(host.state.composer.text(), format!("{expected}\n\n"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn startup_paste_synthetic_commands_invalid_paths_and_model_drafts_cannot_open_context() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_workspace_file("src/demo.rs", "no implicit read");
+    f.write_command("context-template", "/context file src/demo.rs");
+    let mut host = test_host(&f).await;
+    let command = "/context file src/demo.rs";
+    host.submit_initial(command).await;
+    assert!(host.state.overlay.is_none() && host.active_excerpt.is_none());
+    for line in [
+        "/context file ../src",
+        "/context dir /",
+        "/context dir .hidden",
+        "/context file a//b",
+        "/context file C:/hidden",
+        "/context file \"missing quote",
+        "/context file .",
+        "/context nope src",
+        "/context-template",
+    ] {
+        host.state.composer.clear();
+        submit_draft(&mut host, line).await;
+        assert!(!matches!(host.state.overlay, Overlay::Excerpt(_)), "{line}");
+        assert!(host.active_excerpt.is_none() && !host.state.busy);
+    }
+    for paste in [true, false] {
+        host.state.close_overlay();
+        host.state.composer.clear();
+        if paste {
+            host.state.handle_paste(command);
+        } else {
+            host.state.composer.set_text(command);
+        }
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(!matches!(host.state.overlay, Overlay::Excerpt(_)));
+        assert!(host.active_excerpt.is_none() && !host.state.busy);
+        assert_eq!(host.state.composer.text(), command);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn changed_owner_file_secret_or_replaced_draft_revokes_a_context_insertion() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("[permissions]\nread=\"allow\"\n");
+    f.write_workspace_file("plain.txt", "first text");
+    let mut host = test_host(&f).await;
+    let command = "/context file plain.txt";
+    for reason in ["same-text", "archive", "mode", "file", "secret"] {
+        preview(&mut host, command).await;
+        let session = host.session_id;
+        let before = host.state.mode;
+        match reason {
+            "same-text" => host.state.composer.set_text(command),
+            "archive" => host
+                .runtime
+                .repository
+                .set_session_archived(session, true)
+                .unwrap(),
+            "mode" => host.state.mode = AgentMode::Plan,
+            "file" => f.write_workspace_file("plain.txt", "changed on disk"),
+            "secret" => {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "LOCAL_TEST",
+                        "changed on disk",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        insert(&mut host).await;
+        assert!(matches!(review(&host).phase, Phase::Failed(_)), "{reason}");
+        assert_eq!(host.state.composer.text(), command);
+        host.state.mode = before;
+        if reason == "archive" {
+            host.runtime
+                .repository
+                .set_session_archived(session, false)
+                .unwrap();
+        }
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn links_policy_denials_unsafe_or_oversize_contents_and_private_folders_are_never_inserted() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("[permissions]\nread=\"allow\"\n");
+    f.write_workspace_file(
+        "opencode.toml",
+        &(f.read_workspace_file("opencode.toml") + "\n[permissions.read]\n'**/denied'='deny'\n"),
+    );
+    f.write_workspace_file("denied/file.txt", "NO_LEAK");
+    f.write_workspace_file("secret.txt", "NO_LEAK tui-test-key");
+    f.write_workspace_file("unsafe.txt", "NO_LEAK\u{202e}oops");
+    f.write_workspace_file("huge.txt", &"x".repeat(65_537));
+    f.write_workspace_file("long.txt", &"line\n".repeat(1001));
+    f.write_workspace_file("hidden/.only", "NO_LEAK");
+    #[cfg(unix)]
+    {
+        std::fs::write(f._root.path().join("original"), "NO_LEAK").unwrap();
+        std::os::unix::fs::symlink(f._root.path(), f.workspace.join("linked")).unwrap();
+        std::os::unix::fs::symlink("secret.txt", f.workspace.join("alias")).unwrap();
+    }
+    let mut host = test_host(&f).await;
+    for selection in [
+        "dir denied",
+        "file denied/file.txt",
+        "file secret.txt",
+        "file unsafe.txt",
+        "file huge.txt",
+        "file long.txt",
+        "dir hidden",
+        "dir linked",
+        "file linked/original",
+        "file alias",
+    ] {
+        let command = format!("/context {selection}");
+        start(&mut host, &command).await;
+        read(&mut host).await;
+        finish(&mut host).await;
+        assert!(
+            matches!(review(&host).phase, Phase::Failed(_)),
+            "{selection}"
+        );
+        assert!(!display(&mut host, 96, 19).contains("NO_LEAK"));
+        assert_eq!(host.state.composer.text(), command);
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+#[tokio::test]
+async fn empty_directory_uses_the_shared_placeholder_and_dot_uses_the_workspace_root() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("[permissions]\nread=\"allow\"\n");
+    std::fs::create_dir(f.workspace.join("empty")).unwrap();
+    f.write_workspace_file("readme.txt", "NOT-A-LISTING");
+    let mut host = test_host(&f).await;
+    preview(&mut host, "/context dir empty").await;
+    insert(&mut host).await;
+    let expected = LocalContext::directory("empty", []).unwrap().formatted();
+    assert_eq!(host.state.composer.text(), format!("{expected}\n\n"));
+    preview(&mut host, "/context dir .").await;
+    insert(&mut host).await;
+    let text = host.state.composer.text();
+    assert!(text.contains("empty/") && text.contains("readme.txt"));
+    assert!(!text.contains("NOT-A-LISTING"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn long_context_preview_remains_navigable_and_allows_deliberate_insert_without_forced_paging()
+{
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("[permissions]\nread=\"allow\"\n");
+    let body = format!("first piece\n{}last piece", "body\n".repeat(75));
+    f.write_workspace_file("long.md", &body);
+    let mut host = test_host(&f).await;
+    preview(&mut host, "/context file long.md").await;
+    let page = display(&mut host, 76, 17);
+    assert!(page.contains("first piece") && !page.contains("last piece"));
+    host_key_plain(&mut host, KeyCode::End).await;
+    let page = display(&mut host, 76, 17);
+    assert!(page.contains("last piece") && !page.contains("first piece"));
+    host_key_plain(&mut host, KeyCode::Home).await;
+    display(&mut host, 76, 17);
+    insert(&mut host).await;
+    assert_eq!(
+        host.state.composer.text(),
+        format!(
+            "{}\n\n",
+            LocalContext::file("long.md", body).unwrap().formatted()
+        )
+    );
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

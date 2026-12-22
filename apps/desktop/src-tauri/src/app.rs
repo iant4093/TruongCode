@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use opencode_core::agent::{validate_model_attachments, AgentRunner, UserAttachment};
+use opencode_core::agent::{validate_model_attachments, AgentRunner};
 use opencode_core::background_shells::{
     BackgroundCompletionEvent, BackgroundShells, BACKGROUND_RESUME_DEBOUNCE,
 };
@@ -99,6 +99,7 @@ pub(crate) mod jobs;
 pub(crate) mod markdown_export;
 mod reload;
 pub use draft_picks::DraftSelection;
+pub(crate) mod local_context;
 pub(crate) mod mcp_apps;
 mod move_review;
 mod session_control;
@@ -112,7 +113,7 @@ mod worktree_removal;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::attachments::{validate_attachments_owned, AttachmentInput};
+use crate::attachments::{context::validate_prompt, AttachmentInput};
 use crate::bridge::{
     spawn_event_bridge, BridgeHandle, EventSink, PendingPermissions, PermissionCaptureSink,
 };
@@ -594,6 +595,7 @@ impl DesktopOptions {
 
 /// Mutable state guarded by one short-lived Tokio mutex.
 struct Inner {
+    context_picker: std::sync::Weak<local_context::Owner>,
     mcp_preview: Option<mcp_apps::Lease>,
     aside: Option<aside::Slot>,
     goal_review: Option<goal::Ticket>,
@@ -688,6 +690,7 @@ struct Inner {
 impl Inner {
     fn new(mode: AgentMode) -> Self {
         Self {
+            context_picker: std::sync::Weak::new(),
             mcp_preview: None,
             aside: None,
             goal_review: None,
@@ -731,6 +734,11 @@ impl Inner {
     /// the per-session registry and the displayed session. Call after any
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
+        if let Some(owner) = self.context_picker.upgrade() {
+            if !owner.owns(self) {
+                owner.invalidate();
+            }
+        }
         if self
             .mcp_preview
             .as_ref()
@@ -2315,7 +2323,7 @@ impl AppRuntime {
             .await
     }
 
-    /// Start a turn for `prompt` with optional image and PDF attachments.
+    /// Start a turn for `prompt` with optional media and local text attachments.
     ///
     /// `attachments` are re-validated here (never trusting the WebView):
     /// allowed MIME types, strict base64, per-image and total size caps,
@@ -2325,7 +2333,7 @@ impl AppRuntime {
     /// the existing `prompt cannot be empty` error.
     ///
     /// T63: takes the parsed `Vec<AttachmentInput>` by value and validates it
-    /// with [`crate::attachments::validate_attachments_owned`], so the base64
+    /// with the combined prompt validator, so the base64
     /// payloads are moved (not cloned) into the runner's attachment parts.
     /// T115: the same list may mix images and PDF documents; order is preserved
     /// in the persisted user message and on the provider wire.
@@ -2430,7 +2438,8 @@ impl AppRuntime {
         if fast.is_some() && (target.is_some() || prompt.is_none() || overrides.is_some()) {
             return Err("Fast mode requires a direct prompt in the displayed chat.".into());
         }
-        let attachments: Vec<UserAttachment> = validate_attachments_owned(attachments)?;
+        let (expanded, attachments) = validate_prompt(prompt, attachments)?;
+        let prompt = expanded.as_deref().or(prompt);
         // T90: `prompt = None` is an automatic background-resume turn: no user
         // prompt is persisted; it only delivers pending shell completion
         // notices. Public send paths always pass `Some`.
@@ -4065,7 +4074,10 @@ impl AppRuntime {
                 return Err(goal::BUSY.into());
             }
             // A new empty thread has a different owner even when all of its
-            // settings match. Release any unused goal review with the old one.
+            // settings match. Drop any outstanding picker and goal review.
+            if let Some(owner) = state.context_picker.upgrade() {
+                owner.invalidate();
+            }
             state.goal_review = None;
             // Only the displayed identity is cleared. `state.mode` (Build on desktop) and the
             // runtime model are kept so the composer shows the same model.

@@ -149,6 +149,8 @@ mod dispatch;
 mod error;
 mod goal;
 mod input_limit;
+mod local_context;
+pub use local_context::append_local_context;
 mod media;
 mod mixed_cancel;
 mod mixed_wait;

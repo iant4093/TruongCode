@@ -360,6 +360,18 @@ fn reviewed_move_detects_changed_turns_snapshots_agents_and_workers_without_side
     append_text(&repository, first, "New turn");
     refused(&before);
 
+    // A detached title completed between the first turn and the move. The
+    // newly named chat and its snapshots must stay put until reviewed again.
+    let before = repository.review_session_move(root).unwrap();
+    repository
+        .update_session_title(root, "Generated title")
+        .unwrap();
+    refused(&before);
+    assert_eq!(
+        repository.review_session_move(root).unwrap().root().title,
+        "Generated title"
+    );
+
     let before = repository.review_session_move(root).unwrap();
     let mut message = repository.load_messages(first).unwrap().remove(0);
     message.parts = vec![MessagePart::Text {

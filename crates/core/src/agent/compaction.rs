@@ -507,6 +507,9 @@ async fn summarize(
         .map(|mut message| {
             for part in &mut message.parts {
                 let label = match part {
+                    MessagePart::Text { text } if message.role == Role::User => {
+                        super::local_context::auxiliary(text)
+                    }
                     MessagePart::Image { name, .. } => Some(match name.as_deref() {
                         Some(name) if !name.trim().is_empty() => {
                             format!("[image attachment: {}]", name.trim())

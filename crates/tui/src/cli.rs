@@ -271,7 +271,8 @@ pub struct RunArgs {
     #[arg(long = "context-file", value_name = "PATH")]
     pub context_files: Vec<PathBuf>,
     /// Attach UTF-8 text, PNG, JPEG, WebP, GIF or PDF files. May be repeated.
-    /// Text shares the --context-file budget and precedes media.
+    /// A directory attaches only its immediate, non-hidden file and folder
+    /// names. Text and lists share the --context-file budget and precede media.
     ///
     /// Files are sent to the provider and stored in session history. Up to 8
     /// files (20 MiB total), including up to 4 images (8 MiB each, 16 MiB
@@ -919,22 +920,25 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
             false
         }
     });
+    let mut context_bytes = 0;
     if args.stdin || !args.context_files.is_empty() {
         let mut text = (!args.prompt.is_empty()).then(|| args.prompt.join(" "));
         if args.stdin {
             text = Some(stdin::read_prompt(text)?);
         }
         if !args.context_files.is_empty() {
-            text = Some(context::append(
+            let (with_context, bytes) = context::append(
                 text,
                 &args.context_files,
                 explicit_text_count,
                 args.files.len(),
-            )?);
+            )?;
+            context_bytes = bytes;
+            text = Some(with_context);
         }
         args.prompt = text.into_iter().collect();
     }
-    let attachments = attachments::load(&args.files)?;
+    let attachments = attachments::load(&args.files, context_bytes)?;
     if args.fast && attachments.is_empty() && args.prompt.iter().all(|s| s.trim().is_empty()) {
         return Err(CliError::Message(
             "Fast mode requires a prompt or attachment.".into(),

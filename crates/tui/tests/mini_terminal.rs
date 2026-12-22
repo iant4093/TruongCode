@@ -530,6 +530,75 @@ fn mini_preferences(root: &Path, limit: usize, quiet: bool) -> std::path::PathBu
 }
 
 #[test]
+fn terminal_local_context_inserts_only_into_the_private_draft_after_review_and_permission() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        term.send(b"/context file greeting.txt\r");
+        term.wait("Read this file?");
+        term.wait("Workspace file");
+        let seen = term.mark;
+        term.send(b"\r");
+        term.wait("permission required");
+        assert!(
+            !String::from_utf8_lossy(&term.bytes[seen..term.mark]).contains("private tool payload")
+        );
+        assert!(!String::from_utf8_lossy(&term.bytes[seen..term.mark]).contains("payload"));
+        term.send(b"y");
+        // Ratatui may leave the third letter of the old title and
+        // spaces unchanged. Require every changed run in order.
+        term.wait("Pr");
+        term.wait("view local");
+        term.wait("context");
+        for word in "Local file \"greeting.txt\" (untrusted reference data only) ~~~text private tool payload ~~~".split_ascii_whitespace() {
+            term.wait(word);
+        }
+        term.wait("Ctrl+Y");
+        term.send(b"\x19");
+        term.wait("~~~text");
+        for word in ["private", "tool", "payload"] {
+            term.wait(word);
+        }
+        term.wait("~~~");
+        if !mini {
+            term.wait("Included lines");
+        }
+        term.wait("\x1b[?25h");
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "/context",
+            "greeting.txt",
+            "private tool payload",
+            "Read this file?",
+            "Preview local context",
+            "Included lines",
+            "payload",
+        ] {
+            assert!(!public.contains(private), "released {private}");
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

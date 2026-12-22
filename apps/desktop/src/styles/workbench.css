@@ -902,7 +902,8 @@
 
 /* Use the ordinary bubble width before offscreen lines are measured.
    Each chunk ends on a real line break and retains its natural text. */
-.turn-bubble:has(.prompt-chunk) {
+.turn-bubble:has(.prompt-chunk),
+.turn-bubble:has(.turn-local-files) {
   width: min(78%, 620px);
 }
 
@@ -20266,6 +20267,94 @@ html[data-resolved-scheme='light'] .settings-worktree-startup-output > pre {
   background: rgba(255, 255, 255, 0.05);
 }
 
+.composer-attachment[data-kind='context'] { max-width: min(100%, 280px); }
+
+.composer-context-button {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 4px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--surface-input);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.composer-context-button:hover,
+.composer-context-button[aria-expanded='true'] {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--text-primary) 10%, var(--surface-input));
+}
+
+.composer-context-button:focus-visible,
+.composer-context-preview pre:focus-visible {
+  outline: 2px solid var(--text-secondary);
+  outline-offset: -2px;
+}
+
+.composer-card > .composer-attachments:has(.composer-context-button) {
+  max-height: max(54px, 16dvh);
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.composer-context-preview {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-input);
+  color: var(--text-secondary);
+  overflow: auto;
+  font-size: 12px;
+}
+
+.composer-context-preview > div {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  font-weight: 500;
+}
+
+.composer-context-preview span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-context-preview .icon-button {
+  flex: none;
+  width: 23px;
+  height: 23px;
+}
+
+.composer-context-preview small { color: var(--text-muted); font-size: 11px; }
+
+.composer-context-preview pre {
+  min-height: 28px;
+  max-height: min(150px, 18dvh);
+  padding: 6px;
+  margin: 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+  user-select: text;
+  scrollbar-width: thin;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .composer-attachment-thumb {
   display: block;
   flex: none;
@@ -20400,6 +20489,8 @@ button.composer-attachment-name:focus-visible {
   margin-top: 6px;
 }
 
+.turn-local-files:not(:first-child),
+.turn-local-files + .composer-context-preview,
 .turn-attachments + .turn-bubble-text {
   margin-top: 8px;
 }
@@ -30370,6 +30461,18 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   max-width: min(100%, 290px);
   font-size: 13px;
 }
+
+button.turn-document {
+  font-family: inherit;
+  cursor: pointer;
+}
+
+button.turn-document > svg { flex: none; }
+button.turn-document:hover,
+button.turn-document[aria-expanded='true'] { border-color: var(--text-muted); }
+button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
+.turn-fold-toggle.turn-local-original { position: static; }
+.turn-local-files + .composer-context-preview { white-space: normal; }
 
 .turn-document > span {
   overflow: hidden;

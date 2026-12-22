@@ -240,3 +240,29 @@ it('uses scoped Windows controls, shows the workbench explicitly and accepts onl
     'isMaximized', 'minimize', 'toggleMaximize', 'workbench', 'close', 'close',
   ]);
 });
+
+it('keeps a named standalone transcript and lets F6 cross the loaded subset in both directions', async () => {
+  await mount();
+  const transcript = one('.chat-window-log');
+  const tools = one('.chat-window-tools');
+  const names = () => Array.from(transcript.querySelectorAll('article'), (row) => row.getAttribute('aria-label'));
+  expect(one('main').contains(transcript)).toBe(true);
+  expect(transcript.getAttribute('role')).toBe('region');
+  expect(names()).toEqual(['Message 1 of 2 loaded', 'Message 2 of 2 loaded']);
+  expect(transcript.querySelector('[aria-live], [role=status], [role=log]')).toBeNull();
+  await act(async () => { transcript.focus(); });
+  await key('F6');
+  expect(tools.contains(document.activeElement)).toBe(true);
+  await key('F6', { shiftKey: true });
+  expect(document.activeElement).toBe(transcript);
+  host.read.mockResolvedValueOnce({ ...data, send_token: SESSION_ID_2, messages: data.messages.slice(-1) });
+  await notice();
+  await tick(500);
+  expect(names()).toEqual(['Message 1 of 1 loaded']);
+  expect(document.activeElement).toBe(transcript);
+  await key('F6');
+  expect(document.activeElement).toBe(one('.chat-window-prompt textarea'));
+  await key('F6', { shiftKey: true });
+  expect(document.activeElement).toBe(transcript);
+  expect(host.control).not.toHaveBeenCalled();
+});

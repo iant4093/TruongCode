@@ -9,12 +9,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { AtSign, FileText, ImagePlus, Mic, Paperclip, Terminal } from 'lucide-react';
+import { AtSign, FileCode, FileText, Folder, ImagePlus, Mic, Paperclip, Terminal } from 'lucide-react';
 import { placeComposerMenu } from '../lib/composerPopover';
 import type { InputMedia } from '../contract';
 import { mediaHints } from '../lib/inputMedia';
 
-export type PlusMenuAction = 'commands' | 'context' | 'attach' | 'attach-image' | 'attach-pdf' | 'dictate';
+export type PlusMenuAction = 'commands' | 'context' | 'attach' | 'attach-image' | 'attach-pdf' |
+  'attach-text' | 'attach-folder' | 'dictate';
 
 export const PLUS_MENU_ID = 'composer-plus-menu';
 
@@ -43,8 +44,22 @@ const ITEMS: ReadonlyArray<{
     id: 'attach',
     label: 'Attach file…',
     hint: null,
-    description: 'Add a file',
+    description: 'Mention a workspace file',
     icon: Paperclip,
+  },
+  {
+    id: 'attach-text',
+    label: 'Attach text file…',
+    hint: null,
+    description: 'Include the full UTF-8 text',
+    icon: FileCode,
+  },
+  {
+    id: 'attach-folder',
+    label: 'Attach folder listing…',
+    hint: null,
+    description: 'Include immediate names only',
+    icon: Folder,
   },
   {
     id: 'attach-image',
@@ -74,6 +89,7 @@ export function PlusMenu({
   media,
   dictation,
   attaching,
+  contextEnabled,
   onSelect,
   onClose,
 }: {
@@ -82,6 +98,8 @@ export function PlusMenu({
   dictation?: boolean;
   /** Which native picker is currently open (that item shows a busy state). */
   attaching: PlusMenuAction | null;
+  /** Local pickers are available only in the desktop host. */
+  contextEnabled?: boolean;
   onSelect: (action: PlusMenuAction) => void;
   /** `restoreFocus` true for Esc/Tab, false for click-away/focus-out. */
   onClose: (restoreFocus: boolean) => void;
@@ -102,8 +120,8 @@ export function PlusMenu({
       setPosition(placeComposerMenu(anchor, {
         minWidth: 272,
         preferredWidth: 288,
-        maxHeight: dictation ? 332 : 280,
-        estimatedHeight: dictation ? 262 : 210,
+        maxHeight: (dictation ? 332 : 280) + (contextEnabled === undefined ? 0 : 104),
+        estimatedHeight: (dictation ? 262 : 210) + (contextEnabled === undefined ? 0 : 104),
       }, 'body'));
     };
     place();
@@ -113,7 +131,7 @@ export function PlusMenu({
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', place, true);
     };
-  }, [anchor, dictation]);
+  }, [anchor, dictation, contextEnabled]);
 
   useEffect(() => {
     itemRefs.current[0]?.focus();
@@ -190,6 +208,8 @@ export function PlusMenu({
       </div>
       {ITEMS.map((item, index) => {
         if (item.id === 'dictate' && !dictation) return null;
+        const context = item.id === 'attach-text' || item.id === 'attach-folder';
+        if (context && contextEnabled === undefined) return null;
         const Icon = item.icon;
         const description = (item.id === 'attach-image' ? hints.images
           : item.id === 'attach-pdf' ? hints.pdf : '') || item.description;
@@ -211,7 +231,7 @@ export function PlusMenu({
             className="project-menu-item plus-menu-item"
             title={description}
             tabIndex={-1}
-            disabled={busyItem}
+            disabled={busyItem || (context && !contextEnabled)}
             onClick={() => onSelect(item.id)}
           >
             <span className="project-menu-item-icon" aria-hidden="true">

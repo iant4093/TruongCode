@@ -297,6 +297,7 @@ import {
 import { useSettingsWindow, type SettingsWindowTab } from './lib/settingsWindow';
 import { chatWindowTarget, closedWindowReceipt, noRecentWindow, sameChatWindowTarget } from './lib/chatWindow';
 import { useTypeToCompose } from './lib/typeToCompose';
+import { TurnActivity, useReadingKeys } from './components/TurnActivity';
 import { Composer } from './components/Composer';
 import { ShellComposer } from './components/ShellComposer';
 import { ForkOrigin } from './components/ForkOrigin';
@@ -322,6 +323,7 @@ import { FindBar } from './components/FindBar';
 import { McpPicker } from './components/McpPicker';
 import { MessageNav } from './components/MessageNav';
 import { adjacentPrompt, promptRows, scrollToPrompt, type PromptCursor } from './lib/messageNav';
+import { loadedLabel, loadedPromptLabel, moveTranscriptFocus, transcriptShortcuts } from './lib/transcript';
 import { HomeView, type HomeProject } from './components/HomeView';
 import { ModelPickerDialog } from './components/ModelPickerDialog';
 import {
@@ -705,8 +707,11 @@ import {
 } from './lib/archiveHistory';
 import type { SessionActionId } from './lib/sessionActions';
 import {
+  ATTACHMENT_ERRORS,
   IMAGE_ERRORS,
   attachmentInputs,
+  isPendingImage,
+  isPendingContext,
   sameComposerOrigin,
   type PendingAttachment,
 } from './lib/attachments';
@@ -955,7 +960,7 @@ interface AppState {
   /** Composer text saved when history browsing started (restored after newest). */
   historyDraft: string;
   /**
-   * Staged images and PDFs. In-memory only: never written to
+   * Staged files and local folder listings. In-memory only: never written to
    * localStorage and never restored after a reload. Cleared on a successful
    * send or when the active session changes; restored when `send_prompt`
    * rejects (mirroring the text draft).
@@ -2065,6 +2070,7 @@ export function App() {
   // History rows are plain text, even when identical to the parked draft.
   // Keep offsets only, never a second copy of staged files.
   const historyMarks = useRef<SavedMarks>(new Map());
+  const contextRead = useRef<symbol | null>(null);
   const update = useCallback((updater: (current: AppState) => AppState) => {
     let next = updater(ref.current);
     if (next === ref.current) return;
@@ -2255,9 +2261,17 @@ export function App() {
       };
     }
     const changedOwner = !sameComposerOrigin(previous.board, next.board) ||
+      (!!previous.board.activeSession && !!next.board.activeSession &&
+        previous.board.activeSession.created_at !== next.board.activeSession.created_at) ||
       ((previous.board.sessions !== next.board.sessions || previous.board.activeSession !== next.board.activeSession) &&
         workerParentId(previous.board) !== workerParentId(next.board)) ||
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
+    // Duplicate tabs share a chat. Invalidate a pending context read
+    // even if the original tab becomes active again before it resolves.
+    if (contextRead.current && (changedOwner || previous.preferences.activeTabId !== next.preferences.activeTabId ||
+        next.view !== 'workbench' || next.pendingSessionId || next.workspaceBusy || next.navigating)) {
+      contextRead.current = null;
+    }
     const planJump = next.planJump;
     if (planJump && (changedOwner || previous.board.activeSession?.created_at !== next.board.activeSession?.created_at ||
         next.paletteOpen || !workbenchInputAvailable(next) ||
@@ -3653,10 +3667,8 @@ export function App() {
     // while attachments are staged; the composer blocks Enter/Alt+Enter/Queue with
     // the same short toast, and this is the App-side guard for any caller.
     if (cur.pendingAttachments.length > 0) {
-      pushToast(
-        'error',
-        cur.board.busy || cur.board.cancelling ? IMAGE_ERRORS.busy : IMAGE_ERRORS.notQueueable,
-      );
+      const errors = cur.pendingAttachments.every(isPendingImage) ? IMAGE_ERRORS : ATTACHMENT_ERRORS;
+      pushToast('error', cur.board.busy || cur.board.cancelling ? errors.busy : errors.notQueueable);
       return;
     }
     if (
@@ -3764,7 +3776,8 @@ export function App() {
     if (consumeSetupCommand(cur)) return;
     if (cur.phase !== 'ready' || cur.resyncing || cur.pendingSessionId !== null) return;
     if (cur.pendingAttachments.length > 0) {
-      pushToast('error', IMAGE_ERRORS.steer);
+      const errors = cur.pendingAttachments.every(isPendingImage) ? IMAGE_ERRORS : ATTACHMENT_ERRORS;
+      pushToast('error', errors.steer);
       return;
     }
     if (!hasSendablePrompt(cur.draft, 0)) return;
@@ -7335,6 +7348,9 @@ export function App() {
   ) {
     const cur = ref.current;
     const id = failed.activeSessionId;
+    const error = failed.pendingAttachments.some(isPendingContext)
+      ? 'Could not send this message. Review the attachments and try again.'
+      : describeError(reason);
     const here = ownsRejectedDraft(cur, failed);
     const original = here && cur.composerOwner === failed.composerOwner;
     if (id === null && failed.workspacePath !== cur.board.workspacePath && failed.draft &&
@@ -7353,7 +7369,7 @@ export function App() {
     if (original) {
       const board = turnId && cur.board.streamingTurnId === turnId
         ? rollbackOptimisticTurn(cur.board, turnId) : cur.board;
-      next = { ...cur, board: commandFailed(board, describeError(reason)) };
+      next = { ...cur, board: commandFailed(board, error) };
     }
     // Never fill isolated fields. Any intervening change (even a canceled
     // read or a draft edited back to empty) requires an explicit restore.
@@ -7373,7 +7389,7 @@ export function App() {
     } else if (!restore && next.rejected !== failed) {
       pushToast('error', 'The earlier message could not be recovered. Your current draft is unchanged.');
     } else if (original && !turnId) {
-      pushToast('error', describeError(reason));
+      pushToast('error', error);
     }
     if (next.rejected === failed && cur.rejected) {
       pushToast('warning', 'Only the latest unsent message is kept in this window.');
@@ -11328,8 +11344,10 @@ export function App() {
       (s.board.activeSession?.id ?? null) === s.board.activeSessionId;
   }
 
+  const readingKeys = useReadingKeys(state.preferences.screenReader);
   const composeInput = useTypeToCompose(state, () => {
     const cur = ref.current;
+    if (readingKeys || cur.preferences.screenReader === 'on') return null;
     if (!windowFocusedRef.current || !workbenchInputAvailable(cur) || cur.shellMode ||
         cur.terminalOpen || dockTabOpen(cur.workspaceDock, 'browser') || cur.workspaceDock.expanded ||
         workerParentId(cur.board) !== null || sendInFlightRef.current || mcpPromptBusyRef.current) return null;
@@ -12313,9 +12331,10 @@ export function App() {
     usageFocus.current = null;
     update((s) => ({ ...s, usageSession: null }));
     deferShellFocus(scrollerRef.current, () => {
-      const row = current();
       const scroller = scrollerRef.current;
-      if (!row || !scroller || !canUseWorkbenchOverlay()) return;
+      if (!current() || !scroller || !canUseWorkbenchOverlay()) return;
+      const text = loadedPromptLabel(ref.current.board.turns, turnId);
+      if (!text) return;
       const cursor = scrollToPrompt(scroller, session, turnId);
       if (!cursor) return;
       promptCursor.current = cursor;
@@ -12323,7 +12342,7 @@ export function App() {
       scroller.focus({ preventScroll: true });
       update((s) => ({
         ...s, followLatest: near, showJump: !near,
-        messageNavAnnouncement: { sessionId: session, turnId, text: 'Message ' + row.number },
+        messageNavAnnouncement: { sessionId: session, turnId, text },
       }));
     });
   }
@@ -12485,8 +12504,8 @@ export function App() {
       update((s) => ({ ...s, messageNavAnnouncement: { sessionId, text: 'Latest message' } }));
       return;
     }
-    const row = promptRows(cur.board.turns).find((entry) => entry.turnId === turnId);
-    if (!row) return;
+    const text = loadedPromptLabel(cur.board.turns, turnId);
+    if (!text) return;
     const cursor = scrollToPrompt(scroller, sessionId, turnId);
     if (!cursor) return;
     promptCursor.current = cursor;
@@ -12495,7 +12514,7 @@ export function App() {
       ...s,
       followLatest: near,
       showJump: !near,
-      messageNavAnnouncement: { sessionId, turnId, text: `Message ${row.number}. ${row.label.slice(0, 160)}` },
+      messageNavAnnouncement: { sessionId, turnId, text },
     }));
   }
 
@@ -14247,16 +14266,26 @@ export function App() {
   // A picker may open synchronously between Enter and promise settlement,
   // before React can render a disabled button. Token identity also prevents
   // an old read's finally block from releasing a newer operation.
-  const beginAttachmentRead = useCallback((): AttachmentRead | null => {
+  const beginAttachmentRead = useCallback((context = false): AttachmentRead | null => {
     const cur = ref.current;
+    if (context && !primaryComposerAvailable(cur)) return null;
+    const owner = cur.composerOwner;
     if (cur.attachmentRead || cur.composerOwner !== state.composerOwner ||
         cur.phase !== 'ready' || cur.view !== 'workbench' || cur.shellMode || cur.pendingSessionId ||
         workerParentId(cur.board) !== null) return null;
     const token = Symbol();
+    if (context) contextRead.current = token;
     update((s) => ({ ...s, attachmentRead: token }));
     return {
-      current: () => ref.current.attachmentRead === token,
-      release: () => update((s) => s.attachmentRead === token ? { ...s, attachmentRead: null } : s),
+      current: () => {
+        const s = ref.current;
+        return s.attachmentRead === token && (!context || (contextRead.current === token &&
+          s.composerOwner === owner && !s.shellMode && workbenchInputAvailable(s)));
+      },
+      release: () => {
+        if (contextRead.current === token) contextRead.current = null;
+        update((s) => s.attachmentRead === token ? { ...s, attachmentRead: null } : s);
+      },
     };
   }, [state.composerOwner, update]);
 
@@ -15149,6 +15178,7 @@ export function App() {
         /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
+    if (key === 'escape' && event.target instanceof Element && event.target.closest('.composer-context-preview')) return;
     if (cur.projectNameTarget) {
       if (mod && !['a', 'c', 'v', 'x', 'y', 'z'].includes(key)) event.preventDefault();
       return;
@@ -15607,6 +15637,8 @@ export function App() {
     const zoomStep = fixedZoomStep(event, IS_MAC_PLATFORM);
     const swallowReload = matchesFixedReloadSwallow(event, IS_MAC_PLATFORM);
     if (action === null && fixedTab === null && zoomStep === null && !swallowReload) {
+      if (event.key === 'F6' && !cur.findOpen && canUseWorkbenchOverlay() &&
+          moveTranscriptFocus(event, scrollerRef.current, keymap)) return;
       // No screen shortcut matched. Swallow the old default chords of editable
       // actions so an unbound/rebound key never falls through to the WebView
       // (native find/print/close/reload) — the old binding simply does nothing.
@@ -18897,6 +18929,7 @@ export function App() {
               attachments={state.pendingAttachments}
               onAttachmentsChange={handleAttachmentsChange}
               onBeginAttachmentRead={beginAttachmentRead}
+              localContextEnabled={primaryAvailable}
               media={media}
               quotes={state.quotes}
               onQuoteComment={handleQuoteComment}
@@ -19039,11 +19072,13 @@ export function App() {
                   tabIndex={0}
                   role="region"
                   aria-label="Conversation transcript"
+                  aria-keyshortcuts={transcriptShortcuts(currentKeymap)}
                 >
                   <div className="view-content transcript-content" ref={scrollContentRef}>
                     <div className="turns">
-                      {turns.map((turn) => (
+                      {turns.map((turn, index) => (
                         <TurnCard
+                          loadedPosition={loadedLabel('Turn', index + 1, turns.length)}
                           key={state.composerOwner + ':' + (turn.renderKey ?? turn.id)}
                           turn={turn}
                           appViews={previewTurn === turn ? appViews : undefined}
@@ -19800,6 +19835,17 @@ export function App() {
         />
       )}
 
+      <TurnActivity
+        owner={state.preferences.screenReader !== 'off' && state.view === 'workbench' &&
+          !modalOpen && !workerParent && !state.workspaceBusy && board.activeSessionId &&
+          (!board.busy || runningSessionIdFor(board) === board.activeSessionId)
+          ? JSON.stringify([board.workspacePath, board.activeSessionId]) : null}
+        running={board.busy}
+        stopping={board.cancelling}
+        retry={!!board.retryStatus}
+        status={statusText}
+        result={turns.at(-1)?.status}
+      />
       <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {state.view === 'workbench' && state.messageNavAnnouncement?.sessionId === board.activeSessionId
           ? state.messageNavAnnouncement?.text : null}
