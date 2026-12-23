@@ -364,6 +364,7 @@ async fn approval_question_and_secret_interrupt_review_and_disarm_automatic_foll
                     },
                 }),
                 "question" => host.state.present_question(PendingQuestion {
+                    mcp: None,
                     id: Uuid::new_v4(),
                     session_id,
                     call_id: "ask".into(),

@@ -43,6 +43,11 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[path = "mcp/cancellation.rs"]
+mod cancellation;
+#[path = "mcp/progress.rs"]
+mod progress;
+
 const MOCK_ENTRY_TEST: &str = "stdio_mock_server_entrypoint";
 const MOCK_MODE_ENV: &str = "OPENCODE_MCP_TEST_MODE";
 const MOCK_LABEL_ENV: &str = "OPENCODE_MCP_TEST_LABEL";
@@ -134,11 +139,40 @@ fn run_mock_stdio_server(mode: &str) {
             continue;
         };
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        if matches!(mode, "cancel_legacy" | "cancel_modern")
+            && matches!(method, "tools/call" | "notifications/cancelled")
+        {
+            let mut wire = lifeline.as_ref().unwrap();
+            writeln!(wire, "{message}").unwrap();
+            if method == "notifications/cancelled" {
+                // Even a late server response to an abandoned call must not
+                // be attributed to the next waiting future.
+                let late = rpc_result(
+                    &message["params"]["requestId"],
+                    json!({"content":[{"type":"text","text":"late"}]}),
+                );
+                writeln!(out, "{late}").unwrap();
+                out.flush().unwrap();
+                continue;
+            }
+            if message["params"]["arguments"]["hold"] == true {
+                continue;
+            }
+        }
         // Notifications (`notifications/initialized`) have no `id` and need no response.
         let Some(id) = message.get("id").cloned() else {
             continue;
         };
         let params = message.get("params").cloned().unwrap_or(Value::Null);
+        if mode == "modern"
+            && method == "tools/call"
+            && params["arguments"]["place"]["label"] == "tc-progress"
+        {
+            for frame in progress::samples(&params) {
+                writeln!(out, "{frame}").unwrap();
+            }
+            out.flush().unwrap();
+        }
         if mode == "live_drop_call" && method == "tools/call" {
             // Retire before replying, even with a queued catalog refresh.
             let _ = writeln!(out, "{}", live_notifications()[0]);
@@ -157,7 +191,7 @@ fn run_mock_stdio_server(mode: &str) {
                 tools.push(live_tool("ambiguous"));
             }
             reply
-        } else if mode == "modern" {
+        } else if matches!(mode, "modern" | "cancel_modern") {
             modern_reply(&id, method, &params)
         } else if live {
             live_response(mode, &id, method, &params, live_changed)
@@ -165,6 +199,7 @@ fn run_mock_stdio_server(mode: &str) {
             match method {
                 "initialize" => rpc_result(&id, mock_initialize_response(mode)),
                 "tools/list" => mock_tools_list_response(&id, mode, &params),
+                "tools/call" if mode == "legacy_form" => rpc_result(&id, forms::reply(&params)),
                 "tools/call" => mock_tools_call_response(&id, &params, &label),
                 "prompts/list" => mock_prompts_list_response(&id, mode, &params),
                 "prompts/get" => mock_prompts_get_response(&id, &params, &label),
@@ -1339,6 +1374,24 @@ async fn handle_http_connection(
                 _ => {}
             }
         }
+    }
+    if mode == HttpMode::Sse
+        && rpc_method == "tools/call"
+        && rpc_params["arguments"]["text"] == "tc-progress"
+    {
+        let mut body = String::new();
+        for frame in progress::samples(&rpc_params) {
+            body.push_str(&format!("data: {frame}\n\n"));
+        }
+        body.push_str(&sse_body(&response));
+        return write_split_http_response(
+            &mut stream,
+            200,
+            "OK",
+            &[("Content-Type", "text/event-stream")],
+            body.as_bytes(),
+        )
+        .await;
     }
     if mode == HttpMode::LiveSse && rpc_method == "tools/call" {
         let body = live_sse_body(&response);
@@ -5240,6 +5293,9 @@ async fn http_error_diagnostic_is_bounded_even_when_the_body_never_finishes() {
     manager.shutdown().await;
 }
 
+#[path = "mcp/forms.rs"]
+mod forms;
+
 fn modern_reply(id: &Value, method: &str, params: &Value) -> Value {
     let meta = &params["_meta"];
     if method == "initialize" {
@@ -5282,6 +5338,7 @@ fn modern_reply(id: &Value, method: &str, params: &Value) -> Value {
                 }}]}}
             ]
         }),
+        "tools/call" if params["arguments"]["place"]["label"] == "mcp-form" => forms::reply(params),
         "tools/call" => json!({"resultType":"complete","content":[{"type":"text","text":"pong"}]}),
         "events/list" if params.get("cursor").is_none() => json!({
             "resultType":"complete", "ttlMs":100, "events":[

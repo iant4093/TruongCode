@@ -1452,6 +1452,8 @@ export interface QuestionAnswerInput {
 /** A pending question returned by `pending_questions` and the `question-asked` event. */
 export interface PendingQuestion {
   id: string;
+  /** Bound by the desktop broker. Never infer a recipient from question text. */
+  mcp?: { server: string; tool: string; transport: 'stdio' | 'streamable_http' };
   /** Session that asked (a child session id for an Explore subagent question). */
   session_id: string;
   /** Tool call id waiting for this answer. */

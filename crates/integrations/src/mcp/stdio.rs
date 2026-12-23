@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
 use super::limits::MAX_WIRE_BYTES;
@@ -105,7 +105,11 @@ impl StdioShared {
         let Some(stdin) = guard.as_mut() else {
             return Err(self.transport_closed("stdin is closed"));
         };
+        // A dropped write_all can leave half a request on the wire. Never
+        // let a later line complete it or be interpreted as its arguments.
+        let mut frame = FrameGuard(Some(self));
         if let Err(error) = stdin.write_all(line.as_bytes()).await {
+            frame.0 = None;
             self.lost("server stdin is unavailable");
             return Err(McpError::Io(format!(
                 "failed to write to MCP server `{}`: {error}",
@@ -113,13 +117,25 @@ impl StdioShared {
             )));
         }
         if let Err(error) = stdin.flush().await {
+            frame.0 = None;
             self.lost("server stdin is unavailable");
             return Err(McpError::Io(format!(
                 "failed to flush MCP server `{}` stdin: {error}",
                 self.server
             )));
         }
+        frame.0 = None;
         Ok(())
+    }
+}
+
+struct FrameGuard<'a>(Option<&'a StdioShared>);
+
+impl Drop for FrameGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0 {
+            shared.lost("interrupted MCP frame");
+        }
     }
 }
 
@@ -127,18 +143,28 @@ impl StdioShared {
 struct PendingGuard<'a> {
     shared: &'a StdioShared,
     id: u64,
+    sent: Option<&'a mpsc::Sender<u64>>,
 }
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut pending) = self.shared.pending.lock() {
-            pending.remove(&self.id);
+        // The reader claims a completed id before waking the caller. Only
+        // a dropped, fully sent request may win the same removal race.
+        let pending = self.shared.pending_guard().remove(&self.id).is_some();
+        if !pending || self.shared.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(tx) = self.sent {
+            if tx.try_send(self.id).is_err() {
+                self.shared.lost("MCP cancellation queue unavailable");
+            }
         }
     }
 }
 
 /// Stdio JSON-RPC transport over a spawned child process.
 pub(crate) struct StdioTransport {
+    cancellations: mpsc::Sender<u64>,
     shared: Arc<StdioShared>,
     child: StdMutex<Option<ServerChild>>,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
@@ -195,6 +221,31 @@ impl StdioTransport {
             notification_handler: StdMutex::new(None),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
+        });
+
+        // Stdio has no per-request stream to close. One bounded sender per
+        // process avoids spawning tasks from Drop or leaking a cancellation
+        // onto a replacement connection. Normal shutdown owns the worker.
+        let (cancellations, mut ids) = mpsc::channel::<u64>(64);
+        let writer = shared.clone();
+        let cancellation_task = tokio::spawn(async move {
+            while let Some(id) = ids.recv().await {
+                if writer.closed.load(Ordering::SeqCst) {
+                    break;
+                }
+                let message = protocol::notification_message(
+                    "notifications/cancelled",
+                    Some(serde_json::json!({"requestId":id})),
+                );
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(3), writer.write_value(&message))
+                        .await,
+                    Ok(Ok(()))
+                ) {
+                    writer.lost("MCP cancellation could not be delivered");
+                    break;
+                }
+            }
         });
 
         // A child may print unbounded lines or credentials to stderr. Drain
@@ -286,9 +337,10 @@ impl StdioTransport {
         });
 
         Ok(Self {
+            cancellations,
             shared,
             child: StdMutex::new(Some(child)),
-            tasks: StdMutex::new(vec![reader_task, stderr_task]),
+            tasks: StdMutex::new(vec![reader_task, stderr_task, cancellation_task]),
             shutdown_started: AtomicBool::new(false),
         })
     }
@@ -388,14 +440,18 @@ impl RpcTransport for StdioTransport {
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = oneshot::channel();
         self.shared.pending_guard().insert(id, sender);
-        let _guard = PendingGuard {
+        let mut guard = PendingGuard {
             shared: &self.shared,
             id,
+            sent: None,
         };
         let message = protocol::request_message(id, method, params);
         if let Err(error) = self.shared.write_value(&message).await {
             self.shared.fail_pending(&error.to_string());
             return Err(error);
+        }
+        if method != "initialize" {
+            guard.sent = Some(&self.cancellations);
         }
         match receiver.await {
             Ok(outcome) => outcome,
@@ -436,6 +492,64 @@ impl RpcTransport for StdioTransport {
 #[cfg(test)]
 mod frame_tests {
     use super::*;
+
+    fn test_shared() -> StdioShared {
+        StdioShared {
+            server: "test".into(),
+            stdin: AsyncMutex::new(None),
+            pending: StdMutex::new(HashMap::new()),
+            notification_handler: StdMutex::new(None),
+            next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_frame_retires_the_pipe_and_wakes_all_waiters() {
+        let shared = test_shared();
+        let (tx, rx) = oneshot::channel();
+        shared.pending_guard().insert(5, tx);
+        let (mut writer, mut reader) = tokio::io::duplex(1);
+        let mut task = Box::pin(async {
+            let mut guard = FrameGuard(Some(&shared));
+            writer.write_all(b"{\n").await.unwrap();
+            guard.0 = None;
+        });
+        let mut byte = [0];
+        tokio::select! {
+            _=&mut task=>panic!("duplex must stall mid-frame"),
+            outcome=reader.read_exact(&mut byte)=>{outcome.unwrap();}
+        }
+        assert_eq!(&byte, b"{");
+        drop(task);
+        assert!(shared.closed.load(Ordering::SeqCst));
+        assert!(matches!(
+            rx.await.unwrap(),
+            Err(McpError::TransportClosed { .. })
+        ));
+        assert!(shared.write_value(&Value::Null).await.is_err());
+    }
+
+    #[test]
+    fn pending_guard_only_marks_sent_live_requests_and_bounds_backpressure() {
+        let shared = test_shared();
+        let (tx, mut rx) = mpsc::channel(1);
+        for id in 0..4 {
+            let (call, _) = oneshot::channel();
+            shared.pending_guard().insert(id, call);
+            if id == 1 {
+                shared.pending_guard().remove(&id);
+            }
+            drop(PendingGuard {
+                shared: &shared,
+                id,
+                sent: (id != 0).then_some(&tx),
+            });
+            assert_eq!(shared.closed.load(Ordering::SeqCst), id == 3);
+        }
+        assert_eq!(rx.try_recv().unwrap(), 2);
+        assert!(rx.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn read_frame_bounds_an_unterminated_line_and_preserves_other_frames() {

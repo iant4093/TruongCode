@@ -595,6 +595,7 @@ impl Host {
             question_tx,
         ))));
         runtime.attach_question_tool(Arc::clone(&questions));
+        runtime.attach_mcp_form_handler(questions.form_handler());
         // T111: only the interactive TUI host attaches the masked write-only
         // `request_secret` tool; headless `run` and plain `Runtime::build`
         // never register it. The answer path writes straight into the runtime's
@@ -1405,19 +1406,111 @@ impl Host {
     }
 
     fn owns_question(&self) -> bool {
+        self.state
+            .pending_question
+            .as_ref()
+            .is_some_and(|form| !form.submitting)
+            && self.question_owner_matches()
+    }
+
+    fn question_owner_matches(&self) -> bool {
         let Some(form) = self.state.pending_question.as_ref() else {
             return false;
         };
         !self.state.cancelling
-            && !form.submitting
             && self.confirmation_owner()
             && self.is_current_session_or_child(form.session_id)
             && self.questions.pending().iter().any(|pending| {
                 pending.id == form.question_id
                     && pending.session_id == form.session_id
                     && pending.call_id == form.call_id
+                    && pending.mcp == form.mcp
                     && pending.questions == form.questions
             })
+    }
+
+    fn submit_question(&mut self, id: Uuid, answers: &[crate::questions::QuestionAnswerInput]) {
+        use crate::questions::QuestionError;
+
+        let origin = self
+            .questions
+            .pending()
+            .into_iter()
+            .find(|q| q.id == id && q.mcp.is_some());
+        let visible = self
+            .state
+            .pending_question
+            .as_ref()
+            .filter(|m| m.mcp.is_some());
+        let reviewed = origin.is_some() || visible.is_some_and(|m| m.question_id == id);
+        if reviewed
+            && !(self.question_owner_matches()
+                && self.state.reviewing_questions()
+                && visible
+                    .is_some_and(|m| m.submitting && m.question_id == id && m.answers() == answers))
+        {
+            self.questions.abandon(id);
+            self.state.question_response_lost(id);
+            return;
+        }
+        let result = if let Some(request) = origin
+            .as_ref()
+            .filter(|_| answers.last().is_some_and(|a| a.selected == [1]))
+        {
+            self.check_shared_values(request, answers)
+                .and_then(|()| self.questions.answer(id, answers))
+        } else {
+            self.questions.answer(id, answers)
+        };
+        if let Err(error) = result {
+            if reviewed {
+                if let QuestionError::InvalidAnswer(reason) = error {
+                    // Keep edits, revoke the old sharing choice and require
+                    // a new review after correcting a typed field.
+                    self.state.show_question_tab(0);
+                    if let Some(form) = self.state.pending_question.as_mut() {
+                        form.submitting = false;
+                        form.error = Some(reason);
+                    }
+                    return;
+                }
+            }
+            self.state.question_response_lost(id);
+            self.state.push_notice(
+                NoticeKind::Warning,
+                format!("Could not submit the answer: {error}"),
+            );
+        }
+    }
+
+    fn check_shared_values(
+        &self,
+        request: &crate::questions::PendingQuestion,
+        answers: &[crate::questions::QuestionAnswerInput],
+    ) -> Result<(), crate::questions::QuestionError> {
+        let blocked = || {
+            crate::questions::QuestionError::InvalidAnswer(
+            "Could not share this answer safely. Check for protected values or press Esc to skip.".to_owned()
+        )
+        };
+        let guard = Guard::new(&self.runtime, &self.secret_store).map_err(|_| blocked())?;
+        let mut text = zeroize::Zeroizing::new(String::new());
+        // Include boundaries across fields, but not the local send button.
+        for (prompt, answer) in request
+            .questions
+            .iter()
+            .zip(answers)
+            .take(request.questions.len().saturating_sub(1))
+        {
+            for index in &answer.selected {
+                let option = prompt.options.get(*index).ok_or_else(blocked)?;
+                text.push_str(&option.label);
+            }
+            if let Some(custom) = &answer.custom {
+                text.push_str(custom);
+            }
+        }
+        guard.safe(&text).then_some(()).ok_or_else(blocked)
     }
 
     fn confirmation_owner(&self) -> bool {
@@ -2677,15 +2770,7 @@ impl Host {
                 question_id,
                 answers,
             } => {
-                if let Err(error) = self.questions.answer(question_id, &answers) {
-                    // The broker rejected or no longer knows the form (raced
-                    // cancellation): clear the stale overlay and say so.
-                    self.state.question_response_lost(question_id);
-                    self.state.push_notice(
-                        NoticeKind::Warning,
-                        format!("Could not submit the answer: {error}"),
-                    );
-                }
+                self.submit_question(question_id, &answers);
                 // On success the broker's `Resolved` event closes the form (and
                 // promotes the next queued question) through the event loop.
             }
@@ -4013,6 +4098,7 @@ impl Host {
         // T101: the rebuilt runtime must keep the ask-user tool bound to the
         // host's long-lived broker (the old runtime is dropped below).
         new_runtime.attach_question_tool(Arc::clone(&self.questions));
+        new_runtime.attach_mcp_form_handler(self.questions.form_handler());
         // T111: rebuilds keep the request_secret tool bound to the host's
         // long-lived broker and T107 store.
         new_runtime
@@ -4695,6 +4781,11 @@ impl Host {
     fn handle_question_event(&mut self, event: QuestionEvent) {
         match event {
             QuestionEvent::Asked(pending) => {
+                // A queued announcement can outlive the waiting tool. Check
+                // its complete trusted origin before putting it on screen.
+                if !self.questions.pending().contains(&pending) {
+                    return;
+                }
                 if !self.is_current_session_or_child(pending.session_id) {
                     if self.questions.abandon(pending.id) {
                         tracing::debug!(
@@ -5323,6 +5414,7 @@ mod tests {
     mod live_replay;
     mod live_turns;
     mod mcp;
+    mod mcp_forms;
     mod mcp_prompt;
     mod media;
     mod move_session;
@@ -8144,6 +8236,7 @@ mod tests {
                     session_id: modal.session_id,
                     call_id: modal.call_id.clone(),
                     questions: modal.questions.clone(),
+                    mcp: modal.mcp.clone(),
                     created_at: 0,
                 };
             }

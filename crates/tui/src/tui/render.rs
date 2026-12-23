@@ -6439,6 +6439,32 @@ fn render_question_modal(
     let width = area.width.saturating_sub(4).clamp(24, 88).min(area.width);
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
     let review = state.reviewing_questions();
+    // The origin stays above the scrollable server-controlled text, with
+    // exactly the same destination shown again on the submission page.
+    let mut origin = Vec::new();
+    let mut transport = "";
+    if let Some(request) = &modal.mcp {
+        use opencode_integrations::mcp::McpTransport;
+        transport = match request.transport {
+            McpTransport::Stdio => "stdio",
+            McpTransport::StreamableHttp => "HTTP",
+        };
+        let source = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+        for (label, value) in [("Server", &request.server), ("Tool", &request.tool)] {
+            origin.extend(exact_answer_rows(
+                &format!("{label}  {value}"),
+                inner_width,
+                source,
+                &[],
+            ));
+        }
+        origin.extend(render_text_block(
+            "Answers go to this MCP server. Never enter secrets.",
+            inner_width,
+            Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+            &[],
+        ));
+    }
     let mut ranges = Vec::new();
     let (content, focus, required) = if review {
         let rows = question_review_lines(modal, inner_width, theme);
@@ -6459,12 +6485,24 @@ fn render_question_modal(
         (rows, focus, required)
     };
     let max_height = area.height.saturating_sub(2).max(4).min(area.height);
-    let desired = u16::try_from(content.len() + 2).unwrap_or(u16::MAX);
+    let fixed = u16::try_from(origin.len()).ok()?;
+    let desired = u16::try_from(content.len() + origin.len() + 2).unwrap_or(u16::MAX);
     let height = desired.min(max_height).max(4.min(area.height));
     let rect = centered_rect(area, width, height);
     frame.render_widget(Clear, rect);
 
-    let visible_height = usize::from(height.saturating_sub(2)).max(1);
+    if modal.mcp.is_some()
+        && (height < fixed + 5
+            || inner_width < 22
+            || origin.iter().any(|line| line.width() > inner_width))
+    {
+        let block = modal_block("MCP form".into(), theme.warning, theme).title_bottom("Esc skip");
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
+        frame.render_widget(Paragraph::new("Resize to answer"), inner);
+        return None;
+    }
+    let visible_height = usize::from(height.saturating_sub(2 + fixed)).max(1);
     let offset = if content.len() <= visible_height {
         0
     } else {
@@ -6491,6 +6529,10 @@ fn render_question_modal(
     } else {
         modal.progress_label()
     };
+    if modal.mcp.is_some() {
+        let stage = if review { "Review" } else { "Form" };
+        title = format!("MCP {transport} · {stage}");
+    }
     match (more_above, more_below) {
         (true, true) => title.push_str(" · ▲▼"),
         (true, false) => title.push_str(" · ▲"),
@@ -6534,6 +6576,14 @@ fn render_question_modal(
         "PgDn to read"
     } else if review && modal.drafts.iter().any(|d| !d.has_answer()) {
         "Enter fill missing"
+    } else if review && modal.mcp.is_some() {
+        if modal.drafts.last().is_some_and(|d| d.selected == [1]) {
+            "Enter send · Esc skip"
+        } else if inner_width >= 24 {
+            "Enter decline · Esc skip"
+        } else {
+            "Enter decline"
+        }
     } else if review {
         if inner_width >= 36 {
             "Enter submit · Tab revise · Esc skip"
@@ -6551,8 +6601,19 @@ fn render_question_modal(
         "Enter to continue"
     };
     let block = modal_block(title, theme.accent, theme).title_bottom(hint);
-    let inner = block.inner(rect);
+    let mut inner = block.inner(rect);
     frame.render_widget(block, rect);
+    if fixed != 0 {
+        frame.render_widget(
+            Paragraph::new(Text::from(origin)),
+            Rect {
+                height: fixed,
+                ..inner
+            },
+        );
+        inner.y += fixed;
+        inner.height -= fixed;
+    }
     if inner.height == 0 || inner.width == 0 {
         return None;
     }

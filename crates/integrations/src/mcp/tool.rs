@@ -1,6 +1,5 @@
 //! `opencode_core::tool::Tool` adapter for one discovered MCP tool.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,6 +7,7 @@ use async_trait::async_trait;
 use opencode_core::permission::PermissionAction;
 use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use super::client::McpClient;
 use super::protocol::McpToolDescriptor;
@@ -19,7 +19,7 @@ use super::{McpError, McpTransport};
 /// kept in [`McpTool::mcp_name`] and sent in `tools/call`. See the [module documentation](super)
 /// for naming, permission and error-mapping rules.
 pub struct McpTool {
-    active: AtomicBool,
+    retired: CancellationToken,
     pub(super) binding: uuid::Uuid,
     pub(super) app_uri: Option<String>,
     client: Arc<McpClient>,
@@ -40,7 +40,7 @@ impl McpTool {
         request_timeout: Duration,
     ) -> Self {
         Self {
-            active: AtomicBool::new(true),
+            retired: CancellationToken::new(),
             binding: uuid::Uuid::new_v4(),
             app_uri: descriptor.app_uri.clone(),
             client,
@@ -63,19 +63,110 @@ impl McpTool {
     }
 
     pub(super) fn retire(&self) {
-        self.active.store(false, Ordering::Release);
+        self.retired.cancel();
         if let Some(views) = &self.client.app_views {
             views.forget(self.binding);
         }
     }
 
     fn ensure_active(&self) -> Result<(), ToolError> {
-        if !self.active.load(Ordering::Acquire) {
+        if self.retired.is_cancelled() {
             return Err(ToolError::Other(
                 "MCP tool changed or its connection closed. Review the current tools before retrying.".into(),
             ));
         }
         Ok(())
+    }
+
+    // A continuation belongs to the original approved invocation. Never
+    // rediscover the server or call a replacement tool after waiting for the
+    // user. Time spent in the UI does not consume the transport budget.
+    async fn invoke(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        generation: u64,
+        handler: Option<&dyn super::McpFormHandler>,
+    ) -> Result<Value, ToolError> {
+        let mut reply = None;
+        let mut declined = false;
+        let mut remaining = self.request_timeout;
+        let mut review = Duration::from_secs(300);
+        const MAX_ROUNDS: usize = 3;
+        for attempt in 0..=MAX_ROUNDS {
+            self.ensure_active()?;
+            if attempt != 0 && self.client.session_generation() != generation {
+                return Err(ToolError::Other(
+                    "MCP connection changed. No form response sent.".into(),
+                ));
+            }
+            let start = tokio::time::Instant::now();
+            let call = self.client.call_tool(
+                &self.original_name,
+                input,
+                &self.parameters,
+                handler.is_some(),
+                reply.take(),
+                ctx,
+            );
+            let result = tokio::time::timeout(remaining, call)
+                .await
+                .map_err(|_| {
+                    ToolError::Timeout(format!(
+                        "MCP tool `{}` on server `{}` did not answer within {:?}",
+                        self.name, self.server, self.request_timeout
+                    ))
+                })?
+                .map_err(|err| {
+                    if attempt == 0 {
+                        tool_error_from_mcp(&err)
+                    } else {
+                        ToolError::Other("MCP server did not complete the form request.".into())
+                    }
+                })?;
+            remaining = remaining.saturating_sub(start.elapsed());
+            if result["resultType"] != "input_required" {
+                return Ok(result);
+            }
+            let Some(handler) = handler else {
+                return Err(ToolError::Other(
+                    "MCP form requires an interactive host.".into(),
+                ));
+            };
+            if declined || attempt == MAX_ROUNDS || remaining.is_zero() {
+                return Err(ToolError::Other(
+                    "Stopped repeated MCP form requests.".into(),
+                ));
+            }
+            self.ensure_active()?;
+            let round = super::forms::Round::parse(
+                &result,
+                super::McpFormOrigin {
+                    server: self.server.clone(),
+                    tool: self.original_name.clone(),
+                    transport: self.client.transport_kind,
+                },
+            )
+            .map_err(|err| ToolError::Other(err.into()))?;
+            let start = tokio::time::Instant::now();
+            let response =
+                tokio::time::timeout(review, round.ask(handler, ctx.session_id, &ctx.call_id))
+                    .await
+                    .map_err(|_| {
+                        ToolError::Timeout("MCP form expired. No pending answers sent.".into())
+                    })??;
+            review = review.saturating_sub(start.elapsed());
+            declined = response.declined;
+            reply = Some(response);
+            // Resume only after a fresh cancellation check. A ready broker
+            // future and a cancelled owner can wake on the very same tick.
+            if ctx.cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+        }
+        Err(ToolError::Other(
+            "Stopped repeated MCP form requests.".into(),
+        ))
     }
 
     /// Configured MCP server name that owns this tool.
@@ -117,6 +208,55 @@ impl Tool for McpTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.execute_for(args, ctx, None).await
+    }
+}
+
+struct InteractiveTool {
+    tool: Arc<McpTool>,
+    handler: Arc<dyn super::McpFormHandler>,
+}
+
+#[async_trait]
+impl Tool for InteractiveTool {
+    fn name(&self) -> &str {
+        self.tool.name()
+    }
+    fn definition(&self) -> ToolDefinition {
+        self.tool.definition()
+    }
+    fn permission_action(&self) -> Option<PermissionAction> {
+        self.tool.permission_action()
+    }
+    fn is_read_only(&self) -> bool {
+        self.tool.is_read_only()
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.tool
+            .execute_for(args, ctx, Some(self.handler.as_ref()))
+            .await
+    }
+}
+
+impl McpTool {
+    pub(super) fn interactive(
+        self: &Arc<Self>,
+        handler: Arc<dyn super::McpFormHandler>,
+    ) -> Arc<dyn Tool> {
+        Arc::new(InteractiveTool {
+            tool: self.clone(),
+            handler,
+        })
+    }
+
+    async fn execute_for(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+        handler: Option<&dyn super::McpFormHandler>,
+    ) -> Result<ToolOutput, ToolError> {
+        ctx.ensure_writable()?;
         self.ensure_active()?;
         // The MCP `arguments` field must be a JSON object; `serde_json` supplies the contract's
         // `Invalid arguments: <serde_error>` message for any other JSON shape.
@@ -142,23 +282,11 @@ impl Tool for McpTool {
         self.ensure_active()?;
         let generation = self.client.session_generation();
         let input = Value::Object(arguments);
-        let call = self
-            .client
-            .call_tool(&self.original_name, &input, &self.parameters);
-        // Per-call timeout (T57): a server that stops answering never parks the turn forever.
-        let bounded = tokio::time::timeout(self.request_timeout, call);
         let result = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-            result = bounded => match result {
-                Ok(result) => result.map_err(|error| tool_error_from_mcp(&error))?,
-                Err(_) => {
-                    return Err(ToolError::Timeout(format!(
-                        "MCP tool `{}` on server `{}` did not answer within {:?}",
-                        self.name, self.server, self.request_timeout
-                    )))
-                }
-            },
+            _ = self.retired.cancelled() => return Err(ToolError::Other("MCP tool changed or its connection closed. Review the current tools before retrying.".into())),
+            result = self.invoke(&input,ctx,generation,handler) => result?,
         };
         let outcome = super::protocol::parse_tool_call_result(&result)
             .map_err(|error| tool_error_from_mcp(&error))?;

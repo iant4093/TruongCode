@@ -37330,6 +37330,7 @@ mod local_context;
 mod local_features;
 mod markdown_export;
 mod mcp_apps;
+mod mcp_forms;
 mod model_choice;
 mod model_setup;
 mod move_review;

@@ -134,12 +134,14 @@ pub(crate) fn server_request_reply(value: &Value) -> Option<Value> {
 
 /// One server-initiated JSON-RPC notification (T87), normalized for the manager.
 ///
-/// Only the four catalog/resource notifications the client reacts to are distinguished; every
-/// other notification (`notifications/message`, `notifications/progress`,
+/// Only progress and catalog/resource notifications are distinguished here. Every
+/// other notification (`notifications/message`,
 /// `notifications/cancelled`, …) and any notification with malformed `params` becomes
 /// [`McpNotification::Ignored`] so it can never fail the connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum McpNotification {
+    /// No server-supplied message text enters a progress update.
+    Progress(super::progress::Sample),
     /// `notifications/tools/list_changed`: the server's tool list changed.
     ToolsListChanged,
     /// `notifications/prompts/list_changed`: prompt definitions changed.
@@ -173,6 +175,9 @@ pub(crate) fn notification_parts(value: &Value) -> Option<(&str, &Value)> {
 /// ignored rather than treated as a change for an arbitrary/bogus URI.
 pub(crate) fn parse_notification(method: &str, params: &Value) -> McpNotification {
     match method {
+        "notifications/progress" => super::progress::Sample::parse(params)
+            .map(McpNotification::Progress)
+            .unwrap_or(McpNotification::Ignored),
         "notifications/tools/list_changed" => McpNotification::ToolsListChanged,
         "notifications/prompts/list_changed" => McpNotification::PromptsListChanged,
         "notifications/resources/list_changed" => McpNotification::ResourcesListChanged,

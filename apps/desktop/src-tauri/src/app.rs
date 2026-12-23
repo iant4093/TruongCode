@@ -10960,6 +10960,9 @@ async fn build_runtime(
     // Present on every AppRuntime build (including tests); never added by the
     // CLI/TUI `Runtime::build`, which has no UI to answer it.
     if let Some(questions) = &options.questions {
+        runtime.attach_mcp_form_handler(Arc::new(crate::questions::DesktopMcpForms(Arc::clone(
+            questions,
+        ))));
         runtime
             .tools
             .push(Arc::new(crate::question_tools::QuestionTool::new(

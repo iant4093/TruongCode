@@ -26,6 +26,8 @@
 import { useLayoutEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ChevronDown, ChevronLeft, ChevronUp, CircleHelp, Loader2 } from 'lucide-react';
 import type { QuestionPage } from '../lib/questionDrafts';
+import { unconfirmed } from '../lib/mcpForm';
+import { McpFormNotice, McpFormSource } from './McpForm';
 import { QuestionReview, QuestionSteps } from './QuestionReview';
 import type { PendingQuestion, QuestionAnswerInput, QuestionPrompt } from '../contract';
 import { replyStatusMessage, type ReplyStatus } from '../lib/pendingReply';
@@ -33,6 +35,8 @@ import { questionSubmitKeyNote, type QuestionSubmitKey } from '../lib/preference
 import {
   buildQuestionAnswers,
   emptyDrafts,
+  draftsComplete,
+  isPendingQuestionPayload,
   hasDisallowedControl,
   questionEnterAction,
   questionNavigation,
@@ -54,6 +58,8 @@ export interface QuestionDockProps {
   obscured?: boolean;
   /** This fallback belongs to another chat while the visible one has no question. */
   background?: boolean;
+  conflicted?: boolean;
+  onReturn?: () => void;
   onDraft?: (page: QuestionPage) => void;
   /** Number of requests in the host queue, including this one. */
   pendingCount: number;
@@ -94,7 +100,19 @@ function keepExternalFocus(root: HTMLElement | null) {
   return active instanceof HTMLTextAreaElement && (active.value.length > 0 || active.dataset.composing === 'true');
 }
 
-export function QuestionDock({
+export function QuestionDock(props: QuestionDockProps) {
+  if (props.conflicted) return <McpFormNotice conflict />;
+  if ('mcp' in props.pending) {
+    if (!isPendingQuestionPayload(props.pending)) return <McpFormNotice conflict />;
+    // Unmount the entire editor, including hidden tabs, on handoff. Only
+    // unconfirmed field drafts live outside of it.
+    if (props.obscured) return null;
+    if (props.background) return <McpFormNotice onReturn={props.onReturn} />;
+  }
+  return <QuestionEditor key={props.pending.id} {...props} />;
+}
+
+function QuestionEditor({
   pending,
   pendingCount,
   saved,
@@ -110,7 +128,11 @@ export function QuestionDock({
   submitKey = 'enter',
   isMac = detectMacPlatform(),
 }: QuestionDockProps) {
-  const [page, setPage] = useState<QuestionPage>(() => saved ?? { drafts: emptyDrafts(pending), index: 0 });
+  const mcp = pending.mcp;
+  const [page, setPage] = useState<QuestionPage>(() => {
+    if (saved) return mcp ? unconfirmed(saved) : saved;
+    return { drafts: emptyDrafts(pending), index: 0 };
+  });
   const { drafts, index } = page;
   const [minimized, setMinimized] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<number, string>>({});
@@ -119,14 +141,18 @@ export function QuestionDock({
   const readyAt = useRef(0);
   const baseId = useId();
   const total = pending.questions.length;
-  const multi = total > 1;
+  const multi = total > 1 || !!mcp;
   const review = multi && index === total;
   const recovering = progress && progress.phase !== 'sending';
+  const decision = drafts[total - 1]?.selected[0];
+  const decline = !!mcp && decision === 0;
+  const share = !!mcp && review && decision === 1 && draftsComplete(pending, drafts) &&
+    !Object.values(fieldErrors).includes(blockedEdit);
 
   useLayoutEffect(() => {
     // A request can arrive while the user is still typing in the composer.
     // Give submit and numeric shortcuts a short pause unless they interact.
-    readyAt.current = saved ? 0 : performance.now() + 800;
+    readyAt.current = saved && !mcp ? 0 : performance.now() + 800;
     const previous = document.activeElement;
     const root = rootRef.current;
     return () => {
@@ -157,14 +183,25 @@ export function QuestionDock({
 
   useLayoutEffect(() => {
     if (!minimized && !obscured && !keepExternalFocus(rootRef.current)) {
-      focusQuestion(index, focusTab.current);
+      if (mcp && readyAt.current && !focusTab.current) {
+        // Never land directly in an untrusted text field on arrival.
+        rootRef.current?.querySelector<HTMLElement>('.mcp-form-source')?.focus({ preventScroll: true });
+      } else focusQuestion(index, focusTab.current);
     }
     focusTab.current = false;
   }, [index, minimized, obscured, background]);
 
+  useLayoutEffect(() => {
+    if (mcp && error && !obscured && !minimized && !keepExternalFocus(rootRef.current)) {
+      const pane = rootRef.current?.querySelector('.question-panes');
+      if (pane) pane.scrollTop = 0;
+      rootRef.current?.querySelector<HTMLElement>('.question-dock-error')?.focus({ preventScroll: true });
+    }
+  }, [error]);
+
   function save(next: QuestionPage) {
     setPage(next);
-    onDraft?.(next);
+    onDraft?.(mcp ? unconfirmed(next) : next);
   }
 
   function choose(at: number, tab = false) {
@@ -172,18 +209,21 @@ export function QuestionDock({
     readyAt.current = 0;
     if (at === index) return focusQuestion(at, tab);
     focusTab.current = tab;
-    save({ drafts, index: at });
+    const next = { drafts, index: at };
+    save(mcp && at < total ? unconfirmed(next) : next);
   }
 
   function rejectEdit(at: number) {
     if (busy || obscured || minimized || at !== index) return;
+    if (mcp) save(unconfirmed(page));
     setFieldErrors((current) => ({ ...current, [at]: blockedEdit }));
   }
 
   function updateDraft(index: number, next: QuestionDraft) {
     if (busy || obscured) return;
     if (next.other && hasDisallowedControl(next.custom)) return rejectEdit(index);
-    save({ index: page.index, drafts: drafts.map((draft, i) => i === index ? next : draft) });
+    const edited = { index: page.index, drafts: drafts.map((draft, i) => i === index ? next : draft) };
+    save(mcp && index !== total - 1 ? unconfirmed(edited) : edited);
     setFieldErrors((current) => {
       if (!(index in current)) return current;
       const copy = { ...current };
@@ -195,6 +235,7 @@ export function QuestionDock({
 
   function advance() {
     if (busy) return;
+    if (mcp && review) return;
     if (!multi || review) return submitDock();
     if (fieldErrors[index] === blockedEdit) return focusQuestion(index);
     const error = validateQuestionDraft(pending.questions[index], drafts[index]);
@@ -208,6 +249,7 @@ export function QuestionDock({
 
   function submitDock() {
     if (busy || obscured || minimized) return;
+    if (mcp && !share) return;
     // A rejected edit leaves a potentially valid *older* draft. Do not
     // submit it in response to a trailing Enter or a jump to review.
     const blocked = drafts.findIndex((_, i) => fieldErrors[i] === blockedEdit);
@@ -225,12 +267,13 @@ export function QuestionDock({
       return;
     }
     setFieldErrors({});
+    if (mcp) save(unconfirmed(page));
     onSubmit(result.answers);
   }
 
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    submitDock();
+    if (!mcp) submitDock();
   }
 
   /**
@@ -238,6 +281,19 @@ export function QuestionDock({
    * mode rules; this only maps the DOM target and performs the action.
    */
   function handleFormKeyDown(event: ReactKeyboardEvent<HTMLFormElement>) {
+    if (mcp && (event.key === 'Enter' || event.key === ' ') &&
+        (event.repeat || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) &&
+        !(event.target instanceof HTMLTextAreaElement)) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (mcp && review && (event.key === 'Enter' || event.key === ' ') &&
+        (event.ctrlKey || event.altKey || event.shiftKey || event.metaKey)) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     if (obscured || minimized || event.defaultPrevented || event.nativeEvent.isComposing ||
         event.nativeEvent.keyCode === 229) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
@@ -303,10 +359,12 @@ export function QuestionDock({
 
   function handleSkip() {
     if (busy || obscured || minimized) return;
+    if (mcp) save(unconfirmed(page));
     onSkip();
   }
 
   const actionKey = submitKey === 'enter' ? 'Enter' : isMac ? '⌘Enter' : 'Ctrl+Enter';
+  const alert = error && <p className="question-error question-dock-error" role="alert" tabIndex={mcp ? -1 : undefined}>{error}</p>;
   const toggleLabel = (minimized ? 'Expand ' : 'Minimize ') + (multi ? 'questions' : 'question');
   return (
     <section
@@ -315,10 +373,12 @@ export function QuestionDock({
       className={`question-dock${busy ? ' is-busy' : ''}`}
       data-question-dock
       data-question-multi={multi || undefined}
+      data-mcp-form={!!mcp || undefined}
+      aria-describedby={mcp && !minimized ? baseId + '-source' : undefined}
       data-minimized={minimized || undefined}
       data-question-id={pending.id}
       data-background={background || undefined}
-      aria-label={questionTitle(pending) + (background ? " from another chat" : " from the agent")}
+      aria-label={mcp ? 'MCP form' : questionTitle(pending) + (background ? " from another chat" : " from the agent")}
       aria-busy={(busy && !recovering) || undefined}
     >
       <header className="question-dock-head">
@@ -327,7 +387,7 @@ export function QuestionDock({
             <CircleHelp size={16} strokeWidth={1.8} />
           </span>
           <h2 className="question-dock-title">
-            {background
+            {mcp ? <>MCP <span className="mcp-form-word">form </span>· {mcp.transport === 'stdio' ? 'stdio' : 'Streamable HTTP'}</> : background
               ? <><span className="question-dock-kind">{questionTitle(pending)} from </span>another chat</>
               : questionTitle(pending)}
           </h2>
@@ -343,7 +403,11 @@ export function QuestionDock({
             onKeyDown={(event) => {
               if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
             }}
-            onClick={(event) => { if (event.detail < 2) setMinimized(!minimized); }}>
+            onClick={(event) => {
+              if (event.detail >= 2) return;
+              if (mcp && !minimized) save(unconfirmed(page));
+              setMinimized(!minimized);
+            }}>
             {minimized ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
           </button>
         </div>
@@ -362,16 +426,19 @@ export function QuestionDock({
         onInputCapture={() => { readyAt.current = 0; }}
         noValidate
       >
+        {mcp && <McpFormSource origin={mcp} id={baseId + '-source'} />}
         {multi && <QuestionSteps
           baseId={baseId} pending={pending} drafts={drafts} index={index} busy={busy}
           onChoose={(at) => choose(at, true)}
         />}
         <div className="question-panes">
+          {mcp && alert}
           {pending.questions.map((prompt, index) => (
             <div key={index} hidden={index !== page.index}
               role={multi ? 'tabpanel' : undefined} id={baseId + '-panel-' + index}
               aria-labelledby={multi ? baseId + '-step-' + index : undefined}>
-              <QuestionField
+              {(!mcp || index === page.index) && <QuestionField
+                mcp={!!mcp}
                 prompt={prompt}
                 index={index}
                 total={total}
@@ -381,22 +448,19 @@ export function QuestionDock({
                 busy={busy}
                 onChange={(next) => updateDraft(index, next)}
                 onInvalidEdit={() => rejectEdit(index)}
-              />
+              />}
             </div>
           ))}
           {multi && (
             <div role="tabpanel" className="question-review-panel" tabIndex={-1} hidden={!review}
               id={baseId + '-panel-' + total} aria-labelledby={baseId + '-step-' + total}>
+              {review && decline && <p className="question-hint">Declining sends no answers.</p>}
               {review && <QuestionReview pending={pending} drafts={drafts} busy={busy} onChoose={choose} />}
             </div>
           )}
         </div>
 
-        {error !== null && error.length > 0 && (
-          <p className="question-error question-dock-error" role="alert">
-            {error}
-          </p>
-        )}
+        {!mcp && alert}
 
         <div className="question-actions">
           {multi && !busy && (
@@ -410,6 +474,17 @@ export function QuestionDock({
             <button type="button" key="advance" className="button button-primary question-next"
               onClick={(event) => { if (event.detail < 2) advance(); }}>
               {index + 1 < total ? 'Next' : 'Review'}
+            </button>
+          ) : mcp && !busy ? (
+            <button type="button" key="mcp-decision" className="button button-primary question-submit"
+              disabled={!decline && !share} aria-describedby={baseId + '-source'}
+              aria-label={decline ? 'Decline' : total === 1 ? 'Send agreement' : 'Send answers'}
+              onClick={(event) => {
+                if (event.detail > 1 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+                if (decline) handleSkip();
+                else submitDock();
+              }}>
+              {decline ? 'Decline' : <>Send<span className="mcp-form-action-detail">{total === 1 ? ' agreement' : ' answers'}</span></>}
             </button>
           ) : (
             <button type="submit" key="submit" className="button button-primary question-submit" disabled={busy}
@@ -444,7 +519,7 @@ export function QuestionDock({
           ) : (
             <>
               <span className="question-keys-hint" data-question-keys-hint>
-                {multi ? actionKey + (review ? ' submits' : ' continues') : questionSubmitKeyNote(submitKey, isMac)}
+                {mcp && review ? 'Review before sending' : multi ? actionKey + (review ? ' submits' : ' continues') : questionSubmitKeyNote(submitKey, isMac)}
               </span>
               <span className="question-actions-hint">
                 Skip tells the agent to continue without these answers — the turn is not cancelled.
@@ -458,6 +533,7 @@ export function QuestionDock({
 }
 
 function QuestionField({
+  mcp,
   prompt,
   index,
   total,
@@ -468,6 +544,7 @@ function QuestionField({
   onChange,
   onInvalidEdit,
 }: {
+  mcp: boolean;
   prompt: QuestionPrompt;
   index: number;
   total: number;
@@ -531,9 +608,16 @@ function QuestionField({
                 aria-keyshortcuts={String(optionIndex + 1)}
                 checked={checked}
                 disabled={busy}
-                onChange={(event) =>
-                  onChange(selectOption(draft, prompt, optionIndex, event.target.checked))
-                }
+                onChange={(event) => {
+                  const next = selectOption(draft, prompt, optionIndex, event.target.checked);
+                  if (mcp && prompt.multiple && next.selected.length > 1) {
+                    // The host reserves this label for omission. It cannot
+                    // coexist with values, even in a multi-select field.
+                    next.selected = option.label === 'Leave out' ? [optionIndex] :
+                      next.selected.filter(i => prompt.options[i].label !== 'Leave out');
+                  }
+                  onChange(next);
+                }}
               />
               <span className="question-option-body">
                 <span className="question-option-label">{option.label}</span>
@@ -561,7 +645,7 @@ function QuestionField({
                 onChange={(event) => onChange(toggleOther(draft, prompt, event.target.checked))}
               />
               <span className="question-option-body">
-                <span className="question-option-label">Other…</span>
+                <span className="question-option-label">{mcp ? 'Enter a value' : 'Other…'}</span>
               </span>
             </label>
             <textarea
@@ -616,9 +700,9 @@ export function QuestionBanner({
         <CircleHelp size={16} strokeWidth={1.8} />
       </span>
       <span className="question-banner-copy">
-        <strong>{questionTitle(pending)} from the agent</strong>
+        <strong>{pending.mcp ? 'MCP form' : questionTitle(pending) + ' from the agent'}</strong>
         <span>
-          {pending.questions.length === 1
+          {pending.mcp ? 'Return to the requesting chat to review.' : pending.questions.length === 1
             ? pending.questions[0]?.question ?? ''
             : `${pending.questions.length} questions are waiting for your answer.`}
         </span>

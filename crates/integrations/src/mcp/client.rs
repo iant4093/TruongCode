@@ -36,6 +36,7 @@ pub(crate) struct InitializeOutcome {
 
 /// One initialized MCP session bound to a single server.
 pub(crate) struct McpClient {
+    progress: Arc<super::progress::Registry>,
     pub(super) app_views: Option<Arc<super::app_views::Store>>,
     server: String,
     transport: Arc<dyn RpcTransport>,
@@ -54,9 +55,11 @@ impl McpClient {
         transport_kind: McpTransport,
         modern: bool,
         app_views: Option<Arc<super::app_views::Store>>,
+        progress: Arc<super::progress::Registry>,
     ) -> Self {
         Self {
             app_views,
+            progress,
             server,
             transport,
             transport_kind,
@@ -69,6 +72,17 @@ impl McpClient {
         method: &str,
         params: Value,
         schema: Option<&Value>,
+    ) -> Result<Value, McpError> {
+        self.send(method, params, schema, false, None).await
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        params: Value,
+        schema: Option<&Value>,
+        forms: bool,
+        progress: Option<super::progress::Lease<'_>>,
     ) -> Result<Value, McpError> {
         let mut params = if self.modern {
             modern::params(params)
@@ -84,12 +98,25 @@ impl McpClient {
                 super::app_views::advertise(&mut params["capabilities"]);
             }
         }
+        let interactive = forms && self.modern && method == "tools/call";
+        if interactive {
+            params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["elicitation"] =
+                json!({"form": {}});
+        }
+        if let Some(lease) = &progress {
+            params["_meta"]["progressToken"] = Value::String(lease.token());
+        }
         let result = self.transport.request(method, Some(params), schema).await?;
-        if self.modern
-            && result
-                .get("resultType")
-                .is_some_and(|kind| kind != "complete")
-        {
+        drop(progress);
+        // A legacy result may carry arbitrary extension fields. It must
+        // never opt itself into an interactive, replayable tool call.
+        if result.get("resultType").is_some_and(|kind| {
+            if kind == "input_required" {
+                !interactive
+            } else {
+                self.modern && kind != "complete"
+            }
+        }) {
             return Err(McpError::Protocol(format!(
                 "MCP {method} requires an unsupported additional interaction"
             )));
@@ -418,18 +445,23 @@ impl McpClient {
     }
 
     /// Call one MCP tool by its original (un-namespaced) name.
-    pub(crate) async fn call_tool(
+    pub(super) async fn call_tool(
         &self,
         tool: &str,
         arguments: &Value,
         schema: &Value,
+        forms: bool,
+        response: Option<super::forms::Reply>,
+        ctx: &opencode_core::tool::ToolContext,
     ) -> Result<Value, McpError> {
-        self.request(
-            "tools/call",
-            json!({ "name": tool, "arguments": arguments }),
-            Some(schema),
-        )
-        .await
+        let mut params = json!({ "name": tool, "arguments": arguments });
+        let response_round = response.is_some();
+        if let Some(response) = response {
+            response.attach(&mut params);
+        }
+        let lease = self.progress.bind(ctx, response_round);
+        self.send("tools/call", params, Some(schema), forms, Some(lease))
+            .await
     }
 
     pub(super) async fn app_resource(&self, uri: &str) -> Result<Value, McpError> {

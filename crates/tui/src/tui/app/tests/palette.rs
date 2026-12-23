@@ -243,6 +243,7 @@ async fn prompt_ownership_interrupts_palettes_and_blocks_stale_or_busy_submissio
                 scope: EnvSecretScope::Project,
             }),
             _ => host.state.present_question(PendingQuestion {
+                mcp: None,
                 id: Uuid::new_v4(),
                 session_id,
                 call_id: "ask".into(),

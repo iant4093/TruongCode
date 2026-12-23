@@ -700,6 +700,7 @@ fn composer_newlines_leave_higher_priority_shell_leader_and_modal_owners_in_char
         assert!(state.pending_permission.is_some());
         state.pending_permission = None;
         state.present_question(crate::questions::PendingQuestion {
+            mcp: None,
             id: Uuid::new_v4(),
             session_id,
             call_id: "ask".into(),

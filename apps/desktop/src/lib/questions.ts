@@ -20,6 +20,7 @@ import type {
   QuestionResolvedEvent,
 } from '../contract';
 import type { QuestionSubmitKey } from './preferences';
+import { validMcpForm } from './mcpForm';
 
 /** Maximum characters of a free-form "Other…" answer (mirrors the backend). */
 export const QUESTION_CUSTOM_MAX_CHARS = 500;
@@ -145,7 +146,7 @@ export function isPendingQuestionPayload(value: unknown): value is PendingQuesti
   if (!Array.isArray(candidate.questions) || !candidate.questions.length || candidate.questions.length > 8) {
     return false;
   }
-  return candidate.questions.every((item) => {
+  const valid = candidate.questions.every((item) => {
     if (typeof item !== 'object' || item === null) return false;
     const question = item as Record<string, unknown>;
     return (
@@ -164,24 +165,28 @@ export function isPendingQuestionPayload(value: unknown): value is PendingQuesti
       })
     );
   });
+  return valid && (!('mcp' in candidate) || (Object.hasOwn(candidate, 'mcp') &&
+    validMcpForm(candidate.mcp, candidate.questions as QuestionPrompt[])));
 }
 
 /** Only the bounded question contract crosses from the event into a draft.
  * Capture nested choices so a caller cannot retarget selected indices later. */
-function captureQuestion({ id, created_at, session_id, call_id, questions }: PendingQuestion): PendingQuestion {
+function captureQuestion({ id, created_at, session_id, call_id, questions, mcp }: PendingQuestion): PendingQuestion {
   const prompts = questions.map(({ header, question, multiple = false, custom = true, options }) => {
     const choices = options.map(({ label, description }) => Object.freeze({ label, description }));
     Object.freeze(choices);
     return Object.freeze({ header, question, multiple, custom, options: choices });
   });
   Object.freeze(prompts);
-  return Object.freeze({ id, created_at, session_id, call_id, questions: prompts });
+  const origin = mcp && Object.freeze({ server: mcp.server, tool: mcp.tool, transport: mcp.transport });
+  return Object.freeze({ id, created_at, session_id, call_id, questions: prompts, ...(origin && { mcp: origin }) });
 }
 
 /** Tauri may reorder JSON keys. Compare exactly what the user is answering. */
 export function sameQuestionRequest(a: PendingQuestion, b: PendingQuestion): boolean {
   return a === b || (a.id === b.id && a.session_id === b.session_id && a.call_id === b.call_id &&
     a.created_at === b.created_at && a.questions.length === b.questions.length &&
+    a.mcp?.server === b.mcp?.server && a.mcp?.tool === b.mcp?.tool && a.mcp?.transport === b.mcp?.transport &&
     a.questions.every((prompt, index) => {
       const next = b.questions[index];
       return prompt.question === next.question && prompt.header === next.header &&

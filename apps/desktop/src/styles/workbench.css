@@ -16698,6 +16698,27 @@ button.file-viewer-ln[aria-pressed="true"] {
    and dark aware): readable measure with room for tables/code to scroll. */
 .file-preview-markdown-wrap { position: relative; }
 
+.file-link-tip {
+  position: absolute;
+  z-index: 2;
+  inset: auto auto 6px 8px;
+  max-width: min(520px, calc(100% - 16px));
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 16px;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+}
+
+.file-link-tip[data-top] { bottom: auto; top: 6px; }
+
 .file-preview-link-notice {
   position: absolute;
   z-index: 3;
@@ -25589,6 +25610,107 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
   line-height: 1.4;
 }
 
+/* The host-supplied MCP route stays separate from server prompts. Long
+   names and consecutive spaces identify different recipients. */
+.question-dock[data-mcp-form]:not([data-minimized]) {
+  min-height: 0;
+  max-height: clamp(274px, calc(100dvh / var(--ui-zoom, 1) - 156px), 520px);
+  flex-shrink: 0;
+}
+
+.question-dock[data-mcp-form] .question-panes {
+  min-height: 62px;
+}
+
+.question-dock[data-mcp-form] .question-text,
+.question-dock[data-mcp-form] .question-option-body,
+.mcp-form-route bdi {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.mcp-form-source {
+  flex-shrink: 0;
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.mcp-form-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 14px;
+}
+
+.mcp-form-route > span + span::before {
+  content: " · ";
+}
+
+.mcp-form-route bdi {
+  word-break: break-all;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+
+.mcp-form-source p {
+  margin: 4px 0 0;
+}
+
+.mcp-form-source strong {
+  color: var(--warn-text);
+}
+
+.mcp-form-notice {
+  margin-bottom: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-card);
+  font-size: 12px;
+  justify-content: space-between;
+}
+
+.question-dock[data-mcp-form] .question-error {
+  color: var(--danger-text);
+}
+
+@container question-dock (max-width: 315px) {
+  .question-dock[data-mcp-form] .question-dock-title {
+    white-space: normal;
+    font-size: 12px;
+  }
+  .mcp-form-word {
+    display: none;
+  }
+}
+
+@container question-dock (max-width: 525px) {
+  .mcp-form-source {
+    font-size: 11px;
+    line-height: 1.25;
+  }
+  .mcp-form-source p span {
+    display: none;
+  }
+}
+
+@container question-dock (max-width: 215px) {
+  .question-dock[data-mcp-form] .question-dock-title {
+    font-size: 11px;
+  }
+  .question-dock[data-mcp-form] .question-panes {
+    min-height: 42px;
+  }
+  .question-dock[data-mcp-form] :is(.question-submit, .question-next) {
+    font-size: 11px;
+  }
+  .mcp-form-action-detail {
+    display: none;
+  }
+}
+
 /* Persistent pending-question banner for non-workbench views (Home/Search/
    Settings). The event normally switches to the workbench; this appears if the
    user navigates away while the agent is still waiting. */
@@ -25716,13 +25838,13 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
   .question-dock:has(.question-recovery) .question-steps {
     display: none;
   }
-  .question-dock:not([data-minimized], [data-background]) .question-dock-head:not(:has(.question-dock-queue)) {
+  .question-dock:not([data-minimized], [data-background], [data-mcp-form]) .question-dock-head:not(:has(.question-dock-queue)) {
     position: absolute;
     top: 6px;
     right: 9px;
     z-index: 1;
   }
-  .question-dock:not([data-minimized], [data-background]) .question-dock-head:not(:has(.question-dock-queue))
+  .question-dock:not([data-minimized], [data-background], [data-mcp-form]) .question-dock-head:not(:has(.question-dock-queue))
     :is(.question-dock-icon, .question-dock-title),
   .question-dock[data-question-multi] .question-header,
   .question-dock-sub,
@@ -25736,7 +25858,7 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
   .question-dock-form {
     gap: 4px;
   }
-  .question-dock:not(:has(.question-dock-queue)) .question-steps,
+  .question-dock:not([data-mcp-form], :has(.question-dock-queue)) .question-steps,
   .question-dock:not([data-question-multi]):not(:has(.question-dock-queue)) .question-legend {
     padding-right: 30px;
   }

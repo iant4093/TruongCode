@@ -789,6 +789,7 @@ async fn foreground_question_replaces_review_and_permission_aborts_only_the_side
     submit_draft(&mut host, "/btw before the form").await;
     assert!(draw(&mut host).contains("Ctrl+Y"));
     host.state.present_question(PendingQuestion {
+        mcp: None,
         id: Uuid::new_v4(),
         session_id,
         call_id: "ask".into(),

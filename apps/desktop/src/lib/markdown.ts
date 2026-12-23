@@ -33,6 +33,8 @@ export interface MarkdownOptions {
   sessionMention?: SessionMentionRenderOptions;
   /** Transcript links route through the guarded workspace viewer. */
   workspace?: string;
+  /** A file preview supplies its own destination hint, never an authored title. */
+  previewLinks?: boolean;
 }
 
 /** Label/tooltip providers for the Markdown session-link extension (T44). */
@@ -308,6 +310,7 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
   }
   const highlight = options.highlight;
   const sessionMention = options.sessionMention;
+  let linkDepth = 0;
   const marked = new Marked({
     gfm: true,
     breaks: false,
@@ -322,7 +325,9 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
         return renderCodeBlock(code.text, lang ?? '', highlight, code.complete);
       },
       link({ href, title, tokens }) {
+        linkDepth++;
         const inner = this.parser.parseInline(tokens);
+        linkDepth--;
         if (!href) {
           return inner;
         }
@@ -335,14 +340,14 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
           return '<button type="button" class="md-reply-link" data-reply-link="' + escapeHtml(href) +
             '" title="' + escapeHtml(label) + '">' + inner + '</button>';
         }
-        const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
+        const titleAttr = title && !options.previewLinks ? ` title="${escapeHtml(title)}"` : '';
         return `<a href="${escapeHtml(href)}"${titleAttr}>${inner}</a>`;
       },
       image({ href, title, text }) {
         if (!href) {
           return escapeHtml(text ?? '');
         }
-        const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
+        const titleAttr = title && !(options.previewLinks && linkDepth) ? ` title="${escapeHtml(title)}"` : '';
         return `<img src="${escapeHtml(href)}" alt="${escapeHtml(text ?? '')}"${titleAttr} loading="lazy">`;
       },
     },

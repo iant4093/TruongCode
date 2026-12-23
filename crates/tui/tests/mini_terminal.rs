@@ -2,6 +2,8 @@
 //! provider account, saved prompts or user clipboard are involved.
 #![cfg(unix)]
 
+#[path = "support/mcp_form.rs"]
+mod mcp_form;
 mod support;
 
 use opencode_core::{normalize_path, Message, Role};
@@ -7856,6 +7858,112 @@ fn terminal_short_message_jumps_repaint_each_target_and_return_to_the_live_promp
                 "{primary}"
             );
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_mcp_form_review_is_private_and_requires_a_fresh_send() {
+    use mcp_form::{ANSWER, QUESTION, STATE};
+
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        fs::write(paths.global_config, mcp_form::config()).unwrap();
+        let cassette = root.join("mcp-review.jsonl");
+        fs::write(
+            &cassette,
+            approval_cassette("calendar_choose", serde_json::json!({})),
+        )
+        .unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if mini {
+            Pty::launch(root, server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root, server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"ask for a local review\r");
+        if mini {
+            term.wait(ENTER);
+        }
+        term.wait(QUESTION);
+        term.wait("\x1b[?25l");
+        let origin = |term: &mut Pty, stage: &str| {
+            term.wait(stage);
+            term.wait("Server  calendar");
+            term.wait("Tool  choose");
+            term.wait("Answers go to this MCP server. Never enter secrets.");
+        };
+        term.resize(34, 118);
+        origin(&mut term, "MCP stdio · Form");
+        term.wait(QUESTION);
+        term.wait("\x1b[?25l");
+        term.send(format!("\x1b[200~{ANSWER}\x1b[201~").as_bytes());
+        term.wait(ANSWER);
+        term.wait("\x1b[?25l");
+        term.send(b"\r\r");
+        term.wait("Decline");
+        term.wait("\x1b[?25l");
+        term.send(b"2\r");
+        term.wait("◉");
+        term.wait("\x1b[?25l");
+        term.resize(32, 116);
+        origin(&mut term, "MCP stdio · Form");
+        // Number, radio and label use different colors. Remove SGR only,
+        // retaining any cursor move or gap between these exact cells.
+        let from = term.mark;
+        term.wait("Send to calendar");
+        term.wait("\x1b[?25l");
+        let frame = String::from_utf8_lossy(&term.bytes[from..term.mark]);
+        let mut parts = frame.split("\x1b[");
+        let mut cells = parts.next().unwrap().to_owned();
+        for part in parts {
+            let suffix =
+                part.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';' || c == ':');
+            if let Some(text) = suffix.strip_prefix('m') {
+                cells.push_str(text);
+            } else {
+                cells.push_str("\x1b[");
+                cells.push_str(part);
+            }
+        }
+        assert!(cells.contains("2 ◉ Send to calendar"), "{cells:?}");
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\r\r");
+        term.wait("Review");
+        term.wait(ANSWER);
+        term.wait("\x1b[?25l");
+        term.resize(30, 120);
+        origin(&mut term, "MCP stdio · Review");
+        term.wait(QUESTION);
+        term.wait(ANSWER);
+        term.wait("Send to calendar");
+        term.wait("Enter send · Esc skip");
+        term.wait("\x1b[?25l");
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\r");
+        wait_for_approval_reply(&mut term, mini);
+        term.shutdown();
+        assert_eq!(server.request_count(), 2);
+        let requests = server.recorded_requests();
+        assert!(requests[1].body.contains("confirmed note"));
+        let primary = Pty::primary(&term.bytes);
+        for private in [QUESTION, ANSWER, STATE] {
+            assert!(!primary.contains(private));
+            assert!(requests
+                .iter()
+                .all(|request| !request.body.contains(private)));
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains(STATE));
+        assert!(!primary.contains("MCP stdio") && !primary.contains("Enter send"));
+        assert!(primary.contains("\x1b[?25h"));
+        server.shutdown().await;
     }
 }
 

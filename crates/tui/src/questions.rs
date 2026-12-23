@@ -45,6 +45,8 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+pub(crate) mod mcp;
+
 /// Stable tool name used in tool-call JSON and model instructions.
 pub const QUESTION_TOOL_NAME: &str = "question";
 
@@ -119,7 +121,7 @@ pub struct QuestionPrompt {
 }
 
 /// One answer submitted by the user, keyed by 0-based option indices.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionAnswerInput {
     /// Selected option indices (0-based; unique; at most one unless `multiple`).
     #[serde(default)]
@@ -131,7 +133,7 @@ pub struct QuestionAnswerInput {
 
 /// Validated answer for one question: the selected option labels and the
 /// optional custom text. This is what the tool returns to the model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerValue {
     /// Selected option indices, in the order supplied by the caller.
     pub selected: Vec<usize>,
@@ -139,6 +141,21 @@ pub struct AnswerValue {
     pub labels: Vec<String>,
     /// Trimmed free-form "Other…" text, if any.
     pub custom: Option<String>,
+}
+
+// Answer values can be destined for a specific server. Keep them out of
+// diagnostics, including Debug of the enclosing effect and broker outcome.
+impl fmt::Debug for QuestionAnswerInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuestionAnswerInput")
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for AnswerValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnswerValue").finish_non_exhaustive()
+    }
 }
 
 /// A pending question as announced to the TUI host and stored on the broker.
@@ -152,6 +169,9 @@ pub struct PendingQuestion {
     pub call_id: String,
     /// Validated questions, in model-supplied order.
     pub questions: Vec<QuestionPrompt>,
+    /// Set exclusively by the trusted MCP host, never by question arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<opencode_integrations::mcp::McpFormOrigin>,
     /// Unix epoch milliseconds (`opencode_core::now_millis`).
     pub created_at: i64,
 }
@@ -521,6 +541,7 @@ impl QuestionEventSink for ChannelQuestionSink {
 
 struct PendingEntry {
     pending: PendingQuestion,
+    form: Option<Arc<opencode_integrations::mcp::McpForm>>,
     responder: Option<oneshot::Sender<QuestionOutcome>>,
 }
 
@@ -627,6 +648,16 @@ impl QuestionBroker {
         call_id: String,
         questions: Vec<QuestionPrompt>,
     ) -> Result<QuestionWait, QuestionError> {
+        self.register(session_id, call_id, questions, None)
+    }
+
+    fn register(
+        &self,
+        session_id: Uuid,
+        call_id: String,
+        questions: Vec<QuestionPrompt>,
+        form: Option<Arc<opencode_integrations::mcp::McpForm>>,
+    ) -> Result<QuestionWait, QuestionError> {
         if questions.is_empty() {
             return Err(QuestionError::InvalidAnswer(
                 "a question set must contain at least one question".to_owned(),
@@ -645,11 +676,13 @@ impl QuestionBroker {
             session_id,
             call_id,
             questions,
+            mcp: form.as_ref().map(|form| form.origin.clone()),
             created_at: now_millis(),
         };
         let (sender, receiver) = oneshot::channel();
         inner.pending.push(PendingEntry {
             pending: pending.clone(),
+            form,
             responder: Some(sender),
         });
         drop(inner);
@@ -677,8 +710,13 @@ impl QuestionBroker {
             else {
                 return Err(QuestionError::NotPending(id));
             };
-            let validated = validate_answers(&inner.pending[index].pending.questions, answers)
+            let request = &inner.pending[index];
+            let validated = validate_answers(&request.pending.questions, answers)
                 .map_err(QuestionError::InvalidAnswer)?;
+            if let Some(form) = &request.form {
+                form.validate(&mcp::answers(&validated))
+                    .map_err(|message| QuestionError::InvalidAnswer(message.to_owned()))?;
+            }
             let entry = inner.pending.remove(index);
             (entry, validated)
         };
@@ -788,6 +826,23 @@ impl QuestionBroker {
 #[derive(Debug, Deserialize)]
 struct QuestionToolInput {
     questions: Vec<QuestionPrompt>,
+}
+
+impl QuestionToolInput {
+    fn parse(args: Value) -> Result<Self, ToolError> {
+        if args.get("mcp").is_some()
+            || args
+                .get("questions")
+                .and_then(Value::as_array)
+                .is_some_and(|questions| questions.iter().any(|q| q.get("mcp").is_some()))
+        {
+            return Err(ToolError::InvalidArguments(
+                "A question cannot set the identity of an MCP server.".into(),
+            ));
+        }
+        serde_json::from_value(args)
+            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))
+    }
 }
 
 /// The interactive-TUI `question` tool bound to one shared [`QuestionBroker`].
@@ -977,8 +1032,7 @@ impl Tool for QuestionTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let input: QuestionToolInput = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
+        let input = QuestionToolInput::parse(args)?;
         let questions =
             validate_questions(&input.questions).map_err(ToolError::InvalidArguments)?;
         if ctx.cancel.is_cancelled() {
@@ -1863,15 +1917,34 @@ mod tests {
     }
 
     #[test]
+    fn model_questions_cannot_supply_mcp_badges_or_destinations() {
+        let fake = json!({"server":"trusted","transport":"stdio","tool":"demo"});
+        let mut args = valid_args();
+        args["mcp"] = fake.clone();
+        assert!(QuestionToolInput::parse(args).is_err());
+        let mut nested = valid_args();
+        nested["questions"][0]["mcp"] = fake;
+        assert!(QuestionToolInput::parse(nested).is_err());
+        let (broker, _) = broker();
+        let ordinary = QuestionToolInput::parse(valid_args()).unwrap();
+        let _wait = broker
+            .ask(Uuid::new_v4(), "plain".into(), ordinary.questions)
+            .unwrap();
+        assert!(broker.pending()[0].mcp.is_none());
+    }
+
+    #[test]
     fn question_types_round_trip_the_desktop_wire_shape() {
         let pending = PendingQuestion {
             id: Uuid::new_v4(),
             session_id: Uuid::new_v4(),
             call_id: "call-wire".to_owned(),
+            mcp: None,
             questions: vec![prompt("Wire?")],
             created_at: 1_700_000_000_000,
         };
         let value = serde_json::to_value(&pending).expect("serialize");
+        assert!(value.get("mcp").is_none());
         assert_eq!(value["questions"][0]["multiple"], false);
         assert_eq!(value["questions"][0]["custom"], true);
         assert_eq!(

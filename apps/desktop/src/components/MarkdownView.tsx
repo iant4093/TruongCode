@@ -66,6 +66,7 @@ const MarkdownViewImpl: FC<{
   /** T44: open a session chip target (stable callback); enables session chips. */
   onOpenSessionLink?: (sessionId: string) => void;
   navigation?: FileNavigation;
+  previewTab?: (href: string) => boolean;
   /**
    * T104: render ```mermaid fences as live diagrams (FileViewer Markdown
    * preview passes `true` for `.md`/`.markdown`; default keeps code blocks).
@@ -75,7 +76,7 @@ const MarkdownViewImpl: FC<{
    * becomes a diagram.
    */
   mermaid?: boolean | 'closed';
-}> = ({ text, findMessageId, sessionLinks, onOpenSessionLink, navigation, mermaid = false }) => {
+}> = ({ text, findMessageId, sessionLinks, onOpenSessionLink, navigation, previewTab, mermaid = false }) => {
   const [appearanceTick, setAppearanceTick] = useState(0);
   const [pageTick, setPageTick] = useState(0);
   const timers = useRef<Set<number>>(new Set());
@@ -106,9 +107,11 @@ const MarkdownViewImpl: FC<{
   // Renames should refresh chips without reparsing every other reply.
   const mentions = useMemo(() => text.includes(SESSION_MENTION_PREFIX), [text]) && !!onOpenSessionLink;
   const links = mentions ? sessionLinks : undefined;
+  const previewLinks = !!previewTab;
   const renderOptions = useMemo<MarkdownOptions>(
     () => ({
       workspace: navigation?.workspace,
+      previewLinks,
       ...(mentions
         ? {
             sessionMention: {
@@ -118,7 +121,7 @@ const MarkdownViewImpl: FC<{
           }
         : {}),
     }),
-    [links, mentions, navigation?.workspace],
+    [links, mentions, navigation?.workspace, previewLinks],
   );
 
   // T104: with `mermaid` enabled, split fences before rendering so only the
@@ -170,6 +173,17 @@ const MarkdownViewImpl: FC<{
       : { kind: 'single' as const, html: render(text) };
     return { rendered, hasSyntax, paged, chips, pending: [...missing].sort().join(' ') };
   }, [text, renderOptions, mermaid, appearanceTick]);
+
+  // Default WebKit Tab can skip anchors and exit the dialog. Only assign
+  // tab stops to sanitized links the file preview recognizes. Leave the
+  // shared sanitizer and all other Markdown surfaces alone.
+  useLayoutEffect(() => {
+    if (!previewTab || !root.current) return;
+    for (const anchor of root.current.querySelectorAll<HTMLAnchorElement>('a[href]')) {
+      const shown = !anchor.closest('[hidden],[inert],[aria-hidden="true"],[data-md-mermaid]');
+      anchor.tabIndex = shown && previewTab(anchor.getAttribute('href') ?? '') ? 0 : -1;
+    }
+  }, [rendered, previewTab]);
 
   useLayoutEffect(() => {
     if (!chips.length || !root.current) return;

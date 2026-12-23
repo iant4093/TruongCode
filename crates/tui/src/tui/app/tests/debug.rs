@@ -263,6 +263,7 @@ async fn stale_copies_resize_paste_and_priority_prompts_cannot_forward_data() {
                 description: None,
             }),
             "question" => host.state.present_question(PendingQuestion {
+                mcp: None,
                 id: Uuid::new_v4(),
                 session_id,
                 call_id: "ask".into(),

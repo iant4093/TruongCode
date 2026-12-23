@@ -1178,6 +1178,7 @@ export function FileViewer({
         ) : (
           <MarkdownFilePreview
             file={loaded} text={model.content} mermaid={renderMermaid}
+            workspace={copyReady ? tabs?.tabs.workspace : undefined}
             context={suspended ? undefined : fileContext}
             revision={JSON.stringify([path, watchEvent?.seq, mediaRefreshKey])}
             blocked={loaded.truncated ? 'Switch to Source to quote complete lines from a partial file.'

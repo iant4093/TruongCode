@@ -1813,6 +1813,17 @@ impl AppState {
 
     fn handle_question_key(&mut self, mut key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
+        // Headless reducer callers may advance ordinary questions. Sharing
+        // with a server always requires the interactive, paged review.
+        if self.question_answer_key(key)
+            && self
+                .pending_question
+                .as_ref()
+                .is_some_and(|form| form.mcp.is_some())
+            && (self.question_tab().is_none() || !self.question_frame_ready())
+        {
+            return Vec::new();
+        }
         if let Some(shortcut) = self.question_shortcut(key) {
             // Selecting Other can hand the very next key to its editor.
             // Never type a held shortcut into the user's answer.
@@ -2936,13 +2947,18 @@ fn submit_current_question(modal: &mut QuestionModal) -> QuestionKeyStep {
     QuestionKeyStep::Validated
 }
 
+impl QuestionModal {
+    pub(super) fn answers(&self) -> Vec<QuestionAnswerInput> {
+        self.questions
+            .iter()
+            .zip(self.drafts.iter())
+            .map(|(question, draft)| normalized_question_input(question, draft))
+            .collect()
+    }
+}
+
 fn finish_question_set(modal: &mut QuestionModal) -> Vec<Effect> {
-    let answers: Vec<QuestionAnswerInput> = modal
-        .questions
-        .iter()
-        .zip(modal.drafts.iter())
-        .map(|(question, draft)| normalized_question_input(question, draft))
-        .collect();
+    let answers = modal.answers();
     match validate_answers(&modal.questions, &answers) {
         Ok(_) => {
             modal.submitting = true;

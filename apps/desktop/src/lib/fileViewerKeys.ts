@@ -53,7 +53,11 @@ export function useFileViewerKeys(options: ViewerKeys) {
         scope.querySelectorAll<HTMLElement>(
           'button:not([disabled]):not([tabindex="-1"]), a[href], input:not([disabled]), textarea:not([disabled]), [tabindex="0"]',
         ),
-      ).filter((element) => element.offsetParent !== null);
+      ).filter((element) => {
+        if (element.offsetParent === null) return false;
+        if (element.tagName !== 'A' || !element.closest('[data-markdown-preview]')) return true;
+        return element.tabIndex >= 0 && !element.closest('[hidden],[inert],[aria-hidden="true"],[data-md-mermaid]');
+      });
       if (focusables.length === 0) {
         event.preventDefault();
         return;

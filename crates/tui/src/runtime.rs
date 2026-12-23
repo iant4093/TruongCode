@@ -90,8 +90,8 @@ use opencode_integrations::config::{
 };
 use opencode_integrations::lsp::LspManager;
 use opencode_integrations::mcp::{
-    render_instructions_section, ListMcpEventsTool, ListMcpResourcesTool, McpManager,
-    McpServerConfig, McpServerOutcome, ReadMcpResourceTool, SubscribeMcpResourceTool,
+    render_instructions_section, ListMcpEventsTool, ListMcpResourcesTool, McpFormHandler,
+    McpManager, McpServerConfig, McpServerOutcome, ReadMcpResourceTool, SubscribeMcpResourceTool,
     UnsubscribeMcpResourceTool, LIST_MCP_EVENTS_TOOL, LIST_MCP_RESOURCES_TOOL,
     READ_MCP_RESOURCE_TOOL, SUBSCRIBE_MCP_RESOURCE_TOOL, UNSUBSCRIBE_MCP_RESOURCE_TOOL,
 };
@@ -637,6 +637,8 @@ pub struct Runtime {
     pub lsp: Arc<LspManager>,
     /// MCP manager owning any connected server processes.
     pub mcp: McpManager,
+    // A fresh terminal tab shares connections, never another chat's forms.
+    mcp_form_handler: Option<Arc<dyn McpFormHandler>>,
     /// One outcome per requested MCP server, in config order. `Failed` entries
     /// should be surfaced as warnings on stderr by the frontend.
     pub mcp_outcomes: Vec<McpServerOutcome>,
@@ -758,6 +760,7 @@ impl Runtime {
             mcp: self.mcp.clone(),
             mcp_outcomes: self.mcp_outcomes.clone(),
             mcp_managed_tool_names: self.mcp_managed_tool_names.clone(),
+            mcp_form_handler: None,
             terminal_session_tool: None,
             tool_output_dir: self.tool_output_dir.clone(),
             env_secret_provider: self.env_secret_provider.clone(),
@@ -1063,6 +1066,7 @@ impl Runtime {
             mcp,
             mcp_outcomes,
             mcp_managed_tool_names,
+            mcp_form_handler: None,
             terminal_session_tool: None,
             tool_output_dir,
             env_secret_provider: Some(env_secret_provider),
@@ -1086,6 +1090,13 @@ impl Runtime {
             self.mcp_instructions_section().as_deref(),
             &self.model.id,
         );
+    }
+
+    /// Route MCP form requests from future live tool inventories to this
+    /// interactive host only. Shared connections and existing runners retain
+    /// their own routing. Headless runtimes have no form handler.
+    pub fn attach_mcp_form_handler(&mut self, handler: Arc<dyn McpFormHandler>) {
+        self.mcp_form_handler = Some(handler);
     }
 
     /// T101: attach the interactive `question` tool bound to `broker` to the
@@ -1214,7 +1225,10 @@ impl Runtime {
         } else if let Some(index) = previous {
             tools.remove(index);
         }
-        tools.extend(self.mcp.tools());
+        tools.extend(match &self.mcp_form_handler {
+            Some(handler) => self.mcp.tools_with_form_handler(Arc::clone(handler)),
+            None => self.mcp.tools(),
+        });
         if !self.mcp.servers().is_empty() {
             if self.mcp.supports_events() {
                 tools.push(Arc::new(ListMcpEventsTool::new(self.mcp.clone())));

@@ -145,11 +145,13 @@ use serde::{Deserialize, Serialize};
 
 mod app_views;
 mod client;
+mod forms;
 mod http;
 mod limits;
 mod manager;
 mod modern;
 pub mod oauth;
+mod progress;
 mod prompts;
 mod protocol;
 mod resource_tool;
@@ -159,6 +161,10 @@ mod tool;
 mod transport;
 
 pub use app_views::{McpAppDocument, McpAppLink};
+pub use forms::{
+    McpForm, McpFormAnswer, McpFormHandler, McpFormOption, McpFormOrigin, McpFormOutcome,
+    McpFormPrompt,
+};
 pub use limits::{
     MAX_ARGUMENT_NAME_CHARS, MAX_CURSOR_CHARS, MAX_HINT_CHARS, MAX_INSTRUCTIONS_BYTES,
     MAX_INSTRUCTIONS_TOTAL_BYTES, MAX_LIST_PAGES, MAX_METADATA_CHARS, MAX_MIME_CHARS,

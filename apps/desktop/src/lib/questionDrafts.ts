@@ -16,6 +16,7 @@ export interface QuestionForm {
   readonly workspace: string;
   readonly session: string | null;
   page?: QuestionPage;
+  readonly mcpVisible?: boolean;
 }
 
 /**
@@ -60,6 +61,33 @@ export function ownsQuestionForm(form: QuestionForm, owner: Owner | null, displa
 export class QuestionDrafts {
   private readonly forms = new Map<PendingQuestion, QuestionForm>();
   private revision = 0;
+  private launches = new WeakMap<PendingQuestion, string>();
+  private conflicts = new WeakSet<PendingQuestion>();
+
+  conflict(request: PendingQuestion) {
+    this.conflicts.add(request);
+    this.discard(request);
+  }
+
+  conflicted(request: PendingQuestion) {
+    return this.conflicts.has(request);
+  }
+
+  // Interrupt even when an overlay opens and closes between React commits.
+  // Replacing the form object also invalidates any old submit callback.
+  bindMcp(request: PendingQuestion, launch: string | null, visible: boolean, handoff = false) {
+    const form = this.get(request);
+    if (!form || !request.mcp) return;
+    if (launch && !this.launches.has(request)) this.launches.set(request, launch);
+    const mcpVisible = visible && this.currentLaunch(request, launch);
+    if (handoff || mcpVisible !== form.mcpVisible) {
+      this.forms.set(request, { ...form, key: ++this.revision, mcpVisible });
+    }
+  }
+
+  currentLaunch(request: PendingQuestion, launch: string | null) {
+    return launch !== null && !this.conflicted(request) && this.launches.get(request) === launch;
+  }
 
   /**
    * A hidden running chat can own the question. Bind to its actual workspace

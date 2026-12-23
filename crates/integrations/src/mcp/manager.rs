@@ -708,6 +708,21 @@ impl McpManager {
             .collect()
     }
 
+    /// A tool inventory scoped to exactly one interactive host. Never
+    /// register a broker on the shared manager: multiple tabs and headless
+    /// callers can run the same tool on the same connection concurrently.
+    pub fn tools_with_form_handler(
+        &self,
+        handler: Arc<dyn super::McpFormHandler>,
+    ) -> Vec<Arc<dyn Tool>> {
+        self.lock_state()
+            .entries
+            .iter()
+            .flat_map(|entry| entry.tools.iter())
+            .map(|tool| tool.interactive(handler.clone()))
+            .collect()
+    }
+
     /// Summaries of currently connected servers, in connect order.
     pub fn servers(&self) -> Vec<McpServerInfo> {
         let state = self.lock_state();
@@ -1305,7 +1320,13 @@ impl McpManager {
                 let (tx, rx) = mpsc::channel(1);
                 let pending = Arc::new(StdMutex::new(DirtyCatalog::default()));
                 let changes = Arc::clone(&pending);
+                let progress = Arc::new(super::progress::Registry::default());
+                let reports = progress.clone();
                 transport.set_notification_handler(Some(Arc::new(move |notification| {
+                    if let McpNotification::Progress(sample) = notification {
+                        reports.observe(sample);
+                        return;
+                    }
                     if matches!(notification, McpNotification::Ignored) {
                         return;
                     }
@@ -1321,6 +1342,7 @@ impl McpManager {
                     config.transport,
                     modern,
                     self.inner.app_views.clone(),
+                    progress,
                 ));
                 let handshake = if modern && retry {
                     tokio::time::timeout(timeout / 2, client.initialize())
@@ -1806,7 +1828,7 @@ impl DirtyCatalog {
                     self.updated.push((uri, subscription_id));
                 }
             }
-            McpNotification::Ignored => {}
+            McpNotification::Progress(_) | McpNotification::Ignored => {}
         }
     }
 

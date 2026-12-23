@@ -611,6 +611,7 @@ import {
   retainedClosedTabs, saveClosedTabs, type ClosedLookup, type ClosedTab,
 } from './lib/closedTabHistory';
 import { PendingReply, type ReplyProgress } from './lib/pendingReply';
+import { mcpFormFailure, mcpFormOwner } from './lib/mcpForm';
 import { ownsQuestionForm, QuestionDrafts, questionForDisplay, type QuestionForm } from './lib/questionDrafts';
 import {
   applyQuestionResolved,
@@ -3045,10 +3046,17 @@ export function App() {
       // A new arrival must not interrupt an answer. Re-evaluate priority on
       // opening another chat or returning from a different view.
       const form = prior && sameChat && questionDrafts.get(prior);
-      const editing = form && ownsQuestionForm(form, resolve(prior.session_id), next.board) &&
+      const editing = form && (!prior.mcp || form.mcpVisible) && ownsQuestionForm(form, resolve(prior.session_id), next.board) &&
         (error || form.page?.drafts.some((draft) => draft.custom.length || draft.selected.length));
       const shown = questionForDisplay(pending, next.board, resolve, busyId, editing ? prior : null);
       questionDrafts.sync(pending, resolve, next.board, next.view === 'workbench', shown);
+      if (shown?.mcp) {
+        questionDrafts.bindMcp(shown, mcpFormOwner(next.board, shown, resolve(shown.session_id)),
+          windowFocusedRef.current && !streamDocumentHidden() && !questionObscured(next) &&
+          !dockCoversWorkbench(next.workspaceDock),
+          previous.composerOwner !== next.composerOwner ||
+          previous.preferences.activeTabId !== next.preferences.activeTabId);
+      }
       if (shown !== next.displayedQuestion) {
         next = { ...next, displayedQuestion: shown, questions: error ? { ...next.questions, error: null } : next.questions };
       }
@@ -7625,12 +7633,15 @@ export function App() {
   function discardConflictingDrafts(items: unknown[], known: readonly PendingQuestion[]) {
     let discarded = false;
     for (const item of items) {
-      if (!isPendingQuestionPayload(item)) continue;
+      if (!item || typeof item !== 'object' || !('id' in item)) continue;
       const current = known.find((candidate) => candidate.id === item.id);
-      if (current && questionDrafts.get(current) && !sameQuestionRequest(current, item)) {
-        questionDrafts.discard(current);
-        discarded = true;
-      }
+      if (!current || questionDrafts.conflicted(current)) continue;
+      const valid = isPendingQuestionPayload(item);
+      if (valid && sameQuestionRequest(current, item)) continue;
+      if (current.mcp || 'mcp' in item) questionDrafts.conflict(current);
+      else if (valid && questionDrafts.get(current)) questionDrafts.discard(current);
+      else continue;
+      discarded = true;
     }
     if (discarded) update((s) => ({ ...s }));
   }
@@ -7670,7 +7681,11 @@ export function App() {
    *  prompt). Terminal/Files/Review/find stay open; the native browser view is
    *  hidden through `browserObscured` while a question is pending. */
   function handleQuestionAsked(payload: PendingQuestion) {
-    if (!isPendingQuestionPayload(payload) || questionReplies.retired(payload.id)) return;
+    if (!isPendingQuestionPayload(payload)) {
+      discardConflictingDrafts([payload], ref.current.questions.pending);
+      return;
+    }
+    if (questionReplies.retired(payload.id)) return;
     if (ref.current.phase !== 'ready') return;
     flushPendingDeltas();
     // T69: a duplicate `question-asked` event (or one racing the pending-queue
@@ -7724,7 +7739,11 @@ export function App() {
   function currentQuestionForm(pending: PendingQuestion, form: QuestionForm) {
     const cur = ref.current;
     return cur.board.activeSessionId === state.board.activeSessionId && cur.board.workspacePath === state.board.workspacePath &&
-      cur.displayedQuestion === pending && questionDrafts.get(pending) === form &&
+      cur.displayedQuestion === pending && questionDrafts.get(pending) === form && !questionDrafts.conflicted(pending) &&
+      (!pending.mcp || (form.mcpVisible && windowFocusedRef.current && !streamDocumentHidden() &&
+        !getContextMenuRequest() && cur.composerOwner === state.composerOwner &&
+        cur.preferences.activeTabId === state.preferences.activeTabId &&
+        questionDrafts.currentLaunch(pending, mcpFormOwner(cur.board, pending, permissionScope(cur.board, pending.session_id))))) &&
       cur.questions.busyId === null && !questionObscured(cur) && !dockCoversWorkbench(cur.workspaceDock);
   }
 
@@ -7739,8 +7758,15 @@ export function App() {
     }
     const { id } = pending;
     update((s) => ({ ...s, questions: { ...s.questions, busyId: id, error: null } }));
+    let failure = mcpFormFailure(null);
     const result = await questionReplies.submit(pending, async () => {
-      const receipt = answers ? await answerQuestion(id, answers) : await skipQuestion(id);
+      let receipt: QuestionResolvedEvent;
+      try {
+        receipt = answers ? await answerQuestion(id, answers) : await skipQuestion(id);
+      } catch (error) {
+        if (pending.mcp) failure = mcpFormFailure(error);
+        return false;
+      }
       return isQuestionResolvedPayload(receipt) && receipt.id === id &&
         receipt.status === (answers ? 'answered' : 'skipped');
     }, async () => verifyQuestionQueue(await pendingQuestions(), [pending])?.includes(pending));
@@ -7749,7 +7775,7 @@ export function App() {
     update((s) => ({
       ...s,
       questions: result === 'retry'
-        ? { ...s.questions, busyId: null, error: 'The question is still open. Review your answers and try again.' }
+        ? { ...s.questions, busyId: null, error: pending.mcp ? failure : 'The question is still open. Review your answers and try again.' }
         : applyQuestionResolved(s.questions, pending),
     }));
   }
@@ -19710,6 +19736,8 @@ export function App() {
   const permissionAccessMode = permissionRequest ? requestAccessMode(state, permissionRequest, permissionRoot) : 'ask';
   const activeQuestion = state.displayedQuestion;
   const questionForm = activeQuestion && questionDrafts.get(activeQuestion);
+  const mcpOrigin = activeQuestion?.mcp && questionForm?.owner && questionForm.owner.root !== board.activeSessionId
+    ? closedOwner(state, questionForm.owner.root) : null;
   // T111: the modal shows the oldest pending secret request; later ones
   // surface as soon as it is saved/skipped (host FIFO order, T70 by id).
   const secretReview = state.secretReview;
@@ -20804,11 +20832,15 @@ export function App() {
     mediaQuery.addEventListener('change', applyNarrow);
 
     const onKeydown = (event: KeyboardEvent) => actionsRef.current.handleKeydown(event);
+    const refreshMcpForm = () => {
+      if (ref.current.displayedQuestion?.mcp) update((s) => ({ ...s }));
+    };
     const onFocus = () => {
       const hidden = streamDocumentHidden();
       deltaCoalescerRef.current?.setHidden(hidden);
       if (hidden) return;
       windowFocusedRef.current = true;
+      refreshMcpForm();
       actionsRef.current.handleWindowFocus();
     };
     const disarmPanelClose = () => { panelClosedAt.current = null; };
@@ -20816,6 +20848,7 @@ export function App() {
       focusReturnTicket.current += 1;
       disarmPanelClose();
       windowFocusedRef.current = false;
+      refreshMcpForm();
       if (draftRead.current) {
         draftRead.current.release();
         draftRead.current = null;
@@ -20829,6 +20862,7 @@ export function App() {
         windowFocusedRef.current = true;
         if (unseenCompletion.current) actionsRef.current.handleWindowFocus();
       }
+      refreshMcpForm();
     };
     // System colour scheme follows the OS live (resolvedScheme attr drives CSS).
     const schemeQuery =
@@ -21817,7 +21851,20 @@ export function App() {
             key={questionForm.key}
             saved={questionForm.page}
             obscured={coveredWorkbench || questionObscured(state)}
-            background={activeQuestion.session_id !== board.activeSessionId &&
+            conflicted={questionDrafts.conflicted(activeQuestion)}
+            onReturn={mcpOrigin && mcpOrigin.workspace === questionForm.owner?.workspace
+              ? () => {
+                const cur = ref.current;
+                const owner = permissionScope(cur.board, activeQuestion.session_id);
+                const target = owner && closedOwner(cur, owner.root);
+                if (cur.displayedQuestion === activeQuestion && !questionObscured(cur) &&
+                    cur.composerOwner === state.composerOwner && questionDrafts.get(activeQuestion) === questionForm &&
+                    owner && target?.workspace === mcpOrigin.workspace && target.createdAt === mcpOrigin.createdAt &&
+                    ownsQuestionForm(questionForm, owner, cur.board) && runningSessionIdsOf(cur.board).includes(owner.root)) {
+                  void handleOpenSession(owner.root, { link: { owner: mcpOrigin } });
+                }
+              } : undefined}
+            background={activeQuestion.mcp ? !questionForm.mcpVisible : activeQuestion.session_id !== board.activeSessionId &&
               (!questionForm.owner || questionForm.owner.root !== activeAccessRootId ||
                 questionForm.owner.workspace !== board.workspacePath)}
             onDraft={(page) => {

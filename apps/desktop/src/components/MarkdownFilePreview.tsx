@@ -1,4 +1,4 @@
-import { Fragment, memo, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { Fragment, memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { Quote } from 'lucide-react';
 import type { WorkspaceFileContent } from '../contract';
 import {
@@ -11,6 +11,7 @@ import { markdownRects, type MarkdownFindPosition } from '../lib/markdownFindLay
 import type { FindOverlayRect } from '../lib/findDom';
 import { retainMarkdownFocus } from '../lib/markdownHeadings';
 import { splitMarkdownFrontmatter, type MarkdownProperty } from '../lib/markdownFrontmatter';
+import { markdownLinkTab, watchMarkdownLinks } from '../lib/markdownLinkTip';
 
 // WebKit can mismeasure ranges and overflow the viewport on very long
 // single text nodes. Inline spans keep one continuous Find / quote block.
@@ -59,10 +60,11 @@ function FileProperties({ entries }: { entries: MarkdownProperty[] }) {
   </div>;
 }
 
-export function MarkdownFilePreview({ file, text, mermaid, context, revision, blocked, ready, find, onClick }: {
+export function MarkdownFilePreview({ file, text, mermaid, workspace, context, revision, blocked, ready, find, onClick }: {
   file: WorkspaceFileContent;
   text: string;
   mermaid: boolean;
+  workspace?: string;
   context?: FileContextActions;
   revision: string;
   blocked?: string;
@@ -71,6 +73,10 @@ export function MarkdownFilePreview({ file, text, mermaid, context, revision, bl
   onClick: (event: MouseEvent<HTMLDivElement>) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
+  const hint = useRef<HTMLDivElement>(null);
+  const hintId = useId();
+  const previewTab = useCallback((href: string) => !blocked && markdownLinkTab(href, file.path, workspace),
+    [blocked, file.path, workspace]);
   const menu = useRef<number | null>(null);
   const active = !!context && !blocked;
   const owner = useMemo(() => ({ file, revision, active }), [file, revision, active]);
@@ -85,6 +91,17 @@ export function MarkdownFilePreview({ file, text, mermaid, context, revision, bl
     const region = root.current;
     if (region && !blocked) return retainMarkdownFocus(region, () => latest.current.ready());
   }, [file, text, revision, blocked]);
+
+  const links = useRef<ReturnType<typeof watchMarkdownLinks> | null>(null);
+  useLayoutEffect(() => {
+    if (blocked || !root.current || !hint.current) return;
+    const watch = watchMarkdownLinks(root.current, hint.current, file.path, workspace, () => latest.current.ready());
+    links.current = watch;
+    return () => { links.current = null; watch.dispose(); };
+  }, [file, text, revision, blocked, workspace]);
+  useLayoutEffect(() => {
+    if (!hint.current?.hidden && !ready()) links.current?.hide();
+  });
 
   function read() {
     return live.current === owner && active && latest.current.ready() && root.current
@@ -197,12 +214,13 @@ export function MarkdownFilePreview({ file, text, mermaid, context, revision, bl
                     tabIndex={literal && literal.length > 65536 ? 0 : undefined}>
                     <HeaderText text={literal ?? ''} />
                   </pre>}
-              {body && <MarkdownView key={file.path} text={body} mermaid={mermaid} />}
+              {body && <MarkdownView key={file.path} text={body} mermaid={mermaid} previewTab={previewTab} />}
             </div>
-          ) : <MarkdownView key={file.path} text={body} mermaid={mermaid} />}
+          ) : <MarkdownView key={file.path} text={body} mermaid={mermaid} previewTab={previewTab} />}
           {find && <MarkdownHighlights find={find} ready={ready} />}
         </div>
       </div>
+      <div ref={hint} className="file-link-tip" role="tooltip" id={hintId} hidden />
       {context && (
         <div className="file-context-bar" data-markdown-quote>
           <span role="status">

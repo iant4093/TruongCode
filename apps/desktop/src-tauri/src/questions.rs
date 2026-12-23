@@ -40,6 +40,10 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use opencode_core::now_millis;
+use opencode_integrations::mcp::{McpForm, McpFormOrigin};
+
+mod mcp;
+pub(crate) use mcp::DesktopMcpForms;
 use opencode_tui::questions::has_forbidden_control;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -133,6 +137,9 @@ pub struct PendingQuestion {
     pub session_id: Uuid,
     /// Tool call id that is waiting for the answer.
     pub call_id: String,
+    /// A trusted tool binding. Only the native MCP handler can set this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpFormOrigin>,
     pub questions: Vec<QuestionPrompt>,
     /// Unix epoch milliseconds (`opencode_core::now_millis`).
     pub created_at: i64,
@@ -480,6 +487,8 @@ impl QuestionEventSink for NullQuestionSink {
 }
 
 struct PendingEntry {
+    // Private validation contract, never sent across IPC.
+    form: Option<Arc<McpForm>>,
     _wait: crate::activity::Lease,
     pending: PendingQuestion,
     responder: Option<oneshot::Sender<QuestionOutcome>>,
@@ -598,6 +607,16 @@ impl QuestionBroker {
         call_id: String,
         questions: Vec<QuestionPrompt>,
     ) -> Result<QuestionWait, QuestionError> {
+        self.begin(session_id, call_id, questions, None)
+    }
+
+    fn begin(
+        self: &Arc<Self>,
+        session_id: Uuid,
+        call_id: String,
+        questions: Vec<QuestionPrompt>,
+        form: Option<Arc<McpForm>>,
+    ) -> Result<QuestionWait, QuestionError> {
         if questions.is_empty() {
             return Err(QuestionError::InvalidAnswer(
                 "a question set must contain at least one question".to_owned(),
@@ -615,6 +634,7 @@ impl QuestionBroker {
             id,
             session_id,
             call_id,
+            mcp: form.as_ref().map(|form| form.origin.clone()),
             questions,
             created_at: now_millis(),
         };
@@ -622,6 +642,7 @@ impl QuestionBroker {
         inner.pending.push(PendingEntry {
             // Bind the pause to the queue entry before publishing the ID.
             // An answer may race the notification after this lock is released.
+            form,
             _wait: self.activity.wait(session_id),
             pending: pending.clone(),
             responder: Some(sender),
@@ -653,6 +674,10 @@ impl QuestionBroker {
             };
             let validated = validate_answers(&inner.pending[index].pending.questions, answers)
                 .map_err(QuestionError::InvalidAnswer)?;
+            if let Some(form) = &inner.pending[index].form {
+                form.validate(&mcp::answers(&validated))
+                    .map_err(|reason| QuestionError::InvalidAnswer(reason.to_owned()))?;
+            }
             let entry = inner.pending.remove(index);
             (entry, validated)
         };
@@ -1442,12 +1467,14 @@ mod tests {
             id: Uuid::nil(),
             session_id: Uuid::nil(),
             call_id: "call-json".to_owned(),
+            mcp: None,
             questions: vec![prompt("Pick one")],
             created_at: 1_700_000_000_000,
         };
         let value = serde_json::to_value(&pending).expect("serialize");
         assert_eq!(value["id"], Uuid::nil().to_string());
         assert_eq!(value["call_id"], "call-json");
+        assert!(value.get("mcp").is_none());
         assert_eq!(value["questions"][0]["question"], "Pick one");
         assert_eq!(value["questions"][0]["multiple"], false);
         assert_eq!(value["questions"][0]["custom"], true);

@@ -2685,6 +2685,7 @@ fn two_question_prompts() -> Vec<QuestionPrompt> {
 
 fn pending_question(questions: Vec<QuestionPrompt>) -> PendingQuestion {
     PendingQuestion {
+        mcp: None,
         id: Uuid::new_v4(),
         session_id: Uuid::new_v4(),
         call_id: "call-question-state".to_owned(),

@@ -1152,7 +1152,7 @@ pub struct PermissionModal {
 /// T101: in-progress answer state for one question inside the active
 /// [`QuestionModal`]. Custom text is stored as characters (not bytes) so
 /// cursor movement, backspace and unicode/wide input are always safe.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct QuestionDraft {
     /// Selected 0-based option indices, kept in ascending option order.
     pub selected: Vec<usize>,
@@ -1160,6 +1160,12 @@ pub struct QuestionDraft {
     pub custom: Vec<char>,
     /// Cursor position in `custom` (character index, `0..=custom.len()`).
     pub cursor: usize,
+}
+
+impl std::fmt::Debug for QuestionDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuestionDraft").finish_non_exhaustive()
+    }
 }
 
 impl QuestionDraft {
@@ -1273,7 +1279,9 @@ pub struct QuestionModal {
     pub session_id: Uuid,
     /// Tool call id that is waiting for the answer.
     pub call_id: String,
-    /// Validated questions, in model-supplied order.
+    /// Trusted origin of the running MCP tool, absent for model questions.
+    pub mcp: Option<opencode_integrations::mcp::McpFormOrigin>,
+    /// Validated questions, in presentation order.
     pub questions: Vec<QuestionPrompt>,
     /// Index of the question currently shown.
     pub index: usize,
@@ -1306,7 +1314,7 @@ impl AppState {
         let Some(modal) = self
             .pending_question
             .as_ref()
-            .filter(|m| m.questions.len() > 1)
+            .filter(|m| m.questions.len() > 1 || m.mcp.is_some())
         else {
             self.question_tabs = None;
             return;
@@ -1363,6 +1371,15 @@ impl AppState {
             tabs.review = index == modal.questions.len();
             if tabs.review {
                 return;
+            }
+            // A prior sharing choice cannot approve edits made after it.
+            if modal.mcp.is_some() && index < modal.questions.len().saturating_sub(1) {
+                if let Some(decision) = modal.drafts.last_mut() {
+                    *decision = QuestionDraft::default();
+                }
+                if let Some(slot) = tabs.focus.get_mut(modal.questions.len() - 1) {
+                    *slot = None;
+                }
             }
             focus = tabs.focus.get(index).copied().flatten();
         }
@@ -1511,6 +1528,7 @@ impl QuestionModal {
             question_id: pending.id,
             session_id: pending.session_id,
             call_id: pending.call_id,
+            mcp: pending.mcp,
             questions,
             index: 0,
             drafts,
