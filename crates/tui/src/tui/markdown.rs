@@ -343,6 +343,106 @@ pub fn render_text_block(
     out
 }
 
+/// The same plain-text rows as `render_text_block`, with a fixed display
+/// budget. A folded tool result still needs an exact count for its footer.
+/// Borrow from each source line and build spans for visible rows only.
+pub(super) fn preview_text_block(
+    text: &str,
+    width: usize,
+    style: Style,
+    prefix: &[Span<'static>],
+    limit: usize,
+) -> (Vec<Line<'static>>, usize) {
+    let available = width.saturating_sub(prefix_width(prefix)).max(1);
+    let mut rows = Vec::new();
+    let mut hidden = 0;
+    for raw in text.split('\n') {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let clean;
+        let mut rest = if raw.chars().any(char::is_control) {
+            clean = sanitize(raw);
+            clean.as_str()
+        } else {
+            raw
+        };
+        let ascii = rest.is_ascii();
+        loop {
+            let (row, next) = if ascii {
+                // Sanitized ASCII has one cell per byte and only space
+                // breaks words. Compiler diagnostics often take this path.
+                let mut end = available.min(rest.len());
+                if end < rest.len() {
+                    if let Some(space) = rest[..end].rfind(' ').filter(|&at| at > 0) {
+                        end = space;
+                    }
+                }
+                (
+                    rest[..end].trim_end_matches(' '),
+                    rest[end..].trim_start_matches(' '),
+                )
+            } else {
+                preview_row(rest, available)
+            };
+            if rows.len() < limit {
+                let mut spans = prefix.to_vec();
+                if !row.is_empty() {
+                    spans.push(Span::styled(row.to_owned(), style));
+                }
+                rows.push(Line::from(spans));
+            } else {
+                hidden += 1;
+            }
+            if next.is_empty() {
+                break;
+            }
+            rest = next;
+        }
+    }
+    (rows, hidden)
+}
+
+// As in wrap_units, prefer the last whitespace inside a full row, trim
+// both sides of the break, and always fit at least one whole grapheme.
+fn preview_row(text: &str, available: usize) -> (&str, &str) {
+    let mut end = 0;
+    let mut used = 0;
+    let mut trimmed = 0;
+    let mut word = None;
+    for grapheme in Span::raw(text).styled_graphemes(Style::new()) {
+        let cells = unit_width(grapheme.symbol);
+        if end > 0 && used + cells > available {
+            break;
+        }
+        let next = end + grapheme.symbol.len();
+        if grapheme.symbol.chars().all(char::is_whitespace) {
+            if end > 0 {
+                word = Some((end, trimmed));
+            }
+        } else {
+            trimmed = next;
+        }
+        end = next;
+        used += cells;
+        if used >= available {
+            break;
+        }
+    }
+    if end < text.len() {
+        if let Some(cut) = word {
+            (end, trimmed) = cut;
+        }
+        // Trimming characters here could detach a combining mark from
+        // a space. Only skip entire whitespace graphemes.
+        for grapheme in Span::raw(&text[end..]).styled_graphemes(Style::new()) {
+            if !grapheme.symbol.chars().all(char::is_whitespace) {
+                break;
+            }
+            end += grapheme.symbol.len();
+        }
+    }
+    (&text[..trimmed], &text[end..])
+}
+
 fn find_char(chars: &[char], from: usize, target: char) -> Option<usize> {
     (from..chars.len()).find(|&index| chars[index] == target)
 }

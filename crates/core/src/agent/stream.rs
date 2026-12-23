@@ -19,6 +19,13 @@ use crate::provider::{ProviderError, ProviderStream, StreamChunk};
 
 use super::call::{ParsedCall, PendingCall};
 
+/// Maximum combined UTF-8 argument bytes for outstanding calls in one step.
+pub const MAX_TOOL_INPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum distinct tool calls in a step, including withdrawn proposals.
+pub const MAX_TOOL_CALLS_PER_STEP: usize = 1024;
+/// Maximum UTF-8 bytes in an individual provider call id or tool name.
+pub const MAX_TOOL_IDENTITY_BYTES: usize = 4096;
+
 /// How a provider stream stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StreamStop {
@@ -44,6 +51,7 @@ pub(crate) struct StepAccumulator {
     // The first header fixes each tool's position, even when argument deltas
     // arrive interleaved with other calls or the next signed thinking block.
     pending: Vec<(usize, PendingCall)>,
+    argument_bytes: usize,
     // Withdrawals are final for the step. A repeated header must never
     // resurrect arguments the model has already abandoned.
     discarded: HashSet<String>,
@@ -127,7 +135,10 @@ impl StepAccumulator {
                     .ok_or_else(|| ProviderError::Stream {
                         message: "withdrawal did not match a pending tool call".into(),
                     })?;
-                self.pending.remove(position);
+                let (_, removed) = self.pending.remove(position);
+                self.argument_bytes = self
+                    .argument_bytes
+                    .saturating_sub(removed.raw_arguments.len());
                 self.discarded.insert(call_id);
                 // A provisional call may have separated two independently
                 // signed blocks, even though it no longer occupies a part.
@@ -141,6 +152,12 @@ impl StepAccumulator {
                     .ok_or_else(|| ProviderError::Stream {
                         message: "tool arguments arrived before the tool call started".into(),
                     })?;
+                if delta.len() > MAX_TOOL_INPUT_BYTES.saturating_sub(self.argument_bytes) {
+                    return Err(ProviderError::Stream {
+                        message: "Provider tool arguments exceeded 16 MiB for one step.".into(),
+                    });
+                }
+                self.argument_bytes += delta.len();
                 call.raw_arguments.push_str(&delta);
             }
             StreamChunk::ProviderCharge { usd } => {
@@ -161,6 +178,11 @@ impl StepAccumulator {
     }
 
     fn start_call(&mut self, call_id: String, name: String) -> Result<(), ProviderError> {
+        if call_id.len() > MAX_TOOL_IDENTITY_BYTES || name.len() > MAX_TOOL_IDENTITY_BYTES {
+            return Err(ProviderError::Stream {
+                message: "Provider tool identity exceeded the limit.".into(),
+            });
+        }
         if self.discarded.contains(&call_id) {
             return Err(ProviderError::Stream {
                 message: "tool call reused a withdrawn id in the same step".into(),
@@ -189,6 +211,11 @@ impl StepAccumulator {
                 existing.name = name;
             }
             return Ok(());
+        }
+        if self.pending.len() + self.discarded.len() >= MAX_TOOL_CALLS_PER_STEP {
+            return Err(ProviderError::Stream {
+                message: "Provider sent too many tool calls in one step.".into(),
+            });
         }
         self.pending.push((
             self.parts.len(),
@@ -220,6 +247,7 @@ impl StepAccumulator {
             return Vec::new();
         }
         let pending = std::mem::take(&mut self.pending);
+        self.argument_bytes = 0;
         let mut calls = Vec::with_capacity(pending.len());
         let mut content = std::mem::take(&mut self.parts).into_iter();
         self.parts.reserve(content.len() + pending.len());
@@ -318,10 +346,7 @@ impl InputProgress<'_> {
 
     fn report(&mut self, step: &StepAccumulator) {
         let calls = u32::try_from(step.pending.len()).unwrap_or(u32::MAX);
-        let bytes = step.pending.iter().fold(0u64, |sum, (_, call)| {
-            sum.saturating_add(call.raw_arguments.len() as u64)
-        });
-        self.publish((calls, bytes));
+        self.publish((calls, step.argument_bytes as u64));
         self.deadline = None;
         self.next_update = Some(Instant::now() + Duration::from_millis(300));
     }
@@ -415,6 +440,55 @@ mod tests {
             accumulator.apply(chunk, Uuid::nil(), Uuid::nil(), &EventBus::new(16)),
             Err(ProviderError::Stream { .. })
         ));
+    }
+
+    #[test]
+    fn tool_input_bounds_apply_before_accumulation_and_withdrawals_release_their_share() {
+        let mut step = StepAccumulator::new();
+        let start = |id: &str| StreamChunk::ToolCallStart {
+            call_id: id.to_owned(),
+            name: "read".into(),
+        };
+        let args = |id: &str, delta: String| StreamChunk::ToolCallArgsDelta {
+            call_id: id.to_owned(),
+            delta,
+        };
+        let withdraw = |id: &str| StreamChunk::ToolCallDiscarded {
+            call_id: id.to_owned(),
+        };
+        reject(&mut step, start(&"i".repeat(MAX_TOOL_IDENTITY_BYTES + 1)));
+        reject(
+            &mut step,
+            StreamChunk::ToolCallStart {
+                call_id: "a".into(),
+                name: "n".repeat(MAX_TOOL_IDENTITY_BYTES + 1),
+            },
+        );
+        assert!(step.pending.is_empty());
+        apply(&mut step, start("a"));
+        apply(&mut step, start("b"));
+        apply(&mut step, args("a", "x".repeat(MAX_TOOL_INPUT_BYTES - 3)));
+        apply(&mut step, args("b", "猫".into()));
+        assert_eq!(step.argument_bytes, MAX_TOOL_INPUT_BYTES);
+        reject(&mut step, args("b", "z".into()));
+        assert_eq!(step.pending[1].1.raw_arguments, "猫");
+        apply(&mut step, withdraw("a"));
+        assert_eq!(step.argument_bytes, 3);
+        apply(&mut step, args("b", "!".into()));
+        assert_eq!(step.argument_bytes, 4);
+        apply(&mut step, withdraw("b"));
+        assert_eq!(step.argument_bytes, 0);
+        for n in 2..MAX_TOOL_CALLS_PER_STEP {
+            let id = n.to_string();
+            apply(&mut step, start(&id));
+            if n + 1 < MAX_TOOL_CALLS_PER_STEP {
+                apply(&mut step, withdraw(&id));
+            }
+        }
+        // An exact relay repeat is not another proposal.
+        apply(&mut step, start(&(MAX_TOOL_CALLS_PER_STEP - 1).to_string()));
+        reject(&mut step, start("excess"));
+        assert_eq!(step.pending.len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

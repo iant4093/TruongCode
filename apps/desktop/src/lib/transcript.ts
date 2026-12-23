@@ -32,6 +32,49 @@ const overlays = '[aria-modal="true"], [role="dialog"], [role="alertdialog"], di
 const inactive = '[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], :disabled';
 const controls = 'button, a[href], [tabindex="0"]';
 
+/** Keep Tab close to an explicit destination without changing any native
+ * tab stops. An editor that opened the palette retains its insertion point. */
+export function promptFocus(
+  transcript: HTMLElement, source: Element | 'usage' | null, reader: boolean, turnId: string | null,
+): (() => void) | null {
+  const doc = transcript.ownerDocument;
+  if (source === 'usage') {
+    if (!reader) return null;
+  } else if (source?.closest('input, textarea, select, [contenteditable], .xterm') ||
+      (!reader && source && source !== doc.body && !transcript.contains(source))) return null;
+  if (doc.getSelection()?.isCollapsed === false) return null;
+  const before = doc.activeElement;
+  const leaving = before?.closest('.palette-panel, [data-prompt-focus]');
+  if (before && !leaving && before.closest('input, textarea, select, [contenteditable], .xterm')) return null;
+  return () => {
+    const active = doc.activeElement;
+    // Only a dismissed palette or the previous jump's own heading can
+    // disappear during the commit. A later field, selection or modal wins.
+    if (active !== before && !(active === doc.body && leaving && !leaving.isConnected)) return;
+    if (!transcript.isConnected || transcript.closest(inactive) || doc.hidden ||
+        doc.querySelector(overlays + ', [data-context-menu]') || doc.getSelection()?.isCollapsed === false) return;
+    if (turnId === null) {
+      transcript.focus({ preventScroll: true });
+      return;
+    }
+    const heading = transcript.querySelector<HTMLElement>(
+      ':scope > .transcript-content > .turns > [data-prompt-turn][aria-current="true"] > [data-prompt-focus]',
+    );
+    if (heading?.parentElement?.dataset.turnId === turnId && !heading.closest(inactive)) {
+      heading.focus({ preventScroll: true });
+    }
+  };
+}
+
+/** Scrolling clears the temporary heading. Keep Page Down and F6 working
+ * instead of dropping the next keystroke on the document body. */
+export function leavePromptFocus(transcript: HTMLElement | null) {
+  const active = transcript?.ownerDocument.activeElement;
+  if (transcript && active?.matches('[data-prompt-focus]') && transcript.contains(active)) {
+    promptFocus(transcript, active, false, null)?.();
+  }
+}
+
 function focusIn(group: HTMLElement, transcript: HTMLElement | null): boolean {
   const candidates = group === transcript || group instanceof HTMLTextAreaElement ? [group] : [
     ...group.querySelectorAll<HTMLElement>('[data-session-heading]'),

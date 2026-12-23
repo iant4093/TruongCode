@@ -2338,6 +2338,41 @@ async fn conflicting_tool_frames_abort_the_whole_step_and_leave_paired_history()
 }
 
 #[tokio::test]
+async fn oversized_provisional_header_aborts_even_a_complete_sibling_and_can_resume() {
+    let (read, calls) = mock_read_tool("read_a", "must not run");
+    let oversized = "private-".repeat(opencode_core::agent::MAX_TOOL_IDENTITY_BYTES / 8 + 1);
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("good", "read_a"),
+                call_args("good", "{}"),
+                call_start(&oversized, "read_a"),
+                done(),
+            ]),
+            Script::ok(vec![text("recovered"), done()]),
+        ])
+        .with_tools(vec![read]),
+    );
+    let Err(AgentError::Provider(ProviderError::Stream { message })) = h.run("inspect").await
+    else {
+        panic!("overflow should fail")
+    };
+    assert!(message.contains("identity"));
+    assert!(!message.contains("private-"));
+    assert!(calls.lock().unwrap().is_empty());
+    assert!(tool_started(h.events()).is_empty());
+    assert_single_turn_finished(h.events(), 1, TurnStopReason::Error);
+    assert_tool_calls_paired(&h.messages());
+    assert!(!serde_json::to_string(&h.messages())
+        .unwrap()
+        .contains("private-"));
+    assert_eq!(
+        h.run("resume").await.unwrap().final_text.as_deref(),
+        Some("recovered")
+    );
+}
+
+#[tokio::test]
 async fn relay_duplicate_before_tool_input_executes_once() {
     let (tool, calls) = mock_read_tool("read_a", "ok");
     let mut h = harness(

@@ -31,6 +31,50 @@ impl WebfetchTool {
     pub fn new() -> Self {
         Self
     }
+
+    /// For the runtime's redaction and session cache pipeline. Standalone
+    /// callers keep the original bounded preview returned by Self::new().
+    pub fn for_agent() -> impl Tool {
+        SessionFetch
+    }
+}
+
+struct SessionFetch;
+
+#[async_trait]
+impl Tool for SessionFetch {
+    fn name(&self) -> &str {
+        WebfetchTool.name()
+    }
+    fn definition(&self) -> ToolDefinition {
+        let mut definition = WebfetchTool.definition();
+        definition.description = concat!(
+            "Fetch an HTTP or HTTPS URL as Markdown (default), plain text or raw HTML. ",
+            "Binary files and redirects are rejected. Fetch the final URL directly. ",
+            "Responses are capped at 5 MiB. For large results, use read on the returned ",
+            "output:// handle with offset, column and limit to continue without another request."
+        )
+        .into();
+        definition
+    }
+    fn permission_action(&self) -> Option<PermissionAction> {
+        WebfetchTool.permission_action()
+    }
+    fn is_read_only(&self) -> bool {
+        WebfetchTool.is_read_only()
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let result = WebfetchTool::fetch(args, ctx).await?;
+        // HTML conversion can expand a valid body. Do not split a
+        // credential before redaction or offer a partial document as full.
+        if result.content.len() > MAX_RESPONSE_BYTES {
+            return Err(ToolError::InvalidInput(
+                "The converted page exceeds 5 MiB. Try a smaller page or request plain text."
+                    .into(),
+            ));
+        }
+        Ok(result)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,6 +161,16 @@ impl Tool for WebfetchTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let mut result = WebfetchTool::fetch(args, ctx).await?;
+        (result.content, result.truncated) =
+            truncate_to_byte_cap(result.content, MAX_TOOL_OUTPUT_BYTES);
+        result.metadata["truncated"] = json!(result.truncated);
+        Ok(result)
+    }
+}
+
+impl WebfetchTool {
+    async fn fetch(args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let args: WebfetchArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
         let timeout = args.deadline()?;
@@ -221,10 +275,8 @@ impl Tool for WebfetchTool {
         })
         .await?
         .map_err(|_| ToolError::Other("Could not process the web response.".into()))??;
-        let (content, truncated) = truncate_to_byte_cap(converted, MAX_TOOL_OUTPUT_BYTES);
-
         Ok(ToolOutput {
-            content,
+            content: converted,
             diff: None,
             metadata: json!({
                 "url": args.url,
@@ -232,9 +284,9 @@ impl Tool for WebfetchTool {
                 "content_type": content_type,
                 "bytes": bytes,
                 "format": args.format,
-                "truncated": truncated,
+                "truncated": false,
             }),
-            truncated,
+            truncated: false,
             images: Vec::new(),
         })
     }

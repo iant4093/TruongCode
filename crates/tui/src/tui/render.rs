@@ -1778,10 +1778,14 @@ fn render_tool_card(
         } else {
             Style::new().fg(theme.text)
         };
-        let mut lines = render_text_block(&card.output, width, output_style, &[Span::raw("    ")]);
-        if lines.len() > MAX_TOOL_OUTPUT_LINES {
-            let hidden = lines.len() - MAX_TOOL_OUTPUT_LINES;
-            lines.truncate(MAX_TOOL_OUTPUT_LINES);
+        let (mut lines, hidden) = markdown::preview_text_block(
+            &card.output,
+            width,
+            output_style,
+            &[Span::raw("    ")],
+            MAX_TOOL_OUTPUT_LINES,
+        );
+        if hidden > 0 {
             lines.push(Line::from(Span::styled(
                 if state.tab_idle()
                     && !state.quiet_mini()

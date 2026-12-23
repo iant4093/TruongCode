@@ -304,6 +304,29 @@ async fn webfetch_passes_non_html_text_through_unchanged() {
 }
 
 #[tokio::test]
+async fn session_fetch_keeps_converted_text_until_redaction_and_keeps_the_permission_contract() {
+    let html = format!(
+        "<html><body><h1>Preview</h1><p>{}</p><p>last line</p></body></html>",
+        "猫".repeat(20000)
+    );
+    let url = spawn_server(ServerConfig::new("200 OK", "text/html", html)).await;
+    let tool = WebfetchTool::for_agent();
+    let legacy = WebfetchTool::new();
+    assert_eq!(tool.name(), legacy.name());
+    assert_eq!(tool.permission_action(), legacy.permission_action());
+    assert!(tool.is_read_only());
+    assert_eq!(tool.definition().parameters, legacy.definition().parameters);
+    assert!(tool.definition().description.contains("output://"));
+    let (_temp, ctx) = temp_context(Permissions::allowing());
+    let result = tool.execute(json!({"url":url}), &ctx).await.unwrap();
+    assert!(result.content.starts_with("# Preview"));
+    assert!(result.content.ends_with("last line"));
+    assert_eq!(result.content.matches('猫').count(), 20000);
+    assert!(!result.truncated);
+    assert!(!result.metadata.to_string().contains("last line"));
+}
+
+#[tokio::test]
 async fn webfetch_truncates_converted_html_above_32_kib_at_a_char_boundary() {
     let html = format!(
         "<html><body><h1>Big</h1><p>{}</p></body></html>",

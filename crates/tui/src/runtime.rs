@@ -931,7 +931,9 @@ impl Runtime {
             Arc::new(BashOutputTool::new()),
             Arc::new(BashWaitTool::new()),
             Arc::new(BashKillTool::new()),
-            Arc::new(WebfetchTool::new()),
+            // Retain the whole bounded page until the live tool wrapper
+            // scrubs secrets and assigns its session-scoped output:// handle.
+            Arc::new(WebfetchTool::for_agent()),
             // T110: `websearch` — read-only, `Webfetch` permission action with
             // target `websearch: <query>`. Resolves optional TAVILY_API_KEY /
             // EXA_API_KEY from the same T107 env-secret provider as `bash`

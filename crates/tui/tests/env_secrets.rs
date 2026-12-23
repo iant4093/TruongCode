@@ -1165,6 +1165,98 @@ async fn write_cassette_turn(stream: &mut TcpStream, turn: &CassetteTurn) -> std
 }
 
 #[tokio::test]
+async fn fetched_text_is_paged_only_after_redaction_and_only_by_its_own_session() {
+    use opencode_core::{normalize_path, Message, Role, ToolError};
+    use opencode_storage::repository::NewSession;
+    use opencode_tools::truncate::MAX_TOOL_OUTPUT_BYTES;
+    let env = TuiEnv::new();
+    let runtime = env.build().await;
+    env.store()
+        .set(
+            &env.workspace,
+            "T107_PROJECT_TOKEN",
+            SECRET_A,
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    let db = &runtime.repository;
+    let root = normalize_path(&env.workspace);
+    let create = || {
+        db.create_session(&NewSession::new(&root, TEST_MODEL))
+            .unwrap()
+            .id
+    };
+    let session = create();
+    let owner = Message::text(session, Role::Assistant, "fetch", 2);
+    db.append_message(&owner).unwrap();
+    let mut ctx = tool_context(&env.workspace, session);
+    ctx.message_id = owner.id;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/guide", listener.local_addr().unwrap());
+    // Cross the old byte cutoff with a credential, then put a second
+    // credential and a multibyte paragraph beyond the original preview.
+    let text = format!(
+        "{}{}\nsecond line t107-tui-test-key\n{}last line",
+        "x".repeat(MAX_TOOL_OUTPUT_BYTES - 44),
+        SECRET_A,
+        "🎯".repeat(20000)
+    );
+    let server = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0; 1024];
+        while !request.windows(4).any(|s| s == b"\r\n\r\n") {
+            let count = conn.read(&mut buf).await.unwrap();
+            assert!(count > 0);
+            request.extend_from_slice(&buf[..count]);
+        }
+        assert!(request.starts_with(b"GET /guide "));
+        let response=format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",text.len(),text);
+        conn.write_all(response.as_bytes()).await.unwrap();
+    });
+    let output = execute_live_tool(&runtime, "webfetch", json!({"url":url}), &ctx)
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert!(output.truncated);
+    assert_eq!(output.metadata["truncated"], true);
+    assert!(output.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+    assert!(!output.content.contains("t107-"));
+    assert!(!output.metadata.to_string().contains("t107-"));
+    let handle = output.content.split_once("output://").unwrap().1;
+    let id = Uuid::parse_str(&handle[..36]).unwrap();
+    let cached = db.cached_output(&root, session, id).unwrap().unwrap();
+    assert!(cached.contains("***\nsecond line ***\n🎯"));
+    assert_eq!(cached.matches('🎯').count(), 20000);
+    assert!(cached.ends_with("last line"));
+    assert!(!cached.contains("t107-"));
+    assert!(db
+        .cached_output("wrong workspace", session, id)
+        .unwrap()
+        .is_none());
+    // The only listener is gone. Reading this UUID cannot perform another fetch.
+    let args = json!({"path":format!("output://{id}"),"offset":2,"limit":1});
+    let page = execute_live_tool(&runtime, "read", args.clone(), &ctx)
+        .await
+        .unwrap();
+    assert!(page.content.starts_with("second line ***\n"));
+    let end = execute_live_tool(
+        &runtime,
+        "read",
+        json!({"path":format!("output://{id}"),"offset":3,"column":20000}),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(end.content, "🎯last line\n");
+    let other = tool_context(&env.workspace, create());
+    assert!(matches!(
+        execute_live_tool(&runtime, "read", args, &other).await,
+        Err(ToolError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
 async fn inactive_and_rotated_credentials_are_hidden_before_scoring_history_or_paging_results() {
     use opencode_core::{normalize_path, Message, Role};
     use opencode_storage::repository::NewSession;

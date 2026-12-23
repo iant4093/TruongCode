@@ -57,6 +57,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::stream_limits::{self, ReadError};
 use async_trait::async_trait;
 use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures::{Stream, StreamExt};
@@ -392,7 +393,13 @@ impl AnthropicProvider {
             .as_ref()
             .and_then(|scope| redacted::Capture::new(scope, request.messages.last()?));
         Ok(self.timeouts.guard_stream(scoped_stream(
-            Box::pin(response.bytes_stream().eventsource()),
+            Box::pin(
+                stream_limits::event_lines(
+                    Box::pin(response.bytes_stream()),
+                    stream_limits::MAX_EVENT,
+                )
+                .eventsource(),
+            ),
             &self.config.api_key,
             report_speed,
             capture,
@@ -1019,7 +1026,7 @@ fn push_wire_message(converted: &mut Vec<WireMessage>, role: &'static str, block
 // =============================================================================
 
 type BoxedEventStream =
-    Pin<Box<dyn Stream<Item = Result<Event, EventStreamError<reqwest::Error>>> + Send>>;
+    Pin<Box<dyn Stream<Item = Result<Event, EventStreamError<ReadError>>> + Send>>;
 
 /// A native Messages block index identifies one block for the entire
 /// message, including after its stop. A tool id also identifies one call.
@@ -1238,7 +1245,11 @@ fn scoped_stream(
             match state.events.next().await {
                 Some(Ok(event)) => process_event(&mut state, event),
                 Some(Err(error)) => {
-                    let error = if state.private {
+                    let error = if matches!(error, EventStreamError::Transport(ReadError::Limit)) {
+                        ProviderError::Decode {
+                            message: "Anthropic event exceeded the input limit.".into(),
+                        }
+                    } else if state.private {
                         ProviderError::Stream {
                             message: "Anthropic SSE stream interrupted.".into(),
                         }
@@ -1557,9 +1568,19 @@ fn handle_block_start(state: &mut StreamState, event: ContentBlockStartEvent) {
             if id.is_empty() {
                 return;
             }
+            let name = block.name.unwrap_or_default();
+            if id.len() > stream_limits::MAX_TOOL_IDENTITY_BYTES
+                || name.len() > stream_limits::MAX_TOOL_IDENTITY_BYTES
+                || state.active_tools.len() >= stream_limits::MAX_TOOL_CALLS_PER_STEP
+            {
+                state.pending.push_back(Err(ProviderError::Decode {
+                    message: "Anthropic tool header exceeded the limit.".into(),
+                }));
+                state.finished = true;
+                return;
+            }
             state.adjacent_thinking = false;
             state.active_tools.insert(index, id.clone());
-            let name = block.name.unwrap_or_default();
             state.pending.push_back(Ok(StreamChunk::ToolCallStart {
                 call_id: id.clone(),
                 name,
@@ -1637,11 +1658,17 @@ fn is_empty_object(value: &Value) -> bool {
     }
 }
 
-fn stream_transport_error(error: EventStreamError<reqwest::Error>, api_key: &str) -> ProviderError {
+fn stream_transport_error(error: EventStreamError<ReadError>, api_key: &str) -> ProviderError {
     let detail = match error {
-        EventStreamError::Transport(error) => format!("transport error: {}", error.without_url()),
+        EventStreamError::Transport(ReadError::Transport(error)) => {
+            format!("transport error: {}", error.without_url())
+        }
+        EventStreamError::Transport(ReadError::Limit) => {
+            "event exceeded the input limit".to_owned()
+        }
         EventStreamError::Utf8(error) => format!("invalid UTF-8 in event stream: {error}"),
-        EventStreamError::Parser(error) => format!("malformed SSE framing: {error}"),
+        // nom's error display can include the unparsed input.
+        EventStreamError::Parser(_) => "malformed SSE framing".to_owned(),
     };
     ProviderError::Stream {
         message: redact_secret(
@@ -3203,5 +3230,48 @@ mod tests {
         let rendered = format!("{provider:?}");
         assert!(!rendered.contains("test-api-key"));
         assert!(rendered.contains(REDACTED));
+    }
+}
+
+#[cfg(test)]
+mod bounded_input_tests {
+    use super::*;
+    #[tokio::test]
+    async fn event_limit_is_terminal_even_on_private_streams_and_never_returns_a_later_stop() {
+        let wire=b"event: message_stop\r\ndata: {\"private\":\"not-for-errors\"}\r\ndata: }\r\n\r\nevent: message_stop\r\ndata: {}\r\n\r\n";
+        for private in [true, false] {
+            let body = futures::stream::iter(wire.chunks(1).map(Ok));
+            let events = stream_limits::event_lines(Box::pin(body), 46).eventsource();
+            let mut stream = scoped_stream(Box::pin(events), "KEY", false, None, private, false);
+            let Some(Err(ProviderError::Decode { message })) = stream.next().await else {
+                panic!("missing overflow")
+            };
+            assert_eq!(message, "Anthropic event exceeded the input limit.");
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn split_crlf_never_dispatches_an_incomplete_event_or_ends_an_open_message() {
+        let frames = [
+            "event: content_block_delta\r",
+            "\ndata: {\"index\":0,\r",
+            "\ndata: \"delta\":{\"type\":\"text_delta\",\"text\":\"猫\"}}\r",
+            "\n\r",
+            "\nevent: message_stop\r",
+            "\ndata: {}",
+        ];
+        let body = futures::stream::iter(frames.map(|s| Ok(s.as_bytes())));
+        let input = stream_limits::event_lines(Box::pin(body), 1024).eventsource();
+        let mut stream = event_stream(Box::pin(input), "", false);
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            StreamChunk::TextDelta("猫".into())
+        );
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(ProviderError::Stream { .. }))
+        ));
+        assert!(stream.next().await.is_none());
     }
 }

@@ -38,6 +38,8 @@ import type {
   DragEvent as ReactDragEvent,
   FormEvent,
   KeyboardEvent,
+  MouseEvent,
+  PointerEvent,
   ReactNode,
   Ref,
 } from 'react';
@@ -173,6 +175,7 @@ import {
   type MentionGroup,
   type MentionItem,
 } from '../lib/composer';
+import { reviewedChoiceIndex, type PopupItem } from '../lib/composerChoice';
 import { agentDisplayName, agentModelBadge } from '../lib/agents';
 import {
   ACCESS_MODE_OPTIONS,
@@ -254,10 +257,16 @@ function observeStaged(list: HTMLDivElement | null) {
 
 type ReferenceCommand = ((anchor: HTMLElement | null) => boolean) | null;
 
-type PopupItem =
-  | { kind: 'command'; command: ComposerCommand }
-  | { kind: 'directory'; path: string }
-  | MentionItem;
+interface PopupChoice {
+  owner: object;
+  historySignal: number;
+  value: string;
+  kind: 'slash' | 'mention' | 'directory';
+  start: number;
+  end: number;
+  /** Null after a refresh invalidates this choice, until a fresh gesture. */
+  item: PopupItem | null;
+}
 
 function ComposerImpl({
   attachFileRef,
@@ -683,11 +692,8 @@ function ComposerImpl({
   }, [viewport]);
   const [caret, setCaret] = useState(value.length);
   const [dismissed, setDismissed] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(0);
-  // Signature of the result set the highlight belongs to; when the query or
-  // rows change the first row must be highlighted *during* that render, so a
-  // fast Enter right after typing can never pick a stale row index.
-  const [activeSignature, setActiveSignature] = useState<string | null>(null);
+  const [popupChoice, setPopupChoice] = useState<PopupChoice | null>(null);
+  const popupPointer = useRef<{ x: number; y: number } | null>(null);
   // Height budget for the popup: at most 440px, but never taller than the space
   // above the composer in the current viewport (e.g. 940×640 empty state), so
   // a 13-row slash list scrolls inside the popup instead of clipping off-screen.
@@ -894,21 +900,25 @@ function ComposerImpl({
   }, [!!draftInfo, expandedOwner, pasteOwner]);
   const contextEnabled = localContextEnabled && !!workspacePath && !locked && !composing && !editingComment &&
     !local && !attachmentBusy && !plusBusy && attachments.length < MAX_ATTACHMENT_COUNT;
+  const canCompleteDirectory = /^\/cd[ \t]/i.test(value) && commands.some(c => c.builtin && c.name === 'cd');
+  // A newly loaded custom /cd may shadow the builtin while its directory
+  // menu is open. Keep a reviewed query guarded even when no rows remain.
+  const directoryQuery = canCompleteDirectory || (popupChoice?.kind === 'directory' && popupChoice.value === value);
   const trigger = useMemo(() => {
     if (dismissed || composing || locked || (setup && !setup.bare) ||
         (aside && value.toLowerCase() !== '/btw') ||
         (goal && value.toLowerCase() !== '/goal')) return null;
-    if (/^\/cd[ \t]/i.test(value) && commands.some((c) => c.builtin && c.name === 'cd')) {
+    if (directoryQuery) {
       const query = directoryArgument(value);
       if (query == null || !workspacePath || /[\r\n]/.test(value)) return null;
       return { kind: 'directory' as const, query, start: 0, end: value.length };
     }
     return detectComposerTrigger(value, caret);
-  }, [value, caret, dismissed, composing, locked, commands, workspacePath, setup, aside, goal]);
+  }, [value, caret, dismissed, composing, locked, directoryQuery, workspacePath, setup, aside, goal]);
 
   const completingDirectory = trigger?.kind === 'directory';
-  const directories = useMemo(() => completingDirectory ? indexedDirectories(files) : [],
-    [completingDirectory, files]);
+  const directories = useMemo(() => completingDirectory && canCompleteDirectory ? indexedDirectories(files) : [],
+    [completingDirectory, canCompleteDirectory, files]);
 
   // Only mention-safe skill ids (no whitespace, no leading `@`) can be inserted
   // as one `@<id>` token; others stay available to the model via the prompt
@@ -976,31 +986,41 @@ function ComposerImpl({
   }, [trigger, showMentionSections, items]);
 
   const triggerKind = trigger?.kind ?? null;
-  // Include row identities (not just the count) so an async sessions refresh
-  // that swaps rows of the same length still resets the highlight to row 0.
-  const itemSignature = `${triggerKind ?? ''}:${trigger?.query ?? ''}:${items
-    .map((item) =>
-      item.kind === 'command'
-        ? `c:${item.command.name}`
-        : item.kind === 'attachment'
-        ? `m:${item.choice.attachment.id}:${item.choice.label}`
-        : item.kind === 'skill'
-        ? `k:${item.skill.id}`
-        : item.kind === 'agent'
-          ? `a:${item.agent.name}`
-        : item.kind === 'session'
-          ? `s:${item.session.id}`
-          : `f:${item.path}`,
-    )
-    .join('|')}`;
-  if (activeSignature !== itemSignature) {
-    setActiveSignature(itemSignature);
-    setActiveIndex(0);
+  // Resolve an explicit choice against this render's rows before a fast
+  // Enter can use them. Untouched queries still start on the first result.
+  const active = popupChoice && trigger
+    ? popupChoice.item ? reviewedChoiceIndex(items, popupChoice.item) : -1
+    : 0;
+  const changedChoice = active === -1;
+  if (popupChoice) {
+    // Composition can temporarily replace the token and then cancel. Compare
+    // the committed draft and caret span when the popup becomes visible again.
+    const newTrigger = popupChoice.kind !== triggerKind || popupChoice.start !== trigger?.start ||
+      popupChoice.end !== trigger?.end;
+    if (popupChoice.owner !== pasteOwner || popupChoice.historySignal !== historySignal || dismissed ||
+        (!composing && (popupChoice.value !== value || (!locked && newTrigger)))) {
+      setPopupChoice(null);
+    } else if (changedChoice && popupChoice.item) {
+      // Do not revive a lost choice on a second, later refresh.
+      setPopupChoice({ ...popupChoice, item: null });
+    }
+  }
+  function highlight(index: number) {
+    const item = items[index];
+    if (!trigger || !item || (popupChoice && active === index)) return;
+    setPopupChoice({
+      owner: pasteOwner, historySignal, value, item,
+      kind: trigger.kind, start: trigger.start, end: trigger.end,
+    });
   }
   // A mention query that matches nothing shows a non-selectable empty state
   // instead of silently vanishing; slash commands keep their old behavior.
-  const mentionEmpty = trigger?.kind === 'mention' && items.length === 0;
-  const popupOpen = trigger !== null && (items.length > 0 || mentionEmpty);
+  const mentionEmpty = !changedChoice && trigger?.kind === 'mention' && items.length === 0;
+  const popupOpen = trigger !== null && (items.length > 0 || mentionEmpty || changedChoice);
+  const changeHint = changedChoice
+    ? items.length ? 'Suggestions changed. Choose again or press Esc to dismiss.'
+      : 'Suggestion unavailable. Edit the prompt or press Esc to dismiss.'
+    : null;
   const [historySearch, setHistorySearch] = useState<{
     source: PromptHistorySource; entries: string[]; signal: number;
   } | null>(null);
@@ -1032,8 +1052,6 @@ function ComposerImpl({
       field.focus({ preventScroll: true });
     }
   }
-  const active = items.length === 0 ? 0 : Math.min(Math.max(activeIndex, 0), items.length - 1);
-
   useLayoutEffect(() => {
     if (!popupOpen) return;
     const wrap = wrapRef.current;
@@ -1063,8 +1081,13 @@ function ComposerImpl({
 
   useLayoutEffect(() => {
     const popup = popupRef.current;
-    if (popup) revealInComposer(popup, popup.querySelector('[aria-selected="true"]'));
-  }, [popupOpen, itemSignature, popupMaxHeight]);
+    if (!popup) {
+      popupPointer.current = null;
+      return;
+    }
+    if (changedChoice) popup.scrollTop = 0;
+    else revealInComposer(popup, popup.querySelector('[aria-selected="true"]'));
+  }, [popupOpen, active, changedChoice, triggerKind, trigger?.query, items.length, popupMaxHeight]);
 
   // The workspace file list is live: refresh it when a popup opens.
   useEffect(() => {
@@ -2172,6 +2195,18 @@ function ComposerImpl({
       event.preventDefault();
       return;
     }
+    // A vanished row must not turn the same keystroke into a send, queue,
+    // steer or history recall. Require a new choice, an edit or Escape.
+    if (changedChoice && (
+      (event.key === 'Tab' && !event.shiftKey) ||
+      (event.key === 'Enter' && !event.shiftKey) ||
+      (binding && binding !== 'composerNewline') ||
+      ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && (!items.length || event.repeat))
+    )) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     if (popupOpen && (items.length > 0 || event.key === 'Escape')) {
       if (items.length === 0) {
         // Mention empty state: only Escape closes it; arrows/Enter fall
@@ -2183,9 +2218,8 @@ function ComposerImpl({
       }
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
-        const next = stepMentionIndex(active, event.key === 'ArrowDown' ? 1 : -1, items.length);
-        revealInComposer(popupRef.current, document.getElementById(`${listId}-option-${next}`));
-        setActiveIndex(next);
+        const down = event.key === 'ArrowDown';
+        highlight(changedChoice ? down ? 0 : items.length - 1 : stepMentionIndex(active, down ? 1 : -1, items.length));
         return;
       }
       if (event.key === 'Escape') {
@@ -2373,6 +2407,22 @@ function ComposerImpl({
     const option = {
       id: `${listId}-option-${index}`, role: 'option', 'aria-selected': selected,
       'aria-posinset': position, 'aria-setsize': size,
+      // Layout changes under a stationary pointer do not count as a new
+      // choice. Revalidate a press that spans a refresh before clicking.
+      onMouseMove: (event: MouseEvent) => {
+        // The first actual move inside a WebView can have zero movementX/Y.
+        const last = popupPointer.current;
+        popupPointer.current = { x: event.clientX, y: event.clientY };
+        if (!event.buttons && (last?.x !== event.clientX || last.y !== event.clientY)) highlight(index);
+      },
+      onPointerDown: (event: PointerEvent) => {
+        if (event.button !== 0) return;
+        popupPointer.current = { x: event.clientX, y: event.clientY };
+        highlight(index);
+      },
+      onClick: (event: MouseEvent) => {
+        if (event.detail === 0 || (popupChoice && selected)) selectItem(index);
+      },
     } as const;
     if (item.kind === 'command') {
       return (
@@ -2383,8 +2433,6 @@ function ComposerImpl({
           aria-description={[item.command.description, item.command.mcp && 'MCP', item.command.hint]
             .filter(Boolean).join(' · ') || undefined}
           className={`composer-popup-row${selected ? ' is-active' : ''}`}
-          onMouseMove={() => setActiveIndex(index)}
-          onClick={() => selectItem(index)}
         >
           <Terminal size={13} className="composer-popup-icon" aria-hidden="true" />
           <span className="composer-popup-name mono">/{item.command.name}</span>
@@ -2405,8 +2453,6 @@ function ComposerImpl({
           {...option}
           data-mention-kind="attachment"
           className={`composer-popup-row composer-popup-attachment${selected ? ' is-active' : ''}`}
-          onMouseMove={() => setActiveIndex(index)}
-          onClick={() => selectItem(index)}
           title={`${attachment.name} · Insert @${label}`}
         >
           {image ? <img src={attachment.previewUrl} alt="" draggable={false} /> :
@@ -2426,8 +2472,6 @@ function ComposerImpl({
           data-skill-id={item.skill.id}
           data-skill-scope={item.skill.scope}
           className={`composer-popup-row composer-popup-skill${selected ? ' is-active' : ''}`}
-          onMouseMove={() => setActiveIndex(index)}
-          onClick={() => selectItem(index)}
           title={`${item.skill.name} · ${item.skill.scope === 'project' ? 'project' : 'global'} skill — inserts @${item.skill.id}`}
         >
           <Sparkles size={13} className="composer-popup-icon" aria-hidden="true" />
@@ -2448,8 +2492,6 @@ function ComposerImpl({
           data-mention-kind="agent"
           data-agent-id={item.agent.name}
           className={`composer-popup-row composer-popup-agent${selected ? ' is-active' : ''}`}
-          onMouseMove={() => setActiveIndex(index)}
-          onClick={() => selectItem(index)}
           title={`${item.agent.name} — ${item.agent.description} · selects this agent for the chat (no @token inserted)`}
         >
           <Bot size={13} className="composer-popup-icon" aria-hidden="true" />
@@ -2473,8 +2515,6 @@ function ComposerImpl({
           data-mention-kind="session"
           data-session-id={item.session.id}
           className={`composer-popup-row composer-popup-session${selected ? ' is-active' : ''}`}
-          onMouseMove={() => setActiveIndex(index)}
-          onClick={() => selectItem(index)}
           title={`${title} — ${item.session.workspace_path} · inserts @${token}`}
         >
           <MessageSquare size={13} className="composer-popup-icon" aria-hidden="true" />
@@ -2490,8 +2530,6 @@ function ComposerImpl({
         {...option}
         data-mention-kind={item.kind}
         className={`composer-popup-row composer-popup-file${selected ? ' is-active' : ''}`}
-        onMouseMove={() => setActiveIndex(index)}
-        onClick={() => selectItem(index)}
       >
         <Icon size={13} className="composer-popup-icon" aria-hidden="true" />
         <span className="composer-popup-path mono">{item.path}</span>
@@ -2529,6 +2567,7 @@ function ComposerImpl({
           onClose={closeHistory}
         />
       )}
+      <span className="sr-only" aria-live="polite" aria-atomic="true">{changeHint}</span>
       {popupOpen && (
         <div
           ref={popupRef}
@@ -2548,6 +2587,11 @@ function ComposerImpl({
           }
           onMouseDown={(event) => event.preventDefault()}
         >
+          {changeHint && (
+            <div id={listId + '-changed'} className="composer-popup-empty" role="presentation">
+              {changeHint}
+            </div>
+          )}
           {mentionEmpty ? (
             <div id={listId + "-empty"} className="composer-popup-empty" role="presentation">
               {mentionEmptyLabel(mentionSkills, mentionSessions, mentionAgents, choices.length > 0)}
@@ -2888,6 +2932,7 @@ function ComposerImpl({
           aria-describedby={[
             draftInfo ? sizeId : null,
             media?.blocked || media?.warning ? mediaId : null,
+            changeHint ? listId + '-changed' : null,
             mentionEmpty ? listId + '-empty' : null,
           ].filter(Boolean).join(' ') || undefined}
           rows={1}
@@ -2900,7 +2945,7 @@ function ComposerImpl({
           aria-expanded={popupOpen}
           aria-controls={popupOpen ? listId : undefined}
           aria-activedescendant={
-            popupOpen && items.length > 0 ? `${listId}-option-${active}` : undefined
+            popupOpen && !changedChoice && items.length > 0 ? `${listId}-option-${active}` : undefined
           }
           aria-keyshortcuts={canSearch ? [keys.aria, 'Shift+ArrowUp'].filter(Boolean).join(' ') : keys.aria}
           title={[busy ? keys.promptBusy : keys.promptIdle, canSearch && 'Shift+↑ searches sent prompts'].filter(Boolean).join(' · ')}
@@ -2910,7 +2955,12 @@ function ComposerImpl({
           value={value}
           data-composing={composing || undefined}
           onCompositionStart={() => setComposing(true)}
-          onCompositionEnd={() => setComposing(false)}
+          onCompositionEnd={() => {
+            // A cancelled composition may restore the same text at a
+            // different caret, without a final change or select event.
+            syncCaret();
+            setComposing(false);
+          }}
           onInput={(event) => {
             // Replacing a selection with identical clipboard text generates
             // an input event, but React may suppress the unchanged onChange.

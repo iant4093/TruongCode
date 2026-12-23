@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import type { AgentEvent, WorkspaceSnapshot } from '../contract';
 import { assistantMessage, compactionPart, model, session, snapshot, stepMetaPart, textPart, userMessage,
   SESSION_ID, SESSION_ID_2 } from './fixtures';
@@ -199,6 +200,20 @@ it('keeps a selected reading stable during a live turn and follows new measureme
   } });
   expect(dialog()).toBeNull();
   expect(container.querySelector('[role="alertdialog"]')).toBeTruthy();
+});
+
+it('starts reader navigation at the exact turn after an explicit usage jump', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ screenReader: 'on' }));
+  await mount();
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  await inspect();
+  await click(named('Jump to message 1'));
+  await frame();
+  const target = container.querySelector('[data-prompt-turn][aria-current=true] > [data-prompt-focus]');
+  expect(target).toBeTruthy();
+  expect(document.activeElement).toBe(target);
+  expect(target?.getAttribute('aria-label')).toBe('Turn 1 of 1 loaded');
+  expect(target?.textContent).toBe('');
 });
 
 it.each([true, false])('jumps only while the exact owner retains focus, interrupted=%s', async (interrupted) => {

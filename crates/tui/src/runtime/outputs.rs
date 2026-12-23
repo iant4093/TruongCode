@@ -35,6 +35,9 @@ pub(super) fn cache(repo: &SqliteRepository, ctx: &ToolContext, output: &mut Too
     );
     output.content = preview(&output.content, &marker);
     output.truncated = true;
+    if let Some(flag @ Value::Bool(_)) = output.metadata.get_mut("truncated") {
+        *flag = Value::Bool(true);
+    }
 }
 
 #[derive(Deserialize)]

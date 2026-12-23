@@ -680,6 +680,10 @@ function TurnCardImpl({
       onContextMenu={handleTurnContextMenu}
       onKeyDown={handleChipKey}
     >
+      {navigationTarget && turn.request && (
+        <span role="heading" aria-level={3} aria-label={loadedPosition}
+          className="sr-only" data-prompt-focus="" tabIndex={-1} />
+      )}
       {turn.request && (
         <div className="turn-request-row">
           <div

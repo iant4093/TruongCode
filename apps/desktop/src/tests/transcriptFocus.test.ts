@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest';
-import { loadedPromptLabel, moveTranscriptFocus, transcriptShortcuts } from '../lib/transcript';
+import { leavePromptFocus, loadedPromptLabel, moveTranscriptFocus, promptFocus, transcriptShortcuts } from '../lib/transcript';
 
 afterEach(() => {
   document.getSelection()?.removeAllRanges();
@@ -28,6 +28,81 @@ function fixture() {
   }
   return { region, input, get, press };
 }
+
+describe('prompt navigation focus', () => {
+  function destination() {
+    const surface = fixture();
+    const { region, get } = surface;
+    region.innerHTML = '<section class="transcript-content"><div class="turns">' +
+      '<article data-prompt-turn data-turn-id="new" aria-current="true">' +
+      '<span role="heading" data-prompt-focus tabindex="-1"></span><button>Read more</button></article>' +
+      '</div></section>';
+    region.focus();
+    return { ...surface, heading: get('[data-prompt-focus]') };
+  }
+
+  it('allows a reader jump from context and moves only to the requested article', () => {
+    const { region, heading, input, press } = destination();
+    expect(promptFocus(region, 'usage', false, 'new')).toBeNull();
+    expect(promptFocus(region, input, true, 'new')).toBeNull();
+    promptFocus(region, region, false, 'wrong')!();
+    expect(document.activeElement).toBe(region);
+    promptFocus(region, 'usage', true, 'new')!();
+    expect(document.activeElement).toBe(heading);
+    expect(press()).toBe(true);
+    expect(document.activeElement).toBe(input);
+    expect(promptFocus(region, region, false, 'new')).toBeNull();
+  });
+
+  it('keeps page navigation available when scrolling unmounts the focused heading', () => {
+    const { region, heading, input, press } = destination();
+    heading.focus();
+    leavePromptFocus(region);
+    heading.remove();
+    expect(document.activeElement).toBe(region);
+    expect(press()).toBe(true);
+    expect(document.activeElement).toBe(input);
+    leavePromptFocus(region);
+    expect(document.activeElement).toBe(input);
+  });
+
+  it('accepts the committed replacement of the old heading or dismissed palette', () => {
+    const { region, heading } = destination();
+    const menu = document.body.appendChild(document.createElement('div'));
+    menu.className = 'palette-panel';
+    const field = menu.appendChild(document.createElement('input'));
+    field.focus();
+    const move = promptFocus(region, region, false, 'new')!;
+    menu.remove();
+    move();
+    expect(document.activeElement).toBe(heading);
+    const end = promptFocus(region, heading, false, null)!;
+    heading.remove();
+    end();
+    expect(document.activeElement).toBe(region);
+  });
+
+  it.each(['dialog', 'inert', 'field', 'detached', 'selection'])('refuses an interrupted focus change: %s', reason => {
+    const { region, heading, input } = destination();
+    const move = promptFocus(region, region, false, 'new')!;
+    switch (reason) {
+      case 'dialog': document.body.appendChild(document.createElement('div')).setAttribute('role', 'dialog'); break;
+      case 'inert': region.setAttribute('inert', ''); break;
+      case 'field': input.focus(); break;
+      case 'detached': region.remove(); break;
+      case 'selection': {
+        document.getSelection()!.selectAllChildren(region.querySelector('button')!);
+        expect(promptFocus(region, region, true, 'new')).toBeNull();
+        break;
+      }
+    }
+    const current = document.activeElement;
+    move();
+    expect(document.activeElement).toBe(current);
+    expect(document.activeElement).not.toBe(heading);
+    if (reason === 'selection') expect(document.getSelection()?.toString()).toBe('Read more');
+  });
+});
 
 describe('transcript focus', () => {
   it('moves in both directions past nested controls, without scrolling or activating them', () => {

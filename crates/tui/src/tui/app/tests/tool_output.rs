@@ -493,3 +493,127 @@ async fn unpaired_legacy_inline_results_remain_inline_only() {
     assert!(host.state.overlay.is_none());
     assert!(provider.turn_requests().is_empty());
 }
+
+#[test]
+fn long_wrapped_and_multiline_outputs_preserve_the_exact_inline_budget() {
+    use crate::tui::{
+        render::transcript_lines,
+        state::{AppState, ToolCard, ToolStatus},
+        theme::Theme,
+    };
+    let theme = Theme::default();
+    let width = 96;
+    for (output, rows, first) in [
+        ("x".repeat((width - 4) * 2048), 2048, "x".repeat(width - 4)),
+        (
+            "diagnostic 1\r\n".repeat(8191) + "final",
+            8192,
+            "diagnostic 1".to_owned(),
+        ),
+    ] {
+        let mut state = AppState::new(".");
+        let mut card = ToolCard::new("build", "bash", serde_json::Value::Null);
+        card.output = output;
+        card.expanded = true;
+        card.status = ToolStatus::Error;
+        card.is_error = true;
+        card.truncated = true;
+        state.transcript.push(TranscriptEntry::Tool(Box::new(card)));
+        let (shown, ranges) = transcript_lines(&state, width, &theme);
+        assert_eq!(ranges, [(0, 43)]);
+        assert_eq!(shown.len(), 43);
+        for line in &shown[1..=40] {
+            assert_eq!(line.to_string(), format!("    {first}"));
+        }
+        assert_eq!(
+            shown[41].to_string(),
+            format!("    … {} more output lines (view capped)", rows - 40)
+        );
+        assert_eq!(
+            shown[42].to_string(),
+            "    … output truncated by the runtime"
+        );
+    }
+}
+
+#[test]
+fn capped_plain_rows_match_full_rendering_including_styles_and_hidden_counts() {
+    use crate::tui::markdown::{preview_text_block, render_text_block};
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::Span;
+
+    let style = Style::new()
+        .fg(Color::Red)
+        .bg(Color::Black)
+        .add_modifier(Modifier::ITALIC);
+    let indent = [
+        Span::styled("界", Style::new().fg(Color::Blue)),
+        Span::raw("  "),
+    ];
+    let compare = |text: &str| {
+        for prefix in [&[][..], indent.as_slice()] {
+            for width in [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 19, 27, 80] {
+                let full = render_text_block(text, width, style, prefix);
+                for limit in [0, 1, 3, 40] {
+                    let (preview, hidden) = preview_text_block(text, width, style, prefix, limit);
+                    let shown = limit.min(full.len());
+                    assert_eq!(
+                        hidden,
+                        full.len() - shown,
+                        "width {width}, limit {limit}, {text:?}"
+                    );
+                    assert_eq!(
+                        preview,
+                        full[..shown],
+                        "width {width}, limit {limit}, {text:?}"
+                    );
+                }
+            }
+        }
+    };
+    for text in [
+        "",
+        "\n",
+        "\r\n\r",
+        "     ",
+        " \t\n  alpha  beta  \n",
+        " a b c d  last",
+        "  abcdefghij\n         xx  ",
+        "界 界界界    画 \n",
+        "e\u{301}\u{3000}界 a\u{301}   \u{301} b",
+        "\u{301}\u{301}\u{301}  ab",
+        "X\u{80}Y\u{7f}\r\nZ\u{1b}[31m warning",
+        "\tالف\u{200c}ب 👩‍🔬🇵🇱 × 1️⃣",
+    ] {
+        compare(text);
+    }
+
+    // Mix boundaries that a per-character split can accidentally separate.
+    let pieces = [
+        "ab",
+        " ",
+        "  ",
+        "c",
+        "\t",
+        "\u{1b}",
+        "\r",
+        "\n",
+        "\u{200b}",
+        "\u{3000}",
+        "\u{301}",
+        "℮",
+        "日",
+        "🇨",
+        "👩‍🔬",
+        "⚙️",
+    ];
+    let mut seed = 773_u32;
+    for _ in 0..48 {
+        let mut mixed = String::new();
+        for _ in 0..24 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            mixed.push_str(pieces[(seed >> 28) as usize]);
+        }
+        compare(&mixed);
+    }
+}

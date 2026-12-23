@@ -386,7 +386,7 @@ import { FindBar } from './components/FindBar';
 import { McpPicker } from './components/McpPicker';
 import { MessageNav } from './components/MessageNav';
 import { adjacentPrompt, promptRows, samePrompts, scrollToPrompt, type PromptCursor, type PromptRow } from './lib/messageNav';
-import { loadedLabel, loadedPromptLabel, moveTranscriptFocus, transcriptShortcuts } from './lib/transcript';
+import { leavePromptFocus, loadedLabel, loadedPromptLabel, moveTranscriptFocus, promptFocus, transcriptShortcuts } from './lib/transcript';
 import { HomeView, type HomeProject } from './components/HomeView';
 import type { PickerSearch } from './lib/modelSetup';
 import { ModelPickerDialog } from './components/ModelPickerDialog';
@@ -2654,6 +2654,8 @@ export function App() {
       promptCursor.current = null;
       if (next.messageNavAnnouncement) next = { ...next, messageNavAnnouncement: null };
     }
+    if (pendingPromptFocus.current && (next.messageNavAnnouncement !== pendingPromptFocus.current.target ||
+        !messageNavAvailable(next) || next.messageNavSession)) pendingPromptFocus.current = null;
     if (next.messageNavSession || pendingPromptJump.current) {
       const fork = next.messageNavSession?.fork;
       if (promptOwnerChanged || !messageNavAvailable(next) || (fork && (
@@ -3455,6 +3457,11 @@ export function App() {
   const scrollerRef = useRef<HTMLDivElement>(null);
   const refocusTranscript = useRef(false);
   const promptCursor = useRef<PromptCursor | null>(null);
+  const pendingPromptFocus = useRef<{
+    target: NonNullable<AppState['messageNavAnnouncement']>;
+    request?: TurnRequest;
+    move: () => void;
+  } | null>(null);
   const pendingPromptJump = useRef<symbol | null>(null);
   const artifactFocus = useRef<HTMLElement | null>(null);
   const jobsFocus = useRef<HTMLElement | null>(null);
@@ -14195,19 +14202,7 @@ export function App() {
     usageFocus.current = null;
     update((s) => ({ ...s, usageSession: null }));
     deferShellFocus(scrollerRef.current, () => {
-      const scroller = scrollerRef.current;
-      if (!current() || !scroller || !canUseWorkbenchOverlay()) return;
-      const text = loadedPromptLabel(ref.current.board.turns, turnId);
-      if (!text) return;
-      const cursor = scrollToPrompt(scroller, session, turnId);
-      if (!cursor) return;
-      promptCursor.current = cursor;
-      const near = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 2;
-      scroller.focus({ preventScroll: true });
-      update((s) => ({
-        ...s, followLatest: near, showJump: !near,
-        messageNavAnnouncement: { sessionId: session, turnId, text },
-      }));
+      if (current()) navigatePrompt(session, turnId, 'usage');
     });
   }
 
@@ -14357,7 +14352,23 @@ export function App() {
     update((s) => ({ ...s, messageNavSession, projectMenuAnchor: null, sessionMenu: null }));
   }
 
-  function navigatePrompt(sessionId: string, target: string | -1 | 1) {
+  // A newly selected turn receives its heading on this commit. Never refocus
+  // after streaming, toggling reader mode or reopening the same conversation.
+  useLayoutEffect(() => {
+    const pending = pendingPromptFocus.current;
+    if (!pending || pending.target !== state.messageNavAnnouncement) return;
+    pendingPromptFocus.current = null;
+    const cur = ref.current;
+    const { target, request } = pending;
+    if (cur.messageNavAnnouncement !== target || cur.board.activeSessionId !== target.sessionId ||
+        !windowFocusedRef.current || streamDocumentHidden() || !messageNavAvailable(cur) ||
+        !canUseWorkbenchOverlay() || cur.messageNavSession) return;
+    if (target.turnId && !cur.board.turns.some(turn => turn.id === target.turnId &&
+        turn.request === request && !turn.steerPending)) return;
+    pending.move();
+  }, [state.messageNavAnnouncement]);
+
+  function navigatePrompt(sessionId: string, target: string | -1 | 1, from: Element | null | 'usage' = document.activeElement) {
     const cur = ref.current;
     const scroller = scrollerRef.current;
     if (!scroller || sessionId !== cur.board.activeSessionId || !canUseWorkbenchOverlay()) return;
@@ -14365,22 +14376,25 @@ export function App() {
       ? target
       : adjacentPrompt(scroller, sessionId, promptCursor.current, target);
     if (turnId === undefined) return;
+    const text = turnId === null ? 'Latest message' : loadedPromptLabel(cur.board.turns, turnId);
+    if (!text) return;
+    const announcement = { sessionId, turnId: turnId ?? undefined, text };
     if (turnId === null) {
       jumpToLatest();
-      update((s) => ({ ...s, messageNavAnnouncement: { sessionId, text: 'Latest message' } }));
-      return;
+    } else {
+      const cursor = scrollToPrompt(scroller, sessionId, turnId);
+      if (!cursor) return;
+      promptCursor.current = cursor;
     }
-    const text = loadedPromptLabel(cur.board.turns, turnId);
-    if (!text) return;
-    const cursor = scrollToPrompt(scroller, sessionId, turnId);
-    if (!cursor) return;
-    promptCursor.current = cursor;
-    const near = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 2;
+    if (from === 'usage') scroller.focus({ preventScroll: true });
+    const move = promptFocus(scroller, from, readingNow.current, turnId);
+    pendingPromptFocus.current = move ? {
+      target: announcement, move,
+      request: turnId ? cur.board.turns.find(turn => turn.id === turnId)?.request ?? undefined : undefined,
+    } : null;
+    const near = turnId === null || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 2;
     update((s) => ({
-      ...s,
-      followLatest: near,
-      showJump: !near,
-      messageNavAnnouncement: { sessionId, turnId, text },
+      ...s, followLatest: near, showJump: !near, messageNavAnnouncement: announcement,
     }));
   }
 
@@ -15205,7 +15219,7 @@ export function App() {
       case 'previous-message':
       case 'next-message':
         if (cur.board.activeSessionId) {
-          navigatePrompt(cur.board.activeSessionId, id === 'previous-message' ? -1 : 1);
+          navigatePrompt(cur.board.activeSessionId, id === 'previous-message' ? -1 : 1, paletteAnchor);
           restoreShellFocus(paletteAnchor);
         }
         return;
@@ -17134,6 +17148,7 @@ export function App() {
     if (!el) return;
     if (promptCursor.current && Math.abs(el.scrollTop - promptCursor.current.scrollTop) >= 1) {
       promptCursor.current = null;
+      if (windowFocusedRef.current) leavePromptFocus(el);
       update((s) => ({ ...s, messageNavAnnouncement: null }));
     }
     const near = el.scrollHeight - el.scrollTop - el.clientHeight <= 56;
@@ -20487,6 +20502,7 @@ export function App() {
     if (switched && !follow && current.findOpen && current.findQuery) return;
     if (switched || (added && current.preferences.scrollToBottomOnSubmit)) {
       promptCursor.current = null;
+      if (!switched && windowFocusedRef.current) leavePromptFocus(scrollerRef.current);
       if (current.messageNavAnnouncement) update((s) => ({ ...s, messageNavAnnouncement: null }));
       follow = true;
       update((s) =>

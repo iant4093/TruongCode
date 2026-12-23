@@ -34,11 +34,11 @@ use crate::timeout::{
     http_client, response_retry_after, retry_veto, should_retry, ProviderTimeouts,
 };
 use std::collections::{BTreeMap, VecDeque};
-use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::stream_limits::{self, Body, Lines, ReadError};
 use async_trait::async_trait;
-use futures::{Stream, StreamExt};
+use futures::StreamExt;
 use opencode_core::document::{sanitize_document_name, PDF_MEDIA_TYPE};
 use opencode_core::message::{Message, MessagePart, Role, ToolResultImage};
 use opencode_core::provider::{
@@ -1353,7 +1353,8 @@ impl PendingWireMessage {
 /// Per-response streaming state. Everything runs inside the returned stream, so
 /// dropping it drops the response body and cancels the HTTP request.
 struct ResponseState {
-    body: Pin<Box<dyn Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send + 'static>>,
+    body: Body<Vec<u8>>,
+    lines: Lines<Vec<u8>>,
     buffer: Vec<u8>,
     event_name: String,
     data: String,
@@ -1368,6 +1369,9 @@ struct ResponseState {
     private_errors: bool,
     tools: BTreeMap<chat_calls::Slot, PendingToolCall>,
     last_tool_index: Option<chat_calls::Slot>,
+    // A chat relay may withhold tool identities until after all arguments.
+    // Count these fragments before buffering them or emitting the start.
+    argument_bytes: usize,
     next_free_index: u64,
     usage: usage::Accumulator,
     chat_billing: Option<charge::Source>,
@@ -1388,12 +1392,10 @@ struct ResponseState {
 }
 
 impl ResponseState {
-    fn new(
-        body: Pin<Box<dyn Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send + 'static>>,
-        api_key: String,
-    ) -> Self {
+    fn new(body: Body<Vec<u8>>, api_key: String) -> Self {
         Self {
             body,
+            lines: Lines::new(),
             buffer: Vec::new(),
             event_name: String::new(),
             data: String::new(),
@@ -1408,6 +1410,7 @@ impl ResponseState {
             private_errors: false,
             tools: BTreeMap::new(),
             last_tool_index: None,
+            argument_bytes: 0,
             next_free_index: 0,
             usage: usage::Accumulator::default(),
             chat_billing: None,
@@ -1475,19 +1478,34 @@ impl ResponseState {
             if self.terminal {
                 return None;
             }
-            if let Err(error) = self.process_buffer() {
-                self.fail(error);
-                continue;
-            }
-            if !self.queue.is_empty() || self.terminal {
-                continue;
-            }
-            match self.body.next().await {
-                Some(Ok(chunk)) => self.buffer.extend_from_slice(&chunk),
-                Some(Err(_)) if self.private_errors => {
+            // Pull one line at a time. A coalesced HTTP response should
+            // neither build a queue of every event nor rescan a partial line.
+            let limit = if self.interactions.is_some() {
+                interactions::MAX_EVENT
+            } else {
+                stream_limits::MAX_EVENT
+            };
+            match self
+                .lines
+                .read(&mut self.body, &mut self.buffer, limit)
+                .await
+            {
+                Ok(true) => {
+                    let mut line = std::mem::take(&mut self.buffer);
+                    if let Err(error) = self.process_line(&line) {
+                        self.fail(error);
+                    }
+                    line.clear();
+                    self.buffer = line;
+                }
+                Ok(false) => self.finalize_on_eof(),
+                Err(ReadError::Limit) => self.fail(ProviderError::Decode {
+                    message: "Provider event exceeded the input limit.".into(),
+                }),
+                Err(ReadError::Transport(_)) if self.private_errors => {
                     self.fail_stream("Stream failed while reading the response body.".into());
                 }
-                Some(Err(error)) => {
+                Err(ReadError::Transport(error)) => {
                     let message = redact_secret(
                         &format!(
                             "stream failed while reading the response body: {}",
@@ -1497,27 +1515,8 @@ impl ResponseState {
                     );
                     self.fail_stream(message);
                 }
-                None => self.finalize_on_eof(),
             }
         }
-    }
-
-    /// Consume every complete SSE line currently buffered.
-    fn process_buffer(&mut self) -> Result<(), ProviderError> {
-        while !self.terminal {
-            let Some(newline) = self.buffer.iter().position(|byte| *byte == b'\n') else {
-                self.check_patch_event_size(self.buffer.len())?;
-                break;
-            };
-            self.check_patch_event_size(newline)?;
-            let mut line: Vec<u8> = self.buffer.drain(..=newline).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            self.process_line(&line)?;
-        }
-        Ok(())
     }
 
     fn process_line(&mut self, raw: &[u8]) -> Result<(), ProviderError> {
@@ -1604,6 +1603,11 @@ impl ResponseState {
         {
             return Err(ProviderError::Decode {
                 message: "Responses event exceeded the patch input limit.".into(),
+            });
+        }
+        if bytes > stream_limits::MAX_EVENT {
+            return Err(ProviderError::Decode {
+                message: "Provider event exceeded the input limit.".into(),
             });
         }
         Ok(())
@@ -2017,6 +2021,22 @@ impl ResponseState {
                 return;
             }
         };
+        self.argument_bytes = self
+            .argument_bytes
+            .saturating_add(arguments.map_or(0, str::len));
+        if self.argument_bytes > stream_limits::MAX_TOOL_INPUT_BYTES
+            || (self.tools.len() >= stream_limits::MAX_TOOL_CALLS_PER_STEP
+                && !self.tools.contains_key(&slot))
+            || [id, name]
+                .into_iter()
+                .flatten()
+                .any(|s| s.len() > stream_limits::MAX_TOOL_IDENTITY_BYTES)
+        {
+            self.fail(ProviderError::Decode {
+                message: "Provider tool input exceeded the limit.".into(),
+            });
+            return;
+        }
         self.last_tool_index = Some(slot);
         let index = slot.wire;
         let call = self.tools.entry(slot).or_default();
@@ -2044,6 +2064,16 @@ impl ResponseState {
         }
         if let Some(name) = name {
             merge_identity(&mut call.name, name);
+        }
+        if [call.id.as_deref(), call.name.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|s| s.len() > stream_limits::MAX_TOOL_IDENTITY_BYTES)
+        {
+            self.fail(ProviderError::Decode {
+                message: "Provider tool identity exceeded the limit.".into(),
+            });
+            return;
         }
         if call.started_call_id.is_none() {
             if let (Some(call_id), Some(name)) = (call.id.clone(), call.name.clone()) {
@@ -3414,5 +3444,91 @@ mod refusal_tests {
         assert!(
             matches!(state.queue.back(),Some(Ok(StreamChunk::Done{stop_reason})) if stop_reason=="refusal")
         );
+    }
+}
+
+#[cfg(test)]
+mod bounded_input_tests {
+    use super::*;
+    fn state(parts: Vec<Vec<u8>>) -> ResponseState {
+        ResponseState::new(
+            Box::pin(futures::stream::iter(parts.into_iter().map(Ok))),
+            "KEY".into(),
+        )
+    }
+
+    #[tokio::test]
+    async fn line_endings_and_packet_boundaries_keep_identical_stream_order() {
+        for newline in ["\r\n", "\n", "\r"] {
+            let data = [
+                "\u{feff}: comment",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"👩‍💻\"}}]}",
+                "",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
+                "",
+                "data: [DONE]",
+                "",
+                "",
+            ]
+            .join(newline);
+            for n in [1, 2, 9, data.len()] {
+                let mut stream = state(data.as_bytes().chunks(n).map(<[u8]>::to_vec).collect());
+                assert_eq!(
+                    stream.next_item().await.unwrap().unwrap(),
+                    StreamChunk::TextDelta("👩‍💻".into())
+                );
+                assert!(matches!(
+                    stream.next_item().await,
+                    Some(Ok(StreamChunk::Done { .. }))
+                ));
+                assert!(stream.next_item().await.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unfurnished_calls_are_bounded_before_an_id_or_name_is_available() {
+        let mut state = state(vec![b"data: [DONE]\n\n".to_vec()]);
+        state.argument_bytes = stream_limits::MAX_TOOL_INPUT_BYTES - 3;
+        let fragment = serde_json::json!({"index":2,"function":{"arguments":"猫"}});
+        state.handle_tool_call_delta(&fragment, 0, 1);
+        assert_eq!(state.tools.values().next().unwrap().pending_args, "猫");
+        assert!(state.queue.is_empty());
+        state.handle_tool_call_delta(&fragment, 0, 1);
+        assert!(
+            matches!(state.next_item().await,Some(Err(ProviderError::Decode{message})) if message=="Provider tool input exceeded the limit.")
+        );
+        assert_eq!(state.tools.values().next().unwrap().pending_args, "猫");
+        assert!(state.next_item().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn slot_and_fragmented_identity_limits_are_terminal_and_content_free() {
+        let mut slots = state(Vec::new());
+        for i in 0..stream_limits::MAX_TOOL_CALLS_PER_STEP {
+            slots.handle_tool_call_delta(
+                &serde_json::json!({"index":i,"function":{"arguments":"{"}}),
+                0,
+                1,
+            );
+        }
+        assert!(slots.queue.is_empty());
+        slots.handle_tool_call_delta(&serde_json::json!({"index":stream_limits::MAX_TOOL_CALLS_PER_STEP,"function":{"arguments":"}"}}),0,1);
+        assert!(matches!(
+            slots.next_item().await,
+            Some(Err(ProviderError::Decode { .. }))
+        ));
+        let mut names = state(Vec::new());
+        names.handle_tool_call_delta(&serde_json::json!({"index":0,"function":{"name":"n".repeat(stream_limits::MAX_TOOL_IDENTITY_BYTES)}}),0,1);
+        assert!(names.queue.is_empty());
+        names.handle_tool_call_delta(
+            &serde_json::json!({"index":0,"function":{"name":"PRIVATE"}}),
+            0,
+            1,
+        );
+        assert!(
+            matches!(names.next_item().await,Some(Err(ProviderError::Decode{message})) if !message.contains("PRIVATE"))
+        );
+        assert!(names.next_item().await.is_none());
     }
 }

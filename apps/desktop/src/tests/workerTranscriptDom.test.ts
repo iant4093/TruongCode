@@ -2983,6 +2983,58 @@ describe('Jump to a loaded prompt', () => {
   }
   const marked = () => container.querySelector('[data-prompt-turn][aria-current="true"]');
 
+  it.each([true, false])('focuses the selected turn once without adding a tab stop, worker=%s', async (asWorker) => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ screenReader: asWorker ? 'on' : 'off' }));
+    await mount(false, false, asWorker ? undefined : 'build');
+    const scroller = container.querySelector<HTMLElement>('.workbench-scroll')!;
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      scroller.focus();
+      scroller.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'J', code: 'KeyJ', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    const flush = await pick(container.querySelector<HTMLInputElement>('.message-nav input')!);
+    await flush();
+    const target = marked()!.querySelector<HTMLElement>('[data-prompt-focus]')!;
+    expect(target).toBeTruthy();
+    expect(document.activeElement).toBe(target);
+    expect(target.tabIndex).toBe(-1);
+    expect(target.getAttribute('role')).toBe('heading');
+    expect(target.getAttribute('aria-label')).toBe('Turn 1 of 1 loaded');
+    expect(target.textContent).toBe('');
+    expect(target.parentElement?.hasAttribute('tabindex')).toBe(false);
+    expect(container.querySelectorAll('[data-prompt-focus]')).toHaveLength(1);
+
+    scroller.scrollTo = vi.fn();
+    const next = new KeyboardEvent('keydown', {
+      key: ']', code: 'BracketRight', ctrlKey: true, altKey: true, bubbles: true, cancelable: true,
+    });
+    await act(async () => { target.dispatchEvent(next); });
+    expect(next.defaultPrevented).toBe(true);
+    expect(scroller.scrollTo).toHaveBeenCalledWith({ top: scroller.scrollHeight, behavior: 'smooth' });
+    expect(marked()).toBeNull();
+    expect(document.activeElement).toBe(scroller);
+    expect(container.querySelector('[data-prompt-focus]')).toBeNull();
+    expectNoSubmissions();
+  });
+
+  it('moves keyboard focus back to the transcript when manual scrolling clears the destination', async () => {
+    const input = await show();
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    const flush = await pick(input);
+    await flush();
+    const scroller = container.querySelector<HTMLElement>('.workbench-scroll')!;
+    expect(document.activeElement?.matches('[data-prompt-focus]')).toBe(true);
+    await act(async () => {
+      scroller.scrollTop += 200;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    expect(marked()).toBeNull();
+    expect(document.activeElement).toBe(scroller);
+    expectNoSubmissions();
+  });
+
   it('preserves the selected request during fresh steers and assistant streaming', async () => {
     const input = await show();
     await emit({ type: 'steer_injected', session_id: owner.id, message_id: 'steer', text: 'Incoming message' });
