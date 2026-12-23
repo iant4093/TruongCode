@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, PermissionAction, WorkspaceSnapshot } from '../contract';
 import { loadAccessModes, saveAccessModes } from '../lib/accessMode';
-import { loadPreferences, PREFS_STORAGE_KEY } from '../lib/preferences';
+import { LEGACY_PREFS_STORAGE_KEY, loadPreferences, PREFS_STORAGE_KEY } from '../lib/preferences';
 import { loadWorkspaceDrafts } from '../lib/workspaceDrafts';
 import { session, snapshot, userMessage, SESSION_ID_2, CHILD_SESSION_ID } from './fixtures';
 
@@ -152,6 +152,93 @@ it('requires separate confirmation from either entry point and never saves works
   await option(1);
   expect(status()).toBeNull();
   expect(activeMode()).toBe('ask');
+  expect(replies()).toEqual([]);
+});
+
+const announcePreferences = (value: string | null, key: string | null = PREFS_STORAGE_KEY) => act(async () => {
+  window.dispatchEvent(new StorageEvent('storage', { key, newValue: value, storageArea: localStorage }));
+});
+
+it('narrows the global fallback immediately and discards a now-stale workspace confirmation', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ autoAcceptPermissions: true }));
+  await mount();
+  expect(activeMode()).toBe('acceptAll');
+  await open();
+  await review();
+  const latest = JSON.stringify({ ...loadPreferences(), autoAcceptPermissions: false });
+  localStorage.setItem(PREFS_STORAGE_KEY, latest);
+  await announcePreferences(latest);
+  expect(modal()).toBeNull();
+  expect(activeMode()).toBe('ask');
+  const other = JSON.stringify({ ...loadPreferences(), autoAcceptPermissions: true });
+  localStorage.setItem(PREFS_STORAGE_KEY, other);
+  await announcePreferences(other);
+  expect(activeMode()).toBe('ask');
+  await ask('later');
+  expect(replies()).toEqual([]);
+  expect(get('.permission-target')?.textContent).toBe('test');
+});
+
+it('checks the stored grant before answering a request that arrives before the storage event', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ autoAcceptPermissions: true }));
+  await mount();
+  expect(activeMode()).toBe('acceptAll');
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ ...loadPreferences(), autoAcceptPermissions: false }));
+  await ask('before-event');
+  expect(activeMode()).toBe('ask');
+  expect(replies()).toEqual([]);
+  expect(get('.permission-target')?.textContent).toBe('test');
+});
+
+it.each(['clear', 'remove', 'corrupt', 'replaced'])('does not restore an old global grant after %s', async kind => {
+  const enabled = JSON.stringify({ autoAcceptPermissions: true });
+  localStorage.setItem(PREFS_STORAGE_KEY, enabled);
+  localStorage.setItem(LEGACY_PREFS_STORAGE_KEY, enabled);
+  await mount();
+  const value = kind === 'corrupt' ? '{' : kind === 'replaced' ? '{"autoAcceptPermissions":false}' : null;
+  if (kind === 'clear') localStorage.clear();
+  else if (kind === 'remove') localStorage.removeItem(PREFS_STORAGE_KEY);
+  else if (kind === 'corrupt') localStorage.setItem(PREFS_STORAGE_KEY, '{');
+  const stored = localStorage.getItem(PREFS_STORAGE_KEY);
+  await announcePreferences(value, kind === 'clear' ? null : PREFS_STORAGE_KEY);
+  expect(activeMode()).toBe('ask');
+  expect(localStorage.getItem(PREFS_STORAGE_KEY)).toBe(stored);
+  await ask('recheck');
+  expect(replies()).toEqual([]);
+});
+
+it('retains the explicit chat choice and temporary workspace scope when the global fallback narrows', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ autoAcceptPermissions: true }));
+  saveAccessModes({ [primary.id]: 'acceptEdits' });
+  await mount();
+  await enable();
+  const latest = JSON.stringify({ ...loadPreferences(), autoAcceptPermissions: false });
+  localStorage.setItem(PREFS_STORAGE_KEY, latest);
+  await announcePreferences(latest);
+  expect(activeMode()).toBe('acceptEdits');
+  expect(status().textContent).toContain('Accept all');
+  expect(loadAccessModes()).toEqual({ [primary.id]: 'acceptEdits' });
+  await running();
+  await ask('background', child.id);
+  expect(replies()).toEqual([['reply_permission', { requestId: 'background', decision: 'allow', automatic: true }]]);
+  expect(loadPreferences().autoAcceptPermissions).toBe(false);
+});
+
+it.each([true, false])('uses Ask on a failed global switch from %s and never announces success', async previous => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ autoAcceptPermissions: previous }));
+  await mount();
+  const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('private error'); });
+  try {
+    await press('a');
+  } finally {
+    write.mockRestore();
+  }
+  expect(container.textContent).toContain('Could not save the global default.');
+  expect(container.textContent).not.toContain('Global default set to');
+  expect(container.textContent).not.toContain('private error');
+  expect(loadPreferences().autoAcceptPermissions).toBe(previous);
+  expect(activeMode()).toBe('ask');
+  await ask('after-failure');
   expect(replies()).toEqual([]);
 });
 

@@ -120,6 +120,38 @@ it('cannot write or review permission rules from the detached display settings c
   expect(JSON.stringify(host.open.mock.calls)).not.toContain('permission_revision');
 });
 
+it('keeps newer shortcuts, access state and unrecognized fields on a detached appearance edit', async () => {
+  await settings();
+  await click(pop);
+  const previous = loadPreferences();
+  const latest = {
+    ...previous, autoAcceptPermissions: true,
+    keymapOverrides: { commandPalette: [], futureRoute: ['F7'] }, future: 'private',
+  };
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(latest));
+  await action({ type: 'change', patch: { zoom: 110 } });
+  expect(JSON.parse(localStorage.getItem(PREFS_STORAGE_KEY)!)).toEqual({ ...latest, zoom: 110 });
+  expect(one('.composer-access-trigger').dataset.accessMode).toBe('ask');
+  expect(host.sync).toHaveBeenLastCalledWith({ preferences: { ...displayPrefs(previous), zoom: 110 } });
+  expect(JSON.stringify(host.sync.mock.calls)).not.toMatch(/private|autoAcceptPermissions|commandPalette/);
+});
+
+it('rejects a stale detached batch, acknowledges current values, then accepts an explicit retry', async () => {
+  await settings();
+  await click(pop);
+  const latest = { ...loadPreferences(), zoom: 110 as const };
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(latest));
+  const patch = { zoom: 120, wrapCodeBlocks: true };
+  await action({ type: 'change', patch });
+  expect(loadPreferences()).toEqual(latest);
+  expect(document.documentElement.dataset.zoom).toBe('110');
+  expect(host.sync).toHaveBeenLastCalledWith({ preferences: displayPrefs(latest) });
+  expect(container.textContent).toContain('Could not apply that change');
+  await action({ type: 'change', patch });
+  expect(loadPreferences()).toEqual({ ...latest, ...patch });
+  expect(host.sync).toHaveBeenLastCalledWith({ preferences: { ...displayPrefs(latest), ...patch } });
+});
+
 it('routes only display changes and host navigation, ignoring stale callbacks and preserving unrelated state', async () => {
   await settings();
   await click(pop);

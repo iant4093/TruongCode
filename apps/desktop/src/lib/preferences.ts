@@ -574,13 +574,13 @@ function detectMacForPreferences(): boolean {
   }
 }
 
-function readStoredPreferences(
+function parseStoredPreferences(
   storage: PreferenceStorage,
   key: string,
+  raw: string | null,
   isMac: boolean,
 ): UiPreferences | null {
   try {
-    const raw = storage.getItem(key);
     if (raw === null || raw.trim().length === 0) return null;
     const record: unknown = JSON.parse(raw);
     const parsed = parsePreferences(record, isMac);
@@ -615,17 +615,28 @@ export function loadPreferences(
   isMac = detectMacForPreferences(),
 ): UiPreferences {
   if (storage === null) return defaultPreferences();
-  const current = readStoredPreferences(storage, PREFS_STORAGE_KEY, isMac);
-  if (current !== null) return current;
-  const legacy = readStoredPreferences(storage, LEGACY_PREFS_STORAGE_KEY, isMac);
-  if (legacy === null) return defaultPreferences();
   try {
-    // Migrate once: persist the v2 blob (with soundByEvent) under the new key.
-    storage.setItem(PREFS_STORAGE_KEY, JSON.stringify(legacy));
+    const raw = storage.getItem(PREFS_STORAGE_KEY);
+    const current = parseStoredPreferences(storage, PREFS_STORAGE_KEY, raw, isMac);
+    if (current !== null) return current;
+    const legacy = parseStoredPreferences(storage, LEGACY_PREFS_STORAGE_KEY, storage.getItem(LEGACY_PREFS_STORAGE_KEY), isMac);
+    if (legacy === null) return defaultPreferences();
+    // A damaged v2 record may have revoked a legacy grant. Recover the
+    // display choices, but only a clean first migration can bring a grant.
+    if (raw !== null) legacy.autoAcceptPermissions = false;
+    // A second window may already have migrated and edited the settings.
+    const latest = storage.getItem(PREFS_STORAGE_KEY);
+    if (latest !== raw) return parseStoredPreferences(storage, PREFS_STORAGE_KEY, latest, isMac) ?? defaultPreferences();
+    try {
+      storage.setItem(PREFS_STORAGE_KEY, JSON.stringify(legacy));
+    } catch {
+      // Keep the presentation settings even when the store is read-only.
+      legacy.autoAcceptPermissions = false;
+    }
+    return legacy;
   } catch {
-    // Storage may be full/denied; the in-memory migrated prefs still apply.
+    return defaultPreferences();
   }
-  return legacy;
 }
 
 export type SaveShortcuts = (
@@ -653,7 +664,7 @@ export function saveShortcutEdit(
     if (raw === null && (Object.keys(before).length || storage.getItem(LEGACY_PREFS_STORAGE_KEY) !== null)) {
       return 'stale';
     }
-    const stored: unknown = raw === null ? current : JSON.parse(raw);
+    const stored: unknown = raw === null ? {} : JSON.parse(raw);
     if (!isRecord(stored)) return 'failed';
     const keys = stored.keymapOverrides ?? {};
     if (!isRecord(keys)) return 'failed';
@@ -730,40 +741,146 @@ function saveTabInsertions(
   }
 }
 
-/** Persist preferences; returns false when storage is unavailable or throws. */
+const preferenceKeys = Object.keys(DEFAULT_PREFERENCES) as (keyof UiPreferences)[];
+
+// Compare normalized values. The order of tabs and presets matters, but
+// their property order can differ between a user action and a fresh parse.
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((entry, index) => sameValue(entry, b[index]));
+  }
+  if (!isRecord(a) || !isRecord(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && sameValue(a[key], b[key]));
+}
+
+/** Consult only the current record. A clear or a broken store must never
+ * restore an old grant by running the startup migration a second time. */
+export function currentPreferences(storage: PreferenceStorage | null = defaultStorage()): UiPreferences | null {
+  try {
+    const raw = storage?.getItem(PREFS_STORAGE_KEY);
+    if (raw === undefined) return null;
+    if (raw === null) return defaultPreferences();
+    const record: unknown = JSON.parse(raw);
+    return isRecord(record) ? parsePreferences(record) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Recheck only an existing global grant before replying. The storage event
+ * may still be queued behind the permission request. */
+export function storedAutoAccept(raw?: string | null): boolean {
+  try {
+    const value = raw === undefined ? defaultStorage()?.getItem(PREFS_STORAGE_KEY) : raw;
+    const record: unknown = value ? JSON.parse(value) : null;
+    return isRecord(record) && record.autoAcceptPermissions === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Compare only the fields the user changed and keep the rest of the latest
+ * record verbatim. The caller keeps its own tab/session state and never adopts
+ * another window's permission grant. */
+export function savePreferenceEdit(
+  expected: UiPreferences,
+  prefs: UiPreferences,
+  storage: PreferenceStorage | null = defaultStorage(),
+  selected?: Partial<UiPreferences>,
+): UiPreferences | 'stale' | 'failed' {
+  if (!storage) return 'failed';
+  try {
+    const raw = storage.getItem(PREFS_STORAGE_KEY);
+    const record: unknown = raw === null ? {} : JSON.parse(raw);
+    if (!isRecord(record)) return 'failed';
+    const current = parsePreferences(record);
+    const changes = preferenceKeys.filter(key => !sameValue(expected[key], prefs[key]));
+    // A multi-field preset can include values unchanged in this window.
+    // Acknowledging those when the store differs would confirm a partial edit.
+    if (selected && preferenceKeys.some(key => Object.hasOwn(selected, key) && !changes.includes(key) &&
+        !sameValue(current[key], expected[key]))) return 'stale';
+    const narrowing = changes.length === 1 && changes[0] === 'autoAcceptPermissions' && !prefs.autoAcceptPermissions;
+    const tabs = changes.some(key => key === 'openTabs' || key === 'activeTabId' || key === 'snoozedTabs');
+    const now = Date.now();
+    if (!narrowing && (expected.snoozeTabs || prefs.snoozeTabs || (tabs && current.snoozeTabs))) {
+      // A different window can consume a return and close it again without
+      // changing the open tab IDs. Do not recreate that receipt.
+      if (current.snoozeTabs !== expected.snoozeTabs ||
+          !sameValue(current.snoozedTabs, parseSnoozes(expected.snoozedTabs, expected.openTabs, now))) return 'stale';
+    }
+    if (tabs && (!sameValue(current.openTabs, normalizeOpenTabs(expected.openTabs)) ||
+        current.activeTabId !== normalizeActiveTabId(expected.openTabs, expected.activeTabId))) return 'stale';
+
+    const merged = { ...record };
+    for (const key of changes) {
+      // Shortcut moves have their own per-action validation and atomic write.
+      if (key === 'keymapOverrides') return 'failed';
+      if (key === 'soundByEvent') {
+        const choices = isRecord(record.soundByEvent) ? { ...record.soundByEvent } : {};
+        for (const kind of SOUND_EVENT_KINDS) {
+          const old = expected.soundByEvent[kind];
+          const next = prefs.soundByEvent[kind];
+          if (old === next) continue;
+          if (current.soundByEvent[kind] !== old && current.soundByEvent[kind] !== next) return 'stale';
+          choices[kind] = next;
+        }
+        merged.soundByEvent = choices;
+      } else if (key === 'snoozedTabs') {
+        // Project only the approved receipt fields below.
+        continue;
+      } else if (key === 'openTabs' || key === 'activeTabId') {
+        merged[key] = prefs[key];
+      } else {
+        if (!sameValue(current[key], expected[key]) && !sameValue(current[key], prefs[key])) return 'stale';
+        merged[key] = prefs[key];
+      }
+    }
+    let applied = prefs;
+    if (changes.includes('snoozedTabs') || (tabs && prefs.snoozeTabs) || prefs.snoozeTabs !== expected.snoozeTabs) {
+      const snoozedTabs = prefs.snoozeTabs ? parseSnoozes(prefs.snoozedTabs, prefs.openTabs, now) : [];
+      merged.snoozedTabs = snoozedTabs;
+      if (!sameValue(snoozedTabs, prefs.snoozedTabs)) applied = { ...prefs, snoozedTabs };
+    }
+    const body = JSON.stringify(merged);
+    if (storage.getItem(PREFS_STORAGE_KEY) !== raw) return 'stale';
+    if (changes.length && body !== raw) storage.setItem(PREFS_STORAGE_KEY, body);
+    return applied.autoAcceptPermissions && merged.autoAcceptPermissions !== true
+      ? { ...applied, autoAcceptPermissions: false } : applied;
+  } catch {
+    return 'failed';
+  }
+}
+
+/** Offer the current values for a deliberate retry after a conflict. Leave
+ * navigation, shortcuts and tab receipts under their own ownership checks. */
+export function refreshPreferenceEdit(
+  previous: UiPreferences, patch: Partial<UiPreferences>, latest = currentPreferences(),
+): UiPreferences {
+  const refreshed = { ...previous, autoAcceptPermissions: previous.autoAcceptPermissions && !!latest?.autoAcceptPermissions };
+  if (latest) {
+    for (const key of preferenceKeys) {
+      if (!Object.hasOwn(patch, key) || key === 'openTabs' || key === 'activeTabId' || key === 'snoozedTabs' ||
+          key === 'snoozeTabs' || key === 'keymapOverrides' || key === 'autoAcceptPermissions') continue;
+      Object.assign(refreshed, { [key]: latest[key] });
+    }
+  }
+  return refreshed;
+}
+
+/** Full snapshots are used for initialization. Editing a running window
+ * must provide the original view to avoid replacing someone else's changes. */
 export function savePreferences(
   prefs: UiPreferences,
   storage: PreferenceStorage | null = defaultStorage(),
   expected?: UiPreferences,
 ): boolean {
-  if (storage === null) return false;
+  if (expected) return typeof savePreferenceEdit(expected, prefs, storage) !== 'string';
+  if (!storage) return false;
   try {
-    const now = Date.now();
-    const snoozedTabs = prefs.snoozeTabs ? parseSnoozes(prefs.snoozedTabs, prefs.openTabs, now) : [];
-    let body = JSON.stringify({ ...prefs, snoozedTabs });
-    if (expected && (expected.snoozeTabs || prefs.snoozeTabs)) {
-      // A second window may have consumed a return and closed the tab
-      // again during the owner lookup. The queue, not just the open IDs,
-      // must still match. Never re-save a stale receipt on an unrelated edit.
-      const raw = storage.getItem(PREFS_STORAGE_KEY);
-      const stored: unknown = raw === null ? {} : JSON.parse(raw);
-      if (!isRecord(stored) || (stored.snoozeTabs === true) !== expected.snoozeTabs) return false;
-      const open = normalizeOpenTabs(stored.openTabs);
-      const before = parseSnoozes(expected.snoozedTabs, expected.openTabs, now);
-      if (JSON.stringify(parseSnoozes(stored.snoozedTabs, open, now)) !== JSON.stringify(before)) return false;
-      if (expected.snoozedTabs !== prefs.snoozedTabs &&
-          (open.length !== expected.openTabs.length || open.some((tab, i) =>
-            tab.id !== expected.openTabs[i]?.id || tab.sessionId !== expected.openTabs[i]?.sessionId) ||
-            normalizeActiveTabId(open, stored.activeTabId) !== expected.activeTabId)) return false;
-      if (raw !== null && expected.snoozedTabs !== prefs.snoozedTabs) {
-        // Only change the tab fields on a delayed wake or explicit snooze.
-        // Preserve unrelated edits made while the lookup was in flight.
-        body = JSON.stringify({ ...stored, snoozeTabs: prefs.snoozeTabs, snoozedTabs,
-          openTabs: prefs.openTabs, activeTabId: prefs.activeTabId });
-      }
-      if (storage.getItem(PREFS_STORAGE_KEY) !== raw) return false;
-    }
-    storage.setItem(PREFS_STORAGE_KEY, body);
+    const snoozedTabs = prefs.snoozeTabs ? parseSnoozes(prefs.snoozedTabs, prefs.openTabs, Date.now()) : [];
+    storage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ ...prefs, snoozedTabs }));
     return true;
   } catch {
     return false;

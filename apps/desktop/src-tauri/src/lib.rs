@@ -471,6 +471,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             steer_prompt,
             commands::current_steer_turn,
             commands::steer_active_turn,
+            commands::queued_steer_delivered,
             steer_session_prompt,
             reply_permission,
             commands::check_permission_pending,

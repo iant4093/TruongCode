@@ -53,6 +53,7 @@ mod search_projection;
 mod session_delete;
 #[cfg(test)]
 mod session_delete_tests;
+mod steering;
 mod timeline_projection;
 mod tool_exchange;
 mod worker_tree;

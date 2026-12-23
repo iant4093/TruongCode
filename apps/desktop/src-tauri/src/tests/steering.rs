@@ -5,6 +5,7 @@ use crate::app::steering::STALE;
 
 const CURRENT: &str = "current_steer_turn";
 const DELIVER: &str = "steer_active_turn";
+const CHECK: &str = "queued_steer_delivered";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steering_uses_the_visible_primary_turn_and_never_redirects_to_a_later_turn() {
@@ -30,6 +31,12 @@ async fn steering_uses_the_visible_primary_turn_and_never_redirects_to_a_later_t
     let args = |id: Uuid, text: &str| {
         let mut request = target.clone();
         request["turn_id"] = json!(id);
+        request["prompt"] = json!(text);
+        json!({"request":request})
+    };
+    let receipt = |id: Uuid, text: &str| {
+        let mut request = target.clone();
+        request["message_id"] = json!(id);
         request["prompt"] = json!(text);
         json!({"request":request})
     };
@@ -62,6 +69,7 @@ async fn steering_uses_the_visible_primary_turn_and_never_redirects_to_a_later_t
         for (command, payload) in [
             (CURRENT, json!({"request":target})),
             (DELIVER, refused.clone()),
+            (CHECK, receipt(Uuid::new_v4(), "queued message")),
         ] {
             assert_eq!(
                 invoke_ipc(&child, command, payload).unwrap_err(),
@@ -123,6 +131,10 @@ async fn steering_uses_the_visible_primary_turn_and_never_redirects_to_a_later_t
     let accepted = invoke_ipc(&main, DELIVER, args(first, text)).unwrap();
     assert_eq!(accepted["session_id"], json!(session.id));
     let message = Uuid::parse_str(accepted["message_id"].as_str().unwrap()).unwrap();
+    let delivered = || invoke_ipc(&main, CHECK, receipt(message, text)).unwrap();
+    // A valid receipt alone never proves delivery. The permission barrier is
+    // still up, so the runner has no chance to have written this message.
+    assert_eq!(delivered(), Value::Null);
     assert!(host
         .reply_permission(&pending.id.to_string(), PermissionDecision::Allow)
         .await
@@ -137,6 +149,30 @@ async fn steering_uses_the_visible_primary_turn_and_never_redirects_to_a_later_t
         invoke_ipc(&main, DELIVER, refused.clone()).unwrap_err(),
         STALE
     );
+
+    assert_eq!(delivered(), json!(true));
+    for (key, value) in [
+        ("created_at", json!(session.created_at + 1)),
+        ("workspace_path", json!("/another")),
+        ("session_id", json!(Uuid::new_v4())),
+        ("message_id", json!(Uuid::new_v4())),
+        ("prompt", json!("different")),
+        ("prompt", json!(format!(" {text}"))),
+        ("prompt", json!("/secret never")),
+    ] {
+        let mut bad = receipt(message, text);
+        bad["request"][key] = value;
+        assert_eq!(invoke_ipc(&main, CHECK, bad).unwrap(), Value::Null);
+    }
+    // Even an exact arbitrary history match is never a steer receipt.
+    assert_eq!(
+        invoke_ipc(&main, CHECK, receipt(finished.messages[0].id, "first step")).unwrap(),
+        Value::Null
+    );
+    let hidden = host.new_session().await.unwrap();
+    assert_ne!(hidden.session.id, session.id);
+    assert_eq!(delivered(), json!(true));
+    host.load_session(&session.id.to_string()).await.unwrap();
 
     let second = host
         .send_prompt("next step")
@@ -192,4 +228,47 @@ fn steering_setup_actions_reject_credentials_without_shadowing_longer_names() {
     ] {
         assert!(external_text(text), "{text}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steering_cancelled_after_acceptance_confirms_absence_only_after_run_ends() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(write_tool_turn(
+        "cancelled.txt",
+        "never",
+    ))])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (host, _sink) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&host));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let session = host.new_session().await.unwrap().session;
+    let start = host.send_prompt("a cancellable step").await.unwrap();
+    let _pending = wait_for_pending_permission(&host).await;
+    let text = "retain this queued message";
+    let mut request = json!({"workspace_path":workspace_key(&fixture.workspace),
+        "session_id":session.id,"created_at":session.created_at,
+        "turn_id":start.turn_id.unwrap(),"prompt":text});
+    let accepted = invoke_ipc(&main, DELIVER, json!({"request":request})).unwrap();
+    request.as_object_mut().unwrap().remove("turn_id");
+    request["message_id"] = accepted["message_id"].clone();
+    let delivered = || invoke_ipc(&main, CHECK, json!({"request":request})).unwrap();
+    assert_eq!(delivered(), Value::Null);
+    assert!(host.cancel_turn().await.unwrap());
+    let finished = wait_until_idle(&host, EVENT_TIMEOUT).await;
+    assert!(finished
+        .messages
+        .iter()
+        .all(|row| json!(row.id) != accepted["message_id"]));
+    assert_eq!(delivered(), json!(false));
+    assert!(non_title_requests(&provider)
+        .iter()
+        .all(|body| !body.contains(text)));
+    assert!(!fixture.workspace.join("cancelled.txt").exists());
+    host.shutdown().await;
+    provider.shutdown().await;
 }

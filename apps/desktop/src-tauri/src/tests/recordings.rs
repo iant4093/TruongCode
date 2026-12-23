@@ -107,15 +107,19 @@ async fn local_recording_commands_verify_containers_and_only_picker_returns_data
     }
 }
 
-// PathBuf::push normalizes ".." against verbatim Windows paths. Send
-// exactly the untrusted spelling across the picker boundary instead.
-fn raw_segment(dir: &Path, segment: &str, name: &str) -> PathBuf {
+// PathBuf::push rebuilds a verbatim Windows path from its components.
+// Preserve dot segments and trailing separators across the picker boundary.
+fn raw_child(dir: &Path, name: &str) -> PathBuf {
     let mut path = dir.as_os_str().to_owned();
     path.push(std::path::MAIN_SEPARATOR_STR);
-    path.push(segment);
-    path.push(std::path::MAIN_SEPARATOR_STR);
     path.push(name);
-    path.into()
+    let chosen = PathBuf::from(path);
+    assert!(chosen.to_str().unwrap().ends_with(name));
+    chosen
+}
+
+fn raw_segment(dir: &Path, segment: &str, name: &str) -> PathBuf {
+    raw_child(&raw_child(dir, segment), name)
 }
 
 #[test]
@@ -714,19 +718,30 @@ fn recorded_session_files_refuse_aliases_links_non_json_and_overwrite() {
     let temp = TempDir::new().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let bytes = b"{}";
-    for name in [
-        "unsafe.txt",
-        "blocked.json:stream.json",
-        "trailing. ",
-        "unsafe.json/",
-        "without-extension/",
-        "x\n.json",
-    ] {
+    let reject_names = |dir: &Path| {
+        for name in [
+            "unsafe.txt",
+            "blocked.json:stream.json",
+            "trailing. ",
+            "unsafe.json/",
+            "without-extension/",
+            "unsafe.json\\",
+            "without-extension\\",
+            "x\n.json",
+        ] {
+            assert!(
+                write_recorded_session(&raw_child(dir, name), bytes).is_err(),
+                "{name}"
+            );
+        }
         assert!(
-            write_recorded_session(&root.join(name), bytes).is_err(),
-            "{name}"
+            std::fs::read_dir(dir).unwrap().next().is_none(),
+            "a refused export created a file"
         );
-    }
+    };
+    reject_names(&root);
+    #[cfg(windows)]
+    reject_names(&opencode_tui::runtime::canonicalize_workspace(&root).unwrap());
     assert!(write_recorded_session(Path::new("relative.json"), bytes).is_err());
     assert!(write_recorded_session(&root.join("missing").join("new.json"), bytes).is_err());
     for alias in [

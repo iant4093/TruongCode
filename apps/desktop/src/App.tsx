@@ -668,12 +668,15 @@ import { playSoundForPreferences, soundEnabled } from './lib/sounds';
 import {
   ZOOM_OPTIONS,
   applyPreferencesToDocument,
+  currentPreferences,
   loadPreferences,
   PREFS_STORAGE_KEY,
   saveArchiveTabs,
   saveBackgroundTabs,
-  savePreferences,
+  refreshPreferenceEdit,
+  savePreferenceEdit,
   saveShortcutEdit,
+  storedAutoAccept,
   type SaveShortcuts,
   setProviderModelsVisible,
   toggleFavouriteModel,
@@ -5169,21 +5172,28 @@ export function App() {
     }
   }
 
+  function narrowGlobalAccess() {
+    update((s) => !s.preferences.autoAcceptPermissions ? s : {
+      ...s, preferences: { ...s.preferences, autoAcceptPermissions: false },
+    });
+  }
+
   const saveShortcuts: SaveShortcuts = ({ keymapOverrides }, expected) => {
     const cur = ref.current;
     if (cur.view !== 'settings' || cur.settingsTab !== 'shortcuts' ||
         cur.board.permissions.length || cur.secretRequests.pending.length || cur.questions.pending.length ||
         document.querySelector('[aria-modal="true"]')) return 'stale';
+    if (cur.preferences.autoAcceptPermissions && !storedAutoAccept()) narrowGlobalAccess();
     const saved = saveShortcutEdit(cur.preferences, expected, keymapOverrides);
     if (typeof saved === 'string') return saved;
     update((s) => ({ ...s, preferences: { ...s.preferences, keymapOverrides: saved } }));
   };
 
-  // Persist + apply UI preferences immediately (localStorage, T9). The store
-  // is presentation-only; nothing security-related is read from it here.
+  // Preserve explicit chat and workspace choices. Only an intentional change
+  // in this window may enable the global permission fallback.
   function updatePreferences(patch: Partial<UiPreferences>, requireSave = false): boolean {
     const prev = ref.current.preferences;
-    const next: UiPreferences = { ...prev, ...patch };
+    let next: UiPreferences = { ...prev, ...patch };
     if (patch.openTabs && ref.current.tabSections.length) {
       next.openTabs = orderedSectionTabs(patch.openTabs, ref.current.tabSections, sectionOwnersFor(ref.current));
     }
@@ -5194,12 +5204,31 @@ export function App() {
       const remaining = next.snoozedTabs.filter((saved) => !next.openTabs.some((tab) => tab.id === saved.id));
       if (remaining.length !== next.snoozedTabs.length) next.snoozedTabs = remaining;
     }
-    if (!savePreferences(next, undefined, prev)) {
+    const saved = savePreferenceEdit(prev, next, undefined, patch);
+    if (typeof saved === 'string') {
+      if (patch.autoAcceptPermissions !== undefined) {
+        narrowGlobalAccess();
+        pushToast('warning', 'Could not save the global default. This window will use Ask as its default.');
+        return false;
+      }
+      if (saved === 'stale') {
+        const refreshed = refreshPreferenceEdit(prev, patch);
+        applyPreferencesToDocument(refreshed);
+        update((s) => ({ ...s, preferences: refreshed }));
+        if (!requireSave) pushToast('warning', 'Preferences changed in another window. Review them and try again.');
+        return false;
+      }
+      if (prev.autoAcceptPermissions && !storedAutoAccept()) {
+        narrowGlobalAccess();
+        next.autoAcceptPermissions = false;
+      }
       if (patch.snoozeTabs !== undefined) {
         pushToast('warning', 'Could not save the tab snooze setting.');
         return false;
       }
       if (requireSave) return false;
+    } else {
+      next = saved;
     }
     if (prev.rememberChatPanels && !next.rememberChatPanels) writeChatDocks([]);
     const enablingDesktopNotification =
@@ -5222,7 +5251,7 @@ export function App() {
    */
   function toggleAutoAcceptPermissions() {
     const next = !ref.current.preferences.autoAcceptPermissions;
-    updatePreferences({ autoAcceptPermissions: next });
+    if (!updatePreferences({ autoAcceptPermissions: next })) return;
     pushToast(
       next ? 'success' : 'info',
       (next ? 'Global default set to Accept all.' : 'Global default set to Ask.') +
@@ -7377,7 +7406,9 @@ export function App() {
         return;
       }
       const owner = permissionScope(cur.board, request.session_id);
-      const requestAccess = requestAccessMode(cur, request, owner?.root ?? null);
+      // A cross-window revocation may arrive after this event in the WebView.
+      if (cur.preferences.autoAcceptPermissions && !storedAutoAccept()) narrowGlobalAccess();
+      const requestAccess = requestAccessMode(ref.current, request, owner?.root ?? null);
       if (owner && permissionAutoApproved(requestAccess, request)) {
         // T74: auto-accepted actions are quiet — answer allow-once with no
         // info toast, permission chime or OS notification. The composer's
@@ -17279,11 +17310,17 @@ export function App() {
     const sync = (event: StorageEvent) => {
       if (event.key !== null && event.key !== PREFS_STORAGE_KEY) return;
       const before = ref.current.preferences;
-      const { snoozeTabs, snoozedTabs } = loadPreferences();
-      if (before.snoozeTabs === snoozeTabs &&
-          JSON.stringify(before.snoozedTabs) === JSON.stringify(snoozedTabs)) return;
-      update((s) => ({ ...s, snoozeDialog: null, preferences: {
-        ...s.preferences, snoozeTabs, snoozedTabs,
+      const latest = currentPreferences();
+      // A clear, a failed read or an intervening Ask event all revoke the
+      // cached grant, even if a later write already put Accept all back.
+      const autoAcceptPermissions = before.autoAcceptPermissions &&
+        !!latest?.autoAcceptPermissions && storedAutoAccept(event.newValue);
+      const changed = latest && (before.snoozeTabs !== latest.snoozeTabs ||
+        JSON.stringify(before.snoozedTabs) !== JSON.stringify(latest.snoozedTabs));
+      if (!changed && before.autoAcceptPermissions === autoAcceptPermissions) return;
+      update((s) => ({ ...s, snoozeDialog: changed ? null : s.snoozeDialog, preferences: {
+        ...s.preferences, autoAcceptPermissions,
+        ...(changed && { snoozeTabs: latest.snoozeTabs, snoozedTabs: latest.snoozedTabs }),
       } }));
     };
     window.addEventListener('storage', sync);

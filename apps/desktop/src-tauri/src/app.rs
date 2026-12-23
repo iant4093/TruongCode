@@ -776,6 +776,7 @@ struct Inner {
     /// `running_session_id` below are derived summaries (see
     /// `sync_running_summary`); the registry is the source of truth.
     running: BTreeMap<Uuid, RunningTurn>,
+    issued_steers: steering::Issued,
     /// T70: join handles for running turn tasks. A task removes its own entry
     /// when it settles; transitions/shutdown take handles they join.
     turn_tasks: BTreeMap<Uuid, JoinHandle<()>>,
@@ -876,6 +877,7 @@ impl Inner {
             session: None,
             runner: None,
             running: BTreeMap::new(),
+            issued_steers: steering::Issued::default(),
             turn_tasks: BTreeMap::new(),
             retiring_tasks: Vec::new(),
             pending_turns: BTreeSet::new(),

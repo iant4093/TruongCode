@@ -1555,3 +1555,73 @@ fn reviewed_approvals_roll_back_all_deletions_when_owner_changed_at_commit() {
         None
     );
 }
+
+#[test]
+fn steer_receipts_require_exact_primary_owner_and_single_persisted_text() {
+    let (_dir, path, repo) = open_temp_repository();
+    let root = repo
+        .create_session(&NewSession::new("same", "model"))
+        .unwrap();
+    let other = repo
+        .create_session(&NewSession::new("same", "model"))
+        .unwrap();
+    let child = repo
+        .create_session(&NewSession::new("same", "model").with_parent_id(root.id))
+        .unwrap();
+    let text = "keep  spaces\n雪 and \"quotes\"";
+    let mut steer = Message::text(root.id, Role::User, text, now_millis());
+    let check = |owner: &opencode_storage::repository::SessionRecord, id, body: &str| {
+        repo.steer_delivered(owner, id, body).unwrap()
+    };
+    assert_eq!(check(&root, steer.id, text), Some(false));
+    let repeated = Message::text(root.id, Role::User, text, now_millis());
+    repo.append_message(&repeated).unwrap();
+    assert_eq!(check(&root, steer.id, text), Some(false));
+    repo.append_message(&steer).unwrap();
+    assert_eq!(check(&root, steer.id, text), Some(true));
+    assert_eq!(check(&other, steer.id, text), None);
+    assert_eq!(check(&child, steer.id, text), None);
+    let worker = Message::text(child.id, Role::User, text, now_millis());
+    repo.append_message(&worker).unwrap();
+    let mut disguised = child.clone();
+    disguised.parent_id = None;
+    assert_eq!(check(&disguised, worker.id, text), None);
+    let mut stale = root.clone();
+    stale.workspace_path = "elsewhere".into();
+    assert_eq!(check(&stale, steer.id, text), None);
+    stale = root.clone();
+    stale.created_at += 1;
+    assert_eq!(check(&stale, steer.id, text), None);
+    for wrong in [
+        "keep spaces\n雪 and \"quotes\"",
+        "different",
+        "",
+        " trailing",
+    ] {
+        assert_eq!(check(&root, steer.id, wrong), None);
+    }
+    let answer = Message::text(root.id, Role::Assistant, text, now_millis());
+    repo.append_message(&answer).unwrap();
+    assert_eq!(check(&root, answer.id, text), None);
+    // Corruption or large attachments in unrelated history cannot interfere.
+    let raw = Connection::open(path).unwrap();
+    raw.execute(
+        "UPDATE message_parts SET payload_json = 'broken' WHERE message_id = ?1",
+        [answer.id.to_string()],
+    )
+    .unwrap();
+    assert_eq!(check(&root, steer.id, text), Some(true));
+    steer.parts.push(MessagePart::text("hidden suffix"));
+    repo.save_message(&steer).unwrap();
+    assert_eq!(check(&root, steer.id, text), None);
+    steer.parts.pop();
+    repo.save_message(&steer).unwrap();
+    raw.execute(
+        "UPDATE message_parts SET kind='tool_result' WHERE message_id=?1",
+        [steer.id.to_string()],
+    )
+    .unwrap();
+    assert_eq!(check(&root, steer.id, text), None);
+    assert!(repo.delete_session(root.id).unwrap());
+    assert_eq!(check(&root, steer.id, text), None);
+}

@@ -405,6 +405,15 @@ pub(crate) async fn current_steer_turn(
     state.current_steer_turn(request).await
 }
 
+/// Confirm receipt of a locally queued follow-up after a missed event.
+#[tauri::command]
+pub(crate) async fn queued_steer_delivered(
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::app::steering::Delivery,
+) -> Result<Option<bool>, String> {
+    Ok(state.queued_steer_delivered(request).await)
+}
+
 /// Steering cannot switch to a replacement turn, even in the same session.
 #[tauri::command]
 pub(crate) async fn steer_active_turn(
