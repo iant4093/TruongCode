@@ -28,6 +28,7 @@ fn append(host: &Host, call: &str, output: String, failed: bool) {
                 output,
                 is_error: failed,
                 truncated: false,
+                documents: Vec::new(),
                 images: vec![],
             },
         ),
@@ -479,6 +480,7 @@ async fn unpaired_legacy_inline_results_remain_inline_only() {
         output: lines(),
         is_error: true,
         truncated: false,
+        documents: Vec::new(),
         images: vec![],
     }];
     host.runtime.repository.append_message(&message).unwrap();

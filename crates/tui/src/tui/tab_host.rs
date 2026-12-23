@@ -4,6 +4,7 @@ use super::{load_replay, Host, NoticeKind, Overlay, SessionRecord, SqliteReposit
 use crate::tui::{
     lineage::{Picker, Row},
     state::TabAction,
+    tabs::{Destination, Mention},
 };
 use std::collections::{HashMap, HashSet};
 
@@ -58,24 +59,14 @@ pub(super) fn load_checked_tab<T>(
 }
 
 impl Host {
-    // Only the host's physical Tab gesture can reach this action. Consult
-    // tab ownership and permissions, never a transcript or another runtime.
-    pub(super) fn insert_tab_mention(&mut self) {
-        use crate::tui::{saved_search::scan::Access, tabs::Mention};
-        let Some(receipt) = self.state.tab_mention.take() else {
-            return;
-        };
-        if Mention::capture(&self.state, receipt.screen).as_ref() != Some(&receipt) {
-            return;
-        }
-        self.state.close_overlay();
-        self.state.suppress_repeat = true;
+    pub(super) fn destination_current(&self, receipt: Destination) -> bool {
+        use crate::tui::saved_search::scan::Access;
         let target = receipt.target.id;
         let access = Access {
             base: self.runtime.permission_requester.clone(),
             agent: self.runner.config().permission_requester.clone(),
         };
-        let allowed = self.check_tab_origin(receipt.origin.id).is_ok()
+        Destination::capture(&self.state, target) == Some(receipt)
             && self.owns_tool_output()
             && self.directory_policy_current()
             && !self.live_tabs.contains_key(&target)
@@ -93,7 +84,22 @@ impl Host {
                             tab.title == crate::tui::tabs::title_text(&row.title)
                         })
                         && self.visible_copy_owner(&row)
-                });
+                })
+    }
+
+    // Only the host's physical Tab gesture can reach this action. Consult
+    // tab ownership and permissions, never a transcript or another runtime.
+    pub(super) fn insert_tab_mention(&mut self) {
+        let Some(receipt) = self.state.tab_mention.take() else {
+            return;
+        };
+        if Mention::capture(&self.state, receipt.screen).as_ref() != Some(&receipt) {
+            return;
+        }
+        self.state.close_overlay();
+        self.state.suppress_repeat = true;
+        let allowed = self.check_tab_origin(receipt.destination.origin.id).is_ok()
+            && self.destination_current(receipt.destination);
         // Require a fresh composer frame before accepting a send, including
         // on refusal so that typeahead cannot send the unchanged draft.
         self.state.clipboard_barrier = true;

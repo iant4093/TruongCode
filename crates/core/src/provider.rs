@@ -279,6 +279,13 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// This exact route can deliver PDF tool results directly. The runner
+    /// also requires explicit native PDF input and tool support in the catalog.
+    /// User file support alone does not opt a route in.
+    fn supports_tool_documents(&self, _model: &str) -> bool {
+        false
+    }
+
     /// Optional stateless compaction on this exact provider and model.
     /// A compatible protocol alone must never opt a route into this API.
     fn native_compactor(&self, _model: &str) -> Option<&dyn crate::agent::NativeCompactor> {

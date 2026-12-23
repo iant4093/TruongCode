@@ -1205,6 +1205,11 @@ impl Host {
                             if let Overlay::Update(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
                             }
+                            if let Some(link)=&mut self.state.tab_link {
+                                if link.screen!=Some(terminal.size()?) {
+                                    link.screen=None;
+                                }
+                            }
                             if let Some(receipt)=self.state.tab_mention.as_ref() {
                                 if receipt.screen!=terminal.size()? {
                                     self.state.tab_mention=None;
@@ -1637,6 +1642,12 @@ impl Host {
             Event::Resize(_, _) | Event::FocusLost | Event::FocusGained | Event::Paste(_)
         ) {
             self.state.tab_mention = None;
+            if let Some(link) = &mut self.state.tab_link {
+                link.screen = None;
+                if let Overlay::Tabs { painted, .. } = &mut self.state.overlay {
+                    *painted = None;
+                }
+            }
         }
         if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
             self.state.output_target = None;
@@ -1795,6 +1806,9 @@ impl Host {
                         || self.state.pending_question.is_some() && !self.owns_question()
                         || self.state.pending_secret.is_some() && !self.owns_tool_prompt())
                 {
+                    return true;
+                }
+                if self.linked_tab_key(key) {
                     return true;
                 }
                 if key.code == crossterm::event::KeyCode::Tab

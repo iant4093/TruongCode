@@ -249,6 +249,68 @@ impl Projection {
             && self.back == state.scroll_back
             && state.pending_jump.is_none()
     }
+    // Only resolve an already visible, complete literal on release. A
+    // hidden prefix, a second occurrence on a different row or a Unicode
+    // lookalike must never become a destination.
+    fn clicked_mention(&self, hit: Hit, raw: &str) -> Option<Uuid> {
+        use crate::tui::{
+            markdown,
+            tabs::{mention_at, MENTION_LEN},
+        };
+        if !raw.contains("@session:") {
+            return None;
+        }
+        let row = self.rows.get(hit.row)?;
+        let expanded = Zeroizing::new(raw.replace('\t', "    "));
+        let width = usize::from(self.area.right().saturating_sub(row.x));
+        let body = markdown::render_text_block(raw, width, Style::default(), &[]);
+        let click = text::aligned_range(
+            &expanded,
+            &body,
+            (row.line, hit.from),
+            (row.line, hit.to),
+            false,
+        )?;
+        let start = expanded.get(..click.end)?.rfind('@')?;
+        let id = mention_at(&expanded[start..])?;
+        if id == self.session
+            || click.end > start + MENTION_LEN
+            || expanded.as_bytes()[..start].last().is_some_and(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b':' | b'@' | b'-')
+            })
+        {
+            return None;
+        }
+
+        // Wrapping never removes non-whitespace bytes. Once aligned, the
+        // 45 ASCII cells must fit on contiguous painted rows of this prompt.
+        let mut first = hit.row;
+        let mut left = hit.from;
+        while left < click.start.checked_sub(start)? {
+            first = first.checked_sub(1)?;
+            left += self.rows.get(first)?.text.len();
+        }
+        let mut last = hit.row;
+        let mut right = row.text.len().checked_sub(hit.to)?;
+        while right < start + MENTION_LEN - click.end {
+            last += 1;
+            right += self.rows.get(last)?.text.len();
+        }
+        for (n, part) in self.rows[first..=last].iter().enumerate() {
+            let printed = Zeroizing::new(body.get(part.line)?.to_string());
+            if part.entry != row.entry
+                || part.prompt != row.prompt
+                || part.code
+                || part.line != self.rows[first].line + n
+                || usize::from(part.y) != usize::from(self.rows[first].y) + n
+                || printed.as_str() != part.text.as_str()
+            {
+                return None;
+            }
+        }
+        Some(id)
+    }
+
     fn hit(&self, x: u16, y: u16) -> Option<Hit> {
         let i = self.rows.binary_search_by_key(&y, |row| row.y).ok()?;
         self.rows[i].hit(i, x)
@@ -301,7 +363,7 @@ pub(in crate::tui) enum Action {
     Skip,
     Changed,
     Copy,
-    Prompt(Source, i64),
+    Prompt(Source, i64, Option<Uuid>),
     Image(media::Source, Arc<Thumbnail>),
 }
 
@@ -511,6 +573,7 @@ impl Selection {
                                 && source(state, row) == Some(g.raw.as_str())
                                 && !row.link(hit, &g.raw)
                         }) {
+                            let mention = map.clicked_mention(hit, &g.raw);
                             return Action::Prompt(
                                 Source {
                                     index: row.entry,
@@ -518,6 +581,7 @@ impl Selection {
                                     text: g.raw,
                                 },
                                 created,
+                                mention,
                             );
                         }
                     }

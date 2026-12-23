@@ -304,10 +304,12 @@ impl ContextEstimate {
                         name,
                         output,
                         images,
+                        documents,
                         ..
                     } => {
                         self.media = self
                             .media
+                            .saturating_add(PDF_TOKENS.saturating_mul(documents.len() as u64))
                             .saturating_add(IMAGE_TOKENS.saturating_mul(images.len() as u64));
                         let bucket = match name.as_str() {
                             "read" | "glob" | "grep" | "list" | "lsp" | "write" | "edit"

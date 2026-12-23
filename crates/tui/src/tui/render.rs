@@ -143,6 +143,9 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let prior_pointer = std::mem::take(&mut state.question_pointer);
     let prior_tools = state.tool_pointer.take();
     state.tab_mention = None;
+    if let Some(link) = &mut state.tab_link {
+        link.screen = None;
+    }
     state.activity_target = None;
     if state
         .open_activity
@@ -382,6 +385,9 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
             *painted = matches.get(*selected).copied().filter(|_| visible);
         }
         state.tab_mention = super::tabs::Mention::capture(state, area.as_size());
+        if let Some(link) = &mut state.tab_link {
+            link.screen = visible.then(|| area.as_size());
+        }
     }
     if let Overlay::Settings(menu) = &mut state.overlay {
         menu.visible = state.pending_permission.is_none()
@@ -5575,6 +5581,16 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     }
     let hint = if closed {
         "Enter reopens · Ctrl+L open tabs"
+    } else if state
+        .tab_link
+        .as_ref()
+        .is_some_and(|link| matches.get(*selected) == Some(&link.destination.target.id))
+    {
+        if state.tab_mention.is_some() {
+            "Enter opens mentioned chat · Esc back · Tab inserts @session:ID"
+        } else {
+            "Enter opens mentioned chat · Esc back"
+        }
     } else if state.tab_mention.is_some() && state.tabs.recently_closed().is_some() {
         "Tab inserts @session:ID · Shift+←/→ move · Ctrl+L closed tabs · Ctrl+R reopen last"
     } else if state.tab_mention.is_some() {

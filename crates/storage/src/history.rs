@@ -1057,6 +1057,7 @@ mod tests {
                     output: "ok".to_owned(),
                     is_error: false,
                     truncated: false,
+                    documents: Vec::new(),
                     images: Vec::new(),
                 },
                 MessagePart::Compaction {

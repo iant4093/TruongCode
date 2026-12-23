@@ -168,6 +168,7 @@ impl LiveDiff {
             diff: (!self.omitted).then_some(self.text),
             metadata,
             truncated: self.omitted,
+            documents: Vec::new(),
             images: Vec::new(),
         }
     }

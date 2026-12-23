@@ -3,8 +3,8 @@ import { MAX_TOTAL_ATTACHMENT_BYTES, type PendingDocument } from '../lib/attachm
 import { MAX_DRAFT_LENGTH } from '../lib/drafts';
 import { MAX_QUOTE_COMMENT_CHARS } from '../lib/messageQuotes';
 import {
-  changedInputs, composerEmpty, keepRejectedDraft, ownsRejectedDraft, rejectedDraft,
-  sameSubmission, type ComposerState,
+  changedInputs, composerEmpty, hasUnsent, keepRejectedDraft, MAX_UNSENT_MESSAGES, MAX_UNSENT_MEDIA_BYTES,
+  ownsRejectedDraft, recoveryFull, rejectedDraft, sameSubmission, type ComposerState,
 } from '../lib/sendRecovery';
 
 const composer: ComposerState = {
@@ -69,4 +69,30 @@ it('retains one bounded payload without transcript, expanded prompt, access or s
     { ...attachment, size: MAX_TOTAL_ATTACHMENT_BYTES }, attachment,
   ] })).toBe(false);
   expect(keepRejectedDraft({ ...failed, quotes: [quote, quote, quote, quote] })).toBe(false);
+});
+
+it('accounts for every chat when reserving recovery capacity and admits the exact count and byte limits', () => {
+  const text = rejectedDraft({ ...composer, draft: 'Same draft' });
+  const full = { ...text, pendingAttachments: [{ ...attachment, size: MAX_TOTAL_ATTACHMENT_BYTES }] };
+  expect(MAX_UNSENT_MEDIA_BYTES).toBe(40 * 1024 * 1024);
+  expect(MAX_UNSENT_MESSAGES).toBe(8);
+  expect(recoveryFull(Array(MAX_UNSENT_MESSAGES - 1).fill(text), text)).toBe(false);
+  expect(recoveryFull(Array(MAX_UNSENT_MESSAGES).fill(text), text)).toBe(true);
+  const other = { ...full, activeSessionId: 'other', workspacePath: '/b' };
+  expect(recoveryFull([full], other)).toBe(false);
+  expect(recoveryFull([full, other], { pendingAttachments: [attachment] })).toBe(true);
+  expect(recoveryFull([full, other], text)).toBe(false);
+  for (const size of [-1, Number.NaN, Infinity, 1.5]) {
+    expect(keepRejectedDraft({ ...text, pendingAttachments: [{ ...attachment, size }] })).toBe(false);
+  }
+});
+
+it('does not block another chat, generation, or workspace with a hidden unsent message', () => {
+  const current = { ...composer, board: { ...composer.board, activeSession: { created_at: 7 } } };
+  const rejected = [{ ...rejectedDraft(current), sequence: 1 }];
+  expect(hasUnsent({ ...current, rejected })).toBe(true);
+  expect(hasUnsent({ ...current, composerOwner: 5, rejected })).toBe(true);
+  for (const mismatch of [{ activeSession: { created_at: 8 } }, { workspacePath: '/new' }, { activeSessionId: 'other' }]) {
+    expect(hasUnsent({ ...current, board: { ...current.board, ...mismatch }, rejected })).toBe(false);
+  }
 });

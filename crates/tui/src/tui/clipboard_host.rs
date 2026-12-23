@@ -7,11 +7,13 @@ use crate::{
     runtime::aside::Guard,
     tui::{
         clipboard::{checked, selection::Action, DirectoryCopy, Intent, DIRECT},
+        export::VisibleText,
         find::{
             self,
             timeline::{Menu, Review, Source},
         },
-        state::{CopyTarget, Overlay},
+        state::{CopyTarget, Overlay, TabAction},
+        tabs::{Destination, Link},
         workspace::DirectoryId,
     },
 };
@@ -283,12 +285,17 @@ impl Host {
 
     /// A click selects one persisted prompt. It never authorizes an action
     /// or resolves a different row by matching the prompt's text.
-    fn review_clicked_prompt(&mut self, source: Source, created: i64) {
+    fn review_clicked_prompt(
+        &mut self,
+        source: Source,
+        created: i64,
+        mention: Option<Uuid>,
+    ) -> Option<Box<Link>> {
         let (Some(id), Some(owner)) = (source.message, self.prompt_owner(self.session_id)) else {
-            return;
+            return None;
         };
         if !self.state.selectable_chat() || self.active_clipboard.is_some() {
-            return;
+            return None;
         }
         self.state.open_navigation(true, "");
         self.bind_timeline();
@@ -302,12 +309,125 @@ impl Host {
             && self.timeline_revision_current();
         if !saved {
             self.state.close_overlay();
-            return;
+            return None;
+        }
+        if let Some(destination) = mention
+            .filter(|_| source.reusable_prompt())
+            .and_then(|target| Destination::capture(&self.state, target))
+        {
+            let revision = self.state.timeline_menu()?.revision?;
+            self.state.close_overlay();
+            self.state.suppress_repeat = true;
+            return Some(Box::new(Link {
+                destination,
+                index: source.index,
+                message: id,
+                created,
+                revision,
+                epoch: self.state.transcript_epoch,
+                screen: None,
+            }));
         }
         if let Some(menu) = self.state.timeline_menu_mut() {
             menu.review = Some(Review::new(source));
             self.state.suppress_repeat = true;
         }
+        None
+    }
+
+    /// A new row selection needs its own paint. A fresh press on the
+    /// original destination also requires both transcript and owner checks.
+    pub(super) fn linked_tab_key(&mut self, key: KeyEvent) -> bool {
+        let Some(link) = self.state.tab_link.as_ref() else {
+            return false;
+        };
+        let Overlay::Tabs {
+            closed: false,
+            selected,
+            matches,
+            painted,
+            ..
+        } = &self.state.overlay
+        else {
+            self.state.tab_link = None;
+            return false;
+        };
+        if !self.state.prompt_available()
+            || key.code == KeyCode::Esc
+            || matches!(key.code, KeyCode::Char('c' | 'C'))
+                && key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL)
+        {
+            return false;
+        }
+        if link.screen.is_none() {
+            return true;
+        }
+        let commit = matches!(key.code, KeyCode::Enter | KeyCode::Delete);
+        if commit && !key.modifiers.is_empty() {
+            return true;
+        }
+        if !commit && (key.code != KeyCode::Tab || !key.modifiers.is_empty()) {
+            return false;
+        }
+        if key.kind != KeyEventKind::Press
+            || painted.is_none()
+            || *painted != matches.get(*selected).copied()
+        {
+            return true;
+        }
+        if *painted != Some(link.destination.target.id) || self.link_current(link) {
+            // Release the one-shot guard only to this validated physical
+            // Select/Close. Tab insertion has its own checked receipt.
+            if commit {
+                self.state.tab_link = None;
+            }
+            return false;
+        }
+        self.state.close_overlay();
+        self.state.clipboard_barrier = true;
+        self.state.suppress_repeat = true;
+        self.state.push_notice(
+            NoticeKind::Warning,
+            "Mention changed or unavailable. Your draft was kept.",
+        );
+        true
+    }
+
+    fn link_current(&self, link: &Link) -> bool {
+        let state = &self.state;
+        if link.epoch != state.transcript_epoch
+            || !state.tabs.running.is_empty()
+            || !self.live_tabs.is_empty()
+            || state.queued().is_some()
+            || state.prompt_folded(link.index)
+            || state.partial_prompts.contains(&link.index)
+            || state.media_history.contains(link.index)
+            || state.prompt_rows.get(&link.index) != Some(&link.message)
+            || state.prompt_times.get(&link.message) != Some(&(link.index, link.created))
+            || !self.directory_owner()
+            || !self.destination_current(link.destination)
+        {
+            return false;
+        }
+        let Some(("user", text)) = VisibleText::new(state).part(link.index) else {
+            return false;
+        };
+        let Some(owner) = self.prompt_owner(self.session_id) else {
+            return false;
+        };
+        Guard::new(&self.runtime, &self.secret_store).is_ok_and(|guard| guard.automatic(text))
+            && self
+                .runtime
+                .repository
+                .matches_saved_prompt(&owner, link.message, link.created, text)
+                .unwrap_or(false)
+            && self
+                .runtime
+                .repository
+                .chat_window_review_matches(self.session_id, link.revision)
+                .unwrap_or(false)
     }
 
     pub(super) async fn selection_event(
@@ -318,9 +438,26 @@ impl Host {
         match self.state.selection_action(event) {
             Action::Skip => return false,
             Action::Changed => return true,
-            Action::Prompt(source, created) => {
+            Action::Prompt(source, created, mention) => {
                 self.state.selection.clear();
-                self.review_clicked_prompt(source, created);
+                if let Some(link) = self.review_clicked_prompt(source, created, mention) {
+                    let id = link.destination.target.id;
+                    if self.destination_current(link.destination) {
+                        Box::pin(self.tab_action(self.session_id, TabAction::Inspect(id))).await;
+                        if matches!(&self.state.overlay, Overlay::Tabs{matches,selected,closed:false,..}
+                            if matches.get(*selected)==Some(&id))
+                        {
+                            self.state.tab_link = Some(link);
+                            return true;
+                        }
+                    }
+                    self.state.close_overlay();
+                    self.state.clipboard_barrier = true;
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        "Mention unavailable. Your draft was kept.",
+                    );
+                }
                 return true;
             }
             Action::Image(source, image) => {

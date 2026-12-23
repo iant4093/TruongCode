@@ -31,6 +31,31 @@ export interface RejectedDraft extends Draft, Origin {
   composerOwner: number;
 }
 
+/** Stable only within this window. Even identical failed prompts have
+ * separate identities and may carry different attachments or quotes. */
+export interface UnsentMessage extends RejectedDraft {
+  readonly sequence: number;
+}
+
+export const MAX_UNSENT_MESSAGES = 8;
+export const MAX_UNSENT_MEDIA_BYTES = 2 * MAX_TOTAL_ATTACHMENT_BYTES;
+
+function mediaBytes(input: Pick<Draft, 'pendingAttachments'>): number {
+  return input.pendingAttachments.reduce((total, file) => total + file.size, 0);
+}
+
+/** Use a fixed window budget, independently of the number of open chats.
+ * The caller keeps the current draft in the editor when there is no room. */
+export function recoveryFull(
+  entries: readonly RejectedDraft[], next: Pick<Draft, 'pendingAttachments'>,
+): boolean {
+  if (entries.length >= MAX_UNSENT_MESSAGES) return true;
+  if (!next.pendingAttachments.length) return false;
+  let total = mediaBytes(next);
+  for (const entry of entries) total += mediaBytes(entry);
+  return !Number.isSafeInteger(total) || total < 0 || total > MAX_UNSENT_MEDIA_BYTES;
+}
+
 export function composerEmpty(input: Draft & { attachmentRead: symbol | null }): boolean {
   return !input.attachmentRead && !input.draft.length && !input.pendingAttachments.length &&
     !input.quotes.length;
@@ -42,6 +67,10 @@ export function ownsRejectedDraft(input: ComposerState, failed: RejectedDraft): 
   return sameComposerOrigin(failed, input.board) &&
     (failed.sessionCreatedAt === undefined || failed.sessionCreatedAt === input.board.activeSession?.created_at) &&
     (failed.activeSessionId !== null || failed.composerOwner === input.composerOwner);
+}
+
+export function hasUnsent(input: ComposerState & { rejected: readonly UnsentMessage[] }): boolean {
+  return input.rejected.some(row => ownsRejectedDraft(input, row));
 }
 
 export function sameSubmission(start: ComposerState, now: ComposerState): boolean {
@@ -57,7 +86,8 @@ export function keepRejectedDraft(failed: RejectedDraft): boolean {
   return failed.draft.length <= MAX_DRAFT_LENGTH &&
     failed.pendingAttachments.length <= MAX_ATTACHMENT_COUNT &&
     failed.pendingAttachments.reduce((n, file) => n + (isPendingContext(file) ? file.size : 0), 0) <= MAX_CONTEXT_BYTES &&
-    failed.pendingAttachments.reduce((sum, item) => sum + item.size, 0) <= MAX_TOTAL_ATTACHMENT_BYTES &&
+    failed.pendingAttachments.every(file => Number.isSafeInteger(file.size) && file.size >= 0) &&
+    mediaBytes(failed) <= MAX_TOTAL_ATTACHMENT_BYTES &&
     failed.quotes.length <= MAX_QUOTES &&
     failed.quotes.every((quote) => quote.text.length <= MAX_FILE_CONTEXT_CHARS &&
       quote.commentDraft === undefined &&

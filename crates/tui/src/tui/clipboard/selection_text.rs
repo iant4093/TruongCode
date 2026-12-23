@@ -138,6 +138,19 @@ fn align(
     code: bool,
 ) -> Option<Zeroizing<String>> {
     let expanded = Zeroizing::new(raw.replace('\t', "    "));
+    let range = aligned_range(&expanded, body, first, last, code)?;
+    Some(restore_tabs(raw, range))
+}
+
+// Return exact byte offsets before tab restoration. The click path needs
+// both sides of the hit in the same source, even across soft wraps.
+pub(super) fn aligned_range(
+    expanded: &str,
+    body: &[Line<'_>],
+    first: (usize, usize),
+    last: (usize, usize),
+    code: bool,
+) -> Option<Range<usize>> {
     let (mut start, mut end) = (None, None);
     let mut position = 0;
     for (n, line) in body.iter().enumerate() {
@@ -179,7 +192,7 @@ fn align(
     {
         return None;
     }
-    Some(restore_tabs(raw, start?..end?))
+    Some(start?..end?)
 }
 
 pub(super) fn selected(

@@ -148,6 +148,7 @@ impl Page {
             metadata,
             diff: None,
             truncated: more,
+            documents: Vec::new(),
             images: Vec::new(),
         })
     }

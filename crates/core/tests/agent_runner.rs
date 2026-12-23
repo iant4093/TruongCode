@@ -127,6 +127,10 @@ impl ScriptedProvider {
 
 #[async_trait]
 impl Provider for ScriptedProvider {
+    fn supports_tool_documents(&self, model: &str) -> bool {
+        model == "native-tool-pdf-test"
+    }
+
     async fn stream_observed(
         &self,
         request: CompletionRequest,
@@ -2835,6 +2839,7 @@ async fn tool_output_truncated_flag_is_preserved_without_spillover() {
         diff: Some("--- a\n+++ b\n".to_owned()),
         metadata: json!({ "exit_code": 0 }),
         truncated: true,
+        documents: Vec::new(),
         images: Vec::new(),
     };
     let (tool, _calls) = mock_tool_with_output("flagging", true, Vec::new(), output);
@@ -4375,6 +4380,184 @@ const SHOT_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlE
 
 fn shot_image(name: Option<&str>) -> ToolResultImage {
     ToolResultImage::new("image/png", SHOT_PNG_B64, name.map(str::to_owned))
+}
+
+fn tool_pdf(bytes: &[u8]) -> opencode_core::agent::DocumentAttachment {
+    opencode_core::agent::DocumentAttachment {
+        media_type: "application/pdf".into(),
+        data: opencode_core::encode_base64(bytes),
+        name: Some("private-local-name.pdf".into()),
+    }
+}
+
+fn live_pdf_model() -> ModelSpec {
+    ModelSpec {
+        id: "native-tool-pdf-test".into(),
+        input_media: Some(opencode_core::InputMedia {
+            pdf: Some(opencode_core::PdfInput::Native),
+            ..Default::default()
+        }),
+        ..default_model()
+    }
+}
+
+fn live_pdfs(messages: &[Message]) -> Vec<(&str, &opencode_core::agent::DocumentAttachment)> {
+    let mut result = Vec::new();
+    for message in messages {
+        for part in &message.parts {
+            if let MessagePart::ToolResult {
+                call_id, documents, ..
+            } = part
+            {
+                for doc in documents {
+                    assert_eq!(message.role, Role::Tool);
+                    result.push((call_id.as_str(), doc));
+                }
+            }
+        }
+    }
+    result
+}
+
+#[tokio::test]
+async fn resource_pdfs_follow_only_their_live_call_and_expire_after_one_turn() {
+    let pdf = tool_pdf(b"%PDF-1.7\nsecret-from-live-tool\n%%EOF");
+    let mut output = ToolOutput::text("resource");
+    output.documents = vec![pdf.clone()];
+    let (resource, _) = mock_tool_with_output("read_mcp_resource", true, vec![], output.clone());
+    let (other, _) = mock_tool_with_output("unrelated", true, vec![], output);
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("wrong", "unrelated"),
+                call_args("wrong", "{}"),
+                call_start("first", "read_mcp_resource"),
+                call_args("first", "{}"),
+                call_start("second", "read_mcp_resource"),
+                call_args("second", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![
+                call_start("third", "read_mcp_resource"),
+                call_args("third", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![text("read"), done()]),
+            Script::ok(vec![text("finished"), done()]),
+        ])
+        .with_model(live_pdf_model())
+        .with_tools(vec![resource, other]),
+    );
+    h.run("inspect").await.expect("tool turn");
+    h.run("continue").await.expect("later turn");
+    let requests = h.requests();
+    assert_eq!(requests.len(), 4);
+    for request in &requests[1..=2] {
+        let docs = live_pdfs(&request.messages);
+        assert_eq!(
+            docs.iter().map(|(call, _)| *call).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        for (_, doc) in docs {
+            assert_eq!(doc.data, pdf.data);
+            assert_eq!(doc.name.as_deref(), Some("resource.pdf"));
+        }
+    }
+    assert!(live_pdfs(&requests[3].messages).is_empty());
+    let stored = h.messages();
+    assert!(live_pdfs(&stored).is_empty());
+    let tool_text = stored
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|part| match part {
+            MessagePart::ToolResult { output, .. } => Some(output.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tool_text[0], "resource");
+    assert!(tool_text[1].contains("this turn only"));
+    assert!(tool_text[3].contains("omitted"));
+    for public in [
+        serde_json::to_string(h.events()).unwrap(),
+        serde_json::to_string(&stored).unwrap(),
+        format!("{requests:?}"),
+    ] {
+        assert!(!public.contains(&pdf.data));
+        assert!(!public.contains("private-local-name"));
+    }
+}
+
+#[tokio::test]
+async fn resource_pdfs_require_both_native_input_and_positive_route_support() {
+    use opencode_core::PdfInput;
+    for (pdf, route) in [
+        (None, true),
+        (Some(PdfInput::Parsed), true),
+        (Some(PdfInput::Gateway), true),
+        (Some(PdfInput::Unsupported), true),
+        (Some(PdfInput::Native), false),
+    ] {
+        let mut model = live_pdf_model();
+        model.input_media.as_mut().unwrap().pdf = pdf;
+        if !route {
+            model.id = "other-provider-model".into();
+        }
+        let mut output = ToolOutput::text("public resource");
+        output.documents = vec![tool_pdf(b"%PDF-1.7\nsensitive\n%%EOF")];
+        let (tool, _) = mock_tool_with_output("read_mcp_resource", true, vec![], output);
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("pdf", "read_mcp_resource"),
+                    call_args("pdf", "{}"),
+                    done(),
+                ]),
+                Script::ok(vec![text("ok"), done()]),
+            ])
+            .with_model(model)
+            .with_tools(vec![tool]),
+        );
+        h.run("read").await.unwrap();
+        let requests = h.requests();
+        assert!(live_pdfs(&requests[1].messages).is_empty());
+        assert!(tool_result_of(requests[1].messages.last().unwrap())
+            .2
+            .contains("PDF omitted"));
+    }
+}
+
+#[tokio::test]
+async fn resource_pdf_retry_leaves_the_result_paired_and_does_not_resurrect_the_attachment() {
+    let mut output = ToolOutput::text("visible text");
+    output.documents = vec![tool_pdf(b"malformed"), tool_pdf(b"%PDF-2.0\nread\n%%EOF")];
+    let (tool, _) = mock_tool_with_output("read_mcp_resource", true, vec![], output);
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("pdf", "read_mcp_resource"),
+                call_args("pdf", "{}"),
+                done(),
+            ]),
+            Script::launch_error(ProviderError::Http {
+                status: 400,
+                message: "too many documents".into(),
+                retry_after: None,
+            }),
+            Script::ok(vec![text("recovered"), done()]),
+        ])
+        .with_model(live_pdf_model())
+        .with_tools(vec![tool]),
+    );
+    h.run("read").await.unwrap();
+    let requests = h.requests();
+    assert_eq!(live_pdfs(&requests[1].messages).len(), 1);
+    assert!(live_pdfs(&requests[2].messages).is_empty());
+    let (id, _, output, ..) = tool_result_of(requests[2].messages.last().unwrap());
+    assert_eq!(id, "pdf");
+    assert!(output.contains("visible text"));
+    assert!(output.contains("invalid content"));
+    assert!(output.contains("Tool PDF omitted after provider media limit"));
+    assert!(live_pdfs(&h.messages()).is_empty());
 }
 
 #[tokio::test]
@@ -6082,4 +6265,73 @@ async fn context_estimates_ignore_failed_streams_even_after_a_usage_reading() {
         event,
         AgentEvent::ContextEstimated { .. } | AgentEvent::StepFinished { .. }
     )));
+}
+
+#[tokio::test]
+async fn replay_from_a_memory_store_cannot_reactivate_a_tool_pdf() {
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("ok"), done()])]).with_model(live_pdf_model()),
+    );
+    let mut forged = MessagePart::tool_result("old", "read_mcp_resource", "earlier", false, false);
+    if let MessagePart::ToolResult { documents, .. } = &mut forged {
+        documents.push(tool_pdf(b"%PDF-2.0\nforged\n%%EOF"));
+    }
+    h.seed(&[
+        Message::new(
+            h.session_id,
+            Role::Assistant,
+            vec![MessagePart::tool_call(
+                "old",
+                "read_mcp_resource",
+                json!({}),
+            )],
+            10,
+        ),
+        Message::new(h.session_id, Role::Tool, vec![forged], 11),
+    ]);
+    assert_eq!(live_pdfs(&h.messages()).len(), 1);
+    h.run("next turn").await.unwrap();
+    assert!(live_pdfs(&h.requests()[0].messages).is_empty());
+}
+
+#[tokio::test]
+async fn resource_pdf_budget_counts_decoded_bytes_across_calls_and_estimates_only_visible_documents(
+) {
+    let mut bytes = b"%PDF-1.6\n".to_vec();
+    bytes.resize(3 * 1024 * 1024, b' ');
+    bytes.extend_from_slice(b"\n%%EOF\n");
+    let mut output = ToolOutput::text("public");
+    output.documents.push(tool_pdf(&bytes));
+    let (tool, _) = mock_tool_with_output("read_mcp_resource", true, vec![], output);
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("first", "read_mcp_resource"),
+                call_args("first", "{}"),
+                call_start("second", "read_mcp_resource"),
+                call_args("second", "{}"),
+                usage(30, 3),
+                done(),
+            ]),
+            Script::ok(vec![text("ok"), usage(80, 3), done()]),
+        ])
+        .with_model(live_pdf_model())
+        .with_tools(vec![tool]),
+    );
+    h.runner = h.runner.with_context_estimates(true);
+    h.run("inspect").await.unwrap();
+    let requests = h.requests();
+    let docs = live_pdfs(&requests[1].messages);
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].0, "first");
+    let counts = h
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ContextEstimated { estimate, .. } => Some(estimate.media),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(counts, [0, 2000]);
+    assert_eq!(step_finished(h.events())[1].usage.input_tokens, 80);
 }

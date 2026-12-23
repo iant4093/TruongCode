@@ -382,6 +382,7 @@ mod tests {
             diff: Some("+super-secret-value".to_owned()),
             metadata: json!({"out": "super-secret-value"}),
             truncated: false,
+            documents: Vec::new(),
             images: Vec::new(),
         };
         let scrubbed = redact_tool_output(output, &redactor);

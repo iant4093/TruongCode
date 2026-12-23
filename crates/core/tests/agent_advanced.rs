@@ -909,6 +909,7 @@ impl Tool for TodoWriteToolRef {
             diff: None,
             metadata: json!({ "todos": parsed.todos }),
             truncated: false,
+            documents: Vec::new(),
             images: Vec::new(),
         })
     }

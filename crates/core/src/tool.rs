@@ -54,6 +54,10 @@ pub struct ToolOutput {
     /// ([`crate::image::sanitize_tool_result_images`]); tools never bypass it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ToolResultImage>,
+    /// Optional live PDF input. The runner bounds and validates every file
+    /// before the next model request. Never serialized to a tool log.
+    #[serde(skip)]
+    pub documents: Vec<crate::agent::DocumentAttachment>,
 }
 
 impl ToolOutput {
@@ -65,6 +69,7 @@ impl ToolOutput {
             metadata: Value::Null,
             truncated: false,
             images: Vec::new(),
+            documents: Vec::new(),
         }
     }
 

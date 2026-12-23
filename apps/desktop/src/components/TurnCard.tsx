@@ -49,6 +49,7 @@ import { copyToClipboard } from '../lib/clipboard';
 import { estimateContextMenuHeight, messageMenuSections } from '../lib/contextMenu';
 import { composerFallback, findCodeBlockText, pointFromElement, selectElementText } from '../lib/fieldEdit';
 import { oversizedPrompt, promptChunks, promptPreview } from '../lib/promptLayout';
+import { promptQuotePreview } from '../lib/promptQuotes';
 import type { PromptFoldControls } from '../lib/promptFold';
 import { turnAnchorMessageId, turnAssistantAnchorMessageId } from '../lib/messageHistory';
 import {
@@ -239,8 +240,9 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, request, 
   const [opened, setOpened] = useState<symbol | null>(null);
   const expanded = opened === scope;
   const [wrapped, setWrapped] = useState(false);
+  const quotes = useMemo(() => promptQuotePreview(text), [text]);
   const long = useMemo(() => oversizedPrompt(text) || text.trimEnd().split(/\r\n?|\n/, 13).length > 12, [text]);
-  const foldable = !reveal && (long || wrapped);
+  const foldable = !reveal && (!!quotes || long || wrapped);
   const folded = foldable && !expanded;
 
   // Only replay a verified manual expansion. Never change the layout
@@ -270,18 +272,18 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, request, 
   // A context-menu Select all must never silently select just the preview.
   useImperativeHandle(selectAll, () => () => {
     if (!body.current?.isConnected) return;
-    if (folded && oversizedPrompt(text)) {
+    if (folded && (quotes || oversizedPrompt(text))) {
       pending.current = { select: true };
       checking.current?.abort();
       setOpened(scope);
     } else {
       selectElementText(body.current, 'text');
     }
-  }, [folded, text, scope]);
+  }, [folded, text, scope, quotes]);
 
   useLayoutEffect(() => {
     const node = body.current;
-    if (!node || long) return;
+    if (!node || long || quotes) return;
     function measure() {
       if (!node) return;
       const line = Number.parseFloat(getComputedStyle(node).lineHeight);
@@ -292,7 +294,7 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, request, 
     const observer = new ResizeObserver(measure);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [long, text]);
+  }, [long, text, quotes]);
 
   useLayoutEffect(() => {
     const intent = pending.current;
@@ -320,12 +322,26 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, request, 
 
   return (
     <>
-      <div id={id} data-find-message-id={reveal ? request?.id ?? undefined : undefined} className={`turn-bubble-text${folded ? ' is-folded' : ''}`}
+      <div id={id} data-find-message-id={reveal ? request?.id ?? undefined : undefined}
+        className={`turn-bubble-text${folded ? ' is-folded' : ''}${folded && quotes ? ' has-quoted-preview' : ''}`}
         onFocusCapture={() => { if (folded) change(true); }}>
-        <div ref={body}>{children(folded ? promptPreview(text) : text)}</div>
+        <div ref={body}>
+          {folded && quotes ? quotes.map((part, index) => (
+            part.kind === 'quote' || part.kind === 'excerpt' ? (
+              <span key={index} className="turn-prompt-quote" data-excerpt={part.kind === 'excerpt' || undefined}>
+                {part.text}
+              </span>
+            ) : (
+              <span key={index} className={part.kind === 'plain' ? 'turn-prompt-prose' : 'turn-prompt-gap'}>
+                {promptPreview(part.text)}
+              </span>
+            )
+          )) : children(folded ? promptPreview(text) : text)}
+        </div>
       </div>
       {foldable && (
         <button type="button" ref={toggle} className="turn-fold-toggle" data-quote-ignore="true"
+          title={folded && quotes ? 'Show the full quoted context and message' : undefined}
           aria-controls={id} aria-expanded={expanded} onClick={() => change(!expanded, true)}>
           {expanded ? 'Show less' : 'Read more'}
         </button>

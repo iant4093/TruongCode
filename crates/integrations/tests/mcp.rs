@@ -890,6 +890,7 @@ fn mock_resources_read_response(id: &Value, mode: &str, params: &Value) -> Value
     let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
     match uri {
         "fixture:///diagram" => rpc_result(id, images::resource_diagram()),
+        "fixture:///manual" => rpc_result(id, documents::manual(uri)),
         "file:///notes.md" => rpc_result(
             id,
             json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": "# Notes\nhello from demo" }] }),
@@ -5314,6 +5315,8 @@ async fn http_error_diagnostic_is_bounded_even_when_the_body_never_finishes() {
     manager.shutdown().await;
 }
 
+#[path = "mcp/documents.rs"]
+mod documents;
 #[path = "mcp/images.rs"]
 mod images;
 

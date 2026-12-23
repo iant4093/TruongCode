@@ -67,6 +67,7 @@ enum Protocol {
 /// models use the same tool/media protocol without verified effort flags.
 #[derive(Clone, Copy)]
 enum ChatWire<'a> {
+    Responses,
     DeepSeek(&'a deepseek::Scope),
     Google(&'a google::Scope),
     Mistral(Option<&'a mistral::Scope>),
@@ -541,6 +542,26 @@ impl Provider for OpenAiCompatProvider {
         self.stream_request(request, fast, Some(&on_retry)).await
     }
 
+    fn supports_tool_documents(&self, model: &str) -> bool {
+        if self.model_aliases.contains_key(model)
+            || matches!(self.config.api_key.trim(), "" | "public")
+            || !usage::direct(&self.provider_id, &self.config.base_url)
+        {
+            return false;
+        }
+        match self.provider_id.as_str() {
+            "openai" => self.uses_responses() && model.starts_with("gpt-"),
+            "google" => google::Scope::new(
+                &self.provider_id,
+                google::ENDPOINT,
+                model,
+                &self.config.api_key,
+            )
+            .is_some(),
+            _ => false,
+        }
+    }
+
     fn uses_direct_pricing(&self, provider: &str) -> bool {
         self.provider_id == provider && usage::direct(provider, &self.config.base_url)
     }
@@ -573,6 +594,7 @@ impl OpenAiCompatProvider {
         request: &CompletionRequest,
         fast: bool,
     ) -> Result<(String, Protocol, Value), ProviderError> {
+        crate::tool_documents::check(self, request)?;
         let url = if routes::opencode_responses(
             &self.provider_id,
             &self.config.base_url,
@@ -1178,12 +1200,40 @@ fn convert_message(
                 call_id,
                 output,
                 images,
+                documents,
                 ..
             } => {
                 if let Some(wire) = aggregate.take() {
                     out.push(wire);
                 }
-                let content = if matches!(protocol, Some(ChatWire::Mistral(_))) {
+                let content = if matches!(protocol, Some(ChatWire::Responses))
+                    && !documents.is_empty()
+                {
+                    // A native function result keeps all associated media in
+                    // the same cell. Never create an intervening user prompt.
+                    let mut parts = Vec::with_capacity(1 + images.len() + documents.len());
+                    if !output.is_empty() {
+                        parts.push(WireContentPart::Text {
+                            text: output.clone(),
+                        });
+                    }
+                    for image in images {
+                        parts.push(WireContentPart::ImageUrl {
+                            image_url: WireImageUrl {
+                                url: format!("data:{};base64,{}", image.media_type, image.data),
+                            },
+                        });
+                    }
+                    for file in documents {
+                        parts.push(WireContentPart::File {
+                            file: WireFile {
+                                filename: "resource.pdf".to_owned(),
+                                file_data: format!("data:{PDF_MEDIA_TYPE};base64,{}", file.data),
+                            },
+                        });
+                    }
+                    WireContent::Parts(parts)
+                } else if matches!(protocol, Some(ChatWire::Mistral(_))) {
                     mistral::tool_content(output, images)
                 } else {
                     WireContent::Text(append_tool_result_images(output, images, pending_images))

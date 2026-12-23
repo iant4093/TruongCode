@@ -342,10 +342,23 @@ impl MediaWindow {
         let mut visible = Kinds::default();
         let remove = self.reduced.unwrap_or_default();
         for message in &mut request.messages {
-            if !self.previous.contains(&message.id) {
-                continue;
-            }
+            let earlier = self.previous.contains(&message.id);
             for part in &mut message.parts {
+                // A live resource can be dropped independently from an explicit
+                // file in the current user prompt. Keep its paired tool text.
+                if let MessagePart::ToolResult {
+                    documents, output, ..
+                } = part
+                {
+                    if remove.documents && !documents.is_empty() {
+                        documents.clear();
+                        output.push_str("\n[Tool PDF omitted after provider media limit]");
+                    }
+                    visible.documents |= !documents.is_empty();
+                }
+                if !earlier {
+                    continue;
+                }
                 match part {
                     MessagePart::Image { .. } if remove.images => {
                         *part =

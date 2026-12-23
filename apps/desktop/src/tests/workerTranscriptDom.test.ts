@@ -4,7 +4,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, ComposerCommand, ComposerMcpPrompt, McpCatalogChangedEvent, SessionDto, SettingsOverview, WorkspaceSnapshot } from '../contract';
-import { draftStorageKey, saveDrafts } from '../lib/drafts';
+import { draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
+import { MAX_UNSENT_MESSAGES } from '../lib/sendRecovery';
 import { loadAccessModes, saveAccessModes, type AccessMode } from '../lib/accessMode';
 import { draftAt, loadWorkspaceDrafts, projectPending, saveWorkspaceDrafts, withoutPending } from '../lib/workspaceDrafts';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
@@ -1596,6 +1597,174 @@ describe('Selecting source in the active chat', () => {
     expect(container.querySelector('.composer-quote')?.textContent).toContain('let x = 2;');
     expect(recovery()).toBeNull();
     expect(sent()).toHaveLength(1);
+  });
+
+  const chooseRecovery = () => container.querySelector<HTMLSelectElement>('[aria-label="Choose an unsent message"]');
+  const discardRecovery = () => container.querySelector<HTMLButtonElement>('[aria-label="Discard unsent message"]')!;
+  const failWhileEditing = async (replacement: string) => {
+    const reject = rejectLater();
+    await enterDraft();
+    expect(editor().value).toBe('');
+    await typeDraft(replacement);
+    await reject();
+    expect(editor().value).toBe(replacement);
+  };
+
+  it('recovers one of two identical failed requests with its own file and quotes, without sending either', async () => {
+    await mount(false, false, 'build');
+    await quoteSource();
+    await (await beginPdf('first-private.pdf'))();
+    await failWhileEditing('My parent draft');
+    const stale = discardRecovery();
+    await (await beginPdf('second-private.pdf'))();
+    await failWhileEditing('Keep editing');
+    const list = chooseRecovery()!;
+    expect(list.options).toHaveLength(2);
+    expect(recovery()?.textContent).not.toMatch(/My parent draft|private\.pdf|let x = 2/);
+    expect(JSON.stringify(localStorage)).not.toMatch(/private\.pdf|JVBERi|let x = 2|My parent draft/);
+    expect(restore().disabled).toBe(true);
+    await act(async () => stale.click());
+    expect(list.options).toHaveLength(2);
+    await act(async () => {
+      list.selectedIndex = 1;
+      list.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(editor().value).toBe('Keep editing');
+    await typeDraft('');
+    expect(restore().disabled).toBe(false);
+    await act(async () => restore().click());
+    expect(editor().value).toBe('My parent draft');
+    expect(staged()?.textContent).toContain('first-private.pdf');
+    expect(container.querySelector('.composer-quote')?.textContent).toContain('let x = 2;');
+    expect(chooseRecovery()).toBeNull();
+    expect(restore().disabled).toBe(true);
+    await act(async () => discardRecovery().click());
+    expect(recovery()).toBeNull();
+    expect(staged()?.textContent).toContain('first-private.pdf');
+    expect(editor().value).toBe('My parent draft');
+    expect(sent()).toHaveLength(2);
+  });
+
+  it('removes only the chosen request and retires the previous action even when its text repeats', async () => {
+    await mount(false, false, 'build');
+    await failWhileEditing('Second');
+    await failWhileEditing('Third');
+    await failWhileEditing('Still typing');
+    const list = chooseRecovery()!;
+    expect(list.options).toHaveLength(3);
+    const newestAction = discardRecovery();
+    await act(async () => {
+      list.selectedIndex = 1;
+      list.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(newestAction.isConnected).toBe(false);
+    await act(async () => {
+      discardRecovery().focus();
+      discardRecovery().click();
+    });
+    expect(document.activeElement).toBe(list);
+    expect(list.options).toHaveLength(2);
+    expect(editor().value).toBe('Still typing');
+    await typeDraft('');
+    await act(async () => restore().click());
+    expect(editor().value).toBe('Third');
+    await typeDraft('');
+    await act(async () => restore().click());
+    expect(editor().value).toBe('My parent draft');
+    expect(recovery()).toBeNull();
+    expect(sent()).toHaveLength(3);
+  });
+
+  it('never overlaps child admissions while a replacement is being typed and keeps the raw command on rejection', async () => {
+    bridge.commands = [{ name: 'inspect', template: 'expanded $ARGUMENTS', hint: null,
+      description: 'Inspect', subtask: true, builtin: false }];
+    await mount(false, false, 'build');
+    await typeDraft('/inspect alpha');
+    const reject = rejectLater();
+    await enterDraft();
+    expect(sent()).toHaveLength(1);
+    await typeDraft('/inspect beta');
+    await enterDraft();
+    expect(sent()).toHaveLength(1);
+    await reject();
+    expect(editor().value).toBe('/inspect beta');
+    await failWhileEditing('Keep this');
+    expect(chooseRecovery()?.options).toHaveLength(2);
+    expect(JSON.stringify(localStorage)).not.toMatch(/inspect alpha|inspect beta|expanded/);
+    await typeDraft('');
+    await act(async () => restore().click());
+    expect(editor().value).toBe('/inspect beta');
+    await typeDraft('');
+    await act(async () => restore().click());
+    expect(editor().value).toBe('/inspect alpha');
+    expect(sent()).toHaveLength(2);
+  });
+
+  it('drops failed messages after observing a replacement session with the same ID, even on returning', async () => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'owner-tab', sessionId: owner.id }],
+    }));
+    await mount(false, false, 'build');
+    await failWhileEditing('Second request');
+    await failWhileEditing('Current text');
+    expect(chooseRecovery()?.options).toHaveLength(2);
+    const host = bridge.invoke.getMockImplementation()!;
+    let replaced = true;
+    bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) => {
+      if (name === 'load_session' && replaced) {
+        const newOwner = { ...owner, created_at: owner.created_at + 1 };
+        return { ...snapshot(newOwner, false), sessions: [newOwner] };
+      }
+      return host(name, ...args);
+    });
+    for (const replacedNow of [true, false]) {
+      replaced = replacedNow;
+      await shortcut('t', 'KeyT');
+      expect(recovery()).toBeNull();
+      await shortcut('1', 'Digit1');
+      expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: owner.id });
+      expect(recovery()).toBeNull();
+    }
+    expect(sent()).toHaveLength(2);
+  });
+
+  it('reserves the final recovery slot once and retains later input and files through rejection and acceptance', async () => {
+    await mount(false, false, 'build');
+    for (let n = 1; n < MAX_UNSENT_MESSAGES; n++) await failWhileEditing('Draft ' + n);
+    const last = rejectLater();
+    await enterDraft();
+    await enterDraft();
+    expect(sent()).toHaveLength(MAX_UNSENT_MESSAGES);
+    await typeDraft('Keep until accepted');
+    await last();
+    expect(chooseRecovery()?.options).toHaveLength(MAX_UNSENT_MESSAGES);
+    expect(container.querySelector('.unsent-limit')?.textContent).toContain('8 messages or 40 MiB');
+    await (await beginPdf('last.pdf'))();
+    const reject = rejectLater();
+    await enterDraft();
+    expect(editor().readOnly).toBe(true);
+    expect(editor().value).toBe('Keep until accepted');
+    expect(loadDrafts()[draftStorageKey(owner.id)]).toBe('Keep until accepted');
+    expect(staged()?.textContent).toContain('last.pdf');
+    expect(chooseRecovery()?.disabled).toBe(true);
+    await shortcut('t', 'KeyT');
+    expect(bridge.invoke).not.toHaveBeenCalledWith('begin_new_thread');
+    expect(editor().value).toBe('Keep until accepted');
+    await enterDraft();
+    expect(sent()).toHaveLength(MAX_UNSENT_MESSAGES + 1);
+    await reject();
+    expect(editor().readOnly).toBe(false);
+    expect(editor().value).toBe('Keep until accepted');
+    expect(staged()?.textContent).toContain('last.pdf');
+    expect(chooseRecovery()?.options).toHaveLength(MAX_UNSENT_MESSAGES);
+    await enterDraft();
+    expect(sent()).toHaveLength(MAX_UNSENT_MESSAGES + 2);
+    expect(sent().at(-1)).toEqual(sent().at(-2));
+    expect(editor().value).toBe('');
+    expect(staged()).toBeNull();
+    expect(loadDrafts()[draftStorageKey(owner.id)]).toBeUndefined();
+    expect(chooseRecovery()?.options).toHaveLength(MAX_UNSENT_MESSAGES);
+    expect(JSON.stringify(localStorage)).not.toMatch(/last\.pdf|JVBERi/);
   });
 
   it('does not treat an edited then cleared draft as untouched and supports discarding the old one', async () => {

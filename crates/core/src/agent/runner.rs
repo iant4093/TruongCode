@@ -211,21 +211,31 @@ pub struct ImageAttachment {
     pub name: Option<String>,
 }
 
-/// T115: one user-supplied PDF document attachment for
+/// One inline PDF document. User attachments are accepted by
 /// [`AgentRunner::run_turn_with_attachments`].
 ///
 /// `media_type` is `application/pdf`, `data` is raw standard padded base64 (no
 /// `data:` URL prefix) and `name` is a display filename hint only, never a
-/// filesystem path. The runner maps every document to a
+/// filesystem path. Tool documents are validated separately, retained only
+/// in the active request context and excluded from persistence and UI events.
+/// The runner maps each user document to a
 /// [`MessagePart::Document`] on the persisted user message. Validation and
 /// size limits live in the caller (the desktop host / CLI importer), because
 /// this module is transport-agnostic and simply carries already-validated
 /// parts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DocumentAttachment {
     pub media_type: String,
     pub data: String,
     pub name: Option<String>,
+}
+
+impl fmt::Debug for DocumentAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DocumentAttachment")
+            .field("encoded_len", &self.data.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A validated inline recording from the local composer or CLI.
@@ -1818,11 +1828,15 @@ impl AgentRunner {
             Ok(messages) => messages,
             Err(error) => return Err(self.abort_turn(0, error)),
         };
+        // SQLite and transfers use serde's skip rule. An in-memory store
+        // can also hand us Rust values directly, bypassing deserialization.
+        super::tool_documents::strip_saved(&mut history);
         self.restore_tasks(&mut history);
         self.restore_native_context(&mut history);
         // Freeze the set before persisting this turn's prompt. Steers and
         // screenshots returned by tools in this turn are protected as well.
         let mut media = super::media::MediaWindow::new(&history);
+        let mut tool_documents = super::tool_documents::ToolDocuments::default();
         // `prompt = None` is the T90 background-resume turn: no user prompt is
         // persisted (the only user-role messages it may add are the synthetic
         // shell completion notices claimed at the first step boundary).
@@ -2094,6 +2108,7 @@ impl AgentRunner {
                 && request.messages.iter().any(|message| {
                     message.role == Role::Assistant && message.parts.iter().any(responses_replay)
                 });
+            tool_documents.project(&mut request, config);
             let (visible_media, omitted) = media.prepare(&mut request, &config.model);
             if omitted {
                 self.emit(AgentEvent::Error {
@@ -2627,7 +2642,7 @@ impl AgentRunner {
                         }
                         None
                     };
-                    let outcomes = self
+                    let mut outcomes = self
                         .execute_tool_calls(
                             assistant_id,
                             &calls,
@@ -2640,7 +2655,10 @@ impl AgentRunner {
                     if let Some(active) = &mut goal {
                         active.tools(outcomes.len(), outcomes.iter().any(|item| item.is_error));
                     }
-                    let result_parts: Vec<MessagePart> = outcomes
+                    let mut tool_message =
+                        Message::new(session_id, Role::Tool, Vec::new(), now_millis());
+                    tool_documents.capture(&tool_message, &mut outcomes, config);
+                    tool_message.parts = outcomes
                         .iter()
                         .map(|outcome| {
                             MessagePart::tool_result_with_images(
@@ -2653,8 +2671,6 @@ impl AgentRunner {
                             )
                         })
                         .collect();
-                    let tool_message =
-                        Message::new(session_id, Role::Tool, result_parts, now_millis());
                     if let Err(error) =
                         self.save_step_results(last_assistant.as_ref(), &tool_message, &outcomes)
                     {

@@ -47,6 +47,7 @@ impl Scope {
                             output,
                             is_error,
                             images,
+                            documents,
                             ..
                         } = part
                         else {
@@ -57,7 +58,7 @@ impl Scope {
                         }
                         let mut step = json!({
                             "type":"function_result","call_id":call_id,"name":name,
-                            "result":result(output,images)?,
+                            "result":result(output,images,documents)?,
                         });
                         if *is_error {
                             step["is_error"] = Value::Bool(true);
@@ -224,8 +225,12 @@ fn plain_assistant(message: &Message) -> Result<Vec<Value>, ProviderError> {
     Ok(steps)
 }
 
-fn result(text: &str, images: &[ToolResultImage]) -> Result<Value, ProviderError> {
-    if images.is_empty() {
+fn result(
+    text: &str,
+    images: &[ToolResultImage],
+    documents: &[opencode_core::agent::DocumentAttachment],
+) -> Result<Value, ProviderError> {
+    if images.is_empty() && documents.is_empty() {
         return Ok(Value::String(text.to_owned()));
     }
     validate_tool_result_images(images).map_err(|_| invalid())?;
@@ -235,6 +240,9 @@ fn result(text: &str, images: &[ToolResultImage]) -> Result<Value, ProviderError
     }
     for image in images {
         content.push(json!({"type":"image","mime_type":image.media_type,"data":image.data}));
+    }
+    for file in documents {
+        content.push(json!({"type":"document","mime_type":"application/pdf","data":file.data}));
     }
     Ok(Value::Array(content))
 }

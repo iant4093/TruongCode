@@ -131,6 +131,10 @@ pub enum MessagePart {
         /// results keep their exact previous wire shape.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ToolResultImage>,
+        /// Only the live model request may carry an authorized tool PDF.
+        /// Old history and session imports cannot create or revive one.
+        #[serde(skip)]
+        documents: Vec<crate::agent::DocumentAttachment>,
     },
     /// User-supplied image attachment (base64-encoded bytes + MIME type).
     /// Only valid on user messages; adapters map it to their native image
@@ -239,6 +243,7 @@ impl MessagePart {
             is_error,
             truncated,
             images: Vec::new(),
+            documents: Vec::new(),
         }
     }
 
@@ -258,6 +263,7 @@ impl MessagePart {
             is_error,
             truncated,
             images,
+            documents: Vec::new(),
         }
     }
 

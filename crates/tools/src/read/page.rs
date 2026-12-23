@@ -100,6 +100,7 @@ impl Page {
             metadata,
             truncated,
             diff: None,
+            documents: Vec::new(),
             images: Vec::new(),
         }
     }

@@ -297,6 +297,7 @@ import {
   type DirectSteer, type PendingSteer, type SteerRecovery,
 } from './lib/steerRecovery';
 import { PendingSteers } from './components/PendingSteers';
+import { UnsentMessages } from './components/UnsentMessages';
 import { SteerDelivery, type DeliveryAction, type QueueSteer } from './lib/queueSteer';
 import { GoalDialog, GoalIndicator, useGoalStatus } from './components/GoalDialog';
 import { goalIntent, goalTarget, sameGoalTarget, type GoalSession } from './lib/goal';
@@ -845,8 +846,8 @@ import {
   type MediaChange, type SavedMarks,
 } from './lib/attachmentMentions';
 import {
-  changedInputs, composerEmpty, keepRejectedDraft, ownsRejectedDraft, rejectedDraft, sameSubmission,
-  type AttachmentRead, type RejectedDraft,
+  changedInputs, composerEmpty, hasUnsent, keepRejectedDraft, ownsRejectedDraft, rejectedDraft, recoveryFull, sameSubmission,
+  type AttachmentRead, type RejectedDraft, type UnsentMessage,
 } from './lib/sendRecovery';
 import type { WorkspaceContextRead } from './lib/workspaceContext';
 import { reviewMedia, stagedMedia } from './lib/inputMedia';
@@ -1128,8 +1129,10 @@ interface AppState {
   composerRevision: number;
   movingShells?: ShellTarget[];
   movedShells?: ShellTarget;
-  /** One complete failed submission, held in this window only. */
-  rejected: RejectedDraft | null;
+  /** Unsent drafts never leave this window. At capacity, keep the submitted
+   * draft in the editor until its own request is accepted. */
+  rejected: readonly UnsentMessage[];
+  retainedSubmission?: RejectedDraft;
   /**
    * T63: optimistic turn whose `send_prompt` request (carrying attachments) is
    * still in flight. The turn card shows `Sending image…` until the host
@@ -1745,8 +1748,16 @@ function sameFileOwner(a: AppState, b: AppState) {
       filesForBoard(a.fileTabs, a.board).root === filesForBoard(b.fileTabs, b.board).root);
 }
 
+// At the recovery limit, keep the draft (including in-memory attachments)
+// in this chat until the host accepts or rejects the request. Ordinary sends
+// may continue in another tab as before.
+function chatSwitchBlocked(cur: AppState): boolean {
+  return cur.phase !== 'ready' || !!cur.retainedSubmission || cur.pendingSessionId !== null ||
+    cur.resyncing || isUpdateInFlight(cur.update.phase);
+}
+
 function displayTransitionLocked(cur: AppState, restoring = false): boolean {
-  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.rewindTarget || !!cur.pinFolderDialog || !!cur.projectNameTarget ||
+  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.retainedSubmission || !!cur.rewindTarget || !!cur.pinFolderDialog || !!cur.projectNameTarget ||
     !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs || !!cur.workerActivity || !!cur.workspaceStats || !!cur.sideQuestion || !!cur.goalSession ||
     (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
@@ -2081,7 +2092,7 @@ function initialAppState(): AppState {
     attachmentRead: null,
     composerOwner: 0,
     composerRevision: 0,
-    rejected: null,
+    rejected: [],
     sendingTurnId: null,
     quotes: [],
     historyNavSignal: 0,
@@ -2992,11 +3003,21 @@ export function App() {
     if (next.workspaceAccessDialog && !ownsWorkspaceAccess(next, next.workspaceAccessDialog)) {
       next = { ...next, workspaceAccessDialog: null };
     }
-    if (next.rejected && (next.rejected.activeSessionId === null
-      ? !ownsRejectedDraft(next, next.rejected)
-      : next.pendingDelete?.hiddenIds.includes(next.rejected.activeSessionId) ||
-        workerParentId(next.board, next.rejected.activeSessionId) !== null)) {
-      next = { ...next, rejected: null };
+    if (next.retainedSubmission && (promptOwnerChanged || changedInputs(previous, next))) {
+      next = { ...next, retainedSubmission: undefined };
+    }
+    if (next.rejected.length && (promptOwnerChanged || previous.rejected !== next.rejected ||
+        previous.pendingDelete !== next.pendingDelete || previous.board.sessions !== next.board.sessions ||
+        previous.board.activeSession !== next.board.activeSession)) {
+      const remaining = next.rejected.filter(row => {
+        const id = row.activeSessionId;
+        if (id === null) return ownsRejectedDraft(next, row);
+        if (next.pendingDelete?.hiddenIds.includes(id) || workerParentId(next.board, id) !== null) return false;
+        const session = next.board.activeSession?.id === id ? next.board.activeSession
+          : next.board.sessions.find(item => item.id === id);
+        return !session || (row.workspacePath === next.board.workspacePath && row.sessionCreatedAt === session.created_at);
+      });
+      if (remaining.length !== next.rejected.length) next = { ...next, rejected: remaining };
     }
     const unseen = unseenCompletion.current;
     if (unseen && (changedOwner || next.preferences.activeTabId !== unseen.tab ||
@@ -3394,7 +3415,23 @@ export function App() {
   }, [state.board.steering, state.phase, state.view, update]);
 
   /** All displayed sends, including queued commands, use this same ownership check. */
-  async function sendDisplayed(board: WorkbenchState, ...args: Parameters<typeof sendPrompt>) {
+  async function sendDisplayed(board: WorkbenchState, args: Parameters<typeof sendPrompt>, retained?: RejectedDraft) {
+    const submit = () => {
+      const pending = sendPrompt(...args);
+      if (!retained) return pending;
+      return pending.then(result => {
+        // Release only this admission, before a first-send receipt migrates
+        // the remaining new-thread draft. A rejected request changes nothing.
+        if (ref.current.retainedSubmission === retained) {
+          persistDraftForSession(retained.activeSessionId, '');
+          update(s => ({
+            ...s, retainedSubmission: undefined, draft: '', pendingAttachments: [], quotes: [],
+            historyCursor: null, historyDraft: '', focusSignal: s.focusSignal + 1,
+          }));
+        }
+        return result;
+      });
+    };
     // Child commands have no optimistic parent run. Steers, paired chat
     // sends and background drains also never enter this admission window.
     const ticket = args[2]?.subtask ? null : new PendingStop(ref.current.board);
@@ -3403,8 +3440,8 @@ export function App() {
     try {
       const first = board.activeSessionId === null;
       const result = first
-        ? await sendFirst(board, () => sendPrompt(...args))
-        : { ...await sendPrompt(...args), migrated: 0, confirmed: true };
+        ? await sendFirst(board, submit)
+        : { ...await submit(), migrated: 0, confirmed: true };
       if (!first) {
         // A late reply for an existing session must not adopt a newer empty draft.
         update((s) => s.board.activeSessionId === null ? s
@@ -3661,6 +3698,7 @@ export function App() {
   const resyncQueuedRef = useRef(false);
   /** T63: synchronous guard so a double-click/double-Enter cannot start two sends. */
   const sendInFlightRef = useRef(false);
+  const rejectionSequence = useRef(0);
   const lastPermissionIdRef = useRef<string | null>(null);
   const toastStackRef = useRef<HTMLDivElement>(null);
   const toastSeqRef = useRef(0);
@@ -4346,7 +4384,7 @@ export function App() {
           ...(options.focus ? { focusSignal: s.focusSignal + 1 } : null),
         }));
         try {
-          const result = await sendDisplayed(before.board, current.text, undefined, queuedOverrides, null, target);
+          const result = await sendDisplayed(before.board, [current.text, undefined, queuedOverrides, null, target]);
           const nextHistory = recordPrompt(promptHistoryRef.current, current.text);
           promptHistoryRef.current = nextHistory;
           savePromptHistory(nextHistory);
@@ -4382,7 +4420,7 @@ export function App() {
         ...(options.focus ? { focusSignal: s.focusSignal + 1 } : null),
       }));
       try {
-        const result = await sendDisplayed(before.board, current.text, undefined, queuedOverrides, null, target);
+        const result = await sendDisplayed(before.board, [current.text, undefined, queuedOverrides, null, target]);
         // Prompt history records prompts when they are actually sent, never
         // when they are merely queued.
         const nextHistory = recordPrompt(promptHistoryRef.current, current.text);
@@ -4815,7 +4853,7 @@ export function App() {
   }
 
   function canRestoreSteer(s: AppState, entry: SteerRecovery) {
-    return !!entry.restore && !s.rejected && !s.sendingTurnId && !s.selection && !s.switchingEffort &&
+    return !!entry.restore && !hasUnsent(s) && !s.sendingTurnId && !s.selection && !s.switchingEffort &&
       !s.board.cancelling && !sendInFlightRef.current && canRestoreDraft(s, entry.restore);
   }
 
@@ -8847,20 +8885,24 @@ export function App() {
     return {
       ...s, draft: failed.draft, pendingAttachments: failed.pendingAttachments, quotes: failed.quotes,
       fast: null, historyCursor: null, historyDraft: '', focusSignal: s.focusSignal + 1,
-      rejected: s.rejected === failed ? null : s.rejected,
+      rejected: s.rejected.filter(row => row !== failed),
     };
   }
 
-  function resolveRejectedDraft(failed: RejectedDraft, restore: boolean) {
+  function resolveRejectedDraft(failed: UnsentMessage, restore: boolean) {
     const cur = ref.current;
-    if (cur.rejected !== failed || !ownsRejectedDraft(cur, failed)) return;
+    if (cur.rejected !== state.rejected || !cur.rejected.includes(failed) || !ownsRejectedDraft(cur, failed) ||
+        cur.composerOwner !== state.composerOwner || cur.composerRevision !== state.composerRevision ||
+        cur.preferences.activeTabId !== state.preferences.activeTabId || cur.shellMode ||
+        !primaryComposerAvailable(cur) || getContextMenuRequest() || sendInFlightRef.current) return false;
     if (!restore) {
-      update((s) => ({ ...s, rejected: null }));
-      return;
+      update(s => ({ ...s, rejected: s.rejected.filter(row => row !== failed) }));
+      return true;
     }
-    if (sendInFlightRef.current || !canRestoreDraft(cur, failed)) return;
+    if (!canRestoreDraft(cur, failed)) return false;
     persistDraftForSession(failed.activeSessionId, failed.draft);
-    update((s) => restoreDraft(s, failed));
+    update(s => restoreDraft(s, failed));
+    return true;
   }
 
   function rejectSubmission(
@@ -8898,26 +8940,29 @@ export function App() {
     }
     // Never fill isolated fields. Any intervening change (even a canceled
     // read or a draft edited back to empty) requires an explicit restore.
+    const retained = cur.retainedSubmission === failed;
     const restore = original && cur.composerRevision === clearedRevision && canRestoreDraft(next, failed);
-    if (restore) {
+    let saved: UnsentMessage | undefined;
+    if (retained) {
+      next = { ...next, retainedSubmission: undefined };
+    } else if (restore) {
       persistDraftForSession(id, failed.draft);
       next = restoreDraft(next, failed);
-    } else if ((id !== null || here) && keepRejectedDraft(failed) &&
+    } else if ((id !== null || here) && keepRejectedDraft(failed) && !recoveryFull(cur.rejected, failed) &&
         (!id || (!cur.pendingDelete?.hiddenIds.includes(id) && workerParentId(cur.board, id) === null))) {
-      next = { ...next, rejected: failed };
+      saved = { ...failed, sequence: ++rejectionSequence.current };
+      next = { ...next, rejected: [saved, ...cur.rejected] };
     }
     update(() => next);
+    const recoverable = saved && ref.current.rejected.includes(saved);
     if (!here) {
-      pushToast('error', next.rejected === failed
+      pushToast('error', recoverable
         ? 'A message failed in another chat. Return there to restore it.'
         : 'A message failed in another chat and could not be restored.');
-    } else if (!restore && next.rejected !== failed) {
+    } else if (!restore && !retained && !recoverable) {
       pushToast('error', 'The earlier message could not be recovered. Your current draft is unchanged.');
     } else if (original && (!turnId || recording)) {
       pushToast('error', error);
-    }
-    if (next.rejected === failed && cur.rejected) {
-      pushToast('warning', 'Only the latest unsent message is kept in this window.');
     }
     if (original && turnId && !cur.pendingSessionId && !cur.workspaceBusy) void resync();
   }
@@ -9020,6 +9065,10 @@ export function App() {
     // A different tab can be active by the time the native send resolves.
     const startingSessionId = cur.board.activeSessionId;
     const submitted = rejectedDraft(cur);
+    // Direct admissions share a synchronous in-flight guard. Queues and
+    // steers use separate recovery paths. Recheck after command expansion
+    // and again on rejection so we never evict another failed message.
+    const retained = recoveryFull(current.rejected, submitted) || !keepRejectedDraft(submitted) ? submitted : undefined;
     // T91: per-invocation overrides from the typed custom command's
     // frontmatter (`null` for every other draft, keeping old payloads intact).
     const overrides = expanded?.overrides ?? null;
@@ -9058,18 +9107,13 @@ export function App() {
     // when the child finishes so the `subtask` tool entry appears. A rejected
     // send restores the raw draft and shows a clean error (nothing is sent).
     if (overrides?.subtask === true) {
-      persistDraftForSession(cur.board.activeSessionId, '');
-      update((s) => ({
-        ...s,
-        draft: '',
-        quotes: [],
-        historyCursor: null,
-        historyDraft: '',
-        focusSignal: s.focusSignal + 1,
-      }));
+      if (!retained) persistDraftForSession(cur.board.activeSessionId, '');
+      update(s => retained ? { ...s, retainedSubmission: retained } : {
+        ...s, draft: '', quotes: [], historyCursor: null, historyDraft: '', focusSignal: s.focusSignal + 1,
+      });
       const clearedRevision = ref.current.composerRevision;
       try {
-        const result = await sendDisplayed(cur.board, prompt, undefined, overrides);
+        const result = await sendDisplayed(cur.board, [prompt, undefined, overrides], retained);
         const nextHistory = recordPrompt(promptHistoryRef.current, prompt);
         promptHistoryRef.current = nextHistory;
         savePromptHistory(nextHistory);
@@ -9088,9 +9132,9 @@ export function App() {
       }
       return;
     }
-    // Sending clears the current session's saved draft immediately (the host
-    // now owns the prompt). History is only recorded after a successful send.
-    persistDraftForSession(cur.board.activeSessionId, '');
+    // Normally clear the saved draft immediately. A retained draft waits
+    // for acceptance. History is only recorded after a successful send.
+    if (!retained) persistDraftForSession(cur.board.activeSessionId, '');
     const optimistic = beginOptimisticTurn(
       cur.board,
       prompt,
@@ -9104,20 +9148,18 @@ export function App() {
       board: optimistic,
       sendingTurnId: turnId,
       fast: null,
-      draft: '',
-      pendingAttachments: [],
-      quotes: [],
-      historyCursor: null,
-      historyDraft: '',
+      ...(retained ? { retainedSubmission: retained } : {
+        draft: '', pendingAttachments: [], quotes: [], historyCursor: null,
+        historyDraft: '', focusSignal: s.focusSignal + 1,
+      }),
       ...followAfterSubmit(s, source === 'in-place', optimistic),
-      focusSignal: s.focusSignal + 1,
     }));
     const clearedRevision = ref.current.composerRevision;
     try {
       // Image-only sends pass an empty prompt plus attachments; text-only
       // sends keep the exact historical `sendPrompt(prompt)` payload.
       const result = await sendDisplayed(
-        cur.board, prompt, attachments.length > 0 ? inputs : undefined, overrides, speed?.target,
+        cur.board, [prompt, attachments.length > 0 ? inputs : undefined, overrides, speed?.target], retained,
       );
       // Remember real prompts (trimmed, newest first, consecutive duplicates
       // collapsed). Slash commands never reach handleSend.
@@ -9620,14 +9662,7 @@ export function App() {
   async function enterNewThread(): Promise<void> {
     flushPendingDeltas();
     const cur = ref.current;
-    if (
-      cur.phase !== 'ready' ||
-      cur.pendingSessionId !== null ||
-      cur.resyncing ||
-      isUpdateInFlight(cur.update.phase)
-    ) {
-      return;
-    }
+    if (chatSwitchBlocked(cur)) return;
     if (cur.board.activeSessionId === null) {
       // Already on the single ephemeral draft: surface/focus it, keep its text.
       update((s) => ({
@@ -9683,14 +9718,7 @@ export function App() {
   async function handleNewSession() {
     flushPendingDeltas();
     const cur = ref.current;
-    if (
-      cur.phase !== 'ready' ||
-      cur.pendingSessionId !== null ||
-      cur.resyncing ||
-      isUpdateInFlight(cur.update.phase)
-    ) {
-      return;
-    }
+    if (chatSwitchBlocked(cur)) return;
     const choices = checkoutChoices();
     if (!choices.length || (cur.worktrees && !choices.some((row) => row.repo_root === cur.worktrees?.repo_root))) {
       await enterNewThread();
@@ -9776,14 +9804,7 @@ export function App() {
     // a newer project overview still identifies its target elsewhere.
     if (fork && (forkNavigationBlocked(cur) ||
         !canOpenFork(forkLinks(cur.board, cur.pendingDelete?.hiddenIds), fork, sessionId))) return;
-    if (
-      cur.phase !== 'ready' ||
-      cur.pendingSessionId !== null ||
-      cur.resyncing ||
-      isUpdateInFlight(cur.update.phase)
-    ) {
-      return;
-    }
+    if (chatSwitchBlocked(cur)) return;
     if (cur.pendingDelete !== null && cur.pendingDelete.hiddenIds.includes(sessionId)) {
       pushToast('info', 'Session deleted.');
       return;
@@ -10703,7 +10724,7 @@ export function App() {
 
   function forkInputBlocked(cur: AppState) {
     return historySwitchBlocked(cur) ?? (cur.historyCursor !== null || cur.historyDraft || cur.fast ||
-      cur.pendingDelete || cur.forkRequest || cur.rejected || cur.attachmentRead ||
+      cur.pendingDelete || cur.forkRequest || hasUnsent(cur) || cur.attachmentRead ||
       document.querySelector('[data-source-editor], [data-review-comment-input], .followup-queue-edit-input, .dictation-status')
       ? 'Finish the current draft or action before forking.' : undefined);
   }
@@ -11001,7 +11022,7 @@ export function App() {
 
   function canReuseTurn(s: AppState, redo: TurnRedo): boolean {
     return !!redo.request && s.turnRedo === redo && ownsTurnRedo(s, redo) &&
-      primaryComposerAvailable(s) && composerEmpty(s) && !s.rejected && !s.fast &&
+      primaryComposerAvailable(s) && composerEmpty(s) && !hasUnsent(s) && !s.fast &&
       s.historyCursor === null && !s.historyDraft && !draftForSession(redo.sessionId);
   }
 
@@ -11708,6 +11729,7 @@ export function App() {
     const cur = ref.current;
     return (
       cur.phase !== 'ready' ||
+      !!cur.retainedSubmission ||
       cur.setupReconfigure ||
       cur.workspaceBusy ||
       cur.pendingSessionId !== null ||
@@ -12078,15 +12100,7 @@ export function App() {
     let cur = openingState;
     const originOwner = cur.composerOwner;
     const origin = cur.board;
-    if (
-      cur.phase !== 'ready' ||
-      cur.pendingSessionId !== null ||
-      cur.resyncing ||
-      cur.workspaceBusy ||
-      isUpdateInFlight(cur.update.phase)
-    ) {
-      return;
-    }
+    if (chatSwitchBlocked(cur) || cur.workspaceBusy) return;
     if (cur.pendingDelete !== null && cur.pendingDelete.hiddenIds.includes(sessionId)) {
       // T44: a session link whose target was just deleted reports the same
       // clean "unavailable" toast as any other dead link.
@@ -12100,7 +12114,7 @@ export function App() {
     if (cur.pendingDelete !== null) {
       await flushPendingDelete();
       cur = ref.current;
-      if (cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy) return;
+      if (chatSwitchBlocked(cur) || cur.workspaceBusy) return;
     }
     const background = options.backgroundTab;
     const quick = options.homeResult;
@@ -13167,7 +13181,7 @@ export function App() {
    *  opener); the running turn keeps running. */
   async function activateTabRecord(tabId: string, localFocus?: () => boolean, localTab?: TabDestination) {
     const cur = ref.current;
-    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    if (cur.phase !== 'ready' || cur.setupReconfigure || cur.retainedSubmission) return;
     const prefs = cur.preferences;
     const tab = prefs.openTabs.find((entry) => entry.id === tabId);
     if (!tab) return;
@@ -13473,7 +13487,7 @@ export function App() {
     if (cur.shellMode) return 'Leave shell mode first';
     if (cur.attachmentRead) return 'Finish adding files first';
     if (cur.pendingAttachments.length || cur.quotes.length) return 'Send or remove staged context first';
-    if (cur.rejected?.activeSessionId === null) return 'Recover or dismiss the failed draft first';
+    if (cur.board.activeSessionId === null && hasUnsent(cur)) return 'Recover or dismiss the failed draft first';
     if (cur.draft && cur.draft !== draftForSession(cur.board.activeSessionId)) return 'Finish editing this draft first';
   }
 
@@ -13622,7 +13636,7 @@ export function App() {
   async function duplicateTabById(tabId: string) {
     if (ref.current.navigating) return;
     let cur = ref.current;
-    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    if (cur.phase !== 'ready' || cur.setupReconfigure || cur.retainedSubmission) return;
     const tab = cur.preferences.openTabs.find((entry) => entry.id === tabId);
     if (!tab) return;
     if (cur.preferences.activeTabId !== tabId) {
@@ -13661,7 +13675,7 @@ export function App() {
    *  target first, matching the tab menu's Close others action). */
   async function closeOtherTabsFor(tabId: string) {
     let cur = ref.current;
-    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    if (cur.phase !== 'ready' || cur.setupReconfigure || cur.retainedSubmission) return;
     const tab = cur.preferences.openTabs.find((entry) => entry.id === tabId);
     if (!tab) return;
     if (cur.preferences.activeTabId !== tabId) {
@@ -13685,7 +13699,7 @@ export function App() {
   function closeAllTabsAction() {
     if (ref.current.navigating) return;
     const cur = ref.current;
-    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    if (cur.phase !== 'ready' || cur.setupReconfigure || cur.retainedSubmission) return;
     if (cur.preferences.openTabs.length === 0) return;
     const tabs = cur.preferences.openTabs;
     const activeTab = tabs.find((tab) => tab.id === cur.preferences.activeTabId) ?? null;
@@ -15887,6 +15901,7 @@ export function App() {
     const cur = ref.current;
     if (
       cur.phase === 'loading' ||
+      cur.retainedSubmission ||
       cur.pendingSessionId !== null ||
       cur.resyncing ||
       isUpdateInFlight(cur.update.phase)
@@ -15927,11 +15942,11 @@ export function App() {
     flushPendingDeltas();
     const { recall } = successToastOptions;
     const origin = ref.current;
-    if (origin.workspaceBusy || (recall && !untouchedCheckoutDraft(origin))) return false;
+    if (origin.workspaceBusy || origin.retainedSubmission || (recall && !untouchedCheckoutDraft(origin))) return false;
     // T31: delete_session is workspace-scoped — commit an open undo window
     // before the runtime switches projects.
     if (ref.current.pendingDelete !== null) await flushPendingDelete();
-    if (ref.current.workspaceBusy) return false;
+    if (ref.current.workspaceBusy || ref.current.retainedSubmission) return false;
     update((s) => ({ ...s, workspaceBusy: true, workspaceError: null }));
     try {
       const snapshot = recall ? await restoreDraftCheckout(recall.source, recall.target) : await openWorkspace(path);
@@ -16746,7 +16761,7 @@ export function App() {
   // overwritten until the user edits, sends, or switches sessions.
   const handleDraftChange = useCallback((input: string, media?: MediaChange, edit?: DirectoryEdit) => {
     const current = ref.current;
-    if (current.forkRequest) return;
+    if (current.forkRequest || current.retainedSubmission) return;
     if (edit && (edit.before !== current.draft || state.composerOwner !== current.composerOwner ||
         state.preferences.activeTabId !== current.preferences.activeTabId ||
         (edit.files && edit.files !== current.composerMenu?.files))) return;
@@ -22026,9 +22041,9 @@ export function App() {
     ) : null;
 
   const emptyThread = turns.length === 0 && workerParent === null;
-  const recovery = state.rejected && ownsRejectedDraft(state, state.rejected) && !state.shellMode
-    ? state.rejected : null;
-  const restoreBlocked = recovery && !canRestoreDraft(state, recovery);
+  const recoveries = useMemo(() => state.rejected.filter(row => ownsRejectedDraft(state, row)),
+    [state.rejected, board.workspacePath, board.activeSessionId, board.activeSession?.created_at, state.composerOwner]);
+  const recoveryAtLimit = !board.busy && recoveryFull(state.rejected, state);
   const directPending = withdrawalTarget && !state.navigating && !state.workspaceBusy
     ? withdrawals.filter((row) => row.kind === 'direct' && sameSteerTurn(withdrawalTarget, row.entry.target)) : [];
   const directReviews = state.shellMode || workerParent || state.workspaceBusy || state.navigating ||
@@ -22136,7 +22151,7 @@ export function App() {
                 onReuse={() => handleTurnRedo(turnRedo, 'reuse')}
                 onDiscard={() => handleTurnRedo(turnRedo, 'forget')} />
             )}
-            {checkoutOffer && !recovery && (
+            {checkoutOffer && !recoveries.length && (
               <div className="composer-recovery checkout-offer" data-checkout-offer="">
                 <div role="status">
                   <strong>{'create' in checkoutOffer ? 'New worktree for this chat?' : 'Use the last checkout?'}</strong>
@@ -22203,24 +22218,24 @@ export function App() {
                 </div>
               </details>
             )}
-            {recovery && (
-              <div className="composer-recovery">
-                <div role="status">
-                  <strong>Unsent message</strong>
-                  <span className="muted">{state.fast ? 'Turn off Fast mode before restoring.' : restoreBlocked
-                    ? 'Finish or clear the current draft before restoring.'
-                    : 'Restore the earlier draft and its context to review before sending.'}</span>
-                </div>
-                <button className="button" type="button" disabled={!!restoreBlocked}
-                  onClick={() => resolveRejectedDraft(recovery, true)}>
-                  <RotateCcw size={13} aria-hidden="true" /> Restore
-                </button>
-                <button className="icon-button" type="button" aria-label="Discard unsent message"
-                  title="Discard unsent message" onClick={() => resolveRejectedDraft(recovery, false)}>
-                  <X size={14} aria-hidden="true" />
-                </button>
-              </div>
-            )}
+            {!state.shellMode && !workerParent && !state.navigating && !state.workspaceBusy && !state.pendingSessionId &&
+              (!!recoveries.length || recoveryAtLimit || !!state.retainedSubmission) && (
+                <UnsentMessages
+                  key={state.composerOwner + '/' + state.preferences.activeTabId}
+                  messages={recoveries}
+                  locked={!primaryAvailable || !!state.sendingTurnId}
+                  blocked={!!recoveries.length && !canRestoreDraft(state, recoveries[0]!)}
+                  fast={!!state.fast}
+                  full={recoveryAtLimit}
+                  retaining={!!state.retainedSubmission}
+                  resolve={resolveRejectedDraft}
+                  returnFocus={() => {
+                    if (ownsPrimaryPrompt() && !ref.current.shellMode && !getContextMenuRequest()) {
+                      composeInput.target.current?.field?.focus({ preventScroll: true });
+                    }
+                  }}
+                />
+              )}
             {queueActions && (
               <QueuedFollowUps
                 key={queueOwner}
@@ -22266,9 +22281,9 @@ export function App() {
               cancelling={board.cancelling}
               statusText={statusText}
               canSend={canSend}
-              locked={state.resyncing || !!state.forkRequest}
-              lockedStatus={state.forkRequest ? 'Creating the fork…' : undefined}
-              keepFocusWhileLocked={state.resyncing && state.keepPromptFocus}
+              locked={state.resyncing || !!state.forkRequest || !!state.retainedSubmission}
+              lockedStatus={state.retainedSubmission ? 'Waiting for acceptance…' : state.forkRequest ? 'Creating the fork…' : undefined}
+              keepFocusWhileLocked={!!state.retainedSubmission || (state.resyncing && state.keepPromptFocus)}
               focusSignal={editorFocusSignal}
               mode={board.mode}
               agents={board.agents}

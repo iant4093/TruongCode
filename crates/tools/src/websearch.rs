@@ -1864,6 +1864,7 @@ fn render_outcome(
                 "truncated": false,
             }),
             truncated: false,
+            documents: Vec::new(),
             images: Vec::new(),
         };
     }
@@ -1946,6 +1947,7 @@ fn render_outcome(
             "truncated": truncated,
         }),
         truncated,
+        documents: Vec::new(),
         images: Vec::new(),
     }
 }

@@ -112,14 +112,68 @@ pub(super) fn mention_at(text: &str) -> Option<Uuid> {
     Uuid::parse_str(id).ok()
 }
 
+/// An open, idle, distinct primary chat. No title or transcript is held.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct Destination {
+    pub origin: Identity,
+    pub target: Identity,
+    updated: i64,
+}
+
+impl Destination {
+    pub(super) fn capture(state: &AppState, id: Uuid) -> Option<Self> {
+        if !state.tab_idle()
+            || state.worker_parent.is_some()
+            || state.clipboard_barrier
+            || state.history_barrier
+            || state.tabs.running.contains_key(&id)
+        {
+            return None;
+        }
+        let origin = state.tabs.find(state.session_id?)?.identity();
+        let tab = state.tabs.find(id)?;
+        if origin.id == id || id.is_nil() || origin.parent.is_some() || tab.parent.is_some() {
+            return None;
+        }
+        Some(Self {
+            origin,
+            target: tab.identity(),
+            updated: tab.updated,
+        })
+    }
+
+    pub(super) fn matches(&self, row: &SessionRecord) -> bool {
+        self.target.id == row.id
+            && self.target.created == row.created_at
+            && row.parent_id.is_none()
+            && self.updated == row.updated_at
+    }
+}
+
+/// The clicked source is reverified using metadata only until the picker
+/// receives a separate deliberate key. No draft, prompt or title is held.
+pub(super) struct Link {
+    pub destination: Destination,
+    pub index: usize,
+    pub message: Uuid,
+    pub created: i64,
+    pub revision: Uuid,
+    pub epoch: u64,
+    pub screen: Option<ratatui::layout::Size>,
+}
+
+impl fmt::Debug for Link {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Link").finish_non_exhaustive()
+    }
+}
+
 /// The tab picker may edit a draft only at a freshly painted destination.
 /// Retain no title, query, draft text or attachment data in this receipt.
 #[derive(PartialEq, Eq)]
 pub(super) struct Mention {
     pub screen: ratatui::layout::Size,
-    pub origin: Identity,
-    pub target: Identity,
-    updated: i64,
+    pub destination: Destination,
     stamp: u64,
 }
 
@@ -143,21 +197,13 @@ impl Mention {
             return None;
         };
         if matches.get(*selected) != Some(id)
-            || !state.tab_idle()
-            || state.worker_parent.is_some()
-            || state.clipboard_barrier
-            || state.history_barrier
-            || state.tabs.running.contains_key(id)
             || state.composer.chars().len() > MAX_BOOKMARK_BYTES
             || !state.composer.can_insert_mention()
         {
             return None;
         }
-        let origin = state.tabs.find(state.session_id?)?.identity();
+        let destination = Destination::capture(state, *id)?;
         let tab = state.tabs.find(*id)?;
-        if origin.id == *id || id.is_nil() || origin.parent.is_some() || tab.parent.is_some() {
-            return None;
-        }
         let mut stamp = DefaultHasher::new();
         state.transcript_epoch.hash(&mut stamp);
         state.workspace_root.hash(&mut stamp);
@@ -179,18 +225,9 @@ impl Mention {
         tab.title.hash(&mut stamp);
         Some(Box::new(Self {
             screen,
-            origin,
-            target: tab.identity(),
-            updated: tab.updated,
+            destination,
             stamp: stamp.finish(),
         }))
-    }
-
-    pub(super) fn matches(&self, row: &SessionRecord) -> bool {
-        self.target.id == row.id
-            && self.target.created == row.created_at
-            && row.parent_id.is_none()
-            && self.updated == row.updated_at
     }
 
     pub(super) fn insert(self, state: &mut AppState) {
@@ -203,7 +240,10 @@ impl Mention {
         };
         let reuse = after.first() == Some(&' ');
         let suffix = if reuse { "" } else { " " };
-        composer.insert_str(&format!("{prefix}{PREFIX}{}{suffix}", self.target.id));
+        composer.insert_str(&format!(
+            "{prefix}{PREFIX}{}{suffix}",
+            self.destination.target.id
+        ));
         if reuse {
             composer.move_right();
         }
@@ -649,6 +689,11 @@ impl AppState {
     }
 
     pub(super) fn tab_request(&mut self, action: TabAction, slash: bool) -> Vec<Effect> {
+        // A reducer-only activation cannot prove the clicked source is
+        // still visible and authorized. Only the host clears this guard.
+        if self.tab_link.is_some() && matches!(action, TabAction::Select(_) | TabAction::Close(_)) {
+            return Vec::new();
+        }
         self.suppress_repeat = true;
         let Some(session) = self.session_id else {
             return Vec::new();
@@ -666,6 +711,7 @@ impl AppState {
         if slash {
             self.composer.clear();
         }
+        self.tab_link = None;
         self.overlay = Overlay::None;
         vec![Effect::Tab { session, action }]
     }
@@ -720,6 +766,7 @@ impl AppState {
     }
 
     pub(super) fn browse_tabs(&mut self, mut query: String, focus: Option<Uuid>, closed: bool) {
+        self.tab_link = None;
         query = query
             .chars()
             .filter(|ch| !ch.is_control())

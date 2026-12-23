@@ -646,6 +646,47 @@ fn tool_output_and_error_shapes_are_serializable() {
 }
 
 #[test]
+fn tool_pdfs_are_live_only_and_never_deserialized_or_printed() {
+    let doc = opencode_core::agent::DocumentAttachment {
+        media_type: "application/pdf".into(),
+        data: "private-contents".into(),
+        name: Some("private-filename.pdf".into()),
+    };
+    let mut output = ToolOutput::text("read");
+    output.documents.push(doc.clone());
+    let mut part = MessagePart::tool_result("c", "read_mcp_resource", "read", false, false);
+    if let MessagePart::ToolResult { documents, .. } = &mut part {
+        documents.push(doc);
+    }
+    assert!(!format!("{output:?} {part:?}").contains("private"));
+    let injected = json!([{"media_type":"application/pdf","data":"private-contents","name":null}]);
+    let mut wire = serde_json::to_value(&part).unwrap();
+    assert_eq!(
+        wire,
+        serde_json::to_value(MessagePart::tool_result(
+            "c",
+            "read_mcp_resource",
+            "read",
+            false,
+            false
+        ))
+        .unwrap()
+    );
+    assert!(wire.get("documents").is_none());
+    wire["documents"] = injected.clone();
+    assert!(
+        matches!(serde_json::from_value::<MessagePart>(wire).unwrap(),MessagePart::ToolResult{documents,..} if documents.is_empty())
+    );
+    let mut public = serde_json::to_value(output).unwrap();
+    assert!(public.get("documents").is_none());
+    public["documents"] = injected;
+    assert!(serde_json::from_value::<ToolOutput>(public)
+        .unwrap()
+        .documents
+        .is_empty());
+}
+
+#[test]
 fn provider_replay_is_persistable_but_excluded_from_public_parts_and_debug() {
     let replay = opencode_core::ProviderReplay {
         provider: "adapter".into(),

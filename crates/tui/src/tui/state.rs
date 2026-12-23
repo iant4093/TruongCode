@@ -2207,6 +2207,7 @@ pub struct AppState {
     pub(super) scrollbar_input: Option<scrollbar::Pointer>,
     pub(super) tab_pointer: super::render::tab_strip::Pointer,
     pub(super) tab_mention: Option<Box<super::tabs::Mention>>,
+    pub(super) tab_link: Option<Box<super::tabs::Link>>,
     /// Only the complete, unobscured Ctrl+B footer hint in the last frame.
     pub(super) background_hint: Option<ratatui::layout::Rect>,
     pub(super) selection: super::clipboard::selection::Selection,
@@ -2521,6 +2522,7 @@ impl AppState {
             scrollbar_input: None,
             tab_pointer: Default::default(),
             tab_mention: None,
+            tab_link: None,
             background_hint: None,
             selection: Default::default(),
             folded_summaries: HashMap::new(),
@@ -2944,6 +2946,7 @@ impl AppState {
         self.scrollbar_input = None;
         self.tab_pointer.clear();
         self.tab_mention = None;
+        self.tab_link = None;
         self.background_hint = None;
         self.selection.clear();
         self.transcript.clear();
@@ -3186,6 +3189,7 @@ impl AppState {
                             is_error,
                             truncated,
                             images,
+                            ..
                         },
                     ) => {
                         let key = (message.session_id, call_id, name);
@@ -4999,6 +5003,7 @@ impl AppState {
         self.scrollbar_input = None;
         self.tab_pointer.clear();
         self.tab_mention = None;
+        self.tab_link = None;
         self.background_hint = None;
         self.selection.clear();
         self.variant_request = None;
@@ -5250,6 +5255,7 @@ impl AppState {
 
     /// Close any popup/overlay and reset the idle double-tap state.
     pub fn close_overlay(&mut self) {
+        self.tab_link = None;
         self.painted_delete = None;
         self.local_scope = None;
         self.saved_search = None;

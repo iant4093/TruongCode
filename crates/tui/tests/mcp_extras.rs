@@ -165,6 +165,14 @@ fn mock_response(mode: &str, method: &str, id: &Value, params: &Value) -> Value 
             }),
         ),
         "resources/templates/list" if extras => rpc_result(id, json!({ "resourceTemplates": [] })),
+        "resources/read" if extras && params["uri"] == "doc://notes" => rpc_result(
+            id,
+            json!({"contents":[
+                {"uri":"doc://notes","mimeType":"text/plain","text":"public resource caption"},
+                {"uri":"doc://notes","mimeType":"application/pdf; name=private-name","blob":resource_pdf()},
+                {"uri":"doc://notes","mimeType":"application/pdf","blob":"never-expose","annotations":{"audience":["user"]}}
+            ]}),
+        ),
         "resources/read" if extras => rpc_result(
             id,
             json!({ "contents": [{ "uri": "file:///demo.txt", "mimeType": "text/plain", "text": "demo resource body" }] }),
@@ -907,4 +915,174 @@ async fn server_list_changed_during_a_turn_refreshes_the_next_turn_tools_prompts
         "next turn lacks the refreshed tool: {next_turn_tools:?}"
     );
     harness.shutdown().await;
+}
+
+fn resource_pdf() -> String {
+    let mut data = b"%PDF-1.7\nprivate-statement\n".to_vec();
+    data.resize(70_000, b' ');
+    data.extend_from_slice(b"\n%%EOF\n");
+    opencode_core::encode_base64(&data)
+}
+
+fn document_turns() -> Vec<String> {
+    let mut lines = vec![
+        tool_use_turn(
+            "pdf_call",
+            "read_mcp_resource",
+            &json!({"server":"demo","uri":"doc://notes"}),
+        ),
+        text_turn("answer"),
+    ];
+    lines.extend(filler_turns());
+    lines
+}
+
+fn assert_no_pdf(text: &str) {
+    for secret in [
+        "JVBERi0",
+        "private-name",
+        "private-statement",
+        "never-expose",
+    ] {
+        assert!(!text.contains(secret), "resource leaked: {secret}");
+    }
+}
+
+/// Record the real request after the MCP server and tool dispatcher run.
+/// Never grant native file delivery to the loopback HTTP route.
+struct ReceiveResource {
+    first: std::sync::Arc<dyn opencode_core::Provider>,
+}
+
+#[async_trait::async_trait]
+impl opencode_core::Provider for ReceiveResource {
+    fn name(&self) -> &str {
+        "receive-test"
+    }
+    fn supports_tool_documents(&self, model: &str) -> bool {
+        model == TEST_MODEL
+    }
+    async fn stream(
+        &self,
+        request: opencode_core::CompletionRequest,
+    ) -> Result<opencode_core::ProviderStream, opencode_core::ProviderError> {
+        use opencode_core::{MessagePart, Role, StreamChunk};
+        if let Some(message) = request.messages.last().filter(|m| m.role == Role::Tool) {
+            let [MessagePart::ToolResult {
+                call_id,
+                documents,
+                output,
+                ..
+            }] = message.parts.as_slice()
+            else {
+                panic!("missing paired tool result")
+            };
+            assert_eq!(call_id, "pdf_call");
+            assert_eq!(documents.len(), 1);
+            assert_eq!(documents[0].data, resource_pdf());
+            assert_eq!(documents[0].name.as_deref(), Some("resource.pdf"));
+            assert!(output.contains("public resource caption"));
+            assert_no_pdf(output);
+            return Ok(Box::pin(futures::stream::iter([
+                Ok(StreamChunk::TextDelta("received one PDF".into())),
+                Ok(StreamChunk::Done {
+                    stop_reason: "end_turn".into(),
+                }),
+            ])));
+        }
+        self.first.stream(request).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_pairs_a_full_stdio_mcp_pdf_with_its_live_call_and_keeps_sqlite_and_events_clean() {
+    let mut h = harness("extras", AgentMode::Build, document_turns()).await;
+    let runtime = &mut h.runtime;
+    runtime.model.input_media = Some(opencode_core::InputMedia {
+        pdf: Some(opencode_core::PdfInput::Native),
+        ..Default::default()
+    });
+    runtime.provider = std::sync::Arc::new(ReceiveResource {
+        first: runtime.provider.clone(),
+    });
+    let session = runtime.create_session().unwrap();
+    let mut events = runtime.events.subscribe();
+    let turn = runtime
+        .runner_for_agent_with_model(&session, None, true)
+        .run_turn("inspect resource")
+        .await
+        .unwrap();
+    assert_eq!(turn.final_text.as_deref(), Some("received one PDF"));
+    let saved = runtime.repository.load_messages(session.id).unwrap();
+    let serialized = serde_json::to_string(&saved).unwrap();
+    assert_no_pdf(&serialized);
+    assert!(serialized.contains("public resource caption"));
+    assert!(serialized.contains("this turn only"));
+    let mut saw_result = false;
+    while let Ok(event) = events.try_recv() {
+        assert_no_pdf(&serde_json::to_string(&event).unwrap());
+        saw_result |= matches!(event,opencode_core::AgentEvent::ToolCallCompleted{ref call_id,..} if call_id=="pdf_call");
+    }
+    assert!(saw_result);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_json_mcp_pdf_on_a_custom_endpoint_is_text_only_even_with_a_native_catalog_hint() {
+    let h = harness("extras", AgentMode::Build, document_turns()).await;
+    let root = h._root.path();
+    let models = root.join("models.toml");
+    let mut catalog = std::fs::read_to_string(&models).unwrap();
+    catalog.push_str("input_media = { pdf = \"native\" }\n");
+    std::fs::write(&models, catalog).unwrap();
+    let output = tokio::time::timeout(
+        Duration::from_secs(45),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+            .args([
+                "run",
+                "inspect resource",
+                "--yes",
+                "--json",
+                "--title",
+                "Read notes",
+            ])
+            .current_dir(root.join("workspace"))
+            .env("XDG_CONFIG_HOME", root.join("config-home"))
+            .env("XDG_DATA_HOME", root.join("data-home"))
+            .env("XDG_STATE_HOME", root.join("state-home"))
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("APPDATA", root.join("config-home"))
+            .env("LOCALAPPDATA", root.join("data-home"))
+            .env("OPENCODE_RS_MODELS", &models)
+            .env("ANTHROPIC_API_KEY", TEST_API_KEY)
+            .env_remove("OPENAI_API_KEY")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_no_pdf(&stdout);
+    assert_no_pdf(&String::from_utf8_lossy(&output.stderr));
+    assert!(stdout
+        .lines()
+        .all(|line| serde_json::from_str::<Value>(line).is_ok()));
+    assert!(stdout.contains("PDF omitted"));
+    let requests = h.mock.recorded_requests();
+    let mut paired = false;
+    for request in requests {
+        let wire = request.json().to_string();
+        assert_no_pdf(&wire);
+        paired |= wire.contains("public resource caption") && wire.contains("PDF omitted");
+    }
+    assert!(paired);
+    h.shutdown().await;
 }

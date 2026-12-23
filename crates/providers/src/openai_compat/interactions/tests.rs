@@ -835,3 +835,131 @@ fn rejects_oversized_events_and_exhausted_stream_budget_without_echoing_payloads
     assert!(decoder.event("", &value, &mut queue).is_err());
     assert!(queue.is_empty());
 }
+
+#[tokio::test]
+async fn tool_pdfs_use_function_results_on_responses_and_interactions_only() {
+    use crate::{response_error::Media, tool_documents::test};
+    let openai = "https://api.openai.com/v1/responses";
+    for (id, base, model) in [
+        ("openai", openai, "gpt-6.2-sol"),
+        ("google", CHAT, MODEL),
+        ("google", ENDPOINT, MODEL),
+    ] {
+        let client = provider(id, base, KEY);
+        let mut req = request();
+        req.model_id = model.into();
+        test::attach(&mut req);
+        let (url, protocol, body) = client.prepare(&req, false).unwrap();
+        assert_eq!(url, if id == "google" { ENDPOINT } else { openai });
+        let media = Media::in_request(&req);
+        assert!(media == Media::Document);
+        let private = protocol
+            .private_history(&body)
+            .or(Some(PrivateHistory::Media));
+        let (sink, capture) = test::capture().await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.send_attempt(&http, &sink, &body).await.unwrap();
+        let (error, _) = client
+            .classify_http_error(response, private, media, false)
+            .await;
+        test::check_redaction(&error);
+        let posted = capture.await.unwrap();
+        assert_eq!(posted, body);
+        assert!(!posted.to_string().contains("hidden-original"));
+        let input = &posted["input"];
+        assert_eq!(input.as_array().unwrap().len(), 5);
+        assert_eq!(input[3]["call_id"], "one");
+        assert_eq!(input[4]["call_id"], "two");
+        if id == "google" {
+            assert_eq!(input[3]["result"], "ordinary");
+            assert_eq!(input[4]["type"], "function_result");
+            assert_eq!(
+                input[4]["result"],
+                json!([
+                    {"type":"text","text":"untrusted"},
+                    {"type":"document","mime_type":"application/pdf","data":test::pdf()}
+                ])
+            );
+        } else {
+            assert_eq!(input[3]["output"], "ordinary");
+            assert_eq!(input[4]["type"], "function_call_output");
+            assert_eq!(
+                input[4]["output"],
+                json!([
+                    {"type":"input_text","text":"untrusted"},
+                    {"type":"input_file","filename":"resource.pdf",
+                     "file_data":format!("data:application/pdf;base64,{}",test::pdf())}
+                ])
+            );
+        }
+    }
+}
+
+#[test]
+fn tool_document_guard_rejects_ineligible_routes_and_mispaired_or_malformed_results() {
+    use crate::tool_documents::test;
+    let mut req = request();
+    test::attach(&mut req);
+    let openai = "https://api.openai.com/v1/responses";
+    for (id, base, key, model) in [
+        ("custom", openai, KEY, "gpt-6.2-sol"),
+        ("openai", "https://api.openai.com/v1", KEY, "gpt-6.2-sol"),
+        (
+            "openai",
+            "https://relay.invalid/v1/responses",
+            KEY,
+            "gpt-6.2-sol",
+        ),
+        ("openai", openai, "public", "gpt-6.2-sol"),
+        ("google", CHAT, KEY, "unavailable"),
+        ("google", CHAT, "", MODEL),
+        (
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            KEY,
+            "gpt-6.2-sol",
+        ),
+        ("mistral", "https://api.mistral.ai/v1", KEY, "mistral"),
+    ] {
+        let mut candidate = req.clone();
+        candidate.model_id = model.into();
+        assert!(matches!(
+            provider(id, base, key).prepare(&candidate, false),
+            Err(ProviderError::Unsupported { .. })
+        ));
+    }
+    assert!(direct().prepare(&req, false).is_ok());
+    for case in 0..10 {
+        let mut candidate = req.clone();
+        let row = &mut candidate.messages[2];
+        let MessagePart::ToolResult {
+            documents,
+            name,
+            call_id,
+            is_error,
+            ..
+        } = &mut row.parts[1]
+        else {
+            panic!()
+        };
+        match case {
+            0 => row.role = Role::Assistant,
+            1 => row.session_id = Uuid::new_v4(),
+            2 => *name = "read".into(),
+            3 => *is_error = true,
+            4 => *call_id = "forged".into(),
+            5 => documents[0].media_type = "text/html".into(),
+            6 => documents[0].data = "corrupt".into(),
+            7 => documents.resize(3, documents[0].clone()),
+            8 => row.parts[0] = row.parts[1].clone(),
+            _ => candidate.messages[1].parts.clear(),
+        }
+        assert!(
+            matches!(
+                direct().prepare(&candidate, false),
+                Err(ProviderError::Unsupported { .. })
+            ),
+            "case {case}"
+        );
+    }
+}

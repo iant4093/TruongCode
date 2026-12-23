@@ -762,3 +762,467 @@ async fn prompt_click_never_previews_protected_generated_or_shell_text() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+async fn linked_prompt_fixture(
+    provider: &MockAnthropic,
+    mini: bool,
+    body: impl FnOnce(Uuid) -> String,
+) -> (TuiFixture, Host, Uuid, Message) {
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let target = host.session_id;
+    host.rename_session(target, "Mention target".into());
+    host.runtime
+        .repository
+        .append_message(&Message::text(
+            target,
+            Role::Assistant,
+            "UNOPENED_BODY",
+            opencode_core::now_millis(),
+        ))
+        .unwrap();
+    host.new_session();
+    let current = host.session_id;
+    assert_ne!(target, current);
+    let prompt = Message::text(
+        current,
+        Role::User,
+        body(target),
+        opencode_core::now_millis(),
+    );
+    host.runtime.repository.append_message(&prompt).unwrap();
+    let owner = host
+        .runtime
+        .repository
+        .get_session(current)
+        .unwrap()
+        .unwrap();
+    host.state.mini_replay = mini.then_some(8);
+    host.state
+        .begin_session(&owner, std::slice::from_ref(&prompt));
+    host.state.view.fold_prompts = false;
+    host.state.composer.insert_str("my draft");
+    assert!(host.state.tabs.find(target).is_some());
+    (fixture, host, target, prompt)
+}
+
+fn focused_session(host: &Host, target: Uuid) -> bool {
+    matches!(&host.state.overlay,Overlay::Tabs{closed:false,matches,selected,..} if matches.get(*selected)==Some(&target))
+}
+
+#[tokio::test]
+async fn prompt_session_link_focuses_the_distinct_open_target_without_reading_or_switching() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_fixture, mut host, target, prompt) =
+            linked_prompt_fixture(&provider, mini, |id| format!("see @session:{id}, please")).await;
+        let current = host.session_id;
+        prompt_click(&mut host, "@session:").await;
+        let original_review = host
+            .state
+            .visible_timeline_review()
+            .is_some_and(|menu| menu.source.message == Some(prompt.id));
+        assert!(
+            focused_session(&host, target),
+            "expected the mentioned open tab, source prompt review opened={original_review}"
+        );
+        assert!(!original_review);
+        assert_eq!(host.session_id, current);
+        assert_eq!(host.state.composer.text(), "my draft");
+        assert!(host.awaiting_confirmation_frame());
+        assert!(host.state.accept_overlay_selection().is_empty());
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(host.handle_terminal_event(enter.clone()).await);
+        assert_eq!(host.session_id, current);
+        assert!(focused_session(&host, target));
+        let frame = fork_picker::draw(&mut host, 105, 24);
+        assert!(frame.contains("Mention target") && !frame.contains("UNOPENED_BODY"));
+        assert_eq!(
+            host.runtime.repository.load_messages(current).unwrap(),
+            [prompt]
+        );
+        assert!(frame.contains("Enter opens mentioned chat"), "{frame}");
+        assert!(host.state.accept_overlay_selection().is_empty());
+        assert!(host
+            .state
+            .handle_key(
+                KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+                Instant::now()
+            )
+            .is_empty());
+        assert!(focused_session(&host, target));
+        for key in [
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SUPER),
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+        ] {
+            assert!(host.handle_terminal_event(Event::Key(key)).await);
+            assert!(focused_session(&host, target));
+            assert_eq!(host.session_id, current);
+        }
+        assert!(host.handle_terminal_event(enter).await);
+        assert_eq!(host.session_id, target);
+        assert!(host.state.overlay.is_none());
+        assert!(host.state.composer.is_empty());
+        assert!(fork_picker::draw(&mut host, 105, 24).contains("UNOPENED_BODY"));
+        host.tab_action(target, crate::tui::state::TabAction::Select(current))
+            .await;
+        assert_eq!(host.session_id, current);
+        assert_eq!(host.state.composer.text(), "my draft");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn prompt_session_link_checks_exact_wrapped_token_edges_and_preserves_real_selection() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_fixture, mut host, target, prompt) = linked_prompt_fixture(&provider, mini, |id| {
+            format!(
+                "東京\t(@session:{}), please",
+                id.to_string().to_ascii_uppercase()
+            )
+        })
+        .await;
+        host.state.mini_quiet = mini;
+        let id = target.to_string().to_ascii_uppercase();
+        let start = at(&paint(&mut host, 35), "@session:");
+        let end = at(&paint(&mut host, 35), &id[30..]);
+        assert!(end.1 > start.1);
+        for point in [start, end] {
+            host.state.view.copy_on_select = true;
+            paint(&mut host, 35);
+            assert!(event(&mut host, mouse(Down(Left), point)).await.is_none());
+            paint(&mut host, 35);
+            assert!(event(&mut host, mouse(Up(Left), point)).await.is_none());
+            assert!(focused_session(&host, target));
+            let _ = fork_picker::draw(&mut host, 35, 24);
+            let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            host.handle_terminal_event(enter.clone()).await;
+            assert!(focused_session(&host, target));
+            let _ = fork_picker::draw(&mut host, 97, 25);
+            host.handle_terminal_event(Event::Resize(98, 25)).await;
+            host.handle_terminal_event(enter).await;
+            assert!(focused_session(&host, target));
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            assert_eq!(host.session_id, prompt.session_id);
+            assert_eq!(host.state.composer.text(), "my draft");
+        }
+        let start = at(&paint(&mut host, 98), "@session:");
+        let end = (start.0 + 7, start.1);
+        drag(&mut host, 98, start, end).await;
+        assert_eq!(
+            event(&mut host, mouse(Up(Left), end)).await.as_deref(),
+            Some("@session")
+        );
+        assert!(host.state.overlay.is_none() && host.state.tab_link.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn prompt_session_link_ignores_partial_ids_paths_emails_urls_and_ordinary_clicks() {
+    let provider = MockAnthropic::start().await;
+    for (prefix, suffix) in [
+        ("e", ""),
+        ("X", ""),
+        ("_", ""),
+        ("/", ""),
+        (":", ""),
+        ("@", ""),
+        ("-", ""),
+        ("", "a"),
+        ("", "_"),
+        ("", "/x"),
+        ("", "-1"),
+        ("https://example.invalid/?id=", ""),
+    ] {
+        let (_fixture, mut host, target, prompt) = linked_prompt_fixture(&provider, true, |id| {
+            format!("see {prefix}@session:{id}{suffix}")
+        })
+        .await;
+        prompt_click(&mut host, "@session:").await;
+        assert!(
+            !focused_session(&host, target) && host.state.tab_link.is_none(),
+            "{prefix}...{suffix}"
+        );
+        assert_eq!(host.session_id, prompt.session_id);
+        assert_eq!(host.state.composer.text(), "my draft");
+    }
+    let (_fixture, mut host, target, prompt) = linked_prompt_fixture(&provider, false, |id| {
+        format!("ordinary X@session:{id}\n@session:{id}")
+    })
+    .await;
+    for text in ["ordinary", "@session:"] {
+        prompt_click(&mut host, text).await;
+        assert!(host
+            .state
+            .visible_timeline_review()
+            .is_some_and(|menu| menu.source.message == Some(prompt.id)));
+        assert!(!focused_session(&host, target));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn prompt_session_link_rechecks_both_owners_policy_and_prompt_before_enter_or_tab() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "archive",
+        "source",
+        "move",
+        "rename",
+        "policy",
+        "protected",
+        "edited",
+        "append",
+        "epoch",
+        "partial",
+        "job",
+        "title",
+        "model",
+        "workspace",
+        "delete",
+        "tab",
+    ] {
+        let (fixture, mut host, target, mut prompt) =
+            linked_prompt_fixture(&provider, true, |id| {
+                format!("open linked_chat_prose @session:{id}")
+            })
+            .await;
+        let session = host.session_id;
+        let repo = host.runtime.repository.clone();
+        prompt_click(&mut host, "@session:").await;
+        assert!(focused_session(&host, target), "{case}");
+        assert!(fork_picker::draw(&mut host, 105, 24).contains("Enter opens mentioned chat"));
+        match case {
+            "archive" => {
+                repo.set_session_archived(target, true).unwrap();
+            }
+            "source" => {
+                repo.set_session_archived(session, true).unwrap();
+            }
+            "move" => {
+                repo.move_session_to_workspace(target, "different-workspace")
+                    .unwrap();
+            }
+            "rename" | "tab" | "delete" => {
+                repo.update_session_title(target, "Revised chat").unwrap();
+            }
+            "policy" => fixture.write_global_config(&format!(
+                "[permissions.read]\n'history://{target}'='deny'\n"
+            )),
+            "protected" => {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "EXTRA_API_KEY",
+                        "linked_chat_prose",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+            "edited" => {
+                prompt.parts = vec![MessagePart::text("unrelated")];
+                repo.save_message(&prompt).unwrap();
+            }
+            "append" => {
+                repo.append_message(&Message::text(
+                    session,
+                    Role::User,
+                    "later",
+                    opencode_core::now_millis(),
+                ))
+                .unwrap();
+            }
+            "epoch" => host.state.transcript_epoch += 1,
+            "partial" => {
+                host.state
+                    .partial_prompts
+                    .insert(host.state.prompt_times[&prompt.id].0);
+            }
+            "job" => host.active_job = Some(87),
+            "title" => {
+                host.state
+                    .tabs
+                    .open
+                    .iter_mut()
+                    .find(|tab| tab.id == target)
+                    .unwrap()
+                    .title = "Changed title".into()
+            }
+            "model" => host.state.active_agent = Some("changed".into()),
+            "workspace" => host.state.workspace_root.push("other"),
+            _ => unreachable!(),
+        }
+        let key = match case {
+            "tab" => KeyCode::Tab,
+            "delete" => KeyCode::Delete,
+            _ => KeyCode::Enter,
+        };
+        let tabs = host.state.tabs.open.len();
+        assert!(
+            host.handle_terminal_event(Event::Key(KeyEvent::new(key, KeyModifiers::NONE)))
+                .await
+        );
+        assert!(
+            host.state.overlay.is_none() && host.state.tab_link.is_none(),
+            "{case}"
+        );
+        assert_eq!(host.session_id, session, "{case}");
+        assert_eq!(host.state.tabs.open.len(), tabs, "{case}");
+        assert_eq!(host.state.composer.text(), "my draft", "{case}");
+        assert_eq!(host.active_job, (case == "job").then_some(87), "{case}");
+        assert!(host.state.clipboard_barrier, "{case}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn prompt_session_link_requires_all_cells_of_the_token_on_screen() {
+    let provider = MockAnthropic::start().await;
+    for hide_start in [true, false] {
+        let (_fixture, mut host, target, prompt) = linked_prompt_fixture(&provider, true, |id| {
+            if hide_start {
+                format!("@session:{id}\n{}", "after\n".repeat(36))
+            } else {
+                format!("{}@session:{id}", "before\n".repeat(36))
+            }
+        })
+        .await;
+        let id = target.to_string();
+        let (visible, hidden) = if hide_start {
+            (&id[30..], "@session:")
+        } else {
+            ("@session:", &id[30..])
+        };
+        let mut clicked = false;
+        for _ in 0..40 {
+            host.state.scroll_up(1);
+            let frame = paint(&mut host, 35);
+            let contains = |label: &str| {
+                (0..frame.area.height).any(|y| {
+                    let line = (0..frame.area.width)
+                        .map(|x| frame[(x, y)].symbol())
+                        .collect::<String>();
+                    line.contains(label)
+                })
+            };
+            if !contains(visible) || contains(hidden) {
+                continue;
+            }
+            let point = at(&frame, visible);
+            assert!(event(&mut host, mouse(Down(Left), point)).await.is_none());
+            paint(&mut host, 35);
+            assert!(event(&mut host, mouse(Up(Left), point)).await.is_none());
+            assert!(host
+                .state
+                .visible_timeline_review()
+                .is_some_and(|review| review.source.message == Some(prompt.id)));
+            assert!(!focused_session(&host, target));
+            clicked = true;
+            break;
+        }
+        assert!(
+            clicked,
+            "partial row should be visible, hide_start={hide_start}"
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn prompt_session_link_rejects_changes_during_press_and_never_reveals_an_untrusted_row() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "denied",
+        "archived",
+        "rewrite",
+        "partial",
+        "scroll",
+        "resize",
+        "modified",
+        "reflow",
+        "protected",
+        "focus",
+        "dismiss",
+    ] {
+        let (fixture, mut host, target, mut prompt) =
+            linked_prompt_fixture(&provider, true, |id| {
+                format!("my_private_text @session:{id}")
+            })
+            .await;
+        let current = host.session_id;
+        let repo = host.runtime.repository.clone();
+        let point = at(&paint(&mut host, 98), "@session:");
+        assert!(event(&mut host, mouse(Down(Left), point)).await.is_none());
+        paint(&mut host, 98);
+        let mut release = mouse(Up(Left), point);
+        match case {
+            "denied" => fixture.write_global_config(&format!(
+                "[permissions.read]\n'history://{target}'='deny'\n"
+            )),
+            "archived" => {
+                repo.set_session_archived(target, true).unwrap();
+            }
+            "rewrite" => {
+                prompt.parts = vec![MessagePart::text("different")];
+                repo.save_message(&prompt).unwrap();
+            }
+            "partial" => {
+                host.state
+                    .partial_prompts
+                    .insert(host.state.prompt_times[&prompt.id].0);
+            }
+            "scroll" => host.state.scroll_back += 1,
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(40, 11)).await;
+            }
+            "modified" => {
+                if let Event::Mouse(ref mut evt) = release {
+                    evt.modifiers = KeyModifiers::SHIFT;
+                }
+            }
+            "reflow" => {
+                paint(&mut host, 68);
+            }
+            "protected" => {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "EXTRA_API_KEY",
+                        "my_private_text",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "dismiss" => {
+                host.handle_terminal_event(Event::Key(KeyEvent::new(
+                    KeyCode::Esc,
+                    KeyModifiers::NONE,
+                )))
+                .await;
+            }
+            _ => unreachable!(),
+        }
+        assert!(event(&mut host, release).await.is_none());
+        assert!(
+            !focused_session(&host, target) && host.state.tab_link.is_none(),
+            "{case}"
+        );
+        assert_eq!(host.session_id, current);
+        assert_eq!(host.state.composer.text(), "my draft");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

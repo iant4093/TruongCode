@@ -33,12 +33,15 @@ pub(super) fn encode(
 
 fn ordinary(input: &mut Vec<Value>, messages: &[Message], mut custom: HashSet<String>) {
     let mut wire = Vec::new();
-    append_messages(&mut wire, messages, None);
+    append_messages(&mut wire, messages, Some(super::ChatWire::Responses));
     for message in wire {
         if let Some(call_id) = message.tool_call_id {
             let output = match message.content {
-                Some(WireContent::Text(text)) => text,
-                _ => String::new(),
+                Some(WireContent::Text(text)) => Value::String(text),
+                Some(WireContent::Parts(parts)) => {
+                    Value::Array(parts.into_iter().map(part).collect())
+                }
+                _ => Value::String(String::new()),
             };
             let kind = if custom.remove(&call_id) {
                 "custom_tool_call_output"

@@ -2,11 +2,17 @@
 //!
 //! Resources and templates are untrusted server data. Names, URIs, descriptions and MIME
 //! types are bounded. Text and blob previews share [`MAX_RESOURCE_READ_BYTES`].
-//! Eligible inline tool images use the separate image decoder budget. Never log
+//! Tool images and live PDFs have separate byte budgets. Never log
 //! the untrusted payloads or follow a URI from the response.
 
 use std::collections::BTreeSet;
 
+use opencode_core::{
+    agent::DocumentAttachment,
+    document::{
+        tool_pdf_size, MAX_TURN_TOOL_DOCUMENTS, MAX_TURN_TOOL_DOCUMENT_BYTES, PDF_MEDIA_TYPE,
+    },
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -302,6 +308,32 @@ pub(crate) fn parse_read_result(
     parse_parts(server, requested_uri, result, None)
 }
 
+#[derive(Default)]
+struct ToolMedia<'a> {
+    images: Vec<(usize, &'a Value)>,
+    documents: Vec<DocumentAttachment>,
+    bytes: usize,
+}
+
+impl ToolMedia<'_> {
+    fn pdf(&mut self, data: &str) -> Option<usize> {
+        if self.documents.len() == MAX_TURN_TOOL_DOCUMENTS {
+            return None;
+        }
+        let size = tool_pdf_size(PDF_MEDIA_TYPE, data)?;
+        if size > MAX_TURN_TOOL_DOCUMENT_BYTES - self.bytes {
+            return None;
+        }
+        self.bytes += size;
+        self.documents.push(DocumentAttachment {
+            media_type: PDF_MEDIA_TYPE.into(),
+            data: data.to_owned(),
+            name: None,
+        });
+        Some(self.documents.len())
+    }
+}
+
 /// Keep the exact part ordering for the authorized tool projection. The
 /// preview API retains its bounded base64 representation. This path borrows
 /// candidate bytes until the shared decoder grants a slot.
@@ -310,23 +342,26 @@ pub(super) async fn read_for_tool(
     uri: &str,
     result: &Value,
 ) -> Result<opencode_core::ToolOutput, McpError> {
-    let mut slots = Vec::new();
+    let mut slots = ToolMedia::default();
     let mut read = parse_parts(server, uri, result, Some(&mut slots))?;
     let mut images = Vec::new();
-    for (index, image) in super::images::resource_stills(slots).await {
+    for (index, image) in super::images::resource_stills(slots.images).await {
         if let Some(part) = read.contents.get_mut(index) {
             images.push(image);
             part.text = Some(format!("[Image {}: normalized still]", images.len()));
         }
     }
-    Ok(opencode_core::ToolOutput::text(render_read_for_tool(&read)).with_images(images))
+    let mut output =
+        opencode_core::ToolOutput::text(render_read_for_tool(&read)).with_images(images);
+    output.documents = slots.documents;
+    Ok(output)
 }
 
 fn parse_parts<'a>(
     server: &str,
     requested_uri: &str,
     result: &'a Value,
-    mut images: Option<&mut Vec<(usize, &'a Value)>>,
+    mut media: Option<&mut ToolMedia<'a>>,
 ) -> Result<McpResourceRead, McpError> {
     let Some(object) = result.as_object() else {
         return Err(McpError::Protocol(
@@ -375,7 +410,7 @@ fn parse_parts<'a>(
             uri.get(..5)
                 .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
         });
-        let uri = if images.is_some() && inline {
+        let uri = if media.is_some() && inline {
             "[inline resource]".into()
         } else {
             part_uri.unwrap_or(requested_uri).to_owned()
@@ -383,7 +418,23 @@ fn parse_parts<'a>(
         let raw_mime = item.get("mimeType").and_then(Value::as_str);
         let image_blob =
             item.contains_key("blob") && raw_mime.is_some_and(super::images::image_type);
-        let mime_type = if image_blob && images.is_some() {
+        // A declared PDF is never useful as clipped base64 in a prompt.
+        // Also withhold a PDF header without a trustworthy MIME declaration.
+        let blob = item.get("blob").and_then(Value::as_str);
+        let pdf = media.is_some()
+            && (raw_mime.is_some_and(|value| {
+                value
+                    .trim_start()
+                    .get(..PDF_MEDIA_TYPE.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PDF_MEDIA_TYPE))
+            }) || blob.is_some_and(|b| b.trim_start().starts_with("JVBERi0")));
+        let native_pdf = pdf
+            && raw_mime
+                .and_then(super::images::bare_mime)
+                .is_some_and(|m| m.eq_ignore_ascii_case(PDF_MEDIA_TYPE));
+        let mime_type = if pdf {
+            native_pdf.then(|| PDF_MEDIA_TYPE.to_owned())
+        } else if image_blob && media.is_some() {
             raw_mime
                 .and_then(super::images::image_mime)
                 .map(str::to_owned)
@@ -393,11 +444,20 @@ fn parse_parts<'a>(
         let mut part_truncated = false;
         let mut text = None;
         let mut blob_base64 = None;
-        // A rejected image must never fall back to the raw base64 text
-        // path. Decode the entire blob or omit it, even at the preview cap.
-        if let Some(slots) = images.as_mut().filter(|_| image_blob) {
-            if part_uri.is_some() && !inline && !item.contains_key("text") {
-                slots.push((contents.len(), raw));
+        // Never fall back to raw text for rejected media, even at the preview cap.
+        let eligible = part_uri.is_some() && !inline && !item.contains_key("text");
+        if pdf {
+            let index = media
+                .as_mut()
+                .filter(|_| eligible && native_pdf)
+                .and_then(|slots| slots.pdf(blob?));
+            text = Some(match index {
+                Some(number) => format!("[PDF {number} received as untrusted resource data]"),
+                None => "[PDF unavailable or over limit]".into(),
+            });
+        } else if let Some(slots) = media.as_mut().filter(|_| image_blob) {
+            if eligible {
+                slots.images.push((contents.len(), raw));
             }
             text = Some("[Image unavailable or over limit]".into());
         } else if let Some(raw_text) = item.get("text").and_then(Value::as_str) {

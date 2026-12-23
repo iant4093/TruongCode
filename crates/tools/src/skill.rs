@@ -367,6 +367,7 @@ impl Tool for SkillTool {
                 "next_cursor": next_cursor,
             }),
             truncated: body_truncated,
+            documents: Vec::new(),
             images: Vec::new(),
         })
     }

@@ -135,7 +135,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+S", "Steer or review · shells run in background"),
     ("Ctrl+N", "Start a new session"),
     (shortcuts::LEADER_DIGITS, "Browse tabs / select tab 1…10 · also Ctrl+1…0"),
-    ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab · keep turns running · Tab in Ctrl+X T inserts @session:ID"),
+    ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab · keep turns running · Ctrl+X T then Tab inserts @session:ID · Click it in a prompt"),
     ("Ctrl+X [ / ]", "Previous / next tab"),
     ("Alt+Shift+↑ / ↓", "Previous / next unread tab"),
     ("Ctrl+X D / U", "Close / reopen tab · /tabs closed to search"),

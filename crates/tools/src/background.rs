@@ -782,6 +782,7 @@ You will be notified automatically when this shell exits; the notice includes it
             "log_redacted": entry.log_path().is_some() && log_redacted,
         }),
         truncated: false,
+        documents: Vec::new(),
         images: Vec::new(),
     }
 }
@@ -897,6 +898,7 @@ fn render_shell(
             "log_redacted": entry.log_path().is_some() && log_redacted,
         }),
         truncated: output.truncated,
+        documents: Vec::new(),
         images: Vec::new(),
     }
 }

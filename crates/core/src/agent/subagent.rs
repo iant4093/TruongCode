@@ -842,6 +842,7 @@ impl SubagentTool {
                             "model_id": model.id,
                         }),
                         truncated: false,
+                        documents: Vec::new(),
                         images: Vec::new(),
                     },
                 ))

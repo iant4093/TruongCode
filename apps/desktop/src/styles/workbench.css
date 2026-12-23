@@ -912,12 +912,41 @@
   content-visibility: auto;
 }
 
-.turn-bubble-text.is-folded {
+.turn-bubble-text.is-folded:not(.has-quoted-preview) {
   max-height: 12.4em;
   max-height: 8lh;
   overflow: clip;
   -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 40px), transparent);
   mask-image: linear-gradient(to bottom, black calc(100% - 40px), transparent);
+}
+
+.has-quoted-preview .turn-prompt-quote {
+  display: block;
+  padding-left: 8px;
+  color: var(--text-secondary);
+  border-left: 2px solid var(--border-strong);
+  font-size: 12.5px;
+  line-height: 1.45;
+  max-height: 3lh;
+  overflow: clip;
+}
+.turn-prompt-quote[data-excerpt]::after {
+  content: '…';
+}
+.has-quoted-preview .turn-prompt-prose {
+  display: block;
+  max-height: 10lh;
+  overflow: clip;
+}
+.turn-prompt-prose:first-child {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  margin-bottom: 4px;
+}
+.turn-prompt-gap {
+  display: block;
+  height: 8px;
+  white-space: normal;
 }
 
 .turn-fold-toggle {
@@ -2323,6 +2352,41 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 
 .composer-recovery strong { font-weight: 500; }
 .composer-recovery button { flex: none; }
+/* Keep the editor and Stop accessible when repeated failures fill both
+   the alert stack and the recovery picker in a small workbench. */
+.workbench-shell:has(.unsent-messages) > .workbench-alerts {
+  max-height: min(18cqh, 176px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.unsent-messages {
+  flex: 0 1 auto;
+  min-height: 36px;
+  max-height: min(31cqh, 260px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin-bottom: 8px;
+}
+.unsent-card { margin-bottom: 0; padding: 6px 8px; }
+.unsent-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; }
+.unsent-picker > [role=status] { flex: 1 1 220px; }
+.unsent-card .settings-select { flex: 1 1 74px; max-width: 160px; min-width: 0; }
+.unsent-card .button { padding-inline: 6px; }
+.unsent-card details { min-width: 0; }
+.unsent-card summary { cursor: pointer; }
+.unsent-card pre {
+  max-height: 100px;
+  margin: 6px 0;
+  padding: 6px;
+  border-radius: 5px;
+  background: var(--surface-main);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  user-select: text;
+}
+.unsent-actions { display: flex; align-items: center; gap: 2px; }
+.unsent-limit { padding: 5px 10px; font-size: 12px; overflow-wrap: anywhere; }
 .turn-undo-bar {
   flex-wrap: wrap;
   gap: 5px;

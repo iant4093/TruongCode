@@ -118,6 +118,8 @@ pub(crate) struct CallOutcome {
     /// T75: validated, capped images attached by the tool (empty for text
     /// tools, synthetic cancellations and errors).
     pub(crate) images: Vec<ToolResultImage>,
+    /// Consumed by the active turn before creating a durable result.
+    pub(crate) documents: Vec<super::DocumentAttachment>,
     /// `true` when this outcome is a synthetic `"Cancelled by user"` result.
     pub(crate) cancelled: bool,
 }
@@ -134,6 +136,7 @@ impl CallOutcome {
             truncated: false,
             diff: None,
             images: Vec::new(),
+            documents: Vec::new(),
             cancelled: true,
         }
     }
@@ -335,6 +338,7 @@ impl AgentRunner {
                         truncated: truncated.truncated || output.truncated,
                         diff: output.diff,
                         images: sanitized_images.images,
+                        documents: output.documents,
                         cancelled: false,
                     },
                     Err(error) => self.error_outcome(
@@ -360,6 +364,7 @@ impl AgentRunner {
                 truncated: truncated.truncated,
                 diff: None,
                 images: Vec::new(),
+                documents: Vec::new(),
                 cancelled: false,
             },
             Err(error) => CallOutcome {
@@ -370,6 +375,7 @@ impl AgentRunner {
                 truncated: false,
                 diff: None,
                 images: Vec::new(),
+                documents: Vec::new(),
                 cancelled: false,
             },
         }

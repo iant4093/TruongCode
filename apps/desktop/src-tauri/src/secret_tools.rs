@@ -171,6 +171,7 @@ fn already_set_output(name: &str, scope: EnvSecretScope) -> ToolOutput {
             "scope": scope.as_str(),
         }),
         truncated: false,
+        documents: Vec::new(),
         images: Vec::new(),
     }
 }
@@ -190,6 +191,7 @@ fn set_output(name: &str, scope: EnvSecretScope) -> ToolOutput {
             "scope": scope.as_str(),
         }),
         truncated: false,
+        documents: Vec::new(),
         images: Vec::new(),
     }
 }
@@ -206,6 +208,7 @@ fn skipped_output(name: &str) -> ToolOutput {
             "name": name,
         }),
         truncated: false,
+        documents: Vec::new(),
         images: Vec::new(),
     }
 }

@@ -9,6 +9,7 @@ import { CHECKOUT_CHOICES_KEY, checkoutChoices, saveCheckoutChoice } from '../li
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { ACCESS_MODE_STORAGE_KEY, loadAccessModes } from '../lib/accessMode';
 import { DRAFTS_STORAGE_KEY, loadDrafts, savePromptHistory } from '../lib/drafts';
+import { MAX_UNSENT_MESSAGES } from '../lib/sendRecovery';
 import { FOLLOWUPS_STORAGE_KEY, loadQueueStore } from '../lib/followups';
 import { setFieldValue } from '../lib/fieldEdit';
 import { NEW_THREAD_DRAFT_STORAGE_KEY } from '../lib/newThreadDraft';
@@ -506,6 +507,40 @@ describe('pending project drafts', () => {
     expect(loadAccessModes()).toEqual({ [SESSION_ID]: 'acceptEdits' });
     expect(draftAt(loadWorkspaceDrafts(), alpha)).toBeUndefined();
     expect(draftAt(loadWorkspaceDrafts(), bravo)).toEqual({ workspace: bravo, text: 'Other project', queue });
+  });
+
+  it('clears a retained first prompt before adoption and never migrates private recovery rows', async () => {
+    await mount();
+    for (let i = 0; i < MAX_UNSENT_MESSAGES; i++) {
+      let fail!: () => void;
+      bridge.send.mockImplementationOnce(() => new Promise((_, reject) => {
+        fail = () => reject(new Error('Not admitted'));
+      }));
+      await type('Failed private prompt ' + i);
+      await enter();
+      await type('New unsent draft');
+      await act(async () => fail());
+    }
+    const list = () => container.querySelector<HTMLSelectElement>('.unsent-card select');
+    expect(list()?.options).toHaveLength(MAX_UNSENT_MESSAGES);
+    expect(container.querySelector('.unsent-card')?.textContent).toContain('Until you leave this draft');
+    expect(JSON.stringify(localStorage)).not.toContain('Failed private prompt');
+    let admit!: () => void;
+    bridge.send.mockImplementationOnce(() => new Promise(resolve => {
+      admit = () => resolve({ session_id: SESSION_ID, created_workspace: alpha, created_session_at: 100 });
+    }));
+    await enter();
+    expect(input().value).toBe('New unsent draft');
+    expect(input().readOnly).toBe(true);
+    expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBe('New unsent draft');
+    await act(async () => admit());
+    expect(input().value).toBe('');
+    expect(input().readOnly).toBe(false);
+    expect(list()).toBeNull();
+    expect(container.querySelector('.unsent-card')).toBeNull();
+    expect(loadDrafts()).toEqual({});
+    expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBeUndefined();
+    expect(bridge.send).toHaveBeenCalledTimes(MAX_UNSENT_MESSAGES + 1);
   });
 
   it('restores a rejected send to its project without changing the chosen primary', async () => {

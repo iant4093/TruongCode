@@ -313,6 +313,12 @@ impl Provider for AnthropicProvider {
         self.stream_request(request, fast, Some(&on_retry)).await
     }
 
+    fn supports_tool_documents(&self, model: &str) -> bool {
+        self.is_direct()
+            && model.starts_with("claude-")
+            && !matches!(self.config.api_key.trim(), "" | "public")
+    }
+
     fn uses_direct_pricing(&self, provider: &str) -> bool {
         provider == "anthropic" && self.is_direct()
     }
@@ -348,6 +354,7 @@ impl AnthropicProvider {
         request: &CompletionRequest,
         fast: bool,
     ) -> Result<(PreparedRequest, bool), ProviderError> {
+        crate::tool_documents::check(self, request)?;
         let eligible = self.supports_fast_mode(&request.model_id);
         if fast {
             crate::fast::require_eligible(eligible)?;
@@ -635,7 +642,7 @@ enum WireBlock {
 }
 
 /// `tool_result.content` is either a plain string (text-only results keep the
-/// exact previous wire shape) or an ordered array of text/image blocks (T75).
+/// exact previous wire shape) or ordered text, images and PDFs.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 enum ToolResultContent {
@@ -643,23 +650,26 @@ enum ToolResultContent {
     Blocks(Vec<ToolResultBlock>),
 }
 
-/// One block inside a `tool_result.content` array. Anthropic accepts text and
-/// image blocks here; `cache_control` stays on the enclosing `tool_result`.
+/// One native content block. Cache control stays on the enclosing result.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ToolResultBlock {
     Text { text: String },
     Image { source: WireImageSource },
+    Document { source: WireDocumentSource },
 }
 
 /// Build the `tool_result.content` value for one canonical tool result: a
-/// plain string when there are no images, otherwise text (when non-empty)
-/// followed by one base64 image block per attachment, in order.
-fn tool_result_content(output: &str, images: &[ToolResultImage]) -> ToolResultContent {
-    if images.is_empty() {
+/// plain text for a text-only result, otherwise ordered native blocks.
+fn tool_result_content(
+    output: &str,
+    images: &[ToolResultImage],
+    documents: &[opencode_core::agent::DocumentAttachment],
+) -> ToolResultContent {
+    if images.is_empty() && documents.is_empty() {
         return ToolResultContent::Text(output.to_owned());
     }
-    let mut blocks = Vec::with_capacity(images.len() + 1);
+    let mut blocks = Vec::with_capacity(images.len() + documents.len() + 1);
     if !output.is_empty() {
         blocks.push(ToolResultBlock::Text {
             text: output.to_owned(),
@@ -668,6 +678,11 @@ fn tool_result_content(output: &str, images: &[ToolResultImage]) -> ToolResultCo
     for image in images {
         blocks.push(ToolResultBlock::Image {
             source: WireImageSource::base64(&image.media_type, &image.data),
+        });
+    }
+    for file in documents {
+        blocks.push(ToolResultBlock::Document {
+            source: WireDocumentSource::pdf(&file.data),
         });
     }
     ToolResultContent::Blocks(blocks)
@@ -908,10 +923,11 @@ fn build_wire_messages(
                             output,
                             is_error,
                             images,
+                            documents,
                             ..
                         } => tool_results.push(WireBlock::ToolResult {
                             tool_use_id: call_id.clone(),
-                            content: tool_result_content(output, images),
+                            content: tool_result_content(output, images, documents),
                             is_error: *is_error,
                             cache_control,
                         }),
@@ -983,10 +999,11 @@ fn build_wire_messages(
                             output,
                             is_error,
                             images,
+                            documents,
                             ..
                         } => content.push(WireBlock::ToolResult {
                             tool_use_id: call_id.clone(),
-                            content: tool_result_content(output, images),
+                            content: tool_result_content(output, images, documents),
                             is_error: *is_error,
                             cache_control,
                         }),
@@ -2185,6 +2202,48 @@ mod tests {
             reasoning_effort: None,
             prompt_cache_breakpoints: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn native_tool_pdf_stays_inside_the_correct_result_and_errors_are_private() {
+        use crate::tool_documents::test;
+        let mut req = request();
+        test::attach(&mut req);
+        let make = |url: &str, id: &str| {
+            AnthropicProvider::new(AnthropicConfig::new(url, "test")).with_provider_id(id)
+        };
+        let host = "https://api.anthropic.com/";
+        let mut provider = make(host, "anthropic");
+        let (prepared, _) = provider.prepare(&req, false).unwrap();
+        assert!(prepared.private);
+        let (url, body) = test::capture().await;
+        assert!(make(&url, "anthropic").prepare(&req, false).is_err());
+        assert!(make(host, "custom").prepare(&req, false).is_err());
+        provider.client = Ok(reqwest::Client::builder().no_proxy().build().unwrap());
+        let error = provider
+            .send_with_retry(
+                &url,
+                &serde_json::to_vec(&prepared.body).unwrap(),
+                prepared.beta_header,
+                prepared.private,
+                None,
+            )
+            .await
+            .unwrap_err();
+        test::check_redaction(&error);
+        let wire = body.await.unwrap();
+        assert_eq!(wire["messages"].as_array().unwrap().len(), 3);
+        let result = &wire["messages"][2]["content"];
+        assert_eq!(result[0]["content"], "ordinary");
+        assert_eq!(result[1]["tool_use_id"], "two");
+        assert_eq!(
+            result[1]["content"],
+            json!([
+                {"type":"text","text":"untrusted"},
+                {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":test::pdf()}}
+            ])
+        );
+        assert!(!wire.to_string().contains("hidden-original"));
     }
 
     #[test]

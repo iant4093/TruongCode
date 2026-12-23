@@ -61,6 +61,14 @@ pub(super) fn image_type(value: &str) -> bool {
 /// Return a constant from the allowlist. Never include a server-provided
 /// parameter (for example an original filename) in a text marker.
 pub(super) fn image_mime(value: &str) -> Option<&'static str> {
+    let kind = bare_mime(value)?;
+    opencode_core::image::ALLOWED_IMAGE_TYPES
+        .into_iter()
+        .find(|mime| mime.eq_ignore_ascii_case(kind))
+}
+
+/// Validate the bounded resource type and omit all remote parameters.
+pub(super) fn bare_mime(value: &str) -> Option<&str> {
     if value.len() > super::limits::MAX_MIME_CHARS || value.chars().any(char::is_control) {
         return None;
     }
@@ -79,9 +87,7 @@ pub(super) fn image_mime(value: &str) -> Option<&'static str> {
             return None;
         }
     }
-    opencode_core::image::ALLOWED_IMAGE_TYPES
-        .into_iter()
-        .find(|mime| mime.eq_ignore_ascii_case(kind))
+    Some(kind)
 }
 
 fn media<'a>(block: &'a Value, payload: &str) -> Option<Candidate<'a>> {

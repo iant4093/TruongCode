@@ -26,6 +26,9 @@ impl Media {
         for part in request.messages.iter().flat_map(|m| &m.parts) {
             match part {
                 MessagePart::Document { .. } => return Self::Document,
+                MessagePart::ToolResult { documents, .. } if !documents.is_empty() => {
+                    return Self::Document
+                }
                 MessagePart::Recording { .. } => media = Self::Recording,
                 MessagePart::Image { .. } if media == Self::None => media = Self::Image,
                 MessagePart::ToolResult { images, .. }

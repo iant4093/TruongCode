@@ -118,6 +118,10 @@ pub fn sanitize_document_name(name: Option<&str>) -> String {
 /// Validate one PDF attachment payload (strict MIME, padded base64, size cap,
 /// `%PDF-` magic) and return the decoded byte count.
 pub fn validate_document_payload(media_type: &str, data: &str) -> Result<usize, DocumentError> {
+    decode_document(media_type, data).map(|decoded| decoded.len())
+}
+
+fn decode_document(media_type: &str, data: &str) -> Result<Vec<u8>, DocumentError> {
     if !media_type.trim().eq_ignore_ascii_case(PDF_MEDIA_TYPE) {
         return Err(DocumentError::UnsupportedMediaType);
     }
@@ -143,7 +147,30 @@ pub fn validate_document_payload(media_type: &str, data: &str) -> Result<usize, 
     if !is_pdf_bytes(&decoded) {
         return Err(DocumentError::InvalidMagic);
     }
-    Ok(decoded.len())
+    Ok(decoded)
+}
+
+/// Untrusted PDF tool data is limited separately from explicit user uploads.
+pub const MAX_TOOL_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
+/// The live tool budget covers the entire turn, including parallel calls.
+pub const MAX_TURN_TOOL_DOCUMENTS: usize = 2;
+pub const MAX_TURN_TOOL_DOCUMENT_BYTES: usize = 6 * 1024 * 1024;
+
+/// Return the decoded size for an inline tool PDF with a canonical MIME,
+/// header at offset zero and a complete end marker. This is a framing
+/// check only. Do not open the file, interpret its contents or pass on
+/// files that advertise encryption.
+pub fn tool_pdf_size(media_type: &str, data: &str) -> Option<usize> {
+    if media_type != PDF_MEDIA_TYPE || data.len() > MAX_TOOL_DOCUMENT_BYTES.div_ceil(3) * 4 {
+        return None;
+    }
+    let bytes = decode_document(media_type, data).ok()?;
+    (bytes.len() <= MAX_TOOL_DOCUMENT_BYTES
+        && bytes.starts_with(b"%PDF-")
+        && bytes.get(7).is_some_and(u8::is_ascii_digit)
+        && bytes.trim_ascii_end().ends_with(b"%%EOF")
+        && !bytes.windows(8).any(|w| w == b"/Encrypt"))
+    .then_some(bytes.len())
 }
 
 #[cfg(test)]
@@ -151,6 +178,35 @@ mod tests {
     use super::*;
 
     const MINIMAL_PDF: &[u8] = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n";
+
+    #[test]
+    fn tool_pdf_has_its_own_framing_and_size_limits() {
+        let check = |bytes: &[u8]| tool_pdf_size(PDF_MEDIA_TYPE, &crate::encode_base64(bytes));
+        assert_eq!(check(MINIMAL_PDF), Some(MINIMAL_PDF.len()));
+        assert_eq!(tool_pdf_size("application/pdf", "!!"), None);
+        assert_eq!(
+            tool_pdf_size("Application/PDF", &crate::encode_base64(MINIMAL_PDF)),
+            None
+        );
+        for invalid in [
+            b"header%PDF-1.4\n%%EOF".as_slice(),
+            b"%PDF-1.4\n%%EO",
+            b"%PDF-1.4\n%%EOF extra",
+            b"%PDF-1.A\n%%EOF",
+            b"%PDF-1.4\n/Encrypt 2 0 R\n%%EOF",
+        ] {
+            assert_eq!(check(invalid), None);
+        }
+        let mut bytes = MINIMAL_PDF.to_vec();
+        bytes.resize(MAX_TOOL_DOCUMENT_BYTES, b' ');
+        assert_eq!(check(&bytes), Some(MAX_TOOL_DOCUMENT_BYTES));
+        bytes.push(b' ');
+        assert_eq!(check(&bytes), None);
+        assert_eq!(
+            validate_document_payload(PDF_MEDIA_TYPE, &crate::encode_base64(&bytes)),
+            Ok(bytes.len())
+        );
+    }
 
     #[test]
     fn pdf_magic_accepts_versions_and_leading_junk_within_the_window() {

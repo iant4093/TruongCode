@@ -7644,6 +7644,92 @@ fn tool_control(term: &mut Pty, rows: u16, cols: u16, label: &str) -> (u16, u16)
 }
 
 #[test]
+fn terminal_follow_session_links_requires_a_fresh_choice_in_private_and_regular_views() {
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root, url, &["--quiet", "--replay-limit", "2"])
+        } else {
+            Pty::launch_mode(root, url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let local = canonicalize_workspace(&paths.workspace_root).unwrap();
+        let target = db
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.title == "private_title")
+            .unwrap();
+        let before = db.load_messages(target.id).unwrap();
+        let source = db
+            .create_session(
+                &NewSession::new(normalize_path(&local), "fixture").with_title("MENTION_SOURCE"),
+            )
+            .unwrap();
+        let marker = format!("@session:{}", target.id);
+        let prompt = Message::text(
+            source.id,
+            Role::User,
+            format!("see {marker}"),
+            source.created_at,
+        );
+        db.append_message(&prompt).unwrap();
+        term.send(if mini { b"\x12" } else { b"\x0c" });
+        term.wait("sessions ·");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~MENTION_SOURCE\x1b[201~");
+        term.wait("MENTION_SOURCE");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25h");
+        term.send(b"\x1b[200~my private edit\x1b[201~");
+        term.wait_for_draft_frame("my private edit");
+        let (x, y) = tool_control(&mut term, 37, 118, &marker);
+        let start = term.mark;
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m\r").as_bytes());
+        term.wait("Enter opens mentioned chat");
+        term.wait("\x1b[?25l");
+        // A complete repaint verifies typeahead didn't open the tab.
+        term.resize(36, 119);
+        term.wait("Enter opens mentioned chat");
+        term.wait("\x1b[?25l");
+        assert!(!String::from_utf8_lossy(&term.bytes[start..term.mark]).contains("RECENT_REPLY"));
+        term.send(b"\r");
+        if mini {
+            // The starting chat resumes its native prompt. F12 exposes
+            // the private replay without printing its messages again.
+            term.wait(LEAVE);
+            term.wait("Mini quiet");
+            term.wait("Scrollback on for the starting chat");
+            term.wait("Type to edit");
+            term.send(F12);
+            term.wait(ENTER);
+        }
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.shutdown();
+        assert_eq!(db.load_messages(target.id).unwrap(), before);
+        assert_eq!(db.load_messages(source.id).unwrap(), [prompt]);
+        let all = String::from_utf8_lossy(&term.bytes);
+        assert!(!all.contains("\x1b]52;") && !all.contains("Copied to clipboard"));
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "my private edit",
+            &marker,
+            "MENTION_SOURCE",
+            "Enter opens mentioned chat",
+        ] {
+            assert!(!public.contains(private));
+        }
+    }
+}
+
+#[test]
 fn terminal_tab_mentions_edit_a_private_draft_and_ignore_typeahead_in_both_layouts() {
     for mini in [false, true] {
         let temp = tempfile::tempdir().unwrap();
@@ -8035,6 +8121,7 @@ fn terminal_tool_output_shows_and_finds_the_private_failure_past_the_inline_cap(
                     output,
                     is_error: true,
                     truncated: true,
+                    documents: Vec::new(),
                     images: Vec::new(),
                 },
             ),
