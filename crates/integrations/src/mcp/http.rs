@@ -486,6 +486,42 @@ impl HttpTransport {
         McpError::Http(message)
     }
 
+    /// Do not use a diagnostic excerpt as evidence that a side effect
+    /// never ran. Require a complete, bounded JSON response from the same
+    /// POST. An explicit retry veto takes precedence over the body.
+    async fn header_mismatch(mut response: reqwest::Response, id: u64) -> bool {
+        let headers = response.headers();
+        if headers.get_all(CONTENT_TYPE).iter().count() != 1
+            || Self::response_content_type(&response)
+                .split(';')
+                .next()
+                .is_none_or(|mime| mime.trim() != "application/json")
+            || headers.contains_key(reqwest::header::RETRY_AFTER)
+            || headers.get_all("x-should-retry").iter().any(|v| {
+                !v.to_str()
+                    .is_ok_and(|s| s.trim().eq_ignore_ascii_case("true"))
+            })
+        {
+            return false;
+        }
+        const MAX: usize = 16 * 1024;
+        let read = async {
+            let mut bytes = Vec::new();
+            loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) if chunk.len() <= MAX - bytes.len() => {
+                        bytes.extend_from_slice(&chunk)
+                    }
+                    Ok(None) => return protocol::header_mismatch(&bytes, id),
+                    _ => return false,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), read)
+            .await
+            .unwrap_or(false)
+    }
+
     async fn read_error_body(mut response: reqwest::Response) -> String {
         // A failed endpoint can stream forever or omit Content-Length. Keep
         // only enough bytes for a diagnostic, even when a chunk is huge.
@@ -813,6 +849,19 @@ impl RpcTransport for HttpTransport {
                 self.remember_session(response.headers());
             }
             if !status.is_success() {
+                if modern && method == "tools/call" && status == StatusCode::BAD_REQUEST {
+                    let params = &message["params"];
+                    if schema.is_some()
+                        && params.get("inputResponses").is_none()
+                        && params.get("requestState").is_none()
+                        && Self::header_mismatch(response, id).await
+                    {
+                        return Err(McpError::HeaderMismatch);
+                    }
+                    // A malformed error may echo private arguments, form
+                    // answers or header values. Do not quote that body.
+                    return Err(self.status_error(method, status, ""));
+                }
                 let body = Self::read_error_body(response).await;
                 if matches!(method, "server/discover" | "initialize")
                     && matches!(status.as_u16(), 400 | 404 | 405 | 406 | 415 | 500)

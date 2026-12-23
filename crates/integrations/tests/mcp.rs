@@ -5337,6 +5337,8 @@ mod recordings;
 
 #[path = "mcp/forms.rs"]
 mod forms;
+#[path = "mcp/header_mismatch.rs"]
+mod header_mismatch;
 
 fn modern_reply(id: &Value, method: &str, params: &Value) -> Value {
     let meta = &params["_meta"];

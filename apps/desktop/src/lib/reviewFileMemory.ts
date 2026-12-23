@@ -11,7 +11,7 @@ export interface ReviewOwner {
   createdAt?: number | null;
 }
 
-interface View {
+export interface ReviewView {
   owner: ReviewOwner;
   source: ReviewSource;
   base: string | null;
@@ -37,13 +37,19 @@ export function retireReviewChoices(memory: ReviewFileMemory, owner: ReviewOwner
   }
 }
 
-function location(view: View, review: SessionReview) {
+const NIL = '00000000-0000-0000-0000-000000000000';
+
+export function validReviewOwner({ sessionId, workspace, createdAt }: ReviewOwner) {
+  return typeof workspace === 'string' && workspace.length <= 32768 && validAccessWorkspace(workspace) &&
+    (sessionId === null ? createdAt == null : !!sessionId && UUID.test(sessionId) && sessionId !== NIL &&
+      createdAt != null && Number.isSafeInteger(createdAt) && createdAt >= 0);
+}
+
+export function reviewLocation(view: ReviewView, review: SessionReview, draft = false) {
   const { owner: { sessionId, workspace, createdAt }, source, whitespace } = view;
-  if (!sessionId || !UUID.test(sessionId) || sessionId === '00000000-0000-0000-0000-000000000000' ||
-      createdAt == null || !Number.isSafeInteger(createdAt) || createdAt < 0 ||
-      typeof workspace !== 'string' || workspace.length > 32768 || !validAccessWorkspace(workspace) ||
+  if (!validReviewOwner(view.owner) || (!sessionId && (!draft || source === 'session')) ||
       (source === 'session' && whitespace) ||
-      review.session_id !== sessionId || (review.source ?? 'session') !== source ||
+      review.session_id !== (sessionId ?? NIL) || (review.source ?? 'session') !== source ||
       (review.ignore_whitespace ?? false) !== whitespace) return null;
   const base = review.base ?? null;
   if (source === 'branch' ? !base || (view.base !== null && view.base !== base) : base !== null) return null;
@@ -53,7 +59,7 @@ function location(view: View, review: SessionReview) {
   return { key: JSON.stringify([workspace, sessionId, createdAt, source, base, whitespace]), branch };
 }
 
-function uniqueFile(review: SessionReview, path: string) {
+export function uniqueReviewFile(review: SessionReview, path: string) {
   if (!validTabPath(path)) return null;
   // Case and Unicode normalization can alias separate-looking entries on
   // both supported platforms. Use them to detect ambiguity, never to match.
@@ -69,11 +75,11 @@ function uniqueFile(review: SessionReview, path: string) {
 
 /** Record only an explicit pick. A Find result, timeline jump or single
  * Files request has its own destination and must not change this choice. */
-export function rememberReviewFile(memory: ReviewFileMemory, view: View, review: SessionReview, path: string) {
-  const place = location(view, review);
+export function rememberReviewFile(memory: ReviewFileMemory, view: ReviewView, review: SessionReview, path: string) {
+  const place = reviewLocation(view, review);
   if (!place) return;
   memory.delete(place.key);
-  const file = uniqueFile(review, path);
+  const file = uniqueReviewFile(review, path);
   if (!file) return;
   const { sessionId, workspace, createdAt } = view.owner;
   memory.set(place.key, { sessionId, workspace, createdAt, path,
@@ -82,13 +88,13 @@ export function rememberReviewFile(memory: ReviewFileMemory, view: View, review:
 }
 
 /** Resolve strictly against the freshly approved list, with no extra reads. */
-export function recallReviewFile(memory: ReviewFileMemory, view: View, review: SessionReview) {
-  const place = location(view, review);
+export function recallReviewFile(memory: ReviewFileMemory, view: ReviewView, review: SessionReview) {
+  const place = reviewLocation(view, review);
   if (!place) return null;
   const entry = memory.get(place.key);
   if (!entry) return null;
   memory.delete(place.key);
-  const file = uniqueFile(review, entry.path);
+  const file = uniqueReviewFile(review, entry.path);
   if (!file || file.status !== entry.status || (file.old_path ?? null) !== entry.oldPath ||
       place.branch !== entry.branch) return null;
   // A successful revisit moves this entry to the newest end of the map.

@@ -14,6 +14,7 @@ interface Props {
   pickerKeymap?: EffectiveKeymap;
   readingKeys?: boolean;
   rows: readonly PromptRow[];
+  loaded?: { partial: boolean };
   fork?: { total: number; reviewing: boolean; onFull: () => void };
   onPick: (turnId: string) => void;
   onDismiss: () => void;
@@ -46,7 +47,7 @@ const Excerpt = memo(function Excerpt({ match }: { match: PromptMatch }) {
   );
 });
 
-export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss, fork }: Props) {
+export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss, fork, loaded }: Props) {
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
@@ -154,7 +155,7 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
     }}>
       <div className="palette-panel message-nav" role="dialog" aria-modal="true"
         aria-label={fork ? 'Fork before prompt' : 'Jump to message'}
-        aria-describedby={fork ? id + '-guide' : undefined}
+        aria-describedby={fork || loaded ? id + '-guide' : undefined}
         onKeyDown={(e) => {
           if (reviewing || composing.current) {
             e.stopPropagation();
@@ -172,7 +173,7 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
             const plain = !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;
             if (e.key === 'Enter') {
               e.preventDefault();
-              if (e.repeat || (fork && !plain)) return;
+              if (e.repeat || ((fork || loaded) && !plain)) return;
               if (current) onPick(current.turnId);
               else if (full) fork.onFull();
             } else if (plain && (e.key === 'PageDown' || e.key === 'PageUp')) {
@@ -196,6 +197,10 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
         {fork && <p className="fork-picker-guide" id={id + '-guide'}>
           {rows.length ? 'Choose a prompt to edit in a new chat. Only earlier messages will be copied.'
             : 'This chat has no reusable prompts. You can still copy the full session.'}
+        </p>}
+        {loaded && <p className="fork-picker-guide" id={id + '-guide'}>
+          {rows.length === 1 ? '1 loaded prompt.' : rows.length + ' loaded prompts.'}
+          {loaded.partial ? ' Some messages or text are omitted.' : ' Numbered oldest first.'}
         </p>}
         <div className="palette-search" onMouseDown={focusFilterField}>
           <Search className="palette-search-icon" size={16} aria-hidden="true" />

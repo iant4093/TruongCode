@@ -263,3 +263,38 @@ it('does not dismiss a typed local shell command or persist it when Settings is 
   await open();
   expect(get('#settings-tab-about')).not.toBeNull();
 });
+
+it('reviews a parked draft with counts only and resumes it explicitly on returning to Review', async () => {
+  await mount({ messages: [userMessage(MESSAGE_ID, 'Changes')] });
+  const digest = vi.spyOn(crypto.subtle, 'digest');
+  try {
+    const reviewDock = async () => {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', shiftKey: true, ctrlKey: true, cancelable: true }));
+      });
+      await act(async () => { await vi.dynamicImportSettled(); });
+    };
+    await reviewDock();
+    await click('[data-review-comment-button="new:1"]');
+    await edit('[data-review-comment-input]', 'Only in memory');
+    await click('#dock-tab-inspector');
+    expect(get('[data-review-comment-input]')).toBeNull();
+    expect(get('.review-parked')).toBeNull();
+    await open();
+    await review();
+    expect(get('.update-work')?.textContent).toContain('1 unfinished review comment');
+    expect(container.textContent).not.toContain('Only in memory');
+    expect(JSON.stringify(localStorage)).not.toContain('Only in memory');
+    await click('.settings-back-link');
+    if (get('#dock-tab-review')) await click('#dock-tab-review');
+    else await reviewDock();
+    await act(async () => { await Promise.all(digest.mock.results.map(result => result.value)); });
+    expect(get('[data-review-comment-input]')).toBeNull();
+    await click('[aria-label="Resume unfinished comment"]');
+    expect(get<HTMLTextAreaElement>('[data-review-comment-input]')?.value).toBe('Only in memory');
+    expect(document.activeElement).toBe(get('[data-review-comment-input]'));
+    expect(host.install).not.toHaveBeenCalled();
+  } finally {
+    digest.mockRestore();
+  }
+});

@@ -110,3 +110,15 @@ it('checks exact hidden and starting terminals while ignoring completed or unrel
   pane.replaceWith(pane.cloneNode());
   expect(currentUpdateWork(review, editing(), { ...inputs, terminals: liveTerminalPanes() })).toBe(false);
 });
+
+it('counts parked review comments without revealing them, rejects a replacement or discarded entry', () => {
+  const state = editing();
+  const first = { path: 'Private path', body: 'Confidential words' };
+  const input = { ...pending(), reviewDrafts: [first] };
+  const review = reviewUpdateWork(state, input);
+  expect(review.items).toEqual(['1 unfinished review comment']);
+  expect(JSON.stringify(review)).not.toMatch(/Private|Confidential/);
+  expect(currentUpdateWork(review, state, input)).toBe(true);
+  expect(currentUpdateWork(review, state, { ...input, reviewDrafts: [{ ...first }] })).toBe(false);
+  expect(currentUpdateWork(review, state, { ...input, reviewDrafts: [] })).toBe(false);
+});

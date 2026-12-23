@@ -166,6 +166,46 @@ pub(super) fn valid_schema(schema: &Value) -> bool {
     parameters(schema, None, Location::Root, &mut HeaderMap::default()).is_ok()
 }
 
+/// Permit a second reviewed submission only when it would change the
+/// effective routing headers and nothing in the actual argument contract.
+/// Preserve all literal data, including defaults with "x-mcp-header" keys.
+pub(super) fn reroutes(before: &Value, after: &Value, args: &Value) -> bool {
+    fn strip(schema: &mut Value) {
+        if let Some(fields) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            for field in fields.values_mut() {
+                if let Some(object) = field.as_object_mut() {
+                    object.remove("x-mcp-header");
+                }
+                strip(field);
+            }
+        }
+    }
+    fn effective(schema: &Value, args: &Value) -> Option<HeaderMap> {
+        let mut fields = HeaderMap::default();
+        parameters(schema, Some(args), Location::Root, &mut fields).ok()?;
+        let mut sent = HeaderMap::new();
+        for (key, value) in fields.iter() {
+            if let Some(value) = value {
+                sent.insert(key.clone(), value.clone());
+            }
+        }
+        Some(sent)
+    }
+    if before == after {
+        return false;
+    }
+    let (Some(old), Some(new)) = (effective(before, args), effective(after, args)) else {
+        return false;
+    };
+    if old == new {
+        return false;
+    }
+    let (mut a, mut b) = (before.clone(), after.clone());
+    strip(&mut a);
+    strip(&mut b);
+    a == b
+}
+
 /// Body and HTTP routing metadata come from the same request. Configured
 /// headers cannot override the method, inject a session, or provide arguments.
 pub(super) fn route(

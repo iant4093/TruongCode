@@ -205,6 +205,7 @@ struct ServerEntry {
     info: McpServerInfo,
     client: Arc<McpClient>,
     tools: Vec<Arc<McpTool>>,
+    tool_revision: u64,
     prompts: Vec<McpPromptInfo>,
     resources: Vec<McpResourceInfo>,
     templates: Vec<McpResourceTemplateInfo>,
@@ -241,6 +242,7 @@ impl ServerEntry {
         for old in previous.into_values() {
             old.retire();
         }
+        self.tool_revision = self.tool_revision.wrapping_add(1);
         self.info.tool_count = next.len();
         self.tools = next;
     }
@@ -1375,6 +1377,7 @@ impl McpManager {
                     modern,
                     self.inner.app_views.clone(),
                     progress,
+                    ToolCatalog(Arc::downgrade(&self.inner)),
                 ));
                 let handshake = if modern && retry {
                     tokio::time::timeout(timeout / 2, client.initialize())
@@ -1471,6 +1474,7 @@ impl McpManager {
             info: info.clone(),
             client,
             tools,
+            tool_revision: 0,
             prompts: extras.prompts,
             resources: extras.resources,
             templates: extras.templates,
@@ -1911,9 +1915,40 @@ fn spawn_notification_worker(
 
 /// Snapshot of the connection facts a refresh needs (never holds the state lock across awaits).
 struct RefreshTarget {
+    revision: u64,
     client: Arc<McpClient>,
     capabilities: ServerCapabilities,
     namespace: String,
+}
+
+/// A weak back-reference avoids a manager -> tool -> client -> manager cycle.
+pub(super) struct ToolCatalog(Weak<ManagerInner>);
+
+impl ToolCatalog {
+    /// Reuse discovery, visibility and permission-name allocation. Do not
+    /// retain the manager over a network wait or apply stale pages after a
+    /// disconnect, a new owner, or a competing refresh.
+    pub(super) async fn relist(
+        &self,
+        client: &Arc<McpClient>,
+        original: &McpTool,
+    ) -> Option<Arc<McpTool>> {
+        let manager = || {
+            Some(McpManager {
+                inner: self.0.upgrade()?,
+            })
+        };
+        let target = manager()?.refresh_snapshot(&Arc::downgrade(client))?;
+        let mut descriptors = client.list_tools().await.ok()?;
+        let name = original.mcp_name();
+        if descriptors.iter().filter(|d| d.name == name).count() > 1 {
+            descriptors.retain(|d| d.name != name);
+        }
+        manager()?
+            .install_tool_list(original.server(), &target, &descriptors)?
+            .into_iter()
+            .find(|t| t.mcp_name() == name && t.tool_name() == original.tool_name())
+    }
 }
 
 impl McpManager {
@@ -1959,6 +1994,7 @@ impl McpManager {
             .iter()
             .find(|entry| std::ptr::eq(Arc::as_ptr(&entry.client), client.as_ptr()))
             .map(|entry| RefreshTarget {
+                revision: entry.tool_revision,
                 client: Arc::clone(&entry.client),
                 capabilities: entry.capabilities,
                 namespace: entry.info.namespace.clone(),
@@ -2023,30 +2059,36 @@ impl McpManager {
                 return;
             }
         };
-        let applied = {
+        self.install_tool_list(server, target, &descriptors);
+    }
+
+    fn install_tool_list(
+        &self,
+        server: &str,
+        target: &RefreshTarget,
+        descriptors: &[McpToolDescriptor],
+    ) -> Option<Vec<Arc<McpTool>>> {
+        let installed = {
             let mut state = self.lock_state();
-            match state.entries.iter().position(|entry| {
-                entry.info.name == server && Arc::ptr_eq(&entry.client, &target.client)
-            }) {
-                Some(index) => {
-                    let tools = build_mcp_tools(
-                        &mut state.tool_names,
-                        &target.client,
-                        server,
-                        &target.namespace,
-                        &descriptors,
-                        timeout,
-                    );
-                    state.entries[index].replace_tools(tools);
-                    state.tool_generation = state.tool_generation.wrapping_add(1);
-                    true
-                }
-                None => false,
-            }
+            let index = state.entries.iter().position(|entry| {
+                entry.info.name == server
+                    && Arc::ptr_eq(&entry.client, &target.client)
+                    && entry.tool_revision == target.revision
+            })?;
+            let tools = build_mcp_tools(
+                &mut state.tool_names,
+                &target.client,
+                server,
+                &target.namespace,
+                descriptors,
+                self.inner.request_timeout,
+            );
+            state.entries[index].replace_tools(tools);
+            state.tool_generation = state.tool_generation.wrapping_add(1);
+            state.entries[index].tools.clone()
         };
-        if applied {
-            self.publish_change(server, McpCatalogChangeKind::Tools, None, None);
-        }
+        self.publish_change(server, McpCatalogChangeKind::Tools, None, None);
+        Some(installed)
     }
 
     async fn refresh_prompts(&self, server: &str, target: &RefreshTarget) {

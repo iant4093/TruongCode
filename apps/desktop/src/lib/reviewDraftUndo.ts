@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { reviewThreadRootId, type ReviewAnchorLine, type ReviewComment } from './reviewComments';
 import { sameCommentRows } from './reviewCommentStorage';
+import type { ReviewDraft } from './reviewDrafts';
 
 /** Inline comment composer state (new comment or edit of an existing one). */
 export interface ReviewComposerState {
@@ -23,18 +24,19 @@ export interface ReviewComposerState {
   error: string;
 }
 
-type Caret = Pick<HTMLTextAreaElement, 'selectionStart' | 'selectionEnd' | 'selectionDirection' | 'scrollTop'>;
+export type ReviewCaret = Pick<HTMLTextAreaElement, 'selectionStart' | 'selectionEnd' | 'selectionDirection' | 'scrollTop'>;
 interface Discarded {
   owner: object;
   draft: ReviewComposerState;
+  hidden: ReviewDraft | null;
   thread: ReviewComment[];
-  caret: Caret | null;
+  caret: ReviewCaret | null;
   until: number;
 }
 
 const UNDO_MS = 20_000;
 
-function draftThread(draft: ReviewComposerState, comments: ReviewComment[]) {
+export function draftThread(draft: Pick<ReviewComposerState, 'commentId' | 'parentId'>, comments: ReviewComment[]) {
   const root = draft.parentId ?? draft.commentId;
   return root === null ? [] : comments.filter(row => reviewThreadRootId(row) === root);
 }
@@ -48,7 +50,7 @@ export function useReviewDraftUndo(
   input: RefObject<HTMLTextAreaElement | null>,
 ) {
   const [saved, setSaved] = useState<Discarded | null>(null);
-  const caret = useRef<Caret | null>(null);
+  const caret = useRef<ReviewCaret | null>(null);
   const dirty = !!editor && !!editor.body.trim() &&
     (editor.mode !== 'edit' || editor.body !== comments.find(row => row.id === editor.commentId)?.body);
   const current = !!saved && !editor && owner === saved.owner &&
@@ -77,14 +79,21 @@ export function useReviewDraftUndo(
     const end = node.value.length;
     node.setSelectionRange?.(selection?.selectionStart ?? end, selection?.selectionEnd ?? end,
       selection?.selectionDirection);
-    if (selection) node.scrollTop = selection.scrollTop;
+    if (selection) {
+      // focus() can leave a partially visible field behind a sticky header.
+      if (node === document.activeElement) node.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+      node.scrollTop = selection.scrollTop;
+      // At reduced app zoom WebKit rounds down twice. Reapplying the
+      // returned value can drift a pixel on every trip to another tab.
+      if (selection.scrollTop - node.scrollTop === 1) node.scrollTop = selection.scrollTop + 1;
+    }
   }, [editor?.targetKey, editor?.mode, editor?.commentId, input]);
 
-  function remember() {
+  function remember(hidden: ReviewDraft | null) {
     if (!owner || !dirty || !editor) return;
     const node = input.current;
     setSaved({
-      owner, draft: editor, thread: draftThread(editor, comments), until: Date.now() + UNDO_MS,
+      owner, draft: editor, hidden, thread: draftThread(editor, comments), until: Date.now() + UNDO_MS,
       caret: node && {
         selectionStart: node.selectionStart, selectionEnd: node.selectionEnd,
         selectionDirection: node.selectionDirection, scrollTop: node.scrollTop,
@@ -99,5 +108,9 @@ export function useReviewDraftUndo(
     return saved.draft;
   }
 
-  return { dirty, remember, undo: current ? undo : null };
+  function restoreCaret(selection: ReviewCaret) {
+    caret.current = selection;
+  }
+
+  return { dirty, remember, undo: current ? undo : null, hidden: current ? saved.hidden : null, restoreCaret };
 }

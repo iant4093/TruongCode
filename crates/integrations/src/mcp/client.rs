@@ -36,6 +36,7 @@ pub(crate) struct InitializeOutcome {
 
 /// One initialized MCP session bound to a single server.
 pub(crate) struct McpClient {
+    pub(super) catalog: super::manager::ToolCatalog,
     progress: Arc<super::progress::Registry>,
     pub(super) app_views: Option<Arc<super::app_views::Store>>,
     server: String,
@@ -56,8 +57,10 @@ impl McpClient {
         modern: bool,
         app_views: Option<Arc<super::app_views::Store>>,
         progress: Arc<super::progress::Registry>,
+        catalog: super::manager::ToolCatalog,
     ) -> Self {
         Self {
+            catalog,
             app_views,
             progress,
             server,
@@ -279,6 +282,16 @@ impl McpClient {
                     // tools/call carries only a name. Do not let a duplicate
                     // public entry bypass an app-only one on another page.
                     tools.retain(|tool| !hidden.contains(&tool.name));
+                    let mut names = BTreeSet::new();
+                    let mut ambiguous = BTreeSet::new();
+                    for tool in &tools {
+                        if !names.insert(tool.name.as_str()) {
+                            ambiguous.insert(tool.name.clone());
+                        }
+                    }
+                    for tool in &mut tools {
+                        tool.plain &= !ambiguous.contains(&tool.name);
+                    }
                     return Ok(tools);
                 }
             }

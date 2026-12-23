@@ -191,6 +191,8 @@ import {
 } from '../lib/reviewComments';
 import { useReviewDraftUndo, type ReviewComposerState } from '../lib/reviewDraftUndo';
 import { indexReviewRanges } from '../lib/reviewRanges';
+import { ReviewDraftTray } from './ReviewDraftTray';
+import { forgetDraft, MAX_REVIEW_DRAFTS, useReviewDraftMemory, type ReviewDraftMemory } from '../lib/reviewDrafts';
 import { registerCommentPane } from '../lib/reviewSelectionComment';
 import { sameCommentRows, useReviewCommentStorage } from '../lib/reviewCommentStorage';
 import { locateReviewQuote, reviewTargetFile, type ReviewCommentRequest, type ReviewCommentTarget } from '../lib/reviewCommentReveal';
@@ -199,7 +201,7 @@ import { savedReviewBackup, unreadableReviewBackup } from '../lib/reviewRecovery
 import { resolveToolChange, type ToolChangeRequest } from '../lib/toolChange';
 import { exactFileReview, matchesFilesRequest, unavailableFileReview, type FilesReviewRequest } from '../lib/reviewFile';
 import {
-  recallReviewFile, rememberReviewFile, retireReviewChoices, type ReviewFileMemory,
+  recallReviewFile, rememberReviewFile, retireReviewChoices, validReviewOwner, type ReviewFileMemory,
 } from '../lib/reviewFileMemory';
 import { ReviewDiff } from './ReviewDiff';
 import { useReviewContext } from '../lib/reviewContext';
@@ -221,6 +223,7 @@ export interface ReviewPanelProps {
   sessionId: string | null;
   sessionCreatedAt?: number | null;
   fileMemory?: ReviewFileMemory;
+  draftMemory?: ReviewDraftMemory;
   revealComment?: ReviewCommentRequest | null;
   /**
    * T77: workspace whose comments are shown. Comments are local-only and
@@ -304,6 +307,7 @@ export function ReviewPanel({
   sessionId,
   sessionCreatedAt,
   fileMemory,
+  draftMemory,
   revealComment,
   workspacePath,
   navigation,
@@ -909,7 +913,26 @@ export function ReviewPanel({
       review, workspace, sessionId, source, base, whitespaceActive, displayRefresh, refreshKey, reloadKey]);
   const discarded = useReviewDraftUndo(draftScope, composer, allComments, textareaRef);
 
+  const frame = useMemo(() => canOpenFile && selected && review ? {
+    view, native, single: !!fileRequest, review, file: selected, displayDiff,
+    comments: allComments, resolved: resolvedComments, anchors: selectedAnchors,
+  } : null, [canOpenFile, selected, review, view, native, fileRequest, displayDiff,
+    allComments, resolvedComments, selectedAnchors]);
+  const parked = useReviewDraftMemory(draftMemory, frame, composer, textareaRef);
+  const [, redrawDrafts] = useState(0);
+  const spaceForDraft = useCallback(() => {
+    if (!draftMemory) return true;
+    if (!validReviewOwner(owner)) {
+      emitToast('info', 'Reopen the chat before adding a review comment.');
+      return false;
+    }
+    if (draftMemory.entries.length < MAX_REVIEW_DRAFTS) return true;
+    emitToast('info', 'Draft limit reached. Resume or discard an unfinished review comment in this window first.');
+    return false;
+  }, [draftMemory, owner]);
+
   const startLineDraft = useCallback((anchor: ReviewAnchorLine) => {
+    if (!spaceForDraft()) return false;
     setShowComments(true);
     setConfirmDeleteId(null);
     setComposer({
@@ -923,7 +946,8 @@ export function ReviewPanel({
       body: '',
       error: '',
     });
-  }, []);
+    return true;
+  }, [spaceForDraft]);
 
   const fromSelection = useRef<ReviewAnchorLine | null>(null);
   const allowSelectionComment = !!draftScope && !pinnedComment && !savingComment && !patchBusy &&
@@ -940,8 +964,8 @@ export function ReviewPanel({
       },
       open: anchor => {
         if (getContextMenuRequest() || document.querySelector('[aria-modal="true"], dialog[open]')) return false;
+        if (!startLineDraft(anchor)) return false;
         fromSelection.current = anchor;
-        startLineDraft(anchor);
         return true;
       },
     });
@@ -961,8 +985,11 @@ export function ReviewPanel({
     return true;
   }
 
-  function dismissDraft() {
-    discarded.remember();
+  function dismissDraft(cancel = false) {
+    // Hiding a thread is reversible even after leaving the panel or the
+    // short Undo timer expires. Only Cancel explicitly discards its text.
+    if (cancel) parked.clear();
+    discarded.remember(parked.current());
     setComposer(null);
   }
 
@@ -978,8 +1005,18 @@ export function ReviewPanel({
   function undoDismissal() {
     if (patchBusy || savingComment || getContextMenuRequest() ||
         document.querySelector('[aria-modal="true"], dialog[open]')) return;
+    if (!discarded.hidden && !spaceForDraft()) return;
     const draft = discarded.undo?.();
     if (!draft) return;
+    if (discarded.hidden) {
+      if (parked.resume(discarded.hidden)) reopenDraft(draft);
+    } else {
+      const error = parked.keep(draft);
+      reopenDraft(error ? { ...draft, error } : draft);
+    }
+  }
+
+  function reopenDraft(draft: ReviewComposerState) {
     const root = draft.parentId ?? draft.commentId;
     if (root !== null && resolvedThreadIds.has(root)) {
       setShowResolved(true);
@@ -1050,7 +1087,7 @@ export function ReviewPanel({
         ? indexReviewRanges(selectedAnchors)(composer.targetKey, anchor.key)
         : null;
       if (span && span !== 'limit') {
-        setComposer({ ...composer, anchor: span, detailLabel: reviewCommentLineLabel(span), rangeHint: undefined });
+        updateDraft({ ...composer, anchor: span, detailLabel: reviewCommentLineLabel(span), rangeHint: undefined });
       } else {
         const rangeHint = composer.mode !== 'new' ? 'Only new comments can select a range.'
           : selected?.truncated ? 'Ranges are unavailable on a truncated diff.'
@@ -1070,7 +1107,7 @@ export function ReviewPanel({
   };
 
   const startEditComment = (comment: ReviewComment, anchor: ReviewAnchorLine | null) => {
-    if (composer?.commentId !== comment.id && keepDraft()) return;
+    if (composer?.commentId !== comment.id && (keepDraft() || !spaceForDraft())) return;
     setShowComments(true);
     setConfirmDeleteId(null);
     const reply = isReviewReply(comment);
@@ -1099,7 +1136,7 @@ export function ReviewPanel({
   };
 
   const startReplyComment = (target: ReviewComment, root: ReviewComment) => {
-    if (composer?.replyToId !== target.id && keepDraft()) return;
+    if (composer?.replyToId !== target.id && (keepDraft() || !spaceForDraft())) return;
     setShowComments(true);
     setConfirmDeleteId(null);
     const rootId = root.id;
@@ -1145,7 +1182,7 @@ export function ReviewPanel({
   const cancelComposer = () => {
     const active = composer;
     if (active === null) return;
-    dismissDraft();
+    dismissDraft(true);
     if (active.mode === 'reply') {
       if (active.replyToId !== null) {
         setFocusRequest({ kind: 'comment', commentId: active.replyToId, action: 'reply' });
@@ -1166,13 +1203,10 @@ export function ReviewPanel({
     }
   };
 
-  const updateComposerBody = (body: string) => {
-    setComposer((current) =>
-      current === null || (current.body === body && current.error.length === 0)
-        ? current
-        : { ...current, body, error: '', rangeHint: undefined },
-    );
-  };
+  function updateDraft(next: ReviewComposerState) {
+    const error = parked.keep(next);
+    setComposer(error && composer ? { ...composer, error } : next);
+  }
 
   const saveComposer = () => writeComments(commitComments => {
     const active = composer;
@@ -1205,6 +1239,7 @@ export function ReviewPanel({
         next.add(rootId);
         return next;
       });
+      parked.clear();
       setComposer(null);
       setFocusRequest({ kind: 'comment', commentId: result.reply.id, action: 'reply' });
       return;
@@ -1229,6 +1264,7 @@ export function ReviewPanel({
       const target = allCommentsRef.current.find((comment) => comment.id === commentId);
       const editingReply = target !== undefined && isReviewReply(target);
       if (result.changed && !commitComments(result.comments)) return;
+      parked.clear();
       setComposer(null);
       if (editingReply) {
         setFocusRequest({ kind: 'comment', commentId, action: 'edit' });
@@ -1257,6 +1293,7 @@ export function ReviewPanel({
     }
     if (!commitComments(result.comments)) return;
     setShowComments(true);
+    parked.clear();
     setComposer(null);
     setFocusRequest({ kind: 'line', key: active.anchor.key });
   });
@@ -1964,7 +2001,10 @@ export function ReviewPanel({
           placeholder={placeholder}
           rows={3}
           spellCheck
-          onChange={(event) => updateComposerBody(event.target.value)}
+          onChange={event => updateDraft({ ...active, body: event.target.value, error: '', rangeHint: undefined })}
+          onSelect={event => parked.rememberCaret(event.currentTarget)}
+          onBlur={event => parked.rememberCaret(event.currentTarget)}
+          onScroll={event => parked.rememberCaret(event.currentTarget)}
           onKeyDown={onComposerKeyDown}
         />
         {active.rangeHint && <span className="review-comment-range-hint" role="status">{active.rangeHint}</span>}
@@ -2706,14 +2746,31 @@ export function ReviewPanel({
           </div>
         )}
 
+        {open && draftMemory && draftMemory.entries.length > 0 && !pinnedComment && !savingComment && !discarded.hidden &&
+          !patchBusy && !find.open && (
+          <ReviewDraftTray entries={draftMemory.entries} owner={owner}
+            frame={draftScope && !context.pending && loadedFor.current?.reloadKey === reloadKey ? frame : null}
+            onResume={(draft, editor) => {
+              if (!parked.resume(draft)) return;
+              discarded.restoreCaret(draft.caret);
+              setFileCollapsed(draft.path, false);
+              reopenDraft(editor);
+            }}
+            onDiscard={draft => {
+              forgetDraft(draftMemory, draft);
+              redrawDrafts(n => n + 1);
+              panelRef.current?.focus({ preventScroll: true });
+            }}
+          />
+        )}
         {displayRefresh !== refreshKey && (
           <div className="review-draft-notice" role="status">Changes pending. Review will refresh when you finish this comment.</div>
         )}
         {discarded.undo && (
           <div className="review-draft-notice" role="status" data-review-discarded>
-            <span>Comment draft discarded</span>
+            <span>{discarded.hidden ? 'Comment draft hidden' : 'Comment draft discarded'}</span>
             <button type="button" className="button button-quiet" disabled={savingComment || patchBusy}
-              aria-label="Undo discarded comment" onClick={undoDismissal}>
+              aria-label={discarded.hidden ? 'Undo hiding comment' : 'Undo discarded comment'} onClick={undoDismissal}>
               <RotateCcw size={12} aria-hidden="true" /> Undo
             </button>
           </div>

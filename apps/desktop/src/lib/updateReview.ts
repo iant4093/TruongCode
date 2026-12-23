@@ -25,6 +25,7 @@ type PendingInputs = {
   storageFailed: boolean;
   recoveries: readonly unknown[];
   terminals: readonly Element[];
+  reviewDrafts?: readonly object[];
 };
 
 /** Counts only. Do not keep a copy of a draft, attachment or terminal name
@@ -42,7 +43,7 @@ export function liveTerminalPanes(): Element[] {
 }
 
 function sources(input: PendingInputs) {
-  return [input.queues, input.drafts, input.book, input.recoveries, ...input.terminals];
+  return [input.queues, input.drafts, input.book, input.recoveries, ...input.terminals, ...(input.reviewDrafts ?? [])];
 }
 
 export function reviewUpdateWork(s: RestartContext, input: PendingInputs): UpdateReview {
@@ -65,6 +66,7 @@ export function reviewUpdateWork(s: RestartContext, input: PendingInputs): Updat
   add(s.pendingAttachments.length, 'unsent attachment', 'unsent attachments');
   add(s.quotes.length, 'unsent quote', 'unsent quotes');
   add(s.sourceComments.filter(note => note.session === null).length, 'draft file comment', 'draft file comments');
+  add(input.reviewDrafts?.length ?? 0, 'unfinished review comment', 'unfinished review comments');
   add(s.rejected.length + recoveries.length, 'message awaiting recovery', 'messages awaiting recovery');
   if (s.attachmentRead) items.push('An attachment is loading');
   if (s.sendingTurnId) items.push('A message is being sent');

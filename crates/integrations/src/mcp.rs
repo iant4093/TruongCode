@@ -555,6 +555,10 @@ pub enum McpError {
         /// HTTP status code.
         status: u16,
     },
+    /// A modern HTTP server confirmed it rejected this exact tool call
+    /// before execution because its routing headers did not match.
+    #[error("MCP tool routing headers changed. Review the updated tools before retrying.")]
+    HeaderMismatch,
     /// The server answered a request with a JSON-RPC error object.
     #[error("MCP error response {code}: {message}")]
     Rpc {

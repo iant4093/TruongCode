@@ -920,6 +920,7 @@ import type { FileNavigation } from './lib/fileNavigation';
 import { matchesTimelineFile, type ToolChangeRequest } from './lib/toolChange';
 import type { FilesReviewRequest } from './lib/reviewFile';
 import type { ReviewFileMemory } from './lib/reviewFileMemory';
+import type { ReviewDraftMemory } from './lib/reviewDrafts';
 import { reviewQuoteTarget, type ReviewCommentRequest } from './lib/reviewCommentReveal';
 import type { FilesReviewTarget } from './contract';
 import { normalizeBrowserUrl } from './lib/browser';
@@ -2314,6 +2315,7 @@ export function App() {
   const setupRefresh = useRef(0);
   const [mcpDrafts] = useState(() => new McpDrafts());
   const [reviewFiles] = useState<ReviewFileMemory>(() => new Map());
+  const [reviewDrafts] = useState<ReviewDraftMemory>(() => ({ entries: [] }));
   const [reviewCommentRequest, setReviewCommentRequest] = useState<ReviewCommentRequest | null>(null);
   const pendingReviewComment = useRef<ReviewCommentRequest | null>(null);
   useLayoutEffect(() => () => pendingReviewComment.current?.finish(), []);
@@ -11463,6 +11465,8 @@ export function App() {
       transcriptPlaces.forget(workspace, removed);
       promptFolds.forget(workspace, removed);
       disclosures.forget(workspace, removed);
+      reviewDrafts.entries = reviewDrafts.entries.filter(({ owner }) =>
+        owner.workspace !== workspace || !owner.sessionId || !removedIds.has(owner.sessionId));
       directSteers.clear(removedIds);
       syncWithdrawals();
       setSteerRecoveries(directSteers.recovery);
@@ -16128,7 +16132,7 @@ export function App() {
     return {
       queues: queuesRef.current, edits: queueEdits, drafts: draftsRef.current, book: draftBookRef.current,
       projects: draftQueues, storageFailed: draftStorageFailed, recoveries: directSteers.recovery,
-      terminals: liveTerminalPanes(),
+      terminals: liveTerminalPanes(), reviewDrafts: reviewDrafts.entries,
     };
   }
 
@@ -22814,6 +22818,7 @@ export function App() {
           key={dockScope && 'review-' + dockScope}
           open={reviewDockActive}
           fileMemory={reviewFiles}
+          draftMemory={reviewDrafts}
           revealComment={reviewCommentRequest}
           sessionCreatedAt={board.activeSession?.id === board.activeSessionId ? board.activeSession.created_at : null}
           prepareMention={prepareFileMention}

@@ -21,6 +21,7 @@ import {
 import type { QuoteDraft } from '../lib/messageQuotes';
 import { reviewQuoteTarget, type ReviewCommentRequest } from '../lib/reviewCommentReveal';
 import { REVIEW_BACKUP_KEY } from '../lib/reviewRecovery';
+import { MAX_REVIEW_DRAFTS, MAX_REVIEW_DRAFT_LENGTH, type ReviewDraftMemory } from '../lib/reviewDrafts';
 
 vi.mock('../contract', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../contract')>();
@@ -2075,5 +2076,304 @@ describe('ReviewPanel Comment on selected lines', () => {
     click(quote());
     expect(onQuote).toHaveBeenCalledTimes(1);
     expect(composerEl()).toBeNull();
+  });
+});
+
+describe('Unfinished review comments', () => {
+  const tray = () => container.querySelector<HTMLElement>('.review-parked');
+  const resume = () => container.querySelector<HTMLButtonElement>('[aria-label="Resume unfinished comment"]');
+  const text = () => tray()?.querySelector('textarea');
+  const action = (label: string) => Array.from(tray()!.querySelectorAll('button'))
+    .find(button => button.textContent === label)!;
+  const words = '  🪴 private words\nline two  ';
+  const options = (): Partial<ReviewPanelProps> & { draftMemory: ReviewDraftMemory } =>
+    ({ sessionCreatedAt: 123, draftMemory: { entries: [] } });
+
+  // Let the actual Web Crypto calls complete before asserting a possible
+  // match. No timing assumptions about the worker or machine.
+  async function setup(extra: Partial<ReviewPanelProps> = {}) {
+    const digests = vi.spyOn(crypto.subtle, 'digest');
+    const settleDigests = async () => {
+      await act(async () => { await Promise.all(digests.mock.results.map(result => result.value)); });
+    };
+    const panel = { ...options(), ...extra };
+    await renderPanel(panel);
+    return { panel, memory: panel.draftMemory, digests, settleDigests };
+  }
+
+  it('recovers a single draft on the exact side only after Resume, with backwards selection and scroll', async () => {
+    const { panel, memory, digests, settleDigests } = await setup();
+    await openComposer('old:2');
+    typeInto(textarea(), 'intermediate');
+    typeInto(textarea(), words);
+    textarea().setSelectionRange(2, 9, 'backward');
+    textarea().scrollTop = 12;
+    await remount({ ...panel, sessionCreatedAt: 124 });
+    expect(tray()).toBeNull();
+    expect(digests).toHaveBeenCalledTimes(1);
+    expect(memory.entries).toHaveLength(1);
+    expect(JSON.stringify(memory)).not.toMatch(/function greet|return "hi"|snapshot|review_ticket/);
+    expect(JSON.stringify(localStorage)).not.toContain('private words');
+    await remount({ ...panel, workspacePath: WORKSPACE_B });
+    expect(tray()).toBeNull();
+    await remount({ ...panel, sessionId: SESSION_ID_2 });
+    expect(tray()).toBeNull();
+    vi.mocked(reviewChanges).mockResolvedValue({ ...REVIEW, review_ticket: 'renewed ticket' });
+    await remount(panel);
+    await settleDigests();
+    expect(composerEl()).toBeNull();
+    expect(text()).toBeNull();
+    expect(tray()?.textContent).toContain('(old)');
+    expect(container.textContent).not.toContain('private words');
+    expect(onQuote).not.toHaveBeenCalled();
+    click(resume()!);
+    expect(textarea()).toBe(document.activeElement);
+    const input = textarea();
+    expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection, input.scrollTop])
+      .toEqual([words, 2, 9, 'backward', 12]);
+    expect(composerEl()?.dataset.reviewComposer).toBe('old:2');
+    click(composerAction('save-comment'));
+    await settle();
+    expect(stored()).toMatchObject([{ side: 'old', line: 2, body: words.trim() }]);
+    expect(memory.entries).toEqual([]);
+    expect(tray()).toBeNull();
+  });
+
+  it('keeps one hidden draft through Undo, a second hide, panel close and a fresh review', async () => {
+    const { memory, settleDigests } = await setup();
+    await openComposer('new:2');
+    typeInto(textarea(), words);
+    click(toggleButton());
+    expect(memory.entries).toHaveLength(1);
+    expect(tray()).toBeNull();
+    expect(undoDraft()!.getAttribute('aria-label')).toBe('Undo hiding comment');
+    click(undoDraft()!);
+    expect(textarea().value).toBe(words);
+    typeInto(textarea(), words + ' again');
+    expect(memory.entries).toHaveLength(1);
+    click(toggleButton());
+    await rerender({ open: false });
+    await rerender({ open: true });
+    await settleDigests();
+    expect(undoDraft()).toBeNull();
+    click(resume()!);
+    expect(textarea().value).toBe(words + ' again');
+    pressKey(textarea(), 'Escape');
+    expect(memory.entries).toHaveLength(0);
+    await rerender({ open: false });
+    await rerender({ open: true });
+    expect(tray()).toBeNull();
+    expect(stored()).toEqual([]);
+  });
+
+  it('rebuilds a backward range from current lines, preserves Undo and refuses giant pastes without truncation', async () => {
+    const { memory, settleDigests } = await setup();
+    await openComposer('new:4');
+    typeInto(textarea(), words);
+    pressKey(lineButton('new:2'), 'Enter', { shiftKey: true });
+    typeInto(textarea(), 'x'.repeat(MAX_REVIEW_DRAFT_LENGTH + 1));
+    expect(textarea().value).toBe(words);
+    expect(composerEl()?.textContent).toContain('too large');
+    await rerender({ open: false });
+    expect(tray()).toBeNull();
+    await rerender({ open: true });
+    await settleDigests();
+    click(resume()!);
+    expect(textarea().getAttribute('aria-label')).toBe('Comment on src/app.ts:2–4');
+    expect(composerEl()?.dataset.reviewComposer).toBe('new:4');
+    expect(textarea().value).toBe(words);
+    click(composerAction('cancel-composer'));
+    expect(memory.entries).toHaveLength(0);
+    click(undoDraft()!);
+    expect(memory.entries).toHaveLength(1);
+    click(composerAction('save-comment'));
+    expect(stored()).toMatchObject([{ side: 'new', line: 2, endLine: 4, body: words.trim() }]);
+    expect(memory.entries).toHaveLength(0);
+  });
+
+  it.each(['edit', 'reply'])('resumes %s only with a still-exact parent and thread', async mode => {
+    const { panel, memory, settleDigests } = await setup();
+    const id = await addComment('new:3', 'parent text is private too');
+    click(commentAction(id, mode));
+    typeInto(textarea(), words);
+    await remount(panel);
+    await settleDigests();
+    expect(JSON.stringify(memory)).not.toContain('parent text');
+    click(resume()!);
+    expect(textarea().value).toBe(words);
+    expect(composerEl()?.dataset.reviewComposerMode).toBe(mode);
+    await remount(panel);
+    await settleDigests();
+    // Another window committed just before activation. No storage event yet.
+    const root = stored()[0]!;
+    localStorage.setItem(REVIEW_COMMENTS_STORAGE_KEY, JSON.stringify({ version: REVIEW_COMMENTS_VERSION,
+      comments: [root, { ...root, id: 'extern', parentId: id, body: 'recent reply' }] }));
+    click(resume()!);
+    expect(composerEl()).toBeNull();
+    expect(resume()).toBeNull();
+    expect(text()?.value).toBe(words);
+    expect(memory.entries).toHaveLength(1);
+    expect(stored()).toHaveLength(2);
+    await remount(panel);
+    await settleDigests();
+    expect(resume()).toBeNull();
+  });
+
+  it.each(['diff', 'baseline', 'source', 'truncated', 'ambiguous', 'missing', 'crypto', 'wrong chat'])(
+    'permits only text recovery and an explicit discard after %s changes', async reason => {
+      const { panel, memory, digests, settleDigests } = await setup();
+      await openComposer('new:2');
+      typeInto(textarea(), words);
+      const file = { ...APP_FILE };
+      const changed = makeReview([file]);
+      if (reason === 'diff') file.diff = file.diff.replace('export const done', 'export const later');
+      if (reason === 'baseline') changed.baseline!.snapshot_id = 'different';
+      if (reason === 'source') changed.source = 'branch';
+      if (reason === 'truncated') file.truncated = true;
+      if (reason === 'ambiguous') changed.files.push({ ...file, path: file.path.toUpperCase() });
+      if (reason === 'missing') changed.files = [];
+      if (reason === 'wrong chat') changed.session_id = SESSION_ID_2;
+      if (reason === 'crypto') digests.mockImplementation(() => { throw new Error('unavailable'); });
+      vi.mocked(reviewChanges).mockResolvedValue(changed);
+      await remount(panel);
+      await settleDigests();
+      expect(resume()).toBeNull();
+      expect(text()).toBeNull();
+      click(action('Text'));
+      expect(text()?.readOnly).toBe(true);
+      expect(text()?.value).toBe(words);
+      click(action('Select text'));
+      expect(document.activeElement).toBe(text());
+      expect(text()?.selectionEnd).toBe(words.length);
+      pressKey(text()!, 'Escape');
+      expect(text()).toBeNull();
+      click(action('Text'));
+      click(action('Discard…'));
+      click(action('Keep draft'));
+      expect(memory.entries).toHaveLength(1);
+      click(action('Discard…'));
+      click(action('Confirm discard'));
+      expect(memory.entries).toHaveLength(0);
+      expect(tray()).toBeNull();
+      expect(stored()).toEqual([]);
+      expect(onQuote).not.toHaveBeenCalled();
+    });
+
+  it('keeps a blank workspace review independent from named chats and from a different workspace', async () => {
+    vi.mocked(reviewChanges).mockImplementation(async (source = 'session', _base, sessionId) =>
+      makeReview(undefined, {
+        ...whereSource(source, null, 'changes'),
+        session_id: sessionId ?? '00000000-0000-0000-0000-000000000000',
+      }));
+    const { panel, settleDigests } = await setup({ sessionId: null, sessionCreatedAt: null });
+    click(sourceTab('uncommitted'));
+    await settle();
+    await openComposer('new:2');
+    typeInto(textarea(), words);
+    await remount({ ...panel, sessionId: SESSION_ID, sessionCreatedAt: 12 });
+    expect(tray()).toBeNull();
+    await remount({ ...panel, workspacePath: WORKSPACE_B });
+    expect(tray()).toBeNull();
+    await remount(panel);
+    expect(resume()).toBeNull();
+    click(sourceTab('uncommitted'));
+    await settle();
+    await settleDigests();
+    click(resume()!);
+    expect(textarea().value).toBe(words);
+  });
+
+  it('matches a branch draft only in the exact base, branch and whitespace configuration', async () => {
+    let base = 'main';
+    let branch = 'feature';
+    vi.mocked(reviewChanges).mockImplementation(async (source = 'session', _base, _id, whitespace) =>
+      makeReview(undefined, { ...whereSource(source, source === 'branch' ? base : null, 'comparison'),
+        current_branch: branch, ignore_whitespace: !!whitespace }));
+    const { panel, settleDigests } = await setup();
+    const comparison = async () => {
+      click(sourceTab('branch'));
+      await settle();
+      await settleDigests();
+      expect(resume()).toBeNull();
+      click(container.querySelector<HTMLInputElement>('[data-testid="review-ignore-whitespace"]')!);
+      await settle();
+      await settleDigests();
+    };
+    await comparison();
+    await openComposer('new:3');
+    typeInto(textarea(), words);
+    for (const [other, current] of [['main', 'other'], ['stable', 'feature'], ['main', 'feature']]) {
+      [base, branch] = [other, current];
+      await remount(panel);
+      await settleDigests();
+      expect(tray()?.textContent).toContain('Branch vs main · Ignore whitespace');
+      expect(resume()).toBeNull();
+      await comparison();
+      if (base !== 'main' || branch !== 'feature') expect(resume()).toBeNull();
+    }
+    click(resume()!);
+    expect(textarea().value).toBe(words);
+  });
+
+  it('ignores a late digest in a different chat and waits for the original even on an immediate return', async () => {
+    const hash = crypto.subtle.digest.bind(crypto.subtle);
+    const { digests, settleDigests } = await setup();
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    digests.mockImplementationOnce(async (algorithm, bytes) => {
+      const result = await hash(algorithm, bytes);
+      await blocked;
+      return result;
+    });
+    await openComposer('new:2');
+    typeInto(textarea(), words);
+    try {
+      await rerender({ open: false });
+      await rerender({ open: true });
+      await act(async () => { await digests.mock.results[1]!.value; });
+      expect(resume()).toBeNull();
+      await rerender({ sessionId: SESSION_ID_2 });
+      expect(tray()).toBeNull();
+      await rerender({ sessionId: SESSION_ID });
+      await act(async () => { await digests.mock.results.at(-1)!.value; });
+      expect(resume()).toBeNull();
+    } finally {
+      release();
+      await settleDigests();
+    }
+    expect(text()).toBeNull();
+    expect(composerEl()).toBeNull();
+    click(resume()!);
+    expect(textarea().value).toBe(words);
+  });
+
+  it('keeps each interrupted comment at capacity, then reuses the slot for the chosen draft only', async () => {
+    const { memory, settleDigests } = await setup();
+    for (let i = 0; i < MAX_REVIEW_DRAFTS; i++) {
+      await openComposer('new:3');
+      typeInto(textarea(), words + i);
+      await rerender({ open: false });
+      await rerender({ open: true });
+      await settleDigests();
+    }
+    await openComposer('old:2');
+    expect(composerEl()).toBeNull();
+    expect(memory.entries).toHaveLength(MAX_REVIEW_DRAFTS);
+    const select = tray()!.querySelector('select')!;
+    act(() => {
+      select.selectedIndex = MAX_REVIEW_DRAFTS - 1;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await settleDigests();
+    click(resume()!);
+    expect(textarea().value).toBe(words + '0');
+    typeInto(textarea(), 'latest');
+    click(composerAction('save-comment'));
+    expect(stored()).toMatchObject([{ body: 'latest' }]);
+    expect(memory.entries).toHaveLength(MAX_REVIEW_DRAFTS - 1);
+    await openComposer('old:2');
+    typeInto(textarea(), 'new row');
+    expect(memory.entries).toHaveLength(MAX_REVIEW_DRAFTS);
+    expect(memory.entries.at(-1)?.body).toBe(words + '1');
   });
 });

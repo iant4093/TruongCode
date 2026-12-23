@@ -30,6 +30,7 @@ import { escapeHtml, renderMarkdown, type MarkdownOptions } from '../lib/markdow
 import { observeMarkdownTables } from '../lib/markdownTables';
 import { markdownSyntaxBudget, whenMarkdownIdle } from '../lib/markdownSyntax';
 import { replyTarget, type FileNavigation } from '../lib/fileNavigation';
+import { bindInlineFiles } from '../lib/inlineFile';
 import { splitMermaidFences } from '../lib/mermaidFences';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
 import { bindSessionChip, sessionChipToken, type ChipToken } from '../lib/sessionChip';
@@ -238,6 +239,13 @@ const MarkdownViewImpl: FC<{
       : rendered.segments.some((part) => part.kind === 'markdown' && part.html.includes('<table>'));
     if (root.current && hasTables) return observeMarkdownTables(root.current);
   }, [rendered]);
+
+  useLayoutEffect(() => {
+    if (!navigation || !root.current) return;
+    const marked = rendered.kind === 'single' ? rendered.html.includes('data-inline-file')
+      : rendered.segments.some((part) => part.kind === 'markdown' && part.html.includes('data-inline-file'));
+    if (marked) return bindInlineFiles(root.current, navigation);
+  }, [rendered, navigation]);
 
   async function handleClick(event: MouseEvent<HTMLDivElement>) {
     const target = event.target instanceof Element ? event.target : null;

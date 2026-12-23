@@ -9,6 +9,7 @@ import { setupCommand } from '../lib/secretCommands';
 import { loadedLabel, moveTranscriptFocus, transcriptShortcuts } from '../lib/transcript';
 import { CaptionButtons, isWindowsPlatform } from './WindowControls';
 import { FindPositionInput } from './FindPositionInput';
+import { useChatMessageNav } from './ChatMessageNav';
 
 type Control = Parameters<typeof chatWindowControl>[0];
 
@@ -103,6 +104,11 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
   const reveal = useRef(false);
   const [earlier, setEarlier] = useState(false);
   const [find, setFind] = useState(false);
+  const navigation = useChatMessageNav(log, data, find, latest => {
+    follow.current = latest;
+    setEarlier(!latest);
+    if (latest) scrollToLatest();
+  });
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<ChatMatch>();
   const results = useMemo(() => chatMatches(data.messages, query), [data.messages, query]);
@@ -130,12 +136,13 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
     const last = placed.current;
     if (last && last.width === target.clientWidth && last.height === target.clientHeight &&
         last.content === target.scrollHeight && Math.abs(target.scrollTop - last.top) > 1) manualScroll();
-    const away = target.scrollHeight - target.scrollTop - target.clientHeight > 36;
+    const away = navigation.atPrompt() || target.scrollHeight - target.scrollTop - target.clientHeight > 36;
     follow.current = !away;
     setEarlier(away);
   }
 
   function manualScroll() {
+    navigation.clear();
     placed.current = null;
     if (reading.current) reading.current = 'manual';
   }
@@ -166,6 +173,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
   }
 
   function beginSearch() {
+    navigation.clear();
     const draft = activeDraft();
     if (!find || draft) origin.current = draft;
     setFind(true);
@@ -238,6 +246,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
 
   useEffect(() => {
     function key(event: KeyboardEvent) {
+      if (navigation.handleKey(event)) return;
       if (event.defaultPrevented || event.isComposing || composing.current || event.keyCode === 229 ||
           event.altKey || event.getModifierState('AltGraph') || (event.metaKey && event.ctrlKey)) return;
       if (!find && moveTranscriptFocus(event, log.current)) return;
@@ -272,6 +281,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
         {earlier && (
           <button type="button" className="button chat-window-latest"
             aria-label="Jump to latest" title="Jump to latest" onClick={() => {
+            navigation.clear();
             closeSearch(false);
             follow.current = true;
             scrollToLatest();
@@ -284,6 +294,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
           onMouseDown={(event) => { if (activeDraft()) event.preventDefault(); }}>
           <Search size={15} aria-hidden />
         </button>
+        {navigation.button}
         <button className="button" type="button" onClick={showWorkbench}>
           Show workbench<ArrowUpRight size={14} aria-hidden />
         </button>
@@ -314,7 +325,8 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
         </div>
       )}
       <div className="chat-window-log" role="region" aria-label="Chat transcript" ref={log}
-        tabIndex={0} aria-keyshortcuts={transcriptShortcuts()} onScroll={scrolled}
+        tabIndex={0} aria-keyshortcuts={[transcriptShortcuts(), navigation.shortcuts].filter(Boolean).join(' ')}
+        onScroll={scrolled}
         onPointerDown={manualScroll} onWheel={event => { if (!event.ctrlKey && event.deltaY) manualScroll(); }}
         onKeyDown={event => {
           if (['Home', 'End', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', ' '].includes(event.key)) manualScroll();
@@ -330,6 +342,10 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
           )}
           {data.messages.map((message, position) => (
             <article className="chat-window-message" key={message.id} data-role={message.role}
+              data-prompt-turn={navigation.ids.has(message.id) || undefined}
+              data-turn-id={navigation.ids.has(message.id) ? message.id : undefined}
+              tabIndex={navigation.ids.has(message.id) ? -1 : undefined}
+              aria-current={message.id === navigation.selected || undefined}
               aria-label={loadedLabel('Message', position + 1, data.messages.length)}>
               <h2>{message.role === 'user' ? 'You' : 'Assistant'}</h2>
               <div className="chat-window-text">
@@ -340,6 +356,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
           ))}
         </div>
       </div>
+      {navigation.overlay}
     </>
   );
 }

@@ -19,6 +19,7 @@ import { maxOutlineBytes } from './uiOutline';
 import { isPlainLanguage, normalizeLanguage } from './highlight';
 import { SESSION_MENTION_PREFIX, matchSessionMentionAtStart } from './sessionMentions';
 import { fileTargetLabel, replyTarget } from './fileNavigation';
+import { inlineFile } from './inlineFile';
 
 /** Callback provided by the view: returns Shiki HTML or null for plaintext. */
 export type HighlightFn = (code: string, lang: string) => string | null;
@@ -315,6 +316,7 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
   const highlight = options.highlight;
   const sessionMention = options.sessionMention;
   let linkDepth = 0;
+  let remainingInlineFiles = 128;
   const marked = new Marked({
     gfm: true,
     breaks: false,
@@ -330,6 +332,12 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
           code.text.length <= maxOutlineBytes &&
           !/[\p{Cc}\p{Bidi_Control}]/u.test(code.text.replaceAll('\n', ''));
         return renderCodeBlock(code.text, lang ?? '', preview ? undefined : highlight, code.complete, preview);
+      },
+      codespan({ text, raw }) {
+        if (!options.workspace || options.previewLinks || linkDepth || !remainingInlineFiles ||
+            /[\r\n]/.test(raw) || !inlineFile(text, options.workspace)) return false;
+        remainingInlineFiles--;
+        return '<code data-inline-file>' + escapeHtml(text) + '</code>';
       },
       link({ href, title, tokens }) {
         linkDepth++;

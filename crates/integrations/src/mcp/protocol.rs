@@ -57,6 +57,31 @@ fn response_matches(value: &Value, expected_id: u64) -> bool {
     value.get("method").is_none() && response_id(value) == Some(expected_id)
 }
 
+/// A routing failure can trigger a second submission. Unlike ordinary
+/// JSON-RPC parsing, require the original numeric ID, one complete envelope,
+/// no mixed success/error, no duplicate fields and no server-initiated method.
+pub(super) fn header_mismatch(body: &[u8], id: u64) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Rejection {
+        code: i64,
+        #[serde(rename = "message")]
+        _message: String,
+        #[serde(rename = "data")]
+        _data: Option<serde::de::IgnoredAny>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Response {
+        jsonrpc: String,
+        id: u64,
+        error: Rejection,
+    }
+    serde_json::from_slice::<Response>(body)
+        .is_ok_and(|reply| reply.jsonrpc == "2.0" && reply.id == id && reply.error.code == -32020)
+}
+
 /// Convert one JSON-RPC response for `expected_id` into its result or a typed error.
 ///
 /// Returns `None` when `value` is not a response for `expected_id` (for example a notification or
@@ -232,6 +257,9 @@ pub(crate) struct McpToolDescriptor {
     pub(crate) app_uri: Option<String>,
     pub(crate) description: String,
     pub(crate) input_schema: Value,
+    /// Continuation after a routing rejection is conservative. Unknown
+    /// metadata or aliases require a new model-visible invocation.
+    pub(super) plain: bool,
 }
 
 /// One parsed page of `tools/list`.
@@ -384,6 +412,11 @@ pub(crate) fn parse_tools_page(result: &Value) -> Result<ToolsPage, McpError> {
             app_uri: super::app_views::resource_uri(raw).map(str::to_owned),
             description,
             input_schema,
+            plain: raw.as_object().is_some_and(|fields| {
+                fields
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "name" | "description" | "inputSchema"))
+            }) && raw.get("description").is_none_or(Value::is_string),
         });
     }
     let next_cursor = object
@@ -887,5 +920,25 @@ mod tests {
             server_request_reply(&json!({"jsonrpc": "2.0", "method": "notifications/x"})),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::header_mismatch;
+    #[test]
+    fn header_mismatch_requires_a_typed_correlated_error_only() {
+        let valid = r#"{"jsonrpc":"2.0","id":12,"error":{"code":-32020,"message":"rejected","data":{"code":14}}}"#;
+        assert!(header_mismatch(valid.as_bytes(), 12));
+        assert!(!header_mismatch(valid.as_bytes(), 13));
+        for invalid in [
+            valid.replace("12", "12.0"),
+            valid.replace(r#""message""#, "\"other\""),
+            valid.replace("12", "12,\"result\":null"),
+            valid.replace("-32020", "-32020,\"code\":-32020"),
+            format!("{valid}{valid}"),
+        ] {
+            assert!(!header_mismatch(invalid.as_bytes(), 12));
+        }
     }
 }

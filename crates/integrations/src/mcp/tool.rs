@@ -30,7 +30,13 @@ pub struct McpTool {
     name: String,
     description: String,
     parameters: Value,
+    plain: bool,
     request_timeout: Duration,
+}
+
+enum Attempt {
+    Complete(Value),
+    Relist(Duration),
 }
 
 impl McpTool {
@@ -51,6 +57,7 @@ impl McpTool {
             name: name.to_owned(),
             description: descriptor.description.clone(),
             parameters: descriptor.input_schema.clone(),
+            plain: descriptor.plain,
             request_timeout,
         }
     }
@@ -61,6 +68,7 @@ impl McpTool {
             && self.original_name == other.original_name
             && self.description == other.description
             && self.parameters == other.parameters
+            && self.plain == other.plain
             && self.app_uri == other.app_uri
     }
 
@@ -89,10 +97,10 @@ impl McpTool {
         ctx: &ToolContext,
         generation: u64,
         handler: Option<&dyn super::McpFormHandler>,
-    ) -> Result<Value, ToolError> {
+        mut remaining: Duration,
+    ) -> Result<Attempt, ToolError> {
         let mut reply = None;
         let mut declined = false;
-        let mut remaining = self.request_timeout;
         let mut review = Duration::from_secs(300);
         const MAX_ROUNDS: usize = 3;
         for attempt in 0..=MAX_ROUNDS {
@@ -111,24 +119,27 @@ impl McpTool {
                 reply.take(),
                 ctx,
             );
-            let result = tokio::time::timeout(remaining, call)
-                .await
-                .map_err(|_| {
-                    ToolError::Timeout(format!(
-                        "MCP tool `{}` on server `{}` did not answer within {:?}",
-                        self.name, self.server, self.request_timeout
-                    ))
-                })?
-                .map_err(|err| {
-                    if attempt == 0 {
-                        tool_error_from_mcp(&err)
-                    } else {
-                        ToolError::Other("MCP server did not complete the form request.".into())
-                    }
-                })?;
+            let result = tokio::time::timeout(remaining, call).await.map_err(|_| {
+                ToolError::Timeout(format!(
+                    "MCP tool `{}` on server `{}` did not answer within {:?}",
+                    self.name, self.server, self.request_timeout
+                ))
+            })?;
             remaining = remaining.saturating_sub(start.elapsed());
+            let result = match result {
+                Err(McpError::HeaderMismatch) if attempt == 0 => {
+                    return Ok(Attempt::Relist(remaining))
+                }
+                Err(error) if attempt == 0 => return Err(tool_error_from_mcp(&error)),
+                Err(_) => {
+                    return Err(ToolError::Other(
+                        "MCP server did not complete the form request.".into(),
+                    ))
+                }
+                Ok(value) => value,
+            };
             if result["resultType"] != "input_required" {
-                return Ok(result);
+                return Ok(Attempt::Complete(result));
             }
             let Some(handler) = handler else {
                 return Err(ToolError::Other(
@@ -343,12 +354,123 @@ impl McpTool {
         self.ensure_active()?;
         let generation = self.client.session_generation();
         let input = Value::Object(arguments);
-        let result = tokio::select! {
+        let first = self
+            .guarded_call(&input, ctx, generation, handler, self.request_timeout)
+            .await?;
+        match first {
+            Attempt::Complete(result) => {
+                self.finish_call(result, input, generation, ctx, support)
+                    .await
+            }
+            Attempt::Relist(remaining) => {
+                let (fresh, budget) = self
+                    .refresh_headers(&input, ctx, generation, remaining)
+                    .await?;
+                let Attempt::Complete(result) = fresh
+                    .guarded_call(&input, ctx, generation, handler, budget)
+                    .await?
+                else {
+                    return Err(tool_error_from_mcp(&McpError::HeaderMismatch));
+                };
+                fresh
+                    .finish_call(result, input, generation, ctx, support)
+                    .await
+            }
+        }
+    }
+
+    async fn guarded_call(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        generation: u64,
+        handler: Option<&dyn super::McpFormHandler>,
+        budget: Duration,
+    ) -> Result<Attempt, ToolError> {
+        tokio::select! {
             biased;
-            _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-            _ = self.retired.cancelled() => return Err(ToolError::Other("MCP tool changed or its connection closed. Review the current tools before retrying.".into())),
-            result = self.invoke(&input,ctx,generation,handler) => result?,
+            _ = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+            _ = self.retired.cancelled() => Err(ToolError::Other("MCP tool changed or its connection closed. Review the current tools before retrying.".into())),
+            result = self.invoke(input,ctx,generation,handler,budget) => result,
+        }
+    }
+
+    async fn refresh_headers(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        generation: u64,
+        remaining: Duration,
+    ) -> Result<(Arc<McpTool>, Duration), ToolError> {
+        let stale = || tool_error_from_mcp(&McpError::HeaderMismatch);
+        let expired = || {
+            ToolError::Timeout("MCP routing refresh exceeded the original request timeout.".into())
         };
+        self.ensure_active()?;
+        if generation != self.client.session_generation() {
+            return Err(stale());
+        }
+        if remaining.is_zero() {
+            return Err(expired());
+        }
+        let start = tokio::time::Instant::now();
+        let fresh = tokio::select! {
+            biased;
+            _=ctx.cancel.cancelled()=>return Err(ToolError::Cancelled),
+            _=self.retired.cancelled()=>return Err(stale()),
+            result=tokio::time::timeout(remaining,self.client.catalog.relist(&self.client,self))=>
+                result.map_err(|_|expired())?.ok_or_else(stale)?,
+        };
+        let remaining = remaining.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(expired());
+        }
+        // Installing a replacement retires this handle. Never revive it or
+        // transfer the first approval to a different action, view, or owner.
+        fresh.ensure_active()?;
+        if !self.plain
+            || !fresh.plain
+            || !Arc::ptr_eq(&self.client, &fresh.client)
+            || generation != fresh.client.session_generation()
+            || self.app_uri.is_some()
+            || fresh.app_uri.is_some()
+            || self.description != fresh.description
+            || self.original_name != fresh.original_name
+            || self.name != fresh.name
+            || !super::modern::reroutes(&self.parameters, &fresh.parameters, input)
+        {
+            return Err(stale());
+        }
+        let summary = call_review(
+            &fresh.server,
+            &fresh.original_name,
+            fresh.client.transport_kind,
+            input.as_object().ok_or_else(stale)?,
+        );
+        let approval=ctx.check_permission_with_description(
+            PermissionAction::Mcp,format!("mcp header retry: {}",fresh.name),
+            Some(format!("The server rejected the routing headers before execution. Send the same arguments once with updated routing headers? Header values can be logged by intermediaries. {summary}")));
+        tokio::select! {
+            biased;
+            _=ctx.cancel.cancelled()=>return Err(ToolError::Cancelled),
+            _=fresh.retired.cancelled()=>return Err(stale()),
+            result=approval=>result?,
+        }
+        fresh.ensure_active()?;
+        if generation != fresh.client.session_generation() {
+            return Err(stale());
+        }
+        Ok((fresh, remaining))
+    }
+
+    async fn finish_call(
+        &self,
+        result: Value,
+        input: Value,
+        generation: u64,
+        ctx: &ToolContext,
+        support: ToolMediaSupport,
+    ) -> Result<ToolOutput, ToolError> {
         let outcome = super::protocol::parse_tool_call_result(&result)
             .map_err(|error| tool_error_from_mcp(&error))?;
         if outcome.is_error {
@@ -482,6 +604,9 @@ fn tool_error_from_mcp(error: &McpError) -> ToolError {
             ToolError::Timeout(error.to_string())
         }
         McpError::Io(_) => ToolError::Io(error.to_string()),
+        McpError::Rpc { code: -32020, .. } => {
+            ToolError::Other("MCP routing error. The call was not repeated.".into())
+        }
         _ => ToolError::Other(error.to_string()),
     }
 }
