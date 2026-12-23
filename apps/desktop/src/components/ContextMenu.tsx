@@ -632,53 +632,66 @@ function buildEditRequest(
 ): { requestId: number; restoreFocus: () => void } {
   const isMac = isMacPlatform();
   const readOnly = field.readOnly || field.disabled;
-  const type = field.type;
   const masked = isMaskedField(field);
   const selected = fieldSelectionCheck(field, range);
+  let retired = false;
+  let started = false;
+  const pending = new AbortController();
+  const options = { capture: true, signal: pending.signal };
+  const changes = new MutationObserver(retire);
 
-  async function transfer(cut: boolean) {
+  function cleanup() {
+    changes.disconnect();
+    pending.abort();
+  }
+
+  function retire() {
+    retired = true;
+    cleanup();
+  }
+
+  async function transfer(action: 'cut' | 'copy' | 'paste') {
     // The selected item keeps focus through dispatch. Dismissing the menu
-    // then returns focus to the body while the native write is pending.
+    // then returns focus to the body while the native request is pending.
     const menu = document.activeElement?.closest('#edit-context-menu');
-    if (!menu || requestId !== nextRequestId || !selected() || (cut && field.readOnly)) return;
-    let retired = false;
-    const pending = new AbortController();
-    const cleanup = () => {
-      changes.disconnect();
-      pending.abort();
+    if (!menu || started || (action !== 'paste' && masked)) return;
+    const current = (fallback?: HTMLTextAreaElement) => {
+      if (changes.takeRecords().length) retire();
+      const active = document.activeElement;
+      return !retired && requestId === nextRequestId && selected() && (action === 'copy' || !field.readOnly) &&
+        (active === document.body || active === field || active === fallback || menu.contains(active));
     };
-    const retire = () => { retired = true; cleanup(); };
-    const changes = new MutationObserver(retire);
+    if (!current()) return;
+    started = true;
     const onFocus = (event: FocusEvent) => {
       const target = event.target;
-      if (target instanceof HTMLTextAreaElement && target !== field) {
+      if (action !== 'paste' && target instanceof HTMLTextAreaElement && target !== field) {
         // A selection fallback is removed in this task. A persistent field
         // owns the next edit, even if the user then leaves it again.
         queueMicrotask(() => { if (target.isConnected) retire(); });
       } else retire();
     };
-    const current = (fallback?: HTMLTextAreaElement) => {
-      const active = document.activeElement;
-      return !retired && requestId === nextRequestId && selected() && (!cut || !field.readOnly) &&
-        (active === document.body || active === field || active === fallback || menu.contains(active));
-    };
-    const options = { capture: true, signal: pending.signal };
     document.addEventListener('focusin', onFocus, options);
     document.addEventListener('pointerdown', retire, options);
     document.addEventListener('keydown', retire, options);
-    field.addEventListener('input', retire, options);
-    field.addEventListener('compositionstart', retire, options);
     window.addEventListener('blur', retire, { signal: pending.signal });
-    changes.observe(field, { attributeFilter: ['type', 'disabled', 'readonly'] });
-    let ok: boolean;
     try {
-      ok = await (cut ? cutFieldSelection : copyFieldSelection)(field, range, current);
+      if (action === 'paste') {
+        // Only an explicit activation reads the clipboard. Stop observing
+        // external focus moves just before intentionally focusing the editor.
+        const outcome = await pasteIntoField(field, range, null, { current, release: cleanup });
+        if (outcome === 'ok' || !current()) return;
+        if (outcome === 'empty') emitToast('info', 'Clipboard is empty.');
+        else emitToast('error', 'Could not paste from the clipboard.');
+      } else {
+        const cut = action === 'cut';
+        const ok = await (cut ? cutFieldSelection : copyFieldSelection)(field, range, current);
+        if ((cut && ok) || !current()) return;
+        if (!ok) emitToast('error', cut ? 'Could not cut the selection.' : 'Could not copy the selection.');
+      }
     } finally {
       cleanup();
     }
-    // A successful Cut already placed the caret after the deletion.
-    if ((cut && ok) || !current()) return;
-    if (!ok) emitToast('error', cut ? 'Could not cut the selection.' : 'Could not copy the selection.');
     focusFieldRangeSafe(field, range);
   }
 
@@ -691,24 +704,9 @@ function buildEditRequest(
     }),
     EDIT_ICONS,
     {
-      cut: { onSelect: () => transfer(true) },
-      copy: { onSelect: () => transfer(false) },
-      paste: {
-        restoreFocusOnSelect: false,
-        onSelect: async () => {
-          // Only an explicit Paste click reads the clipboard (Rust host command
-          // first, navigator fallback) — never on menu open or app load.
-          if (field.type !== type || !field.isConnected || field.readOnly || field.disabled) return;
-          const outcome = await pasteIntoField(field, range);
-          if (outcome === 'failed') {
-            emitToast('error', 'Could not paste from the clipboard.');
-            focusFieldRangeSafe(field, range);
-          } else if (outcome === 'empty') {
-            emitToast('info', 'Clipboard is empty.');
-            focusFieldRangeSafe(field, range);
-          }
-        },
-      },
+      cut: { onSelect: () => transfer('cut') },
+      copy: { onSelect: () => transfer('copy') },
+      paste: { onSelect: () => transfer('paste') },
       'select-all': {
         restoreFocusOnSelect: false,
         onSelect: () => {
@@ -733,6 +731,17 @@ function buildEditRequest(
       ...section,
       items: section.items.filter((item) => item.id !== 'cut' && item.id !== 'copy'),
     })) : sections,
+  });
+  // Watch revisions from the moment the menu opens. Editing and undoing
+  // can restore an identical value, selection and editor in the meantime.
+  field.addEventListener('input', retire, options);
+  field.addEventListener('compositionstart', retire, options);
+  changes.observe(field, { attributeFilter: ['type', 'disabled', 'readonly'] });
+  const unsubscribe = subscribe(() => {
+    if (currentRequest?.id === requestId) return;
+    unsubscribe();
+    // Activation dismisses the menu synchronously, then starts the action.
+    queueMicrotask(() => { if (!started) retire(); });
   });
   return {
     requestId,

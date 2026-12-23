@@ -121,6 +121,7 @@ use chat_models::ChatModels;
 mod child_models;
 mod decisions;
 mod history;
+mod language_tools;
 mod live_provider;
 pub(crate) mod model_choice;
 mod model_directory;
@@ -1015,6 +1016,10 @@ impl Runtime {
         let lsp = Arc::new(LspManager::with_config(
             loaded.config.lsp.clone().with_root(workspace_root.clone()),
         ));
+
+        if let Some(navigation) = language_tools::tool(&lsp) {
+            tools.push(navigation);
+        }
 
         let tool_output_dir = loaded.paths.data_dir.join(TOOL_OUTPUT_DIRNAME);
         Ok(Self {

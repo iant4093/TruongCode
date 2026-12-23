@@ -22,7 +22,8 @@ type WriteResult =
 type Commit = (comments: ReviewComment[]) => boolean;
 
 function sameRow(a: ReviewComment, b: ReviewComment | undefined) {
-  return a === b || !!b && (Object.keys(a) as (keyof ReviewComment)[]).every(key => a[key] === b[key]);
+  return a === b || !!b && a.endLine === b.endLine &&
+    (Object.keys(a) as (keyof ReviewComment)[]).every(key => a[key] === b[key]);
 }
 
 export function sameCommentRows(a: ReviewComment[], b: ReviewComment[]) {

@@ -1333,6 +1333,7 @@ export const BrowserPanel = memo(function BrowserPanel({
             current={browserRef}
             page={browser}
             documentSequence={session.documentSequence}
+            addressRevision={session.addressRevision}
             hasDraft={addressOwner.current !== undefined}
             enabled={canPoll}
             scope={quoteScope}

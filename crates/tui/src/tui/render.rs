@@ -550,6 +550,10 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
         state.viewport_rows = viewport.height;
         state.viewport_entry = viewport.entry;
         state.viewport_line = viewport.line;
+        state.viewport_padding = viewport.padding;
+        if viewport.stale_jump {
+            state.navigation_cursor = None;
+        }
         state.pending_jump = None;
         state.scroll_back = viewport.offset;
     }
@@ -564,6 +568,8 @@ struct Viewport {
     offset: usize,
     entry: Option<usize>,
     line: usize,
+    padding: usize,
+    stale_jump: bool,
 }
 
 #[derive(Default)]
@@ -1047,15 +1053,38 @@ fn render_transcript(
             let end = starts.get(index + 1).copied().unwrap_or(total);
             Some(first + state.viewport_line.min(end.saturating_sub(first + 1)))
         });
+    // A quiet reply may disappear after the corresponding tool arrives.
+    // Zero-row entries have the same start as their successor. Tool groups
+    // share a start too, but keep their independent selection semantics.
+    let cursor = state.navigation_cursor;
+    let message = cursor.is_some_and(|index| {
+        matches!(
+            state.transcript.get(index),
+            Some(TranscriptEntry::User { .. } | TranscriptEntry::Assistant { .. })
+        )
+    });
+    let stale_jump = cursor.is_some_and(|index| {
+        starts.get(index).is_none_or(|&start| {
+            message && start >= starts.get(index + 1).copied().unwrap_or(total)
+        })
+    });
     let mut top = if let Some(line) = found {
         line.saturating_sub(height / 2)
             .min(total.saturating_sub(height))
     } else if state.follow_latest {
         total.saturating_sub(height)
-    } else if let Some(line) = jump {
-        line.min(total.saturating_sub(height))
     } else {
-        total.saturating_sub(height.saturating_add(state.scroll_back))
+        // A deliberate message jump can use up to one screen minus a row
+        // below the last line. A wheel step moves from that actual top,
+        // then the unused space shrinks as soon as content fills it.
+        let padded = !stale_jump
+            && state.selected_tool.is_none()
+            && state.find_focus.is_none()
+            && (message || state.viewport_padding > 0);
+        let last = total.saturating_sub(if padded { 1 } else { height });
+        let bottom = total.saturating_add(state.viewport_padding);
+        jump.unwrap_or_else(|| bottom.saturating_sub(height.saturating_add(state.scroll_back)))
+            .min(last)
     };
     if let Some(selected) = state.selected_tool.filter(|_| found.is_none()) {
         if let Some((start, end)) = card_ranges.get(selected) {
@@ -1077,7 +1106,14 @@ fn render_transcript(
         state.selection.highlight(state, frame, map);
     }
     let visible_images = images.paint(frame, content, state, theme, top);
-    let track = if scrollbar && total > height {
+    // Selection and thumbnails above see only actual content. The scrollbar
+    // uses the current viewport extent, including any space after the tail.
+    let extent = if top == 0 {
+        total
+    } else {
+        total.max(top.saturating_add(height))
+    };
+    let track = if scrollbar && extent > height {
         let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
             .end_symbol(None)
@@ -1085,12 +1121,12 @@ fn render_transcript(
             .thumb_style(Style::new().fg(theme.accent))
             .track_symbol(Some("│"))
             .track_style(theme.border_style());
-        let mut scroll = ScrollbarState::new(total - height + 1)
+        let mut scroll = ScrollbarState::new(extent - height + 1)
             .position(top)
             .viewport_content_length(height);
         frame.render_stateful_widget(bar, area, &mut scroll);
         if state.accepts_scrollbar() {
-            Track::painted(frame.buffer_mut(), area, total)
+            Track::painted(frame.buffer_mut(), area, extent)
         } else {
             None
         }
@@ -1099,7 +1135,10 @@ fn render_transcript(
     };
     // Clamp the stored offset at the first visible line so reversing
     // direction immediately scrolls even after holding PageUp.
-    let entry = starts.partition_point(|&start| start <= top).checked_sub(1);
+    let entry = starts
+        .partition_point(|&start| start <= top)
+        .checked_sub(1)
+        .filter(|_| top < total);
     Some(Viewport {
         selection,
         images: visible_images,
@@ -1107,6 +1146,8 @@ fn render_transcript(
         width,
         height,
         offset: total.saturating_sub(height.saturating_add(top)),
+        padding: extent - total,
+        stale_jump,
         entry,
         line: entry.map_or(0, |index| top - starts[index]),
     })

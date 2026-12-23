@@ -28743,7 +28743,12 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
   line-height: 1;
 }
 
-.diff-line.is-comment-target {
+.diff-line[data-review-range="saved"] {
+  box-shadow: inset 2px 0 0 var(--text-muted);
+}
+
+.diff-line.is-comment-target,
+.diff-line[data-review-range="active"] {
   box-shadow: inset 2px 0 0 var(--warn-text);
 }
 
@@ -29043,6 +29048,12 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
 
 .review-comment-hint {
   font-size: 10px;
+}
+
+.review-comment-range-hint {
+  color: var(--warn-text);
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .review-comment-composer-actions {

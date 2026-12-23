@@ -552,6 +552,8 @@ impl AppState {
         self.find_focus = None;
         self.navigation_cursor = Some(index);
         self.pending_jump = Some(index);
+        self.viewport_padding = 0;
+        self.scrollbar_input = None;
         self.scroll_back = 0;
     }
 
@@ -567,19 +569,31 @@ impl AppState {
         } else {
             self.navigation_cursor.or(self.viewport_entry)
         };
+        let visible = super::export::VisibleText::new(self);
+        let prompt = |index: usize, text: &str| {
+            if self.prompt_folded(index) {
+                // The folded label itself is a target. Avoid scanning an
+                // arbitrarily long body just to visit that label.
+                return !opencode_core::agent::starts_with_background_result(text);
+            }
+            // Text in a multipart prompt is still a real user boundary,
+            // even when the typed words resemble an attachment label.
+            if self.partial_prompts.contains(&index) || self.prompt_rows.contains_key(&index) {
+                return !text.trim().is_empty()
+                    && !opencode_core::agent::contains_background_result(text);
+            }
+            visible.part(index).is_some() && !text.trim().is_empty()
+        };
         let mut previous_id = None;
         let mut target = None;
         for (index, entry) in self.transcript.iter().enumerate() {
             match entry {
-                TranscriptEntry::User { text }
-                    if self.prompt_folded(index) || !text.trim().is_empty() =>
-                {
-                    previous_id = None
-                }
+                TranscriptEntry::User { text } if prompt(index, text) => previous_id = None,
                 TranscriptEntry::Assistant { message_id, text }
                     if !prompts_only
                         && !text.trim().is_empty()
-                        && previous_id != Some(*message_id) =>
+                        && previous_id != Some(*message_id)
+                        && visible.part(index).is_some() =>
                 {
                     previous_id = Some(*message_id);
                 }

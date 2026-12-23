@@ -2047,6 +2047,9 @@ pub struct AppState {
     /// Wrapped line inside that entry. New streamed output below the
     /// viewport must not move a reader through an earlier message.
     pub(super) viewport_line: usize,
+    /// Temporary empty rows below a message brought to the top. This
+    /// belongs to one painted viewport, never a saved tab or transcript.
+    pub(super) viewport_padding: usize,
     pub(super) help_scroll: HelpScroll,
     /// Lines scrolled above the latest line when `follow_latest` is false.
     pub scroll_back: usize,
@@ -2243,6 +2246,7 @@ impl AppState {
             navigation_cursor: None,
             viewport_entry: None,
             viewport_line: 0,
+            viewport_padding: 0,
             help_scroll: HelpScroll::default(),
             scroll_back: 0,
             viewport_rows: PAGE_LINES,
@@ -2602,12 +2606,7 @@ impl AppState {
         self.last_error = None;
         self.last_stop = None;
         self.turn_finished_seen = true;
-        self.pending_jump = None;
-        self.navigation_cursor = None;
-        self.find_focus = None;
-        self.viewport_entry = None;
-        self.follow_latest = true;
-        self.scroll_back = 0;
+        self.follow_latest();
         self.selected_tool = None;
         self.overlay = Overlay::None;
         self.pending_permission = None;
@@ -2845,11 +2844,7 @@ impl AppState {
         self.stream_assistant = None;
         self.stream_reasoning = None;
         self.selected_tool = None;
-        self.pending_jump = None;
-        self.navigation_cursor = None;
-        self.find_focus = None;
-        self.follow_latest = true;
-        self.scroll_back = 0;
+        self.follow_latest();
     }
 
     /// Fold one [`AgentEvent`] into the state.
@@ -3477,7 +3472,7 @@ impl AppState {
         self.scroll_back = self.scroll_back.saturating_sub(lines);
         self.selected_tool = None;
         if self.scroll_back == 0 {
-            self.follow_latest = true;
+            self.follow_latest();
         }
     }
 
@@ -3497,6 +3492,7 @@ impl AppState {
         self.navigation_cursor = None;
         self.find_focus = None;
         self.viewport_entry = None;
+        self.viewport_padding = 0;
         self.follow_latest = true;
         self.scroll_back = 0;
     }

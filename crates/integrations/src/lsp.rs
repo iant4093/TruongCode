@@ -87,6 +87,8 @@ use opencode_core::lsp::{LspClient, LspDiagnostic};
 mod document;
 mod protocol;
 mod session;
+mod symbols;
+pub use symbols::{DocumentOutline, DocumentSymbol, NavigationError};
 mod transport;
 mod uri;
 
@@ -251,6 +253,9 @@ pub struct LspConfig {
     /// Language-to-server command table. Removing an entry (see
     /// [`LspConfig::without_language`]) disables that language.
     pub servers: BTreeMap<Language, LspServerConfig>,
+    /// Trusted opt-in for explicit navigation in tools and file previews.
+    /// Diagnostics do not depend on this flag.
+    pub navigation_enabled: bool,
     /// Explicit routes take precedence, even when a project disables the
     /// chosen server. Never fall back to another executable in that case.
     pub(crate) routes: BTreeMap<String, (Language, String)>,
@@ -278,6 +283,7 @@ impl Default for LspConfig {
         );
         Self {
             servers,
+            navigation_enabled: false,
             routes: BTreeMap::new(),
             restricted: Default::default(),
             wait_timeout: DEFAULT_WAIT_TIMEOUT,
@@ -464,6 +470,40 @@ impl LspManager {
         if !sessions.is_empty() {
             futures::future::join_all(sessions.iter().map(|session| session.shutdown())).await;
         }
+    }
+
+    /// Return a bounded hierarchy for the exact, already authorized file.
+    /// Supply its canonical path, as captured when asking permission.
+    /// The caller is responsible for permission and cancellation. No file
+    /// outside this manager's physical workspace can be synchronized.
+    pub async fn document_symbols(&self, path: &Path) -> Result<DocumentOutline, NavigationError> {
+        if self.is_closed() {
+            return Err(NavigationError::Unavailable);
+        }
+        let (language, language_id) = self
+            .config
+            .route(path)
+            .ok_or(NavigationError::Unsupported)?;
+        let root = self
+            .document_root
+            .as_deref()
+            .ok_or(NavigationError::Document)?;
+        let document = document::Document::resolve(root, path)
+            .await
+            .ok_or(NavigationError::Document)?;
+        if document.key != path {
+            // An authorized name might now point at another workspace file.
+            return Err(NavigationError::Changed);
+        }
+        let session = self
+            .session(language, &document)
+            .await
+            .ok_or(NavigationError::Unavailable)?;
+        let result = session.document_symbols(&document, language_id).await;
+        if !session.is_alive() {
+            self.retire(language, &session).await;
+        }
+        result
     }
 
     /// Return the running session for `language`, starting it on first use.

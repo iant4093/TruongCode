@@ -184,19 +184,29 @@ export function deleteFieldRange(
   return { value: expected.value, caret: expected.caret };
 }
 
+function activeEditor(el: EditableField): boolean {
+  return el.isConnected && isTextField(el) && !el.matches(':disabled') &&
+    !el.dataset.composing && !el.closest('[inert],[hidden]') &&
+    (pasteTargets.get(el)?.current?.() ?? true);
+}
+
 function canCopyField(el: EditableField): boolean {
-  return el.isConnected && isTextField(el) && !isMaskedField(el) && !el.disabled &&
-    !el.dataset.composing && !el.closest('[inert],[hidden]');
+  return activeEditor(el) && !isMaskedField(el);
 }
 
 /** Capture the editor behind the menu. A composer can reuse the same
  * textarea for another chat, including one with identical draft text. */
 export function fieldSelectionCheck(el: EditableField, range: TextRange): () => boolean {
-  if (!canCopyField(el) || range.start === range.end) return () => false;
-  const { type, value } = el;
-  const owner = pasteTargets.get(el)?.owner;
-  return () => canCopyField(el) && el.type === type && pasteTargets.get(el)?.owner === owner &&
-    el.value === value && el.selectionStart === range.start && el.selectionEnd === range.end;
+  if (!activeEditor(el)) return () => false;
+  const type = el.type;
+  // Keep the password value out of the menu snapshot. Paste can be
+  // initiated at a caret even when no text is selected.
+  const value = isMaskedField(el) ? undefined : el.value;
+  const sameOwner = fieldOwnerCheck(el);
+  return () => activeEditor(el) && el.type === type && sameOwner() &&
+    (value === undefined || el.value === value) &&
+    (el.selectionStart === null ? range.start === range.end :
+      el.selectionStart === range.start && el.selectionEnd === range.end);
 }
 
 type ClipboardGuard = (fallback?: HTMLTextAreaElement) => boolean;
@@ -265,9 +275,22 @@ export type PasteOutcome = 'ok' | 'empty' | 'failed';
 // reads only text, and must never imply trusted clipboard metadata.
 type PasteTarget = {
   owner: object;
-  handle: (text: string, range: TextRange, transfer: DataTransfer | null) => boolean;
+  /** Native events can supersede the owner before the next React commit. */
+  current?: () => boolean;
+  revision?: () => number;
+  /** An editor may bind only its identity and keep native text insertion. */
+  handle?: (text: string, range: TextRange, transfer: DataTransfer | null) => boolean;
 };
 const pasteTargets = new WeakMap<EditableField, PasteTarget>();
+
+function fieldOwnerCheck(field: EditableField): () => boolean {
+  const original = pasteTargets.get(field);
+  const revision = original?.revision?.();
+  return () => {
+    const latest = pasteTargets.get(field);
+    return latest?.owner === original?.owner && latest?.revision?.() === revision;
+  };
+}
 
 export function bindFieldPaste(field: EditableField, target: PasteTarget) {
   pasteTargets.set(field, target);
@@ -277,7 +300,7 @@ export function bindFieldPaste(field: EditableField, target: PasteTarget) {
 export function handleFieldPaste(
   field: EditableField, text: string, range: TextRange, transfer: DataTransfer | null,
 ) {
-  return pasteTargets.get(field)?.handle(text, range, transfer) ?? false;
+  return pasteTargets.get(field)?.handle?.(text, range, transfer) ?? false;
 }
 
 /**
@@ -290,20 +313,24 @@ export async function pasteIntoField(
   el: EditableField,
   range: TextRange,
   cachedText: string | null = null,
+  origin?: { current: () => boolean; release: () => void },
 ): Promise<PasteOutcome> {
-  const owner = pasteTargets.get(el)?.owner;
-  const { value, type } = el;
-  let text = cachedText;
-  if (text === null) {
-    text = await readClipboardText();
-  }
-  // The menu and clipboard read can outlive a composer or tab. Never
-  // fall back to a plain insertion into a replacement field or draft.
-  if (type !== el.type || owner !== pasteTargets.get(el)?.owner ||
-      ((owner || isMaskedField(el)) && (!el.isConnected || el.value !== value ||
-        el.readOnly || el.disabled || el.closest('[inert]') || el.dataset.composing))) return 'failed';
+  if (!activeEditor(el) || el.readOnly || (origin && !origin.current())) return 'failed';
+  const sameOwner = fieldOwnerCheck(el);
+  const { value, type, selectionStart, selectionEnd } = el;
+  const current = () => activeEditor(el) && !el.readOnly && type === el.type &&
+    sameOwner() && el.value === value &&
+    el.selectionStart === selectionStart && el.selectionEnd === selectionEnd &&
+    (!origin || origin.current());
+  const text = cachedText ?? await readClipboardText(current);
+  if (!current()) return 'failed';
+  if (text === '') return 'empty';
+  // A focus handler can change the owner, edit the draft, or move focus
+  // away. Check it before touching the text or issuing a native command.
+  origin?.release();
+  el.focus({ preventScroll: true });
+  if (document.activeElement !== el || !current()) return 'failed';
   if (text !== null) {
-    if (text.length === 0) return 'empty';
     if (handleFieldPaste(el, text, range, null)) return 'ok';
     insertFieldText(el, range, text);
     return 'ok';

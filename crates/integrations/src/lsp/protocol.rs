@@ -189,6 +189,10 @@ pub(crate) fn initialize_params(root: Option<&Path>) -> Value {
                     "willSaveWaitUntil": false,
                     "didSave": false,
                 },
+                "documentSymbol": {
+                    "dynamicRegistration": false,
+                    "hierarchicalDocumentSymbolSupport": true,
+                },
                 "publishDiagnostics": {
                     "relatedInformation": false,
                     "versionSupport": true,

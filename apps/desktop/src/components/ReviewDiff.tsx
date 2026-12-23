@@ -58,6 +58,7 @@ import { HighlightedLine, tokenStyle, useCodeHighlight } from './CodeTokens';
 import {
   anchorForDiffLine,
   groupThreadsByAnchor,
+  reviewAnchorKey,
   reviewCommentCountLabel,
   type ReviewAnchorLine,
   type ReviewThread,
@@ -215,10 +216,11 @@ export interface ReviewDiffProps {
   showComments: boolean;
   /** Anchor key whose composer is open (for active styling), or null. */
   activeAnchorKey?: string | null;
+  activeRange?: ReviewAnchorLine | null;
   changeKey?: string | null;
   findMarks?: ReviewFindMarks;
   /** Open the inline composer for a line (ReviewPanel also reveals comments). */
-  onCommentClick: (anchor: ReviewAnchorLine) => void;
+  onCommentClick: (anchor: ReviewAnchorLine, extend?: boolean) => void;
   /**
    * T102: show intra-line word marks (default true). ReviewPanel's optional
    * "Inline changes" toggle can turn them off without touching the diff text.
@@ -240,6 +242,7 @@ export function ReviewDiff({
   threads,
   showComments,
   activeAnchorKey = null,
+  activeRange = null,
   changeKey = null,
   findMarks,
   onCommentClick,
@@ -251,6 +254,15 @@ export function ReviewDiff({
   const numbered = useMemo(() => numberedHunks(files), [files]);
   const quotePaths = useMemo(() => reviewQuotePaths(diff, files, path, oldPath), [diff, files, path, oldPath]);
   const grouped = useMemo(() => groupThreadsByAnchor(threads), [threads]);
+  const savedRanges = useMemo(() => {
+    const keys = new Set<string>();
+    if (showComments) for (const { root } of threads) {
+      const span = root.anchor;
+      if (root.status !== 'current' || span?.endLine === undefined) continue;
+      for (let i = span.line; i <= span.endLine; i++) keys.add(reviewAnchorKey(span.side, i));
+    }
+    return keys;
+  }, [threads, showComments]);
   const grid = useMemo(() => split ? files.map((file) => file.hunks.map(reviewSplitRows)) : null, [files, split]);
   const view = useRef<HTMLDivElement>(null);
 
@@ -369,6 +381,9 @@ export function ReviewDiff({
                     hasComments && lineThreads.every((thread) => thread.resolved);
                   const openThreads = lineThreads.filter((thread) => !thread.resolved).length;
                   const active = activeAnchorKey === anchor.key;
+                  const inDraft = activeRange?.endLine !== undefined && anchor.side === activeRange.side &&
+                    anchor.line >= activeRange.line && anchor.line <= activeRange.endLine;
+                  const range = inDraft ? 'active' : savedRanges.has(anchor.key) ? 'saved' : undefined;
                   const sideSuffix = anchor.side === 'old' ? ' (old)' : '';
                   const label = `Comment on line ${anchor.line}${sideSuffix}`;
                   const countLabel = reviewCommentCountLabel(count);
@@ -440,6 +455,7 @@ export function ReviewDiff({
                         style={gridRow ? { gridRow, gridColumn } : undefined}
                         data-review-column={column}
                         data-review-anchor={anchor.key}
+                        data-review-range={range}
                         data-review-change={anchor.key === changeKey || undefined}
                         tabIndex={anchor.key === changeKey ? -1 : undefined}
                         data-review-anchor-side={anchor.side}
@@ -454,6 +470,11 @@ export function ReviewDiff({
                           }`}
                           data-review-comment-button={anchor.key}
                           data-review-comment-resolved={allResolved ? 'true' : 'false'}
+                          aria-keyshortcuts="Shift+Enter Shift+Space"
+                          aria-description={
+                            (inDraft ? 'In selected range. ' : range ? 'In a commented range. ' : '') +
+                            'Shift-click or press Shift+Enter to extend a new comment to this line.'
+                          }
                           aria-label={
                             hasComments
                               ? allResolved
@@ -468,7 +489,23 @@ export function ReviewDiff({
                                 : `${countLabel} on this line · ${openThreads} open — add another`
                               : `Add a comment on line ${anchor.line}`
                           }
-                          onClick={() => onCommentClick(anchor)}
+                          onMouseDown={event => {
+                            if (event.shiftKey && event.button === 0 && !event.ctrlKey && !event.metaKey &&
+                                !event.altKey) event.preventDefault();
+                          }}
+                          onClick={event => {
+                            if (event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+                              onCommentClick(anchor, true);
+                            } else onCommentClick(anchor);
+                          }}
+                          onKeyDown={event => {
+                            if (!event.shiftKey || event.ctrlKey || event.metaKey || event.altKey ||
+                                (event.key !== 'Enter' && event.key !== ' ')) return;
+                            event.preventDefault();
+                            event.stopPropagation();
+                            if (!event.repeat && !event.nativeEvent.isComposing && event.keyCode !== 229 &&
+                                !event.getModifierState('AltGraph')) onCommentClick(anchor, true);
+                          }}
                         >
                           {allResolved ? (
                             <Check size={11} strokeWidth={2.2} aria-hidden="true" />

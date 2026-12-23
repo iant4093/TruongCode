@@ -75,19 +75,22 @@ export async function copyToClipboard(
  * from an explicit Paste click/shortcut, never speculatively on load or on
  * menu open.
  */
-export async function readClipboardText(): Promise<string | null> {
+export async function readClipboardText(stillCurrent?: () => boolean): Promise<string | null> {
+  if (stillCurrent && !stillCurrent()) return null;
   if (isTauri()) {
     try {
       const text = await invoke<string>('read_clipboard_text');
-      if (typeof text === 'string') return text;
+      if (typeof text === 'string') return !stillCurrent || stillCurrent() ? text : null;
     } catch {
       // Older host / restricted mock: fall through to the WebView API.
     }
   }
+  // A failed native read may resolve after another editor has taken focus.
+  if (stillCurrent && !stillCurrent()) return null;
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
       const text = await navigator.clipboard.readText();
-      return typeof text === 'string' ? text : null;
+      return typeof text === 'string' && (!stillCurrent || stillCurrent()) ? text : null;
     }
   } catch {
     // Permission denied or unavailable.

@@ -1500,3 +1500,153 @@ describe('ReviewPanel — recover a discarded draft', () => {
     },
   );
 });
+
+describe('ReviewPanel range comments', () => {
+  const rows = (kind: 'active' | 'saved') => Array.from(
+    container.querySelectorAll<HTMLElement>(`[data-review-range="${kind}"]`), row => row.dataset.reviewAnchor,
+  );
+  function extend(key: string) {
+    act(() => {
+      lineButton(key).dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
+    });
+  }
+
+  it('extends around the initial row, preserves the editor and selection, and undoes a discarded range', async () => {
+    await renderPanel();
+    await openComposer('new:4');
+    const input = textarea();
+    typeInto(input, 'review this block');
+    input.setSelectionRange(1, 7, 'backward');
+    extend('new:2');
+    expect(textarea()).toBe(input);
+    expect(input.getAttribute('aria-label')).toBe('Comment on src/app.ts:2–4');
+    expect(composerEl()?.getAttribute('data-review-composer')).toBe('new:4');
+    expect(rows('active')).toEqual(['new:2', 'new:3', 'new:4']);
+    expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([1, 7, 'backward']);
+    expect(lineButton('new:3').getAttribute('aria-description')).toContain('In selected range');
+    expect(lineButton('new:3').getAttribute('aria-keyshortcuts')).toBe('Shift+Enter Shift+Space');
+    pressKey(lineButton('new:5'), 'Enter', { shiftKey: true });
+    expect(rows('active')).toEqual(['new:4', 'new:5']);
+    pressKey(lineButton('new:3'), ' ', { shiftKey: true });
+    expect(rows('active')).toEqual(['new:3', 'new:4']);
+    expect(input.value).toBe('review this block');
+    expect(document.activeElement).toBe(input);
+    pressKey(input, 'Escape');
+    await settle();
+    expect(rows('active')).toEqual([]);
+    expect(document.activeElement).toBe(lineButton('new:4'));
+    expect(stored()).toEqual([]);
+    click(undoDraft()!);
+    await settle();
+    expect(rows('active')).toEqual(['new:3', 'new:4']);
+    const restored = textarea();
+    expect([restored.value, restored.selectionStart, restored.selectionEnd, restored.selectionDirection])
+      .toEqual(['review this block', 1, 7, 'backward']);
+    click(composerAction('save-comment'));
+    await settle();
+    expect(rows('active')).toEqual([]);
+    expect(rows('saved')).toEqual(['new:3', 'new:4']);
+    expect(articles()).toHaveLength(1);
+    expect(thread('new:3')?.textContent).toContain('src/app.ts:3–4');
+    expect(thread('new:4')).toBeNull();
+    expect(document.activeElement).toBe(lineButton('new:3'));
+    click(toggleButton());
+    expect(rows('saved')).toEqual([]);
+    await remount();
+    expect(rows('saved')).toEqual(['new:3', 'new:4']);
+    expect(articles()).toHaveLength(1);
+  });
+
+  it('rejects cross-side, discontiguous, IME and repeated extensions without consuming text', async () => {
+    await renderPanel();
+    await openComposer('new:2');
+    const input = textarea();
+    typeInto(input, 'intact');
+    extend('new:4');
+    for (const invalid of ['old:2', 'new:1']) {
+      extend(invalid);
+      expect(composerEl()?.querySelector('[role="status"]')?.textContent).toContain('same side');
+      expect(rows('active')).toEqual(['new:2', 'new:3', 'new:4']);
+      expect(textarea()).toBe(input);
+    }
+    for (const init of [{ isComposing: true }, { repeat: true }, { keyCode: 229 }]) {
+      pressKey(lineButton('new:3'), 'Enter', { shiftKey: true, ...init });
+      expect(rows('active')).toEqual(['new:2', 'new:3', 'new:4']);
+    }
+    click(row(GONE_FILE.path));
+    click(sourceTab('branch'));
+    expect(textarea()).toBe(input);
+    expect(input.value).toBe('intact');
+    extend('new:2');
+    expect(rows('active')).toEqual([]);
+    expect(input.getAttribute('aria-label')).toBe('Comment on src/app.ts:2');
+    expect(composerEl()?.querySelector('.review-comment-range-hint')).toBeNull();
+    click(composerAction('save-comment'));
+    await settle();
+    expect(stored()[0]).not.toHaveProperty('endLine');
+  });
+
+  it('quotes removed lines in order and keeps a saved range fixed while editing', async () => {
+    await renderPanel();
+    click(row(GONE_FILE.path));
+    await openComposer('old:2');
+    extend('old:1');
+    typeInto(textarea(), 'restore both');
+    click(composerAction('save-comment'));
+    await settle();
+    const [note] = stored();
+    expect(note).toMatchObject({
+      side: 'old', line: 1, endLine: 2, lineText: 'const gone = 1;\nconst goneToo = 2;',
+    });
+    click(commentAction(note.id, 'quote'));
+    expect(onQuote).toHaveBeenCalledWith({
+      role: 'review-comment', text: note.lineText + '\nComment: restore both',
+      turnId: '', messageId: null, detail: 'src/gone.ts:1–2 (old)',
+    });
+    click(commentAction(note.id, 'edit'));
+    typeInto(textarea(), 'restore these');
+    extend('old:2');
+    expect(textarea().getAttribute('aria-label')).toContain('src/gone.ts:1–2 (old)');
+    expect(composerEl()?.textContent).toContain('Only new comments');
+    click(composerAction('save-comment'));
+    await settle();
+    expect(stored()[0]).toMatchObject({ body: 'restore these', endLine: 2, lineText: note.lineText });
+  });
+
+  it('keeps exact stored code after an interior edit and detaches on a different source', async () => {
+    await renderPanel();
+    await openComposer('new:2');
+    extend('new:4');
+    typeInto(textarea(), 'original');
+    click(composerAction('save-comment'));
+    await settle();
+    const [note] = stored();
+    vi.mocked(reviewChanges).mockResolvedValue(makeReview([{ ...APP_FILE, diff: APP_DIFF.replace('return `', 'return changed `') }]));
+    await rerender({ refreshKey: 9 });
+    expect(rows('saved')).toEqual([]);
+    expect(articles()[0].dataset.reviewCommentStatus).toBe('changed');
+    expect(articles()[0].textContent).toContain('Range changed');
+    click(commentAction(note.id, 'quote'));
+    expect(onQuote).toHaveBeenCalledWith(expect.objectContaining({ text: note.lineText + '\nComment: original' }));
+    vi.mocked(reviewChanges).mockResolvedValue(REVIEW);
+    click(sourceTab('uncommitted'));
+    await settle();
+    expect(articles()[0].dataset.reviewCommentStatus).toBe('detached');
+    expect(rows('saved')).toEqual([]);
+    expect(stored()).toEqual([note]);
+  });
+
+  it.each([
+    [{ ...APP_FILE, truncated: true }, 'truncated'],
+    [{ ...APP_FILE, diff: APP_DIFF.replace('const prefix', 'x'.repeat(510)) }, '400 characters'],
+  ] as const)('refuses partial excerpts on %s', async (file, warning) => {
+    vi.mocked(reviewChanges).mockResolvedValue(makeReview([file]));
+    await renderPanel();
+    await openComposer('new:2');
+    extend('new:3');
+    expect(rows('active')).toEqual([]);
+    expect(composerEl()?.querySelector('.review-comment-range-hint')?.textContent).toContain(warning);
+    expect(textarea().getAttribute('aria-label')).toBe('Comment on src/app.ts:2');
+    expect(stored()).toEqual([]);
+  });
+});

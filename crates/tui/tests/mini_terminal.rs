@@ -6591,3 +6591,60 @@ async fn terminal_question_shortcuts_keep_the_custom_answer_and_require_a_separa
         server.shutdown().await;
     }
 }
+
+#[test]
+fn terminal_short_message_jumps_repaint_each_target_and_return_to_the_live_prompt() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut term = if mini {
+            Pty::launch(root.path(), "http://127.0.0.1:1", &["--replay-limit", "8"])
+        } else {
+            Pty::launch_mode(root.path(), "http://127.0.0.1:1", &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        // All four messages fit on one page. Each jump must repaint
+        // its target even on a terminal far taller than the chat.
+        let previous = b"\x1b[5;3~";
+        let next = b"\x1b[6;3~";
+        for (key, first, omitted) in [
+            (previous, "RECENT_REPLY", "private_followup"),
+            (previous, "private_followup", "older_reply"),
+            (previous, "older_reply", "private_question"),
+            (next, "private_followup", "older_reply"),
+            (next, "RECENT_REPLY", "private_followup"),
+        ] {
+            let start = term.mark;
+            term.send(key);
+            term.wait(first);
+            if first != "RECENT_REPLY" {
+                term.wait("RECENT_REPLY");
+            }
+            term.wait("\x1b[?25h");
+            let delta = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+            assert!(!delta.contains(omitted), "{delta}");
+        }
+        term.send(b"\x1b[1;5F"); // Ctrl+End
+        if mini {
+            term.wait(LEAVE);
+            term.wait("Scrollback on");
+        } else {
+            term.wait("private_question");
+            term.wait("RECENT_REPLY");
+        }
+        term.shutdown();
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("private_question") && !primary.contains("private_followup"));
+        for reply in ["RECENT_REPLY", "older_reply"] {
+            assert_eq!(
+                primary.matches(reply).count(),
+                usize::from(mini),
+                "{primary}"
+            );
+        }
+    }
+}

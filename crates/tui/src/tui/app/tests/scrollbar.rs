@@ -288,3 +288,144 @@ async fn scrollbar_repaint_discards_stale_grips_and_unpainted_tracks() {
     assert!(host.state.follow_latest);
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn message_jumps_align_short_tails_and_manual_scrolling_moves_from_the_painted_row() {
+    use super::fork_picker::draw;
+    let provider = MockAnthropic::start().await;
+    for mini in [true, false] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(8);
+        host.state.composer.set_text("local draft");
+        host.state.transcript = vec![
+            TranscriptEntry::User {
+                text: "FIRST_PROMPT".into(),
+            },
+            TranscriptEntry::Assistant {
+                message_id: Uuid::new_v4(),
+                text: "EARLY_REPLY".into(),
+            },
+            TranscriptEntry::User {
+                text: "LAST_PROMPT".into(),
+            },
+            TranscriptEntry::Assistant {
+                message_id: Uuid::new_v4(),
+                text: "FINAL_REPLY".into(),
+            },
+        ];
+        let page = draw(&mut host, 92, 28);
+        assert!(page.contains("FIRST_PROMPT") && page.contains("FINAL_REPLY"));
+        assert_eq!(host.state.viewport_padding, 0);
+        host_key(&mut host, KeyCode::PageUp, KeyModifiers::ALT).await;
+        for (width, height) in [(92, 28), (43, 13), (110, 30)] {
+            let screen = draw(&mut host, width, height);
+            assert!(
+                screen.contains("FINAL_REPLY") && !screen.contains("LAST_PROMPT"),
+                "{screen}"
+            );
+            assert_eq!(host.state.viewport_entry, Some(3));
+            assert_eq!(host.state.viewport_line, 0);
+            assert!((1..host.state.viewport_rows).contains(&host.state.viewport_padding));
+        }
+        let pad = host.state.viewport_padding;
+        host.state.scroll_up(1);
+        draw(&mut host, 110, 30);
+        assert_eq!(host.state.viewport_padding, pad - 1);
+        assert_eq!(host.state.viewport_entry, Some(2));
+        host.state.scroll_down(1);
+        assert!(draw(&mut host, 110, 30).contains("FIRST_PROMPT"));
+        assert!(host.state.follow_latest);
+        assert_eq!(host.state.viewport_padding, 0);
+
+        host_key(&mut host, KeyCode::End, KeyModifiers::ALT).await;
+        let last = draw(&mut host, 110, 30);
+        assert!(last.contains("LAST_PROMPT") && last.contains("FINAL_REPLY"));
+        assert!(!last.contains("EARLY_REPLY"));
+        assert_eq!(host.state.viewport_entry, Some(2));
+        host_key(&mut host, KeyCode::PageUp, KeyModifiers::ALT).await;
+        let previous = draw(&mut host, 110, 30);
+        assert!(previous.contains("EARLY_REPLY") && !previous.contains("FIRST_PROMPT"));
+        assert_eq!(host.state.viewport_entry, Some(1));
+        host_key(&mut host, KeyCode::PageDown, KeyModifiers::ALT).await;
+        assert_eq!(draw(&mut host, 110, 30), last);
+        host.state.transcript.push(TranscriptEntry::Assistant {
+            message_id: Uuid::new_v4(),
+            text: "new output ".repeat(230),
+        });
+        let grown = draw(&mut host, 110, 30);
+        assert!(grown.contains("LAST_PROMPT") && !grown.contains("EARLY_REPLY"));
+        assert_eq!(host.state.viewport_entry, Some(2));
+        assert_eq!(host.state.viewport_padding, 0);
+        // Mini can fit this exact tail with no unused rows. Verify the
+        // full offset, then keep the same text and shorten the window.
+        let wrapped =
+            render::transcript_lines(&host.state, host.state.transcript_width, &Theme::default()).0;
+        let start = wrapped
+            .iter()
+            .position(|line| line.to_string().contains("LAST_PROMPT"))
+            .unwrap()
+            - usize::from(!mini);
+        let height = host.state.viewport_rows;
+        let offset = wrapped.len() - start - height;
+        assert_eq!(host.state.scroll_back, offset);
+        assert!(draw(&mut host, 110, 16).contains("LAST_PROMPT"));
+        assert_eq!(host.state.viewport_entry, Some(2));
+        assert_eq!(
+            host.state.scroll_back,
+            offset + height - host.state.viewport_rows
+        );
+        assert!(host.state.scroll_back > 0);
+        host_key(&mut host, KeyCode::End, KeyModifiers::CONTROL).await;
+        draw(&mut host, 110, 30);
+        assert!(host.state.follow_latest && host.state.navigation_cursor.is_none());
+        assert_eq!(host.state.scroll_back, 0);
+        assert_eq!(host.state.composer.text(), "local draft");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn message_jump_padding_yields_to_the_painted_track_and_session_refresh() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    rows(&mut host, 32);
+    let session = host
+        .runtime
+        .repository
+        .get_session(host.session_id)
+        .unwrap()
+        .unwrap();
+    host.state.adjacent_prompt(false);
+    let grip = thumb(&mut host, 80, 23);
+    let extra = host.state.viewport_padding;
+    assert!(extra > 0);
+    assert_eq!(host.state.viewport_entry, Some(31));
+    let page = host.state.viewport_rows;
+    assert!(pointer(&mut host, DOWN, 79, grip[0] - 1).await);
+    thumb(&mut host, 80, 23);
+    assert_eq!(host.state.viewport_padding, 0);
+    assert_eq!(host.state.scroll_back, page - extra);
+    host.state.follow_latest();
+    host.state.adjacent_prompt(false);
+    let grip = thumb(&mut host, 80, 23);
+    assert!(!pointer(&mut host, DOWN, 79, grip[0]).await);
+    assert!(pointer(&mut host, DRAG, 79, 0).await);
+    thumb(&mut host, 80, 23);
+    assert_eq!(host.state.viewport_entry, Some(0));
+    assert_eq!(host.state.scroll_back, max_scroll(&host, 80));
+    assert_eq!(host.state.viewport_padding, 0);
+    host.state.follow_latest();
+    host.state.adjacent_prompt(false);
+    thumb(&mut host, 80, 23);
+    assert!(host.state.viewport_padding > 0);
+    let messages = [Message::text(host.session_id, Role::User, "replacement", 1)];
+    host.state.begin_session(&session, &messages);
+    assert_eq!(host.state.viewport_padding, 0);
+    assert!(host.state.navigation_cursor.is_none() && host.state.follow_latest);
+    assert!(super::fork_picker::draw(&mut host, 80, 23).contains("replacement"));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

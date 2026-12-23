@@ -6,7 +6,8 @@ import { App } from '../App';
 import { pasteIntoField, setFieldValue } from '../lib/fieldEdit';
 import { loadQueueStore, queueForSession } from '../lib/followups';
 import { draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
-import { snapshot, SESSION_ID } from './fixtures';
+import * as clipboardApi from '../lib/clipboard';
+import { session, snapshot, SESSION_ID, SESSION_ID_2 } from './fixtures';
 
 const bridge = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => bridge);
@@ -65,10 +66,16 @@ beforeEach(() => {
   root = createRoot(host);
 });
 
-async function mount(busy = false, reject = false) {
+async function mount(busy = false, reject = false, anotherChat = false) {
+  const other = session({ id: SESSION_ID_2, title: 'Another draft' });
+  const sessions = anotherChat ? [session(), other] : [session()];
   bridge.invoke.mockReset().mockImplementation(async (name) => {
     switch (name) {
-      case 'bootstrap': return snapshot({ busy, running_session_id: busy ? SESSION_ID : null,
+      case 'load_session':
+      case 'open_session_anywhere':
+        if (!anotherChat) throw new Error('Unexpected session change');
+        return snapshot({ session: other, sessions });
+      case 'bootstrap': return snapshot({ sessions, busy, running_session_id: busy ? SESSION_ID : null,
         running_session_ids: busy ? [SESSION_ID] : [] });
       case 'send_prompt':
         if (reject) throw new Error('untrusted native rejection');
@@ -94,6 +101,47 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
+
+it.each(['current', 'edit-undo', 'switch-chat'])(
+  'delivers a delayed Paste to exactly the reviewed composer (%s)', async (action) => {
+    await mount(false, false, true);
+    const text = 'keep this draft';
+    await edit(text);
+    field().setSelectionRange(5, 9);
+    let done!: (text: string) => void;
+    const read = vi.spyOn(clipboardApi, 'readClipboardText').mockImplementationOnce(
+      () => new Promise<string>((resolve) => { done = resolve; }),
+    );
+    await key('F10', { shiftKey: true });
+    expect(read).not.toHaveBeenCalled();
+    const item = document.querySelector<HTMLButtonElement>('[data-context-menu="context-menu-edit"] [data-menu-item="paste"]');
+    expect(item).not.toBeNull();
+    await act(async () => { item!.click(); });
+    expect(read).toHaveBeenCalledExactlyOnceWith(expect.any(Function));
+    const current = read.mock.calls[0][0]!;
+    expect(current()).toBe(true);
+    if (action === 'switch-chat') {
+      await click('.session-row[data-session-id="' + SESSION_ID_2 + '"]');
+      expect(get('.session-row.is-active')?.dataset.sessionId).toBe(SESSION_ID_2);
+      await edit(text);
+      field().setSelectionRange(5, 9);
+    }
+    if (action === 'edit-undo') {
+      await edit('a temporary edit');
+      await edit(text);
+      field().setSelectionRange(5, 9);
+    }
+    expect(current()).toBe(action === 'current');
+    await act(async () => done(large));
+    expect(read).toHaveBeenCalledOnce();
+    expect(field().value).toBe(text);
+    expect(Boolean(card())).toBe(action === 'current');
+    expect(host.textContent).not.toContain('actual clipboard body');
+    expect(JSON.stringify(localStorage)).not.toContain('actual clipboard body');
+    expect(loadQueueStore()).toEqual({});
+    expect(send()).toEqual([]);
+  },
+);
 
 it.each(['send', 'steer', 'queue'])('keeps a native large edit and exact %s text while compact', async (mode) => {
   await mount(mode !== 'send');

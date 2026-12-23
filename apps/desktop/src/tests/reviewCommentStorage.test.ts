@@ -132,3 +132,18 @@ it.each([['lost', undefined, 'rc-old'], ['replica', 'rc-new', 'rc-old'], ['legac
     expect(saved.revision).toMatch(/^rc-[a-z0-9-]+$/i);
     expect(advance).toHaveBeenLastCalledWith(saved.revision);
   });
+
+it('retains mixed single and range comments and refuses stale edits to a changed span', () => {
+  const span = { ...root, endLine: 8, lineText: 'one\ntwo' };
+  const widened = { ...span, endLine: 9, lineText: 'one\ntwo\nthree' };
+  const { values, target, rows } = storage([span, other]);
+  expect(writeReviewChanges([other], [{ ...other, body: 'other edit' }], null, target).ok).toBe(true);
+  expect(rows()[0]).toEqual(span);
+  values.set(KEY, record([widened, other]));
+  for (const local of [root, span]) {
+    expect(writeReviewChanges([local], [{ ...local, body: 'stale' }], null, target).ok).toBe(false);
+    expect(values.get(KEY)).toBe(record([widened, other]));
+  }
+  expect(writeReviewChanges([widened], [{ ...widened, body: 'checked' }], null, target).ok).toBe(true);
+  expect(rows()[0]).toEqual({ ...widened, body: 'checked' });
+});

@@ -1299,3 +1299,28 @@ describe('ReviewPanel — thread counts, outdated/detached threads and migration
     expect(threadEl(rootId)?.getAttribute('data-review-thread-reply-count')).toBe('1');
   });
 });
+
+it('retains a single range thread through replies, quotes, resolve and visibility changes', async () => {
+  await renderPanel();
+  await openComposer('new:3');
+  pressKey(lineButton('new:2'), 'Enter', { shiftKey: true });
+  typeInto(textarea(), 'why both?');
+  click(composerAction('save-comment'));
+  await settle();
+  const [note] = stored();
+  const reply = await addReply(note.id, 'because');
+  expect(stored()[1]).toMatchObject({ line: 2, endLine: 3, lineText: note.lineText });
+  expect(qa('[data-review-range="saved"]')).toHaveLength(2);
+  expect(qa('[data-review-comment-thread]')).toHaveLength(1);
+  click(commentAction(reply, 'quote'));
+  expect(onQuote).toHaveBeenCalledWith(expect.objectContaining({
+    detail: 'src/app.ts:2–3 (reply)', text: note.lineText + '\nReply to You: why both?\nReply: because',
+  }));
+  click(commentAction(note.id, 'resolve'));
+  await settle();
+  expect(qa('[data-review-range="saved"]')).toHaveLength(2);
+  click(showResolvedToggle());
+  expect(qa('[data-review-range="saved"]')).toHaveLength(0);
+  click(showResolvedToggle());
+  expect(qa('[data-review-range="saved"]')).toHaveLength(2);
+});

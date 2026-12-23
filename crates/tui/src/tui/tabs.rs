@@ -439,6 +439,7 @@ impl AppState {
         if let Some(saved) = self.tabs.enter(record) {
             self.composer = saved.composer;
             self.pending_files = saved.files;
+            self.viewport_padding = 0;
             self.scroll_back = saved.scroll_back;
             self.follow_latest = self.scroll_back == 0;
         }

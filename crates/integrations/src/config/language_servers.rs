@@ -4,6 +4,8 @@
 //! For example, put the following in the trusted config.toml to enable an
 //! already installed server for Go:
 //! ```toml
+//! [lsp]
+//! tool = true # optional, expose navigation as well as diagnostics
 //! [lsp.go]
 //! command = ["gopls"]
 //! extensions = [".go"]
@@ -167,7 +169,20 @@ pub(super) fn resolve(
     project: Option<Value>,
     path: &Path,
 ) -> Result<LspConfig, ConfigError> {
+    // Only the real process environment counts, never a workspace env file.
+    let preference = std::env::var("OPENCODE_EXPERIMENTAL_LSP_TOOL").ok();
+    resolve_with_tool(global, project, path, preference.as_deref())
+}
+
+fn resolve_with_tool(
+    global: Option<Value>,
+    project: Option<Value>,
+    path: &Path,
+    process_preference: Option<&str>,
+) -> Result<LspConfig, ConfigError> {
     let mut config = LspConfig::default().without_root();
+    config.navigation_enabled =
+        process_preference.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let invalid = |message: &str| ConfigError::Invalid {
         path: path.to_owned(),
         message: message.to_owned(),
@@ -176,7 +191,12 @@ pub(super) fn resolve(
     match global {
         Some(Value::Boolean(false)) => config.servers.clear(),
         Some(Value::Boolean(true)) | None => (),
-        Some(Value::Table(entries)) => {
+        Some(Value::Table(mut entries)) => {
+            // A table named `tool` remains a normal custom server.
+            if let Some(flag) = entries.get("tool").and_then(Value::as_bool) {
+                config.navigation_enabled = flag;
+                entries.remove("tool");
+            }
             if entries.len() > MAX_SERVERS {
                 return Err(invalid("Too many LSP server definitions (limit 32)."));
             }
@@ -212,6 +232,9 @@ pub(super) fn resolve(
         Some(Value::Boolean(false)) => config.servers.clear(),
         Some(Value::Table(entries)) => {
             // Never deserialize any project command, arguments or environment.
+            if entries.get("tool").and_then(Value::as_bool) == Some(false) {
+                config.navigation_enabled = false;
+            }
             for (name, value) in entries {
                 if let Some(key) = builtin(&name)
                     .or_else(|| names.get(&name).copied())
@@ -223,6 +246,7 @@ pub(super) fn resolve(
         }
         _ => {}
     }
+    config.navigation_enabled &= !config.servers.is_empty();
     Ok(config)
 }
 
@@ -238,6 +262,50 @@ mod tests {
             settings(project),
             Path::new("config.toml"),
         )
+    }
+
+    #[test]
+    fn navigation_is_trusted_opt_in_and_projects_can_only_veto() {
+        let yes = "[lsp]\ntool=true";
+        let no = "[lsp]\ntool=false";
+        for (global, project, env, enabled) in [
+            ("", "", None, false),
+            ("", yes, None, false),
+            ("", "", Some("TrUe"), true),
+            ("", "", Some("not-true"), false),
+            (no, yes, Some("1"), false),
+            (yes, "", None, true),
+            (yes, no, Some("1"), false),
+            (yes, "lsp=false", None, false),
+            ("lsp=false", yes, Some("true"), false),
+            (
+                "[lsp]\nrust=false\npython=false\ntypescript=false\ntool=true",
+                yes,
+                None,
+                false,
+            ),
+        ] {
+            let config = resolve_with_tool(
+                settings(global),
+                settings(project),
+                Path::new("config.toml"),
+                env,
+            )
+            .unwrap();
+            assert_eq!(
+                config.navigation_enabled, enabled,
+                "{global} / {project} / {env:?}"
+            );
+        }
+        let global = "[lsp.tool]\ncommand=['test-server']\nextensions=['tool']";
+        assert!(load(global, "")
+            .unwrap()
+            .route(Path::new("file.tool"))
+            .is_some());
+        assert!(load(global, no)
+            .unwrap()
+            .route(Path::new("file.tool"))
+            .is_none());
     }
 
     #[test]

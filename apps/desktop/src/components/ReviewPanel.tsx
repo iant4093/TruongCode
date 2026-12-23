@@ -160,8 +160,8 @@ import {
   formatReviewCommentTimestamp,
   isReviewReply,
   MAX_REVIEW_COMMENT_BODY,
+  MAX_REVIEW_COMMENT_LINE_TEXT,
   nextReviewCommentId,
-  normalizeCommentPath,
   removeReviewComment,
   replyToComment,
   reviewCommentCounts,
@@ -183,6 +183,7 @@ import {
   type ReviewThread,
 } from '../lib/reviewComments';
 import { useReviewDraftUndo, type ReviewComposerState } from '../lib/reviewDraftUndo';
+import { indexReviewRanges } from '../lib/reviewRanges';
 import { useReviewCommentStorage } from '../lib/reviewCommentStorage';
 import { resolveToolChange, type ToolChangeRequest } from '../lib/toolChange';
 import { exactFileReview, matchesFilesRequest, unavailableFileReview, type FilesReviewRequest } from '../lib/reviewFile';
@@ -712,8 +713,10 @@ export function ReviewPanel({
     () =>
       selected === null
         ? []
-        : resolveReviewComments(workspaceComments, selected.path, selectedAnchors),
-    [workspaceComments, selected, selectedAnchors],
+        : resolveReviewComments(workspaceComments, selected.path, selectedAnchors, {
+            source, sessionId, truncated: selected.truncated,
+          }),
+    [workspaceComments, selected, selectedAnchors, source, sessionId],
   );
   // T97: one-level threads (root + replies) for the selected file, then the
   // "Show resolved" filter. ReviewDiff + the detached section only ever see
@@ -773,15 +776,15 @@ export function ReviewPanel({
       return next.size === previous.size ? previous : next;
     });
   }, [workspaceRootKey]);
-  // The line highlighted as the comment target: a new root composer uses its
-  // anchor; a reply composer uses its thread root's current anchor.
+  // Keep the editor mounted at the initial click, even when a reversed
+  // selection will attach the saved thread to an earlier line.
   const composerAnchorKey =
     composer === null
       ? null
       : composer.mode === 'reply'
         ? (threads.find((thread) => thread.root.comment.id === composer.parentId)?.root.anchor
             ?.key ?? null)
-        : (composer.anchor?.key ?? null);
+        : composer.mode === 'new' ? composer.targetKey : (composer.anchor?.key ?? null);
 
   // --- T92: collapse state + patch builds ----------------------------------
   const collapsibleFiles = useMemo(
@@ -921,7 +924,23 @@ export function ReviewPanel({
     setFocusRequest(null);
   }, [focusRequest]);
 
-  const openComposerForLine = (anchor: ReviewAnchorLine) => {
+  const openComposerForLine = (anchor: ReviewAnchorLine, extend = false) => {
+    if (extend && composer) {
+      const span = composer.mode === 'new' && selected && !selected.truncated
+        ? indexReviewRanges(selectedAnchors)(composer.targetKey, anchor.key)
+        : null;
+      if (span && span !== 'limit') {
+        setComposer({ ...composer, anchor: span, detailLabel: reviewCommentLineLabel(span), rangeHint: undefined });
+      } else {
+        const rangeHint = composer.mode !== 'new' ? 'Only new comments can select a range.'
+          : selected?.truncated ? 'Ranges are unavailable on a truncated diff.'
+          : span === 'limit' ? `Choose a shorter range of at most ${MAX_REVIEW_COMMENT_LINE_TEXT} characters.`
+          : 'Choose consecutive lines on the same side of one diff hunk.';
+        setComposer({ ...composer, rangeHint });
+      }
+      textareaRef.current?.focus();
+      return;
+    }
     if (composer !== null && composer.mode === 'new' && composer.targetKey === anchor.key) {
       textareaRef.current?.focus();
       return;
@@ -936,11 +955,7 @@ export function ReviewPanel({
       commentId: null,
       replyToId: null,
       parentId: null,
-      detailLabel: reviewCommentLineLabel({
-        path: normalizeCommentPath(anchor.path),
-        line: anchor.line,
-        side: anchor.side,
-      }),
+      detailLabel: reviewCommentLineLabel(anchor),
       body: '',
       error: '',
     });
@@ -1037,7 +1052,7 @@ export function ReviewPanel({
       }
     }
     if (active.anchor !== null) {
-      setFocusRequest({ kind: 'line', key: active.anchor.key });
+      setFocusRequest({ kind: 'line', key: active.mode === 'new' ? active.targetKey : active.anchor.key });
     } else {
       diffRef.current?.focus({ preventScroll: true });
     }
@@ -1047,7 +1062,7 @@ export function ReviewPanel({
     setComposer((current) =>
       current === null || (current.body === body && current.error.length === 0)
         ? current
-        : { ...current, body, error: '' },
+        : { ...current, body, error: '', rangeHint: undefined },
     );
   };
 
@@ -1717,7 +1732,7 @@ export function ReviewPanel({
       >
         <div className="review-comment-composer-head">
           <span className="review-comment-composer-title">{composerTitle}</span>
-          <span className="review-comment-composer-loc mono" title={active.detailLabel}>
+          <span className="review-comment-composer-loc mono" title={active.detailLabel} aria-live="polite">
             {active.detailLabel}
           </span>
         </div>
@@ -1735,6 +1750,7 @@ export function ReviewPanel({
           onChange={(event) => updateComposerBody(event.target.value)}
           onKeyDown={onComposerKeyDown}
         />
+        {active.rangeHint && <span className="review-comment-range-hint" role="status">{active.rangeHint}</span>}
         {error.length > 0 && (
           <div className="review-comment-error" id={errorId} role="alert" data-review-comment-error>
             <AlertTriangle size={11} aria-hidden="true" />
@@ -1751,6 +1767,7 @@ export function ReviewPanel({
             </span>
             <span className="review-comment-hint muted" aria-hidden="true">
               ⌘/Ctrl+Enter to save · Esc to cancel
+              {active.mode === 'new' && !selected?.truncated && ' · Shift-click a line button to extend'}
             </span>
           </div>
           <div className="review-comment-composer-actions">
@@ -2114,7 +2131,7 @@ export function ReviewPanel({
       {composer !== null &&
       composer.mode === 'new' &&
       composer.anchor !== null &&
-      composer.anchor.key === anchor.key
+      composer.targetKey === anchor.key
         ? renderComposer()
         : null}
     </>
@@ -2964,6 +2981,7 @@ export function ReviewPanel({
                           changeKey={changeKey}
                           findMarks={marks}
                           activeAnchorKey={composerAnchorKey}
+                          activeRange={composer?.mode === 'new' ? composer.anchor : null}
                           onCommentClick={openComposerForLine}
                           renderCommentSlot={renderCommentSlot}
                         />

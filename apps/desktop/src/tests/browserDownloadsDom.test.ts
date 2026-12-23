@@ -2374,6 +2374,151 @@ describe('browser address and focus', () => {
     expect(document.activeElement).toBe(field());
   });
 
+  it.each(['editor', 'navigation', 'tab', 'scope', 'hidden'])(
+    'retires a delayed address Paste after a change of %s', async (reason) => {
+      await renderPanel(initial, { quoteScope: 'chat-A' });
+      edit();
+      context();
+      let finish!: (text: string) => void;
+      const read = vi.spyOn(clipboard, 'readClipboardText').mockImplementationOnce(
+        () => new Promise<string>((resolve) => { finish = resolve; }),
+      );
+      const other = document.createElement('textarea');
+      other.value = 'Unrelated';
+      document.body.append(other);
+      try {
+        expect(read).not.toHaveBeenCalled();
+        click(menu()!.querySelector('[data-menu-item="paste"]')!);
+        expect(read).toHaveBeenCalledExactlyOnceWith(expect.any(Function));
+        const current = read.mock.calls[0][0]!;
+        expect(current()).toBe(true);
+        await act(async () => {
+          if (reason === 'editor') other.focus();
+          if (reason === 'navigation') lastStateHandler?.({ ...initial, sequence: 11, navigation: 8 });
+          if (reason === 'tab') lastStateHandler?.(second);
+          if (reason === 'scope' || reason === 'hidden') root.render(createElement(BrowserPanel, {
+            active: reason === 'scope', open: reason === 'scope', onClose: vi.fn(),
+            quoteScope: reason === 'scope' ? 'chat-B' : 'chat-A',
+          }));
+        });
+        await settle();
+        const before = field()?.value;
+        const focus = document.activeElement;
+        await act(async () => finish('Never insert this'));
+        await settle();
+        expect(field()?.value).toBe(before);
+        expect(current()).toBe(false);
+        expect(other.value).toBe('Unrelated');
+        expect(document.activeElement).toBe(focus);
+        expect(navigateBrowser).not.toHaveBeenCalled();
+      } finally {
+        other.remove();
+      }
+    },
+  );
+
+  it.each(['navigate', 'switch-back'])('rejects stale fallback in the same native event batch (%s)', async (action) => {
+    await renderPanel(initial);
+    edit();
+    context();
+    let finish!: (text: string) => void;
+    const read = vi.spyOn(clipboard, 'readClipboardText').mockImplementationOnce(
+      () => new Promise<string>((resolve) => { finish = resolve; }),
+    );
+    click(menu()!.querySelector('[data-menu-item="paste"]')!);
+    const current = read.mock.calls[0][0]!;
+    expect(current()).toBe(true);
+    let validInBatch = true;
+    act(() => {
+      if (action === 'navigate') lastStateHandler?.({ ...initial, sequence: 11, navigation: 8 });
+      else {
+        lastStateHandler?.(second);
+        lastStateHandler?.({ ...initial, sequence: 12 });
+      }
+      validInBatch = current();
+    });
+    await act(async () => finish('unrelated'));
+    expect(validInBatch).toBe(false);
+    expect(field().value).toBe(draft);
+  });
+
+  it('allows a new address Paste after switching back and receiving a title-only update', async () => {
+    await renderPanel(initial);
+    act(() => {
+      lastStateHandler?.(second);
+      lastStateHandler?.({ ...initial, sequence: 12 });
+    });
+    await settle();
+    edit();
+    context();
+    let finish!: (text: string) => void;
+    const read = vi.spyOn(clipboard, 'readClipboardText').mockImplementationOnce(
+      () => new Promise<string>((resolve) => { finish = resolve; }),
+    );
+    click(menu()!.querySelector('[data-menu-item="paste"]')!);
+    expect(read).toHaveBeenCalledExactlyOnceWith(expect.any(Function));
+    act(() => lastStateHandler?.({ ...initial, sequence: 13, title: 'Same page' }));
+    await settle();
+    expect(read.mock.calls[0][0]!()).toBe(true);
+    await act(async () => finish('fresh'));
+    expect(field().value).toBe('https://fresh.org/another-draft');
+    expect(document.activeElement).toBe(field());
+    expect(navigateBrowser).not.toHaveBeenCalled();
+  });
+
+  it.each(['copy', 'cut'])('rejects a delayed %s after navigation retains the address selection', async (action) => {
+    await renderPanel(initial);
+    edit();
+    context();
+    let finish!: (success: boolean) => void;
+    vi.mocked(clipboard.copyToClipboard).mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => { finish = resolve; }),
+    );
+    click(menu()!.querySelector('[data-menu-item="' + action + '"]')!);
+    expect(clipboard.copyToClipboard).toHaveBeenCalledExactlyOnceWith('example', expect.any(Function));
+    const current = vi.mocked(clipboard.copyToClipboard).mock.calls[0][1]!;
+    expect(current()).toBe(true);
+    act(() => lastStateHandler?.({ ...initial, sequence: 11, navigation: 8 }));
+    await settle();
+    expect([field().value, field().selectionStart, field().selectionEnd]).toEqual([draft, 8, 15]);
+    expect(current()).toBe(false);
+    const focus = document.activeElement;
+    await act(async () => finish(action === 'cut'));
+    expect(document.activeElement).toBe(focus);
+    expect(field().value).toBe(draft);
+    expect(navigateBrowser).not.toHaveBeenCalled();
+  });
+
+  it('does not retry a denied native clipboard read on a new address owner with the same text', async () => {
+    await renderPanel(initial);
+    const native = Object.getOwnPropertyDescriptor(window, '__TAURI_INTERNALS__');
+    const api = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    let deny!: () => void;
+    const invoke = vi.fn(() => new Promise((_, reject) => { deny = () => reject(new Error('denied')); }));
+    const readText = vi.fn().mockResolvedValue('unrelated');
+    try {
+      Object.defineProperty(window, '__TAURI_INTERNALS__', { value: { invoke }, configurable: true });
+      Object.defineProperty(navigator, 'clipboard', { value: { readText }, configurable: true });
+      edit();
+      context();
+      expect(invoke).not.toHaveBeenCalled();
+      click(menu()!.querySelector('[data-menu-item="paste"]')!);
+      expect(invoke).toHaveBeenCalledExactlyOnceWith('read_clipboard_text', {}, undefined);
+      act(() => lastStateHandler?.({ ...initial, sequence: 11, navigation: 8 }));
+      await settle();
+      expect([field().value, field().selectionStart, field().selectionEnd]).toEqual([draft, 8, 15]);
+      await act(async () => deny());
+      expect(readText).not.toHaveBeenCalled();
+      expect(field().value).toBe(draft);
+      expect(navigateBrowser).not.toHaveBeenCalled();
+    } finally {
+      if (native) Object.defineProperty(window, '__TAURI_INTERNALS__', native);
+      else Reflect.deleteProperty(window, '__TAURI_INTERNALS__');
+      if (api) Object.defineProperty(navigator, 'clipboard', api);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    }
+  });
+
   it.each(['copy', 'cut'])('leaves a newly focused editor alone after delayed address %s', async (action) => {
     await renderPanel(initial);
     edit();

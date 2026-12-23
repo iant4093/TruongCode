@@ -16,6 +16,8 @@ export interface ReviewComposerState {
   parentId: string | null;
   /** Human `path:line` (original anchor for edits) shown in the composer head. */
   detailLabel: string;
+  /** Invalid extension leaves the original target and text untouched. */
+  rangeHint?: string;
   body: string;
   /** Validation error from the last save attempt (cleared on edit). */
   error: string;

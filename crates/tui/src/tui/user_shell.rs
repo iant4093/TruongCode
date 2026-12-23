@@ -40,8 +40,7 @@ impl Host {
         self.state.followups.pause();
         self.state.busy = true;
         self.state.cancelling = false;
-        self.state.follow_latest = true;
-        self.state.scroll_back = 0;
+        self.state.follow_latest();
         self.job_seq = self.job_seq.wrapping_add(1);
         let job_id = self.job_seq;
         self.active_job = Some(job_id);

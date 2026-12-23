@@ -26,6 +26,7 @@ use super::protocol::{
     encode_frame, initialize_params, normalize_publish, notification_message, request_message,
     response_message, sync_kind_from_result, FrameDecoder,
 };
+use super::symbols::{self, DocumentOutline, NavigationError};
 use super::transport::{LspConnection, LspServerProcess, LspTransport};
 use super::uri::canonical_file_uri;
 use super::{lock_unpoisoned, Language, LspConfig, LspServerConfig};
@@ -133,6 +134,31 @@ pub(crate) struct ServerSession {
     /// concurrent calls cannot interleave versions or deadlock.
     documents: tokio::sync::Mutex<Documents>,
     sync_kind: StdMutex<TextDocumentSyncKind>,
+    symbol_provider: AtomicBool,
+}
+
+/// Dropping a caller must release the pending reply as well as the document
+/// lock. A response racing a cancellation wins only if already delivered.
+struct PendingRequest<'a> {
+    owner: &'a SessionInner,
+    id: i64,
+    cancellable: bool,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        let pending = lock_unpoisoned(&self.owner.pending).remove(&self.id);
+        if pending.is_some() && self.cancellable && self.owner.is_alive() {
+            self.owner
+                .send_notification("$/cancelRequest", json!({"id":self.id}));
+        }
+    }
+}
+
+struct Synced {
+    uri: String,
+    content: String,
+    before_seq: Option<u64>,
 }
 
 impl SessionInner {
@@ -196,14 +222,16 @@ impl SessionInner {
             lock_unpoisoned(&self.pending).remove(&id);
             return Err(RequestError::Closed);
         }
+        let _pending = PendingRequest {
+            owner: self,
+            id,
+            cancellable: method.starts_with("textDocument/"),
+        };
         match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(error))) => Err(RequestError::Rpc(error)),
             Ok(Err(_)) => Err(RequestError::Closed),
-            Err(_) => {
-                lock_unpoisoned(&self.pending).remove(&id);
-                Err(RequestError::Timeout)
-            }
+            Err(_) => Err(RequestError::Timeout),
         }
     }
 
@@ -338,6 +366,7 @@ impl ServerSession {
             })),
             documents: tokio::sync::Mutex::new(Documents::default()),
             sync_kind: StdMutex::new(TextDocumentSyncKind::FULL),
+            symbol_provider: AtomicBool::new(false),
         });
         if let Err(error) = session.initialize(config, server).await {
             tracing::debug!(language = %language, error = %error, "language server initialization failed");
@@ -366,6 +395,17 @@ impl ServerSession {
             Err(RequestError::Closed) => return Err(StartError::Closed),
             Err(RequestError::Rpc(error)) => return Err(StartError::Rpc(error.code)),
         };
+        // We advertise UTF-16 coordinates only. Do not present ranges in
+        // a different encoding or assume support from a missing capability.
+        let capabilities = &result["capabilities"];
+        let utf16 = capabilities
+            .get("positionEncoding")
+            .is_none_or(|value| value == "utf-16");
+        let symbols = &capabilities["documentSymbolProvider"];
+        self.symbol_provider.store(
+            utf16 && (symbols.as_bool() == Some(true) || symbols.is_object()),
+            Ordering::Release,
+        );
         let parsed: Option<lsp_types::InitializeResult> = match serde_json::from_value(result) {
             Ok(parsed) => Some(parsed),
             Err(_) => {
@@ -396,30 +436,85 @@ impl ServerSession {
         document: &Document,
         language_id: &str,
     ) -> Vec<LspDiagnostic> {
-        // One document operation at a time per language server. This keeps
-        // didOpen/didChange versions ordered and makes concurrent `diagnostics`
-        // calls safe; every wait below is bounded so the lock cannot be held
-        // indefinitely.
+        // Keep the document lock until the final content check.
         let mut documents = self.documents.lock().await;
-        if !self.is_alive() || *lock_unpoisoned(&self.sync_kind) == TextDocumentSyncKind::NONE {
+        let Some(sync) = self
+            .synchronize(&mut documents, document, language_id)
+            .await
+        else {
             return Vec::new();
+        };
+        let key = &document.key;
+        if let Some(seq) = sync.before_seq {
+            self.wait_for_fresh(key, seq).await;
+            if !self.is_alive() || document.read().await.as_ref() != Some(&sync.content) {
+                return Vec::new();
+            }
+        }
+        self.inner.cached_diagnostics(key, &document.path)
+    }
+
+    pub(crate) async fn document_symbols(
+        &self,
+        document: &Document,
+        language_id: &str,
+    ) -> Result<DocumentOutline, NavigationError> {
+        if !self.symbol_provider.load(Ordering::Acquire) {
+            return Err(NavigationError::Unsupported);
+        }
+        let mut documents = self.documents.lock().await;
+        let sync = self
+            .synchronize(&mut documents, document, language_id)
+            .await
+            .ok_or(NavigationError::Document)?;
+        let result = self
+            .inner
+            .request(
+                "textDocument/documentSymbol",
+                json!({"textDocument":{"uri":sync.uri}}),
+                Duration::from_secs(5),
+            )
+            .await
+            .map_err(|error| match error {
+                RequestError::Closed => NavigationError::Unavailable,
+                RequestError::Timeout => NavigationError::Timeout,
+                RequestError::Rpc(_) => NavigationError::Request,
+            })?;
+        let outline = symbols::outline(&result, &sync.uri, &sync.content)?;
+        if !self.is_alive() || document.read().await.as_ref() != Some(&sync.content) {
+            return Err(NavigationError::Changed);
+        }
+        Ok(outline)
+    }
+
+    /// Sync and eviction share one per-language sequence for diagnostics
+    /// and navigation. Never race a request against didChange or didClose.
+    async fn synchronize(
+        &self,
+        documents: &mut Documents,
+        document: &Document,
+        language_id: &str,
+    ) -> Option<Synced> {
+        if !self.is_alive() || *lock_unpoisoned(&self.sync_kind) == TextDocumentSyncKind::NONE {
+            return None;
         }
         let key = &document.key;
-        let Some(uri) = canonical_file_uri(key) else {
-            return Vec::new();
-        };
-        let Some(content) = document.read().await else {
-            return Vec::new();
-        };
+        let uri = canonical_file_uri(key)?.as_str().to_owned();
+        let content = document.read().await?;
         let Some(sync) = documents.record(key, &content) else {
             // The signed version space is exhausted. Never reuse a version
             // in this process, even when a file is closed and reopened.
             self.force_close();
-            return Vec::new();
+            return None;
         };
-        let path = &document.path;
         let (method, params, version) = match sync {
-            SyncAction::Cached => return self.inner.cached_diagnostics(key, path),
+            SyncAction::Cached => {
+                return Some(Synced {
+                    uri,
+                    content,
+                    before_seq: None,
+                })
+            }
             SyncAction::Open { version, evicted } => {
                 if let Some(old) = evicted {
                     // Invalidate before sending because some servers publish
@@ -429,14 +524,14 @@ impl ServerSession {
                         .remove(&old);
                     let Some(previous) = canonical_file_uri(&old) else {
                         self.force_close();
-                        return Vec::new();
+                        return None;
                     };
                     if !self.inner.send_notification(
                         "textDocument/didClose",
                         json!({"textDocument":{"uri":previous.as_str()}}),
                     ) {
                         self.force_close();
-                        return Vec::new();
+                        return None;
                     }
                 }
                 (
@@ -465,23 +560,14 @@ impl ServerSession {
         let before_seq = self.inner.begin_version(key, version);
         if !self.inner.send_notification(method, params) {
             self.force_close();
-            return Vec::new();
+            return None;
         }
 
-        self.wait_for_fresh(key, before_seq).await;
-        if !self.inner.is_alive() {
-            // The server crashed or closed the connection while we waited.
-            return Vec::new();
-        }
-        // The file can change again while the server is computing. Check
-        // the same approved path and exact content before returning ranges.
-        let Some(live) = document.read().await else {
-            return Vec::new();
-        };
-        if live != content {
-            return Vec::new();
-        }
-        self.inner.cached_diagnostics(key, path)
+        Some(Synced {
+            uri,
+            content,
+            before_seq: Some(before_seq),
+        })
     }
 
     /// Wait until `key` has diagnostics newer than `before_seq`, the timeout
@@ -677,7 +763,7 @@ fn dispatch_message(inner: &Arc<SessionInner>, body: &[u8]) {
     match (method, id) {
         (Some(method), Some(id)) => answer_server_request(inner, method, id, message.get("params")),
         (Some(method), None) => handle_notification(inner, method, message.get("params")),
-        (None, Some(id)) => handle_response(inner, id, &message),
+        (None, Some(id)) => handle_response(inner, id.as_i64(), message),
         (None, None) => tracing::trace!("ignoring JSON-RPC message without method or id"),
     }
 }
@@ -717,8 +803,8 @@ fn answer_server_request(inner: &SessionInner, method: &str, id: &Value, params:
     }
 }
 
-fn handle_response(inner: &SessionInner, id: &Value, message: &Value) {
-    let Some(request_id) = id.as_i64() else {
+fn handle_response(inner: &SessionInner, id: Option<i64>, mut message: Value) {
+    let Some(request_id) = id else {
         tracing::trace!("ignoring response with a non-numeric id");
         return;
     };
@@ -730,7 +816,10 @@ fn handle_response(inner: &SessionInner, id: &Value, message: &Value) {
         Some(error) if !error.is_null() => Err(RpcError {
             code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
         }),
-        _ => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+        _ => Ok(message
+            .get_mut("result")
+            .map(Value::take)
+            .unwrap_or(Value::Null)),
     };
     let _ = sender.send(outcome);
 }

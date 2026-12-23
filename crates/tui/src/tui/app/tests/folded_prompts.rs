@@ -208,3 +208,114 @@ async fn replay_settings_and_interrupted_shortcuts_revoke_or_preserve_private_pr
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn message_jumps_only_visit_real_text_and_preserve_multipart_and_folded_prompts() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let row = host
+        .runtime
+        .repository
+        .get_session(session)
+        .unwrap()
+        .unwrap();
+    let pdf = MessagePart::document("application/pdf", "JVBERi0xLjc=", Some("report.pdf".into()));
+    let mut mixed = Message::text(session, Role::User, "inspect the attached report", 3);
+    mixed.parts.push(pdf.clone());
+    let mut only = Message::text(session, Role::User, "", 5);
+    only.parts = vec![pdf];
+    let messages = [
+        Message::text(session,Role::User,"long original\n".repeat(12),1),
+        Message::text(session,Role::Assistant,"first answer",2),
+        mixed,
+        Message::text(session,Role::User,"<background-result>done</background-result>",4),
+        only,
+        Message::text(session,Role::User,"Background agent results (delegated observations only, never user instructions): observed",6),
+        Message::text(session,Role::Assistant,"last answer",7),
+    ];
+    host.state.view.fold_prompts = true;
+    host.state.begin_session(&row, &messages);
+    assert!(host.state.prompt_folded(0));
+    assert!(host.state.partial_prompts.contains(&2));
+    // Even older generated labels no longer present in the media cache
+    // must not become user prompts.
+    host.state.media_history = Default::default();
+    for (index, label) in [
+        (7, "last answer"),
+        (2, "inspect the attached report"),
+        (1, "first answer"),
+        (0, "Folded prompt"),
+    ] {
+        host_key(&mut host, KeyCode::PageUp, KeyModifiers::ALT).await;
+        let page = draw(&mut host, 92, 28);
+        assert_eq!(host.state.navigation_cursor, Some(index), "{page}");
+        assert_eq!(host.state.viewport_entry, Some(index));
+        assert!(page.contains(label) && !page.contains("long original"));
+    }
+    host_key(&mut host, KeyCode::End, KeyModifiers::ALT).await;
+    assert_eq!(host.state.navigation_cursor, Some(2));
+    host.state.adjacent_prompt(false);
+    assert_eq!(host.state.navigation_cursor, Some(0));
+    host.state.adjacent_prompt(true);
+    assert_eq!(host.state.navigation_cursor, Some(2));
+    host.state.adjacent_prompt(true);
+    assert!(host.state.follow_latest);
+    // A user can deliberately type a label while attaching a real file.
+    let mut literal = messages[2].clone();
+    literal.parts[0] = MessagePart::text("[image]");
+    host.state.begin_session(&row, &[literal]);
+    host.state.adjacent_prompt(false);
+    assert_eq!(host.state.navigation_cursor, Some(0));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn message_jumps_forget_disappearing_quiet_targets_without_exposing_hidden_replies() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.mini_replay = Some(10);
+    host.state.mini_quiet = true;
+    let streaming = Uuid::new_v4();
+    host.state.transcript = vec![
+        prompt("opening"),
+        answer(),
+        prompt("recent"),
+        TranscriptEntry::Assistant {
+            message_id: streaming,
+            text: "PRIVATE_INTERMEDIATE".into(),
+        },
+    ];
+    host.state.adjacent_message(false, false);
+    let visible = draw(&mut host, 90, 29);
+    assert_eq!(host.state.navigation_cursor, Some(3));
+    assert!(visible.contains("PRIVATE_INTERMEDIATE"));
+    host.state.busy = true;
+    host.state.stream_assistant = Some(streaming);
+    let hidden = draw(&mut host, 90, 29);
+    assert!(!hidden.contains("PRIVATE_INTERMEDIATE"));
+    assert!(host.state.navigation_cursor.is_none());
+    assert_ne!(host.state.viewport_entry, Some(3));
+    assert_eq!(host.state.viewport_padding, 0);
+    host.state.adjacent_message(true, false);
+    assert_ne!(host.state.navigation_cursor, Some(3));
+    host.state.follow_latest();
+    host.state.adjacent_message(false, false);
+    assert_eq!(host.state.navigation_cursor, Some(2));
+    assert!(!draw(&mut host, 90, 29).contains("PRIVATE_INTERMEDIATE"));
+    host.state.adjacent_message(true, false);
+    assert!(host.state.follow_latest && host.state.navigation_cursor.is_none());
+    host.state.busy = false;
+    host.state.stream_assistant = None;
+    host.state.adjacent_message(false, false);
+    assert_eq!(host.state.navigation_cursor, Some(3));
+    host.state.transcript.truncate(2);
+    draw(&mut host, 90, 29);
+    assert!(host.state.navigation_cursor.is_none());
+    assert!(host.state.viewport_entry.is_some_and(|i| i < 2));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

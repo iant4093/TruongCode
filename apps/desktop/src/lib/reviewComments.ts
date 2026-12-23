@@ -27,8 +27,9 @@ import {
   type DiffHunkLine,
   type DiffLineKind,
 } from './diff';
-import { normalizeQuoteDetail, type QuoteDraft } from './messageQuotes';
+import { MAX_QUOTE_DETAIL_CHARS, normalizeQuoteDetail, type QuoteDraft } from './messageQuotes';
 import { normalizeReviewSource } from './review';
+import { indexReviewRanges, MAX_REVIEW_COMMENT_LINE_TEXT, validReviewRange } from './reviewRanges';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -52,7 +53,7 @@ export const MAX_REVIEW_REPLIES_PER_THREAD = 30;
 /** Character cap for one comment body (code points, after trimming). */
 export const MAX_REVIEW_COMMENT_BODY = 4000;
 /** Cap for the stored code-line snippet (`lineText`), including the ellipsis. */
-export const MAX_REVIEW_COMMENT_LINE_TEXT = 400;
+export { MAX_REVIEW_COMMENT_LINE_TEXT };
 /** Cap for the stored hunk header (`hunkKey`). */
 export const MAX_REVIEW_COMMENT_HUNK_KEY = 160;
 /** T97: cap for the parent body excerpt included in a reply's chat quote. */
@@ -101,7 +102,9 @@ export interface ReviewComment {
   side: ReviewCommentSide;
   /** 1-based line number in `side`. */
   line: number;
-  /** Exact code line when the comment was written (capped snippet). */
+  /** Inclusive final line on the same side. Absent in single-line records. */
+  endLine?: number;
+  /** Capped single-line snippet or exact lines, separated by LF. */
   lineText: string;
   /** Hunk header the line originally lived under (best-effort context). */
   hunkKey: string;
@@ -129,6 +132,11 @@ export interface ReviewAnchorLine {
   oldPath: string | null;
   side: ReviewCommentSide;
   line: number;
+  endLine?: number;
+  /** Assigned only within a complete visible hunk. Never persisted. */
+  hunkIndex?: number;
+  /** A single line may use a snippet, an inclusive range needs the exact text. */
+  snippetOnly?: boolean;
   /** Normalized/capped line text used for anchor matching. */
   text: string;
   kind: DiffLineKind;
@@ -225,9 +233,19 @@ export function collectReviewAnchors(
 ): ReviewAnchorLine[] {
   const anchors: ReviewAnchorLine[] = [];
   for (const file of files) {
-    for (const hunk of file.hunks) {
+    for (const [hunkIndex, hunk] of file.hunks.entries()) {
+      let oldCount = 0;
+      let newCount = 0;
       for (const line of hunk.lines) {
-        anchors.push(anchorForDiffLine(line, { path, oldPath, hunkKey: hunk.header }));
+        if (line.kind !== 'add') oldCount++;
+        if (line.kind !== 'remove') newCount++;
+      }
+      const complete = files.length === 1 && oldCount === hunk.oldCount && newCount === hunk.newCount;
+      for (const line of hunk.lines) {
+        const anchor = anchorForDiffLine(line, { path, oldPath, hunkKey: hunk.header });
+        if (complete) anchor.hunkIndex = hunkIndex;
+        if (anchor.text !== line.text) anchor.snippetOnly = true;
+        anchors.push(anchor);
       }
     }
   }
@@ -333,7 +351,9 @@ export function validateStoredReviewComment(raw: unknown): ReviewComment | null 
     return null;
   }
   if (typeof raw.lineText !== 'string') return null;
-  const lineText = normalizeAnchorLineText(raw.lineText);
+  const endLine = raw.endLine;
+  if (endLine !== undefined && !validReviewRange(raw.line, endLine, raw.lineText)) return null;
+  const lineText = endLine === undefined ? normalizeAnchorLineText(raw.lineText) : raw.lineText;
   if (typeof raw.hunkKey !== 'string') return null;
   if (typeof raw.body !== 'string') return null;
   const bodyResult = validateReviewCommentBody(raw.body);
@@ -370,6 +390,7 @@ export function validateStoredReviewComment(raw: unknown): ReviewComment | null 
     oldPath: oldPathRaw.length > 0 ? oldPathRaw : null,
     side: raw.side,
     line: raw.line,
+    ...(endLine === undefined ? {} : { endLine }),
     lineText,
     hunkKey: capReviewCommentText(raw.hunkKey, MAX_REVIEW_COMMENT_HUNK_KEY),
     body: bodyResult.body,
@@ -463,7 +484,9 @@ function validatedList(
       root.workspacePath !== comment.workspacePath ||
       root.path !== comment.path ||
       root.side !== comment.side ||
-      root.line !== comment.line
+      root.line !== comment.line ||
+      root.endLine !== comment.endLine ||
+      (root.endLine !== undefined && (root.lineText !== comment.lineText || root.oldPath !== comment.oldPath))
     ) {
       continue;
     }
@@ -510,11 +533,17 @@ export function decodeReviewComments(raw: string | null): {
   const rows = bare ? parsed : isRecord(parsed) ? parsed.comments : null;
   if (!Array.isArray(rows) || rows.length > MAX_REVIEW_COMMENTS * 4) return blocked;
   const comments = validatedList(rows);
+  // Validation also sorts the record. Compare each row's own shape by ID
+  // so optional range coordinates may coexist with old single-line data.
+  const byId = new Map(comments.map(row => [row.id, row]));
   const revision = isRecord(parsed) ? parsed.revision : undefined;
   const partial = comments.length !== rows.length ||
     (isRecord(parsed) && Object.keys(parsed).some(key => !['version', 'comments', 'revision'].includes(key))) ||
     (revision !== undefined && (typeof revision !== 'string' || !/^rc-[a-z0-9-]{1,64}$/i.test(revision))) ||
-    rows.some(row => Object.keys(row).some(key => !Object.hasOwn(comments[0]!, key)));
+    rows.some(row => {
+      const entry = isRecord(row) && typeof row.id === 'string' ? byId.get(row.id.trim()) : undefined;
+      return !entry || Object.keys(row).some(key => !Object.hasOwn(entry, key));
+    });
   return { comments, blocked: partial, revision: typeof revision === 'string' ? revision : undefined };
 }
 
@@ -833,15 +862,29 @@ export function resolveReviewComments(
   comments: readonly ReviewComment[],
   path: string,
   anchors: readonly ReviewAnchorLine[],
+  rangeScope?: { source: ReviewSource; sessionId: string | null; truncated: boolean },
 ): ResolvedReviewComment[] {
   const filePath = normalizeCommentPath(path);
   const exact = new Map<string, ReviewAnchorLine>();
+  let ranges: ReturnType<typeof indexReviewRanges> | undefined;
   for (const anchor of anchors) exact.set(anchor.key, anchor);
   const resolveAnchor = (
     comment: ReviewComment,
   ): Pick<ResolvedReviewComment, 'anchor' | 'status' | 'originalLine' | 'originalSide'> => {
     const originalSide = comment.side;
     const originalLine = comment.line;
+    if (comment.endLine !== undefined) {
+      if (rangeScope && (rangeScope.truncated || rangeScope.source !== comment.source ||
+          (comment.source === 'session' && rangeScope.sessionId !== comment.sessionId))) {
+        return { anchor: null, status: 'detached', originalLine, originalSide };
+      }
+      ranges ??= indexReviewRanges(anchors);
+      const span = ranges(reviewAnchorKey(comment.side, comment.line), reviewAnchorKey(comment.side, comment.endLine));
+      if (!span || span === 'limit' || span.oldPath !== comment.oldPath || span.path !== comment.path) {
+        return { anchor: null, status: 'detached', originalLine, originalSide };
+      }
+      return { anchor: span, status: span.text === comment.lineText ? 'current' : 'changed', originalLine, originalSide };
+    }
     const exactAnchor = exact.get(reviewAnchorKey(comment.side, comment.line));
     if (exactAnchor !== undefined) {
       return {
@@ -953,6 +996,7 @@ export function countOutdatedReviewComments(
 
 /** Human copy for an outdated/detached badge. */
 export function reviewCommentStatusLabel(item: ResolvedReviewComment): string {
+  if (item.status === 'changed' && item.comment.endLine !== undefined) return 'Range changed since this comment';
   if (item.status === 'changed') return 'Line changed since this comment';
   if (item.status === 'moved') return `Moved from line ${item.originalLine}`;
   if (item.status === 'detached') return 'Not shown in this diff';
@@ -1071,7 +1115,8 @@ function validAnchor(anchor: ReviewAnchorLine): boolean {
     normalizeCommentPath(anchor.path).length > 0 &&
     (anchor.side === 'old' || anchor.side === 'new') &&
     Number.isInteger(anchor.line) &&
-    anchor.line >= 1
+    anchor.line >= 1 &&
+    (anchor.endLine === undefined || validReviewRange(anchor.line, anchor.endLine, anchor.text))
   );
 }
 
@@ -1140,7 +1185,8 @@ export function addReviewComment(
     oldPath: normalizeCommentPath(anchor.oldPath) || null,
     side: anchor.side,
     line: anchor.line,
-    lineText: normalizeAnchorLineText(anchor.text),
+    ...(anchor.endLine === undefined ? {} : { endLine: anchor.endLine }),
+    lineText: anchor.endLine === undefined ? normalizeAnchorLineText(anchor.text) : anchor.text,
     hunkKey: capReviewCommentText(anchor.hunkKey ?? '', MAX_REVIEW_COMMENT_HUNK_KEY),
     body: bodyResult.body,
     author: REVIEW_COMMENT_AUTHOR,
@@ -1220,7 +1266,9 @@ export function replyToComment(
         parent.workspacePath === target.workspacePath &&
         parent.path === target.path &&
         parent.side === target.side &&
-        parent.line === target.line
+        parent.line === target.line &&
+        parent.endLine === target.endLine &&
+        (parent.endLine === undefined || (parent.lineText === target.lineText && parent.oldPath === target.oldPath))
       ) {
         root = parent;
       }
@@ -1305,6 +1353,7 @@ export function replyToComment(
     oldPath: root.oldPath ?? null,
     side: root.side,
     line: root.line,
+    ...(root.endLine === undefined ? {} : { endLine: root.endLine }),
     lineText: root.lineText,
     hunkKey: root.hunkKey,
     body: bodyResult.body,
@@ -1484,10 +1533,9 @@ export function nextReviewCommentId(): string {
 
 /** Source detail shown after `Review comment ·`: `src/foo.ts:12` (or `(old)`). */
 export function reviewCommentLineLabel(
-  comment: Pick<ReviewComment, 'path' | 'line' | 'side'>,
+  comment: Pick<ReviewComment, 'path' | 'line' | 'endLine' | 'side'>,
 ): string {
-  const base = `${normalizeCommentPath(comment.path)}:${comment.line}`;
-  return comment.side === 'old' ? `${base} (old)` : base;
+  return reviewCommentQuoteDetail({ ...comment, parentId: null });
 }
 
 /**
@@ -1496,9 +1544,10 @@ export function reviewCommentLineLabel(
  * card and composed prompt identify them as a reply in the thread.
  */
 export function reviewCommentQuoteDetail(
-  comment: Pick<ReviewComment, 'path' | 'line' | 'side' | 'parentId'>,
+  comment: Pick<ReviewComment, 'path' | 'line' | 'endLine' | 'side' | 'parentId'>,
 ): string {
-  const base = `${normalizeCommentPath(comment.path)}:${comment.line}`;
+  const span = comment.endLine === undefined ? comment.line : `${comment.line}–${comment.endLine}`;
+  const base = `${normalizeCommentPath(comment.path)}:${span}`;
   const old = comment.side === 'old';
   if (isReviewReply(comment)) return old ? `${base} (old reply)` : `${base} (reply)`;
   return old ? `${base} (old)` : base;
@@ -1519,13 +1568,14 @@ export function reviewCommentQuoteDetail(
 export function reviewCommentQuoteDraft(
   comment: Pick<
     ReviewComment,
-    'path' | 'line' | 'side' | 'lineText' | 'body' | 'parentId'
+    'path' | 'line' | 'endLine' | 'side' | 'lineText' | 'body' | 'parentId'
   >,
   parent?: Pick<ReviewComment, 'body' | 'author'> | null,
 ): QuoteDraft | null {
   const body = sanitizeCommentBody(comment.body);
   if (body.length === 0) return null;
-  const lineText = normalizeAnchorLineText(comment.lineText);
+  if (comment.endLine !== undefined && !validReviewRange(comment.line, comment.endLine, comment.lineText)) return null;
+  const lineText = comment.endLine === undefined ? normalizeAnchorLineText(comment.lineText) : comment.lineText;
   let text: string;
   if (isReviewReply(comment)) {
     const lines: string[] = [];
@@ -1543,7 +1593,11 @@ export function reviewCommentQuoteDraft(
   } else {
     text = lineText.length > 0 ? `${lineText}\nComment: ${body}` : `Comment: ${body}`;
   }
-  const detail = normalizeQuoteDetail(reviewCommentQuoteDetail(comment));
+  // Preserve both endpoints and the old/reply qualifier on long paths.
+  const location = reviewCommentQuoteDetail(comment);
+  const points = comment.endLine === undefined ? [] : Array.from(location);
+  const detail = normalizeQuoteDetail(points.length > MAX_QUOTE_DETAIL_CHARS
+    ? '…' + points.slice(1 - MAX_QUOTE_DETAIL_CHARS).join('') : location);
   return {
     role: 'review-comment',
     text,

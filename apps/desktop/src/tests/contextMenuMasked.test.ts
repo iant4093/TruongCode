@@ -281,6 +281,89 @@ it('does not fall back to a hidden textarea after the original text input become
   expect(exec).not.toHaveBeenCalled();
 });
 
+it.each(['text', 'password'])('retires a %s menu after intervening edits restored the same selection', async (type) => {
+  field.type = type;
+  open();
+  field.value = 'temporary';
+  field.dispatchEvent(new InputEvent('input', { bubbles: true }));
+  field.value = secret;
+  field.setSelectionRange(range.start, range.end);
+  await act(async () => { item('paste')!.click(); });
+  expect(read).not.toHaveBeenCalled();
+  expect(field.value).toBe(secret);
+  expect(exec).not.toHaveBeenCalled();
+});
+
+it.each(['caret', 'owner', 'type', 'edit-undo', 'new-menu', 'blur', 'composing', 'focus'])(
+  'rejects Paste when the field or its user changes during a read (%s)', async (reason) => {
+    field.type = 'text';
+    let finish!: (text: string) => void;
+    read.mockReturnValueOnce(new Promise<string>((resolve) => { finish = resolve; }));
+    open(true);
+    expect(read).not.toHaveBeenCalled();
+    await act(async () => { item('paste')!.click(); });
+    expect(read).toHaveBeenCalledOnce();
+    if (reason === 'caret') field.setSelectionRange(1, 3);
+    if (reason === 'owner') bindFieldPaste(field, { owner: {}, handle: () => false });
+    if (reason === 'type') {
+      field.type = 'password';
+      field.type = 'text';
+      field.select();
+    }
+    if (reason === 'edit-undo') {
+      field.value = 'changed';
+      field.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      field.value = secret;
+      field.setSelectionRange(0, secret.length);
+    }
+    if (reason === 'new-menu') open();
+    if (reason === 'blur') window.dispatchEvent(new Event('blur'));
+    if (reason === 'composing') field.dispatchEvent(new Event('compositionstart'));
+    if (reason === 'focus') {
+      const other = document.createElement('input');
+      document.body.append(other);
+      other.focus();
+      other.blur();
+    }
+    const focus = document.activeElement;
+    await act(async () => finish('discard'));
+    expect(read).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(focus);
+    expect(field.value).toBe(secret);
+    expect(exec).not.toHaveBeenCalled();
+    if (reason === 'new-menu') expect(item('paste')).not.toBeNull();
+  },
+);
+
+it.each(['insert', 'native'])('never issues a %s paste after the editor redirects focus', async (kind) => {
+  field.type = 'text';
+  const other = document.createElement('textarea');
+  other.value = 'other';
+  document.body.append(other);
+  if (kind === 'native') read.mockRejectedValueOnce(new Error('denied'));
+  open();
+  field.addEventListener('focus', () => other.focus(), { once: true });
+  await act(async () => { item('paste')!.click(); });
+  expect(read).toHaveBeenCalledOnce();
+  expect(document.activeElement).toBe(other);
+  expect(field.value).toBe(secret);
+  expect(other.value).toBe('other');
+  expect(exec).not.toHaveBeenCalled();
+});
+
+it.each(['text', 'password', 'email'])('pastes at a valid %s caret without inspecting a selection', async (type) => {
+  field.type = type;
+  field.focus();
+  if (type !== 'email') field.setSelectionRange(1, 1);
+  act(() => { field.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
+  expect(read).not.toHaveBeenCalled();
+  await act(async () => { item('paste')!.click(); });
+  expect(read).toHaveBeenCalledOnce();
+  expect(write).not.toHaveBeenCalled();
+  expect(field.value).toBe(type === 'email' ? secret + 'pasted' : secret.slice(0, 1) + 'pasted' + secret.slice(1));
+});
+
 it.each(['masked', 'revealed', 'detached', 'edited', 'disabled', 'inert'])(
   'rejects delayed Paste into a %s or replaced private control', async (kind) => {
     if (kind === 'masked') field.type = 'text';

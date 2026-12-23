@@ -4,6 +4,7 @@ import type { BrowserState } from '../contract';
 import { browserSite, domOverlayOpen, externalBrowserUrl } from '../lib/browser';
 import { windowVisible } from '../lib/visibility';
 import { copyToClipboard } from '../lib/clipboard';
+import { bindFieldPaste } from '../lib/fieldEdit';
 import { isMacPlatform } from '../lib/contextMenu';
 import { useBrowserSuggestions } from './BrowserSuggestions';
 import { getContextMenuRequest, hideContextMenu, showContextMenu } from './ContextMenu';
@@ -13,6 +14,7 @@ interface BrowserAddressProps {
   current: RefObject<BrowserState>;
   page: BrowserState;
   documentSequence: number;
+  addressRevision: RefObject<number>;
   hasDraft: boolean;
   enabled: boolean;
   scope?: string;
@@ -30,7 +32,7 @@ interface BrowserAddressProps {
 }
 
 export function BrowserAddress({
-  input, current, page, documentSequence, hasDraft, enabled, scope, shortcut, value, invalid, editing,
+  input, current, page, documentSequence, addressRevision, hasDraft, enabled, scope, shortcut, value, invalid, editing,
   review, keep, edit, revert, notice, blocked, choose,
 }: BrowserAddressProps) {
   const suggestions = useBrowserSuggestions({
@@ -51,12 +53,22 @@ export function BrowserAddress({
 
   useLayoutEffect(() => {
     const field = input.current;
+    // The address input survives tab changes and can retain a draft across
+    // navigation. Retire pending clipboard work even when its text matches.
+    const release = field && bindFieldPaste(field, {
+      owner: {},
+      revision: () => addressRevision.current,
+      current: () => current.current.active_tab_id === page.active_tab_id &&
+        current.current.navigation === page.navigation && current.current.url === page.url &&
+        current.current.page_open === page.page_open,
+    });
     return () => {
+      release?.();
       lease.current++;
       const menu = getContextMenuRequest();
       if (menu?.anchor === field) hideContextMenu();
     };
-  }, [input, page.active_tab_id, page.navigation, page.url, page.page_open, enabled, scope]);
+  }, [input, current, addressRevision, page.active_tab_id, page.navigation, page.url, page.page_open, enabled, scope]);
 
   useLayoutEffect(() => {
     if (!expanded) return;

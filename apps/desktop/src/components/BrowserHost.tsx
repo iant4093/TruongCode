@@ -37,6 +37,7 @@ function useBrowserSession(open: boolean, quoteScope?: string) {
     }
   }, [open, quoteScope]);
   const selectionTicket = useRef(0);
+  const addressRevision = useRef(0);
   const [documentSequence, setDocumentSequence] = useState(0);
   const editingRef = useRef(false);
   // A focused field follows navigation until actual input. Null owns a
@@ -75,6 +76,9 @@ function useBrowserSession(open: boolean, quoteScope?: string) {
     const changed = next.active_tab_id !== current.active_tab_id || next.navigation !== current.navigation ||
       next.page_open !== current.page_open || next.url !== current.url;
     if (changed || next.loading !== current.loading) selectionTicket.current += 1;
+    // Clipboard requests survive opening and closing their menu. Invalidate
+    // them synchronously on a real switch, including a batched A → B → A.
+    if (changed) addressRevision.current += 1;
     // Opening site details changes the measured viewport. Keep it open on
     // layout-only snapshots, but close on a switch away and back, even when
     // React batches both native events into a single render.
@@ -167,7 +171,7 @@ function useBrowserSession(open: boolean, quoteScope?: string) {
 
   return {
     frames, browser, browserRef, commit, documentSequence, changedTabs, tabsLoaded, draft, setDraft, error, setError, selectionTicket, editingRef,
-    addressOwner, addressReview, setAddressReview,
+    addressOwner, addressRevision, addressReview, setAddressReview,
     downloadList, downloadListRef, commitDownloads, downloadsOpenRef, downloadsSeqRef, downloadsNotice, setDownloadsNotice,
     downloadsNoticeError, setDownloadsNoticeError,
   };

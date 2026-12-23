@@ -166,6 +166,40 @@ describe('readClipboardText', () => {
     expect(readText).toHaveBeenCalled();
   });
 
+  it.each(['fulfilled', 'rejected', 'unsupported'])(
+    'does not retry or return a late native read after the source changes (%s)', async (outcome) => {
+      let resolve!: (text: string | null) => void;
+      let reject!: (e: Error) => void;
+      const invoke = vi.fn(() => new Promise<string | null>((ok, fail) => { resolve = ok; reject = fail; }));
+      const readText = vi.fn().mockResolvedValue('unrelated');
+      vi.stubGlobal('window', { __TAURI_INTERNALS__: { invoke } });
+      vi.stubGlobal('navigator', { clipboard: { readText } });
+      let current = false;
+      await expect(readClipboardText(() => current)).resolves.toBeNull();
+      expect(invoke).not.toHaveBeenCalled();
+      current = true;
+      const value = readClipboardText(() => current);
+      expect(invoke).toHaveBeenCalledExactlyOnceWith('read_clipboard_text', {}, undefined);
+      current = false;
+      if (outcome === 'rejected') reject(new Error('denied'));
+      else resolve(outcome === 'fulfilled' ? 'stale' : null);
+      await expect(value).resolves.toBeNull();
+      expect(readText).not.toHaveBeenCalled();
+    },
+  );
+
+  it('discards an already pending navigator read if the original editor is gone', async () => {
+    let done!: (text: string) => void;
+    const readText = vi.fn(() => new Promise<string>((resolve) => { done = resolve; }));
+    vi.stubGlobal('navigator', { clipboard: { readText } });
+    let current = true;
+    const value = readClipboardText(() => current);
+    expect(readText).toHaveBeenCalledOnce();
+    current = false;
+    done('old field');
+    await expect(value).resolves.toBeNull();
+  });
+
   it('uses the async Clipboard API in a plain browser preview', async () => {
     vi.stubGlobal('navigator', {
       clipboard: { readText: vi.fn().mockResolvedValue('browser text') },

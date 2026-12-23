@@ -273,6 +273,7 @@ fn config_report(loaded: &LoadedConfig) -> Value {
             },
             "formatters": config.formatters.len(),
             "language_servers": config.lsp.servers.len(),
+            "lsp_tool": config.lsp.navigation_enabled,
             "openai_decisions": config.openai_decisions,
             "google_decisions": config.google_decisions,
             "compatible_skills": config.compatible_skills,

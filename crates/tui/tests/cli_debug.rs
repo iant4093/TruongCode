@@ -276,6 +276,8 @@ fn debug_config_reports_language_server_count_without_programs_arguments_or_opti
     std::fs::write(
         &lab.paths.global_config,
         r#"
+        [lsp]
+        tool=true
         [lsp.gopls]
         extensions=["go"]
         command=["private-command", "private-args"]
@@ -288,6 +290,7 @@ fn debug_config_reports_language_server_count_without_programs_arguments_or_opti
     let report: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(report["trust"]["language_server_commands"], "global_only");
     assert_eq!(report["effective"]["language_servers"], 4);
+    assert_eq!(report["effective"]["lsp_tool"], true);
     for marker in [
         "private-command",
         "private-args",
@@ -299,6 +302,7 @@ fn debug_config_reports_language_server_count_without_programs_arguments_or_opti
     std::fs::write(&lab.paths.project_config, "lsp=false").unwrap();
     let report: Value = serde_json::from_str(&lab.run(&["config", "--json"])).unwrap();
     assert_eq!(report["effective"]["language_servers"], 0);
+    assert_eq!(report["effective"]["lsp_tool"], false);
 }
 
 #[cfg(windows)]

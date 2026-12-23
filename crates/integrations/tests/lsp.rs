@@ -15,7 +15,8 @@ use async_trait::async_trait;
 use opencode_core::lsp::{DiagnosticSeverity, LspClient};
 use opencode_integrations::lsp::{
     CommandTransport, Language, LspConfig, LspConnection, LspManager, LspServerConfig,
-    LspServerProcess, LspTransport, DEFAULT_INITIALIZE_TIMEOUT, DEFAULT_WAIT_TIMEOUT,
+    LspServerProcess, LspTransport, NavigationError, DEFAULT_INITIALIZE_TIMEOUT,
+    DEFAULT_WAIT_TIMEOUT,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -2213,5 +2214,194 @@ async fn lsp_closes_the_least_recent_document_and_rejects_late_publications_on_r
         assert_eq!(rows.len(), 1, "document {index}");
         assert_eq!(rows[0].message, expected, "document {index}");
     }
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn outline_shares_sync_handles_flat_and_nested_rows_and_rejects_changed_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().canonicalize().unwrap().join("module name.rs");
+    std::fs::write(&file, "mod m {\nfn f() {}\n}\n").unwrap();
+    let edited = file.clone();
+    let server = fake_server(move |mut io| async move {
+        let init = accept_initialize_with(
+            &mut io,
+            json!({"textDocumentSync":1,"documentSymbolProvider":true}),
+            3,
+        )
+        .await;
+        assert_eq!(
+            init["params"]["capabilities"]["textDocument"]["documentSymbol"]
+                ["hierarchicalDocumentSymbolSupport"],
+            true
+        );
+        let open = io.expect_recv("open").await;
+        assert_eq!(open["method"], "textDocument/didOpen");
+        let uri = &open["params"]["textDocument"]["uri"];
+        let request = io.expect_recv("outline").await;
+        assert_eq!(request["method"], "textDocument/documentSymbol");
+        assert_eq!(request["params"], json!({"textDocument":{"uri":uri}}));
+        let range = json!({"start":{"line":0,"character":0},"end":{"line":3,"character":0}});
+        let selection = json!({"start":{"line":0,"character":4},"end":{"line":0,"character":5}});
+        let child = json!({"start":{"line":1,"character":3},"end":{"line":1,"character":4}});
+        io.send_chunked(&json!({"jsonrpc":"2.0","id":request["id"],"result":[
+            {"name":"m","kind":2,"range":range,"selectionRange":selection,"detail":"never print",
+             "children":[{"kind":12,"name":"f","range":child,"selectionRange":child}]}
+        ]}),4).await;
+        let req = io
+            .expect_recv("second lookup without a duplicate open")
+            .await;
+        assert_eq!(req["method"], "textDocument/documentSymbol");
+        io.send(&json!({"jsonrpc":"2.0","id":req["id"],"result":[
+            {"name":"m","kind":2,"location":{"uri":uri,"range":selection}},
+            {"name":"forbidden","kind":12,"location":{"uri":"file:///outside.rs","range":selection}}
+        ]}))
+        .await;
+        let change = io.expect_recv("change").await;
+        assert_eq!(change["method"], "textDocument/didChange");
+        assert_eq!(change["params"]["textDocument"]["version"], 2);
+        let req = io.expect_recv("third lookup").await;
+        std::fs::write(&edited, "fn third() {}").unwrap();
+        io.send(&json!({"jsonrpc":"2.0","id":req["id"],"result":[]}))
+            .await;
+        serve_until_shutdown(&mut io).await;
+    });
+    let manager = server.manager(base_config(dir.path()));
+    let rows = manager.document_symbols(&file).await.unwrap();
+    assert_eq!(rows.symbols.len(), 2);
+    assert!(!rows.truncated);
+    assert_eq!(
+        (
+            rows.symbols[0].line,
+            rows.symbols[0].column,
+            rows.symbols[0].end_line
+        ),
+        (1, 5, 3)
+    );
+    assert_eq!(
+        (
+            rows.symbols[1].name.as_str(),
+            rows.symbols[1].kind,
+            rows.symbols[1].depth
+        ),
+        ("f", "function", 1)
+    );
+    assert!(!serde_json::to_string(&rows)
+        .unwrap()
+        .contains("never print"));
+    assert!(manager.diagnostics(&file).await.is_empty());
+    let flat = manager.document_symbols(&file).await.unwrap();
+    assert!(flat.truncated);
+    assert_eq!(flat.symbols.len(), 1);
+    assert_eq!(flat.symbols[0].name, "m");
+    assert!(!serde_json::to_string(&flat).unwrap().contains("outside"));
+    std::fs::write(&file, "fn changed() {}").unwrap();
+    assert_eq!(
+        manager.document_symbols(&file).await,
+        Err(NavigationError::Changed)
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_an_outline_retires_the_rpc_and_a_late_reply_cannot_satisfy_the_next_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().canonicalize().unwrap().join("cancel.rs");
+    std::fs::write(&file, "fn go() {}").unwrap();
+    let server = fake_server(|mut io| async move {
+        accept_initialize_with(
+            &mut io,
+            json!({"textDocumentSync":2,"documentSymbolProvider":{}}),
+            0,
+        )
+        .await;
+        assert_eq!(
+            io.expect_recv("open").await["method"],
+            "textDocument/didOpen"
+        );
+        let req = io.expect_recv("cancelled request").await;
+        let cancel = io.expect_recv("cancel notification").await;
+        assert_eq!(cancel["method"], "$/cancelRequest");
+        assert_eq!(cancel["params"]["id"], req["id"]);
+        assert!(cancel.get("id").is_none());
+        let next = io.expect_recv("next request").await;
+        assert_ne!(next["id"], req["id"]);
+        io.send(&json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-1,"message":"private server error"}})).await;
+        io.send(&json!({"jsonrpc":"2.0","id":next["id"],"result":null}))
+            .await;
+        serve_until_shutdown(&mut io).await;
+    });
+    let manager = Arc::new(server.manager(base_config(dir.path())));
+    let first = manager.clone();
+    let requested = file.clone();
+    let running = tokio::spawn(async move { first.document_symbols(&requested).await });
+    wait_for_method(&server, "textDocument/documentSymbol").await;
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+    let next = manager.document_symbols(&file).await.unwrap();
+    assert!(next.symbols.is_empty() && !next.truncated);
+    manager.shutdown().await;
+    assert_eq!(
+        server
+            .methods()
+            .iter()
+            .filter(|name| *name == "$/cancelRequest")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn unsupported_and_outside_symbols_never_sync_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let file = dir.path().canonicalize().unwrap().join("file.rs");
+    let outside = other.path().join("private.rs");
+    std::fs::write(&file, "local").unwrap();
+    std::fs::write(&outside, "hidden").unwrap();
+    for capabilities in [
+        json!({"documentSymbolProvider":false}),
+        json!({"documentSymbolProvider":true,"positionEncoding":"utf-8"}),
+    ] {
+        let server = fake_server(move |mut io| async move {
+            accept_initialize_with(&mut io, capabilities, 0).await;
+            serve_until_shutdown(&mut io).await;
+        });
+        let manager = server.manager(base_config(dir.path()));
+        assert_eq!(
+            manager.document_symbols(&outside).await,
+            Err(NavigationError::Document)
+        );
+        assert!(server.messages().is_empty());
+        assert_eq!(
+            manager.document_symbols(&file).await,
+            Err(NavigationError::Unsupported)
+        );
+        manager.shutdown().await;
+        assert!(!server
+            .methods()
+            .iter()
+            .any(|name| name.starts_with("textDocument/")));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn navigation_refuses_a_replaced_canonical_path_before_server_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().canonicalize().unwrap().join("approved.rs");
+    let denied = dir.path().join("other.rs");
+    std::fs::write(&old, "original").unwrap();
+    std::fs::write(&denied, "never send this").unwrap();
+    let approved = std::fs::canonicalize(&old).unwrap();
+    std::fs::remove_file(&old).unwrap();
+    std::os::unix::fs::symlink(&denied, &old).unwrap();
+    let server = fake_server(|_| async { panic!("unexpected language server") });
+    let manager = server.manager(base_config(dir.path()));
+    assert_eq!(
+        manager.document_symbols(&approved).await,
+        Err(NavigationError::Changed)
+    );
+    assert!(server.transport.calls.lock().unwrap().is_empty());
     manager.shutdown().await;
 }
