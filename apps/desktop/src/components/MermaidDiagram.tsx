@@ -19,6 +19,7 @@ import {
   renderMermaidDiagram,
 } from '../lib/mermaid';
 import { currentResolvedScheme, currentThemePreset, type ResolvedScheme } from '../lib/themes';
+import { MermaidLightbox } from './MermaidLightbox';
 
 export interface MermaidDiagramProps {
   /** Exact Mermaid source (fence content or `.mmd`/`.mermaid` file text). */
@@ -27,6 +28,8 @@ export interface MermaidDiagramProps {
   label?: string;
   /** Extra class on the error/loading/empty shell (ready figure keeps base). */
   className?: string;
+  /** Inline Markdown only. Standalone previews have their own Find and zoom. */
+  expandable?: boolean;
 }
 
 interface AppearanceSnapshot {
@@ -68,7 +71,7 @@ function initialState(code: string, appearance: AppearanceSnapshot): DiagramStat
   return { status: 'loading' };
 }
 
-export function MermaidDiagram({ code, label = 'Mermaid diagram', className }: MermaidDiagramProps) {
+export function MermaidDiagram({ code, label = 'Mermaid diagram', className, expandable }: MermaidDiagramProps) {
   const [appearance, setAppearance] = useState<AppearanceSnapshot>(readAppearance);
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<DiagramState>(() => initialState(code, appearance));
@@ -200,7 +203,7 @@ export function MermaidDiagram({ code, label = 'Mermaid diagram', className }: M
     state.status === 'ready' && state.code === code && state.appearanceKey === appearance.key;
 
   if (state.status === 'ready' && currentReady) {
-    return (
+    const drawing = (
       <figure
         className={`mermaid-diagram${extraClass}`}
         data-mermaid-state="ready"
@@ -217,6 +220,17 @@ export function MermaidDiagram({ code, label = 'Mermaid diagram', className }: M
           dangerouslySetInnerHTML={{ __html: prepareMermaidSvgForInsertion(state.svg) }}
         />
       </figure>
+    );
+    if (!expandable) return drawing;
+    return (
+      <>
+        {drawing}
+        <MermaidLightbox canvas={canvasRef}>
+          {/* Render lazily with fresh IDs. Never clone arbitrary DOM or
+              replace the original figure beneath a selection or Find hit. */}
+          <MermaidDiagram code={code} label={label} />
+        </MermaidLightbox>
+      </>
     );
   }
 

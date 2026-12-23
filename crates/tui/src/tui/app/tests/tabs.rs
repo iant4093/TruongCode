@@ -1,5 +1,7 @@
 use super::*;
 use crate::tui::state::TabAction;
+#[path = "tabs_mention.rs"]
+mod mentions;
 
 #[tokio::test]
 async fn tabs_restore_unsent_text_cursor_file_snapshots_and_per_chat_history() {

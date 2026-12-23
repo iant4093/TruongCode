@@ -7644,6 +7644,67 @@ fn tool_control(term: &mut Pty, rows: u16, cols: u16, label: &str) -> (u16, u16)
 }
 
 #[test]
+fn terminal_tab_mentions_edit_a_private_draft_and_ignore_typeahead_in_both_layouts() {
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root, url, &["--replay-limit", "20"])
+        } else {
+            Pty::launch_mode(root, url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let local = canonicalize_workspace(&paths.workspace_root).unwrap();
+        let target = db
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.title == "private_title")
+            .unwrap();
+        let stored = db.load_messages(target.id).unwrap();
+        let current = db
+            .create_session(
+                &NewSession::new(normalize_path(&local), "fixture").with_title("MENTION_CURRENT"),
+            )
+            .unwrap();
+        term.send(if mini { b"\x12" } else { b"\x0c" });
+        term.wait("sessions ·");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~MENTION_CURRENT\x1b[201~");
+        term.wait("MENTION_CURRENT");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25h");
+
+        term.send(b"\x1b[200~my-draft\x1b[201~");
+        term.wait_for_draft_frame("my-draft");
+        term.send(b"\x18t");
+        term.wait("Open tabs · 2");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~private_title\x1b[201~");
+        term.wait("Tab inserts @session:ID");
+        term.wait("\x1b[?25l");
+        term.send(b"\t\r");
+        let marker = format!("@session:{}", target.id);
+        term.wait_for_draft_frame(&marker);
+        term.resize(35, 109);
+        term.wait_for_draft_frame(&format!("my-draft {marker}"));
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in ["my-draft", &marker, "MENTION_CURRENT", "private_title"] {
+            assert!(!public.contains(private));
+        }
+        assert!(db.load_messages(current.id).unwrap().is_empty());
+        assert_eq!(db.load_messages(target.id).unwrap(), stored);
+    }
+}
+
+#[test]
 fn terminal_summary_controls_toggle_only_the_bound_compaction_after_fresh_clicks() {
     use opencode_core::MessagePart;
     for mini in [false, true] {

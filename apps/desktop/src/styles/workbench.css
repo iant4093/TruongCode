@@ -17333,8 +17333,102 @@ html[data-resolved-scheme='light'] .file-preview-table tbody tr:hover td {
 }
 
 .md-body .md-mermaid {
+  position: relative;
   margin: 14px 0;
   min-width: 0;
+}
+
+.md-mermaid:has(> .mermaid-expand) > .mermaid-diagram .mermaid-diagram-canvas {
+  padding-top: 36px;
+}
+.md-mermaid .mermaid-expand {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  min-height: 30px;
+  width: 30px;
+  padding: 0;
+  justify-content: center;
+}
+
+.image-lightbox-backdrop.mermaid-lightbox-backdrop {
+  zoom: var(--ui-zoom, 1);
+  padding: clamp(6px, 2vw, 24px);
+  overscroll-behavior: none;
+}
+.mermaid-lightbox {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--surface-card);
+  color: var(--text-primary);
+}
+.mermaid-lightbox-tools {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-omnibar);
+}
+.mermaid-lightbox-tools .button {
+  min-width: 32px;
+  min-height: 32px;
+  justify-content: center;
+  padding: 4px 8px;
+}
+.mermaid-lightbox-tools .button[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: default;
+}
+.mermaid-lightbox-tools output {
+  min-width: 54px;
+  font-size: 12px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.mermaid-lightbox-view {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  touch-action: pan-x pan-y;
+  overscroll-behavior: contain;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.mermaid-lightbox-view:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: -2px;
+}
+.mermaid-lightbox-center {
+  display: grid;
+  place-items: center;
+  width: max-content;
+  min-width: 100%;
+  min-height: 100%;
+  cursor: grab;
+}
+.mermaid-lightbox-center:active { cursor: grabbing; }
+.mermaid-lightbox-size .mermaid-diagram[data-mermaid-state="ready"],
+.mermaid-lightbox-size .mermaid-diagram-canvas {
+  height: 100%;
+  border: 0;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 0;
+}
+.mermaid-lightbox-size .mermaid-diagram-canvas > svg {
+  width: 100% !important;
+  max-width: none !important;
+  height: 100% !important;
+  pointer-events: none;
 }
 
 .file-preview-mermaid-wrap .file-preview-scroll {

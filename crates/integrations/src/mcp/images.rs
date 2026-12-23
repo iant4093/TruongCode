@@ -51,16 +51,46 @@ fn candidate(part: &Value) -> Option<Candidate<'_>> {
     media(block, payload)
 }
 
-fn media<'a>(block: &'a Value, payload: &str) -> Option<Candidate<'a>> {
-    let mime = block["mimeType"].as_str()?;
-    if mime.len() > 32 {
+pub(super) fn image_type(value: &str) -> bool {
+    value
+        .trim_start()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+}
+
+/// Return a constant from the allowlist. Never include a server-provided
+/// parameter (for example an original filename) in a text marker.
+pub(super) fn image_mime(value: &str) -> Option<&'static str> {
+    if value.len() > super::limits::MAX_MIME_CHARS || value.chars().any(char::is_control) {
         return None;
     }
-    let (mime, format) = match mime.trim().to_ascii_lowercase().as_str() {
-        "image/png" => ("image/png", ImageFormat::Png),
-        "image/jpeg" => ("image/jpeg", ImageFormat::Jpeg),
-        "image/webp" => ("image/webp", ImageFormat::WebP),
-        "image/gif" => ("image/gif", ImageFormat::Gif),
+    let mut parts = value.splitn(2, ';');
+    let kind = parts.next()?.trim();
+    if let Some(params) = parts.next() {
+        // A literal escaped newline is never a parameter name either.
+        let (key, value) = params.split_once('=')?;
+        let key = key.trim();
+        if key.is_empty()
+            || value.trim().is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+        {
+            return None;
+        }
+    }
+    opencode_core::image::ALLOWED_IMAGE_TYPES
+        .into_iter()
+        .find(|mime| mime.eq_ignore_ascii_case(kind))
+}
+
+fn media<'a>(block: &'a Value, payload: &str) -> Option<Candidate<'a>> {
+    let mime = image_mime(block["mimeType"].as_str()?)?;
+    let format = match mime {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" => ImageFormat::Jpeg,
+        "image/webp" => ImageFormat::WebP,
+        "image/gif" => ImageFormat::Gif,
         _ => return None,
     };
     let data = block[payload].as_str()?;
@@ -242,6 +272,26 @@ mod tests {
             &json!({"type":"image","mimeType":mime,"data":"A".repeat(MAX_ENCODED_TOOL_IMAGE_LEN+1)})
         )
         .is_none());
+    }
+
+    #[test]
+    fn normalize_only_an_exact_bounded_image_type() {
+        assert_eq!(image_mime(" IMAGE/JPEG ; name=sample"), Some("image/jpeg"));
+        assert_eq!(image_mime("image/png; charset=utf-8"), Some("image/png"));
+        for bad in [
+            "image/png0",
+            "image/ png",
+            "application/xml;type=image/png",
+            "image/png;\\nfilename=local",
+            "image/png, image/webp",
+            "image/svg+xml",
+            "image/png;\rx=y",
+            "image/png;name=x\n",
+            "image/png;broken",
+        ] {
+            assert_eq!(image_mime(bad), None, "{bad:?}");
+        }
+        assert!(image_mime(&format!("image/png;{}", "a".repeat(129))).is_none());
     }
 
     #[test]

@@ -969,6 +969,15 @@ impl Host {
             return true;
         }
         match &self.state.overlay {
+            Overlay::Tabs {
+                matches,
+                selected,
+                closed: false,
+                painted: None,
+                ..
+            } => matches
+                .get(*selected)
+                .is_some_and(|id| *id != self.session_id),
             Overlay::Fast(review) => !review.visible,
             Overlay::PendingSteers(menu) => menu.screen.is_none(),
             Overlay::Media(menu) if menu.removing() => !menu.confirmation_visible,
@@ -1086,6 +1095,7 @@ impl Host {
                 if native {
                     self.background_pointer = None;
                     self.state.tool_pointer = None;
+                    self.state.tab_mention = None;
                     self.state.close_activity();
                     self.state.history_barrier = false;
                     self.state.clipboard_barrier = false;
@@ -1194,6 +1204,11 @@ impl Host {
                             bell.input(&event);
                             if let Overlay::Update(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
+                            }
+                            if let Some(receipt)=self.state.tab_mention.as_ref() {
+                                if receipt.screen!=terminal.size()? {
+                                    self.state.tab_mention=None;
+                                }
                             }
                             if let Some(target)=self.state.activity_target.as_ref().or(self.state.open_activity.as_ref()) {
                                 if target.screen!=terminal.size()? {
@@ -1617,6 +1632,12 @@ impl Host {
         // selection) breaks a background gesture, even between frames.
         let background = self.background_pointer.take();
         let tools = self.state.tool_pointer.take();
+        if matches!(
+            event,
+            Event::Resize(_, _) | Event::FocusLost | Event::FocusGained | Event::Paste(_)
+        ) {
+            self.state.tab_mention = None;
+        }
         if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
             self.state.output_target = None;
             self.state.close_activity();
@@ -1774,6 +1795,16 @@ impl Host {
                         || self.state.pending_question.is_some() && !self.owns_question()
                         || self.state.pending_secret.is_some() && !self.owns_tool_prompt())
                 {
+                    return true;
+                }
+                if key.code == crossterm::event::KeyCode::Tab
+                    && key.modifiers.is_empty()
+                    && self.state.prompt_available()
+                    && matches!(self.state.overlay, Overlay::Tabs { closed: false, .. })
+                {
+                    if key.kind == crossterm::event::KeyEventKind::Press && !clipboard {
+                        self.insert_tab_mention();
+                    }
                     return true;
                 }
                 self.state.enable_question_tabs();

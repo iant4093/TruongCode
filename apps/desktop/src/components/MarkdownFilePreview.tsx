@@ -12,6 +12,7 @@ import type { FindOverlayRect } from '../lib/findDom';
 import { retainMarkdownFocus } from '../lib/markdownHeadings';
 import { splitMarkdownFrontmatter, type MarkdownProperty } from '../lib/markdownFrontmatter';
 import { markdownLinkTab, watchMarkdownLinks } from '../lib/markdownLinkTip';
+import { ownsDiagramKey } from '../lib/mermaidView';
 
 // WebKit can mismeasure ranges and overflow the viewport on very long
 // single text nodes. Inline spans keep one continuous Find / quote block.
@@ -161,6 +162,7 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, context, r
       setSelection((previous) => sameMarkdownSelection(previous, next) ? previous : next);
     };
     const keydown = (event: KeyboardEvent) => {
+      if (ownsDiagramKey(element, event)) return;
       if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
           getContextMenuRequest() || (event.target instanceof Element &&
             event.target.closest('input,textarea,select,[contenteditable="true"]'))) return;

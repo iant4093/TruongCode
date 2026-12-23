@@ -19,6 +19,12 @@ pub(super) fn result(params: &Value) -> Value {
         "visible" => {
             json!({"content":[{"type":"text","text":"Before"},image,resource,{"type":"text","text":"After"}]})
         }
+        "parameters" => json!({"content":[
+            {"type":"image","mimeType":format!("IMAGE/PNG; name={HIDDEN}"),"data":padded()},
+            {"type":"resource","resource":{"uri":format!("file:///{HIDDEN}"),"mimeType":format!("image/png ; name={HIDDEN}"),"blob":PNG}},
+            {"type":"image","mimeType":format!("image/png;name=\r{HIDDEN}"),"data":padded()},
+            {"type":"image","mimeType":format!("image/png;\\n{HIDDEN}"),"data":padded()},
+        ]}),
         "excess" => json!({"content":vec![image;MAX_TOOL_RESULT_IMAGES+2]}),
         "private" => {
             let mut user = image.clone();
@@ -89,6 +95,7 @@ async fn public_mcp_images_are_validated_normalized_and_paired_with_their_text()
         ("only_ui", 0),
         ("invalid", 0),
         ("assistant", 1),
+        ("parameters", 2),
     ] {
         let out = tool.execute(json!({"text":case}), &ctx).await.unwrap();
         assert_eq!(out.images.len(), expected, "{case}");

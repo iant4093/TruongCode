@@ -380,23 +380,21 @@ fn parse_parts<'a>(
         } else {
             part_uri.unwrap_or(requested_uri).to_owned()
         };
-        let mime_type =
-            bound_optional(item.get("mimeType").and_then(Value::as_str), MAX_MIME_CHARS);
+        let raw_mime = item.get("mimeType").and_then(Value::as_str);
+        let image_blob =
+            item.contains_key("blob") && raw_mime.is_some_and(super::images::image_type);
+        let mime_type = if image_blob && images.is_some() {
+            raw_mime
+                .and_then(super::images::image_mime)
+                .map(str::to_owned)
+        } else {
+            bound_optional(raw_mime, MAX_MIME_CHARS)
+        };
         let mut part_truncated = false;
         let mut text = None;
         let mut blob_base64 = None;
         // A rejected image must never fall back to the raw base64 text
         // path. Decode the entire blob or omit it, even at the preview cap.
-        let image_blob = item.contains_key("blob")
-            && item
-                .get("mimeType")
-                .and_then(Value::as_str)
-                .is_some_and(|value| {
-                    value
-                        .trim()
-                        .get(..6)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("image/"))
-                });
         if let Some(slots) = images.as_mut().filter(|_| image_blob) {
             if part_uri.is_some() && !inline && !item.contains_key("text") {
                 slots.push((contents.len(), raw));
@@ -612,6 +610,19 @@ mod tests {
 mod visibility_tests {
     use super::*;
     use serde_json::json;
+    #[tokio::test]
+    async fn never_fall_back_to_mime_parameters_for_declined_resource_images() {
+        let result = json!({"contents":[
+            {"uri":"file:///a","mimeType":"image/png; name=hidden","blob":"invalid"},
+            {"uri":"file:///b","mimeType":"image/svg+xml; name=hidden","blob":"invalid"},
+            {"uri":"file:///c","mimeType":"image/png;\\rname=hidden","blob":"invalid"},
+        ]});
+        let out = read_for_tool("m", "file:///a", &result).await.unwrap();
+        assert!(out.images.is_empty());
+        assert!(out.content.contains("MIME: image/png"));
+        assert!(!out.content.contains("hidden") && !out.content.contains("invalid"));
+    }
+
     #[tokio::test]
     async fn private_resource_metadata_and_whole_responses_stay_out_of_model_context() {
         for restriction in [

@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react';
 import { getContextMenuRequest } from '../components/ContextMenu';
 import { handleFileTabKey, type FileTabControls } from '../components/FileTabsBar';
+import { ownsDiagramKey } from './mermaidView';
 
 interface ViewerKeys {
   panel: RefObject<HTMLDivElement | null>;
@@ -21,6 +22,7 @@ export function useFileViewerKeys(options: ViewerKeys) {
     const onKeyDown = (event: KeyboardEvent) => {
       const current = controlsRef.current;
       if (current.suspended || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (ownsDiagramKey(current.panel.current, event)) return;
       // The T32 Open-in overflow uses the shared T27 context menu: while that
       // menu is open it owns Escape/Tab/arrows and restores focus itself.
       if (getContextMenuRequest() !== null) return;

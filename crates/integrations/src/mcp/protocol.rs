@@ -498,6 +498,11 @@ fn summarize_content_item(item: &Value) -> String {
                 .get("mimeType")
                 .and_then(Value::as_str)
                 .unwrap_or("application/octet-stream");
+            let mime = if kind == "image" {
+                super::images::image_mime(mime).unwrap_or("application/octet-stream")
+            } else {
+                mime
+            };
             let chars = object
                 .get("data")
                 .and_then(Value::as_str)
@@ -544,10 +549,8 @@ fn summarize_resource(resource: &Value) -> String {
     if let Some(text) = object.get("text").and_then(Value::as_str) {
         format!("[resource: {uri}]\n{text}")
     } else if let Some(blob) = object.get("blob").and_then(Value::as_str) {
-        if mime.len() <= 32
-            && opencode_core::image::ALLOWED_IMAGE_TYPES
-                .contains(&mime.trim().to_ascii_lowercase().as_str())
-        {
+        if super::images::image_type(mime) {
+            let mime = super::images::image_mime(mime).unwrap_or("application/octet-stream");
             format!("[image: {mime}, {} base64 chars]", blob.len())
         } else {
             format!("[resource: {uri}, {mime}, {} base64 chars]", blob.len())

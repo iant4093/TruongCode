@@ -58,6 +58,55 @@ pub(super) fn load_checked_tab<T>(
 }
 
 impl Host {
+    // Only the host's physical Tab gesture can reach this action. Consult
+    // tab ownership and permissions, never a transcript or another runtime.
+    pub(super) fn insert_tab_mention(&mut self) {
+        use crate::tui::{saved_search::scan::Access, tabs::Mention};
+        let Some(receipt) = self.state.tab_mention.take() else {
+            return;
+        };
+        if Mention::capture(&self.state, receipt.screen).as_ref() != Some(&receipt) {
+            return;
+        }
+        self.state.close_overlay();
+        self.state.suppress_repeat = true;
+        let target = receipt.target.id;
+        let access = Access {
+            base: self.runtime.permission_requester.clone(),
+            agent: self.runner.config().permission_requester.clone(),
+        };
+        let allowed = self.check_tab_origin(receipt.origin.id).is_ok()
+            && self.owns_tool_output()
+            && self.directory_policy_current()
+            && !self.live_tabs.contains_key(&target)
+            && access.permits(target)
+            && self
+                .runtime
+                .repository
+                .get_session(target)
+                .ok()
+                .flatten()
+                .is_some_and(|row| {
+                    row.workspace_path == self.runtime.workspace_key
+                        && receipt.matches(&row)
+                        && self.state.tabs.find(target).is_some_and(|tab| {
+                            tab.title == crate::tui::tabs::title_text(&row.title)
+                        })
+                        && self.visible_copy_owner(&row)
+                });
+        // Require a fresh composer frame before accepting a send, including
+        // on refusal so that typeahead cannot send the unchanged draft.
+        self.state.clipboard_barrier = true;
+        if allowed {
+            receipt.insert(&mut self.state);
+        } else {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Chat unavailable or changed. Nothing inserted.",
+            );
+        }
+    }
+
     pub(super) fn remember_tab_update(&mut self) {
         if let Ok(Some(row)) = self.runtime.repository.get_session(self.session_id) {
             if row.workspace_path == self.runtime.workspace_key {

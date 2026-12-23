@@ -135,7 +135,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+S", "Steer or review · shells run in background"),
     ("Ctrl+N", "Start a new session"),
     (shortcuts::LEADER_DIGITS, "Browse tabs / select tab 1…10 · also Ctrl+1…0"),
-    ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab · keep turns running"),
+    ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab · keep turns running · Tab in Ctrl+X T inserts @session:ID"),
     ("Ctrl+X [ / ]", "Previous / next tab"),
     ("Alt+Shift+↑ / ↓", "Previous / next unread tab"),
     ("Ctrl+X D / U", "Close / reopen tab · /tabs closed to search"),
@@ -961,6 +961,11 @@ impl AppState {
 
         // 8. Tab toggles BUILD <-> PLAN when no completion popup is open.
         if key.code == KeyCode::Tab && !alt {
+            // Repeated physical Tab presses can arrive as separate Press events.
+            // Never change mode until a newly inserted draft has painted.
+            if self.clipboard_barrier && key.modifiers.is_empty() {
+                return Vec::new();
+            }
             return self.toggle_mode();
         }
 

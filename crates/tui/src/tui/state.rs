@@ -993,6 +993,31 @@ impl Composer {
         self.marks.memory_only = true;
     }
 
+    /// A mention is an ordinary insertion in a locally editable prompt.
+    /// Never turn a recalled command, external input or protected range
+    /// into a freshly authored prompt by editing it on the user's behalf.
+    pub(super) fn can_insert_mention(&self) -> bool {
+        // An empty insertion span must still avoid a marked path
+        // with spaces, an active selection and any command prefix.
+        self.reference_origin()
+            && self.skill_completion_available(self.cursor..self.cursor)
+            && !self.edit.private
+            && !self.edit.external_input
+            && self.restored_steer.is_none()
+            && !self.marks.memory_only
+            && !self.marks.native_command
+            && !self.marks.has_paste()
+            && (self
+                .chars
+                .get(self.cursor)
+                .is_none_or(|ch| ch.is_whitespace())
+                || !self.chars[..self.cursor]
+                    .iter()
+                    .rev()
+                    .take_while(|ch| !ch.is_whitespace())
+                    .any(|ch| *ch == '@'))
+    }
+
     pub(super) fn copy_origin(&self) -> bool {
         self.reference_origin()
             && !self.marks.has_paste()
@@ -2181,6 +2206,7 @@ pub struct AppState {
     /// Coordinate mapping for the last unobscured interactive frame.
     pub(super) scrollbar_input: Option<scrollbar::Pointer>,
     pub(super) tab_pointer: super::render::tab_strip::Pointer,
+    pub(super) tab_mention: Option<Box<super::tabs::Mention>>,
     /// Only the complete, unobscured Ctrl+B footer hint in the last frame.
     pub(super) background_hint: Option<ratatui::layout::Rect>,
     pub(super) selection: super::clipboard::selection::Selection,
@@ -2494,6 +2520,7 @@ impl AppState {
             wheel: Default::default(),
             scrollbar_input: None,
             tab_pointer: Default::default(),
+            tab_mention: None,
             background_hint: None,
             selection: Default::default(),
             folded_summaries: HashMap::new(),
@@ -2916,6 +2943,7 @@ impl AppState {
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         self.scrollbar_input = None;
         self.tab_pointer.clear();
+        self.tab_mention = None;
         self.background_hint = None;
         self.selection.clear();
         self.transcript.clear();
@@ -4970,6 +4998,7 @@ impl AppState {
         }
         self.scrollbar_input = None;
         self.tab_pointer.clear();
+        self.tab_mention = None;
         self.background_hint = None;
         self.selection.clear();
         self.variant_request = None;
@@ -6037,6 +6066,15 @@ impl AppState {
         }
         if start >= cursor || chars.get(start) != Some(&'@') {
             return None;
+        }
+        // The caret may be anywhere inside a complete session token.
+        // Never issue a workspace search for the ID when moving through it.
+        let tail = &chars[start..];
+        if tail.len() >= super::tabs::MENTION_LEN && tail.get(1) == Some(&'s') {
+            let prefix: String = tail.iter().take(super::tabs::MENTION_LEN + 1).collect();
+            if super::tabs::mention_at(&prefix).is_some() {
+                return None;
+            }
         }
         // A very long pasted mention must still intercept Enter, without
         // multiplying its length by every cached fuzzy-match candidate.

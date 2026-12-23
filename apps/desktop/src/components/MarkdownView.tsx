@@ -309,7 +309,7 @@ const MarkdownViewImpl: FC<{
             ) : null
           ) : (
             <div key={`mermaid-${index}`} className="md-mermaid" data-md-mermaid>
-              <MermaidDiagram code={segment.code} />
+              <MermaidDiagram code={segment.code} expandable />
             </div>
           ),
         )}

@@ -95,6 +95,125 @@ pub(super) struct Identity {
     created: i64,
 }
 
+const PREFIX: &str = "@session:";
+pub(super) const MENTION_LEN: usize = PREFIX.len() + 36;
+
+/// An explicit, complete hyphenated chat ID can end at punctuation, but
+/// never within a path, word or longer ID. The caller checks its left edge.
+pub(super) fn mention_at(text: &str) -> Option<Uuid> {
+    let id = text.get(..MENTION_LEN)?.strip_prefix(PREFIX)?;
+    if text
+        .as_bytes()
+        .get(MENTION_LEN)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'-'))
+    {
+        return None;
+    }
+    Uuid::parse_str(id).ok()
+}
+
+/// The tab picker may edit a draft only at a freshly painted destination.
+/// Retain no title, query, draft text or attachment data in this receipt.
+#[derive(PartialEq, Eq)]
+pub(super) struct Mention {
+    pub screen: ratatui::layout::Size,
+    pub origin: Identity,
+    pub target: Identity,
+    updated: i64,
+    stamp: u64,
+}
+
+impl fmt::Debug for Mention {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mention").finish_non_exhaustive()
+    }
+}
+
+impl Mention {
+    pub(super) fn capture(state: &AppState, screen: ratatui::layout::Size) -> Option<Box<Self>> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let Overlay::Tabs {
+            matches,
+            selected,
+            query,
+            painted: Some(id),
+            closed: false,
+        } = &state.overlay
+        else {
+            return None;
+        };
+        if matches.get(*selected) != Some(id)
+            || !state.tab_idle()
+            || state.worker_parent.is_some()
+            || state.clipboard_barrier
+            || state.history_barrier
+            || state.tabs.running.contains_key(id)
+            || state.composer.chars().len() > MAX_BOOKMARK_BYTES
+            || !state.composer.can_insert_mention()
+        {
+            return None;
+        }
+        let origin = state.tabs.find(state.session_id?)?.identity();
+        let tab = state.tabs.find(*id)?;
+        if origin.id == *id || id.is_nil() || origin.parent.is_some() || tab.parent.is_some() {
+            return None;
+        }
+        let mut stamp = DefaultHasher::new();
+        state.transcript_epoch.hash(&mut stamp);
+        state.workspace_root.hash(&mut stamp);
+        state.mode.as_str().hash(&mut stamp);
+        state.active_agent.hash(&mut stamp);
+        state.displayed_model().hash(&mut stamp);
+        state.mini_replay.hash(&mut stamp);
+        state.composer.chars().hash(&mut stamp);
+        state.composer.cursor().hash(&mut stamp);
+        query.hash(&mut stamp);
+        selected.hash(&mut stamp);
+        matches.len().hash(&mut stamp);
+        state
+            .tabs
+            .open
+            .iter()
+            .position(|row| row.id == *id)?
+            .hash(&mut stamp);
+        tab.title.hash(&mut stamp);
+        Some(Box::new(Self {
+            screen,
+            origin,
+            target: tab.identity(),
+            updated: tab.updated,
+            stamp: stamp.finish(),
+        }))
+    }
+
+    pub(super) fn matches(&self, row: &SessionRecord) -> bool {
+        self.target.id == row.id
+            && self.target.created == row.created_at
+            && row.parent_id.is_none()
+            && self.updated == row.updated_at
+    }
+
+    pub(super) fn insert(self, state: &mut AppState) {
+        let composer = &mut state.composer;
+        let (before, after) = composer.chars().split_at(composer.cursor());
+        let prefix = if before.last().is_some_and(|c| !c.is_whitespace()) {
+            " "
+        } else {
+            ""
+        };
+        let reuse = after.first() == Some(&' ');
+        let suffix = if reuse { "" } else { " " };
+        composer.insert_str(&format!("{prefix}{PREFIX}{}{suffix}", self.target.id));
+        if reuse {
+            composer.move_right();
+        }
+        // The insertion is never a local command or a trusted /copy prefix.
+        composer.typed_context = None;
+        composer.typed_goal = None;
+        composer.copy_intent = None;
+    }
+}
+
 impl Tab {
     pub(super) fn identity(&self) -> Identity {
         Identity {
