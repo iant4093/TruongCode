@@ -186,6 +186,9 @@ import { useReviewDraftUndo, type ReviewComposerState } from '../lib/reviewDraft
 import { useReviewCommentStorage } from '../lib/reviewCommentStorage';
 import { resolveToolChange, type ToolChangeRequest } from '../lib/toolChange';
 import { exactFileReview, matchesFilesRequest, unavailableFileReview, type FilesReviewRequest } from '../lib/reviewFile';
+import {
+  recallReviewFile, rememberReviewFile, retireReviewChoices, type ReviewFileMemory,
+} from '../lib/reviewFileMemory';
 import { ReviewDiff } from './ReviewDiff';
 import { useReviewContext } from '../lib/reviewContext';
 import { MAX_REVIEW_PATH_QUERY, reviewPaths } from '../lib/reviewPaths';
@@ -204,6 +207,8 @@ export interface ReviewPanelProps {
   open: boolean;
   /** Active workspace session; `null` on a fresh draft thread. */
   sessionId: string | null;
+  sessionCreatedAt?: number | null;
+  fileMemory?: ReviewFileMemory;
   /**
    * T77: workspace whose comments are shown. Comments are local-only and
    * scoped per workspace path; switching workspaces filters the store.
@@ -264,6 +269,8 @@ function horizontallyScrollable(pane: HTMLElement): boolean {
 export function ReviewPanel({
   open,
   sessionId,
+  sessionCreatedAt,
+  fileMemory,
   workspacePath,
   navigation,
   prepareMention,
@@ -284,9 +291,15 @@ export function ReviewPanel({
   // preview has no native bridge or save dialog. Never reuse its response
   // after a bridge appears, or vice versa.
   const native = isTauri();
-  const [payload, setPayload] = useState<{ review: SessionReview; file?: FilesReviewRequest; native: boolean } | null>(null);
-  const review = payload && payload.native === native && payload.file === fileRequest ? payload.review : null;
-  const loadedFor = useRef<{ sessionId: string | null; workspace: string; refreshKey: number; reloadKey: number } | null>(null);
+  const workspace = workspacePath ?? '';
+  const owner = useMemo(() => ({ sessionId, workspace, createdAt: sessionCreatedAt }),
+    [sessionId, workspace, sessionCreatedAt]);
+  const sourceOwner = useRef(owner);
+  const [payload, setPayload] = useState<{
+    review: SessionReview; file?: FilesReviewRequest; native: boolean; owner: typeof owner;
+  } | null>(null);
+  const review = payload && payload.owner === owner && payload.native === native &&
+    payload.file === fileRequest ? payload.review : null;
   const [error, setError] = useState('');
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   // T68: source + explicit base are per-open-drawer state; reset on close,
@@ -303,15 +316,18 @@ export function ReviewPanel({
   const [inlineChanges, setInlineChanges] = useState(true);
   const whitespaceSupported = reviewSupportsIgnoreWhitespace(source);
   const whitespaceActive = reviewIgnoreWhitespaceActive(ignoreWhitespace, source);
+  const view = useMemo(() => ({
+    owner, source, base: source === 'branch' ? base : null, whitespace: whitespaceActive,
+  }), [owner, source, base, whitespaceActive]);
+  const loadedFor = useRef<{ view: typeof view; refreshKey: number; reloadKey: number } | null>(null);
   // T77: all local review comments (every workspace) + per-workspace view.
-  const workspace = workspacePath ?? '';
   const [composer, setComposer] = useState<ReviewComposerState | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const pinnedComment = !!(composer || confirmDeleteId);
   // A finished turn can request a refresh while typing. Keep the exact
   // displayed diff and its anchors until the user finishes this comment.
-  const displayRefresh = pinnedComment && open && review && loadedFor.current?.sessionId === sessionId &&
-    loadedFor.current.workspace === workspace ? loadedFor.current.refreshKey : refreshKey;
+  const displayRefresh = pinnedComment && open && review && loadedFor.current?.view === view
+    ? loadedFor.current.refreshKey : refreshKey;
   const commentScope = useMemo(() => open && phase === 'ready' && review && selectedPath ? {} : null,
     [open, phase, review, sessionId, workspace, source, base, whitespaceActive, selectedPath, refreshKey,
       composer, confirmDeleteId]);
@@ -382,7 +398,7 @@ export function ReviewPanel({
     composingPath.current = false;
     setPathQuery('');
     setPathComposition(null);
-  }, [open, sessionId, workspace, source, base, fileRequest]);
+  }, [open, owner, source, base, fileRequest]);
   useLayoutEffect(() => {
     setComposer(null);
     setConfirmDeleteId(null);
@@ -390,8 +406,11 @@ export function ReviewPanel({
   const diffRef = useRef<HTMLDivElement | null>(null);
   const layout = useReviewLayout(diffRef, open && phase === 'ready');
 
-  // A different session starts from its own first changed file and the default
-  // Session source, and leaves the full-width state (T61 reset).
+  useLayoutEffect(() => {
+    if (fileMemory) retireReviewChoices(fileMemory, owner);
+  }, [fileMemory, owner]);
+
+  // Reset the source. Only a fresh result for this owner can restore a row.
   useEffect(() => {
     setSelectedPath(null);
     changeExpanded(false);
@@ -408,10 +427,9 @@ export function ReviewPanel({
     // T102: toggles are per open drawer/session, never persisted.
     setIgnoreWhitespace(false);
     setInlineChanges(true);
-  }, [sessionId, workspace, changeExpanded]);
+  }, [owner, changeExpanded]);
 
-  // Reopening the tab starts fresh; closing (dock closed, tab switched or
-  // session changed) drops the old selection, source, base and expansion.
+  // Closing drops the displayed selection, source, base and expansion.
   useEffect(() => {
     if (!open) {
       setSelectedPath(null);
@@ -428,7 +446,7 @@ export function ReviewPanel({
     }
   }, [open, changeExpanded]);
 
-  // Switching source or base starts at the new source's first file.
+  // Switching source or base clears the previous view's selection.
   useEffect(() => {
     setSelectedPath(null);
     setComposer(null);
@@ -466,6 +484,12 @@ export function ReviewPanel({
       consumedChange.current = undefined;
       setDestination(null);
       return;
+    }
+    if (sourceOwner.current !== owner) {
+      sourceOwner.current = owner;
+      // Wait for the Session reset instead of issuing the previous chat's
+      // Git comparison once against the new project.
+      if (source !== 'session' || base !== null) return;
     }
     if (fileRequest) {
       if ((review && pinnedComment) || waitingForExport) return;
@@ -545,8 +569,9 @@ export function ReviewPanel({
           setSelectedPath(null);
           return;
         }
-        loadedFor.current = { sessionId, workspace, refreshKey: displayRefresh, reloadKey };
-        setPayload({ review: next, file: fileRequest, native });
+        const differentView = loadedFor.current?.view !== view;
+        loadedFor.current = { view, refreshKey: displayRefresh, reloadKey };
+        setPayload({ review: next, file: fileRequest, native, owner });
         setPhase('ready');
         if (fileRequest) {
           setSelectedPath(fileRequest.target.path);
@@ -560,11 +585,13 @@ export function ReviewPanel({
           if (key) setFileCollapsed(requested.target.path, false);
           return;
         }
+        const remembered = fileMemory && recallReviewFile(fileMemory, view, next);
+        const flat = flattenReviewFiles(next.files);
         setSelectedPath((previous) => {
-          const flat = flattenReviewFiles(next.files);
+          if (differentView && remembered) return remembered;
           return previous !== null && flat.some((file) => file.path === previous)
             ? previous
-            : (flat[0]?.path ?? null);
+            : (remembered ?? flat[0]?.path ?? null);
         });
       })
       .catch((reason: unknown) => {
@@ -580,7 +607,7 @@ export function ReviewPanel({
     return () => {
       cancelled = true;
     };
-  }, [open, sessionId, source, base, displayRefresh, reloadKey, workspace, whitespaceActive, change, fileRequest, native, waitingForExport]);
+  }, [open, view, displayRefresh, reloadKey, change, fileRequest, native, waitingForExport, fileMemory]);
 
   useLayoutEffect(() => {
     if (!open || !fileRequest || fileRequest.anchor !== document.activeElement) return;
@@ -647,8 +674,8 @@ export function ReviewPanel({
   const showFilter = !fileRequest && (flat.length > 1 || !!pathQuery);
   const fileTarget = useMemo(() => selected && navigation && workspace === navigation.workspace
     ? reviewFileTarget(selected, workspace) : null, [selected, workspace, navigation]);
-  const canOpenFile = open && phase === 'ready' && loadedFor.current?.sessionId === sessionId &&
-    loadedFor.current.workspace === workspace && (!sessionId || review?.session_id === sessionId);
+  const canOpenFile = open && phase === 'ready' && loadedFor.current?.view === view &&
+    (!sessionId || review?.session_id === sessionId);
 
   const mentionReady = canOpenFile && !expanded && !composer && !confirmDeleteId && !patchBusy;
   const mentions = useFileMention(mentionReady ? prepareMention : undefined, 'review', workspace, flat);
@@ -1374,6 +1401,7 @@ export function ReviewPanel({
   const chooseFile = (path: string) => {
     if (pinnedComment) return;
     find.dismiss();
+    if (fileMemory && canOpenFile && review && !fileRequest) rememberReviewFile(fileMemory, view, review, path);
     setSelectedPath(path);
   };
 

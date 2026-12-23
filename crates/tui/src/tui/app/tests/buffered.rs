@@ -1203,3 +1203,238 @@ async fn unsupported_custom_input_keeps_the_entire_answer_and_caret_until_a_visi
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn question_shortcuts_choose_without_advancing_and_keep_other_as_text() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    host.state.view.mouse_capture = false;
+    host.state.composer.set_text("unfinished prompt");
+    let wait = ask_form(&mut host, session, question_args_two());
+    let screen = paint(&mut host);
+    for hint in [
+        "1–3 select",
+        "j/k move",
+        "h/l fields",
+        "1 ○ React",
+        "2 ○ Svelte",
+        "3 ○ Other…",
+    ] {
+        assert!(screen.contains(hint), "{hint:?} in {screen}");
+    }
+    for (ch, index) in [('j', 1), ('k', 0), ('2', 1)] {
+        terminal_key(&mut host, KeyCode::Char(ch)).await;
+        assert!(host.awaiting_confirmation_frame());
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.question_tab(), Some(0));
+        assert_eq!(
+            host.state.pending_question.as_ref().unwrap().highlighted,
+            index
+        );
+        paint(&mut host);
+    }
+    assert!(paint(&mut host).contains("2 ◉ Svelte"));
+    terminal_key(&mut host, KeyCode::Char('l')).await;
+    terminal_key(&mut host, KeyCode::Char('2')).await; // predates this field
+    let second = paint(&mut host);
+    assert!(second.contains("2 ☐ Billing") && second.contains("4 ☐ Other…"));
+    for (ch, label) in [
+        ('3', "☑ Search"),
+        ('2', "☑ Billing"),
+        ('2', "☐ Billing"),
+        ('1', "☑ Auth"),
+    ] {
+        terminal_key(&mut host, KeyCode::Char(ch)).await;
+        host.handle_terminal_event(held(KeyCode::Char(ch))).await;
+        assert!(paint(&mut host).contains(label));
+    }
+    terminal_key(&mut host, KeyCode::Char('4')).await;
+    host.handle_terminal_event(held(KeyCode::Char('4'))).await;
+    let other = paint(&mut host);
+    assert!(other.contains("Type your answer…") && other.contains("✎ Other…"));
+    assert!(!other.contains("j/k move") && !other.contains("1 ☑ Auth"));
+    // Esc exits the editor. Typing on the highlighted Other row reopens
+    // it with the very first key, even if that key normally picks a row.
+    terminal_key(&mut host, KeyCode::Esc).await;
+    for ch in "3hjkl".chars() {
+        terminal_key(&mut host, KeyCode::Char(ch)).await;
+    }
+    host.handle_terminal_event(Event::Paste("1k".into())).await;
+    assert!(paint(&mut host).contains("3hjkl1k▏"));
+    terminal_key(&mut host, KeyCode::Enter).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.questions.pending().len(), 1);
+    let review = paint(&mut host);
+    assert!(review.contains("Review answers") && review.contains("Enter submit"));
+    terminal_key(&mut host, KeyCode::Char('h')).await;
+    assert!(paint(&mut host).contains("3hjkl1k▏"));
+    terminal_key(&mut host, KeyCode::Tab).await;
+    assert!(paint(&mut host).contains("Enter submit"));
+    terminal_key(&mut host, KeyCode::Enter).await;
+    let result = answers(wait);
+    assert_eq!(result[0].labels, ["Svelte"]);
+    assert_eq!(result[1].labels, ["Auth", "Search"]);
+    assert_eq!(result[1].custom.as_deref(), Some("3hjkl1k"));
+    assert_eq!(host.state.composer.text(), "unfinished prompt");
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn question_shortcuts_require_the_painted_owner_and_a_fresh_press() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let wait = ask_form(&mut host, session, question_args_two());
+    terminal_key(&mut host, KeyCode::Char('2')).await;
+    for case in [
+        "resize",
+        "epoch",
+        "clipboard",
+        "focus",
+        "hidden",
+        "call",
+        "repeat",
+        "alt",
+        "abandoned",
+    ] {
+        assert!(paint(&mut host).contains("2 ○ Svelte"));
+        let mut old_call = None;
+        match case {
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(42, 11)).await;
+            }
+            "epoch" => host.state.transcript_epoch = host.state.transcript_epoch.wrapping_add(1),
+            "clipboard" => {
+                host.handle_terminal_event(Event::Paste("2jl".into())).await;
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "hidden" => {
+                super::fork_picker::draw(&mut host, 15, 5);
+            }
+            "call" => {
+                old_call = Some(std::mem::take(
+                    &mut host.state.pending_question.as_mut().unwrap().call_id,
+                ))
+            }
+            "abandoned" => assert!(host.questions.abandon(wait.id())),
+            _ => {}
+        }
+        for ch in ['2', 'j', 'l'] {
+            let event = match case {
+                "repeat" => held(KeyCode::Char(ch)),
+                "alt" => Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT)),
+                _ => Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+            };
+            host.handle_terminal_event(event).await;
+        }
+        let form = host.state.pending_question.as_mut().unwrap();
+        assert_eq!((form.index, form.highlighted), (0, 0), "{case}");
+        assert!(form.drafts.iter().all(|d| !d.has_answer()), "{case}");
+        if let Some(call) = old_call {
+            form.call_id = call;
+        }
+    }
+    assert!(host.questions.pending().is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn question_shortcuts_follow_absolute_numbers_when_long_labels_scroll() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let prompts = serde_json::json!({"questions":[{"question":"Where?", "options":[
+        {"label":"Long initial choice with several wrapped words here extending to the very end"},
+        {"label":"Beta"}, {"label":"Three"}, {"label":"Four"}, {"label":"Five"},
+        {"label":"Six"}, {"label":"Seven"}, {"label":"Eight"}
+    ]}]});
+    let wait = ask_form(&mut host, session, prompts);
+    let draw = |host: &mut Host| super::fork_picker::draw(host, 41, 9);
+    let first = draw(&mut host);
+    assert_eq!(first.matches("1 ○ ").count(), 1, "{first}");
+    assert!(!first.contains("8 ○ Eight"));
+    terminal_key(&mut host, KeyCode::Char('8')).await;
+    assert!(host.state.pending_question.as_ref().unwrap().drafts[0]
+        .selected
+        .is_empty());
+    draw(&mut host);
+    terminal_key(&mut host, KeyCode::PageDown).await;
+    let second = draw(&mut host);
+    assert!(
+        second.contains("2 ○ Beta") && !second.contains("1 ○ "),
+        "{second}"
+    );
+    terminal_key(&mut host, KeyCode::Char('1')).await;
+    assert!(host.state.pending_question.as_ref().unwrap().drafts[0]
+        .selected
+        .is_empty());
+    let mut last = draw(&mut host);
+    for _ in 0..3 {
+        if last.contains("9 ○ Other…") {
+            break;
+        }
+        terminal_key(&mut host, KeyCode::PageDown).await;
+        last = draw(&mut host);
+    }
+    assert!(
+        last.contains("8 ○ Eight") && last.contains("9 ○ Other…"),
+        "{last}"
+    );
+    terminal_key(&mut host, KeyCode::Char('8')).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.questions.pending().len(), 1);
+    let wide = paint(&mut host);
+    assert!(wide.contains("8 ◉ Eight") && wide.contains("9 ○ Other…"));
+    terminal_key(&mut host, KeyCode::Char('9')).await;
+    assert!(paint(&mut host).contains("Type your answer…"));
+    terminal_key(&mut host, KeyCode::Char('9')).await;
+    assert!(paint(&mut host).contains("9▏"));
+    terminal_key(&mut host, KeyCode::Enter).await;
+    let result = answers(wait);
+    assert!(result[0].labels.is_empty());
+    assert_eq!(result[0].custom.as_deref(), Some("9"));
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn question_shortcuts_scroll_review_but_never_confirm_a_page_change() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let wait = ask_form(&mut host, session, question_args_two());
+    for ch in ['1', 'l', '2', 'l'] {
+        paint(&mut host);
+        terminal_key(&mut host, KeyCode::Char(ch)).await;
+    }
+    let draw = |host: &mut Host| super::fork_picker::draw(host, 41, 10);
+    let first = draw(&mut host);
+    assert!(
+        first.contains("Review answers") && first.contains("PgDn to read"),
+        "{first}"
+    );
+    for (ch, text) in [('j', "Billing"), ('k', "Which framework"), ('j', "Billing")] {
+        terminal_key(&mut host, KeyCode::Char(ch)).await;
+        assert!(host.awaiting_confirmation_frame());
+        terminal_key(&mut host, KeyCode::Enter).await;
+        let page = draw(&mut host);
+        assert!(page.contains(text), "{page}");
+        assert_eq!(host.questions.pending().len(), 1);
+    }
+    assert!(host.can_answer_question());
+    terminal_key(&mut host, KeyCode::Enter).await;
+    let result = answers(wait);
+    assert_eq!(result[0].labels, ["React"]);
+    assert_eq!(result[1].labels, ["Billing"]);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

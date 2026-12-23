@@ -222,11 +222,11 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "Question: ↑ ↓ / Space",
-        "Move / select an option or Other…",
+        "Move / select · j/k move · 1–9 pick",
     ),
     (
         "Question: Enter",
-        "Next, review, submit · Tab fields",
+        "Next, review, submit · Tab or h/l fields",
     ),
     (
         "Question: Esc / Ctrl+C",
@@ -1596,22 +1596,52 @@ impl AppState {
                 self.show_question_tab(index)
             }
             QuestionTarget::Choice(index) if !self.reviewing_questions() => {
-                let Some(modal) = self.pending_question.as_mut() else {
-                    return false;
-                };
-                if index >= modal.row_count() {
-                    return false;
-                }
-                self.question_page = None;
-                if !modal.editing_custom || Some(index) != modal.other_row() {
-                    modal.highlighted = index;
-                    modal.editing_custom = false;
-                    select_question_choice(modal);
-                }
+                return self.choose_question_row(index)
             }
             _ => return false,
         }
         true
+    }
+
+    fn choose_question_row(&mut self, index: usize) -> bool {
+        let Some(modal) = self.pending_question.as_mut() else {
+            return false;
+        };
+        if index >= modal.row_count() {
+            return false;
+        }
+        self.question_page = None;
+        if !modal.editing_custom || Some(index) != modal.other_row() {
+            modal.highlighted = index;
+            modal.editing_custom = false;
+            select_question_choice(modal);
+        }
+        true
+    }
+
+    /// Resolve the same shortcut for broker checks and dispatch. The
+    /// ordinary editor keeps every printable key on an Other row.
+    pub(super) fn question_shortcut(&self, key: KeyEvent) -> Option<KeyCode> {
+        let modal = self.pending_question.as_ref()?;
+        if modal.submitting || key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+            return None;
+        }
+        let review = self.reviewing_questions();
+        if !review && !modal.choice_shortcuts() {
+            return None;
+        }
+        match key.code {
+            KeyCode::Char('1'..='9') if !review => Some(key.code),
+            KeyCode::Char('h') if self.question_tab().is_some() => Some(KeyCode::Left),
+            KeyCode::Char('l') if self.question_tab().is_some() => Some(KeyCode::Right),
+            KeyCode::Char('j') => Some(if review {
+                KeyCode::PageDown
+            } else {
+                KeyCode::Down
+            }),
+            KeyCode::Char('k') => Some(if review { KeyCode::PageUp } else { KeyCode::Up }),
+            _ => None,
+        }
     }
 
     /// Opening an empty Other field edits the form without exposing any
@@ -1628,8 +1658,27 @@ impl AppState {
             })
     }
 
-    fn handle_question_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+    fn handle_question_key(&mut self, mut key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
+        if let Some(shortcut) = self.question_shortcut(key) {
+            // Selecting Other can hand the very next key to its editor.
+            // Never type a held shortcut into the user's answer.
+            self.suppress_repeat = true;
+            if self.awaiting_question_frame() {
+                return Vec::new();
+            }
+            if let KeyCode::Char(ch) = shortcut {
+                let index = usize::from(ch as u8 - b'1');
+                if self.question_choice_painted(index) {
+                    self.choose_question_row(index);
+                } else {
+                    // A buffered Enter must not confirm an earlier choice.
+                    self.reject_question_answer();
+                }
+                return Vec::new();
+            }
+            key.code = shortcut;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
             // Existing cancel-turn path: close the form immediately; the host's

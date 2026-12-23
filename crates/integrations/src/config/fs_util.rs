@@ -5,6 +5,23 @@ use std::path::Path;
 use super::error::ConfigError;
 use super::instructions::ConfigScope;
 
+pub(super) mod definition;
+
+/// Junctions and other Windows reparse points need the same boundary checks
+/// as symlinks, even when the file type is reported as a directory.
+pub(super) fn linked(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 /// Read a UTF-8 text file.
 ///
 /// A missing file yields `Ok(None)`; every other failure (including a
@@ -115,7 +132,7 @@ fn read_regular(path: &Path, limit: u64) -> std::io::Result<String> {
         )
     };
     let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_file() {
+    if !metadata.is_file() || linked(&metadata) {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "expected a regular project file",
@@ -124,9 +141,22 @@ fn read_regular(path: &Path, limit: u64) -> std::io::Result<String> {
     if metadata.len() > limit {
         return Err(oversized());
     }
-    let file = std::fs::File::open(path)?;
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
     let opened = file.metadata()?;
-    if !opened.is_file() {
+    if !opened.is_file() || linked(&opened) {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "expected a regular project file",

@@ -304,6 +304,7 @@ impl Tool for BashTool {
             .shell
             .as_ref()
             .map_err(|error| ToolError::InvalidInput(error.clone()))?;
+        shell.check(&ctx.workspace_root)?;
         if args.command.contains('\0') {
             return Err(ToolError::InvalidInput(
                 "Shell commands cannot contain NUL.".into(),
@@ -480,6 +481,7 @@ async fn run_raw_command(
 
     let workdir = windows_shell_directory(foreground.workdir)
         .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
+    command.shell.check(&foreground.ctx.workspace_root)?;
     let mut builder = crate::background::pipe_command(command, &workdir, env);
     let io_error = |error: std::io::Error| ToolError::Io(error.to_string());
     let (reader, writer) = std::io::pipe().map_err(io_error)?;
@@ -536,7 +538,7 @@ async fn run_command(
     foreground: Foreground<'_>,
 ) -> Result<ToolOutput, ToolError> {
     #[cfg(windows)]
-    if command.shell.cmd && (command.original.contains('"') || command.original.ends_with('\\')) {
+    if command.shell.cmd() && (command.original.contains('"') || command.original.ends_with('\\')) {
         return run_raw_command(command, env, foreground).await;
     }
     let cancel = &foreground.ctx.cancel;
@@ -564,6 +566,7 @@ async fn run_command(
     #[cfg(windows)]
     let workdir = &windows_shell_directory(workdir)
         .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
+    command.shell.check(&foreground.ctx.workspace_root)?;
     let mut child = slave
         .spawn_command(shell_command(command, workdir, env))
         .map_err(|error| ToolError::Io(format!("failed to spawn shell: {error}")))?;

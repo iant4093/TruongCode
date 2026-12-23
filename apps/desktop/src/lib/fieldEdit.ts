@@ -185,20 +185,35 @@ export function deleteFieldRange(
 }
 
 function canCopyField(el: EditableField): boolean {
-  return el.isConnected && isTextField(el) && !isMaskedField(el) && !el.disabled && !el.closest('[inert]');
+  return el.isConnected && isTextField(el) && !isMaskedField(el) && !el.disabled &&
+    !el.dataset.composing && !el.closest('[inert],[hidden]');
 }
+
+/** Capture the editor behind the menu. A composer can reuse the same
+ * textarea for another chat, including one with identical draft text. */
+export function fieldSelectionCheck(el: EditableField, range: TextRange): () => boolean {
+  if (!canCopyField(el) || range.start === range.end) return () => false;
+  const { type, value } = el;
+  const owner = pasteTargets.get(el)?.owner;
+  return () => canCopyField(el) && el.type === type && pasteTargets.get(el)?.owner === owner &&
+    el.value === value && el.selectionStart === range.start && el.selectionEnd === range.end;
+}
+
+type ClipboardGuard = (fallback?: HTMLTextAreaElement) => boolean;
 
 /** Recheck at dispatch, and again before a delayed clipboard fallback. */
 export async function copyFieldSelection(
   el: EditableField,
   range: TextRange,
+  current?: ClipboardGuard,
 ): Promise<boolean> {
   if (!canCopyField(el)) return false;
   const { value, type } = el;
   const safe = clampTextRange(value, range.start, range.end);
   const selected = value.slice(safe.start, safe.end);
   if (selected.length === 0) return false;
-  return copyToClipboard(selected, () => canCopyField(el) && el.type === type && el.value === value);
+  return copyToClipboard(selected, (fallback) =>
+    canCopyField(el) && el.type === type && el.value === value && (!current || current(fallback)));
 }
 
 /**
@@ -208,13 +223,19 @@ export async function copyFieldSelection(
 export async function cutFieldSelection(
   el: EditableField,
   range: TextRange,
+  current?: ClipboardGuard,
 ): Promise<boolean> {
   if (!canCopyField(el) || el.readOnly) return false;
   const { value, type } = el;
   const safe = clampTextRange(value, range.start, range.end);
   if (safe.end === safe.start) return false;
-  const copied = await copyFieldSelection(el, safe);
-  if (!copied || !canCopyField(el) || el.type !== type || el.readOnly || el.value !== value) return false;
+  const writable = () => canCopyField(el) && el.type === type && !el.readOnly && el.value === value;
+  const copied = await copyFieldSelection(el, safe, current);
+  if (!copied || !writable() || (current && !current())) return false;
+  // Focus handlers can redirect to another control. Never issue a native
+  // Delete command there or edit a source that changed during focus.
+  el.focus({ preventScroll: true });
+  if (document.activeElement !== el || !writable()) return false;
   deleteFieldRange(el, safe);
   return true;
 }

@@ -31,9 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
@@ -41,7 +39,12 @@ use super::error::ConfigError;
 use super::frontmatter;
 
 mod compatibility;
-use super::fs_util::{guard_discovery_parent, project_path, read_definition, PROJECT_FILE_LIMIT};
+#[cfg(test)]
+use super::fs_util::definition::replace_file;
+use super::fs_util::definition::Definition;
+use super::fs_util::{
+    guard_discovery_parent, linked, project_path, read_definition, PROJECT_FILE_LIMIT,
+};
 use super::instructions::ConfigScope;
 use super::paths::ConfigPaths;
 pub use compatibility::valid_id as valid_skill_mention_id;
@@ -388,7 +391,7 @@ fn collect_skill_directory(
     notices: &mut Vec<String>,
 ) -> Result<(), ConfigError> {
     match fs::symlink_metadata(directory) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if linked(&metadata) => {
             notices.push(format!(
                 "skipped skills directory `{}`: symlinks are not followed",
                 directory.display()
@@ -444,7 +447,7 @@ fn collect_skill_directory(
             continue;
         }
         match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if linked(&metadata) => {
                 notices.push(format!(
                     "skipped skill `{id}` at `{}`: it is a symlink (symlinks are not followed)",
                     path.display()
@@ -469,7 +472,7 @@ fn collect_skill_directory(
     for (id, folder) in candidates {
         let skill_file = folder.join(SKILL_FILENAME);
         match fs::symlink_metadata(&skill_file) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if linked(&metadata) => {
                 notices.push(format!(
                     "skipped skill `{id}` at `{}`: {SKILL_FILENAME} is a symlink (symlinks are not followed)",
                     skill_file.display()
@@ -790,7 +793,7 @@ fn check_real_directory(
     what: &str,
 ) -> Result<(), SkillStoreError> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(SkillStoreError::Invalid(format!(
+        Ok(metadata) if linked(&metadata) => Err(SkillStoreError::Invalid(format!(
             "Refusing to use the {scope} {what} directory `{}`: it is a symlink. Skill files must stay inside the {scope} directory.",
             path.display()
         ))),
@@ -834,7 +837,7 @@ pub fn save_custom_skill(
     let skills_dir = skills_directory(paths, input.scope).to_path_buf();
     let folder = skills_dir.join(&skill.id);
     let folder_exists = match fs::symlink_metadata(&folder) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if linked(&metadata) => {
             return Err(SkillStoreError::Invalid(format!(
                 "Refusing to save skill `{}` in `{}`: the skill folder is a symlink. Remove the symlink or choose another id.",
                 skill.id,
@@ -862,7 +865,7 @@ pub fn save_custom_skill(
     let target = folder.join(SKILL_FILENAME);
     let existing = if folder_exists {
         match fs::symlink_metadata(&target) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if linked(&metadata) => {
                 return Err(SkillStoreError::Invalid(format!(
                     "Refusing to overwrite `{}`: it is a symlink. Remove the symlink or choose another id.",
                     target.display()
@@ -888,52 +891,33 @@ pub fn save_custom_skill(
         false
     };
 
-    let rendered = if existing {
-        let source = fs::read_to_string(&target).map_err(|source| SkillStoreError::Io {
+    let definition = Definition::new(paths, input.scope, &target, PROJECT_FILE_LIMIT);
+    let original = existing
+        .then(|| definition.read())
+        .transpose()
+        .map_err(|source| SkillStoreError::Io {
             action: "read",
             name: skill.id.clone(),
             source,
         })?;
-        render_existing_skill(&source, &target, &skill).map_err(SkillStoreError::Invalid)?
+    let rendered = if let Some(source) = original.as_deref() {
+        render_existing_skill(source, &target, &skill).map_err(SkillStoreError::Invalid)?
     } else {
         render_new_skill(&skill)
     };
 
-    if !folder_exists {
-        fs::create_dir_all(&skills_dir).map_err(|source| SkillStoreError::Path {
-            action: "create the skills directory",
-            path: skills_dir.clone(),
+    let result = definition
+        .write(original.as_deref(), &rendered)
+        .map_err(|source| SkillStoreError::Io {
+            action: "write",
+            name: skill.id,
             source,
-        })?;
-        if let Err(source) = fs::create_dir(&folder) {
-            if source.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(SkillStoreError::Path {
-                    action: "create the skill folder",
-                    path: folder.clone(),
-                    source,
-                });
-            }
-            // A concurrent create raced us; still require a real directory.
-            match fs::symlink_metadata(&folder) {
-                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-                _ => {
-                    return Err(SkillStoreError::Invalid(format!(
-                        "Cannot save skill `{}`: `{}` is not a usable directory.",
-                        skill.id,
-                        folder.display()
-                    )));
-                }
-            }
-        }
+        });
+    if result.is_err() && !folder_exists {
+        let _ = definition.remove_empty(&folder);
+        let _ = definition.remove_empty(&skills_dir);
     }
-
-    let write_result = write_atomic_skill(&folder, &target, &rendered, &skill.id);
-    if write_result.is_err() && !folder_exists {
-        // Best effort: leave no empty skill folder (or skills directory) behind.
-        let _ = fs::remove_dir(&folder);
-        let _ = fs::remove_dir(&skills_dir);
-    }
-    write_result
+    result
 }
 
 fn quote_frontmatter(value: &str) -> String {
@@ -1046,46 +1030,6 @@ fn render_existing_skill(
     Ok(output)
 }
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn write_atomic_skill(
-    directory: &Path,
-    target: &Path,
-    content: &str,
-    id: &str,
-) -> Result<(), SkillStoreError> {
-    let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = directory.join(format!(
-        ".{SKILL_FILENAME}.tmp-{}-{nonce}",
-        std::process::id()
-    ));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        replace_file(&temp, target)
-    })();
-    if let Err(source) = result {
-        let _ = fs::remove_file(&temp);
-        return Err(SkillStoreError::Io {
-            action: "write",
-            name: id.to_owned(),
-            source,
-        });
-    }
-    Ok(())
-}
-
-// Rust's rename replaces an existing file on Windows as well. A sharing
-// violation or other failure must leave the last saved version intact.
-fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
-    fs::rename(temp, target)
-}
-
 /// Delete one project or global custom skill's `SKILL.md` (T86).
 ///
 /// The id must be a safe single path component (format validation only, so a
@@ -1121,7 +1065,7 @@ pub fn delete_custom_skill(
             });
         }
     };
-    if metadata.file_type().is_symlink() {
+    if linked(&metadata) {
         return Err(SkillStoreError::Invalid(format!(
             "Refusing to delete `{}`: it is a symlink. Remove the symlink itself outside TruongCode.",
             directory.display()
@@ -1136,7 +1080,7 @@ pub fn delete_custom_skill(
 
     let target = directory.join(SKILL_FILENAME);
     match fs::symlink_metadata(&target) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(SkillStoreError::Invalid(format!(
+        Ok(metadata) if linked(&metadata) => Err(SkillStoreError::Invalid(format!(
             "Refusing to delete `{}`: it is a symlink. Remove the symlink itself outside TruongCode.",
             target.display()
         ))),
@@ -1145,16 +1089,17 @@ pub fn delete_custom_skill(
             target.display()
         ))),
         Ok(_) => {
-            fs::remove_file(&target).map_err(|source| SkillStoreError::Io {
+            let definition = Definition::new(paths, scope, &target, PROJECT_FILE_LIMIT);
+            definition.delete().map_err(|source| SkillStoreError::Io {
                 action: "delete",
                 name: id.to_owned(),
                 source,
             })?;
-            match fs::remove_dir(&directory) {
+            match definition.remove_empty(&directory) {
                 Ok(()) => {
                     // No stray empty `skills/` directory either: best effort,
                     // only when it is empty (never recursive).
-                    let _ = fs::remove_dir(skills_directory(paths, scope));
+                    let _ = definition.remove_empty(skills_directory(paths, scope));
                 }
                 // Extra files in the skill folder (scripts, references, …) are
                 // kept untouched; nothing is deleted recursively.

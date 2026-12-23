@@ -1226,6 +1226,8 @@ pub(super) struct QuestionPage {
     highlighted: usize,
     editing: bool,
     review: bool,
+    // One slot per unmodified digit. Only a painted label marks its slot.
+    pub(super) numbered: [bool; 9],
     size: (usize, usize),
     total: usize,
     pub(super) offset: usize,
@@ -1267,6 +1269,11 @@ impl AppState {
         }
     }
 
+    pub(super) fn question_choice_painted(&self, index: usize) -> bool {
+        self.current_question_page()
+            .is_some_and(|p| p.shown && p.numbered.get(index) == Some(&true))
+    }
+
     pub(super) fn question_frame_ready(&self) -> bool {
         self.current_question_page()
             .is_some_and(|p| p.shown && p.ready)
@@ -1294,6 +1301,7 @@ impl AppState {
                 highlighted: modal.highlighted,
                 editing: modal.editing_custom,
                 review: self.reviewing_questions(),
+                numbered: [false; 9],
                 size,
                 total,
                 offset: focus,
@@ -1375,6 +1383,11 @@ impl QuestionModal {
     pub fn other_row(&self) -> Option<usize> {
         let question = self.question()?;
         question.custom.then_some(question.options.len())
+    }
+
+    /// Other accepts the first printable key even before its editor opens.
+    pub(super) fn choice_shortcuts(&self) -> bool {
+        !self.submitting && !self.editing_custom && self.other_row() != Some(self.highlighted)
     }
 
     /// `Question 1 of 2` progress label used in the modal title.

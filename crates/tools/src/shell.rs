@@ -4,7 +4,13 @@
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+#[path = "shell/windows.rs"]
+mod windows;
+#[cfg(windows)]
+use windows::Interpreter;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Shell {
@@ -12,7 +18,7 @@ pub(crate) struct Shell {
     pub flags: &'static [&'static str],
     pub syntax: &'static str,
     #[cfg(windows)]
-    pub cmd: bool,
+    kind: Interpreter,
 }
 
 /// Only the original text belongs in permission requests, job history and
@@ -37,27 +43,46 @@ impl Shell {
             })
             .transpose()?;
         let shell = Self::platform(name)?;
-        if name.is_some() && !shell.installed() {
+        if !shell.installed() {
             return Err(format!(
-                "TRUONGCODE_SHELL selected an unavailable shell at {}. Install it there or unset TRUONGCODE_SHELL.",
-                shell.program.display()
+                "TRUONGCODE_SHELL selected an unavailable interpreter ({}). Install it or unset TRUONGCODE_SHELL.",
+                shell.syntax
             ));
         }
         Ok(shell)
     }
 
+    /// Recheck the exact advertised interpreter before approval and again
+    /// before spawn. Never switch syntax in response to a missing executable.
+    pub(crate) fn check(&self, workspace: &Path) -> Result<(), opencode_core::tool::ToolError> {
+        #[cfg(windows)]
+        let outside = windows::outside_workspace(&self.program, workspace);
+        #[cfg(unix)]
+        let outside = {
+            let _ = workspace;
+            true
+        };
+        if outside && self.installed() {
+            return Ok(());
+        }
+        Err(opencode_core::tool::ToolError::InvalidInput(format!(
+            "The selected interpreter ({}) is unavailable or inside the workspace. Check TRUONGCODE_SHELL and reopen this workspace.",
+            self.syntax
+        )))
+    }
+
+    #[cfg(windows)]
+    fn installed(&self) -> bool {
+        self.kind.installed(&self.program)
+    }
+
+    #[cfg(unix)]
     fn installed(&self) -> bool {
         let Ok(metadata) = self.program.metadata() else {
             return false;
         };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o111 == 0 {
-                return false;
-            }
-        }
-        metadata.is_file()
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
 
     #[cfg(unix)]
@@ -82,58 +107,25 @@ impl Shell {
 
     #[cfg(windows)]
     fn platform(name: Option<&str>) -> Result<Self, String> {
-        fn absolute_env(key: &str) -> Option<PathBuf> {
-            std::env::var_os(key)
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-        }
-
-        let system = absolute_env("SystemRoot")
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-            .join("System32");
-        let (program, syntax, cmd) = match name {
-            None => (
-                absolute_env("COMSPEC").unwrap_or_else(|| system.join("cmd.exe")),
-                "Windows cmd.exe",
-                true,
-            ),
-            Some("cmd") => (system.join("cmd.exe"), "Windows cmd.exe", true),
-            Some("powershell") => (
-                system.join(r"WindowsPowerShell\v1.0\powershell.exe"),
-                "Windows PowerShell 5.1 (powershell.exe)",
-                false,
-            ),
-            Some("pwsh") => (
-                absolute_env("ProgramW6432")
-                    .or_else(|| absolute_env("ProgramFiles"))
-                    .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-                    .join(r"PowerShell\7\pwsh.exe"),
-                "PowerShell 7 (pwsh.exe)",
-                false,
-            ),
-            _ => return Err("TRUONGCODE_SHELL must be cmd, powershell or pwsh.".into()),
-        };
+        let kind = Interpreter::parse(name)?;
+        let program = kind.program()?;
         Ok(Self {
             program,
-            flags: if cmd {
-                &["/D", "/S", "/C"]
-            } else {
-                &[
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-EncodedCommand",
-                ]
-            },
-            syntax,
-            cmd,
+            syntax: kind.syntax(),
+            flags: kind.flags(),
+            kind,
         })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn cmd(&self) -> bool {
+        self.kind == Interpreter::Cmd
     }
 
     pub fn command<'a>(&'a self, original: &'a str) -> ShellCommand<'a> {
         let argument = Cow::Borrowed(original);
         #[cfg(windows)]
-        let argument = if self.cmd {
+        let argument = if !self.kind.powershell() {
             argument
         } else {
             // Avoid both CRT quoting and an extra shell parse. PowerShell's
@@ -169,6 +161,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_missing_interpreter_is_not_silently_substituted_after_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let mut shell = Shell::select(None).unwrap();
+        shell.check(root.path()).expect("system interpreter");
+        shell.program = root.path().join("gone");
+        assert!(!shell.installed());
+        assert!(shell.check(root.path()).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn default_shell_is_sh_and_zsh_preserves_unmatched_globs() {
@@ -183,12 +185,12 @@ mod tests {
     #[test]
     fn windows_interpreters_use_fixed_paths_and_encoded_powershell_text() {
         let default = Shell::select(None).unwrap();
-        assert!(default.cmd);
+        assert!(default.cmd());
         assert_eq!(default.flags, ["/D", "/S", "/C"]);
         for name in ["powershell", "pwsh"] {
             let shell = Shell::platform(Some(name)).unwrap();
             assert!(shell.program.is_absolute());
-            assert!(!shell.cmd);
+            assert!(!shell.cmd());
             assert_eq!(
                 shell.flags,
                 [

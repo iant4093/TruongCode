@@ -158,7 +158,7 @@ pub(crate) fn pipe_command(
     #[cfg(unix)]
     command_builder.arg(command.argument.as_ref());
     #[cfg(windows)]
-    if command.shell.cmd {
+    if command.shell.cmd() {
         // cmd parses its command text differently from CommandLineToArgvW.
         // Preserve user quotes; /S removes the single outer pair we supply.
         command_builder.raw_arg(format!("\"{}\"", command.argument));
@@ -217,6 +217,7 @@ pub(crate) async fn spawn_background(
     #[cfg(windows)]
     let workdir = &crate::bash::windows_shell_directory(workdir)
         .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
+    command.shell.check(workspace_root)?;
     let mut command_builder = pipe_command(command, workdir, env);
     let mut child = command_builder
         .spawn()

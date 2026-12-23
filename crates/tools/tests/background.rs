@@ -3172,3 +3172,82 @@ mod handoff {
         h.cleanup().await;
     }
 }
+
+/// Only the child process has this shell preference. A Windows installation
+/// without Git Bash must reject the request, never interpret it as cmd text.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_git_bash_keeps_quoted_text_session_and_status_across_transports() {
+    const MARKER: &str = "TRUONGCODE_TEST_GIT_BASH";
+    if std::env::var_os(MARKER).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "windows_git_bash_keeps_quoted_text_session_and_status_across_transports",
+                "--nocapture",
+            ])
+            .env(MARKER, "1")
+            .env("TRUONGCODE_SHELL", "git-bash")
+            .env("OPENCODE_SESSION_ID", "old-session")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    let h = ShellHarness::new();
+    let tool = BashTool::with_log_root(h.temp.path().join("logs"));
+    let description = tool.definition().parameters["properties"]["command"]["description"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let command = r#"words=("hello world" beta); printf '<%s><%s><%s>\n' "${words[0]}" "${words[1]}" "$OPENCODE_SESSION_ID"; exit 7"#;
+    if description.starts_with("Shell unavailable") {
+        // Hosted Windows CI includes the machine installation of Git.
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "{description}"
+        );
+        let result = tool.execute(json!({"command":command}), &h.ctx()).await;
+        assert!(matches!(result, Err(ToolError::InvalidInput(_))));
+        assert!(h.requester.recorded().is_empty());
+        h.cleanup().await;
+        return;
+    }
+    assert!(description.contains("Git Bash for Windows"));
+    let expected = format!("<hello world><beta><{}>", h.session);
+    let foreground = tool
+        .execute(json!({"command":command}), &h.ctx())
+        .await
+        .unwrap();
+    assert!(foreground.content.contains(&expected), "{foreground:?}");
+    assert!(
+        foreground.content.contains("Exit code: 7"),
+        "{foreground:?}"
+    );
+    let yielded = tool
+        .execute(json!({"command":command,"yield_ms":10000}), &h.ctx())
+        .await
+        .unwrap();
+    assert!(yielded.content.contains(&expected), "{yielded:?}");
+    assert_eq!(yielded.metadata["exit_code"], 7);
+    let job = tool
+        .execute(json!({"command":command,"background":true}), &h.ctx())
+        .await
+        .unwrap();
+    let reply = h
+        .wait(json!({"shell_id":job.metadata["shell_id"],"timeout_ms":10000}))
+        .await
+        .unwrap();
+    assert!(reply.content.contains(&expected), "{reply:?}");
+    assert_eq!(reply.metadata["exit_code"], 7);
+    let calls = h.requester.recorded();
+    assert_eq!(calls.len(), 3);
+    assert!(calls
+        .iter()
+        .all(|call| call.target == command && call.action == PermissionAction::Shell));
+    h.cleanup().await;
+}

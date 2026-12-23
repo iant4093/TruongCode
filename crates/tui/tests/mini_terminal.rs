@@ -6479,3 +6479,115 @@ async fn terminal_question_blocks_entire_concealed_pastes_and_waits_for_a_visibl
         server.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_question_shortcuts_keep_the_custom_answer_and_require_a_separate_review() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let prompts = serde_json::json!({"questions":[
+            {"question":"Choose a workflow","options":[{"label":"DO_NOT_PICK"},{"label":"VERIFY_FILES"}]},
+            {"question":"Which destination?","options":[{"label":"UNWANTED"},{"label":"REMOTE_ENV"}],"multiple":true}
+        ]});
+        let cassette = root.path().join("questions.jsonl");
+        fs::write(&cassette, approval_cassette("question", prompts)).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if mini {
+            Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"test options\r");
+        for label in [
+            "Question 1 of 2",
+            "1–3 select",
+            "j/k move",
+            "h/l fields",
+            "VERIFY_FILES",
+            "\x1b[?25l",
+        ] {
+            term.wait(label);
+        }
+        // A number picks once. Even a buffered Enter cannot advance the
+        // field before the user sees the selected option.
+        for (key, marker) in [
+            (b"2\r".as_slice(), "◉"),
+            (b"l", "UNWANTED"),
+            (b"j", "REMOTE_ENV"),
+            (b"k", "REMOTE_ENV"),
+            (b"2", "☑"),
+            (b"3", "typing"),
+            (b"h1j2k3l", "h1j2k3l"),
+        ] {
+            term.send(key);
+            term.wait(marker);
+            if key == b"3" {
+                term.wait("Enter to continue");
+            }
+            term.wait("\x1b[?25l");
+            assert_eq!(server.request_count(), 1);
+        }
+        let review = |term: &mut Pty, delta: Option<&str>| {
+            term.wait("Review answers");
+            term.wait("VERIFY_FILES");
+            term.wait("REMOTE_ENV");
+            term.wait("h1j2k3l");
+            if let Some(position) = delta {
+                term.wait(position);
+                term.wait("submit · Tab revise · Esc skip");
+            } else {
+                term.wait("Enter submit · Tab revise · Esc skip");
+            }
+            term.wait("\x1b[?25l");
+            assert_eq!(server.request_count(), 1);
+        };
+        // The painted "Enter " prefix stays in the same cells as the
+        // editor. Verify the exact delta, then the entire reflowed label.
+        term.send(b"\r\r");
+        for (position, rows, cols) in [("\x1b[20;24H", 32, 112), ("\x1b[21;20H", 30, 120)] {
+            review(&mut term, Some(position));
+            term.resize(rows, cols);
+            review(&mut term, None);
+            term.send(b"h");
+            term.wait("Question 2 of 2");
+            term.wait("h1j2k3l");
+            term.wait("to continue");
+            term.wait("\x1b[?25l");
+            term.send(b"\t");
+        }
+        review(&mut term, Some("\x1b[20;24H"));
+        term.send(b"\r");
+        wait_for_approval_reply(&mut term, mini);
+        term.shutdown();
+        assert_eq!(server.request_count(), 2);
+        let requests = server.recorded_requests();
+        let body: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+        let answer = &body["messages"].as_array().unwrap().last().unwrap()["content"][0];
+        assert_eq!(answer["type"], "tool_result");
+        let result = answer["content"].as_str().unwrap();
+        assert!(
+            result.contains("\"Choose a workflow\"=\"VERIFY_FILES\""),
+            "{result}"
+        );
+        assert!(
+            result.contains("\"Which destination?\"=\"REMOTE_ENV, h1j2k3l\""),
+            "{result}"
+        );
+        assert!(!result.contains("UNWANTED") && !result.contains("DO_NOT_PICK"));
+        let primary = Pty::primary(&term.bytes);
+        for marker in [
+            "VERIFY_FILES",
+            "REMOTE_ENV",
+            "UNWANTED",
+            "DO_NOT_PICK",
+            "h1j2k3l",
+            "Review answers",
+        ] {
+            assert!(!primary.contains(marker), "{primary}");
+        }
+        server.shutdown().await;
+    }
+}

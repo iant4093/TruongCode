@@ -863,6 +863,7 @@ import { isTauri, openExternalUrl } from './lib/tauri';
 import type { FileNavigation } from './lib/fileNavigation';
 import { matchesTimelineFile, type ToolChangeRequest } from './lib/toolChange';
 import type { FilesReviewRequest } from './lib/reviewFile';
+import type { ReviewFileMemory } from './lib/reviewFileMemory';
 import type { FilesReviewTarget } from './contract';
 import { normalizeBrowserUrl } from './lib/browser';
 import { isTerminalFocusTarget, terminalChat } from './lib/terminal';
@@ -2178,6 +2179,7 @@ export function App() {
   const ref = useRef<AppState>(state);
   const setupRefresh = useRef(0);
   const [mcpDrafts] = useState(() => new McpDrafts());
+  const [reviewFiles] = useState<ReviewFileMemory>(() => new Map());
   const [permissionProgress, setPermissionProgress] = useState<ReplyProgress<PermissionRequest> | null>(null);
   const [questionProgress, setQuestionProgress] = useState<ReplyProgress<PendingQuestion> | null>(null);
   const [permissionReplies] = useState(() => new PendingReply<PermissionRequest>(15_000, setPermissionProgress));
@@ -21086,6 +21088,8 @@ export function App() {
         <ReviewPanel
           key={dockScope && 'review-' + dockScope}
           open={reviewDockActive}
+          fileMemory={reviewFiles}
+          sessionCreatedAt={board.activeSession?.id === board.activeSessionId ? board.activeSession.created_at : null}
           prepareMention={prepareFileMention}
           keymap={currentKeymap}
           readingKeys={readingKeys}

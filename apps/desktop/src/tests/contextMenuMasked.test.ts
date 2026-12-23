@@ -6,7 +6,7 @@ import {
   ContextMenuHost, getContextMenuRequest, hideContextMenu, openGenericContextMenu,
 } from '../components/ContextMenu';
 import {
-  copyFieldSelection, cutFieldSelection, fieldLabel, pasteIntoField, readFieldSelection,
+  bindFieldPaste, copyFieldSelection, cutFieldSelection, fieldLabel, pasteIntoField, readFieldSelection,
 } from '../lib/fieldEdit';
 
 const secret = 'synthetic-sensitive-field';
@@ -171,6 +171,103 @@ it.each(['masked', 'edited', 'detached', 'readonly'])('does not delete a %s fiel
   expect(await result).toBe(false);
   expect(field.value).toBe(kind === 'edited' ? 'user edit' : secret);
   expect(exec).not.toHaveBeenCalled();
+});
+
+it.each(['copy', 'cut'])('keeps the new editing target after a delayed %s rejection', async (action) => {
+  field.type = 'text';
+  let deny!: () => void;
+  write.mockReturnValueOnce(new Promise<void>((_, reject) => { deny = () => reject(new Error('Denied')); }));
+  open(true);
+  await act(async () => { item(action)!.click(); });
+  expect(write).toHaveBeenCalledExactlyOnceWith(secret);
+  const other = document.createElement('textarea');
+  other.value = 'Untouched';
+  document.body.append(other);
+  other.focus();
+  other.setSelectionRange(1, 5);
+  await act(async () => deny());
+  expect(document.activeElement).toBe(other);
+  expect([other.value, other.selectionStart, other.selectionEnd]).toEqual(['Untouched', 1, 5]);
+  expect(exec).not.toHaveBeenCalled();
+  expect(field.value).toBe(secret);
+});
+
+it.each(['edit', 'owner', 'selection'])('refuses a stale menu snapshot before Copy after a change in %s', async (reason) => {
+  field.type = 'text';
+  open();
+  if (reason === 'edit') {
+    field.value = 'x'.repeat(secret.length);
+    field.select();
+  }
+  if (reason === 'owner') bindFieldPaste(field, { owner: {}, handle: () => false });
+  if (reason === 'selection') field.setSelectionRange(1, 4);
+  await act(async () => { item('copy')!.click(); });
+  expect(write).not.toHaveBeenCalled();
+  expect(exec).not.toHaveBeenCalled();
+  expect(document.activeElement).not.toBe(field);
+});
+
+it.each(['owner', 'selection', 'edited', 'remasked', 'blurred', 'menu', 'pointer', 'composition', 'detached'])(
+  'does not delete or steal focus on a delayed Cut success after %s', async (reason) => {
+    field.type = 'text';
+    let finish!: () => void;
+    write.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    open();
+    await act(async () => { item('cut')!.click(); });
+    expect(write).toHaveBeenCalledExactlyOnceWith(secret);
+    if (reason === 'owner') bindFieldPaste(field, { owner: {}, handle: () => false });
+    if (reason === 'selection') field.setSelectionRange(0, 0);
+    if (reason === 'edited') {
+      field.value = 'typed';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.value = secret;
+      field.setSelectionRange(0, secret.length);
+    }
+    if (reason === 'remasked') {
+      field.type = 'password';
+      field.type = 'text';
+      field.setSelectionRange(0, secret.length);
+    }
+    if (reason === 'blurred') window.dispatchEvent(new Event('blur'));
+    if (reason === 'menu') act(() => { openGenericContextMenu({ x: 1, y: 2 }, document.body); });
+    if (reason === 'pointer') document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    if (reason === 'composition') field.dispatchEvent(new Event('compositionstart'));
+    if (reason === 'detached') field.remove();
+    const before = document.activeElement;
+    await act(async () => finish());
+    expect(field.value).toBe(secret);
+    expect(document.activeElement).toBe(before);
+    if (reason === 'menu') expect(getContextMenuRequest()?.testId).toBe('context-menu-page');
+    expect(exec).not.toHaveBeenCalled();
+  },
+);
+
+it('refuses native deletion when an editor redirects focus after a successful write', async () => {
+  field.type = 'text';
+  const other = document.createElement('input');
+  other.value = 'Not selected';
+  document.body.append(other);
+  open();
+  field.addEventListener('focus', () => other.focus(), { once: true });
+  await act(async () => { item('cut')!.click(); });
+  expect(write).toHaveBeenCalledExactlyOnceWith(secret);
+  expect(exec).not.toHaveBeenCalled();
+  expect(field.value).toBe(secret);
+  expect(document.activeElement).toBe(other);
+  expect(other.value).toBe('Not selected');
+});
+
+it.each(['copy', 'cut'])('preserves the immediate native fallback for %s', async (action) => {
+  field.type = 'text';
+  write.mockRejectedValueOnce(new Error('denied'));
+  exec.mockImplementation((command: string) => command === 'copy');
+  open(true);
+  await act(async () => { item(action)!.click(); });
+  expect(write).toHaveBeenCalledExactlyOnceWith(secret);
+  expect(exec.mock.calls.map(([name]) => name)).toEqual(action === 'cut' ? ['copy', 'delete'] : ['copy']);
+  expect(field.value).toBe(action === 'cut' ? '' : secret);
+  expect(document.activeElement).toBe(field);
+  expect(document.querySelector('body > textarea')).toBeNull();
 });
 
 it('does not fall back to a hidden textarea after the original text input becomes masked', async () => {

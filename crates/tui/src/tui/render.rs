@@ -6155,7 +6155,7 @@ fn render_question_modal(
         }
         offset.min(content.len().saturating_sub(visible_height))
     };
-    let page = state.question_layout(
+    let mut page = state.question_layout(
         (inner_width, visible_height),
         content.len(),
         offset,
@@ -6182,6 +6182,28 @@ fn render_question_modal(
         && visible_height >= 3
         && required != 0
         && content.iter().all(|row| row.width() <= inner_width);
+    if fits && !modal.submitting && (review || modal.choice_shortcuts()) {
+        let mut add = |label: &str| {
+            if 2 + title.chars().count() + 3 + label.chars().count() <= inner_width {
+                title.push_str(" · ");
+                title.push_str(label);
+            }
+        };
+        if review {
+            add("j/k scroll");
+        } else {
+            match modal.row_count().min(9) {
+                _ if more_above || more_below => add("digits select"),
+                0 => {}
+                1 => add("1 select"),
+                n => add(&format!("1–{n} select")),
+            }
+            add("j/k move");
+        }
+        if state.question_tab().is_some() {
+            add("h/l fields");
+        }
+    }
     let hint = if modal.submitting {
         ""
     } else if !fits {
@@ -6219,6 +6241,15 @@ fn render_question_modal(
         .skip(offset)
         .take(usize::from(inner.height))
         .collect();
+    // Number keys work without mouse capture. A partial description
+    // scrolled past its first row has no visible number and cannot be picked.
+    let rows = offset..offset + visible.len();
+    page.numbered = std::array::from_fn(|index| {
+        modal.choice_shortcuts()
+            && ranges
+                .get(index)
+                .is_some_and(|range| !range.is_empty() && rows.contains(&range.start))
+    });
     if fits && !modal.submitting && state.view.mouse_capture {
         let tabs = state.question_tab().map(|_| modal.questions.len() + 1);
         pointer.bind(inner, &visible, offset, tabs, &ranges);
@@ -6467,6 +6498,15 @@ fn question_modal_layout(
     let mut error_inserted = error_lines.is_empty();
     lines.push(Line::default());
 
+    // Use the existing two-cell indent so wrapped labels, descriptions
+    // and the custom editor keep their positions.
+    let number = |index: usize| {
+        if modal.choice_shortcuts() && index < 9 {
+            Span::styled(format!("{} ", index + 1), Style::new().fg(theme.muted))
+        } else {
+            Span::raw("  ")
+        }
+    };
     let option_count = question.options.len();
     let custom_row = question.custom.then_some(option_count);
     let total_rows = option_count + usize::from(question.custom);
@@ -6499,7 +6539,7 @@ fn question_modal_layout(
             Style::new().fg(theme.text)
         };
         let prefix = [
-            Span::styled("  ", Style::new()),
+            number(index),
             Span::styled(
                 marker,
                 Style::new().fg(marker_color).add_modifier(Modifier::BOLD),
@@ -6507,7 +6547,11 @@ fn question_modal_layout(
             Span::styled(" ", Style::new()),
         ];
         let mut label_lines = exact_answer_rows(&option.label, width, label_style, &prefix);
-        for line in &mut label_lines {
+        for (row, line) in label_lines.iter_mut().enumerate() {
+            // A wrapped continuation must not advertise an offscreen key.
+            if row > 0 {
+                line.spans[0] = Span::raw("  ");
+            }
             style_question_row(line, highlighted, width, theme);
         }
         lines.extend(label_lines);
@@ -6625,7 +6669,7 @@ fn question_modal_layout(
                 Style::new().fg(theme.muted)
             };
             let row_line = Line::from(vec![
-                Span::styled("  ", Style::new()),
+                number(other_index),
                 Span::styled(
                     marker,
                     Style::new().fg(marker_color).add_modifier(Modifier::BOLD),

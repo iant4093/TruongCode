@@ -70,9 +70,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
@@ -83,7 +81,8 @@ use opencode_core::permission::{
 
 use super::error::ConfigError;
 use super::frontmatter;
-use super::fs_util::{guard_discovery_parent, read_definition};
+use super::fs_util::definition::Definition;
+use super::fs_util::{guard_discovery_parent, linked, read_definition};
 use super::instructions::ConfigScope;
 use super::paths::ConfigPaths;
 
@@ -347,7 +346,7 @@ fn validate_loaded_agent_name(name: &str) -> Result<(), String> {
 fn read_agent_document(path: &Path, scope: ConfigScope) -> Result<frontmatter::Document, String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("`{}`: could not inspect the file ({error})", path.display()))?;
-    if metadata.file_type().is_symlink() {
+    if linked(&metadata) {
         return Err(format!("`{}`: symlinks are not followed", path.display()));
     }
     if metadata.len() > CUSTOM_AGENT_MAX_BYTES as u64 {
@@ -1042,7 +1041,7 @@ fn collect_agent_rows(
 ) -> Result<(), ConfigError> {
     let notices = &mut selection.loaded.notices;
     match fs::symlink_metadata(directory) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if linked(&metadata) => {
             notices.push(format!(
                 "skipped custom agents directory `{}`: symlinks are not followed",
                 directory.display()
@@ -1097,7 +1096,7 @@ fn collect_agent_rows(
             continue;
         }
         match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if linked(&metadata) => {
                 notices.push(format!(
                     "skipped symlinked custom agent `{}` (symlinks are not followed)",
                     path.display()
@@ -1679,7 +1678,7 @@ fn check_real_directory(
     what: &str,
 ) -> Result<(), AgentStoreError> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(AgentStoreError::Invalid(
+        Ok(metadata) if linked(&metadata) => Err(AgentStoreError::Invalid(
             format!(
                 "Refusing to use the {scope} {what} directory `{}`: it is a symlink. Agent files must stay inside the {scope} directory.",
                 path.display()
@@ -1934,56 +1933,6 @@ fn render_existing_agent(
     Ok(output)
 }
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn write_atomic(
-    directory: &Path,
-    target: &Path,
-    content: &str,
-    name: &str,
-) -> Result<(), AgentStoreError> {
-    let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = directory.join(format!(".{name}.md.tmp-{}-{nonce}", std::process::id()));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        replace_file(&temp, target)
-    })();
-    if let Err(source) = result {
-        let _ = fs::remove_file(&temp);
-        return Err(AgentStoreError::Io {
-            action: "write",
-            name: name.to_owned(),
-            source,
-        });
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
-    fs::rename(temp, target)
-}
-
-#[cfg(windows)]
-fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
-    match fs::rename(temp, target) {
-        Ok(()) => Ok(()),
-        Err(error) if target.exists() => {
-            // Windows cannot rename over an existing file; remove it first.
-            // The temp file is complete and synced before the target is touched.
-            fs::remove_file(target)?;
-            fs::rename(temp, target).map_err(|_| error)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 /// Create or edit one custom agent Markdown file (T82).
 ///
 /// * `Project` writes `<workspace>/.opencode/agents/<name>.md`; `Global`
@@ -2010,7 +1959,7 @@ pub fn save_custom_agent(
     let target = directory.join(format!("{}.md", agent.name));
 
     let existing = match fs::symlink_metadata(&target) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if linked(&metadata) => {
             return Err(AgentStoreError::Invalid(format!(
                 "Refusing to overwrite `{}`: it is a symlink. Remove the symlink or choose another name.",
                 target.display()
@@ -2049,13 +1998,17 @@ pub fn save_custom_agent(
         }
     }
 
-    let rendered = if existing {
-        let source = fs::read_to_string(&target).map_err(|source| AgentStoreError::Io {
+    let definition = Definition::new(paths, input.scope, &target, CUSTOM_AGENT_MAX_BYTES as u64);
+    let original = existing
+        .then(|| definition.read())
+        .transpose()
+        .map_err(|source| AgentStoreError::Io {
             action: "read",
             name: agent.name.clone(),
             source,
         })?;
-        render_existing_agent(&source, &target, &agent).map_err(AgentStoreError::Invalid)?
+    let rendered = if let Some(source) = original.as_deref() {
+        render_existing_agent(source, &target, &agent).map_err(AgentStoreError::Invalid)?
     } else {
         // Standalone definitions keep their compact serialization.
         let overrides_global = input.scope == ConfigScope::Project
@@ -2074,15 +2027,13 @@ pub fn save_custom_agent(
         )));
     }
 
-    if !existing {
-        fs::create_dir_all(&directory).map_err(|source| AgentStoreError::Path {
-            action: "create the agents directory",
-            path: directory.clone(),
+    definition
+        .write(original.as_deref(), &rendered)
+        .map_err(|source| AgentStoreError::Io {
+            action: "write",
+            name: agent.name,
             source,
-        })?;
-    }
-
-    write_atomic(&directory, &target, &rendered, &agent.name)
+        })
 }
 
 /// Delete one project or global custom agent file (T82).
@@ -2104,7 +2055,7 @@ pub fn delete_custom_agent(
     let directory = agents_directory(paths, scope);
     let target = directory.join(format!("{name}.md"));
     match fs::symlink_metadata(&target) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(AgentStoreError::Invalid(
+        Ok(metadata) if linked(&metadata) => Err(AgentStoreError::Invalid(
             format!(
                 "Refusing to delete `{}`: it is a symlink. Remove the symlink itself outside TruongCode.",
                 target.display()
@@ -2116,7 +2067,7 @@ pub fn delete_custom_agent(
                 target.display()
             ),
         )),
-        Ok(_) => fs::remove_file(&target).map_err(|source| AgentStoreError::Io {
+        Ok(_) => Definition::new(paths, scope, &target, CUSTOM_AGENT_MAX_BYTES as u64).delete().map_err(|source| AgentStoreError::Io {
             action: "delete",
             name: name.to_owned(),
             source,

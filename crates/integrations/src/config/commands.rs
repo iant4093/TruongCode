@@ -31,15 +31,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
 use super::error::ConfigError;
 use super::frontmatter;
-use super::fs_util::{guard_discovery_parent, project_path, read_definition, PROJECT_FILE_LIMIT};
+#[cfg(test)]
+use super::fs_util::definition::replace_file;
+use super::fs_util::definition::Definition;
+use super::fs_util::{
+    guard_discovery_parent, linked, project_path, read_definition, PROJECT_FILE_LIMIT,
+};
 use super::instructions::ConfigScope;
 use super::paths::ConfigPaths;
 
@@ -470,7 +473,7 @@ fn collect_directory(
     notices: &mut Vec<String>,
 ) -> Result<(), ConfigError> {
     match fs::symlink_metadata(directory) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if linked(&metadata) => {
             notices.push(format!(
                 "skipped commands directory `{}`: symlinks are not followed",
                 directory.display()
@@ -515,7 +518,7 @@ fn collect_directory(
             continue;
         }
         match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if linked(&metadata) => {
                 notices.push(format!(
                     "skipped symlinked command `{}` (symlinks are not followed)",
                     path.display()
@@ -845,7 +848,7 @@ fn check_real_directory(
     what: &str,
 ) -> Result<(), CommandStoreError> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(CommandStoreError::Invalid(format!(
+        Ok(metadata) if linked(&metadata) => Err(CommandStoreError::Invalid(format!(
             "Refusing to use the {scope} {what} directory `{}`: it is a symlink. Command files must stay inside the {scope} directory.",
             path.display()
         ))),
@@ -888,7 +891,7 @@ pub fn save_custom_command(
     let target = directory.join(format!("{}.md", command.name));
 
     let existing = match fs::symlink_metadata(&target) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if linked(&metadata) => {
             return Err(CommandStoreError::Invalid(format!(
                 "Refusing to overwrite `{}`: it is a symlink. Remove the symlink or choose another name.",
                 target.display()
@@ -911,26 +914,28 @@ pub fn save_custom_command(
         }
     };
 
-    let rendered = if existing {
-        let source = fs::read_to_string(&target).map_err(|source| CommandStoreError::Io {
+    let definition = Definition::new(paths, input.scope, &target, PROJECT_FILE_LIMIT);
+    let original = existing
+        .then(|| definition.read())
+        .transpose()
+        .map_err(|source| CommandStoreError::Io {
             action: "read",
             name: command.name.clone(),
             source,
         })?;
-        render_existing_command(&source, &target, &command).map_err(CommandStoreError::Invalid)?
+    let rendered = if let Some(source) = original.as_deref() {
+        render_existing_command(source, &target, &command).map_err(CommandStoreError::Invalid)?
     } else {
         render_new_command(&command)
     };
 
-    if !existing {
-        fs::create_dir_all(&directory).map_err(|source| CommandStoreError::Path {
-            action: "create the commands directory",
-            path: directory.clone(),
+    definition
+        .write(original.as_deref(), &rendered)
+        .map_err(|source| CommandStoreError::Io {
+            action: "write",
+            name: command.name,
             source,
-        })?;
-    }
-
-    write_atomic(&directory, &target, &rendered, &command.name)
+        })
 }
 
 fn quote_frontmatter(value: &str) -> String {
@@ -1072,43 +1077,6 @@ fn render_existing_command(
     Ok(output)
 }
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn write_atomic(
-    directory: &Path,
-    target: &Path,
-    content: &str,
-    name: &str,
-) -> Result<(), CommandStoreError> {
-    let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = directory.join(format!(".{name}.md.tmp-{}-{nonce}", std::process::id()));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        replace_file(&temp, target)
-    })();
-    if let Err(source) = result {
-        let _ = fs::remove_file(&temp);
-        return Err(CommandStoreError::Io {
-            action: "write",
-            name: name.to_owned(),
-            source,
-        });
-    }
-    Ok(())
-}
-
-// Rust's rename replaces an existing file on Windows as well. A sharing
-// violation or other failure must leave the last saved version intact.
-fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
-    fs::rename(temp, target)
-}
-
 /// Delete one project or global custom command file (T79).
 ///
 /// The name must be a safe single path component (format validation only, so
@@ -1127,7 +1095,7 @@ pub fn delete_custom_command(
     let directory = commands_directory(paths, scope);
     let target = directory.join(format!("{name}.md"));
     match fs::symlink_metadata(&target) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(CommandStoreError::Invalid(
+        Ok(metadata) if linked(&metadata) => Err(CommandStoreError::Invalid(
             format!(
                 "Refusing to delete `{}`: it is a symlink. Remove the symlink itself outside TruongCode.",
                 target.display()
@@ -1139,7 +1107,7 @@ pub fn delete_custom_command(
                 target.display()
             ),
         )),
-        Ok(_) => fs::remove_file(&target).map_err(|source| CommandStoreError::Io {
+        Ok(_) => Definition::new(paths, scope, &target, PROJECT_FILE_LIMIT).delete().map_err(|source| CommandStoreError::Io {
             action: "delete",
             name: name.to_owned(),
             source,

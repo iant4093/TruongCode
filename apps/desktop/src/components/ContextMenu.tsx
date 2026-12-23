@@ -51,6 +51,7 @@ import {
   copyFieldSelection,
   cutFieldSelection,
   fieldLabel,
+  fieldSelectionCheck,
   findExternalLink,
   isMaskedField,
   isOwnMenuSurface,
@@ -633,6 +634,54 @@ function buildEditRequest(
   const readOnly = field.readOnly || field.disabled;
   const type = field.type;
   const masked = isMaskedField(field);
+  const selected = fieldSelectionCheck(field, range);
+
+  async function transfer(cut: boolean) {
+    // The selected item keeps focus through dispatch. Dismissing the menu
+    // then returns focus to the body while the native write is pending.
+    const menu = document.activeElement?.closest('#edit-context-menu');
+    if (!menu || requestId !== nextRequestId || !selected() || (cut && field.readOnly)) return;
+    let retired = false;
+    const pending = new AbortController();
+    const cleanup = () => {
+      changes.disconnect();
+      pending.abort();
+    };
+    const retire = () => { retired = true; cleanup(); };
+    const changes = new MutationObserver(retire);
+    const onFocus = (event: FocusEvent) => {
+      const target = event.target;
+      if (target instanceof HTMLTextAreaElement && target !== field) {
+        // A selection fallback is removed in this task. A persistent field
+        // owns the next edit, even if the user then leaves it again.
+        queueMicrotask(() => { if (target.isConnected) retire(); });
+      } else retire();
+    };
+    const current = (fallback?: HTMLTextAreaElement) => {
+      const active = document.activeElement;
+      return !retired && requestId === nextRequestId && selected() && (!cut || !field.readOnly) &&
+        (active === document.body || active === field || active === fallback || menu.contains(active));
+    };
+    const options = { capture: true, signal: pending.signal };
+    document.addEventListener('focusin', onFocus, options);
+    document.addEventListener('pointerdown', retire, options);
+    document.addEventListener('keydown', retire, options);
+    field.addEventListener('input', retire, options);
+    field.addEventListener('compositionstart', retire, options);
+    window.addEventListener('blur', retire, { signal: pending.signal });
+    changes.observe(field, { attributeFilter: ['type', 'disabled', 'readonly'] });
+    let ok: boolean;
+    try {
+      ok = await (cut ? cutFieldSelection : copyFieldSelection)(field, range, current);
+    } finally {
+      cleanup();
+    }
+    // A successful Cut already placed the caret after the deletion.
+    if ((cut && ok) || !current()) return;
+    if (!ok) emitToast('error', cut ? 'Could not cut the selection.' : 'Could not copy the selection.');
+    focusFieldRangeSafe(field, range);
+  }
+
   const sections = toContextSections(
     editMenuSections({
       hasSelection: range.end > range.start,
@@ -642,25 +691,8 @@ function buildEditRequest(
     }),
     EDIT_ICONS,
     {
-      cut: {
-        restoreFocusOnSelect: false,
-        onSelect: async () => {
-          if (masked || field.type !== type) return;
-          const ok = await cutFieldSelection(field, range);
-          if (!ok) {
-            emitToast('error', 'Could not cut the selection.');
-            focusFieldRangeSafe(field, range);
-          }
-        },
-      },
-      copy: {
-        restoreFocusOnSelect: true,
-        onSelect: async () => {
-          if (masked || field.type !== type) return;
-          const ok = await copyFieldSelection(field, range);
-          if (!ok) emitToast('error', 'Could not copy the selection.');
-        },
-      },
+      cut: { onSelect: () => transfer(true) },
+      copy: { onSelect: () => transfer(false) },
       paste: {
         restoreFocusOnSelect: false,
         onSelect: async () => {

@@ -210,6 +210,147 @@ describe('ReviewPanel diff navigation', () => {
     });
   }
 
+  it('remembers an explicit choice by path across closes and remounts without restoring filters or Find', async () => {
+    const owner = { workspacePath: '/project', sessionCreatedAt: 14, fileMemory: new Map() };
+    await renderPanel(owner);
+    act(() => next().click());
+    const picked = FILES[1]!.path;
+    expect(current()).toBe(picked);
+    type('legacy');
+    expect(visible()).not.toContain(picked);
+    await rerender({ open: false });
+    vi.mocked(reviewChanges).mockResolvedValue({ ...REVIEW, files: [...FILES].reverse() });
+    await rerender({ open: true });
+    expect(filter().value).toBe('');
+    expect(current()).toBe(picked);
+    expect(list().querySelector('.review-row[aria-selected="true"]')?.getAttribute('data-review-path')).toBe(picked);
+    act(() => action('Find in changes').click());
+    type('payload', container.querySelector<HTMLInputElement>('.review-find-bar input')!);
+    expect(current()).toBe(LONG_PATH);
+    act(() => root.unmount());
+    root = createRoot(container);
+    await renderPanel(owner);
+    expect(current()).toBe(picked);
+    expect(container.querySelector('.review-find-bar')).toBeNull();
+    expect(reviewChanges).toHaveBeenCalledTimes(3);
+  });
+
+  it('lets a timeline jump win without replacing the remembered path or lending it to a missing change', async () => {
+    const workspace = '/project';
+    await renderPanel({ workspacePath: workspace, sessionCreatedAt: 7, fileMemory: new Map() });
+    act(() => next().click());
+    const picked = current();
+    const anchor = document.createElement('button');
+    const change = {
+      workspace, sessionId: SESSION_ID, anchor,
+      target: { kind: 'change' as const, side: 'old' as const, text: 'export const payload = "old";', line: 2, path: LONG_PATH },
+    };
+    await rerender({ change });
+    expect(current()).toBe(LONG_PATH);
+    expect(pane().querySelector('[data-review-change]')).not.toBeNull();
+    await rerender({ change: { ...change, target: { ...change.target, text: 'missing' } } });
+    expect(container.textContent).toContain('Couldn’t identify this change');
+    expect(current()).toBeUndefined();
+    await rerender({ open: false, change: undefined });
+    await rerender({ open: true });
+    expect(current()).toBe(picked);
+    expect(reviewChanges).toHaveBeenCalledTimes(4);
+  });
+
+  it('does not consume a saved choice on cancellation or a late stale list, but drops one missing on a fresh result', async () => {
+    await renderPanel({ workspacePath: 'C:/Apps/Repo', sessionCreatedAt: 3, fileMemory: new Map() });
+    act(() => next().click());
+    const picked = current();
+    await rerender({ open: false });
+    let release!: (review: SessionReview) => void;
+    vi.mocked(reviewChanges).mockReturnValueOnce(new Promise(done => { release = done; }));
+    await rerender({ open: true });
+    await rerender({ open: false });
+    const missing = { ...REVIEW, files: [FILES[0]!] };
+    release(missing);
+    await settle();
+    await rerender({ open: true });
+    expect(current()).toBe(picked);
+    vi.mocked(reviewChanges).mockResolvedValueOnce(missing);
+    await rerender({ refreshKey: 1 });
+    expect(current()).toBe(LONG_PATH);
+    await rerender({ open: false });
+    await rerender({ open: true });
+    expect(current()).toBe(LONG_PATH);
+  });
+
+  it('scopes choices to each chat and resets Git before fetching a different owner, including UUID reuse', async () => {
+    vi.mocked(reviewChanges).mockImplementation(async (source = 'session', base, sessionId) => ({
+      ...gitReview({ source, base: base ?? null, files: FILES }), session_id: sessionId!,
+    }));
+    const other = '22222222-2222-4222-8222-222222222222';
+    await renderPanel({ workspacePath: '/project', sessionCreatedAt: 1, fileMemory: new Map() });
+    act(() => next().click());
+    const first = current();
+    act(() => sourceTab('uncommitted').click());
+    await settle();
+    await rerender({ sessionId: other, sessionCreatedAt: 2 });
+    expect(reviewChanges).toHaveBeenCalledTimes(3);
+    expect(reviewChanges).toHaveBeenLastCalledWith('session', null, other);
+    expect(current()).toBe(LONG_PATH);
+    act(() => previous().click());
+    const second = current();
+    expect(second).not.toBe(first);
+    await rerender({ sessionId: SESSION_ID, sessionCreatedAt: 1 });
+    expect(current()).toBe(first);
+    await rerender({ sessionId: other, sessionCreatedAt: 2 });
+    expect(current()).toBe(second);
+    act(() => container.querySelector<HTMLButtonElement>('[data-review-comment-button]')!.click());
+    type('prior owner', container.querySelector<HTMLTextAreaElement>('.review-comment-input')!);
+    await rerender({ sessionCreatedAt: 3 });
+    expect(current()).toBe(LONG_PATH);
+    expect(container.querySelector('.review-comment-input, [data-review-discarded]')).toBeNull();
+    await rerender({ sessionCreatedAt: 2 });
+    expect(current()).toBe(LONG_PATH);
+    await rerender({ sessionId: SESSION_ID, sessionCreatedAt: 1 });
+    expect(current()).toBe(first);
+    expect(reviewChanges).toHaveBeenCalledTimes(8);
+  });
+
+  it('restores separate branch bases and whitespace views without selecting a source on its own', async () => {
+    vi.mocked(reviewChanges).mockImplementation(async (source = 'session', base, _, whitespace = false) =>
+      gitReview({ source, files: FILES, base: source === 'branch' ? base ?? 'main' : null, ignore_whitespace: whitespace }));
+    await renderPanel({ workspacePath: '/project', sessionCreatedAt: 2, fileMemory: new Map() });
+    const toggle = async () => {
+      act(() => container.querySelector<HTMLInputElement>('[data-testid="review-ignore-whitespace"]')!.click());
+      await settle();
+    };
+    act(() => sourceTab('branch').click());
+    await settle();
+    act(() => next().click());
+    const main = current();
+    await toggle();
+    expect(current()).toBe(main);
+    act(() => next().click());
+    const filtered = current();
+    await toggle();
+    expect(current()).toBe(main);
+    chooseBase('release');
+    await settle();
+    act(() => previous().click());
+    const release = current();
+    chooseBase('main');
+    await settle();
+    expect(current()).toBe(main);
+    await toggle();
+    expect(current()).toBe(filtered);
+    await rerender({ open: false });
+    await rerender({ open: true });
+    expect(sourceTab('session').getAttribute('aria-pressed')).toBe('true');
+    expect(current()).toBe(LONG_PATH);
+    act(() => sourceTab('branch').click());
+    await settle();
+    expect(current()).toBe(main);
+    chooseBase('release');
+    await settle();
+    expect(current()).toBe(release);
+  });
+
   it('filters the loaded paths without changing selection, then cycles only matching files in display order', async () => {
     await renderPanel();
     expect(filter().getAttribute('aria-controls')).toBe(list().id);
@@ -1145,6 +1286,28 @@ describe('Review from an active Files status marker', () => {
     await rerender({ fileRequest: undefined });
     expect(reviewChanges).toHaveBeenLastCalledWith('uncommitted', null, SESSION_ID);
     expect(diff()?.dataset.reviewPath).toBe(LONG_PATH);
+    input.fileRequest.anchor.remove();
+  });
+
+  it('never uses memory for a single Files request or changes a choice just by showing all', async () => {
+    vi.mocked(reviewChanges).mockImplementation(async (source = 'session', _base, _session, _ignore, one) =>
+      one ? focused() : gitReview({ source, files: FILES }));
+    await renderPanel({ workspacePath: '/project', sessionCreatedAt: 8, fileMemory: new Map() });
+    act(() => sourceTab('uncommitted').click());
+    await settle();
+    act(() => action('Next changed file').click());
+    const picked = FILES[1]!.path;
+    expect(diff()?.dataset.reviewPath).toBe(picked);
+    const input = fileProps();
+    await rerender(input);
+    expect(diff()?.dataset.reviewPath).toBe(LONG_PATH);
+    await rerender({ fileRequest: undefined });
+    expect(diff()?.dataset.reviewPath).toBe(LONG_PATH);
+    await rerender({ open: false });
+    await rerender({ open: true });
+    act(() => sourceTab('uncommitted').click());
+    await settle();
+    expect(diff()?.dataset.reviewPath).toBe(picked);
     input.fileRequest.anchor.remove();
   });
 

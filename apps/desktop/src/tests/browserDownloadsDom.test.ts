@@ -2374,6 +2374,33 @@ describe('browser address and focus', () => {
     expect(document.activeElement).toBe(field());
   });
 
+  it.each(['copy', 'cut'])('leaves a newly focused editor alone after delayed address %s', async (action) => {
+    await renderPanel(initial);
+    edit();
+    context();
+    let complete!: (ok: boolean) => void;
+    vi.mocked(clipboard.copyToClipboard).mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => { complete = resolve; }),
+    );
+    click(menu()!.querySelector('[data-menu-item="' + action + '"]')!);
+    expect(clipboard.copyToClipboard).toHaveBeenCalledExactlyOnceWith('example', expect.any(Function));
+    const current = vi.mocked(clipboard.copyToClipboard).mock.calls[0][1];
+    expect(current?.()).toBe(true);
+    const other = document.createElement('textarea');
+    document.body.append(other);
+    try {
+      await act(async () => other.focus());
+      expect(current?.()).toBe(false);
+      await act(async () => complete(action === 'cut'));
+      await settle();
+      expect(document.activeElement).toBe(other);
+      expect(field().value).toBe(initial.url);
+      expect(navigateBrowser).not.toHaveBeenCalled();
+    } finally {
+      other.remove();
+    }
+  });
+
   it('dismisses on ancestor scroll, wheel, or a detached input and reverts on leaving the editor', async () => {
     await renderPanel(initial);
     edit();
