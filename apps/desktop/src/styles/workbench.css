@@ -6060,6 +6060,14 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
   font-variant-numeric: tabular-nums;
 }
 
+/* Keep both coordinates visible beside long names in either file picker. */
+.palette-row-meta.palette-file-point {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+  text-align: right;
+}
+
 /* T69: workspace-file rows — name on the left, right-aligned directory path. */
 .palette-row-meta.palette-file-dir {
   flex: 1 1 auto;
@@ -24112,6 +24120,7 @@ html[data-resolved-scheme='light'] .composer-popup-session-meta {
 
 .composer-quote {
   flex: none;
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -24171,6 +24180,54 @@ html[data-resolved-scheme='light'] .composer-popup-session-meta {
 .composer-quote-action:hover:not(:disabled) {
   color: var(--text-primary);
   background: var(--surface-input);
+}
+
+.composer-quote-reveal {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.composer-quote-note > svg {
+  display: none;
+}
+
+@container (max-width: 360px) {
+  .composer-quote-reveal > span {
+    display: none;
+  }
+}
+
+@container (max-width: 190px) {
+  .composer-quote-head {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .composer-quote-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    min-height: 20px;
+    padding: 0;
+  }
+  .composer-quote-note > svg {
+    display: block;
+  }
+  .composer-quote-note > span {
+    display: none;
+  }
+}
+
+@container (max-width: 110px) {
+  .composer-quote-source {
+    flex-basis: 100%;
+  }
+}
+
+.review-comment[tabindex="-1"]:focus {
+  outline: 2px solid var(--border-strong);
+  outline-offset: -2px;
 }
 
 .composer-quote-action:focus-visible {

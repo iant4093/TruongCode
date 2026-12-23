@@ -20,6 +20,7 @@ import type { OpenInEditor, WorkspaceFileMatch } from '../contract';
 import {
   fileMatchParts,
   fileQueryTarget,
+  fileQueryPosition,
   quickOpenCountLabel,
   quickOpenEmptyLabel,
   quickOpenOptionId,
@@ -71,7 +72,7 @@ export function QuickOpen({
    */
   watchTick?: number;
   onDismiss: () => void;
-  onChoose: (match: WorkspaceFileMatch, line?: number, scope?: TabScope) => void;
+  onChoose: (match: WorkspaceFileMatch, line?: number, scope?: TabScope, column?: number) => void;
   tabs?: FileTabs;
   canCopyPath?: () => boolean;
   initialScope?: QuickOpenScope;
@@ -93,7 +94,8 @@ export function QuickOpen({
   const local = useMemo(() => (
     tabs && scope !== 'workspace' ? matchFileTabs(tabs, scope, query) : null
   ), [scope, tabs, query]);
-  const { query: fileQuery, line } = local ?? fileQueryTarget(query);
+  const target = local ?? fileQueryTarget(query);
+  const fileQuery = target.query;
   const recent = fileQuery || local ? [] : recentFiles;
   const results = local ? local.matches : recent.length
     ? [...recent, ...matches.filter((match) => !recent.some((row) => row.path === match.path))].slice(0, 50)
@@ -123,7 +125,10 @@ export function QuickOpen({
   const reopenRef = useRef({ reopenPath, onReopen, matchesReopen });
   reopenRef.current = { reopenPath, onReopen, matchesReopen };
   chooseRef.current = (match) => {
-    if (scope !== 'workspace') onChoose(match, line, scope);
+    if (loading || error !== null || !results.includes(match)) return;
+    const { line, column } = fileQueryPosition(query, target, match) ?? {};
+    if (column !== undefined) onChoose(match, line, scope === 'workspace' ? undefined : scope, column);
+    else if (scope !== 'workspace') onChoose(match, line, scope);
     else if (line === undefined) onChoose(match);
     else onChoose(match, line);
   };
@@ -329,7 +334,7 @@ export function QuickOpen({
             aria-activedescendant={activeDescendant}
             {...fileActionKeys(false, false, !!activeDescendant)}
             placeholder={local ? 'Search ' + label.toLowerCase() + ' or jump to a line…'
-              : 'Search files or jump to a line (path:24 or path#L24)…'}
+              : 'Search files or jump to a line (path:24:5 or path#L24)…'}
             value={query}
             spellCheck={false}
             autoComplete="off"
@@ -442,6 +447,7 @@ export function QuickOpen({
             results.map((match, index) => {
               const parts = fileMatchParts(match);
               const active = index === activeIndex;
+              const position = fileQueryPosition(query, target, match);
               return (
                 <div
                   key={match.path}
@@ -449,6 +455,7 @@ export function QuickOpen({
                   role="option"
                   aria-selected={active}
                   aria-label={match.path}
+                  aria-description={position?.label}
                   data-path={match.path}
                   title={match.path}
                   className={`palette-row quick-open-row${active ? ' is-active' : ''}`}
@@ -465,7 +472,7 @@ export function QuickOpen({
                   </span>
                   {scope === 'open' && tabs?.active === match.path && <span className="palette-row-meta">Active</span>}
                   {index < recent.length && <span className="palette-row-meta">Open</span>}
-                  {line !== undefined && <span className="palette-row-meta">Line {line}</span>}
+                  {position && <span className="palette-row-meta palette-file-point">{position.label}</span>}
                 </div>
               );
             })

@@ -10,7 +10,8 @@ use crate::{
     },
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use std::{collections::HashSet, path::PathBuf};
+use opencode_storage::snapshots::RewindPreview;
+use std::{collections::HashSet, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -176,7 +177,14 @@ impl Page {
 }
 
 #[derive(Clone, PartialEq)]
+pub(in crate::tui) enum Rewind {
+    Checking(Arc<Uuid>),
+    Ready(Arc<RewindPreview>),
+}
+
+#[derive(Clone, PartialEq)]
 pub(in crate::tui) struct Review {
+    pub(in crate::tui) rewind: Option<Rewind>,
     pub(in crate::tui) source: Source,
     pub(in crate::tui) fork: Option<Box<Picker>>,
     pub(in crate::tui) page: Page,
@@ -189,6 +197,7 @@ impl Review {
         Self {
             source,
             fork: None,
+            rewind: None,
             page: Page::default(),
             visible: false,
             paste_blocked: false,
@@ -280,7 +289,10 @@ impl AppState {
                 || key.modifiers == KeyModifiers::CONTROL
                     && matches!(key.code, KeyCode::Char('c' | 'C')))
         {
-            if review.fork.take().is_some() {
+            if review.rewind.take().is_some() {
+                review.reset();
+                review.paste_blocked = false;
+            } else if review.fork.take().is_some() {
                 review.visible = false;
                 review.paste_blocked = false;
             } else {

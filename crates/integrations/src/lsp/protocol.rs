@@ -191,6 +191,7 @@ pub(crate) fn initialize_params(root: Option<&Path>) -> Value {
                     "willSaveWaitUntil": false,
                     "didSave": false,
                 },
+                "callHierarchy": {"dynamicRegistration":false},
                 "definition": {"dynamicRegistration":false,"linkSupport":true},
                 "implementation": {"dynamicRegistration":false,"linkSupport":true},
                 "references": {"dynamicRegistration":false},

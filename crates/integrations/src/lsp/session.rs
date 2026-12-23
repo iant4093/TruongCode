@@ -22,7 +22,10 @@ use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
 use super::document::Document;
-use super::navigation::{Capabilities, NavigationQuery, NavigationReply};
+use super::navigation::{
+    hierarchy::{Origin, PendingCall},
+    Capabilities, NavigationQuery, NavigationReply, PendingLocations,
+};
 use super::protocol::{
     encode_frame, initialize_params, normalize_publish, notification_message, request_message,
     response_message, sync_kind_from_result, FrameDecoder,
@@ -226,7 +229,10 @@ impl SessionInner {
         let _pending = PendingRequest {
             owner: self,
             id,
-            cancellable: method.starts_with("textDocument/"),
+            // All feature requests, including workspace/symbol and
+            // callHierarchy/*, can be dropped while awaiting a reply.
+            // Startup and shutdown have separate process cleanup.
+            cancellable: !matches!(method, "initialize" | "shutdown"),
         };
         match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(Ok(result))) => Ok(result),
@@ -447,7 +453,7 @@ impl ServerSession {
     }
 
     pub(crate) async fn navigate(
-        &self,
+        self: &Arc<Self>,
         document: &Document,
         language_id: &str,
         expected: Option<&str>,
@@ -471,23 +477,57 @@ impl ServerSession {
                 NavigationError::Document
             })?;
         let result = self
-            .inner
-            .request(
-                query.method(),
-                query.params(&sync.uri, &sync.content)?,
-                Duration::from_secs(5),
-            )
+            .navigation_request(query.method(), query.params(&sync.uri, &sync.content)?)
+            .await?;
+        let origin = Origin {
+            session: Arc::downgrade(self),
+            version: documents
+                .version(&document.key)
+                .ok_or(NavigationError::Changed)?,
+        };
+        let reply = query.project(&result, &sync.uri, &sync.content, document, root, origin)?;
+        if !self.is_alive() || document.read().await.as_ref() != Some(&sync.content) {
+            return Err(NavigationError::Changed);
+        }
+        Ok(reply)
+    }
+
+    async fn navigation_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, NavigationError> {
+        self.inner
+            .request(method, params, Duration::from_secs(5))
             .await
             .map_err(|error| match error {
                 RequestError::Closed => NavigationError::Unavailable,
                 RequestError::Timeout => NavigationError::Timeout,
                 RequestError::Rpc(_) => NavigationError::Request,
-            })?;
-        let reply = query.project(&result, &sync.uri, &sync.content, document, root)?;
-        if !self.is_alive() || document.read().await.as_ref() != Some(&sync.content) {
+            })
+    }
+
+    /// A permission question can remain open while other requests refresh,
+    /// evict or reopen this document. Its opaque item belongs to exactly
+    /// one server and one open-document version.
+    pub(super) async fn follow_calls(
+        &self,
+        call: PendingCall,
+        seed: PendingLocations,
+        paths: &[PathBuf],
+    ) -> Result<PendingLocations, NavigationError> {
+        let documents = self.documents.lock().await;
+        if !self.is_alive() || !call.current(&seed, |path| documents.version(path)) {
             return Err(NavigationError::Changed);
         }
-        Ok(reply)
+        let verified = call.authorize(seed, paths).await?;
+        let value = self
+            .navigation_request(verified.method(), verified.params())
+            .await?;
+        if !self.is_alive() {
+            return Err(NavigationError::Unavailable);
+        }
+        verified.project(&value).await
     }
 
     /// Sync and eviction share one per-language sequence for diagnostics

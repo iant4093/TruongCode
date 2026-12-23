@@ -25,6 +25,7 @@ pub mod repository;
 pub mod review;
 pub mod session_agents;
 mod session_effort;
+pub mod session_media;
 pub mod snapshot_history;
 pub mod snapshots;
 pub mod stats;

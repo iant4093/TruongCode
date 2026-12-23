@@ -1,6 +1,7 @@
 //! Bounded read-only LSP navigation. No raw response, URI or server command
 //! leaves this adapter. Destination discovery is purely lexical. The runtime
 //! authorizes files before we open them to check the returned positions.
+pub(super) mod hierarchy;
 use super::{
     document::Document,
     symbols::{self, unsafe_character, DocumentOutline, NavigationError, Position, Range, Source},
@@ -25,6 +26,9 @@ const MAX_HOVER: usize = 8192;
 pub enum NavigationAction {
     DocumentSymbol,
     WorkspaceSymbol,
+    PrepareCallHierarchy,
+    IncomingCalls,
+    OutgoingCalls,
     GoToDefinition,
     GoToImplementation,
     FindReferences,
@@ -35,6 +39,7 @@ pub enum NavigationAction {
 pub(super) struct Capabilities {
     symbols: bool,
     workspace: bool,
+    hierarchy: bool,
     definitions: bool,
     implementations: bool,
     references: bool,
@@ -50,6 +55,7 @@ impl Capabilities {
         Self {
             symbols: enabled("documentSymbolProvider"),
             workspace: enabled("workspaceSymbolProvider"),
+            hierarchy: enabled("callHierarchyProvider"),
             definitions: enabled("definitionProvider"),
             implementations: enabled("implementationProvider"),
             references: enabled("referencesProvider"),
@@ -61,6 +67,9 @@ impl Capabilities {
         match action {
             NavigationAction::DocumentSymbol => self.symbols,
             NavigationAction::WorkspaceSymbol => self.workspace,
+            NavigationAction::PrepareCallHierarchy
+            | NavigationAction::IncomingCalls
+            | NavigationAction::OutgoingCalls => self.hierarchy,
             NavigationAction::GoToDefinition => self.definitions,
             NavigationAction::GoToImplementation => self.implementations,
             NavigationAction::FindReferences => self.references,
@@ -132,6 +141,9 @@ impl NavigationQuery {
         match self.action {
             NavigationAction::DocumentSymbol => "textDocument/documentSymbol",
             NavigationAction::WorkspaceSymbol => "workspace/symbol",
+            NavigationAction::PrepareCallHierarchy
+            | NavigationAction::IncomingCalls
+            | NavigationAction::OutgoingCalls => "textDocument/prepareCallHierarchy",
             NavigationAction::GoToDefinition => "textDocument/definition",
             NavigationAction::GoToImplementation => "textDocument/implementation",
             NavigationAction::FindReferences => "textDocument/references",
@@ -163,6 +175,7 @@ impl NavigationQuery {
         text: &str,
         document: &Document,
         root: &Path,
+        origin: hierarchy::Origin,
     ) -> Result<NavigationReply, NavigationError> {
         match self.action {
             NavigationAction::DocumentSymbol => {
@@ -173,6 +186,10 @@ impl NavigationQuery {
                 text,
                 self.position.ok_or(NavigationError::Position)?,
             )?)),
+            action @ (NavigationAction::IncomingCalls | NavigationAction::OutgoingCalls) => {
+                hierarchy::prepare(action, raw, document, root, text, origin)
+                    .map(NavigationReply::Locations)
+            }
             action => Ok(NavigationReply::Locations(PendingLocations::collect(
                 raw,
                 action,
@@ -316,6 +333,8 @@ pub struct SourceLocation {
     pub end_column: usize,
     #[serde(flatten)]
     label: Option<Label>,
+    #[serde(flatten)]
+    calls: Option<hierarchy::CallSites>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -379,6 +398,7 @@ struct Hit {
     outer: Range,
     selection: Range,
     label: Option<Label>,
+    calls: Option<hierarchy::Ranges>,
 }
 
 struct Destination {
@@ -390,11 +410,48 @@ struct Destination {
 /// display the names directly or use them as paths for an unguarded read.
 pub struct PendingLocations {
     root: PathBuf,
-    source: Document,
-    fingerprint: [u8; 32],
+    revision: Revision,
+    target: Option<Box<Revision>>,
+    followup: Option<Box<hierarchy::PendingCall>>,
     files: Vec<Destination>,
     hits: Vec<Hit>,
     truncated: bool,
+}
+
+struct Revision {
+    document: Document,
+    digest: [u8; 32],
+}
+
+impl Revision {
+    fn capture(document: &Document, text: &str) -> Self {
+        Self {
+            document: document.clone(),
+            digest: Sha256::digest(text.as_bytes()).into(),
+        }
+    }
+
+    async fn read(&self) -> Result<String, NavigationError> {
+        let text = self.document.read().await.ok_or(NavigationError::Changed)?;
+        let current: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+        if self.digest != current {
+            return Err(NavigationError::Changed);
+        }
+        Ok(text)
+    }
+}
+
+impl Hit {
+    fn valid(&self, source: &Source<'_>) -> bool {
+        [
+            self.outer.0,
+            self.outer.1,
+            self.selection.0,
+            self.selection.1,
+        ]
+        .into_iter()
+        .all(|point| source.valid_position(point))
+    }
 }
 
 impl PendingLocations {
@@ -408,10 +465,18 @@ impl PendingLocations {
     ) -> Result<Self, NavigationError> {
         let references = action == NavigationAction::FindReferences;
         let workspace = action == NavigationAction::WorkspaceSymbol;
+        let hierarchy = matches!(
+            action,
+            NavigationAction::PrepareCallHierarchy
+                | NavigationAction::IncomingCalls
+                | NavigationAction::OutgoingCalls
+        );
         let entries: &[Value] = match raw {
             Value::Null => &[],
             Value::Array(rows) => rows.as_slice(),
-            Value::Object(_) if !references && !workspace => std::slice::from_ref(raw),
+            Value::Object(_) if !references && !workspace && !hierarchy => {
+                std::slice::from_ref(raw)
+            }
             _ => return Err(NavigationError::Invalid),
         };
         let visible_root = canonical_file_uri(root)
@@ -420,8 +485,9 @@ impl PendingLocations {
         let source = Source::new(text);
         let mut result = Self {
             root: root.to_owned(),
-            source: document.clone(),
-            fingerprint: Sha256::digest(text.as_bytes()).into(),
+            revision: Revision::capture(document, text),
+            target: None,
+            followup: None,
             files: Vec::new(),
             hits: Vec::new(),
             truncated: entries.len() > MAX_VISITS,
@@ -434,7 +500,19 @@ impl PendingLocations {
             }
             let item = (|| {
                 let mut label = None;
-                let (uri, outer, selection) = if workspace {
+                let mut calls = None;
+                let (uri, outer, selection) = if hierarchy {
+                    let (item, ranges, cut) = hierarchy::extract(action, value)?;
+                    calls = ranges;
+                    result.truncated |= cut;
+                    label = Some(Label::from_row(item)?);
+                    let outer = raw_range(&item["range"])?;
+                    let selected = raw_range(&item["selectionRange"])?;
+                    if selected.0 < outer.0 || selected.1 > outer.1 {
+                        return None;
+                    }
+                    (item["uri"].as_str()?, outer, selected)
+                } else if workspace {
                     label = Some(Label::from_row(value)?);
                     let location = value.get("location")?;
                     let range = raw_range(&location["range"])?;
@@ -476,10 +554,16 @@ impl PendingLocations {
                     outer,
                     selection,
                     label,
+                    calls,
                 })
             })();
             if let Some(hit) = item {
-                if seen.insert((hit.file, hit.selection, hit.label.clone())) {
+                if seen.insert((
+                    hit.file,
+                    hit.selection,
+                    hit.label.clone(),
+                    hit.calls.clone(),
+                )) {
                     result.hits.push(hit);
                 }
             } else {
@@ -498,6 +582,9 @@ impl PendingLocations {
     /// path will not be opened or included in the results. Preserve server
     /// order without retaining the text of every destination at once.
     pub async fn approved(self, paths: &[PathBuf]) -> Result<Locations, NavigationError> {
+        if self.followup.is_some() {
+            return Err(NavigationError::Invalid);
+        }
         let mut rows = vec![None; self.hits.len()];
         let mut truncated = self.truncated;
         for (index, file) in self.files.iter().enumerate() {
@@ -525,13 +612,14 @@ impl PendingLocations {
                 .filter(|(_, hit)| hit.file == index)
             {
                 let ((line, col), (end, end_col)) = hit.selection;
-                if ![hit.outer.0, hit.outer.1, (line, col), (end, end_col)]
-                    .into_iter()
-                    .all(|point| source.valid_position(point))
-                {
+                if !hit.valid(&source) {
                     truncated = true;
                     continue;
                 }
+                let calls = hit
+                    .calls
+                    .as_ref()
+                    .map(|ranges| ranges.display(&name, &source, hit.outer, &mut truncated));
                 rows[slot] = Some(SourceLocation {
                     path: name.clone(),
                     line: line + 1,
@@ -539,15 +627,15 @@ impl PendingLocations {
                     end_line: end + 1,
                     end_column: end_col + 1,
                     label: hit.label.clone(),
+                    calls,
                 });
             }
         }
         // Approval can take longer than the RPC and must not let a stale
         // cursor answer a question about a new revision of the original file.
-        let latest = self.source.read().await.ok_or(NavigationError::Changed)?;
-        let fingerprint: [u8; 32] = Sha256::digest(latest.as_bytes()).into();
-        if self.fingerprint != fingerprint {
-            return Err(NavigationError::Changed);
+        self.revision.read().await?;
+        if let Some(target) = &self.target {
+            target.read().await?;
         }
         Ok(Locations {
             locations: rows.into_iter().flatten().collect(),

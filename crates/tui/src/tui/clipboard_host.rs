@@ -117,7 +117,7 @@ impl Host {
             })
     }
 
-    fn timeline_authorized(&self, source: &Source) -> bool {
+    pub(super) fn timeline_authorized(&self, source: &Source) -> bool {
         source.current(&self.state)
             && self.directory_owner()
             && self.directory_policy_current()
@@ -139,6 +139,14 @@ impl Host {
         };
         if !self.state.prompt_available() {
             return false;
+        }
+        if menu.review.as_ref().is_some_and(|review| {
+            review.rewind.is_some()
+                || review.fork.is_none()
+                    && review.source.message.is_some()
+                    && matches!(key.code, KeyCode::Char('r' | 'R'))
+        }) {
+            return Box::pin(self.rewind_key(key)).await;
         }
         let open = menu.review.is_none() && key.code == KeyCode::Tab && key.modifiers.is_empty();
         let fork = matches!(key.code, KeyCode::Char('f' | 'F'))

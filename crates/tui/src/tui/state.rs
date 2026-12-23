@@ -760,6 +760,7 @@ pub(super) struct SteerDraft {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RestoredSteer {
+    pub(super) rewind: bool,
     pub(super) uncertain: bool,
     pub(super) painted: bool,
 }
@@ -805,6 +806,7 @@ impl Composer {
         self.edit.external_input = draft.external;
         self.marks = draft.marks;
         self.restored_steer = Some(RestoredSteer {
+            rewind: false,
             uncertain,
             painted: false,
         });
@@ -2035,6 +2037,9 @@ pub struct AppState {
     /// Durable row identities whose text must not be re-applied by a
     /// delayed event after a switch, restore, or lost-event repair.
     restored_rows: HashSet<Uuid>,
+    /// Exact, ordered rows loaded by replay. Display-only deltas can never
+    /// authorize deleting unseen saved messages.
+    pub(super) rewind_window: opencode_storage::history::RewindWindow,
     /// Whether the transcript sticks to the latest line.
     pub follow_latest: bool,
     /// Resolve a logical message against the next frame's wrapped lines.
@@ -2239,6 +2244,7 @@ impl AppState {
             turn_finished_seen: true,
             transcript: Vec::new(),
             restored_rows: HashSet::new(),
+            rewind_window: Default::default(),
             follow_latest: true,
             find_focus: None,
             transcript_width: 1,
@@ -2590,6 +2596,7 @@ impl AppState {
         self.selection.clear();
         self.transcript.clear();
         self.restored_rows.clear();
+        self.rewind_window = Default::default();
         self.mini_turn = None;
         self.media_history = Default::default();
         self.partial_prompts.clear();
@@ -2660,6 +2667,7 @@ impl AppState {
         messages: &[Message],
         protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
     ) {
+        self.rewind_window.include(messages);
         let mut latest_tasks: Option<(usize, Uuid, &Value)> = None;
         // A provider may restart call numbering at each step. Match results
         // in order within the owning batch, never by a global last-result map.
@@ -2682,7 +2690,7 @@ impl AppState {
             {
                 pending.clear();
             }
-            for part in &message.parts {
+            for (ordinal, part) in message.parts.iter().enumerate() {
                 match (message.role, part) {
                     (Role::User, MessagePart::Text { text }) if !text.is_empty() => {
                         if message.parts.len() != 1 || self.session_id != Some(message.session_id) {
@@ -2747,6 +2755,8 @@ impl AppState {
                                 data,
                                 pdf,
                             );
+                            self.media_history
+                                .bind(self.transcript.len(), message, ordinal);
                         }
                         let kind = if pdf { "PDF" } else { "image" };
                         let text = match super::media::safe_name(name.as_deref()) {

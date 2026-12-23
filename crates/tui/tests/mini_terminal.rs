@@ -1674,6 +1674,104 @@ fn timeline_previews_keep_chat_privacy_and_filter_on_both_terminals() {
 }
 
 #[test]
+fn timeline_rewind_requires_fresh_confirmation_and_never_resends_the_restored_draft() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "2"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        term.send(b"/timeline followup\r");
+        term.wait("Tab Preview");
+        term.wait("\x1b[?25l");
+        term.send(b"\t");
+        term.wait("R Rewind");
+        term.wait("Ctrl+Y Copy");
+        term.wait("\x1b[?25l");
+
+        // This Ctrl+R predates the review, even if its worker finishes first.
+        term.send(b"r\x12");
+        term.wait("Ctrl+R Rewind");
+        term.wait("\x1b[?25l");
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        term.resize(6, 38);
+        term.wait("Enlarge for preview");
+        term.wait("\x1b[?25l");
+        term.send(b"\x12");
+        let start = term.mark;
+        term.resize(19, 101);
+        term.wait("Rewind from this prompt?");
+        term.wait("Remove 2 messages");
+        term.wait("0 file paths");
+        term.wait("No workspace files will change.");
+        term.wait("Keep this prompt as an unsent draft.");
+        term.wait("Permanent");
+        term.wait("/redo cannot restore this history");
+        term.wait("Ctrl+R Rewind");
+        term.wait("Esc Back");
+        term.wait("\x1b[?25l");
+        let frame = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        for private in [
+            "RECENT_REPLY",
+            "private_followup",
+            "private_question",
+            "older_reply",
+            "private_title",
+            "Ctrl+Y Copy",
+        ] {
+            assert!(!frame.contains(private), "{frame}");
+        }
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+
+        // A deliberate rewind still cannot approve its subsequent draft.
+        let start = term.mark;
+        term.send(b"\x12\r");
+        term.wait_for_draft_frame("Restored prompt");
+        term.resize(21, 107);
+        term.wait("private_followup");
+        term.wait_for_draft_frame("Restored prompt");
+        let restored = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        assert!(!restored.contains("RECENT_REPLY"), "{restored}");
+        if mini {
+            assert!(
+                !restored.contains("private_question") && !restored.contains("older_reply"),
+                "{restored}"
+            );
+        }
+        assert_eq!(db.load_messages(row.id).unwrap(), before[..2]);
+        term.shutdown();
+        assert_eq!(db.load_messages(row.id).unwrap(), before[..2]);
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "private_followup",
+            "private_question",
+            "older_reply",
+            "/timeline",
+            "Ctrl+R Rewind",
+            "Permanent",
+            "Restored prompt",
+        ] {
+            assert!(!public.contains(private), "released {private}");
+        }
+        assert_eq!(public.matches("RECENT_REPLY").count(), usize::from(mini));
+    }
+}
+
+#[test]
 fn timeline_pointer_selects_the_visible_prompt_and_keeps_times_private() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

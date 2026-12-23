@@ -1735,6 +1735,61 @@ describe('Session file tabs', () => {
     expect(commentEditor()).toBeNull();
   }
 
+  it.each(['success', 'edit', 'timeout'])('reveals only a current staged Review card in the full shell (%s)', async mode => {
+    await mountReader();
+    const host = bridge.invoke.getMockImplementation()!;
+    const response = {
+      session_id: owner.id, source: 'session', baseline: { snapshot_id: 'snap', created_at: 2, snapshots: 1 },
+      ignore_whitespace: false, review_ticket: '00000000-0000-4000-8000-000000000005',
+      files: [{ path: 'src/a.ts', status: 'added', additions: 1, deletions: 0, binary: false, truncated: false,
+        diff: '--- /dev/null\n+++ b/src/a.ts\n@@ -0,0 +1 @@\n+export const result = 123;\n' }],
+      totals: { files: 1, additions: 1, deletions: 0, truncated: false },
+    };
+    let calls = 0;
+    let finish!: () => void;
+    bridge.invoke.mockImplementation((command, options) => {
+      if (command !== 'review_changes') return host(command, options);
+      if (++calls === 1) return Promise.resolve(response);
+      return new Promise(resolve => { finish = () => resolve(response); });
+    });
+    const trigger = '[data-dock-trigger="review"]';
+    const input = await typeDraft('Unsent context');
+    await click(trigger);
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await click('[data-review-comment-button="new:1"]');
+    const field = container.querySelector<HTMLTextAreaElement>('[data-review-comment-input]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'Staged comment');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click('[data-review-comment-action="save-comment"]');
+    const id = container.querySelector<HTMLElement>('[data-review-comment-id]')!.dataset.reviewCommentId;
+    await click('[data-review-comment-action="quote"]');
+    await click(trigger);
+    await act(async () => vi.advanceTimersByTimeAsync(10));
+    const button = container.querySelector<HTMLButtonElement>('.composer-quote-reveal')!;
+    expect(button.getAttribute('aria-label')).toBe('Show in Review');
+    act(() => button.focus());
+    await click('.composer-quote-reveal');
+    expect(calls).toBe(2);
+    expect(container.querySelector(trigger)?.getAttribute('aria-pressed')).toBe('false');
+    if (mode === 'edit') await typeDraft('A later draft');
+    if (mode === 'timeout') await act(async () => vi.advanceTimersByTimeAsync(5100));
+    await act(async () => finish());
+    await act(async () => vi.advanceTimersByTimeAsync(10));
+    expect(calls).toBe(2);
+    if (mode === 'success') {
+      expect(container.querySelector(trigger)?.getAttribute('aria-pressed')).toBe('true');
+      expect(document.activeElement?.getAttribute('data-review-comment-id')).toBe(id);
+    } else {
+      expect(container.querySelector(trigger)?.getAttribute('aria-pressed')).toBe('false');
+      expect(document.activeElement).toBe(button);
+    }
+    expect(input.value).toBe(mode === 'edit' ? 'A later draft' : 'Unsent context');
+    expect(container.querySelector('.composer-quote-text')?.textContent).toContain('Staged comment');
+    expectNoSubmissions();
+  });
+
   it('guards unfinished source comments and restores file tabs and text when reopening the last chat', async () => {
     const path = 'src/edited.ts';
     await mountReader();

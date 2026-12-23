@@ -547,6 +547,214 @@ async fn rewind_protects_in_workspace_storage_and_keeps_a_skipped_delete_recover
 }
 
 #[tokio::test]
+async fn reviewed_window_matches_only_exact_saved_prompt_and_retains_no_hidden_older_rows() {
+    use opencode_storage::history::RewindWindow;
+    let case = Case::new();
+    case.message(Role::User, "hidden");
+    case.message(Role::Assistant, "retained, visible");
+    let selected = case.message(Role::User, "selected");
+    let assistant = case.message(Role::Assistant, "later");
+    let old = case.repo.load_messages(case.session.id).unwrap();
+    let owner = case.repo.get_session(case.session.id).unwrap().unwrap();
+    let mut window = RewindWindow::default();
+    window.include(&old[1..3]);
+    window.include(&old[3..]);
+    let read = |id, text| case.repo.review_prompt_rewind(&owner, id, text, &window);
+    let (review, visible) = read(selected, "selected").unwrap();
+    assert_eq!(review.removed_messages(), 2);
+    assert_eq!(visible, &old[1..2]);
+    assert!(read(selected, "selected ").is_err());
+    assert!(read(assistant, "later").is_err());
+    assert!(read(old[0].id, "hidden").is_err());
+    let mut changed = Message::text(
+        owner.id,
+        Role::Assistant,
+        "changed externally",
+        old[3].created_at,
+    );
+    changed.id = assistant;
+    case.repo.save_message(&changed).unwrap();
+    assert!(read(selected, "selected").is_err());
+    case.repo.save_message(&old[3]).unwrap();
+    case.message(Role::User, "unseen append");
+    assert!(read(selected, "selected").is_err());
+    assert_eq!(case.repo.load_messages(owner.id).unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn preview_rejects_file_rewrites_even_with_identical_length_time_and_inode() {
+    use opencode_storage::snapshots::RewindAction;
+    let case = Case::new();
+    let selected = case.message(Role::User, "turn");
+    case.write("first.txt", "initial");
+    case.write("second.txt", "old");
+    case.snapshot(
+        selected,
+        &["first.txt", "second.txt", "new.txt", "absent.txt"],
+    )
+    .await;
+    case.write("first.txt", "current");
+    fs::remove_file(case.project.join("second.txt")).unwrap();
+    case.write("new.txt", "created");
+    let plan = case.review(selected);
+    assert_eq!(plan.recorded_paths().count(), 4);
+    let preview = case.manager.preview_rewind(&case.repo, plan).await.unwrap();
+    assert_eq!(
+        preview.files().collect::<Vec<_>>(),
+        [
+            ("first.txt", RewindAction::Restore),
+            ("second.txt", RewindAction::Recreate),
+            ("new.txt", RewindAction::Remove),
+            ("absent.txt", RewindAction::AlreadyAbsent),
+        ]
+    );
+    let path = case.project.join("first.txt");
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    case.write("first.txt", "changed");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    assert!(case
+        .manager
+        .confirm_rewind(&case.repo, preview.into(), || true)
+        .await
+        .is_err());
+    assert_eq!(case.read("first.txt"), "changed");
+    assert_eq!(case.read("new.txt"), "created");
+    assert!(!case.project.join("second.txt").exists());
+    assert_eq!(case.repo.load_messages(case.session.id).unwrap().len(), 1);
+    assert_eq!(case.repo.list_snapshots(case.session.id).unwrap().len(), 1);
+    case.assert_clean();
+    let preview = case
+        .manager
+        .preview_rewind(&case.repo, case.review(selected))
+        .await
+        .unwrap();
+    case.manager
+        .confirm_rewind(&case.repo, preview.into(), || true)
+        .await
+        .unwrap();
+    assert_eq!(case.read("first.txt"), "initial");
+    assert_eq!(case.read("second.txt"), "old");
+    assert!(!case.project.join("new.txt").exists());
+    case.assert_clean();
+}
+
+#[tokio::test]
+async fn rewind_review_refuses_a_new_parent_or_a_late_snapshot_under_the_same_prompt() {
+    let case = Case::new();
+    let selected = case.message(Role::User, "turn");
+    let dir = case.project.join("old");
+    fs::create_dir(&dir).unwrap();
+    case.write("old/file", "past");
+    case.snapshot(selected, &["old/file"]).await;
+    fs::remove_file(dir.join("file")).unwrap();
+    let preview = case
+        .manager
+        .preview_rewind(&case.repo, case.review(selected))
+        .await
+        .unwrap();
+    fs::rename(&dir, case.project.join("moved")).unwrap();
+    fs::create_dir(&dir).unwrap();
+    assert!(case
+        .manager
+        .confirm_rewind(&case.repo, preview.into(), || true)
+        .await
+        .is_err());
+    assert!(!dir.join("file").exists());
+    let preview = case
+        .manager
+        .preview_rewind(&case.repo, case.review(selected))
+        .await
+        .unwrap();
+    case.snapshot(selected, &["new"]).await;
+    assert!(case
+        .manager
+        .confirm_rewind(&case.repo, preview.into(), || true)
+        .await
+        .is_err());
+    assert!(!dir.join("file").exists());
+    assert_eq!(case.repo.list_snapshots(case.session.id).unwrap().len(), 2);
+    case.assert_clean();
+}
+
+#[tokio::test]
+async fn final_rewind_guard_refuses_policy_drift_and_a_swap_after_preflight() {
+    let case = Case::new();
+    let selected = case.message(Role::User, "turn");
+    let dir = case.project.join("docs");
+    fs::create_dir(&dir).unwrap();
+    case.write("first", "old");
+    case.write("docs/gone", "original");
+    case.snapshot(selected, &["first", "docs/gone"]).await;
+    case.write("first", "current");
+    fs::remove_file(dir.join("gone")).unwrap();
+    let before = case.repo.load_messages(case.session.id).unwrap();
+    let records = case.repo.list_snapshots(case.session.id).unwrap();
+    for moved in [false, true] {
+        let preview = case
+            .manager
+            .preview_rewind(&case.repo, case.review(selected))
+            .await
+            .unwrap();
+        let reviewed = dir.clone();
+        let replacement = case.project.join("moved");
+        let result = case
+            .manager
+            .confirm_rewind(&case.repo, preview.into(), move || {
+                if moved {
+                    // Change the second target's parent just after preflight.
+                    fs::rename(&reviewed, replacement).unwrap();
+                    fs::create_dir(&reviewed).unwrap();
+                }
+                moved
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(case.project.join("moved").exists(), moved);
+        assert!(!dir.join("gone").exists());
+        assert_eq!(case.read("first"), "current");
+        assert_eq!(case.repo.load_messages(case.session.id).unwrap(), before);
+        assert_eq!(case.repo.list_snapshots(case.session.id).unwrap(), records);
+        case.assert_clean();
+    }
+    fs::remove_dir(dir).unwrap();
+    let preview = case
+        .manager
+        .preview_rewind(&case.repo, case.review(selected))
+        .await
+        .unwrap();
+    case.manager
+        .confirm_rewind(&case.repo, preview.into(), || true)
+        .await
+        .unwrap();
+    assert_eq!(case.read("docs/gone"), "original");
+    assert_eq!(case.read("first"), "old");
+    case.assert_clean();
+}
+
+#[tokio::test]
+async fn text_only_rewind_still_needs_the_final_policy_check() {
+    let case = Case::new();
+    let selected = case.message(Role::User, "text only");
+    let preview = case
+        .manager
+        .preview_rewind(&case.repo, case.review(selected))
+        .await
+        .unwrap();
+    assert!(case
+        .manager
+        .confirm_rewind(&case.repo, preview.into(), || false)
+        .await
+        .is_err());
+    assert_eq!(case.repo.load_messages(case.session.id).unwrap().len(), 1);
+    case.assert_clean();
+}
+
+#[tokio::test]
 async fn rewind_with_only_orphans_never_resolves_their_git_trees_or_paths() {
     let case = Case::new();
     let selected = case.message(Role::User, "text only");

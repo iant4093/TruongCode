@@ -543,9 +543,44 @@ impl SqliteRepository {
     ) -> Result<RewindReview, HistoryError> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
-        let review = RewindReview::read(&transaction, expected, message_id)?;
+        let (review, _) = RewindReview::read(&transaction, expected, message_id)?;
         transaction.commit()?;
         Ok(review)
+    }
+
+    /// Review an exact, single-part user prompt in a loaded transcript.
+    /// The returned replay contains only *previously visible* retained rows,
+    /// even when the caller originally loaded a bounded tail.
+    pub fn review_prompt_rewind(
+        &self,
+        expected: &SessionRecord,
+        message_id: Uuid,
+        text: &str,
+        window: &RewindWindow,
+    ) -> Result<(RewindReview, Vec<Message>), HistoryError> {
+        let mut connection = self.lock()?;
+        let db = connection.transaction()?;
+        let (review, mut messages) = RewindReview::read(&db, expected, message_id)?;
+        let start = messages
+            .len()
+            .checked_sub(window.count)
+            .ok_or(HistoryError::StalePlan)?;
+        let turn = review.plan.turn.start;
+        let row = &messages[turn];
+        if turn < start
+            || row.id != message_id
+            || row.session_id != expected.id
+            || row.role != Role::User
+            || text.trim().is_empty()
+            || !matches!(row.parts.as_slice(),[MessagePart::Text{text:stored}] if stored==text)
+            || !window.matches(&messages[start..])
+        {
+            return Err(HistoryError::StalePlan);
+        }
+        db.commit()?;
+        messages.truncate(turn);
+        messages.drain(..start);
+        Ok((review, messages))
     }
 
     /// Plan a rewind to the start of the turn that contains `message_id`.
@@ -602,6 +637,46 @@ impl SqliteRepository {
     }
 }
 
+/// Fingerprint of a replayed window. Live rows without a verified replay
+/// cannot extend the deletion boundary. No second copy of chat text is kept.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RewindWindow {
+    revision: Option<blake3::Hash>,
+    count: usize,
+}
+
+impl std::fmt::Debug for RewindWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RewindWindow")
+            .field("count", &self.count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RewindWindow {
+    /// Include the next rows actually replayed, in transcript order.
+    pub fn include(&mut self, messages: &[Message]) {
+        for message in messages {
+            let mut digest = blake3::Hasher::new();
+            if let Some(previous) = self.revision {
+                digest.update(previous.as_bytes());
+            } else if self.count != 0 {
+                return;
+            }
+            self.count += 1;
+            self.revision = serde_json::to_writer(&mut digest, message)
+                .ok()
+                .map(|()| digest.finalize());
+        }
+    }
+
+    fn matches(&self, messages: &[Message]) -> bool {
+        let mut current = Self::default();
+        current.include(messages);
+        self.revision.is_some() && self == &current
+    }
+}
+
 /// A checked, one-use rewind. Only matching snapshots in the discarded
 /// transcript are eligible to restore files. No message bodies are retained.
 #[derive(PartialEq)]
@@ -614,11 +689,24 @@ pub struct RewindReview {
 }
 
 impl RewindReview {
+    /// Check policy on *every* recorded spelling before resolving any
+    /// snapshot path or displaying a filename. Excludes unlinked records.
+    pub fn recorded_paths(&self) -> impl Iterator<Item = &str> {
+        self.records
+            .iter()
+            .flat_map(|record| record.files.iter().map(String::as_str))
+    }
+
+    /// Number of saved rows to be discarded, starting at the selected turn.
+    pub fn removed_messages(&self) -> usize {
+        self.plan.removed_message_ids.len()
+    }
+
     fn read(
         db: &rusqlite::Connection,
         expected: &SessionRecord,
         message: Uuid,
-    ) -> Result<Self, HistoryError> {
+    ) -> Result<(Self, Vec<Message>), HistoryError> {
         if expected.parent_id.is_some()
             || select_session(db, expected.id)?.as_ref() != Some(expected)
         {
@@ -662,20 +750,23 @@ impl RewindReview {
                 }
             }
         }
-        Ok(Self {
-            source: expected.clone(),
-            message,
-            records,
-            plan,
-            revision: digest.finalize(),
-        })
+        Ok((
+            Self {
+                source: expected.clone(),
+                message,
+                records,
+                plan,
+                revision: digest.finalize(),
+            },
+            messages,
+        ))
     }
 
     pub(crate) fn stage(
         &self,
         transaction: &rusqlite::Transaction<'_>,
     ) -> Result<RewindOutcome, HistoryError> {
-        if &Self::read(transaction, &self.source, self.message)? != self {
+        if &Self::read(transaction, &self.source, self.message)?.0 != self {
             return Err(HistoryError::StalePlan);
         }
         remove_span(transaction, &self.plan, self.source.clone())

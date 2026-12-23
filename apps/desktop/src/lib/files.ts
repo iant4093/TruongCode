@@ -1,15 +1,42 @@
 // T17 Quick Open + read-only file viewer helpers (pure).
 import type { WorkspaceFileContent, WorkspaceFileMatch } from '../contract';
+import { filePoint } from './fileLocation';
+
+type FileQuery = { query: string; line?: number; column?: number };
 
 /** Keep a jump target separate from the host-supplied workspace path.
  * Parse only search text so a real filename ending in :12 stays addressable. */
-export function fileQueryTarget(raw: string): { query: string; line?: number } {
+export function fileQueryTarget(raw: string): FileQuery {
   const query = raw.trim();
+  const point = filePoint(query);
+  if (point !== undefined) {
+    if (!point || !point.index || /^[a-z]:[^/\\]/i.test(query)) return { query };
+    const name = query.slice(0, point.index).trim();
+    if (!name || (query[point.index] === ':' && /:\d*$/.test(name))) return { query };
+    return { query: name, line: point.line, column: point.column };
+  }
   const suffix = /(?:#L|:)(\d+)$/.exec(query);
   if (!suffix || suffix.index === 0) return { query };
+  if (query[suffix.index] === ':' && /:(?:[+-]\d+)?$/.test(query.slice(0, suffix.index))) return { query };
   const line = Number(suffix[1]);
   if (!Number.isSafeInteger(line) || line > 0xffff_ffff) return { query };
   return { query: query.slice(0, suffix.index).trim(), line: Math.max(1, line) };
+}
+
+/** Resolve against the actual result, never a path derived from search
+ * text. A POSIX file named "notes:2:4" may be returned alongside "notes"
+ * and "notes:2". Their destinations are respectively no jump, line 2
+ * column 4, and line 4 of the literal file "notes:2". */
+export function fileQueryPosition(raw: string, target: FileQuery, file: WorkspaceFileMatch) {
+  const { line, column } = target;
+  if (line === undefined) return;
+  const name = raw.trim().replaceAll('\\', '/').replace(/^\.\//, '');
+  const exact = (value: string) => value === file.path || value === file.name;
+  if (exact(name)) return;
+  if (column !== undefined && /:\d+$/.test(name) && exact(name.slice(0, name.lastIndexOf(':')))) {
+    return { line: column, column: undefined, label: 'Line ' + column };
+  }
+  return { line, column, label: 'Line ' + line + (column === undefined ? '' : ', column ' + column) };
 }
 
 /** Human file size: `512 B`, `1.4 KB`, `… MiB` for larger files. */

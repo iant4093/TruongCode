@@ -428,6 +428,63 @@ async function openGuide(content: string) {
   expect(container.querySelector(previewLink)).not.toBeNull();
 }
 
+it.each([':2:3', '#L2C3'])('highlights the whole grapheme at a reply point %s only in the original source', async suffix => {
+  const path = 'src/name.rs';
+  const first = { ...source(path), content: 'first\r\nx🦊z\r\nlast' };
+  const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect');
+  const measured: string[] = [];
+  Object.defineProperty(Range.prototype, 'getBoundingClientRect', {
+    configurable: true,
+    value(this: Range) {
+      measured.push(this.toString());
+      return new DOMRect(10, 8, 14, 16);
+    },
+  });
+  try {
+    bridge.read.mockResolvedValueOnce(first);
+    await mount('[Source](file:///D:/Work/src/name.rs' + suffix + ')', false, 'd:\\Work');
+    expect(container.querySelector(link)?.getAttribute('title')).toBe('Open src/name.rs at line 2, column 3');
+    expect(bridge.read).not.toHaveBeenCalled();
+    await activate(link);
+    expect(bridge.read).toHaveBeenCalledExactlyOnceWith(path);
+    expect(document.activeElement).toBe(container.querySelector('[data-line="2"] button'));
+    expect(container.querySelector('.file-viewer-code')?.getAttribute('aria-description')).toBe('Line 2, column 3 highlighted');
+    expect(container.querySelector('[data-file-match]')).not.toBeNull();
+    expect(measured).toContain('🦊');
+    expect(container.querySelector('[data-selected].file-viewer-line, .composer-quote')).toBeNull();
+    bridge.read.mockResolvedValueOnce({ ...first, content: 'first\r\nx🪐z\r\nlast' });
+    await activate('[data-refresh-file]');
+    expect(container.querySelector('.file-viewer-code')?.textContent).toContain('x🪐z');
+    expect(container.querySelector('[data-file-match], [data-jump], .composer-quote')).toBeNull();
+    expect(container.querySelector('.file-viewer-code')?.getAttribute('aria-description')).toBeNull();
+    expect(bridge.external).not.toHaveBeenCalled();
+  } finally {
+    if (original) Object.defineProperty(Range.prototype, 'getBoundingClientRect', original);
+    else Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect');
+  }
+});
+
+it('routes a relative Markdown source point but never targets a clipped line or column', async () => {
+  await openGuide('[Source](../src/points.rs#L2C2)');
+  const path = 'src/points.rs';
+  bridge.read.mockResolvedValueOnce({ ...source(path), content: 'first\nthi', truncated: true });
+  await activate(previewLink);
+  expect(bridge.read).toHaveBeenLastCalledWith(path);
+  expect(container.querySelector('[data-line="2"]')?.textContent).toContain('thi');
+  expect(container.querySelector('[data-jump], [data-file-match], .composer-quote')).toBeNull();
+  expect(container.querySelector('.file-viewer-code')?.getAttribute('aria-description')).toBeNull();
+  expect(bridge.external).not.toHaveBeenCalled();
+});
+
+it('jumps to a complete line with an unavailable column without selecting a nearby character', async () => {
+  await openGuide('[Source](../src/points.rs#L2C9)');
+  await activate(previewLink);
+  expect(container.querySelector('.file-viewer-code')?.getAttribute('aria-description')).toBe('Line 2, column 9 unavailable');
+  expect(document.activeElement).toBe(container.querySelector('[data-line="2"] button'));
+  expect(container.querySelector('[data-file-match], [data-selected].file-viewer-line, .composer-quote')).toBeNull();
+  expect(bridge.read).toHaveBeenLastCalledWith('src/points.rs');
+});
+
 it('opens a local reply at a decoded heading without adding the fragment to the read or saved tab', async () => {
   const file = markdown('docs/guide #2.md', 'Introduction\n\n### ÜBER *前端*!\n\nMore');
   const hash = window.location.hash;
@@ -1173,10 +1230,10 @@ it('replaces an in-document highlight when the same source line is opened with a
   expect(bridge.read).toHaveBeenCalledTimes(3);
 });
 
-it('does not carry an unfinished source range into the next chat', async () => {
+it.each(['#L1-L3', ':1:3', '#L1C3'])('does not carry an unfinished source jump %s into the next chat', async suffix => {
   let finish!: (file: WorkspaceFileContent) => void;
   bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>((resolve) => { finish = resolve; }));
-  await mount('[Bounded](src/old.rs#L1-L3)');
+  await mount('[Bounded](src/old.rs' + suffix + ')');
   await activate(link);
   const next = session({ id: SESSION_ID_2 });
   displayed = snapshot({ workspace_path: '/work/demo', session: next, sessions: [next] });
@@ -1186,6 +1243,7 @@ it('does not carry an unfinished source range into the next chat', async () => {
   await act(async () => finish(source('src/old.rs')));
   expect(container.querySelector('.file-viewer-layer')).toBeNull();
   expect(container.querySelector('[data-jump-range]')).toBeNull();
+  expect(container.querySelector('[data-jump], [data-file-match], .composer-quote')).toBeNull();
 });
 
 it('opens a completed tool call at its read offset without replacing the inspector', async () => {

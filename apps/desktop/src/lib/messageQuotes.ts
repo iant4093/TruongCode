@@ -22,6 +22,7 @@
 // unit-testable in isolation.
 
 import type { TurnView } from './ledger';
+import { inheritReviewTarget } from './reviewCommentReveal';
 
 /**
  * Where a quote was captured from: the T46 transcript roles plus T49 Terminal
@@ -309,6 +310,7 @@ export function addMessageQuote(
     messageId: draft.messageId,
     ...(detail !== undefined ? { detail } : null),
   };
+  inheritReviewTarget(draft, quote);
   return { quotes: [...quotes, quote], added: true, reason: 'added', quote };
 }
 
@@ -355,6 +357,7 @@ export function changeQuoteComment(
       delete next.commentDraft;
     }
   }
+  inheritReviewTarget(target, next);
   return quotes.map((quote) => quote === target ? next : quote);
 }
 

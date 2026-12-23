@@ -59,6 +59,7 @@ use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
 mod rewind;
+pub use rewind::{RewindAction, RewindPreview};
 mod rewind_io;
 pub(crate) mod staging;
 

@@ -5,8 +5,9 @@ import type { ToolChangeTarget } from './toolChange';
 import type { ToolStepView } from './ledger';
 import { parseUnifiedDiff, type DiffFile } from './diff';
 import { validTabPath } from './fileTabs';
+import { filePoint } from './fileLocation';
 
-export type FileTarget = { kind: 'file'; path: string; line?: number; endLine?: number; heading?: string };
+export type FileTarget = { kind: 'file'; path: string; line?: number; column?: number; endLine?: number; heading?: string };
 export type ReplyTarget = FileTarget | { kind: 'external'; url: string };
 export interface FileNavigation {
   workspace: string;
@@ -67,8 +68,11 @@ export function replyTarget(href: string, workspace: string): ReplyTarget | null
     raw = raw.replace(/^file:\/\/(?:localhost)?/i, '').replace(/^\/(?=[a-z]:\/)/i, '');
   }
   if (raw.includes('?') || /^[a-z]:[^/\\]/i.test(raw) || /%(?:2f|5c)/i.test(raw)) return null;
-  const suffix = /(?:#L|:)(\d+)(?:-L?(\d+))?$/i.exec(raw);
-  const line = positiveLine(Number(suffix?.[1]));
+  const point = filePoint(raw);
+  if (point === null) return null;
+  const suffix = point ? null : /(?:#L|:)(\d+)(?:-L?(\d+))?$/i.exec(raw);
+  const line = point?.line ?? positiveLine(Number(suffix?.[1]));
+  if (point) raw = raw.slice(0, point.index);
   let endLine: number | undefined;
   if (suffix) {
     const end = suffix[2] === undefined ? line : positiveLine(Number(suffix[2]));
@@ -83,6 +87,7 @@ export function replyTarget(href: string, workspace: string): ReplyTarget | null
     const decoded = decodeURIComponent(hash < 0 ? raw : raw.slice(0, hash));
     if (/%[a-f0-9]{2}/i.test(decoded)) return null;
     const target = fileTarget(decoded, workspace, line);
+    if (hash < 0 && target && point) return { ...target, column: point.column };
     if (hash < 0) return target && endLine ? { ...target, endLine } : target;
     if (!target || line || !/\.(?:md|markdown|mdx)$/i.test(target.path)) return null;
 
@@ -152,5 +157,5 @@ export function reviewFileTarget(file: ReviewFile, workspace: string): FileTarge
 
 export function fileTargetLabel(target: FileTarget) {
   const suffix = target.line ? ' at line ' + target.line : target.heading ? ' at heading ' + target.heading : '';
-  return 'Open ' + target.path + suffix;
+  return 'Open ' + target.path + suffix + (target.line && target.column ? ', column ' + target.column : '');
 }

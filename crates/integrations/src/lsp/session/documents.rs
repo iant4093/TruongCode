@@ -33,6 +33,13 @@ pub(super) struct Documents {
 }
 
 impl Documents {
+    pub(super) fn version(&self, key: &Path) -> Option<i32> {
+        self.open
+            .iter()
+            .find(|item| item.key == key)
+            .map(|item| item.version)
+    }
+
     pub(super) fn record(&mut self, key: &Path, content: &str) -> Option<SyncAction> {
         let digest = Sha256::digest(content.as_bytes()).into();
         if let Some(index) = self.open.iter().position(|item| item.key == key) {

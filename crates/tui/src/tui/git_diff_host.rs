@@ -37,7 +37,7 @@ enum Payload {
     Bases(Vec<GitReviewBase>),
 }
 
-struct Access {
+pub(super) struct Access {
     ctx: ToolContext,
     source: ReviewSource,
     base: ToolContext,
@@ -66,6 +66,49 @@ impl Access {
             redactor,
         };
         access.root().then_some(access)
+    }
+
+    // A user-facing rewind reviews existing hidden snapshots. In addition
+    // to the same path and secret protections as Git review, honor edit
+    // denials from both the active profile and the workspace.
+    pub(super) fn rewind_allowed(&self, review: &opencode_storage::history::RewindReview) -> bool {
+        let (Ok(agent), Ok(base)) = (
+            DenyFilter::new(&self.ctx, PermissionAction::Edit),
+            DenyFilter::new(&self.base, PermissionAction::Edit),
+        ) else {
+            return false;
+        };
+        if ![
+            "git ls-tree",
+            "git cat-file",
+            "git cat-file blob",
+            "git check-attr",
+        ]
+        .into_iter()
+        .all(|cmd| self.permitted(PermissionAction::Shell, cmd))
+        {
+            return false;
+        }
+        let mut bytes = 0usize;
+        for (index, path) in review.recorded_paths().enumerate() {
+            bytes = bytes.saturating_add(path.len());
+            if index >= 512
+                || bytes > 64 * 1024
+                || !git_path(path, &self.protected, &self.redactor)
+                || !self.permitted(PermissionAction::Edit, path)
+            {
+                return false;
+            }
+            let logical = self.ctx.workspace_root.join(path);
+            let candidate = GuardedPath {
+                canonical: logical.clone(),
+                logical,
+            };
+            if agent.blocked(&candidate) || base.blocked(&candidate) || !self.file(path) {
+                return false;
+            }
+        }
+        true
     }
 
     fn permitted(&self, action: PermissionAction, value: &str) -> bool {
@@ -223,6 +266,18 @@ impl Access {
 }
 
 impl Host {
+    pub(super) fn rewind_access(&self) -> Option<Access> {
+        if self.state.mode.is_read_only()
+            || !self.runner.config().tools.iter().any(|tool| {
+                !tool.is_read_only() && tool.permission_action() == Some(PermissionAction::Edit)
+            })
+        {
+            return None;
+        }
+        let protected = reference_protection(&self.runtime, &self.secret_store).ok()?;
+        Access::new(self, ReviewSource::Session, protected)
+    }
+
     pub(super) fn git_owner(&self) -> Option<SessionRecord> {
         let row = self.prompt_owner(self.session_id)?;
         let config = self.runner.config();

@@ -2068,6 +2068,8 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
     if let Some(review) = state.restored_review() {
         let hint = match (area.width, review.uncertain) {
             (0..=15, _) => "Resize to send",
+            (16..=45, _) if review.rewind => "Restored prompt",
+            (_, _) if review.rewind => "Restored prompt · review before sending",
             (16..=45, true) => "Delivery unknown",
             (16..=45, false) => "Restored steer",
             (_, true) => "Delivery unknown · check chat before sending",

@@ -19,6 +19,7 @@ import {
   REVIEW_COMMENT_ERRORS,
 } from '../lib/reviewComments';
 import type { QuoteDraft } from '../lib/messageQuotes';
+import { reviewQuoteTarget, type ReviewCommentRequest } from '../lib/reviewCommentReveal';
 import { REVIEW_BACKUP_KEY } from '../lib/reviewRecovery';
 
 vi.mock('../contract', async (importOriginal) => {
@@ -790,6 +791,140 @@ describe('ReviewPanel — Send to chat + T49 selection quoting (T77)', () => {
 // ---------------------------------------------------------------------------
 // Toggle + persistence + scoping
 // ---------------------------------------------------------------------------
+
+describe('ReviewPanel — return from a staged comment', () => {
+  async function stage(): Promise<ReviewCommentRequest> {
+    await renderPanel({ sessionCreatedAt: 1234 });
+    const id = await addComment('new:2', 'Check this locally');
+    click(commentAction(id, 'quote'));
+    await settle();
+    const target = reviewQuoteTarget(vi.mocked(onQuote).mock.calls[0][0]);
+    if (!target) throw new Error('Staged comment lost its origin');
+    click(row(GONE_FILE.path));
+    await settle();
+    return { target, valid: () => true, open: vi.fn(), finish: vi.fn() };
+  }
+
+  function selected() {
+    return container.querySelector<HTMLElement>('.review-diff-pane')?.dataset.reviewPath;
+  }
+
+  it('focuses the exact note, enabling comments without reloading or starting an edit', async () => {
+    const request = await stage();
+    click(toggleButton());
+    await rerender({ revealComment: request });
+    expect(request.open).toHaveBeenCalledTimes(1);
+    expect(request.finish).toHaveBeenCalledWith(undefined);
+    expect(document.activeElement).toBe(articles()[0]);
+    expect(articles()[0].getAttribute('data-review-comment-id')).toBe(request.target.comment.id);
+    expect(composerEl()).toBeNull();
+    expect(selected()).toBe(PATH);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    await rerender({ revealComment: null });
+    click(row(GONE_FILE.path));
+    await settle();
+    expect(selected()).toBe(GONE_FILE.path);
+  });
+
+  it('does not move the selected file, an unsaved editor or a native diff selection on refusal', async () => {
+    const request = await stage();
+    await openComposer('old:1');
+    typeInto(textarea(), 'Keep these changes');
+    const field = textarea();
+    await rerender({ revealComment: request });
+    expect(textarea()).toBe(field);
+    expect(field.value).toBe('Keep these changes');
+    expect(document.activeElement).toBe(field);
+    expect(selected()).toBe(GONE_FILE.path);
+    expect(request.open).not.toHaveBeenCalled();
+    await rerender({ revealComment: null });
+    click(composerAction('cancel-composer'));
+    await settle();
+    selectDiffLine(container.querySelector('[data-review-anchor="old:1"] .diff-text')!);
+    const selection = document.getSelection()?.toString();
+    expect(selection).toBeTruthy();
+    await rerender({ revealComment: request });
+    expect(document.getSelection()?.toString()).toBe(selection);
+    expect(selected()).toBe(GONE_FILE.path);
+    expect(request.open).not.toHaveBeenCalled();
+  });
+
+  it.each(['session', 'creation', 'workspace', 'removed', 'replaced', 'future', 'late'])(
+    'refuses a captured origin after a change to %s', async reason => {
+      const request = await stage();
+      if (reason === 'session') await rerender({ sessionId: SESSION_ID_2 });
+      if (reason === 'creation') await rerender({ sessionCreatedAt: 1235 });
+      if (reason === 'workspace') await rerender({ workspacePath: WORKSPACE_B });
+      if (reason === 'removed') localStorage.removeItem(REVIEW_COMMENTS_STORAGE_KEY);
+      if (reason === 'replaced' || reason === 'future') {
+        localStorage.setItem(REVIEW_COMMENTS_STORAGE_KEY, JSON.stringify({
+          version: reason === 'future' ? 7 : REVIEW_COMMENTS_VERSION,
+          comments: [{ ...request.target.comment, body: 'Another window saved this' }],
+        }));
+      }
+      if (reason === 'late') request.valid = () => false;
+      const previous = selected();
+      const before = document.activeElement;
+      await rerender({ revealComment: request });
+      expect(request.open).not.toHaveBeenCalled();
+      expect(request.finish).toHaveBeenCalledTimes(1);
+      expect(selected()).toBe(previous);
+      expect(document.activeElement).toBe(before);
+    },
+  );
+
+  it.each(['missing', 'ambiguous', 'changed', 'wrong-session', 'binary', 'truncated', 'branch', 'wrong-side', 'baseline'])(
+    'does not open a closed dock or auto-select a fallback when a new review is %s', async reason => {
+      const request = await stage();
+      await rerender({ open: false });
+      const file = { ...APP_FILE };
+      if (reason === 'binary') file.binary = true;
+      if (reason === 'truncated') file.truncated = true;
+      if (reason === 'changed') file.diff = file.diff.replace('hello', 'updated');
+      if (reason === 'wrong-side') file.diff = file.diff.replace('+  const prefix', '-  const prefix');
+      const files = reason === 'missing' ? [OTHER_FILE] : [OTHER_FILE, file];
+      if (reason === 'ambiguous') files.push({ ...file, path: PATH.toUpperCase() });
+      vi.mocked(reviewChanges).mockResolvedValueOnce(makeReview(files, {
+        ...(reason === 'wrong-session' ? { session_id: SESSION_ID_2 } : {}),
+        ...(reason === 'branch' ? { current_branch: 'new-branch' } : {}),
+        ...(reason === 'baseline' ? { baseline: null } : {}),
+      }));
+      await rerender({ revealComment: request });
+      expect(request.open).not.toHaveBeenCalled();
+      expect(request.finish).toHaveBeenCalledWith(expect.stringMatching(/changed/));
+      expect(reviewChanges).toHaveBeenCalledTimes(2);
+      expect(selected()).not.toBe(OTHER_FILE.path);
+    },
+  );
+
+  it('never consumes a cancelled preflight after a later manual opening', async () => {
+    const request = await stage();
+    await rerender({ open: false });
+    let finish!: (value: SessionReview) => void;
+    vi.mocked(reviewChanges).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await rerender({ revealComment: request });
+    expect(reviewChanges).toHaveBeenCalledTimes(2);
+    await rerender({ revealComment: null });
+    vi.mocked(reviewChanges).mockResolvedValueOnce(makeReview([OTHER_FILE]));
+    await rerender({ open: true });
+    await act(async () => finish(REVIEW));
+    expect(request.open).not.toHaveBeenCalled();
+    expect(selected()).toBe(OTHER_FILE.path);
+    expect(reviewChanges).toHaveBeenCalledTimes(3);
+  });
+
+  it('forgets an approved result if its reveal is withdrawn before the dock becomes visible', async () => {
+    const request = await stage();
+    await rerender({ open: false });
+    await rerender({ revealComment: request });
+    expect(request.open).toHaveBeenCalledTimes(1);
+    await rerender({ revealComment: null });
+    vi.mocked(reviewChanges).mockResolvedValueOnce(makeReview([OTHER_FILE]));
+    await rerender({ open: true });
+    expect(selected()).toBe(OTHER_FILE.path);
+    expect(reviewChanges).toHaveBeenCalledTimes(3);
+  });
+});
 
 describe('ReviewPanel — comments toggle, persistence, scoping (T77)', () => {
   it('hides and shows inline threads while keeping gutter markers and counts', async () => {

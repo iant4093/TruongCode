@@ -304,7 +304,7 @@ export function FileViewer({
   /** Reveal the loaded file in Finder / File Explorer / the file manager. */
   onReveal: (path: string) => void;
   /** T59: open a workspace-relative link from a Markdown preview in the viewer. */
-  onOpenFile: (path: string, line?: number, heading?: string, endLine?: number) => void;
+  onOpenFile: (path: string, line?: number, heading?: string, endLine?: number, column?: number) => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -1052,7 +1052,8 @@ export function FileViewer({
         setLine(action.line);
         setModeChoice('source');
       }
-      onOpenFile(action.path, action.line, undefined, action.endLine);
+      if (action.column !== undefined) onOpenFile(action.path, action.line, undefined, undefined, action.column);
+      else onOpenFile(action.path, action.line, undefined, action.endLine);
     } else if (action.kind === 'heading') {
       if (action.path === displayPath) scrollToMarkdownHeading(root, action.heading);
       else onOpenFile(action.path, undefined, action.heading);

@@ -2466,3 +2466,173 @@ async fn only_the_approved_preview_may_be_sent_even_during_initialization() {
         1
     );
 }
+
+async fn call_seed(
+    manager: &LspManager,
+    file: &Path,
+) -> opencode_integrations::lsp::PendingLocations {
+    use opencode_integrations::lsp::{NavigationAction, NavigationQuery, NavigationReply};
+    use std::num::NonZeroU32;
+    let query = NavigationQuery::new(
+        NavigationAction::IncomingCalls,
+        NonZeroU32::new(1),
+        NonZeroU32::new(4),
+    )
+    .unwrap();
+    let NavigationReply::Locations(pending) = manager.navigate(file, query).await.unwrap() else {
+        panic!("expected call hierarchy item")
+    };
+    assert!(pending.needs_followup());
+    assert_eq!(pending.destinations().collect::<Vec<_>>(), vec![file]);
+    pending
+}
+
+async fn start_call_seed(io: &mut FakeServerIo) {
+    accept_initialize_with(
+        io,
+        json!({"textDocumentSync":2,"callHierarchyProvider":true,"documentSymbolProvider":true}),
+        0,
+    )
+    .await;
+    let open = io.expect_recv("open").await;
+    assert_eq!(open["method"], "textDocument/didOpen");
+    let req = io.expect_recv("prepare").await;
+    assert_eq!(req["method"], "textDocument/prepareCallHierarchy");
+    assert_eq!(req["params"]["position"], json!({"line":0,"character":3}));
+    let span = json!({"start":{"line":0,"character":3},"end":{"line":0,"character":5}});
+    let row = json!({"name":"go","uri":open["params"]["textDocument"]["uri"],"kind":12,"selectionRange":span,"range":span,"data":{"token":101}});
+    io.send(&json!({"jsonrpc":"2.0","id":req["id"],"result":[row]}))
+        .await;
+}
+
+#[tokio::test]
+async fn pending_call_does_not_hold_the_document_lock_and_rejects_a_round_trip_to_the_same_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().canonicalize().unwrap().join("calls.rs");
+    std::fs::write(&file, "fn go() {}").unwrap();
+    let server = fake_server(|mut io| async move {
+        start_call_seed(&mut io).await;
+        for version in 2..=3 {
+            let change = io.expect_recv("change while permission is pending").await;
+            assert_eq!(change["method"], "textDocument/didChange");
+            assert_eq!(change["params"]["textDocument"]["version"], version);
+            let symbols = io.expect_recv("outline").await;
+            assert_eq!(symbols["method"], "textDocument/documentSymbol");
+            io.send(&json!({"jsonrpc":"2.0","id":symbols["id"],"result":[]}))
+                .await;
+        }
+        serve_until_shutdown(&mut io).await;
+    });
+    let mut config = base_config(dir.path());
+    config.navigation_enabled = true;
+    let manager = server.manager(config);
+    let pending = call_seed(&manager, &file).await;
+    for content in ["fn hi() {}", "fn go() {}"] {
+        std::fs::write(&file, content).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), manager.document_symbols(&file))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(matches!(
+        pending.expand(&[file]).await,
+        Err(NavigationError::Changed)
+    ));
+    manager.shutdown().await;
+    assert!(!server
+        .methods()
+        .iter()
+        .any(|name| name == "callHierarchy/incomingCalls"));
+}
+
+#[tokio::test]
+async fn cancelling_a_call_hierarchy_followup_cancels_only_its_own_request_and_unlocks_the_session()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().canonicalize().unwrap().join("calls.rs");
+    std::fs::write(&file, "fn go() {}").unwrap();
+    let server = fake_server(|mut io| async move {
+        start_call_seed(&mut io).await;
+        let calls = io.expect_recv("incoming").await;
+        assert_eq!(calls["method"], "callHierarchy/incomingCalls");
+        assert_eq!(calls["params"]["item"]["data"]["token"], 101);
+        let cancel = io.expect_recv("cancel").await;
+        assert_eq!(cancel["method"], "$/cancelRequest");
+        assert_eq!(cancel["params"]["id"], calls["id"]);
+        let symbols = io.expect_recv("next outline").await;
+        assert_eq!(symbols["method"], "textDocument/documentSymbol");
+        io.send(&json!({"jsonrpc":"2.0","id":calls["id"],"error":{"code":-1,"message":"late response"}})).await;
+        io.send(&json!({"jsonrpc":"2.0","id":symbols["id"],"result":[]}))
+            .await;
+        serve_until_shutdown(&mut io).await;
+    });
+    let mut config = base_config(dir.path());
+    config.navigation_enabled = true;
+    let manager = server.manager(config);
+    let pending = call_seed(&manager, &file).await;
+    let destination = file.clone();
+    let future = tokio::spawn(async move { pending.expand(&[destination]).await });
+    wait_for_method(&server, "callHierarchy/incomingCalls").await;
+    future.abort();
+    assert!(future.await.is_err_and(|error| error.is_cancelled()));
+    let result = manager.document_symbols(&file).await.unwrap();
+    assert!(!result.truncated && result.symbols.is_empty());
+    manager.shutdown().await;
+    assert_eq!(
+        server
+            .methods()
+            .iter()
+            .filter(|name| *name == "$/cancelRequest")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_workspace_symbol_search_sends_the_original_request_id() {
+    use opencode_integrations::lsp::{NavigationAction, NavigationQuery};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().canonicalize().unwrap().join("symbols.rs");
+    std::fs::write(&file, "fn go() {}").unwrap();
+    let server = fake_server(|mut io| async move {
+        accept_initialize_with(
+            &mut io,
+            json!({"textDocumentSync":2,"workspaceSymbolProvider":true}),
+            0,
+        )
+        .await;
+        assert_eq!(
+            io.expect_recv("open").await["method"],
+            "textDocument/didOpen"
+        );
+        let request = io.expect_recv("symbols").await;
+        assert_eq!(request["method"], "workspace/symbol");
+        assert_eq!(request["params"], json!({"query":"go"}));
+        let cancel = io.expect_recv("cancellation").await;
+        assert_eq!(cancel["method"], "$/cancelRequest");
+        assert_eq!(cancel["params"]["id"], request["id"]);
+        serve_until_shutdown(&mut io).await;
+    });
+    let mut config = base_config(dir.path());
+    config.navigation_enabled = true;
+    let manager = Arc::new(server.manager(config));
+    let task = manager.clone();
+    let query = NavigationQuery::new(NavigationAction::WorkspaceSymbol, None, None)
+        .unwrap()
+        .with_search(Some("go".into()))
+        .unwrap();
+    let running = tokio::spawn(async move { task.navigate(&file, query).await });
+    wait_for_method(&server, "workspace/symbol").await;
+    running.abort();
+    assert!(running.await.is_err_and(|error| error.is_cancelled()));
+    wait_for_method(&server, "$/cancelRequest").await;
+    manager.shutdown().await;
+    assert_eq!(
+        server
+            .methods()
+            .iter()
+            .filter(|name| *name == "$/cancelRequest")
+            .count(),
+        1
+    );
+}

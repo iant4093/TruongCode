@@ -27,6 +27,7 @@ import {
   saveReviewComments,
 } from '../lib/reviewComments';
 import type { QuoteDraft } from '../lib/messageQuotes';
+import { reviewQuoteTarget } from '../lib/reviewCommentReveal';
 
 vi.mock('../contract', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../contract')>();
@@ -716,6 +717,42 @@ describe('ReviewPanel — reply edit + delete (T97)', () => {
 // ---------------------------------------------------------------------------
 
 describe('ReviewPanel — resolve, reopen and collapsed resolved threads (T97)', () => {
+  it.each([false, true])('reveals the exact staged reply only with its original root (changed=%s)', async changed => {
+    await renderPanel();
+    const rootId = await addComment('new:2', 'Original');
+    const replyId = await addReply(rootId, 'Reply to stage');
+    click(commentAction(rootId, 'resolve'));
+    await settle();
+    click(threadAction(rootId, 'show-thread'));
+    await settle();
+    click(commentAction(replyId, 'quote'));
+    const target = reviewQuoteTarget(vi.mocked(onQuote).mock.calls[0][0]);
+    if (!target) throw new Error('Missing staged reply origin');
+    expect(target.root?.id).toBe(rootId);
+    expect(target.comment.id).toBe(replyId);
+    click(showResolvedToggle());
+    await settle();
+    expect(articles()).toHaveLength(0);
+    if (changed) {
+      localStorage.setItem(REVIEW_COMMENTS_STORAGE_KEY, JSON.stringify({
+        version: REVIEW_COMMENTS_VERSION,
+        comments: stored().map(row => row.id === rootId ? { ...row, body: 'Edited after staging' } : row),
+      }));
+    }
+    const request = { target, valid: () => true, open: vi.fn(), finish: vi.fn() };
+    await act(async () => root.render(createElement(ReviewPanel, { ...props, revealComment: request })));
+    if (changed) {
+      expect(request.open).not.toHaveBeenCalled();
+      expect(articles()).toHaveLength(0);
+      expect(request.finish).toHaveBeenCalledWith(expect.stringMatching(/changed/));
+    } else {
+      expect(request.open).toHaveBeenCalledTimes(1);
+      expect(document.activeElement?.getAttribute('data-review-comment-id')).toBe(replyId);
+      expect(threadEl(rootId)?.getAttribute('data-review-thread-collapsed')).toBe('false');
+      expect(request.finish).toHaveBeenCalledWith(undefined);
+    }
+  });
+
   it('collapses a resolved thread into a compact summary bar, mutes the marker, and reopens/expands', async () => {
     await renderPanel();
     const rootId = await addComment('new:2', 'Why this prefix? It needs to stay short.\nSecond line.');

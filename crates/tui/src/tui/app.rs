@@ -113,6 +113,8 @@ mod media_host;
 mod model_host;
 #[path = "pins_host.rs"]
 mod pins_host;
+#[path = "rewind_host.rs"]
+mod rewind_host;
 #[path = "search_host.rs"]
 mod search_host;
 #[path = "session_control.rs"]
@@ -217,6 +219,7 @@ impl Drop for TurnReply {
 enum Background {
     SessionControl(Box<session_control::Request>),
     GitDiff(Box<git_diff_host::Reply>),
+    Rewind(rewind_host::Reply),
     ProjectWorktrees(Box<workspace_host::ProjectReply>),
     Aside(aside_host::Reply),
     McpPrompt {
@@ -872,6 +875,10 @@ impl Host {
         if self.state.awaiting_question_frame()
             || self.state.awaiting_tool_frame()
             || self.state.restored_review().is_some_and(|r| !r.painted)
+            || self.state.visible_timeline_review().is_some_and(|review| {
+                !review.visible
+                    && matches!(review.rewind, Some(super::find::timeline::Rewind::Ready(_)))
+            })
         {
             return true;
         }
@@ -4387,6 +4394,7 @@ impl Host {
             Background::Files { id, result } => self.file_results(id, result),
             Background::SessionControl(request) => request.handle(self),
             Background::GitDiff(reply) => self.finish_git_diff(*reply),
+            Background::Rewind(reply) => self.finish_rewind_preview(reply),
             Background::ProjectWorktrees(reply) => {
                 Box::pin(self.finish_project_worktrees(*reply)).await
             }
@@ -4830,6 +4838,7 @@ mod tests {
     mod tab_history;
     mod tab_pointer;
     mod tabs;
+    mod timeline_rewind;
     mod todos;
     mod usage;
     mod workers;
@@ -7145,6 +7154,7 @@ mod tests {
             }
             Background::SessionControl(_) => panic!("unexpected terminal session control"),
             Background::GitDiff(_) => panic!("unexpected Git review"),
+            Background::Rewind(_) => panic!("unexpected rewind review"),
             Background::ProjectWorktrees(_) => panic!("unexpected worktree list"),
             Background::Aside(_) => panic!("unexpected side answer"),
             Background::Stats { .. } => panic!("expected a turn result, got statistics"),
@@ -7181,6 +7191,7 @@ mod tests {
             }
             Background::SessionControl(_) => panic!("unexpected terminal session control"),
             Background::GitDiff(_) => panic!("unexpected Git review"),
+            Background::Rewind(_) => panic!("unexpected rewind review"),
             Background::ProjectWorktrees(_) => panic!("unexpected worktree list"),
             Background::Aside(_) => panic!("unexpected side answer"),
             Background::Stats { .. } => panic!("expected a subtask result, got statistics"),

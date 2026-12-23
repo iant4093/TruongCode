@@ -101,7 +101,7 @@ import {
   type PaletteEntry,
 } from '../lib/palette';
 import { formatRelativeTime } from '../lib/format';
-import { fileQueryTarget } from '../lib/files';
+import { fileQueryPosition, fileQueryTarget } from '../lib/files';
 import type { SettingHit } from '../lib/settingsSearch';
 import { homeSessionProject, homeSessionTitle } from '../lib/home';
 import { parseSessionReference } from '../lib/sessionReference';
@@ -303,7 +303,7 @@ export function CommandPalette({
   onCommand: (id: PaletteCommandId) => void;
   onOpenSession: (sessionId: string) => void;
   /** T69: open a workspace-relative file from the Files section in the read-only viewer. */
-  onOpenFile: (path: string, line?: number) => void;
+  onOpenFile: (path: string, line?: number, column?: number) => void;
   /** T69: workspace file search (injectable for tests); defaults to the Tauri command. */
   searchFiles?: (query: string, limit: number) => Promise<WorkspaceFileMatch[]>;
 } & PaletteScope) {
@@ -376,9 +376,11 @@ export function CommandPalette({
   const trimmedQuery = commandsOnly ? query.trimStart().slice(1).trim() : query.trim();
   const showQuickActions = switcher && selected === 'quick' && !!trimmedQuery;
   const mention = trimmedQuery.startsWith(SESSION_MENTION_PREFIX) && parseSessionReference(trimmedQuery);
-  const { query: fileQuery, line } = fileQueryTarget(
+  const fileTarget = fileQueryTarget(
     !drill && !mention && (currentMode === 'all' || currentMode === 'quick') ? trimmedQuery : '',
   );
+
+  const fileQuery = fileTarget.query;
 
   // T69: ask the host only when there is a query; debounce typing and ignore
   // responses that arrive after the query changed or the dialog closed.
@@ -531,8 +533,10 @@ export function CommandPalette({
     } else if (entry.kind === 'project') {
       onOpenProject?.(entry.project.path);
     } else if (entry.kind === 'file') {
-      if (line === undefined) onOpenFile(entry.file.path);
-      else onOpenFile(entry.file.path, line);
+      const position = fileQueryPosition(trimmedQuery, fileTarget, entry.file);
+      if (!position) onOpenFile(entry.file.path);
+      else if (position.column === undefined) onOpenFile(entry.file.path, position.line);
+      else onOpenFile(entry.file.path, position.line, position.column);
     } else if (entry.verified) {
       if (!inventory?.source || !entries.includes(entry) || !verifySelection || scoped.status) return;
       if (restoreChat) onPickArchived?.(entry.session, inventory.source);
@@ -702,11 +706,13 @@ export function CommandPalette({
     }
     if (entry.kind === 'file') {
       const { file } = entry;
+      const position = fileQueryPosition(trimmedQuery, fileTarget, file);
       return (
-        <div key={key} {...common} aria-label={file.path} data-path={file.path} title={file.path}>
+        <div key={key} {...common} aria-label={file.path} aria-description={position?.label} data-path={file.path} title={file.path}>
           <span className="palette-row-icon" aria-hidden="true"><FileText size={15} strokeWidth={1.7} /></span>
-          <span className="palette-row-label">{file.name}{line !== undefined && ' · Line ' + line}</span>
+          <span className="palette-row-label">{file.name}</span>
           <span className="palette-row-meta palette-file-dir">{file.dir || './'}</span>
+          {position && <span className="palette-row-meta palette-file-point">{position.label}</span>}
         </div>
       );
     }

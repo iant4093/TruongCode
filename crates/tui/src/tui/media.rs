@@ -7,6 +7,7 @@ use opencode_core::{
     agent::UserAttachment,
     image::{MAX_ENCODED_TOOL_IMAGE_LEN, MAX_TOOL_RESULT_IMAGES},
 };
+use opencode_storage::session_media::VisibleImage;
 use uuid::Uuid;
 
 use super::{
@@ -124,6 +125,7 @@ pub(super) fn safe_name(name: Option<&str>) -> Option<String> {
 struct Sent {
     item: Item,
     data: Option<Arc<str>>,
+    saved: Option<VisibleImage>,
 }
 
 /// Only user-image payloads need a separate cache. Tool cards already own
@@ -193,18 +195,39 @@ impl MediaHistory {
             }
         }
         let data = eligible.then(|| {
-            for row in self.items.values_mut() {
-                if self.retained + data.len() <= HISTORY_ENCODED {
-                    break;
-                }
-                if let Some(old) = row.data.take() {
-                    self.retained -= old.len();
-                }
-            }
+            self.trim_payloads(HISTORY_ENCODED.saturating_sub(data.len()));
             self.retained += data.len();
             Arc::from(data)
         });
-        self.items.insert(entry, Sent { item, data });
+        self.items.insert(
+            entry,
+            Sent {
+                item,
+                data,
+                saved: None,
+            },
+        );
+    }
+
+    pub(super) fn trim_payloads(&mut self, limit: usize) {
+        for row in self.items.values_mut() {
+            if self.retained <= limit {
+                break;
+            }
+            if let Some(old) = row.data.take() {
+                self.retained -= old.len();
+            }
+        }
+    }
+
+    // Only the replay loop can bind a stored attachment. Staged items,
+    // hidden history and provider-supplied tool images cannot opt in.
+    pub(super) fn bind(&mut self, entry: usize, message: &opencode_core::Message, ordinal: usize) {
+        if let Some(sent) = self.items.get_mut(&entry) {
+            if sent.data.is_some() {
+                sent.saved = VisibleImage::capture(message, ordinal);
+            }
+        }
     }
 
     pub(super) fn record_file(&mut self, entry: usize, file: &UserAttachment) {
@@ -437,6 +460,31 @@ impl AppState {
                     .then(|| Arc::from(image.data.as_str()))
             }
         }
+    }
+
+    /// No automatic inline preview uses this fallback. The requested item
+    /// must still be the selected, displayed image in the manual gallery.
+    pub(super) fn saved_preview(&self, item: &Item) -> Option<VisibleImage> {
+        let Source::User(entry) = item.source else {
+            return None;
+        };
+        let Overlay::Media(menu) = &self.overlay else {
+            return None;
+        };
+        let sent = self.media_history.items.get(&entry)?;
+        if sent.data.is_some()
+            || sent.item != *item
+            || !item.mime.starts_with("image/")
+            || Some(menu.session) != self.session_id
+            || menu.item() != Some(item)
+            || !matches!(
+                self.transcript.get(entry),
+                Some(TranscriptEntry::User { .. })
+            )
+        {
+            return None;
+        }
+        sent.saved.clone()
     }
 
     pub(super) fn close_media(&mut self) {

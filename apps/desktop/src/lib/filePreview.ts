@@ -21,6 +21,7 @@
 //    everything else is a no-op (never an app-level navigation).
 import type { WorkspaceFileContent, WorkspaceMedia } from '../contract';
 import { formatFileSize } from './files';
+import { filePoint } from './fileLocation';
 import { validOfficePreview, type PreviewFile } from './officePreview';
 
 export type FilePreviewKind =
@@ -733,7 +734,7 @@ export function classifyPreviewLink(href: string, currentPath: string): PreviewL
 }
 
 export type PreviewDestination = PreviewLinkAction
-  | { kind: 'line'; path: string; line: number; endLine?: number }
+  | { kind: 'line'; path: string; line: number; column?: number; endLine?: number }
   | { kind: 'heading'; path: string; heading: string };
 
 /** Split the fragment before decoding either side. A literal %23 in a local
@@ -753,6 +754,12 @@ export function previewDestination(href: string, currentPath: string): PreviewDe
   }
   if (/[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(heading)) return { kind: 'blocked' };
   const path = action.kind === 'file' ? action.path : currentPath;
+  // Only an explicit fragment can denote a point in a rendered document.
+  // Colons in relative paths and heading names retain their literal meaning.
+  if (/^L\d+C\d+$/.test(heading)) {
+    const point = filePoint('#' + heading);
+    return point ? { kind: 'line', path, line: point.line, column: point.column } : { kind: 'blocked' };
+  }
   // Preserve explicit source ranges. Single-line #L0 still means the first line.
   const lines = /^L(\d+)(?:-L?(\d+))?$/.exec(heading);
   if (lines?.[2]) {

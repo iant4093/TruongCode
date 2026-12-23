@@ -113,6 +113,41 @@ it('ignores slow workspace results in local scopes, preserves the query and refr
   expect(rows()).toEqual(['workspace.ts']);
 });
 
+it('updates the point without another search and carries the chosen tab scope', async () => {
+  await render();
+  await type('app.ts:12:5');
+  await tick(120);
+  expect(search.mock.lastCall?.[0]).toBe('app.ts');
+  expect(selected().getAttribute('aria-description')).toBe('Line 12, column 5');
+  await type('app.ts#L12C6');
+  await tick(120);
+  expect(search).toHaveBeenCalledOnce();
+  await key('Enter');
+  expect(choose).toHaveBeenLastCalledWith(workspaceRow, 12, undefined, 6);
+  await key('Tab', { ctrlKey: true });
+  await key('Enter');
+  expect(choose).toHaveBeenLastCalledWith(expect.objectContaining({ path: 'a/app.ts' }), 12, 'open', 6);
+  await key('Tab', { ctrlKey: true });
+  await key('Enter');
+  expect(choose).toHaveBeenLastCalledWith(expect.objectContaining({ path: 'archive/app.ts' }), 12, 'closed', 6);
+  expect(search).toHaveBeenCalledOnce();
+});
+
+it('keeps an exact literal open file addressable, with or without a following line number', async () => {
+  await render('open', 0, { ...tabs, paths: [...tabs.paths, 'a/app.ts:2:3', 'a/app.ts#L2C3'] });
+  for (const path of ['a/app.ts:2:3', 'a/app.ts#L2C3']) {
+    await type(path);
+    expect(rows()).toEqual([path]);
+    expect(selected().getAttribute('aria-description')).toBeNull();
+    await key('Enter');
+    expect(choose).toHaveBeenLastCalledWith(expect.objectContaining({ path }), undefined, 'open');
+    await type(path + '#L4');
+    await key('Enter');
+    expect(choose).toHaveBeenLastCalledWith(expect.objectContaining({ path }), 4, 'open');
+  }
+  expect(search).not.toHaveBeenCalled();
+});
+
 it('keeps the selected scope available during native failure and handles wrap, IME, reopen and Escape', async () => {
   search.mockRejectedValueOnce(new Error('Unavailable'));
   await render();
@@ -149,6 +184,20 @@ it('does not search the workspace for empty lists and keeps feedback and clear a
   expect(host.querySelector('.quick-open-scopes [aria-pressed=true]')!.textContent).toBe('Open files (7)');
   await tick(300);
   expect(search).not.toHaveBeenCalled();
+});
+
+it('retires an old point when only the column changes in a keyboard menu', async () => {
+  await render('open');
+  await type('a/app.ts:2:5');
+  await key('ContextMenu');
+  const action = getContextMenuRequest()?.sections.flatMap(section => section.items).find(item => item.id === 'file-open');
+  expect(action).toBeDefined();
+  act(() => { hideContextMenu(); });
+  await type('a/app.ts:2:6');
+  action!.onSelect();
+  expect(choose).not.toHaveBeenCalled();
+  await key('Enter');
+  expect(choose).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: 'a/app.ts' }), 2, 'open', 6);
 });
 
 it('rejects detached context actions even when the same path still appears for a different line', async () => {

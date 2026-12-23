@@ -17,6 +17,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 use uuid::Uuid;
@@ -31,7 +32,152 @@ fn stale() -> io::Error {
     io::Error::other("the workspace changed while preparing this rewind")
 }
 
+/// The visible effect of restoring a particular reviewed path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RewindAction {
+    /// Replace the current file with the earlier bytes.
+    Restore,
+    /// Restore a previously deleted file.
+    Recreate,
+    /// Remove a file first created in the discarded span.
+    Remove,
+    /// The intended absent state already holds.
+    AlreadyAbsent,
+}
+
+/// A read-only preview. Holds target identities, fingerprints and snapshot
+/// metadata, never file contents. Obtain another if the session or files change.
+#[derive(PartialEq)]
+pub struct RewindPreview {
+    review: RewindReview,
+    files: Vec<ReviewedFile>,
+}
+
+impl RewindPreview {
+    /// Exact transcript review used for the displayed scope.
+    pub fn review(&self) -> &RewindReview {
+        &self.review
+    }
+
+    /// Distinct affected paths in first-touch order.
+    pub fn files(&self) -> impl ExactSizeIterator<Item = (&str, RewindAction)> {
+        self.files.iter().map(|file| {
+            let action = match (file.before.is_some(), file.blob.is_some()) {
+                (true, true) => RewindAction::Restore,
+                (false, true) => RewindAction::Recreate,
+                (true, false) => RewindAction::Remove,
+                (false, false) => RewindAction::AlreadyAbsent,
+            };
+            (file.name.as_str(), action)
+        })
+    }
+}
+
+#[derive(PartialEq)]
+struct ReviewedFile {
+    name: String,
+    blob: Option<String>,
+    parent: (usize, Identity),
+    before: Option<Stamp>,
+    content: Option<blake3::Hash>,
+}
+
+fn nearest(path: &Path) -> io::Result<(usize, Identity)> {
+    for (depth, path) in path.ancestors().skip(1).enumerate() {
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Ok((depth, Directory::at(path)?.identity()?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(stale())
+}
+
+fn content(dir: &Directory, leaf: &str, len: u64) -> io::Result<blake3::Hash> {
+    use std::io::Read;
+    let mut hasher = blake3::Hasher::new();
+    let mut input = dir.file(leaf, false)?.take(len.saturating_add(1));
+    if io::copy(&mut input, &mut hasher)? != len {
+        return Err(stale());
+    }
+    Ok(hasher.finalize())
+}
+
+impl ReviewedFile {
+    fn read(
+        root: &Path,
+        target: RestoreTarget,
+        remaining: &mut u64,
+    ) -> Result<Self, SnapshotError> {
+        let (before, digest) = match staging::disk_entry(root, &target.name)? {
+            DiskEntry::Missing => (None, None),
+            DiskEntry::Link => return Err(io_error(stale())),
+            DiskEntry::Name(_) => {
+                let (dir, leaf) = parent(&target.path).map_err(io_error)?;
+                let before = stamp(&dir, leaf).map_err(io_error)?;
+                *remaining = remaining
+                    .checked_sub(before.len)
+                    .ok_or_else(|| storage("rewind exceeds the file review limit"))?;
+                let digest = content(&dir, leaf, before.len).map_err(io_error)?;
+                if before != stamp(&dir, leaf).map_err(io_error)? {
+                    return Err(io_error(stale()));
+                }
+                (Some(before), Some(digest))
+            }
+        };
+        Ok(Self {
+            name: target.name,
+            blob: target.entry.map(|entry| entry.oid),
+            parent: nearest(&target.path).map_err(io_error)?,
+            before,
+            content: digest,
+        })
+    }
+}
+
 impl GitSnapshotManager {
+    /// Inspect the checked paths without writing files or changing a session.
+    /// The caller must authorize [`RewindReview::recorded_paths`] first.
+    pub async fn preview_rewind(
+        &self,
+        repo: &SqliteRepository,
+        review: RewindReview,
+    ) -> Result<RewindPreview, SnapshotError> {
+        let inner = self.inner.clone();
+        let repo = repo.clone();
+        run_blocking(move || {
+            let _guard = inner.acquire_lock()?;
+            let mut remaining = 64 * 1024 * 1024;
+            let files = inner
+                .checked_targets(&repo, &review)?
+                .into_iter()
+                .map(|target| {
+                    ReviewedFile::read(&inner.canonical_workspace_root, target, &mut remaining)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(RewindPreview { review, files })
+        })
+        .await
+    }
+
+    /// Apply only the file versions in the explicit review. Re-check all
+    /// session and snapshot invariants under the same transaction as rewind.
+    /// The final policy check runs under the SQLite writer and snapshot locks.
+    /// It must not access storage again or wait on a foreground host lock.
+    pub async fn confirm_rewind(
+        &self,
+        repo: &SqliteRepository,
+        preview: Arc<RewindPreview>,
+        still_allowed: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<RewindOutcome, SnapshotError> {
+        let repo = repo.clone();
+        let inner = self.inner.clone();
+        run_blocking(move || {
+            inner.rewind(&repo, &preview.review, Some(&preview.files), still_allowed)
+        })
+        .await
+    }
+
     /// Restore the exact reviewed span and prune its database history in one
     /// operation. A failed install or SQLite commit compensates in reverse
     /// order before returning. Existing single-step undo and redo are separate.
@@ -42,7 +188,7 @@ impl GitSnapshotManager {
     ) -> Result<RewindOutcome, SnapshotError> {
         let repo = repo.clone();
         let inner = self.inner.clone();
-        run_blocking(move || inner.rewind(&repo, review)).await
+        run_blocking(move || inner.rewind(&repo, &review, None, || true)).await
     }
 }
 
@@ -57,12 +203,11 @@ impl Inner {
         Ok(())
     }
 
-    fn rewind(
+    fn checked_targets(
         &self,
         repo: &SqliteRepository,
-        review: RewindReview,
-    ) -> Result<RewindOutcome, SnapshotError> {
-        let _guard = self.acquire_lock()?;
+        review: &RewindReview,
+    ) -> Result<Vec<RestoreTarget>, SnapshotError> {
         let root = &self.canonical_workspace_root;
         if (review.source.workspace_path != normalize_path(root)
             && review.source.workspace_path != normalize_path(&self.git_work_tree))
@@ -85,19 +230,50 @@ impl Inner {
             return Err(storage("rewind database changed"));
         }
 
-        // Resolve *every* record and stage the desired blobs without holding a
-        // SQLite writer while Git runs. No project file is changed in this step.
+        if review.records.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.verify_root().map_err(io_error)?;
+        self.rewind_targets(review, &db_path)
+    }
+
+    fn rewind(
+        &self,
+        repo: &SqliteRepository,
+        review: &RewindReview,
+        expected: Option<&[ReviewedFile]>,
+        still_allowed: impl FnOnce() -> bool,
+    ) -> Result<RewindOutcome, SnapshotError> {
+        let _guard = self.acquire_lock()?;
+        // Resolve every record and stage the desired blobs without holding
+        // a SQLite writer while Git runs. Project files remain unchanged.
+        let targets = self.checked_targets(repo, review)?;
+        if expected.is_some_and(|files| files.len() != targets.len()) {
+            return Err(io_error(stale()));
+        }
         let mut files = None;
-        if !review.records.is_empty() {
-            self.verify_root().map_err(io_error)?;
-            let targets = self.rewind_targets(&review, &db_path)?;
-            if !targets.is_empty() {
-                let mut prepared = Batch::new(root).map_err(io_error)?;
-                for target in targets {
-                    prepared.prepare(self, target)?;
+        if !targets.is_empty() {
+            let mut prepared = Batch::new(&self.canonical_workspace_root).map_err(io_error)?;
+            for (index, target) in targets.into_iter().enumerate() {
+                let checked = expected.map(|files| &files[index]);
+                if checked.is_some_and(|file| {
+                    file.name != target.name
+                        || file.blob.as_deref()
+                            != target.entry.as_ref().map(|entry| entry.oid.as_str())
+                }) {
+                    return Err(io_error(stale()));
                 }
-                files = Some(prepared);
+                prepared.prepare(self, target)?;
+                if let Some(file) = checked {
+                    let swap = &mut prepared.swaps[index];
+                    if swap.before != file.before {
+                        return Err(io_error(stale()));
+                    }
+                    swap.reviewed_content = file.content;
+                    swap.reviewed_parent = Some(file.parent);
+                }
             }
+            files = Some(prepared);
         }
         let mut connection = repo.lock().map_err(storage)?;
         let transaction = connection
@@ -105,11 +281,24 @@ impl Inner {
             .map_err(storage)?;
         let mut outcome = review.stage(&transaction).map_err(storage)?;
         let Some(mut files) = files else {
+            if !still_allowed() {
+                return Err(io_error(stale()));
+            }
             transaction.commit().map_err(storage)?;
             return Ok(outcome);
         };
         outcome.restored_files = files.swaps.iter().map(|swap| swap.name.clone()).collect();
         self.verify_root().map_err(io_error)?;
+        if let Some(expected) = expected {
+            for (swap, file) in files.swaps.iter().zip(expected) {
+                if nearest(&swap.path).map_err(io_error)? != file.parent {
+                    return Err(io_error(stale()));
+                }
+            }
+        }
+        if !still_allowed() {
+            return Err(io_error(stale()));
+        }
         let result = files
             .install()
             .and_then(|()| self.verify_root())
@@ -139,6 +328,11 @@ impl Inner {
         let mut missing = HashMap::new();
         let mut targets = Vec::new();
         for record in &review.records {
+            // No paths were approved for an empty record. Do not inspect
+            // its tree or issue any command on its behalf.
+            if record.files.is_empty() {
+                continue;
+            }
             let oid = &record.git_tree_oid;
             if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(SnapshotError::Git("invalid snapshot tree id".into()));
@@ -260,6 +454,9 @@ struct Swap {
     path: PathBuf,
     before: Option<Stamp>,
     after: Option<Stamp>,
+    reviewed_content: Option<blake3::Hash>,
+    reviewed_parent: Option<(usize, Identity)>,
+    installed_parent: Option<Identity>,
     saved: String,
     proposed: String,
     removed: bool,
@@ -267,6 +464,33 @@ struct Swap {
 }
 
 impl Swap {
+    // Each open parent is either the approved ancestor or one created by
+    // this batch. Never install or roll back into a replacement directory.
+    fn check_parent(
+        &self,
+        dir: &Directory,
+        child: &Path,
+        created: &[(PathBuf, Identity)],
+    ) -> io::Result<()> {
+        let Some((missing, reviewed)) = self.reviewed_parent else {
+            return Ok(());
+        };
+        let ancestor = self.path.ancestors().nth(missing + 1).ok_or_else(stale)?;
+        let parent = child.parent().ok_or_else(stale)?;
+        let expected = if parent == ancestor {
+            reviewed
+        } else {
+            created
+                .iter()
+                .find_map(|(path, id)| (path == parent).then_some(*id))
+                .ok_or_else(stale)?
+        };
+        if dir.identity()? != expected {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
     fn install(
         &mut self,
         root: &Path,
@@ -297,20 +521,31 @@ impl Swap {
             }
             for path in parents.into_iter().rev() {
                 let (folder, leaf) = parent(path)?;
+                self.check_parent(&folder, path, created)?;
                 folder.mkdir(leaf)?;
                 created.push((path.to_owned(), Directory::at(path)?.identity()?));
             }
         }
         let (dir, leaf) = parent(&self.path)?;
+        self.check_parent(&dir, &self.path, created)?;
+        self.installed_parent = Some(dir.identity()?);
         if let Some(before) = &self.before {
-            if &stamp(&dir, leaf)? != before {
+            if &stamp(&dir, leaf)? != before
+                || self
+                    .reviewed_content
+                    .is_some_and(|expected| content(&dir, leaf, before.len).ok() != Some(expected))
+            {
                 return Err(stale());
             }
             dir.move_new(leaf, stash, &self.saved)?;
             self.removed = true;
             // An external writer could have swapped the leaf immediately
             // before the move. Preserve the actual moved item on rollback.
-            if &stamp(stash, &self.saved)? != before {
+            if &stamp(stash, &self.saved)? != before
+                || self.reviewed_content.is_some_and(|expected| {
+                    content(stash, &self.saved, before.len).ok() != Some(expected)
+                })
+            {
                 return Err(stale());
             }
         }
@@ -329,6 +564,9 @@ impl Swap {
             return Ok(());
         }
         let (dir, leaf) = parent(&self.path)?;
+        if self.installed_parent != Some(dir.identity()?) {
+            return Err(stale());
+        }
         if self.installed {
             if Some(&stamp(&dir, leaf)?) != self.after.as_ref() {
                 return Err(stale());
@@ -392,6 +630,9 @@ impl Batch {
             path: target.path,
             before: None,
             after: None,
+            reviewed_content: None,
+            reviewed_parent: None,
+            installed_parent: None,
             proposed: format!("new-{slot}"),
             saved: format!("old-{slot}"),
             removed: false,
@@ -429,6 +670,11 @@ impl Batch {
         }
         // Revalidate installed items before committing the transcript.
         for swap in &self.swaps {
+            if let Some(id) = swap.installed_parent {
+                if parent(&swap.path)?.0.identity()? != id {
+                    return Err(stale());
+                }
+            }
             if let Some(after) = &swap.after {
                 let (dir, leaf) = parent(&swap.path)?;
                 if &stamp(&dir, leaf)? != after {

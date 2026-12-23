@@ -158,6 +158,7 @@ import {
   buildReviewThreads,
   commentsForWorkspace,
   countCommentsForPath,
+  decodeReviewComments,
   detachedReviewThreads,
   editReviewComment,
   formatReviewCommentTime,
@@ -170,6 +171,8 @@ import {
   replyToComment,
   reviewCommentCounts,
   resolveReviewComments,
+  REVIEW_COMMENTS_LEGACY_STORAGE_KEY,
+  REVIEW_COMMENTS_STORAGE_KEY,
   REVIEW_COMMENT_ERRORS,
   reviewCommentBodyLength,
   reviewCommentCountLabel,
@@ -189,7 +192,9 @@ import {
 import { useReviewDraftUndo, type ReviewComposerState } from '../lib/reviewDraftUndo';
 import { indexReviewRanges } from '../lib/reviewRanges';
 import { registerCommentPane } from '../lib/reviewSelectionComment';
-import { useReviewCommentStorage } from '../lib/reviewCommentStorage';
+import { sameCommentRows, useReviewCommentStorage } from '../lib/reviewCommentStorage';
+import { locateReviewQuote, reviewTargetFile, type ReviewCommentRequest, type ReviewCommentTarget } from '../lib/reviewCommentReveal';
+import { validTabPath } from '../lib/fileTabs';
 import { savedReviewBackup, unreadableReviewBackup } from '../lib/reviewRecovery';
 import { resolveToolChange, type ToolChangeRequest } from '../lib/toolChange';
 import { exactFileReview, matchesFilesRequest, unavailableFileReview, type FilesReviewRequest } from '../lib/reviewFile';
@@ -216,6 +221,7 @@ export interface ReviewPanelProps {
   sessionId: string | null;
   sessionCreatedAt?: number | null;
   fileMemory?: ReviewFileMemory;
+  revealComment?: ReviewCommentRequest | null;
   /**
    * T77: workspace whose comments are shown. Comments are local-only and
    * scoped per workspace path; switching workspaces filters the store.
@@ -242,6 +248,26 @@ export interface ReviewPanelProps {
 }
 
 type ReviewPhase = 'idle' | 'loading' | 'ready' | 'error';
+
+const unavailableComment = 'This comment or its diff changed. Check Review for the latest version.';
+
+/** Validate the exact saved thread, including a reply’s quoted parent.
+ * A storage event may be queued behind the click in another window. */
+function savedReviewTarget(target: ReviewCommentTarget, displayed: ReviewComment[]) {
+  try {
+    const record = decodeReviewComments(localStorage.getItem(REVIEW_COMMENTS_STORAGE_KEY) ??
+      localStorage.getItem(REVIEW_COMMENTS_LEGACY_STORAGE_KEY));
+    if (record.blocked || !record.comments) return false;
+    const match = (row: ReviewComment) => row.id === target.comment.id || row.id === target.root?.id;
+    const captured = target.root ? [target.root, target.comment] : [target.comment];
+    return [displayed, record.comments].every(list => {
+      const rows = list.filter(match);
+      return captured.every(item => sameCommentRows([item], rows.filter(row => row.id === item.id)));
+    });
+  } catch {
+    return false;
+  }
+}
 
 const STATUS_MARK: Record<ReviewFileStatus, string> = {
   modified: 'M',
@@ -278,6 +304,7 @@ export function ReviewPanel({
   sessionId,
   sessionCreatedAt,
   fileMemory,
+  revealComment,
   workspacePath,
   navigation,
   prepareMention,
@@ -301,6 +328,10 @@ export function ReviewPanel({
   const workspace = workspacePath ?? '';
   const owner = useMemo(() => ({ sessionId, workspace, createdAt: sessionCreatedAt }),
     [sessionId, workspace, sessionCreatedAt]);
+  // An approval scoped to one Files row cannot be reused for a full read.
+  const quoteScope = useMemo(() => ({}), [owner, fileRequest, native]);
+  const preparedComment = useRef<{ request: ReviewCommentRequest; result: SessionReview } | null>(null);
+  const [revealing, setRevealing] = useState<ReviewCommentRequest | null>(null);
   const sourceOwner = useRef(owner);
   const [payload, setPayload] = useState<{
     review: SessionReview; file?: FilesReviewRequest; native: boolean; owner: typeof owner;
@@ -373,6 +404,7 @@ export function ReviewPanel({
     | { kind: 'line'; key: string }
     | { kind: 'comment'; commentId: string; action: string }
     | { kind: 'thread'; rootId: string; action: string }
+    | { kind: 'staged'; request: ReviewCommentRequest }
     | null
   >(null);
   const panelRef = useRef<HTMLElement | null>(null);
@@ -498,6 +530,24 @@ export function ReviewPanel({
       // Wait for the Session reset instead of issuing the previous chat's
       // Git comparison once against the new project.
       if (source !== 'session' || base !== null) return;
+    }
+    // A closed Review only opens after one guarded read found the exact
+    // comment. Consume that approval once without issuing a second read.
+    const prepared = preparedComment.current;
+    preparedComment.current = null;
+    if (prepared && prepared.request === revealComment && prepared.request.valid() &&
+        !fileRequest && prepared.request.target.scope === quoteScope &&
+        prepared.request.target.source === source && prepared.request.target.base === base &&
+        prepared.request.target.whitespace === whitespaceActive) {
+      const { result, request } = prepared;
+      loadedFor.current = { view, refreshKey: displayRefresh, reloadKey };
+      setDestination(null);
+      setPayload({ review: result, native, owner });
+      setError('');
+      setPhase('ready');
+      setSelectedPath(request.target.path);
+      setRevealing(request);
+      return;
     }
     if (fileRequest) {
       if ((review && pinnedComment) || waitingForExport) return;
@@ -950,6 +1000,24 @@ export function ReviewPanel({
   // after save/cancel/delete, once the re-render has put the target back.
   useEffect(() => {
     if (focusRequest === null) return;
+    if (focusRequest.kind === 'staged') {
+      const { request } = focusRequest;
+      const target = request.target;
+      const cards = Array.from(panelRef.current?.querySelectorAll<HTMLElement>('[data-review-comment-id]') ?? [])
+        .filter(card => card.dataset.reviewCommentId === target.comment.id);
+      const card = cards[0];
+      const current = request === revealComment && request.valid() && open && canOpenFile &&
+        selected?.path === target.path && !pinnedComment && !patchBusy && !savingComment &&
+        target.scope === quoteScope && cards.length === 1 && card?.dataset.reviewCommentStatus === 'current' &&
+        card.isConnected && !card.closest('[hidden], [inert]') && savedReviewTarget(target, allCommentsRef.current);
+      setFocusRequest(null);
+      request.finish(current ? undefined : unavailableComment);
+      if (current) {
+        card.focus({ preventScroll: true });
+        card.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+      }
+      return;
+    }
     let node: HTMLButtonElement | null = null;
     if (focusRequest.kind === 'line') {
       node = panelRef.current?.querySelector<HTMLButtonElement>(
@@ -1241,7 +1309,19 @@ export function ReviewPanel({
     const draft = isReviewReply(comment)
       ? reviewCommentQuoteDraft(comment, root)
       : reviewCommentQuoteDraft(comment);
-    if (draft !== null) onQuote(draft);
+    if (draft === null) return;
+    if (canOpenFile && review && selected && !selected.binary && !selected.truncated &&
+        validTabPath(selected.path) && (selected.old_path == null || validTabPath(selected.old_path)) &&
+        comment.path === selected.path && comment.oldPath === (selected.old_path ?? null) &&
+        resolvedComments.some(item => item.comment === comment && item.status === 'current')) {
+      locateReviewQuote(draft, {
+        scope: quoteScope, source, base, whitespace: whitespaceActive, branch: review.current_branch ?? null,
+        snapshot: review.baseline?.snapshot_id ?? null, snapshotTime: review.baseline?.created_at ?? null,
+        comparison: review.base ?? null, path: selected.path, oldPath: selected.old_path ?? null,
+        status: selected.status, comment: { ...comment }, root: root && { ...root },
+      });
+    }
+    onQuote(draft);
   };
 
   const toggleComments = () => {
@@ -1462,6 +1542,84 @@ export function ReviewPanel({
     if (fileMemory && canOpenFile && review && !fileRequest) rememberReviewFile(fileMemory, view, review, path);
     setSelectedPath(path);
   };
+
+  // A staged comment has its own destination, independent of file memory.
+  // Preflight before changing the selection or opening a concealed dock.
+  useEffect(() => {
+    if (preparedComment.current?.request !== revealComment) preparedComment.current = null;
+    if (!revealComment) return;
+    const request = revealComment;
+    const target = request.target;
+    if (!request.valid()) return request.finish();
+    if (pinnedComment || savingComment || patchBusyRef.current || context.pending || find.open ||
+        composingPath.current || hasCodeSelection(diffRef.current)) {
+      return request.finish('Finish the current Review action first.');
+    }
+    if (target.scope !== quoteScope || native !== isTauri() ||
+        !savedReviewTarget(target, allCommentsRef.current)) return request.finish(unavailableComment);
+
+    let cancelled = false;
+    const sequence = requestRef.current;
+    const apply = (result: SessionReview) => {
+      if (cancelled) return;
+      if (!request.valid() || sequence !== requestRef.current) return request.finish();
+      const file = reviewTargetFile(target, result, sessionId);
+      if (!file || !savedReviewTarget(target, allCommentsRef.current)) return request.finish(unavailableComment);
+      const anchors = open && file === selected ? selectedAnchors :
+        buildReviewAnchors(file.path, file.old_path ?? null, file.diff);
+      const notes = target.root ? [target.root, target.comment] : [target.comment];
+      const resolved = resolveReviewComments(notes, file.path, anchors, {
+        source: target.source, sessionId, truncated: file.truncated,
+      });
+      const row = resolved.find(item => item.comment.id === target.comment.id);
+      if (!row?.anchor || row.status !== 'current' || row.anchor.snippetOnly ||
+          row.anchor.oldPath !== target.oldPath || row.rootId !== (target.root ?? target.comment).id) {
+        return request.finish(unavailableComment);
+      }
+      if (open) {
+        setSelectedPath(file.path);
+        setRevealing(request);
+      } else {
+        preparedComment.current = { request, result };
+        setSource(target.source);
+        setBase(target.base);
+        setIgnoreWhitespace(target.whitespace);
+      }
+      request.open();
+    };
+    if (open) {
+      if (!review || !canOpenFile || source !== target.source || base !== target.base ||
+          whitespaceActive !== target.whitespace || loadedFor.current?.refreshKey !== refreshKey ||
+          loadedFor.current.reloadKey !== reloadKey) return request.finish('Return to the original Review source first.');
+      apply(review);
+    } else {
+      if (fileRequest) return request.finish(unavailableComment);
+      const load = native
+        ? reviewChanges(target.source, target.base, sessionId, target.whitespace, undefined, workspace)
+        : reviewChanges(target.source, target.base, sessionId, target.whitespace);
+      void load.then(apply).catch(() => {
+        if (!cancelled) request.finish(unavailableComment);
+      });
+    }
+    return () => { cancelled = true; };
+  }, [revealComment]);
+
+  // A file transition resets thread expansion. Reveal only after that
+  // reset, then focus the exact card once the correct side is mounted.
+  useEffect(() => {
+    if (!revealing) return;
+    setRevealing(null);
+    const target = revealing.target;
+    if (revealing !== revealComment || !revealing.valid() || !open || !canOpenFile || target.scope !== quoteScope ||
+        pinnedComment || patchBusy || savingComment || selected?.path !== target.path) {
+      return revealing.finish(unavailableComment);
+    }
+    setFileCollapsed(target.path, false);
+    setShowComments(true);
+    setShowResolved(true);
+    setExpandedResolved(previous => new Set(previous).add((target.root ?? target.comment).id));
+    setFocusRequest({ kind: 'staged', request: revealing });
+  }, [revealing]);
 
   const toggleSelectedCollapsed = () => {
     if (selected === null || !selectedCollapsible) return;
@@ -1879,6 +2037,7 @@ export function ReviewPanel({
     return (
       <article
         key={comment.id}
+        tabIndex={-1}
         className={`review-comment ${reply ? 'review-comment-reply' : 'review-comment-root'}${
           resolved.status !== 'current' ? ' is-outdated' : ''
         }${editing ? ' is-editing' : ''}`}

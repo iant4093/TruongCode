@@ -1,4 +1,4 @@
-//! Decode only approved in-memory images, off the terminal event loop.
+//! Decode only approved snapshots, off the terminal event loop.
 //! A fast sequence of arrow keys coalesces into the most recent selection.
 use super::{Background, Host, NoticeKind, Overlay, Uuid};
 use crate::tui::{
@@ -13,6 +13,11 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 // A discarded workspace may still be finishing its last decode.
 static DECODERS: Semaphore = Semaphore::const_new(2);
+
+enum Payload {
+    Resident(Arc<str>),
+    Saved(opencode_storage::session_media::VisibleImage),
+}
 
 impl Host {
     fn media_owner(&self, session: Uuid) -> bool {
@@ -81,10 +86,14 @@ impl Host {
             self.metadata_only();
             return;
         };
-        let Some((mime, source)) = menu
-            .item()
-            .and_then(|item| Some((item.mime, self.state.preview_source(item)?)))
-        else {
+        let Some((mime, source)) = menu.item().and_then(|item| {
+            let payload = self
+                .state
+                .preview_source(item)
+                .map(Payload::Resident)
+                .or_else(|| self.state.saved_preview(item).map(Payload::Saved))?;
+            Some((item.mime, payload))
+        }) else {
             self.metadata_only();
             return;
         };
@@ -99,13 +108,24 @@ impl Host {
         session: Uuid,
         selection: Uuid,
         mime: &'static str,
-        source: Arc<str>,
+        source: Payload,
     ) {
         let sender = self.bg_tx.clone();
+        let repo = self.runtime.repository.clone();
+        let parent = self.state.worker_parent;
+        let workspace = self.runtime.workspace_key.clone();
         tokio::spawn(async move {
             let preview = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                thumbnail::decode(mime, &source)
+                match source {
+                    Payload::Resident(bytes) => thumbnail::decode(mime, &bytes),
+                    Payload::Saved(image) => {
+                        let bytes = repo
+                            .visible_image(&workspace, session, parent, &image)
+                            .ok()??;
+                        thumbnail::decode(mime, &bytes)
+                    }
+                }
             })
             .await
             .ok()
@@ -166,7 +186,13 @@ impl Host {
         if !cache.visible.is_empty() {
             if let Ok(permit) = DECODERS.try_acquire() {
                 if let Some((selection, mime, source)) = cache.next(&self.state) {
-                    self.decode_media(permit, self.session_id, selection, mime, source);
+                    self.decode_media(
+                        permit,
+                        self.session_id,
+                        selection,
+                        mime,
+                        Payload::Resident(source),
+                    );
                 }
             }
         }
@@ -226,7 +252,13 @@ impl Host {
         }
         self.state.prompt_images = Some(batch);
         if let Some((permit, selection, mime, source)) = request {
-            self.decode_media(permit, self.session_id, selection, mime, source);
+            self.decode_media(
+                permit,
+                self.session_id,
+                selection,
+                mime,
+                Payload::Resident(source),
+            );
         }
     }
 
@@ -283,6 +315,13 @@ impl Host {
             return;
         }
         self.active_preview = None;
+        if !matches!(&self.state.overlay,Overlay::Media(menu) if menu.session==self.session_id) {
+            return;
+        }
+        if !self.media_owner(self.session_id) {
+            self.metadata_only();
+            return;
+        }
         if let Overlay::Media(menu) = &mut self.state.overlay {
             if menu.session == session
                 && menu.selection == selection

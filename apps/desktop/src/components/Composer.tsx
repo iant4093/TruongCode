@@ -52,8 +52,9 @@ import {
   ChevronsUpDown,
   CornerDownRight,
   Cpu,
-  FileText,
   FileAudio,
+  FileDiff,
+  FileText,
   FileVideo,
   Folder,
   GitBranch,
@@ -198,6 +199,7 @@ import {
   type MessageQuote,
   type QuoteCommentAction,
 } from '../lib/messageQuotes';
+import { reviewQuoteTarget } from '../lib/reviewCommentReveal';
 import { QuoteCommentEditor } from './QuoteCommentEditor';
 import type { FollowUpBehavior } from '../lib/preferences';
 import { useDictation } from '../lib/dictation';
@@ -326,6 +328,7 @@ function ComposerImpl({
   media,
   quotes,
   onQuoteComment,
+  onRevealReview,
   quoteCommentLocked = false,
   onRemoveQuote,
   onClearQuotes,
@@ -499,6 +502,7 @@ function ComposerImpl({
   /** T46: quote cards attached to this composer (in-memory, per session). */
   quotes: readonly MessageQuote[];
   onQuoteComment?: (quote: MessageQuote, action: QuoteCommentAction) => boolean;
+  onRevealReview?: (quote: MessageQuote, anchor: HTMLButtonElement) => void;
   quoteCommentLocked?: boolean;
   /** Remove one quote card by id. */
   onRemoveQuote: (id: string) => void;
@@ -2571,13 +2575,28 @@ function ComposerImpl({
                       {quoteSourceLabel(quote.role, quote.detail)}
                     </span>
                   </span>
+                  {onRevealReview && reviewQuoteTarget(quote) && quote.commentDraft === undefined && (
+                    <button type="button" className="composer-quote-action composer-quote-reveal"
+                      title="Show in Review" aria-label="Show in Review"
+                      disabled={locked || quoteCommentLocked || editingComment}
+                      onMouseDown={event => { if (event.button === 0) event.preventDefault(); }}
+                      onKeyDown={event => {
+                        if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+                      }}
+                      onClick={event => onRevealReview(quote, event.currentTarget)}>
+                      <FileDiff size={13} aria-hidden /><span>Show in Review</span>
+                    </button>
+                  )}
                   {onQuoteComment && quote.commentDraft === undefined && (
-                    <button type="button" className="composer-quote-action"
+                    <button type="button" className="composer-quote-action composer-quote-note"
+                      title={quote.comment ? 'Edit comment' : 'Add comment'}
+                      aria-label={quote.comment ? 'Edit comment' : 'Add comment'}
                       disabled={locked || quoteCommentLocked || editingComment}
                       onClick={() => {
                         if (onQuoteComment(quote, { type: 'open' })) setDismissed(true);
                       }}>
-                      {quote.comment ? 'Edit comment' : 'Add comment'}
+                      {quote.comment ? <Pencil size={13} aria-hidden /> : <MessageSquare size={13} aria-hidden />}
+                      <span>{quote.comment ? 'Edit comment' : 'Add comment'}</span>
                     </button>
                   )}
                   <button

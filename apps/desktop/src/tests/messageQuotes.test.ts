@@ -17,6 +17,7 @@ import {
   QUOTE_LIMIT_TOAST,
   QUOTE_ELLIPSIS,
   addMessageQuote,
+  changeQuoteComment,
   capQuoteText,
   composePromptWithQuotes,
   formatQuoteBlock,
@@ -33,6 +34,7 @@ import {
   type MessageQuote,
   type QuoteDraft,
 } from '../lib/messageQuotes';
+import { locateReviewQuote, reviewQuoteTarget, type ReviewCommentTarget } from '../lib/reviewCommentReveal';
 
 function draft(text: string, overrides: Partial<QuoteDraft> = {}): QuoteDraft {
   return {
@@ -43,6 +45,41 @@ function draft(text: string, overrides: Partial<QuoteDraft> = {}): QuoteDraft {
     ...overrides,
   };
 }
+
+it('carries staged Review identity only through genuine card edits, without prompt or JSON metadata', () => {
+  const target: ReviewCommentTarget = {
+    scope: {}, path: 'src/private.ts', oldPath: null, source: 'session', status: 'modified',
+    snapshot: 'internal-only', snapshotTime: 10, base: null, branch: null, comparison: null, whitespace: false,
+    comment: {
+      id: 'note-1', workspacePath: '/home/unshared', path: 'src/private.ts', oldPath: null, sessionId: 'owner',
+      source: 'session', line: 2, side: 'new', lineText: 'const example = 1;', hunkKey: 'header', body: 'Check',
+      createdAt: 1, updatedAt: 1, author: 'You',
+    },
+    root: null,
+  };
+  const original = draft('quoted text', { role: 'review-comment', detail: 'src/private.ts:2' });
+  const forged = { ...original };
+  locateReviewQuote(original, target);
+  expect(reviewQuoteTarget(forged)).toBeUndefined();
+  const initial = addMessageQuote([], original, { id: 'card' });
+  const accepted = initial.quotes[0];
+  expect(reviewQuoteTarget(accepted)).toBe(target);
+  const duplicate = addMessageQuote(initial.quotes, forged, { id: 'copy' });
+  expect(duplicate.added).toBe(false);
+  expect(reviewQuoteTarget(duplicate.quotes[0])).toBe(target);
+  let current = initial.quotes;
+  for (const step of [{ type: 'open' }, { type: 'edit', text: 'my edit' }, { type: 'save' },
+    { type: 'open' }, { type: 'cancel' }] as const) {
+    current = changeQuoteComment(current, current[0], step);
+    expect(reviewQuoteTarget(current[0])).toBe(target);
+    expect(reviewQuoteTarget({ ...current[0] })).toBeUndefined();
+  }
+  const wire = JSON.stringify(current);
+  expect(wire).not.toMatch(/internal-only|unshared|note-1/);
+  expect(reviewQuoteTarget(JSON.parse(wire)[0])).toBeUndefined();
+  expect(composePromptWithQuotes('request', current)).toBe(composePromptWithQuotes('request', JSON.parse(wire)));
+  expect(composePromptWithQuotes('request', current)).toContain('my edit');
+});
 
 function quote(id: string, text: string, overrides: Partial<MessageQuote> = {}): MessageQuote {
   return {

@@ -910,3 +910,97 @@ async fn live_session_images_survive_file_removal_but_do_not_cross_chat_switches
     assert_eq!(provider.turn_requests().len(), 1);
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn manual_gallery_can_decode_an_evicted_displayed_image_but_never_the_original_path_or_hidden_history(
+) {
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let row = host.runtime.repository.get_session(id).unwrap().unwrap();
+    let image = |file: &str, width: u32| {
+        MessagePart::image(
+            "image/png",
+            opencode_core::encode_base64(&png(width, 4)),
+            Some(file.into()),
+        )
+    };
+    let hidden = Message::new(id, Role::User, vec![image("omitted.png", 3)], 1);
+    let shown = Message::new(
+        id,
+        Role::User,
+        vec![MessagePart::text("inspect"), image("saved.png", 7)],
+        2,
+    );
+    let items = [hidden, shown];
+    for message in &items {
+        host.runtime.repository.append_message(message).unwrap();
+    }
+    host.state.mini_replay = Some(1);
+    host.state.begin_session(&row, &items);
+    host.state.media_history.trim_payloads(0);
+    std::fs::write(fixture.workspace.join("saved.png"), png(19, 1)).unwrap();
+    submit_draft(&mut host, "/media").await;
+    let Overlay::Media(menu) = &host.state.overlay else {
+        panic!("missing media")
+    };
+    assert_eq!(menu.rows.len(), 1);
+    assert_eq!(menu.rows[0].name, "saved.png");
+    assert!(host.state.preview_source(&menu.rows[0]).is_none());
+    assert!(host.state.saved_preview(&menu.rows[0]).is_some());
+    assert!(host.active_preview.is_some());
+    finish_preview(&mut host).await;
+    let frame = display(&mut host, 90, 28);
+    assert!(
+        frame.contains("7×4") && !frame.contains("19×1") && !frame.contains("omitted"),
+        "{frame}"
+    );
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(matches!(&host.state.overlay, Overlay::None));
+    assert!(host.state.composer.history().is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn a_deleted_session_drops_a_completed_archived_preview_before_paint() {
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let row = host.runtime.repository.get_session(id).unwrap().unwrap();
+    let item = Message::new(
+        id,
+        Role::User,
+        vec![MessagePart::image(
+            "image/png",
+            opencode_core::encode_base64(&png(12, 4)),
+            Some("archived.png".into()),
+        )],
+        1,
+    );
+    host.runtime.repository.append_message(&item).unwrap();
+    host.state.begin_session(&row, &[item]);
+    host.state.media_history.trim_payloads(0);
+    submit_draft(&mut host, "/media").await;
+    let ready = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        &ready,
+        Background::Media {
+            preview: Some(_),
+            ..
+        }
+    ));
+    assert!(host.runtime.repository.delete_session(id).unwrap());
+    host.handle_background(ready).await;
+    assert!(host.active_preview.is_none());
+    let frame = display(&mut host, 90, 28);
+    assert!(frame.contains("preview unavailable") && !frame.contains("12×4"));
+    endpoint.shutdown();
+}

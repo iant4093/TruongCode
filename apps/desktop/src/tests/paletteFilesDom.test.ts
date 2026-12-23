@@ -558,6 +558,26 @@ describe('Scoped palette keyboard navigation', () => {
     { path: '/work/a/b', name: 'Docs', isCurrent: false, sessionCount: 2, updatedAt: 2 },
   ];
 
+  it('uses the current point and the selected literal path without duplicating file searches', async () => {
+    const h = renderPalette({
+      mode: 'quick', sessions: [],
+      searchFiles: async () => [file('src/author.ts'), file('src/author.ts:4:8')],
+    });
+    h.type('author.ts#L4C7');
+    await h.advance();
+    expect(h.searchFiles).toHaveBeenCalledExactlyOnceWith('author.ts', PALETTE_FILE_LIMIT);
+    expect(activeRow(h.container)?.getAttribute('aria-description')).toBe('Line 4, column 7');
+    h.type('author.ts:4:8');
+    h.key('Enter');
+    expect(h.onOpenFile).toHaveBeenLastCalledWith('src/author.ts', 4, 8);
+    h.key('ArrowDown');
+    expect(activeRow(h.container)?.getAttribute('aria-description')).toBeNull();
+    h.key('Enter');
+    expect(h.onOpenFile).toHaveBeenLastCalledWith('src/author.ts:4:8');
+    expect(h.searchFiles).toHaveBeenCalledOnce();
+    expect(h.onCommand).not.toHaveBeenCalled();
+  });
+
   it('keys same-named projects by exact path and keeps arrow navigation in visual order', async () => {
     const h = renderPalette({ mode: 'quick', projects, searchFiles: async () => [file('src/docs.txt')] });
     expect(headings(h.container)).toEqual(['Recent projects', 'Recent sessions']);

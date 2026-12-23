@@ -865,6 +865,7 @@ import type { FileNavigation } from './lib/fileNavigation';
 import { matchesTimelineFile, type ToolChangeRequest } from './lib/toolChange';
 import type { FilesReviewRequest } from './lib/reviewFile';
 import type { ReviewFileMemory } from './lib/reviewFileMemory';
+import { reviewQuoteTarget, type ReviewCommentRequest } from './lib/reviewCommentReveal';
 import type { FilesReviewTarget } from './contract';
 import { normalizeBrowserUrl } from './lib/browser';
 import { isTerminalFocusTarget, terminalChat } from './lib/terminal';
@@ -2181,6 +2182,9 @@ export function App() {
   const setupRefresh = useRef(0);
   const [mcpDrafts] = useState(() => new McpDrafts());
   const [reviewFiles] = useState<ReviewFileMemory>(() => new Map());
+  const [reviewCommentRequest, setReviewCommentRequest] = useState<ReviewCommentRequest | null>(null);
+  const pendingReviewComment = useRef<ReviewCommentRequest | null>(null);
+  useLayoutEffect(() => () => pendingReviewComment.current?.finish(), []);
   const [permissionProgress, setPermissionProgress] = useState<ReplyProgress<PermissionRequest> | null>(null);
   const [questionProgress, setQuestionProgress] = useState<ReplyProgress<PendingQuestion> | null>(null);
   const [permissionReplies] = useState(() => new PendingReply<PermissionRequest>(15_000, setPermissionProgress));
@@ -13955,7 +13959,7 @@ export function App() {
   }
 
   /** A nested picker returns to the viewer. The viewer retains its original shell anchor. */
-  function handleQuickOpenChoose(match: Pick<WorkspaceFileMatch, 'path'>, line?: number, scope?: TabScope) {
+  function handleQuickOpenChoose(match: Pick<WorkspaceFileMatch, 'path'>, line?: number, scope?: TabScope, column?: number) {
     if (!quickOpenCurrent()) return;
     if (scope && !(scope === 'open' ? openFiles.paths : openFiles.closed).includes(match.path)) return;
     if (ref.current.fileViewerOpen && match.path === ref.current.fileViewerPath &&
@@ -13967,7 +13971,7 @@ export function App() {
     quickOpenReturnFocusRef.current = null;
     if (!ref.current.fileViewerOpen) fileViewerReturnFocusRef.current = prior;
     update((s) => ({ ...s, quickOpenOpen: false }));
-    void loadFileViewer(match.path, line);
+    void loadFileViewer(match.path, line, undefined, { column });
   }
 
   /**
@@ -13975,14 +13979,14 @@ export function App() {
    * forward (the palette is app-wide, the viewer lives in the main panel) and
    * open the same read-only FileViewer Quick Open uses.
    */
-  function handlePaletteOpenFile(path: string, line?: number) {
-    if (!ref.current.paletteOpen || !sameComposerOrigin(state.board, ref.current.board)) return;
+  function handlePaletteOpenFile(path: string, line?: number, column?: number) {
+    if (!ref.current.paletteOpen || !sameFileOwner(state, ref.current)) return;
     const anchor = paletteReturnFocusRef.current;
     paletteReturnFocusRef.current = null;
     fileViewerReturnFocusRef.current = anchor;
     closePalette(false);
     update((s) => ({ ...s, view: 'workbench', setupReconfigure: false }));
-    void loadFileViewer(path, line);
+    void loadFileViewer(path, line, undefined, { column });
   }
 
   const openTerminalWebLink = useCallback(async (raw: string, link: TerminalWebLink) => {
@@ -15940,6 +15944,54 @@ export function App() {
     update((s) => ({ ...s, quotes }));
     return true;
   }, [state.composerOwner, update]);
+
+  // A slow, explicitly requested refresh may not take focus from a later
+  // edit or from another chat. Cancel on input even if the user returns to
+  // the same control before the read finishes.
+  function handleRevealReview(quote: MessageQuote, anchor: HTMLButtonElement) {
+    const target = reviewQuoteTarget(quote);
+    const origin = ref.current;
+    const focus = document.activeElement;
+    if (!target || pendingReviewComment.current || !sameFileOwner(state, origin)) return;
+    const control = new AbortController();
+    const deadline = performance.now() + 5000;
+    let opened = false;
+    const available = () => {
+      const cur = ref.current;
+      return anchor.isConnected && !anchor.disabled && !anchor.closest('[inert], [hidden]') &&
+        focus === document.activeElement && !getContextMenuRequest() &&
+        !document.querySelector('[aria-modal="true"], dialog[open]') &&
+        primaryComposerAvailable(cur) && !quoteCommentLocked(cur) && sameFileOwner(origin, cur) &&
+        !editingQuoteComment(cur.quotes) && cur.quotes.includes(quote) &&
+        cur.composerRevision === origin.composerRevision && cur.reviewRefreshKey === origin.reviewRefreshKey &&
+        (opened ? dockTabOpen(cur.workspaceDock, 'review') : cur.workspaceDock === origin.workspaceDock);
+    };
+    if (!available() || reviewCommentBlocksFiles()) return;
+    const request: ReviewCommentRequest = {
+      target,
+      valid: () => pendingReviewComment.current === request && performance.now() < deadline && available(),
+      open: () => {
+        opened = true;
+        openReview(anchor);
+      },
+      finish: problem => {
+        if (pendingReviewComment.current !== request) return;
+        pendingReviewComment.current = null;
+        control.abort();
+        window.clearTimeout(timer);
+        setReviewCommentRequest(null);
+        if (problem && available()) pushToast('info', problem);
+      },
+    };
+    const timer = window.setTimeout(() => request.finish('Review took too long. Try again.'), 5000);
+    const cancel = () => request.finish();
+    for (const event of ['keydown', 'pointerdown', 'focusin', 'input', 'wheel', 'visibilitychange']) {
+      document.addEventListener(event, cancel, { capture: true, signal: control.signal });
+    }
+    window.addEventListener('blur', cancel, { signal: control.signal });
+    pendingReviewComment.current = request;
+    setReviewCommentRequest(request);
+  }
 
   /** T46: remove one quote card (X on the card). */
   const handleRemoveQuote = useCallback((id: string) => {
@@ -20822,6 +20874,7 @@ export function App() {
               media={media}
               quotes={state.quotes}
               onQuoteComment={handleQuoteComment}
+              onRevealReview={handleRevealReview}
               quoteCommentLocked={quoteCommentLocked(state, workerParent)}
               onRemoveQuote={handleRemoveQuote}
               onClearQuotes={handleClearQuotes}
@@ -21069,7 +21122,7 @@ export function App() {
         tab={state.workspaceDock.tab}
         expanded={state.workspaceDock.expanded}
         reviewCount={state.reviewChangedFiles}
-        reviewHasFocusTarget={!!state.reviewChange || !!state.reviewFile}
+        reviewHasFocusTarget={!!state.reviewChange || !!state.reviewFile || !!reviewCommentRequest}
         inspectorHasFocusTarget={!!state.planJump}
         inspectorReady={hasSelectedTool}
         tabTitles={{
@@ -21098,6 +21151,7 @@ export function App() {
           key={dockScope && 'review-' + dockScope}
           open={reviewDockActive}
           fileMemory={reviewFiles}
+          revealComment={reviewCommentRequest}
           sessionCreatedAt={board.activeSession?.id === board.activeSessionId ? board.activeSession.created_at : null}
           prepareMention={prepareFileMention}
           keymap={currentKeymap}
@@ -21497,8 +21551,8 @@ export function App() {
               onReveal={(path) => {
                 void handleRevealInFiles(path);
               }}
-              onOpenFile={(next, line, heading, endLine) => {
-                if (currentFileLink()) void loadFileViewer(next, line, undefined, { heading, endLine });
+              onOpenFile={(next, line, heading, endLine, column) => {
+                if (currentFileLink()) void loadFileViewer(next, line, undefined, { heading, endLine, column });
               }}
             />
           )}

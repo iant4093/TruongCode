@@ -22,6 +22,7 @@ struct Server {
     starts: AtomicUsize,
     blocked: Arc<AtomicBool>,
     block_during_request: AtomicBool,
+    calls: Arc<AtomicUsize>,
 }
 
 impl LspTransport for Server {
@@ -30,6 +31,7 @@ impl LspTransport for Server {
         self.starts.fetch_add(1, Ordering::SeqCst);
         let block = self.block_during_request.load(Ordering::SeqCst);
         let blocked = self.blocked.clone();
+        let calls = self.calls.clone();
         let (client, peer) = tokio::io::duplex(8192);
         tokio::spawn(async move {
             let mut server = BufReader::new(peer);
@@ -50,10 +52,58 @@ impl LspTransport for Server {
                 let message: Value = serde_json::from_slice(&body[2..]).unwrap();
                 let result = match message["method"].as_str().unwrap() {
                     "initialize" => {
-                        json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true,"workspaceSymbolProvider":{},
+                        json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true,"workspaceSymbolProvider":{},"callHierarchyProvider":{},
                         "implementationProvider":{}, "definitionProvider":true, "referencesProvider":true, "hoverProvider":true}})
                     }
                     "initialized" => continue,
+                    "textDocument/prepareCallHierarchy" => {
+                        let base = directory.as_deref().unwrap();
+                        let params = &message["params"];
+                        assert_eq!(params["textDocument"]["uri"], format!("{base}main.rs"));
+                        let decl = match params["position"]["character"].as_u64().unwrap() {
+                            3 => "lib%20file.rs",
+                            4 => "denied.rs",
+                            5 => "private/sensitive.rs",
+                            6 => "../outside.rs",
+                            7 => "main.rs",
+                            8 => "empty",
+                            9 => "too long",
+                            _ => panic!("invalid position"),
+                        };
+                        let range = json!({"start":{"line":0,"character":0},"end":{"line":0,"character":12}});
+                        let name = json!({"start":{"line":0,"character":3},"end":{"line":0,"character":7}});
+                        let mut row = json!({"name":"selected","kind":12,"uri":format!("{base}{decl}"),"range":range,"selectionRange":name,
+                            "data":{"scope":"opaque-id"},"command":"never","detail":"do not show"});
+                        if decl == "empty" {
+                            Value::Null
+                        } else if decl == "too long" {
+                            row["data"] = json!("x".repeat(70_000));
+                            json!([row])
+                        } else {
+                            json!([row])
+                        }
+                    }
+                    method @ ("callHierarchy/incomingCalls" | "callHierarchy/outgoingCalls") => {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let item = &message["params"]["item"];
+                        assert_eq!(item["data"], json!({"scope":"opaque-id"}));
+                        assert_eq!(item["name"], "selected");
+                        assert_eq!(item["detail"], "do not show");
+                        assert!(item.get("command").is_none());
+                        let base = directory.as_deref().unwrap();
+                        let site = json!({"start":{"line":0,"character":8},"end":{"line":0,"character":10}});
+                        let bad = json!({"start":{"line":0,"character":11},"end":{"line":0,"character":13}});
+                        let mut callee = item.clone();
+                        callee["name"] = json!("other");
+                        callee["uri"] = json!(format!("{base}main.rs"));
+                        let mut denied = callee.clone();
+                        denied["uri"] = json!(format!("{base}denied.rs"));
+                        if method == "callHierarchy/incomingCalls" {
+                            json!([{"from":callee,"fromRanges":[site,bad]},{"from":denied,"fromRanges":[]}])
+                        } else {
+                            json!([{"to":callee,"fromRanges":[site]}])
+                        }
+                    }
                     "workspace/symbol" => {
                         let query = message["params"]["query"].as_str().unwrap();
                         assert_eq!(message["params"], json!({"query":query}));
@@ -515,5 +565,88 @@ async fn invalid_workspace_queries_do_not_activate_the_server_or_request_permiss
     }
     assert!(f.review.targets.lock().unwrap().is_empty());
     assert_eq!(f.server.starts.load(Ordering::SeqCst), 0);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn call_hierarchy_keeps_tokens_private_and_checks_sites_in_the_callers_file() {
+    let f = setup(None);
+    write_destinations(&f);
+    let prepared = f
+        .tool
+        .execute(position("prepareCallHierarchy"), &f.ctx)
+        .await
+        .unwrap();
+    let declared = json!({"name":"selected","kind":"function","path":"src/lib file.rs","line":1,"column":4,"end_line":1,"end_column":8});
+    assert_eq!(
+        serde_json::from_str::<Value>(&prepared.content).unwrap(),
+        json!({"locations":[declared],"truncated":false})
+    );
+    assert_eq!(f.server.calls.load(Ordering::SeqCst), 0);
+    for (operation, caller, truncated) in [
+        ("incomingCalls", "src/main.rs", true),
+        ("outgoingCalls", "src/lib file.rs", false),
+    ] {
+        f.review.targets.lock().unwrap().clear();
+        let out = f.tool.execute(position(operation), &f.ctx).await.unwrap();
+        let rows: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(
+            rows,
+            json!({"locations":[{
+            "name":"other","kind":"function","path":"src/main.rs","line":1,"column":4,"end_line":1,"end_column":8,
+            "caller_path":caller,"calls":[{"line":1,"column":9,"end_line":1,"end_column":11}]
+        }],"truncated":truncated})
+        );
+        assert_eq!(out.truncated, truncated);
+        let requested = f.review.targets.lock().unwrap();
+        assert!(requested[0].ends_with("/main.rs"));
+        assert!(requested[1].ends_with("/lib file.rs"));
+        if truncated {
+            assert!(requested[2].ends_with("/denied.rs"));
+        }
+        assert_eq!(requested.len(), if truncated { 3 } else { 2 });
+    }
+    assert_eq!(f.server.calls.load(Ordering::SeqCst), 2);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejected_or_unavailable_call_items_never_start_a_second_request() {
+    let f = setup(None);
+    write_destinations(&f);
+    for column in [5, 6, 7, 9] {
+        let mut input = position("incomingCalls");
+        input["character"] = json!(column);
+        let out = f.tool.execute(input, &f.ctx).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&out.content).unwrap(),
+            json!({"locations":[],"truncated":column!=9})
+        );
+    }
+    let mut input = position("outgoingCalls");
+    input["character"] = json!(10);
+    assert_eq!(
+        f.tool.execute(input, &f.ctx).await.unwrap_err(),
+        ToolError::Other(NavigationError::Invalid.to_string())
+    );
+    assert_eq!(f.server.calls.load(Ordering::SeqCst), 0);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_changed_query_during_call_approval_never_echoes_the_opaque_identifier() {
+    let f = setup(Some(|path| {
+        if path.ends_with("lib file.rs") {
+            std::fs::write(Path::new(path).with_file_name("main.rs"), "fn next() {}").unwrap();
+        }
+    }));
+    write_destinations(&f);
+    let err = f
+        .tool
+        .execute(position("outgoingCalls"), &f.ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(err, ToolError::Other(NavigationError::Changed.to_string()));
+    assert_eq!(f.server.calls.load(Ordering::SeqCst), 0);
     f.manager.shutdown().await;
 }
