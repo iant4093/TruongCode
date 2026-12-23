@@ -646,20 +646,33 @@ pub struct SetupKeyReceipt {
 }
 
 impl SetupKeyReceipt {
-    /// Return false if another edit now owns the credential store.
-    pub fn rollback(self) -> Result<bool, ConfigError> {
+    fn current_writer(&self) -> Result<Option<Writer<'_>>, ConfigError> {
         let (writer, _) = Writer::open(&self.requested)?;
         if writer.path != self.destination {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(current) = writer.read()? else {
+            return Ok(None);
+        };
+        Ok(
+            (<[u8; 32]>::from(Sha256::digest(current.as_bytes())) == self.written)
+                .then_some(writer),
+        )
+    }
+
+    /// Has this exact save survived a runtime rebuild? Never transfer a
+    /// review to a concurrent replacement of the destination or its bytes.
+    pub fn is_current(&self) -> Result<bool, ConfigError> {
+        Ok(self.current_writer()?.is_some())
+    }
+
+    /// Return false if another edit now owns the credential store.
+    pub fn rollback(self) -> Result<bool, ConfigError> {
+        let Some(writer) = self.current_writer()? else {
             return Ok(false);
         };
-        if <[u8; 32]>::from(Sha256::digest(current.as_bytes())) != self.written {
-            return Ok(false);
-        }
-        match self.previous {
-            Some(original) => write_auth_text(&writer, &original)?,
+        match self.previous.as_deref() {
+            Some(original) => write_auth_text(&writer, original)?,
             None => {
                 writer.verify()?;
                 fs::remove_file(&writer.path).map_err(|source| ConfigError::Write {

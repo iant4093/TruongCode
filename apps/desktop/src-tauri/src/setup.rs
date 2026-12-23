@@ -756,14 +756,47 @@ pub(crate) struct ModelConfigEdit {
     written: String,
 }
 
+/// Version of a file shown in model setup. Retain no configuration contents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreferenceRevision(Option<[u8; 32]>);
+
+impl PreferenceRevision {
+    fn from_bytes(contents: Option<&[u8]>) -> Self {
+        use sha2::{Digest, Sha256};
+        Self(contents.map(|value| Sha256::digest(value).into()))
+    }
+
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Self::from_bytes(Some(&bytes))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self(None)),
+            Err(_) => Err("Could not verify model preferences.".to_owned()),
+        }
+    }
+}
+
 impl ModelConfigEdit {
     pub(crate) fn save(
         paths: &ConfigPaths,
         model: Option<&str>,
         effort: Option<ReasoningEffort>,
     ) -> Result<Self, String> {
+        Self::save_checked(paths, model, effort, None)
+    }
+
+    pub(crate) fn save_checked(
+        paths: &ConfigPaths,
+        model: Option<&str>,
+        effort: Option<ReasoningEffort>,
+        reviewed: Option<PreferenceRevision>,
+    ) -> Result<Self, String> {
         let path = paths.global_config.clone();
         let (original, mut config) = read_global_config_with_source(&path)?;
+        if reviewed.is_some_and(|expected| {
+            PreferenceRevision::from_bytes(original.as_ref().map(String::as_bytes)) != expected
+        }) {
+            return Err("Preferences changed. Review the model again.".to_owned());
+        }
         if let Some(id) = model {
             config.insert(
                 "default_model".to_owned(),
@@ -781,6 +814,10 @@ impl ModelConfigEdit {
             original,
             written,
         })
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        fs::read_to_string(&self.path).is_ok_and(|text| text == self.written)
     }
 
     pub(crate) fn rollback(self) {

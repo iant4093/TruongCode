@@ -130,9 +130,15 @@ pub fn parse_gateway_base(raw: &str) -> Result<Url, DiscoveryError> {
     Ok(url)
 }
 
+/// Use the same transport policy for new credentials and model discovery.
+/// A manually configured server can also be used without a credential.
+pub fn accepts_new_credentials(url: &Url) -> bool {
+    url.scheme() == "https" || (url.scheme() == "http" && loopback(url))
+}
+
 fn endpoint(raw: &str, source: Source) -> Result<Url, DiscoveryError> {
     let mut url = parse_gateway_base(raw)?;
-    if url.scheme() == "http" && !loopback(&url) {
+    if !accepts_new_credentials(&url) {
         return Err(DiscoveryError::Endpoint);
     }
     let path = url.path().trim_end_matches('/');

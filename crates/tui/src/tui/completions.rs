@@ -61,6 +61,10 @@ pub const MAX_SEARCH_CANDIDATES: usize = 65536;
 /// Normal per-worker time budget for [`search_workspace_files`].
 pub const SEARCH_WALK_TIME_BUDGET: Duration = Duration::from_millis(50);
 
+/// An exact selection needs a definitive answer. Use the metadata
+/// execution limit even when a broad search would return an early sample.
+pub(super) const METADATA_CHECK_BUDGET: Duration = Duration::from_millis(300);
+
 /// Opening a directory and loading ignore rules can consume most of a
 /// worker's time slice on Windows. Keep its first small batch together, but
 /// stop even an unproductive walk after four slices. Count *visited entries*
@@ -1151,6 +1155,7 @@ pub(super) fn search_files(
 /// Starting at the workspace (not the leaf) preserves ancestor ignore files.
 pub(super) fn included_now(access: &Access, path: &str) -> bool {
     use ignore::WalkState::{Continue, Quit, Skip};
+    let deadline = Instant::now() + METADATA_CHECK_BUDGET;
     if !access.entry(path) {
         return false;
     }
@@ -1164,9 +1169,10 @@ pub(super) fn included_now(access: &Access, path: &str) -> bool {
         .max_depth(Some(relative.split('/').count()));
     builder.build_parallel().run(|| {
         let (found, goal) = (&found, &goal);
-        let mut deadline = WalkDeadline::new(Instant::now(), SEARCH_WALK_TIME_BUDGET);
+        let mut visited = 0;
         Box::new(move |entry| {
-            if access.cancelled() || !deadline.visit() || deadline.visited > MAX_SEARCH_CANDIDATES {
+            visited += 1;
+            if access.cancelled() || Instant::now() >= deadline || visited > MAX_SEARCH_CANDIDATES {
                 return Quit;
             }
             let Ok(entry) = entry else {
@@ -1191,7 +1197,7 @@ pub(super) fn included_now(access: &Access, path: &str) -> bool {
             }
         })
     });
-    found.load(Ordering::Relaxed) && access.entry(path)
+    found.load(Ordering::Relaxed) && access.entry(path) && Instant::now() < deadline
 }
 
 /// Number of threads used for one workspace walk: a few workers keep the walk

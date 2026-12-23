@@ -69,6 +69,8 @@ export interface ModelPickerInput {
   recentModels?: readonly RecentModel[];
   /** Ids hidden in Settings → Models; never shown in the picker. */
   hiddenIds: readonly string[];
+  /** An explicit local key filter, independent of text and serving provider. */
+  eligible?: ReadonlySet<string>;
   /** Exact serving route. A vendor prefix in a model id is not a route. */
   providerFilter?: string | null;
   query: string;
@@ -143,6 +145,7 @@ export function buildModelPicker(
   for (const model of firstModelChoices(models)) {
     if (hidden.has(model.id)) continue;
     counts.set(model.provider, (counts.get(model.provider) ?? 0) + 1);
+    if (input.eligible && !input.eligible.has(model.id)) continue;
     if (input.providerFilter == null || model.provider === input.providerFilter) visibleModels.push(model);
   }
   const providers = Array.from(counts, ([id, count]) => ({ id, label: providerLabel(id), count }));

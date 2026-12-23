@@ -1236,11 +1236,15 @@ impl Host {
     /// Recheck the form against the broker that will receive this answer,
     /// including when the requesting tool belongs to a foreground child.
     fn can_answer_question(&self) -> bool {
+        self.state.question_frame_ready() && self.owns_question()
+    }
+
+    fn owns_question(&self) -> bool {
         let Some(form) = self.state.pending_question.as_ref() else {
             return false;
         };
         !self.state.cancelling
-            && self.state.question_frame_ready()
+            && !form.submitting
             && self.confirmation_owner()
             && self.is_current_session_or_child(form.session_id)
             && self.questions.pending().iter().any(|pending| {
@@ -1279,6 +1283,7 @@ impl Host {
     async fn handle_terminal_event(&mut self, event: Event) -> bool {
         use crossterm::event::MouseEventKind;
         if !matches!(event, Event::Mouse(_)) {
+            self.state.question_pointer.cancel();
             self.state.tab_pointer.clear();
             self.state.scrollbar_input = None;
             if let Some(menu) = self.state.timeline_menu_mut() {
@@ -1348,6 +1353,23 @@ impl Host {
         if self.interrupt_clipboard(&event) {
             self.state.selection.clear();
             return true;
+        }
+        // Match the topmost prompt, before transcript selection, tabs,
+        // shells or permission scrollbars can observe the gesture.
+        if let Event::Mouse(mouse) = &event {
+            if self.state.pending_question.is_some() || self.state.pending_secret.is_some() {
+                self.state.tab_pointer.clear();
+                self.state.scrollbar_input = None;
+                self.state.selection.clear();
+                if let Some(menu) = self.state.timeline_menu_mut() {
+                    menu.pointer.release();
+                }
+                if clipboard || !self.state.question_mouse_active(*mouse) || !self.owns_question() {
+                    self.state.question_pointer.cancel();
+                    return false;
+                }
+                return self.state.question_mouse(*mouse);
+            }
         }
         let selected = self.state.selection.active();
         if clipboard

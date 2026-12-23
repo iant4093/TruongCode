@@ -18,7 +18,8 @@ use lsp_types::{PublishDiagnosticsParams, TextDocumentSyncKind};
 use opencode_core::lsp::LspDiagnostic;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{oneshot, Notify};
+use tokio_util::sync::CancellationToken;
 
 use super::document::Document;
 use super::protocol::{
@@ -50,15 +51,14 @@ pub(crate) enum StartError {
     InitializeTimeout,
     #[error("language server closed the connection during initialize")]
     Closed,
-    #[error("initialize failed: {0}")]
-    Rpc(String),
+    #[error("initialize failed with server error {0}")]
+    Rpc(i64),
 }
 
 /// A JSON-RPC error object returned by the server for one of our requests.
 #[derive(Debug, Clone)]
 struct RpcError {
     code: i64,
-    message: String,
 }
 
 /// Why a request did not produce a result.
@@ -74,20 +74,14 @@ impl std::fmt::Display for RequestError {
         match self {
             Self::Timeout => f.write_str("request timed out"),
             Self::Closed => f.write_str("server connection is closed"),
-            Self::Rpc(error) => write!(f, "JSON-RPC error {}: {}", error.code, error.message),
+            Self::Rpc(error) => write!(f, "JSON-RPC error {}", error.code),
         }
     }
 }
 
-/// What document sync message (if any) a diagnostics call must send.
-enum SyncAction {
-    /// The on-disk content matches the last synced text.
-    None,
-    /// First call for this document: send `textDocument/didOpen`.
-    Open { version: i32, text: String },
-    /// Content changed: send a full-text `textDocument/didChange`.
-    Change { version: i32, text: String },
-}
+mod documents;
+mod outbox;
+use documents::{Documents, SyncAction};
 
 /// Owns the background tasks of a session; taken once when the session closes.
 struct SessionTasks {
@@ -106,7 +100,8 @@ impl SessionTasks {
 struct SessionInner {
     alive: AtomicBool,
     next_id: AtomicI64,
-    writer_tx: StdMutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+    writer_tx: StdMutex<Option<outbox::Sender>>,
+    interrupted: CancellationToken,
     pending: StdMutex<HashMap<i64, oneshot::Sender<Result<Value, RpcError>>>>,
     process: StdMutex<Option<Arc<dyn LspServerProcess>>>,
     diagnostics: StdMutex<DiagnosticsState>,
@@ -128,11 +123,6 @@ struct StoredDiagnostics {
     diagnostics: Vec<LspDiagnostic>,
 }
 
-struct DocumentState {
-    version: i32,
-    text: String,
-}
-
 /// One live language-server session.
 pub(crate) struct ServerSession {
     language: Language,
@@ -141,20 +131,18 @@ pub(crate) struct ServerSession {
     tasks: StdMutex<Option<SessionTasks>>,
     /// Serializes document sync + diagnostics waits for this language server so
     /// concurrent calls cannot interleave versions or deadlock.
-    doc_lock: tokio::sync::Mutex<()>,
-    documents: StdMutex<HashMap<PathBuf, DocumentState>>,
+    documents: tokio::sync::Mutex<Documents>,
     sync_kind: StdMutex<TextDocumentSyncKind>,
 }
 
 impl SessionInner {
-    fn new(
-        process: Option<Arc<dyn LspServerProcess>>,
-    ) -> (Arc<Self>, mpsc::UnboundedReceiver<Vec<u8>>) {
-        let (writer_tx, writer_rx) = mpsc::unbounded_channel();
+    fn new(process: Option<Arc<dyn LspServerProcess>>) -> (Arc<Self>, outbox::Receiver) {
+        let (writer_tx, writer_rx) = outbox::channel();
         let inner = Arc::new(Self {
             alive: AtomicBool::new(true),
             next_id: AtomicI64::new(1),
             writer_tx: StdMutex::new(Some(writer_tx)),
+            interrupted: CancellationToken::new(),
             pending: StdMutex::new(HashMap::new()),
             process: StdMutex::new(process),
             diagnostics: StdMutex::new(DiagnosticsState::default()),
@@ -180,12 +168,14 @@ impl SessionInner {
             Some(sender) => sender.clone(),
             None => return false,
         };
-        if sender.send(frame).is_ok() {
-            true
-        } else {
-            self.mark_closed();
-            false
+        if sender.enqueue(frame) {
+            return true;
         }
+        // Neither the reader (which owes the server a response) nor an
+        // editor action can block on stdin. Losing just one queued change
+        // would leave later diagnostics attached to the wrong text.
+        self.force_close();
+        false
     }
 
     fn send_notification(&self, method: &str, params: Value) -> bool {
@@ -305,6 +295,7 @@ impl SessionInner {
 
     /// Synchronously mark dead and kill the process (used from `Drop`).
     fn force_close(&self) {
+        self.interrupted.cancel();
         let was_alive = self.alive.swap(false, Ordering::AcqRel);
         self.close_writer();
         self.fail_pending();
@@ -345,8 +336,7 @@ impl ServerSession {
                 reader: reader_task,
                 writer: writer_task,
             })),
-            doc_lock: tokio::sync::Mutex::new(()),
-            documents: StdMutex::new(HashMap::new()),
+            documents: tokio::sync::Mutex::new(Documents::default()),
             sync_kind: StdMutex::new(TextDocumentSyncKind::FULL),
         });
         if let Err(error) = session.initialize(config, server).await {
@@ -374,14 +364,13 @@ impl ServerSession {
             Ok(result) => result,
             Err(RequestError::Timeout) => return Err(StartError::InitializeTimeout),
             Err(RequestError::Closed) => return Err(StartError::Closed),
-            Err(RequestError::Rpc(error)) => return Err(StartError::Rpc(error.message)),
+            Err(RequestError::Rpc(error)) => return Err(StartError::Rpc(error.code)),
         };
         let parsed: Option<lsp_types::InitializeResult> = match serde_json::from_value(result) {
             Ok(parsed) => Some(parsed),
-            Err(error) => {
+            Err(_) => {
                 tracing::debug!(
                     language = %self.language,
-                    error = %error,
                     "initialize result did not match the LSP schema; assuming full document sync"
                 );
                 None
@@ -411,98 +400,75 @@ impl ServerSession {
         // didOpen/didChange versions ordered and makes concurrent `diagnostics`
         // calls safe; every wait below is bounded so the lock cannot be held
         // indefinitely.
-        let _document_guard = self.doc_lock.lock().await;
+        let mut documents = self.documents.lock().await;
+        if !self.is_alive() || *lock_unpoisoned(&self.sync_kind) == TextDocumentSyncKind::NONE {
+            return Vec::new();
+        }
+        let key = &document.key;
+        let Some(uri) = canonical_file_uri(key) else {
+            return Vec::new();
+        };
         let Some(content) = document.read().await else {
             return Vec::new();
         };
+        let Some(sync) = documents.record(key, &content) else {
+            // The signed version space is exhausted. Never reuse a version
+            // in this process, even when a file is closed and reopened.
+            self.force_close();
+            return Vec::new();
+        };
         let path = &document.path;
-        let key = document.key.clone();
-        let sync = {
-            let mut documents = lock_unpoisoned(&self.documents);
-            match documents.get_mut(&key) {
-                Some(document) if document.text == content => SyncAction::None,
-                Some(document) => {
-                    document.version = document.version.saturating_add(1);
-                    document.text = content.clone();
-                    SyncAction::Change {
-                        version: document.version,
-                        text: content,
+        let (method, params, version) = match sync {
+            SyncAction::Cached => return self.inner.cached_diagnostics(key, path),
+            SyncAction::Open { version, evicted } => {
+                if let Some(old) = evicted {
+                    // Invalidate before sending because some servers publish
+                    // a final empty result in response to didClose.
+                    lock_unpoisoned(&self.inner.diagnostics)
+                        .entries
+                        .remove(&old);
+                    let Some(previous) = canonical_file_uri(&old) else {
+                        self.force_close();
+                        return Vec::new();
+                    };
+                    if !self.inner.send_notification(
+                        "textDocument/didClose",
+                        json!({"textDocument":{"uri":previous.as_str()}}),
+                    ) {
+                        self.force_close();
+                        return Vec::new();
                     }
                 }
-                None => {
-                    documents.insert(
-                        key.clone(),
-                        DocumentState {
-                            version: 1,
-                            text: content.clone(),
-                        },
-                    );
-                    SyncAction::Open {
-                        version: 1,
-                        text: content,
-                    }
-                }
+                (
+                    "textDocument/didOpen",
+                    json!({
+                        "textDocument":{
+                            "uri":uri.as_str(), "languageId":language_id, "version":version, "text":content
+                        }
+                    }),
+                    version,
+                )
+            }
+            SyncAction::Change { version } => {
+                // A range-less content change is a full-text replacement in
+                // LSP, valid for both Full and Incremental sync.
+                (
+                    "textDocument/didChange",
+                    json!({
+                        "textDocument":{"uri":uri.as_str(),"version":version},
+                        "contentChanges":[{"text":content}]
+                    }),
+                    version,
+                )
             }
         };
+        let before_seq = self.inner.begin_version(key, version);
+        if !self.inner.send_notification(method, params) {
+            self.force_close();
+            return Vec::new();
+        }
 
-        let sync_enabled = *lock_unpoisoned(&self.sync_kind) != TextDocumentSyncKind::NONE;
-        let before_seq = match sync {
-            SyncAction::None => {
-                // Content is unchanged: no notification can be expected, so
-                // return the cached diagnostics immediately.
-                return self.inner.cached_diagnostics(&key, path);
-            }
-            SyncAction::Open { version, text } => {
-                if !sync_enabled {
-                    return self.inner.cached_diagnostics(&key, path);
-                }
-                let Some(uri) = canonical_file_uri(&key) else {
-                    tracing::debug!(path = %path.display(), "cannot build a file URI for LSP document sync");
-                    return Vec::new();
-                };
-                let before_seq = self.inner.begin_version(&key, version);
-                let params = json!({
-                    "textDocument": {
-                        "uri": uri.as_str(),
-                        "languageId": language_id,
-                        "version": version,
-                        "text": text,
-                    }
-                });
-                if !self.inner.send_notification("textDocument/didOpen", params) {
-                    return Vec::new();
-                }
-                before_seq
-            }
-            SyncAction::Change { version, text } => {
-                if !sync_enabled {
-                    return self.inner.cached_diagnostics(&key, path);
-                }
-                let Some(uri) = canonical_file_uri(&key) else {
-                    tracing::debug!(path = %path.display(), "cannot build a file URI for LSP document sync");
-                    return Vec::new();
-                };
-                let before_seq = self.inner.begin_version(&key, version);
-                let params = json!({
-                    "textDocument": {
-                        "uri": uri.as_str(),
-                        "version": version,
-                    },
-                    // A range-less content change is a full-text replacement in
-                    // LSP, which is valid for Full and Incremental sync alike.
-                    "contentChanges": [{ "text": text }],
-                });
-                if !self
-                    .inner
-                    .send_notification("textDocument/didChange", params)
-                {
-                    return Vec::new();
-                }
-                before_seq
-            }
-        };
-
-        self.wait_for_fresh(&key, before_seq).await;
+        self.wait_for_fresh(key, before_seq).await;
         if !self.inner.is_alive() {
             // The server crashed or closed the connection while we waited.
             return Vec::new();
@@ -512,13 +478,10 @@ impl ServerSession {
         let Some(live) = document.read().await else {
             return Vec::new();
         };
-        if lock_unpoisoned(&self.documents)
-            .get(&key)
-            .is_none_or(|synced| synced.text != live)
-        {
+        if live != content {
             return Vec::new();
         }
-        self.inner.cached_diagnostics(&key, path)
+        self.inner.cached_diagnostics(key, path)
     }
 
     /// Wait until `key` has diagnostics newer than `before_seq`, the timeout
@@ -632,19 +595,28 @@ impl Drop for ServerSession {
 async fn writer_loop(
     inner: Arc<SessionInner>,
     mut writer: Box<dyn AsyncWrite + Send + Unpin>,
-    mut frames: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut frames: outbox::Receiver,
 ) {
-    while let Some(frame) = frames.recv().await {
-        if let Err(error) = writer.write_all(&frame).await {
-            tracing::debug!(error = %error, "failed to write to language server stdin");
-            break;
+    let drain = async {
+        while let Some(frame) = frames.recv().await {
+            if let Err(error) = writer.write_all(&frame.bytes).await {
+                tracing::debug!(error = %error, "failed to write to language server stdin");
+                break;
+            }
+            if let Err(error) = writer.flush().await {
+                tracing::debug!(error = %error, "failed to flush language server stdin");
+                break;
+            }
         }
-        if let Err(error) = writer.flush().await {
-            tracing::debug!(error = %error, "failed to flush language server stdin");
-            break;
-        }
+        let _ = writer.shutdown().await;
+    };
+    // A graceful shutdown still flushes both shutdown and exit. A broken
+    // transport must release its in-flight buffer even if a write is stuck.
+    tokio::select! {
+        biased;
+        () = inner.interrupted.cancelled() => {},
+        () = drain => {},
     }
-    let _ = writer.shutdown().await;
     // stdin is gone (or a write failed): the server cannot receive anything else.
     inner.mark_closed();
 }
@@ -653,7 +625,12 @@ async fn reader_loop(inner: Arc<SessionInner>, mut reader: Box<dyn AsyncRead + S
     let mut decoder = FrameDecoder::new();
     let mut chunk = [0u8; READ_CHUNK];
     loop {
-        match reader.read(&mut chunk).await {
+        let next = tokio::select! {
+            biased;
+            () = inner.interrupted.cancelled()=>return,
+            result=reader.read(&mut chunk)=>result,
+        };
+        match next {
             Ok(0) => {
                 tracing::debug!("language server closed its stdout");
                 break;
@@ -662,7 +639,12 @@ async fn reader_loop(inner: Arc<SessionInner>, mut reader: Box<dyn AsyncRead + S
                 decoder.push(&chunk[..read]);
                 loop {
                     match decoder.next_frame() {
-                        Ok(Some(body)) => dispatch_message(&inner, &body),
+                        Ok(Some(body)) => {
+                            dispatch_message(&inner, &body);
+                            if inner.interrupted.is_cancelled() {
+                                return;
+                            }
+                        }
                         Ok(None) => break,
                         Err(error) => {
                             tracing::debug!(error = %error, "invalid LSP frame from language server");
@@ -702,6 +684,12 @@ fn dispatch_message(inner: &Arc<SessionInner>, body: &[u8]) {
 
 /// Answer server-initiated requests so the server never stalls waiting for us.
 fn answer_server_request(inner: &SessionInner, method: &str, id: &Value, params: Option<&Value>) {
+    // A remote ID is echoed on the wire. Reject compound IDs and
+    // oversized strings before duplicating a server-provided payload.
+    if !id.is_number() && id.as_str().is_none_or(|s| s.len() > 4096) {
+        inner.force_close();
+        return;
+    }
     let result = match method {
         "workspace/configuration" => {
             // One `null` per requested item: servers fall back to their defaults.
@@ -710,6 +698,10 @@ fn answer_server_request(inner: &SessionInner, method: &str, id: &Value, params:
                 .and_then(Value::as_array)
                 .map(Vec::len)
                 .unwrap_or(0);
+            if count > 4096 {
+                inner.force_close();
+                return;
+            }
             Value::Array(vec![Value::Null; count])
         }
         "workspace/applyEdit" => json!({
@@ -721,13 +713,13 @@ fn answer_server_request(inner: &SessionInner, method: &str, id: &Value, params:
         _ => Value::Null,
     };
     if !inner.send_value(response_message(id, result)) {
-        tracing::trace!(method, "could not answer language server request");
+        tracing::trace!("could not answer language server request");
     }
 }
 
 fn handle_response(inner: &SessionInner, id: &Value, message: &Value) {
     let Some(request_id) = id.as_i64() else {
-        tracing::trace!(?id, "ignoring response with a non-numeric id");
+        tracing::trace!("ignoring response with a non-numeric id");
         return;
     };
     let Some(sender) = lock_unpoisoned(&inner.pending).remove(&request_id) else {
@@ -737,11 +729,6 @@ fn handle_response(inner: &SessionInner, id: &Value, message: &Value) {
     let outcome = match message.get("error") {
         Some(error) if !error.is_null() => Err(RpcError {
             code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
-            message: error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown JSON-RPC error")
-                .to_owned(),
         }),
         _ => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
     };
@@ -750,22 +737,21 @@ fn handle_response(inner: &SessionInner, id: &Value, message: &Value) {
 
 fn handle_notification(inner: &SessionInner, method: &str, params: Option<&Value>) {
     if method != "textDocument/publishDiagnostics" {
-        tracing::trace!(method, "ignoring language server notification");
+        tracing::trace!("ignoring language server notification");
         return;
     }
     let Some(params) = params else {
         return;
     };
-    match serde_json::from_value::<PublishDiagnosticsParams>(params.clone()) {
+    // Deserialize by reference. Do not clone every diagnostic's related
+    // locations and opaque server data into another JSON tree.
+    match <PublishDiagnosticsParams as serde::Deserialize>::deserialize(params) {
         Ok(publish) => match normalize_publish(&publish) {
             Some((key, diagnostics)) => inner.store_diagnostics(&key, publish.version, diagnostics),
-            None => tracing::trace!(
-                uri = %publish.uri.as_str(),
-                "ignoring diagnostics published for a non-file URI"
-            ),
+            None => tracing::trace!("ignoring diagnostics published for a non-file URI"),
         },
-        Err(error) => {
-            tracing::debug!(error = %error, "ignoring malformed publishDiagnostics notification");
+        Err(_) => {
+            tracing::debug!("ignoring malformed publishDiagnostics notification");
         }
     }
 }

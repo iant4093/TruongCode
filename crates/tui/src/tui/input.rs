@@ -46,7 +46,9 @@
 
 use std::time::Instant;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use opencode_integrations::env_secrets::{validate_env_secret_value, MAX_ENV_SECRET_VALUE_BYTES};
 
@@ -1226,6 +1228,9 @@ impl AppState {
     /// host routes coordinate-bearing scrollbar gestures separately.
     pub fn handle_mouse(&mut self, kind: MouseEventKind) {
         self.scrollbar_input = None;
+        if self.pending_question.is_some() || self.pending_secret.is_some() {
+            return;
+        }
         if self.pending_permission.is_some() {
             if self.view.mouse_capture {
                 self.scroll_permission(kind);
@@ -1237,8 +1242,6 @@ impl AppState {
                 self.overlay,
                 Overlay::Credentials(_) | Overlay::Handoffs(_) | Overlay::Approvals(_)
             )
-            || self.pending_question.is_some()
-            || self.pending_secret.is_some()
         {
             return;
         }
@@ -1547,6 +1550,68 @@ impl AppState {
             request_id,
             decision,
         }]
+    }
+
+    /// Avoid owner lookups for mouse motion and events outside the form.
+    pub(super) fn question_mouse_active(&self, mouse: MouseEvent) -> bool {
+        self.pending_question.is_some()
+            && self.view.mouse_capture
+            && !self.awaiting_question_frame()
+            && mouse.modifiers.is_empty()
+            && match mouse.kind {
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    self.question_pointer.inside(mouse.column, mouse.row)
+                }
+                MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
+                    self.question_pointer
+                        .target(mouse.column, mouse.row)
+                        .is_some()
+                }
+                _ => false,
+            }
+    }
+
+    /// Mouse events can only navigate or select. The broker is never
+    /// answered by a click, even on the Submit tab.
+    pub(super) fn question_mouse(&mut self, mouse: MouseEvent) -> bool {
+        use super::render::QuestionTarget;
+        match mouse.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.question_pointer.cancel();
+                self.page_question(mouse.kind == MouseEventKind::ScrollDown);
+                return true;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.question_pointer.press(mouse.column, mouse.row);
+                return false;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {}
+            _ => return false,
+        }
+        let Some(target) = self.question_pointer.release(mouse.column, mouse.row) else {
+            return false;
+        };
+        match target {
+            QuestionTarget::Tab(index) if self.question_tab().is_some() => {
+                self.show_question_tab(index)
+            }
+            QuestionTarget::Choice(index) if !self.reviewing_questions() => {
+                let Some(modal) = self.pending_question.as_mut() else {
+                    return false;
+                };
+                if index >= modal.row_count() {
+                    return false;
+                }
+                self.question_page = None;
+                if !modal.editing_custom || Some(index) != modal.other_row() {
+                    modal.highlighted = index;
+                    modal.editing_custom = false;
+                    select_question_choice(modal);
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Opening an empty Other field edits the form without exposing any
@@ -2447,6 +2512,24 @@ enum QuestionKeyStep {
     Validated,
 }
 
+fn select_question_choice(modal: &mut QuestionModal) {
+    let multiple = modal.question().is_some_and(|q| q.multiple);
+    let other = modal.other_row();
+    let Some(draft) = modal.drafts.get_mut(modal.index) else {
+        return;
+    };
+    if Some(modal.highlighted) == other {
+        if !multiple {
+            draft.selected.clear();
+        }
+        draft.cursor = draft.custom.len();
+        modal.editing_custom = true;
+    } else {
+        draft.toggle_option(modal.highlighted, multiple);
+    }
+    modal.error = None;
+}
+
 /// Pure question-form key handling: navigation, selection, custom text
 /// editing and answer validation/submission. Esc and Ctrl+C are handled by
 /// [`AppState::handle_question_key`] because they change form/session state.
@@ -2502,21 +2585,7 @@ fn apply_question_key(modal: &mut QuestionModal, key: &KeyEvent, tabbed: bool) -
             }
             return submit_current_question(modal);
         }
-        KeyCode::Char(' ') if !modal.editing_custom => {
-            let Some(draft) = modal.drafts.get_mut(modal.index) else {
-                return QuestionKeyStep::Consumed;
-            };
-            if Some(modal.highlighted) == other_row {
-                if !question.multiple {
-                    draft.selected.clear();
-                }
-                draft.cursor = draft.custom.len();
-                modal.editing_custom = true;
-            } else {
-                draft.toggle_option(modal.highlighted, question.multiple);
-            }
-            modal.error = None;
-        }
+        KeyCode::Char(' ') if !modal.editing_custom => select_question_choice(modal),
         KeyCode::Char(ch) => {
             if ch.is_control() {
                 return QuestionKeyStep::Consumed;

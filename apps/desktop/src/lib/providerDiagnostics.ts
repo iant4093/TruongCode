@@ -1,4 +1,4 @@
-import type { InputMedia, KeySource, SetupInfo } from '../contract';
+import type { InputMedia, KeySource, ModelDto, SetupInfo, SetupModel, SetupProvider } from '../contract';
 import { ALLOWED_IMAGE_TYPES } from './attachments';
 import { mediaHints } from './inputMedia';
 import type { WorkbenchState } from './workbench';
@@ -34,6 +34,22 @@ function matchesMedia(loaded?: InputMedia, current?: InputMedia) {
       images.every((mime, index) => ALLOWED_IMAGE_TYPES.includes(mime) && mime === loaded.images?.[index]));
 }
 
+/** Compare the declarations shared by the runtime and onboarding projections.
+ * Display names, recommendations and provider labels never establish identity. */
+export function matchesSetupDeclaration(model: ModelDto, provider: SetupProvider, row: SetupModel) {
+  const key = provider.key_source;
+  return model.provider === provider.id && model.id === row.id &&
+    (key === 'environment' || key === 'stored' || key === 'missing') &&
+    typeof provider.key_required === 'boolean' && typeof provider.custom === 'boolean' &&
+    typeof model.supports_thinking === 'boolean' && typeof model.supports_caching === 'boolean' &&
+    (model.supports_fast == null || typeof model.supports_fast === 'boolean') &&
+    (model.supports_tools == null || typeof model.supports_tools === 'boolean') &&
+    Number.isSafeInteger(model.context_window) && model.context_window > 0 &&
+    model.context_window === row.context_window &&
+    (model.supports_tools ?? null) === (row.supports_tools ?? null) &&
+    matchesMedia(model.input_media, row.input_media);
+}
+
 /** Join the effective route with local setup, never with setup's preferred
  * provider or default model. Neither record, its identifiers, nor any error
  * belongs in the resulting ephemeral report or in a diagnostic capture. */
@@ -53,15 +69,7 @@ export function providerReport(board: Route, info: SetupInfo): ProviderReport {
 
   const row = advertised[0];
   const key = provider.key_source;
-  if ((key !== 'environment' && key !== 'stored' && key !== 'missing') ||
-      typeof provider.key_required !== 'boolean' || typeof provider.custom !== 'boolean' ||
-      typeof model.supports_thinking !== 'boolean' || typeof model.supports_caching !== 'boolean' ||
-      (model.supports_fast != null && typeof model.supports_fast !== 'boolean') ||
-      (model.supports_tools != null && typeof model.supports_tools !== 'boolean') ||
-      !Number.isSafeInteger(model.context_window) || model.context_window <= 0 ||
-      model.context_window !== row.context_window ||
-      (model.supports_tools ?? null) !== (row.supports_tools ?? null) ||
-      !matchesMedia(model.input_media, row.input_media)) return changed;
+  if (!matchesSetupDeclaration(model, provider, row)) return changed;
 
   const { images, pdf, recordings } = model.input_media ?? {};
   return {

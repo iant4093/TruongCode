@@ -17,6 +17,8 @@ import type { RecentModel } from '../lib/modelRecents';
 import type { ModelDto, ReasoningEffort } from '../contract';
 import { truncate } from '../lib/format';
 import { providerLabel } from '../lib/view';
+import { ModelSetup, useModelCheck } from './ModelSetup';
+import { keyHint, type CheckedModel, type ModelSetupOwner, type PickerSearch } from '../lib/modelSetup';
 import { ModelDetails } from './ModelDetails';
 import { useModelPickerRows } from './ModelPickerRows';
 import { MODEL_WINDOW_THRESHOLD } from '../lib/modelWindow';
@@ -48,6 +50,8 @@ function focusableIn(root: HTMLElement): HTMLElement[] {
 
 export function ModelPickerDialog({
   models,
+  setup,
+  restore,
   pickerKeymap,
   readingKeys = false,
   staged,
@@ -65,6 +69,8 @@ export function ModelPickerDialog({
   presets,
 }: {
   models: readonly ModelDto[];
+  setup?: ModelSetupOwner;
+  restore?: PickerSearch;
   pickerKeymap?: EffectiveKeymap;
   /** Reading mode keeps the complete list available to assistive technology. */
   readingKeys?: boolean;
@@ -76,7 +82,7 @@ export function ModelPickerDialog({
   onClearRecent?: () => void;
   hiddenModelIds: readonly string[];
   /** Choose a model: App calls `set_model` and closes the dialog. */
-  onSelect: (modelId: string) => void;
+  onSelect: (modelId: string, search?: PickerSearch) => void;
   /** Toggle a model's persisted star (stopPropagation: never selects the row). */
   onToggleFavourite: (modelId: string) => void;
   /** Footer: close + open Settings → Models. */
@@ -97,11 +103,20 @@ export function ModelPickerDialog({
 }) {
   const [showPresets, setShowPresets] = useState(false);
   const presetBack = useRef<HTMLButtonElement>(null);
-  const [query, setQuery] = useState('');
-  const [providerFilter, setProviderFilter] = useState<string | null>(null);
-  const [cursor, setCursor] = useState<Pick<ModelPickerRow, 'id' | 'provider'> | null>(null);
+  const [query, setQuery] = useState(restore?.query ?? '');
+  const [providerFilter, setProviderFilter] = useState<string | null>(restore?.providerFilter ?? null);
+  const [cursor, setCursor] = useState<Pick<ModelPickerRow, 'id' | 'provider'> | null>(restore?.cursor ?? null);
+  const [reviewing, setReviewing] = useState<CheckedModel | null>(null);
+  const [filterKeys, setFilterKeys] = useState(false);
+  const { inspect, status } = useModelCheck(setup, models);
+  const checked = typeof status === 'object' ? status : null;
+  const eligible = filterKeys ? checked?.detectedOrOptional : undefined;
+  // An in-flight action, or a hidden route, invalidates a credential review.
+  useLayoutEffect(() => {
+    if (reviewing && (!setup || setup.busy || hiddenModelIds.includes(reviewing.id))) setReviewing(null);
+  }, [reviewing, setup, hiddenModelIds]);
   const browseCursor = useRef<typeof cursor>(null);
-  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => restore?.collapsed ?? new Set());
   const [groupFocus, setGroupFocus] = useState<string | null>(null);
   const [presetSlot, setPresetSlot] = useState<ModelSlot | null>(null);
   const pointer = useRef<{ x: number; y: number } | null>(null);
@@ -118,10 +133,11 @@ export function ModelPickerDialog({
         favouriteIds,
         recentModels,
         hiddenIds: hiddenModelIds,
+        eligible,
         providerFilter,
         query,
       }),
-    [models, currentModelId, favouriteIds, recentModels, hiddenModelIds, providerFilter, query],
+    [models, currentModelId, favouriteIds, recentModels, hiddenModelIds, eligible, providerFilter, query],
   );
   const { groups, rows } = useMemo(
     () => browseModelGroups(result, collapsed, providerFilter),
@@ -146,7 +162,7 @@ export function ModelPickerDialog({
     : (initial ? rowIndexById.get(initial) : undefined) ?? (rows.length ? 0 : -1);
   const [focusedStar, setFocusedStar] = useState<typeof cursor>(null);
   const focusedIndex = focusedStar ? routeIndex(focusedStar) : -1;
-  const windowed = !readingKeys && !showPresets && rows.length > MODEL_WINDOW_THRESHOLD;
+  const windowed = !readingKeys && !showPresets && !reviewing && rows.length > MODEL_WINDOW_THRESHOLD;
   const picker = useModelPickerRows(listRef, groups, windowed, staged);
   useLayoutEffect(() => {
     if (!focusedStar || focusedIndex >= 0) return;
@@ -204,16 +220,27 @@ export function ModelPickerDialog({
     const element = listRef.current?.querySelector('#' + activeOptionId);
     element?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     picker.measure?.();
-  }, [activeOptionId, providerFilter, query, favouriteSignature, recentModels, showPresets, windowed]);
+  }, [activeOptionId, providerFilter, query, favouriteSignature, recentModels, showPresets, reviewing, eligible, windowed]);
 
   useEffect(() => {
     if (showPresets) presetBack.current?.focus();
     else inputRef.current?.focus();
-  }, [showPresets]);
+  }, [showPresets, reviewing]);
+
+  function searchFor({ id, provider }: ModelPickerRow): PickerSearch {
+    return { query, providerFilter, cursor: { id, provider }, collapsed };
+  }
+
+  function toggleKeys() {
+    setFilterKeys(!filterKeys);
+    setCursor(null);
+    inputRef.current?.focus({ preventScroll: true });
+  }
 
   function selectRow(row: ModelPickerRow | undefined) {
     if (!row) return;
-    onSelect(row.id);
+    if (setup) onSelect(row.id, searchFor(row));
+    else onSelect(row.id);
   }
 
   function filter(text: string, provider: string | null) {
@@ -300,7 +327,8 @@ export function ModelPickerDialog({
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      onDismiss();
+      if (reviewing) setReviewing(null);
+      else onDismiss();
       return;
     }
 
@@ -326,6 +354,8 @@ export function ModelPickerDialog({
       focusable[nextIndex]?.focus();
       return;
     }
+
+    if (reviewing || target.closest('.model-key-check')) return;
 
     // The native provider menu owns its arrows, typing and confirmation.
     // None of these keys should pick a model or toggle a favourite.
@@ -404,6 +434,21 @@ export function ModelPickerDialog({
   ));
   const provider = result.providers.find((entry) => entry.id === providerFilter);
   const unavailable = providerFilter !== null && !provider;
+
+  if (reviewing && setup && activeRow && activeRow.id === reviewing.id &&
+      activeRow.provider === reviewing.provider) {
+    return (
+      <div className="model-picker-backdrop" onMouseDown={(event) => {
+        if (event.target === event.currentTarget) setReviewing(null);
+      }}>
+        <div className="model-picker-panel model-setup-panel" ref={panelRef} role="dialog"
+          aria-modal="true" aria-labelledby="model-setup-title" onKeyDown={handlePanelKeyDown}>
+          <ModelSetup models={models} owner={setup} route={reviewing} search={searchFor(activeRow)}
+            back={() => setReviewing(null)} />
+        </div>
+      </div>
+    );
+  }
 
   if (presets && showPresets) {
     const currentLabel = currentModel && presets.canSave
@@ -538,6 +583,21 @@ export function ModelPickerDialog({
               esc
             </kbd>
           )}
+          {setup && (
+            <button type="button" className="button button-quiet model-check-action"
+              aria-label={checked ? 'Refresh provider check' : 'Check providers'}
+              title="Check for local API keys without contacting providers or reading the system keychain"
+              aria-disabled={status === 'checking'}
+              onClick={() => {
+                if (status === 'checking') return;
+                setFilterKeys(false);
+                void inspect();
+              }}>
+              <Plug size={13} aria-hidden="true" />
+              <span>{checked ? 'Refresh' : 'Check providers'}</span>
+              <span aria-hidden="true" className="model-check-short">Keys</span>
+            </button>
+          )}
           <button
             type="button"
             className="model-picker-close"
@@ -597,6 +657,20 @@ export function ModelPickerDialog({
           </span>
         </div>
 
+        {setup && status !== 'idle' && (
+          <div className="model-key-check">
+            <span role="status">{status === 'checking' ? 'Checking local settings…'
+              : status === 'failed' ? 'Could not check providers. All models are still available to choose.'
+              : 'Local settings only. No connection test or system keychain lookup.'}</span>
+            {checked && (
+              <label>
+                <input type="checkbox" checked={filterKeys} onChange={toggleKeys}
+                  aria-controls={MODEL_PICKER_LIST_ID} />
+                Only show detected or optional keys
+              </label>
+            )}
+          </div>
+        )}
         <div className="model-picker-content">
           <div
             ref={listRef}
@@ -610,7 +684,14 @@ export function ModelPickerDialog({
           >
             {noRows ? (
               <div className="model-picker-empty" role="status" data-testid="model-picker-empty">
-                {unavailable ? (
+                {eligible ? (
+                  <>
+                    <p className="model-picker-empty-title">No matches with the key filter</p>
+                    <button type="button" className="button model-picker-empty-clear" onClick={toggleKeys}>
+                      Clear key filter
+                    </button>
+                  </>
+                ) : unavailable ? (
                   <>
                     <p className="model-picker-empty-title">No visible models from {providerLabel(providerFilter)}</p>
                     <p className="model-picker-empty-hint">This provider is unavailable or its models are hidden.</p>
@@ -696,6 +777,8 @@ export function ModelPickerDialog({
                         const index = rowIndexById.get(row.id) ?? -1;
                         const active = index === activeIndex;
                         const optionId = optionDomId(index);
+                        const route = checked?.routes.get(row.id);
+                        const hint = checked && keyHint(route);
                         const conflict = staged ? mediaConflict(row.input_media, staged) : null;
                         const media = mediaLabel(row.input_media);
                         // Keep the route in the option description and distinguish
@@ -716,7 +799,7 @@ export function ModelPickerDialog({
                             aria-label={row.name + ' — ' + providerLabel(row.provider)}
                             aria-description={[
                               row.name !== row.id && row.id, row.current && 'Current model', row.favourite && 'Favourite',
-                              row.free && 'Free', row.contextLabel && row.contextLabel + ' context', description,
+                              row.free && 'Free', row.contextLabel && row.contextLabel + ' context', description, hint,
                             ].filter(Boolean).join(' · ') || undefined}
                             className={`model-picker-row${active ? ' is-active' : ''}${
                               row.current ? ' is-current' : ''
@@ -731,6 +814,7 @@ export function ModelPickerDialog({
                             <span className="model-picker-row-main">
                               <span className="model-picker-row-name"><bdi>{row.name}</bdi></span>
                               <span className="model-picker-row-id mono">
+                                {hint && <span className="model-key-hint">{hint} · </span>}
                                 {group.kind !== 'provider' && (
                                   <span className="model-picker-provider">{providerLabel(row.provider)} · </span>
                                 )}
@@ -753,6 +837,22 @@ export function ModelPickerDialog({
                                   <Check size={14} strokeWidth={2.2} aria-hidden="true" />
                                   <span className="sr-only">Current model</span>
                                 </span>
+                              )}
+                              {setup && route && (!row.current || setup.target.agent !== 'build') && (
+                                <button type="button" className="button button-quiet model-picker-setup"
+                                  aria-label={'Set up this model · ' + row.id + ' · ' + row.provider}
+                                  title={setup.busy ? 'Wait for active work to finish' : 'Set up this model'}
+                                  data-setup-for={row.id} tabIndex={active ? 0 : -1} disabled={setup.busy}
+                                  onFocus={() => setFocusedStar({ id: row.id, provider: row.provider })}
+                                  onBlur={() => setFocusedStar(null)}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    if (!setup.current() || setup.busy) return;
+                                    focusRow(index);
+                                    setReviewing(route);
+                                  }}>
+                                  Set up
+                                </button>
                               )}
                               <button
                                 type="button"

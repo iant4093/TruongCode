@@ -1216,7 +1216,7 @@ impl AppState {
 
 /// A viewport contains only row numbers and request identity. It never
 /// retains answers. Input invalidates the viewport on each edit or move.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct QuestionPage {
     owner: Option<Uuid>,
     epoch: u64,
@@ -2058,6 +2058,7 @@ pub struct AppState {
     /// T101: active ask-user question form, if the model is waiting for an answer.
     pub pending_question: Option<QuestionModal>,
     pub(super) question_page: Option<QuestionPage>,
+    pub(super) question_pointer: super::render::QuestionPointer,
     question_tabs: Option<QuestionTabs>,
     /// T101: pending question sets queued behind the active form (several
     /// read-only `question` calls may wait in one batch; shown one at a time).
@@ -2244,6 +2245,7 @@ impl AppState {
             permission_backlog: VecDeque::new(),
             pending_question: None,
             question_page: None,
+            question_pointer: Default::default(),
             question_tabs: None,
             question_backlog: VecDeque::new(),
             pending_secret: None,

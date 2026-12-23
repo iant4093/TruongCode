@@ -2338,11 +2338,18 @@ describe('browser address and focus', () => {
     expect(menu()?.contains(document.activeElement)).toBe(true);
     click(menu()!.querySelector('[data-menu-item="copy"]')!);
     await settle();
-    expect(clipboard.copyToClipboard).toHaveBeenCalledExactlyOnceWith('example');
+    expect(clipboard.copyToClipboard).toHaveBeenCalledExactlyOnceWith('example', expect.any(Function));
     expect(field().value).toBe(draft);
     expect(document.activeElement).toBe(field());
     expect([field().selectionStart, field().selectionEnd]).toEqual([8, 15]);
+    const current = vi.mocked(clipboard.copyToClipboard).mock.calls[0][1];
+    expect(current?.()).toBe(true);
+    field().type = 'password';
+    expect(current?.()).toBe(false);
+    field().type = 'text';
+    expect(current?.()).toBe(true);
     press(field(), 'Escape');
+    expect(current?.()).toBe(false);
     expect(field().value).toBe(initial.url);
     expect(navigateBrowser).not.toHaveBeenCalled();
   });
@@ -2351,7 +2358,8 @@ describe('browser address and focus', () => {
     await renderPanel(initial);
     edit();
     context();
-    vi.mocked(clipboard.copyToClipboard).mockImplementationOnce(async () => {
+    vi.mocked(clipboard.copyToClipboard).mockImplementationOnce(async (_value, current) => {
+      expect(current?.()).toBe(true);
       const temporary = document.createElement('textarea');
       document.body.append(temporary);
       temporary.focus();
@@ -2360,8 +2368,9 @@ describe('browser address and focus', () => {
     });
     click(menu()!.querySelector('[data-menu-item="cut"]')!);
     await settle();
-    expect(clipboard.copyToClipboard).toHaveBeenCalledExactlyOnceWith('example');
+    expect(clipboard.copyToClipboard).toHaveBeenCalledExactlyOnceWith('example', expect.any(Function));
     expect(field().value).toBe('https://.org/another-draft');
+    expect(vi.mocked(clipboard.copyToClipboard).mock.calls[0][1]?.()).toBe(false);
     expect(document.activeElement).toBe(field());
   });
 

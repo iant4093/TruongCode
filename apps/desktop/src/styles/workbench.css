@@ -14182,6 +14182,132 @@ html[data-resolved-scheme='light'] .remote-troubleshoot-warn {
   color: var(--text-primary);
 }
 
+.model-check-action.button,
+.model-picker-setup.button {
+  flex: none;
+  gap: 5px;
+  min-height: 25px;
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
+.model-check-action.button,
+.model-picker-setup.button {
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.model-key-check {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding: 2px 12px 6px 16px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.model-key-check label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 25px;
+  cursor: pointer;
+}
+
+.model-check-short {
+  display: none;
+}
+
+.model-key-hint {
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+}
+
+@container (max-width: 420px) {
+  .model-check-action span:not(.model-check-short),
+  .model-check-action svg {
+    display: none;
+  }
+
+  .model-check-short {
+    display: inline;
+  }
+
+  .model-key-check {
+    padding-inline: 10px;
+  }
+}
+
+.model-setup-panel {
+  width: 492px;
+  height: auto;
+  max-height: 100%;
+}
+
+.model-setup {
+  overflow: auto;
+  padding: 14px 20px 20px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.model-setup h2 {
+  color: var(--text-primary);
+  font-size: 16px;
+}
+
+.model-setup dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 12px;
+  padding-block: 10px;
+  border-block: 1px solid var(--border-subtle);
+}
+
+.model-setup dd {
+  margin: 0;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.model-setup-key {
+  display: grid;
+  gap: 5px;
+  color: var(--text-primary);
+}
+
+.model-setup-key span {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.model-setup-warning {
+  color: var(--warn-text);
+}
+
+@container (max-width: 420px) {
+  .model-setup {
+    padding: 8px 12px 12px;
+    font-size: 12px;
+  }
+
+  .model-setup dl,
+  .model-setup p,
+  .model-setup h2 {
+    margin-block: 8px;
+  }
+
+  .model-setup dl {
+    gap: 4px 8px;
+    padding-block: 6px;
+  }
+}
+
 .model-picker-meta {
   flex: none;
   display: flex;

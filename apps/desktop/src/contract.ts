@@ -3730,6 +3730,34 @@ export function getSetupInfo(): Promise<SetupInfo> {
   return invoke<SetupInfo>('get_setup_info');
 }
 
+/** A short-lived review of the exact destination for a model setup change. */
+export interface ModelSetupReview {
+  review_id: string;
+  model_id: string;
+  provider: string;
+  origin: string;
+  key_source: KeySource;
+  key_required: boolean;
+}
+
+export function prepareModelSetup(
+  modelId: string,
+  provider: string,
+  target: EffortTarget,
+): Promise<ModelSetupReview> {
+  return invoke<ModelSetupReview>('prepare_model_setup', { modelId, provider, target });
+}
+
+export function completeModelSetup(reviewId: string, apiKey?: string): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('complete_model_setup', {
+    reviewId, ...(apiKey ? { apiKey } : {}),
+  });
+}
+
+export function cancelModelSetup(reviewId: string): Promise<void> {
+  return invoke<void>('cancel_model_setup', { reviewId });
+}
+
 export function discoverCustomModels(request: DiscoveryRequest): Promise<DiscoveryPreview> {
   return invoke<DiscoveryPreview>('discover_custom_models', {
     baseUrl: request.baseUrl,

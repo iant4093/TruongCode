@@ -867,3 +867,288 @@ async fn question_review_retains_all_spaces_and_graphemes_at_narrow_wrapping_bou
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+mod question_pointer {
+    use super::*;
+    use crossterm::event::{
+        MouseButton::Left,
+        MouseEvent,
+        MouseEventKind::{self, Down, Drag, ScrollDown, ScrollUp, Up},
+    };
+
+    fn at(host: &mut Host, cols: u16, rows: u16, label: &str) -> (u16, u16) {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, rows)).unwrap();
+        terminal
+            .draw(|frame| render::draw_interactive(frame, &mut host.state))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for y in 0..rows {
+            let line: Vec<_> = (0..cols)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect();
+            for x in 0..line.len() {
+                if line[x..].concat().starts_with(label) {
+                    return (x as u16, y);
+                }
+            }
+        }
+        panic!("No control {label:?} at {cols}x{rows}: {buffer:?}");
+    }
+
+    async fn mouse(host: &mut Host, kind: MouseEventKind, (column, row): (u16, u16)) -> bool {
+        host.handle_terminal_event(Event::Mouse(MouseEvent {
+            column,
+            row,
+            kind,
+            modifiers: KeyModifiers::NONE,
+        }))
+        .await
+    }
+
+    async fn click(host: &mut Host, label: &str) {
+        let pos = at(host, 110, 30, label);
+        mouse(host, Down(Left), pos).await;
+        assert_eq!(at(host, 110, 30, label), pos);
+        assert!(mouse(host, Up(Left), pos).await, "{label}");
+        assert!(host.awaiting_confirmation_frame(), "{label}");
+        terminal_key(host, KeyCode::Enter).await;
+        assert_eq!(host.questions.pending().len(), 1, "{label}");
+    }
+
+    #[tokio::test]
+    async fn question_pointer_selects_only_painted_rows_and_tabs_without_sending() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.composer.set_text("keep this draft");
+        host.state.view.mouse_capture = true;
+        let session = host.session_id;
+        let wait = ask_form(&mut host, session, question_args_two());
+        click(&mut host, "Svelte").await;
+        assert_eq!(host.state.question_tab(), Some(0));
+        assert_eq!(
+            host.state.pending_question.as_ref().unwrap().drafts[0].selected,
+            [1]
+        );
+        click(&mut host, "2 ○").await;
+        assert_eq!(host.state.question_tab(), Some(1));
+        click(&mut host, "Billing").await;
+        click(&mut host, "Search").await;
+        click(&mut host, "Other…").await;
+        let editor = host.state.pending_question.as_ref().unwrap();
+        assert!(editor.editing_custom && editor.highlighted == 3);
+        terminal_key(&mut host, KeyCode::Char('雪')).await;
+        terminal_key(&mut host, KeyCode::Left).await;
+        click(&mut host, "Other…").await;
+        assert_eq!(
+            host.state
+                .pending_question
+                .as_ref()
+                .unwrap()
+                .draft()
+                .unwrap()
+                .cursor,
+            0
+        );
+        click(&mut host, "Submit").await;
+        assert!(host.state.reviewing_questions());
+        // Neither a second click on Submit nor the keyboard hint is an action.
+        click(&mut host, "Submit").await;
+        let prompt = at(&mut host, 110, 30, "Enter submit");
+        mouse(&mut host, Down(Left), prompt).await;
+        assert!(!mouse(&mut host, Up(Left), prompt).await);
+        assert_eq!(host.questions.pending().len(), 1);
+        assert_eq!(host.state.composer.text(), "keep this draft");
+        assert!(host.can_answer_question());
+        terminal_key(&mut host, KeyCode::Enter).await;
+        let result = answers(wait);
+        assert_eq!(result[0].labels, ["Svelte"]);
+        assert_eq!(result[1].labels, ["Billing", "Search"]);
+        assert_eq!(result[1].custom.as_deref(), Some("雪"));
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn question_pointer_ignores_stale_dragged_and_uncaptured_gestures() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = true;
+        let session = host.session_id;
+        let mut prompts = question_args_one();
+        prompts["questions"][0]["options"][1]["label"] = serde_json::json!("POINTER_UI");
+        let wait = ask_form(&mut host, session, prompts);
+        for case in [
+            "release",
+            "drag",
+            "other cell",
+            "modified",
+            "disabled",
+            "resize",
+            "resized back",
+            "focus",
+            "wheel",
+            "epoch",
+            "owner",
+            "changed call",
+            "abandoned",
+        ] {
+            let pos = at(&mut host, 110, 30, "POINTER_UI");
+            assert_eq!(
+                host.state.question_pointer.target(pos.0, pos.1),
+                Some(render::QuestionTarget::Choice(1))
+            );
+            if case != "release" {
+                mouse(&mut host, Down(Left), pos).await;
+            }
+            let mut modifiers = KeyModifiers::NONE;
+            let mut end = pos;
+            match case {
+                "release" => {}
+                "drag" => {
+                    mouse(&mut host, Drag(Left), pos).await;
+                }
+                "other cell" => end.0 += 1,
+                "modified" => modifiers = KeyModifiers::ALT,
+                "disabled" => host.state.view.mouse_capture = false,
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(90, 22)).await;
+                }
+                "resized back" => {
+                    super::super::fork_picker::draw(&mut host, 31, 8);
+                    paint(&mut host);
+                }
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                }
+                "wheel" => {
+                    mouse(&mut host, ScrollDown, pos).await;
+                }
+                "epoch" => {
+                    host.state.transcript_epoch = host.state.transcript_epoch.wrapping_add(1)
+                }
+                "owner" => host.state.session_id = Some(Uuid::new_v4()),
+                "changed call" => {
+                    host.state.pending_question.as_mut().unwrap().call_id = "wrong".into()
+                }
+                "abandoned" => assert!(host.questions.abandon(wait.id())),
+                _ => unreachable!(),
+            }
+            let release = MouseEvent {
+                column: end.0,
+                row: end.1,
+                kind: Up(Left),
+                modifiers,
+            };
+            assert!(
+                !host.handle_terminal_event(Event::Mouse(release)).await,
+                "{case}"
+            );
+            host.state.view.mouse_capture = true;
+            host.state.session_id = Some(session);
+            let form = host.state.pending_question.as_mut().unwrap();
+            form.call_id = format!("form-{session}");
+            assert_eq!(form.highlighted, 0, "{case}");
+            assert!(
+                form.draft().unwrap().selected.is_empty() && !form.submitting,
+                "{case}"
+            );
+            assert!(!mouse(&mut host, Up(Left), pos).await, "{case}");
+        }
+        assert!(host.questions.pending().is_empty());
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn question_pointer_wheel_owns_stacked_prompts_and_only_pages_visible_content() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.view.mouse_capture = true;
+        let session = host.session_id;
+        host.state
+            .present_permission(opencode_core::PermissionRequest {
+                session_id: session,
+                id: Uuid::new_v4(),
+                action: opencode_core::PermissionAction::Read,
+                target: "private/".repeat(500),
+                description: None,
+            });
+        paint(&mut host);
+        assert_eq!(host.state.permission_view.unwrap().offset, 0);
+        let name = "SYNTHETIC_REQUEST";
+        let _secret = host
+            .secrets
+            .ask(
+                session,
+                "guide".into(),
+                host.runtime.workspace_root.clone(),
+                crate::secrets::validate_secret_request(name, None, None).unwrap(),
+            )
+            .unwrap();
+        pump_secret_events(&mut host);
+        paint(&mut host);
+        let wait = ask_form(
+            &mut host,
+            session,
+            serde_json::json!({"questions":[{
+                "question":"Choose","custom":false,"options":[
+                    {"label":"FIRST"},{"label":"Two"},{"label":"Three"},{"label":"Four"},
+                    {"label":"Five"},{"label":"Six"},{"label":"Seven"},{"label":"LAST"}
+                ]
+            }]}),
+        );
+        let first = at(&mut host, 36, 10, "FIRST");
+        assert!(!mouse(&mut host, ScrollDown, (0, 0)).await);
+        assert_eq!(host.state.question_page.unwrap().offset, 0);
+        mouse(&mut host, Down(Left), first).await;
+        assert!(mouse(&mut host, ScrollDown, first).await);
+        assert!(host.awaiting_confirmation_frame());
+        let last = at(&mut host, 36, 10, "LAST");
+        assert!(host.state.question_page.unwrap().offset > 0);
+        assert!(!mouse(&mut host, Up(Left), first).await);
+        assert!(host
+            .state
+            .pending_question
+            .as_ref()
+            .unwrap()
+            .draft()
+            .unwrap()
+            .selected
+            .is_empty());
+        assert!(mouse(&mut host, ScrollUp, last).await);
+        assert_eq!(first, at(&mut host, 36, 10, "FIRST"));
+        assert_eq!(host.state.question_page.unwrap().offset, 0);
+        terminal_key(&mut host, KeyCode::Esc).await;
+        pump_question_events(&mut host);
+        assert!(matches!(
+            wait.into_receiver().1.try_recv().unwrap(),
+            crate::questions::QuestionOutcome::Skipped
+        ));
+        let blocked = at(&mut host, 110, 30, "Enter save");
+        for kind in [Down(Left), Up(Left), ScrollDown, ScrollUp] {
+            assert!(!mouse(&mut host, kind, blocked).await);
+        }
+        assert!(host.state.permission_view.is_none());
+        assert_eq!(host.secrets.pending().len(), 1);
+        assert!(stored_secret(&host, name).is_none());
+        terminal_key(&mut host, KeyCode::Esc).await;
+        pump_secret_events(&mut host);
+        paint(&mut host);
+        assert!(host
+            .state
+            .pending_permission
+            .as_ref()
+            .unwrap()
+            .answered
+            .is_none());
+        assert_eq!(host.state.permission_view.unwrap().offset, 0);
+        assert!(mouse(&mut host, ScrollDown, blocked).await);
+        assert!(host.state.permission_view.unwrap().offset > 0);
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+}

@@ -20,13 +20,47 @@ use super::{
 use crate::tui::{
     completions::{
         included_now, initial_files, search_files, FileMatch, MAX_COMPLETION_ITEMS,
-        MAX_WORKSPACE_FILES,
+        MAX_WORKSPACE_FILES, METADATA_CHECK_BUDGET,
     },
     editor,
     file_search::{mention_query, rank, Access, Pick, Status, Target},
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(110);
+
+/// Waiting for a blocking thread is distinct from performing a local
+/// metadata check. Give the scheduler a bounded grace period under load,
+/// then enforce the same execution limit from the worker's actual start.
+const METADATA_QUEUE_BUDGET: Duration = Duration::from_millis(500);
+
+async fn run_metadata(check: impl FnOnce() -> bool + Send + 'static) -> bool {
+    use tokio::time::{timeout_at, Instant};
+
+    let admitted_by = Instant::now() + METADATA_QUEUE_BUDGET;
+    let (admit, started) = tokio::sync::oneshot::channel();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let now = Instant::now();
+        // Abort and admission can race. Never begin work after expiry
+        // or after the host has abandoned this request.
+        now < admitted_by && admit.send(now).is_ok() && check()
+    });
+    let Ok(Ok(start)) = timeout_at(admitted_by, started).await else {
+        worker.abort();
+        tracing::debug!("Metadata worker was unavailable before its admission deadline");
+        return false;
+    };
+    let deadline = start + METADATA_CHECK_BUDGET;
+    match timeout_at(deadline, &mut worker).await {
+        // A ready result wins timeout_at when both are ready. A late
+        // result still cannot authorize a path or a clipboard action.
+        Ok(Ok(accepted)) if Instant::now() < deadline => accepted,
+        _ => {
+            worker.abort();
+            tracing::debug!("Metadata worker failed or exceeded its execution deadline");
+            false
+        }
+    }
+}
 
 /// Per-index preference only. Remember short-lived opaque keys instead of
 /// paths. A collision can only reorder two permitted candidates.
@@ -673,14 +707,10 @@ impl Host {
         let Some(access) = Access::new(&self.runner) else {
             return false;
         };
-        let scope = access.clone();
-        let worker = tokio::task::spawn_blocking(move || guard(&scope));
-        let accepted = matches!(
-            tokio::time::timeout(Duration::from_millis(300), worker).await,
-            Ok(Ok(true))
-        );
-        access.ctx.cancel.cancel();
-        accepted
+        // spawn_blocking cannot interrupt work already in progress.
+        // Signal the walker even if the host drops this future.
+        let _cancel = access.ctx.cancel.clone().drop_guard();
+        run_metadata(move || !access.cancelled() && guard(&access)).await
     }
 
     async fn forget_selected_directory(
@@ -804,6 +834,38 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn metadata_deadline_rejects_blocked_and_already_completed_late_results() {
+        for late_result in [false, true] {
+            let (release, blocked) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (returned, done) = tokio::sync::oneshot::channel();
+            let mut waiting = std::pin::pin!(run_metadata(move || {
+                started.send(()).unwrap();
+                let _ = blocked.recv();
+                let _ = returned.send(());
+                true
+            }));
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            ready.await.unwrap();
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            tokio::time::advance(METADATA_CHECK_BUDGET + Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            if late_result {
+                release.send(()).unwrap();
+                done.await.unwrap();
+                assert!(!waiting.await);
+            } else {
+                assert_eq!(
+                    futures::poll!(waiting.as_mut()),
+                    std::task::Poll::Ready(false)
+                );
+                release.send(()).unwrap();
+                done.await.unwrap();
+            }
+        }
+    }
     #[test]
     fn preference_is_bounded_and_only_helps_tied_or_close_current_results() {
         let mut recent = RecentFiles::default();

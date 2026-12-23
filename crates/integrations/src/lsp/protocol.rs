@@ -220,6 +220,8 @@ pub(crate) fn sync_kind_from_result(result: Option<&InitializeResult>) -> TextDo
     }
 }
 
+mod diagnostics;
+
 /// Convert one LSP diagnostic to the normalized core type.
 ///
 /// Positions are converted from 0-based LSP line/character to 1-based
@@ -233,8 +235,11 @@ pub(crate) fn convert_diagnostic(path: &Path, diagnostic: &lsp_types::Diagnostic
         line: diagnostic.range.start.line.saturating_add(1),
         column: diagnostic.range.start.character.saturating_add(1),
         severity: map_severity(diagnostic.severity),
-        message: diagnostic.message.clone(),
-        source: diagnostic.source.clone(),
+        message: diagnostics::text(&diagnostic.message, diagnostics::MESSAGE_BYTES),
+        source: diagnostic
+            .source
+            .as_deref()
+            .map(|source| diagnostics::text(source, diagnostics::LABEL_BYTES)),
         code: diagnostic.code.as_ref().map(code_to_string),
     }
 }
@@ -252,7 +257,7 @@ fn map_severity(severity: Option<LspSeverity>) -> DiagnosticSeverity {
 fn code_to_string(code: &NumberOrString) -> String {
     match code {
         NumberOrString::Number(number) => number.to_string(),
-        NumberOrString::String(text) => text.clone(),
+        NumberOrString::String(text) => diagnostics::text(text, diagnostics::LABEL_BYTES),
     }
 }
 
@@ -265,11 +270,7 @@ pub(crate) fn normalize_publish(
 ) -> Option<(PathBuf, Vec<LspDiagnostic>)> {
     let path = file_uri_to_path(&params.uri)?;
     let key = canonical_key(&path);
-    let diagnostics = params
-        .diagnostics
-        .iter()
-        .map(|diagnostic| convert_diagnostic(&key, diagnostic))
-        .collect();
+    let diagnostics = diagnostics::bounded(&key, &params.diagnostics);
     Some((key, diagnostics))
 }
 

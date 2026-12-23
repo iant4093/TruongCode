@@ -1035,7 +1035,12 @@ async fn server_without_document_sync_receives_no_sync_messages() {
         started.elapsed() < Duration::from_secs(1),
         "a server advertising TextDocumentSyncKind::None must not trigger a diagnostics wait"
     );
+    // With sync disabled there is no document read or request to yield
+    // to the writer. Observe the asynchronous handshake explicitly.
+    wait_for_method(&server, "initialized").await;
     assert_eq!(server.methods(), ["initialize", "initialized"]);
+    std::fs::write(&file, "fn changed() {}").unwrap();
+    assert!(manager.diagnostics(&file).await.is_empty());
     manager.shutdown().await;
     wait_for_method(&server, "exit").await;
     assert_eq!(
@@ -2150,5 +2155,63 @@ async fn diagnostics_do_not_apply_to_different_contents_saved_while_the_server_c
     let current = manager.diagnostics(&file).await;
     assert_eq!(current.len(), 1);
     assert_eq!(current[0].message, "new location");
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn lsp_closes_the_least_recent_document_and_rejects_late_publications_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for i in 0..65 {
+        let file = dir.path().join(format!("doc{i}.rs"));
+        std::fs::write(&file, format!("fn f{i}() {{}}")).unwrap();
+        paths.push(file);
+    }
+    let server = fake_server(|mut io| async move {
+        accept_initialize(&mut io, 0).await;
+        let mut uris = Vec::new();
+        for i in 0..64 {
+            let open = io.expect_recv("initial open").await;
+            assert_eq!(open["method"], "textDocument/didOpen");
+            let doc = &open["params"]["textDocument"];
+            assert_eq!(doc["version"], 1);
+            assert_eq!(doc["text"], format!("fn f{i}() {{}}"));
+            uris.push(doc["uri"].clone());
+            send_revision(&mut io, &doc["uri"], 1, "initial").await;
+        }
+        // A cache hit on doc0 protects it. There is no didChange for that hit.
+        for (evicted, index, version) in [(1, 64, 2), (2, 1, 3)] {
+            let close = io.expect_recv("close before replacement").await;
+            assert_eq!(close["method"], "textDocument/didClose");
+            assert_eq!(
+                close["params"],
+                json!({"textDocument":{"uri":uris[evicted]}})
+            );
+            send_revision(&mut io, &uris[evicted], 1, "already closed").await;
+            let open = io.expect_recv("open replacement").await;
+            assert_eq!(open["method"], "textDocument/didOpen");
+            let doc = &open["params"]["textDocument"];
+            assert_eq!(doc["version"], version);
+            assert_eq!(doc["text"], format!("fn f{index}() {{}}"));
+            if index == 1 {
+                assert_eq!(doc["uri"], uris[1]);
+                send_revision(&mut io, &uris[1], 1, "before close").await;
+            }
+            send_revision(&mut io, &doc["uri"], version, "current").await;
+        }
+        serve_until_shutdown(&mut io).await;
+    });
+    let manager = server.manager(base_config(dir.path()).with_wait_timeout(Duration::from_secs(2)));
+    let order = (0..64usize).map(|index| (index, "initial")).chain([
+        (0, "initial"),
+        (64, "current"),
+        (1, "current"),
+        (0, "initial"),
+    ]);
+    for (index, expected) in order {
+        let rows = manager.diagnostics(&paths[index]).await;
+        assert_eq!(rows.len(), 1, "document {index}");
+        assert_eq!(rows[0].message, expected, "document {index}");
+    }
     manager.shutdown().await;
 }

@@ -121,6 +121,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     // Early returns for other screens revoke the old question viewport.
     state.enable_question_tabs();
     let prior_question = state.question_page.take();
+    let prior_pointer = std::mem::take(&mut state.question_pointer);
     state.painted_tool = None;
     state.painted_delete = None;
     if let Some(menu) = &mut state.agent_menu {
@@ -258,6 +259,9 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
         }
     } else {
         draw_chat(frame, state, prior_question);
+        if prior_question.is_some() && prior_question == state.question_page {
+            state.question_pointer.keep_press(prior_pointer);
+        }
     }
     super::theme::colors::finish(frame, state.monochrome());
     state.debug.painted(start.elapsed());
@@ -493,6 +497,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
     state.question_page = prior_question;
     let (viewport, modals) = draw_frame(frame, state, true);
     state.question_page = modals.question;
+    state.question_pointer = modals.question_pointer;
     if modals.delete_visible {
         state.mark_delete_frame();
     }
@@ -564,6 +569,7 @@ struct Viewport {
 #[derive(Default)]
 struct ModalLayout {
     question: Option<QuestionPage>,
+    question_pointer: QuestionPointer,
     steer_visible: bool,
     secret_visible: bool,
     delete_visible: bool,
@@ -599,6 +605,7 @@ fn draw_frame(
             None,
             ModalLayout {
                 question: None,
+                question_pointer: Default::default(),
                 steer_visible: false,
                 secret_visible: false,
                 delete_visible: false,
@@ -3448,9 +3455,11 @@ fn render_modal_overlays(
     });
     // T101: drawn last so the ask-user form owns the screen when both it and a
     // permission prompt are somehow pending (the question keys win too).
-    let question = render_question_modal(frame, area, state, theme);
+    let mut question_pointer = QuestionPointer::default();
+    let question = render_question_modal(frame, area, state, theme, &mut question_pointer);
     ModalLayout {
         question,
+        question_pointer,
         steer_visible: false,
         secret_visible,
         delete_visible,
@@ -5992,6 +6001,107 @@ fn secret_modal_layout(
 // T101 ask-user question form
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QuestionTarget {
+    Tab(usize),
+    Choice(usize),
+}
+
+/// Coordinates only. A repaint keeps a press only when both the request
+/// viewport and the complete set of visible controls still match.
+#[derive(Debug, Default)]
+pub(super) struct QuestionPointer {
+    area: Rect,
+    targets: Vec<(Rect, QuestionTarget)>,
+    pressed: Option<(u16, u16)>,
+}
+
+impl QuestionPointer {
+    fn keep_press(&mut self, prior: Self) {
+        if self.area == prior.area && self.targets == prior.targets {
+            self.pressed = prior.pressed;
+        }
+    }
+
+    pub(super) fn inside(&self, x: u16, y: u16) -> bool {
+        self.area.contains(ratatui::layout::Position::new(x, y))
+    }
+
+    pub(super) fn target(&self, x: u16, y: u16) -> Option<QuestionTarget> {
+        let point = ratatui::layout::Position::new(x, y);
+        self.targets
+            .iter()
+            .find(|(rect, _)| rect.contains(point))
+            .map(|(_, target)| *target)
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.pressed = None;
+    }
+    pub(super) fn press(&mut self, x: u16, y: u16) {
+        self.pressed = Some((x, y));
+    }
+    pub(super) fn release(&mut self, x: u16, y: u16) -> Option<QuestionTarget> {
+        if self.pressed.take() != Some((x, y)) {
+            return None;
+        }
+        self.target(x, y)
+    }
+
+    fn bind(
+        &mut self,
+        inner: Rect,
+        visible: &[Line<'_>],
+        offset: usize,
+        tabs: Option<usize>,
+        ranges: &[std::ops::Range<usize>],
+    ) {
+        self.area = inner;
+        for (i, row) in visible.iter().enumerate() {
+            let logical = offset + i;
+            let y = inner.y + i as u16;
+            // At narrow widths the count replaces the tabs. A count,
+            // hidden labels and the Submit key hint are never targets.
+            if logical == 0 && tabs == Some(row.spans.len()) {
+                let mut x = inner.x;
+                for (tab, span) in row.spans.iter().enumerate() {
+                    let width = span.width() as u16;
+                    self.targets
+                        .push((Rect::new(x, y, width, 1), QuestionTarget::Tab(tab)));
+                    x += width;
+                }
+                continue;
+            }
+            let Some(choice) = ranges
+                .iter()
+                .position(|range| range.start >= offset && range.contains(&logical))
+            else {
+                continue;
+            };
+            // Exclude padding, errors and descriptions whose label has
+            // already scrolled out of view. Measure display cells, not bytes.
+            let mut start = None;
+            let mut x = inner.x;
+            let mut end = x;
+            for span in &row.spans {
+                let width = span.width() as u16;
+                let text = span.content.as_ref();
+                if !text.trim().is_empty() {
+                    start.get_or_insert(x + width - Span::raw(text.trim_start()).width() as u16);
+                    end = x + Span::raw(text.trim_end()).width() as u16;
+                }
+                x += width;
+            }
+            if let Some(start) = start.filter(|start| *start < end) {
+                self.targets.push((
+                    Rect::new(start, y, end - start, 1),
+                    QuestionTarget::Choice(choice),
+                ));
+            }
+        }
+    }
+}
+
 /// Render the active ask-user question form as a centered Copper Tide modal.
 /// The body scrolls to keep the highlighted row visible when the terminal is
 /// short; a `▲/▼ more` cue is appended to the title while content is clipped.
@@ -6000,6 +6110,7 @@ fn render_question_modal(
     area: Rect,
     state: &AppState,
     theme: &Theme,
+    pointer: &mut QuestionPointer,
 ) -> Option<QuestionPage> {
     let modal = state.pending_question.as_ref()?;
     if area.width < 12 || area.height < 5 {
@@ -6008,14 +6119,20 @@ fn render_question_modal(
     let width = area.width.saturating_sub(4).clamp(24, 88).min(area.width);
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
     let review = state.reviewing_questions();
+    let mut ranges = Vec::new();
     let (content, focus, required) = if review {
         let rows = question_review_lines(modal, inner_width, theme);
         let required = rows.len();
         (rows, (0, 1), required)
     } else {
-        let (mut rows, mut focus, mut required) = question_modal_layout(modal, inner_width, theme);
+        let (mut rows, mut focus, mut required) =
+            question_modal_layout(modal, inner_width, theme, &mut ranges);
         if let Some(tab) = state.question_tab() {
             rows.insert(0, question_tabs_line(modal, tab, inner_width, theme));
+            for range in &mut ranges {
+                range.start += 1;
+                range.end += 1;
+            }
             focus = (focus.0 + 1, focus.1 + 1);
             required += 1;
         }
@@ -6102,6 +6219,10 @@ fn render_question_modal(
         .skip(offset)
         .take(usize::from(inner.height))
         .collect();
+    if fits && !modal.submitting && state.view.mouse_capture {
+        let tabs = state.question_tab().map(|_| modal.questions.len() + 1);
+        pointer.bind(inner, &visible, offset, tabs, &ranges);
+    }
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);
     (fits && !modal.submitting).then_some(page)
 }
@@ -6252,7 +6373,7 @@ pub fn question_modal_lines(
     inner_width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    question_modal_layout(modal, inner_width, theme).0
+    question_modal_layout(modal, inner_width, theme, &mut Vec::new()).0
 }
 
 /// Layout result: the full wrapped content and the inclusive/exclusive line
@@ -6262,6 +6383,7 @@ fn question_modal_layout(
     modal: &QuestionModal,
     inner_width: usize,
     theme: &Theme,
+    ranges: &mut Vec<std::ops::Range<usize>>,
 ) -> (Vec<Line<'static>>, (usize, usize), usize) {
     let width = inner_width.max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -6358,6 +6480,7 @@ fn question_modal_layout(
             lines.extend(error_lines.iter().cloned());
             error_inserted = true;
         }
+        let hit_start = lines.len();
         let selected = draft.selected.contains(&index);
         let marker = match (question.multiple, selected) {
             (true, true) => "☑",
@@ -6404,6 +6527,7 @@ fn question_modal_layout(
                 lines.extend(desc_lines);
             }
         }
+        ranges.push(hit_start..lines.len());
         row_starts[index] = start;
         row_ends[index] = lines.len();
     }
@@ -6416,6 +6540,7 @@ fn question_modal_layout(
             lines.extend(error_lines.iter().cloned());
             error_inserted = true;
         }
+        let hit_start = lines.len();
         if modal.editing_custom {
             // Row title + a single-line text field with a visible caret. Long
             // input scrolls horizontally around the caret (unicode/wide safe).
@@ -6536,6 +6661,7 @@ fn question_modal_layout(
                 lines.extend(preview);
             }
         }
+        ranges.push(hit_start..lines.len());
         row_starts[other_index] = start;
         row_ends[other_index] = lines.len();
     }

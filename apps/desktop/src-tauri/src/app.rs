@@ -110,6 +110,7 @@ pub(crate) mod steering;
 pub use draft_picks::DraftSelection;
 pub(crate) mod local_context;
 pub(crate) mod mcp_apps;
+pub(crate) mod model_setup;
 mod move_review;
 pub(crate) mod request_draft;
 pub(crate) mod review_export;
@@ -757,6 +758,7 @@ struct Inner {
     project_approvals: project_approvals::Slot,
     pending_import: Option<session_imports::Review>,
     aside: Option<aside::Slot>,
+    model_setup: model_setup::Slot,
     goal_review: Option<goal::Ticket>,
     stats: Option<Box<stats::View>>,
     worker_review: Option<workers::Review>,
@@ -867,6 +869,7 @@ impl Inner {
             project_approvals: Default::default(),
             pending_import: None,
             aside: None,
+            model_setup: model_setup::Slot::default(),
             goal_review: None,
             stats: None,
             worker_review: None,
@@ -8114,6 +8117,16 @@ impl AppRuntime {
         preset: Option<ModelPresetInput>,
         target: Option<EffortTarget>,
     ) -> Result<WorkspaceSnapshot, String> {
+        self.switch_model(model_id, preset, target, None).await
+    }
+
+    async fn switch_model(
+        &self,
+        model_id: &str,
+        preset: Option<ModelPresetInput>,
+        target: Option<EffortTarget>,
+        approval: Option<&model_setup::Approval<'_>>,
+    ) -> Result<WorkspaceSnapshot, String> {
         let model_id = model_id.trim();
         if model_id.is_empty() {
             return Err("model id cannot be empty".to_owned());
@@ -8140,6 +8153,7 @@ impl AppRuntime {
                 // for Build; with a custom agent active a model pick resets to
                 // Build so the chosen chat model really takes effect.
                 if preset.is_none()
+                    && approval.is_none()
                     && runtime.model.id == model_id
                     && state.agent == DEFAULT_AGENT_ID
                 {
@@ -8167,6 +8181,7 @@ impl AppRuntime {
             .await?;
         }
         let mut rollback = None;
+        let mut key_receipt = None;
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
             let mode = {
@@ -8205,7 +8220,14 @@ impl AppRuntime {
             if !catalog_for(&runtime.loaded.paths).is_ok_and(|current|matches_route(&current)){
                 return Err(ROUTE_CHANGED.to_owned());
             }
-            if let Some(input) = &preset {
+            if let Some(setup) = approval {
+                {
+                    let state = self.inner.lock().await;
+                    setup.check(self, &state)?;
+                }
+                key_receipt = setup.save_key(&runtime)?;
+                rollback = Some(setup.save_preferences(&runtime.loaded.paths)?);
+            } else if let Some(input) = &preset {
                 let effort = input.validate(&runtime, model_id)?;
                 rollback = Some(ModelConfigEdit::save(&runtime.loaded.paths, Some(model_id), effort)?);
             } else {
@@ -8245,7 +8267,21 @@ impl AppRuntime {
                     return Err("The current configuration cannot apply this model preset.".to_owned());
                 }
             }
-            let active_session = self.inner.lock().await.session.clone();
+            if let Some(setup) = approval {
+                if !setup.verify(&new_runtime, rollback.as_ref(), key_receipt.as_ref()) {
+                    new_runtime.shutdown().await;
+                    return Err(ROUTE_CHANGED.to_owned());
+                }
+            }
+            let active_session = {
+                let state = self.inner.lock().await;
+                if approval.is_some_and(|setup| setup.check(self, &state).is_err()) {
+                    drop(state);
+                    new_runtime.shutdown().await;
+                    return Err(ROUTE_CHANGED.to_owned());
+                }
+                state.session.clone()
+            };
             // Reset the custom agent and old reasoning choices in the same
             // transaction as the model switch. No partial pick on failure.
             let updated_session = if let Some(session) = &active_session {
@@ -8266,7 +8302,7 @@ impl AppRuntime {
             // next launch start on the same model (opencode's last-used-model
             // behavior). A config write problem must not undo an otherwise
             // successful in-memory switch; surface it in the debug log only.
-            if preset.is_none() {
+            if preset.is_none() && approval.is_none() {
                 match self.paths_for(&new_runtime.workspace_root) {
                     Ok(paths) => {
                         if let Err(error) = persist_default_model(&paths, model_id) {
@@ -8309,6 +8345,11 @@ impl AppRuntime {
         if result.is_err() {
             if let Some(edit) = rollback {
                 edit.rollback();
+            }
+            if let Some(receipt) = key_receipt {
+                if !receipt.rollback().is_ok_and(|restored| restored) {
+                    tracing::warn!("Model setup could not restore the previous credential store");
+                }
             }
         }
         self.end_transition().await;

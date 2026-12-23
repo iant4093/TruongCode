@@ -1845,6 +1845,41 @@ pub async fn set_model(
     state.inner().set_model_for(&model_id, preset, target).await
 }
 
+/// Review the exact credential destination for the active chat or draft.
+#[tauri::command]
+pub(crate) async fn prepare_model_setup(
+    state: State<'_, Arc<AppRuntime>>,
+    provider: String,
+    model_id: String,
+    target: crate::app::EffortTarget,
+) -> Result<crate::app::model_setup::Preview, String> {
+    state
+        .inner()
+        .prepare_model_setup(&provider, &model_id, target)
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn complete_model_setup(
+    state: State<'_, Arc<AppRuntime>>,
+    review_id: uuid::Uuid,
+    api_key: Option<String>,
+) -> Result<WorkspaceSnapshot, String> {
+    state
+        .inner()
+        .complete_model_setup(review_id, api_key.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_model_setup(
+    state: State<'_, Arc<AppRuntime>>,
+    review_id: uuid::Uuid,
+) -> Result<(), String> {
+    state.inner().cancel_model_setup(review_id).await;
+    Ok(())
+}
+
 /// Rebuild the runtime for another project directory.
 #[tauri::command]
 pub async fn open_workspace(

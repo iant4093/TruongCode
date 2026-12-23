@@ -33,6 +33,12 @@ export function isTextField(el: Element | null | undefined): el is EditableField
   return false;
 }
 
+/** Password controls allow paste and caret operations, but their selected
+ * value must never flow to the app's clipboard helpers or a menu label. */
+export function isMaskedField(el: Element | null): boolean {
+  return el instanceof HTMLInputElement && el.type === 'password';
+}
+
 export interface FieldSelection extends TextRange {
   text: string;
   value: string;
@@ -40,7 +46,6 @@ export interface FieldSelection extends TextRange {
 
 /** Read + clamp the field's current selection (supports reversed selections). */
 export function readFieldSelection(el: EditableField): FieldSelection {
-  const value = el.value;
   let rawStart: number | null = null;
   let rawEnd: number | null = null;
   try {
@@ -50,12 +55,18 @@ export function readFieldSelection(el: EditableField): FieldSelection {
     rawStart = null;
     rawEnd = null;
   }
+  if (isMaskedField(el)) {
+    const start = rawStart ?? 0;
+    return { start, end: rawEnd ?? start, text: '', value: '' };
+  }
+  const value = el.value;
   const range = clampTextRange(value, rawStart ?? value.length, rawEnd ?? rawStart ?? value.length);
   return { ...range, text: value.slice(range.start, range.end), value };
 }
 
 /** Human label for the edit menu's aria-label (aria-label → placeholder → name). */
 export function fieldLabel(el: EditableField): string {
+  if (isMaskedField(el)) return 'Protected field';
   const label = el.getAttribute('aria-label') ?? '';
   const placeholder = el.getAttribute('placeholder') ?? '';
   const name = el.getAttribute('name') ?? '';
@@ -173,15 +184,21 @@ export function deleteFieldRange(
   return { value: expected.value, caret: expected.caret };
 }
 
-/** Copy the field's selected text to the clipboard. Resolves true on success. */
+function canCopyField(el: EditableField): boolean {
+  return el.isConnected && isTextField(el) && !isMaskedField(el) && !el.disabled && !el.closest('[inert]');
+}
+
+/** Recheck at dispatch, and again before a delayed clipboard fallback. */
 export async function copyFieldSelection(
   el: EditableField,
   range: TextRange,
 ): Promise<boolean> {
-  const safe = clampTextRange(el.value, range.start, range.end);
-  const selected = el.value.slice(safe.start, safe.end);
+  if (!canCopyField(el)) return false;
+  const { value, type } = el;
+  const safe = clampTextRange(value, range.start, range.end);
+  const selected = value.slice(safe.start, safe.end);
   if (selected.length === 0) return false;
-  return copyToClipboard(selected);
+  return copyToClipboard(selected, () => canCopyField(el) && el.type === type && el.value === value);
 }
 
 /**
@@ -192,10 +209,12 @@ export async function cutFieldSelection(
   el: EditableField,
   range: TextRange,
 ): Promise<boolean> {
-  const safe = clampTextRange(el.value, range.start, range.end);
+  if (!canCopyField(el) || el.readOnly) return false;
+  const { value, type } = el;
+  const safe = clampTextRange(value, range.start, range.end);
   if (safe.end === safe.start) return false;
   const copied = await copyFieldSelection(el, safe);
-  if (!copied) return false;
+  if (!copied || !canCopyField(el) || el.type !== type || el.readOnly || el.value !== value) return false;
   deleteFieldRange(el, safe);
   return true;
 }
@@ -252,15 +271,16 @@ export async function pasteIntoField(
   cachedText: string | null = null,
 ): Promise<PasteOutcome> {
   const owner = pasteTargets.get(el)?.owner;
-  const value = el.value;
+  const { value, type } = el;
   let text = cachedText;
   if (text === null) {
     text = await readClipboardText();
   }
   // The menu and clipboard read can outlive a composer or tab. Never
   // fall back to a plain insertion into a replacement field or draft.
-  if (owner !== pasteTargets.get(el)?.owner || (owner && (!el.isConnected || el.value !== value ||
-      el.readOnly || el.disabled || el.closest('[inert]') || el.dataset.composing))) return 'failed';
+  if (type !== el.type || owner !== pasteTargets.get(el)?.owner ||
+      ((owner || isMaskedField(el)) && (!el.isConnected || el.value !== value ||
+        el.readOnly || el.disabled || el.closest('[inert]') || el.dataset.composing))) return 'failed';
   if (text !== null) {
     if (text.length === 0) return 'empty';
     if (handleFieldPaste(el, text, range, null)) return 'ok';

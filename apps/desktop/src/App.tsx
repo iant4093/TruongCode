@@ -169,6 +169,8 @@ import {
   setCompaction,
   setGeneralModel,
   setModel,
+  completeModelSetup,
+  type ModelSetupReview,
   setMcpServerEnabled,
   setPermission,
   setPermissionHere,
@@ -364,6 +366,7 @@ import { MessageNav } from './components/MessageNav';
 import { adjacentPrompt, promptRows, scrollToPrompt, type PromptCursor } from './lib/messageNav';
 import { loadedLabel, loadedPromptLabel, moveTranscriptFocus, transcriptShortcuts } from './lib/transcript';
 import { HomeView, type HomeProject } from './components/HomeView';
+import type { PickerSearch } from './lib/modelSetup';
 import { ModelPickerDialog } from './components/ModelPickerDialog';
 import {
   changePreset,
@@ -1218,6 +1221,7 @@ interface AppState {
   worktreeStartupReport: WorktreeStartupReport | null;
   /** Searchable model picker dialog (T18): composer button, ⌘' or palette. */
   modelPickerOpen: boolean;
+  modelPickerRestore?: PickerSearch;
   /** Active Settings tab (controlled by App so the picker can deep-link Models/Providers). */
   settingsTab: SettingsTabId;
   settingsReveal?: SettingHit;
@@ -1674,6 +1678,17 @@ function sameSetupDraft(previous: AppState, board: AppState['board']): boolean {
     Number.isSafeInteger(board.activeSession.created_at) &&
     prior.activeSession.created_at === board.activeSession.created_at &&
     prior.activeSession.parent_id === board.activeSession.parent_id;
+}
+
+function samePickerOwner(previous: AppState, next: AppState) {
+  return previous.composerOwner === next.composerOwner &&
+    previous.preferences.activeTabId === next.preferences.activeTabId &&
+    previous.board.models === next.board.models && sameSelectionOwner(previous.board, next.board) &&
+    sameSetupDraft(previous, next.board);
+}
+
+function samePickerDraft(previous: AppState, next: AppState) {
+  return previous.draft === next.draft && samePickerOwner(previous, next);
 }
 
 function providerSetupBusy(s: AppState): boolean {
@@ -2346,8 +2361,13 @@ export function App() {
         !ownsSelection(next.board, next.selection))) {
       next = { ...next, selection: null };
     }
-    if (next.modelPickerOpen && (selectionOwnerChanged || pickerBlocked(next))) {
+    if (next.modelPickerOpen && (selectionOwnerChanged || pickerBlocked(next) ||
+        (prior.modelPickerOpen && !samePickerDraft(prior, next)))) {
       next = { ...next, modelPickerOpen: false };
+    }
+    if (next.modelPickerRestore && ((prior.modelPickerOpen && !next.modelPickerOpen) ||
+        !samePickerDraft(prior, next) || next.view !== 'workbench' || pickerBlocked(next))) {
+      next = { ...next, modelPickerRestore: undefined };
     }
     if (selectionOwnerChanged || prior.selection !== next.selection || prior.switchingEffort !== next.switchingEffort ||
         prior.view !== next.view || prior.pendingSessionId !== next.pendingSessionId ||
@@ -8725,10 +8745,14 @@ export function App() {
   }
 
   /** A synchronous refusal lets the composer keep an unaccepted @mention. */
-  function changeSelection(request: SelectionRequest, revision: number, slash?: AppState): boolean {
+  function changeSelection(
+    request: SelectionRequest, revision: number, slash?: AppState, search?: PickerSearch,
+    setup?: { reviewId: string; apiKey?: string },
+  ): boolean {
     flushPendingDeltas();
     const cur = ref.current;
     if (cur.selectionRevision !== revision || pickerBlocked(cur) || cur.modelPickerOpen ||
+        (setup && (request.kind !== 'model' || providerSetupBusy(cur) || !samePickerDraft(state, cur))) ||
         sendInFlightRef.current || mcpPromptBusyRef.current ||
         drainingRef.current === queueStorageKey(cur.board.activeSessionId)) return false;
     const { target, mode } = effortOwner(cur.board);
@@ -8736,11 +8760,13 @@ export function App() {
     if (!ownsSelection(cur.board, selection)) return false;
     update((s) => ({ ...s, selection }));
     if (ref.current.selection !== selection) return false;
-    void finishSelection(selection, slash);
+    void finishSelection(selection, slash, search, setup && completeModelSetup(setup.reviewId, setup.apiKey));
     return true;
   }
 
-  async function finishSelection(selection: ModelSelection, slash?: AppState): Promise<void> {
+  async function finishSelection(
+    selection: ModelSelection, slash?: AppState, search?: PickerSearch, setup?: Promise<WorkspaceSnapshot>,
+  ): Promise<void> {
     const { request, target } = selection;
     try {
       let snapshot: WorkspaceSnapshot;
@@ -8752,7 +8778,7 @@ export function App() {
           snapshot = await setAgent(request.agent, target);
           break;
         case 'model':
-          snapshot = await setModel(request.model, request.preset && {
+          snapshot = setup ? await setup : await setModel(request.model, request.preset && {
             workspace: target.workspace,
             session_id: target.session_id,
             provider: request.preset.provider,
@@ -8762,7 +8788,16 @@ export function App() {
       }
       const current = ref.current;
       if (current.selection !== selection) return;
+      // Once committed, reconcile a successful change even if the user has
+      // continued typing. applySelection only replaces model-owned fields.
+      if (setup && (!samePickerOwner(state, current) || request.kind !== 'model' ||
+          current.preferences.hiddenModels.includes(request.model) ||
+          snapshot.session?.created_at !== current.board.activeSession?.created_at ||
+          snapshot.models.filter((row) => row.id === request.model).length !== 1)) {
+        throw new Error('Stale model setup');
+      }
       const board = applySelection(current.board, selection, snapshot);
+      if (setup && board === current.board) throw new Error('Stale model setup');
       const draftEffort = board === current.board ? current.draftEffort
         : request.kind === 'restore' ? request.selection.effort
         : request.kind === 'model' && request.preset ? request.preset.effort ?? 'default' : undefined;
@@ -8789,12 +8824,18 @@ export function App() {
       }
     } catch (reason) {
       if (ref.current.selection !== selection) return;
-      update((s) => ({ ...s, selection: null }));
-      if (request.kind === 'restore') {
+      update((s) => ({
+        ...s, selection: null,
+        modelPickerRestore: search && samePickerDraft(state, s) && !s.modelPickerOpen ? search : undefined,
+      }));
+      if (setup) {
+        pushToast('error', 'Could not confirm the model change. Reopen Models and check providers again.',
+          { modelSwitch: true });
+      } else if (request.kind === 'restore') {
         pushToast('warning', 'The saved draft settings are unavailable. Check the model and agent before sending.');
       } else {
         const item = request.kind === 'agent' ? 'agent' : 'model';
-        pushToast('error', `Could not switch ${item}: ${describeError(reason)}`);
+        pushToast('error', `Could not switch ${item}: ${describeError(reason)}`, { modelSwitch: !!search });
       }
     }
   }
@@ -14087,14 +14128,34 @@ export function App() {
   }
 
   /** Picking a model closes the dialog and runs the existing `set_model` flow. */
-  function handleModelPickerSelect(modelId: string) {
+  function handleModelPickerSelect(modelId: string, search?: PickerSearch) {
     const cur = ref.current;
     if (!cur.modelPickerOpen || state.selectionRevision !== cur.selectionRevision || pickerBlocked(cur)) return;
     const shown = state.board.models.find((entry) => entry.id === modelId);
     if (!shown || cur.preferences.hiddenModels.includes(modelId) ||
         cur.board.models.find((entry) => entry.id === modelId)?.provider !== shown.provider) return;
     closeModelPicker(true);
-    void changeSelection({ kind: 'model', model: modelId, provider: shown.provider }, cur.selectionRevision);
+    void changeSelection({ kind: 'model', model: modelId, provider: shown.provider }, cur.selectionRevision,
+      undefined, search);
+  }
+
+  function currentModelSetup() {
+    const cur = ref.current;
+    return isTauri() && cur.modelPickerOpen && !pickerBlocked(cur) && !cur.setupReconfigure &&
+      cur.selectionRevision === state.selectionRevision && samePickerDraft(state, cur) &&
+      cur.preferences.hiddenModels === state.preferences.hiddenModels;
+  }
+
+  function commitModelSetup(review: ModelSetupReview, search: PickerSearch, apiKey?: string) {
+    const cur = ref.current;
+    const { model_id: model, provider } = review;
+    if (!currentModelSetup() || providerSetupBusy(cur) || cur.preferences.hiddenModels.includes(model) ||
+        model !== search.cursor.id || provider !== search.cursor.provider ||
+        cur.board.models.filter((row) => row.id === model).length !== 1 ||
+        cur.board.models.find((row) => row.id === model)?.provider !== provider) return false;
+    closeModelPicker(true);
+    return changeSelection({ kind: 'model', model, provider }, cur.selectionRevision,
+      undefined, search, { reviewId: review.review_id, apiKey });
   }
 
   /** Footer: Manage models → Settings → Models. */
@@ -21807,6 +21868,12 @@ export function App() {
 
       {state.modelPickerOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <ModelPickerDialog
+          key={state.selectionRevision}
+          restore={state.modelPickerRestore}
+          setup={isTauri() ? {
+            target: effortOwner(board).target, busy: providerSetupBusy(state),
+            current: currentModelSetup, commit: commitModelSetup,
+          } : undefined}
           pickerKeymap={currentKeymap}
           readingKeys={readingKeys}
           models={board.models}

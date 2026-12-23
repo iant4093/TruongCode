@@ -1,0 +1,204 @@
+// @vitest-environment jsdom
+import { act, createElement, StrictMode } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import {
+  ContextMenuHost, getContextMenuRequest, hideContextMenu, openGenericContextMenu,
+} from '../components/ContextMenu';
+import {
+  copyFieldSelection, cutFieldSelection, fieldLabel, pasteIntoField, readFieldSelection,
+} from '../lib/fieldEdit';
+
+const secret = 'synthetic-sensitive-field';
+const write = vi.fn();
+const read = vi.fn();
+const exec = vi.fn();
+const savedClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+const savedExec = Object.getOwnPropertyDescriptor(document, 'execCommand');
+let root: Root;
+let field: HTMLInputElement;
+const range = { start: 0, end: secret.length };
+const item = (id: string) => document.querySelector<HTMLButtonElement>('[data-menu-item="' + id + '"]');
+
+function open(keyboard = false) {
+  field.focus();
+  field.setSelectionRange(range.start, range.end);
+  act(() => {
+    field.dispatchEvent(keyboard
+      ? new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true })
+      : new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  });
+}
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const holder = document.createElement('div');
+  field = document.createElement('input');
+  field.type = 'password';
+  field.value = secret;
+  document.body.append(holder, field);
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+    writeText: write.mockReset().mockResolvedValue(undefined), readText: read.mockReset().mockResolvedValue('pasted'),
+  } });
+  Object.defineProperty(document, 'execCommand', { configurable: true, value: exec.mockReset().mockReturnValue(false) });
+  root = createRoot(holder);
+  act(() => root.render(createElement(StrictMode, {}, createElement(ContextMenuHost))));
+});
+
+afterEach(() => {
+  act(() => { hideContextMenu(); root.unmount(); });
+  document.body.replaceChildren();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  if (savedClipboard) Object.defineProperty(navigator, 'clipboard', savedClipboard);
+  else Reflect.deleteProperty(navigator, 'clipboard');
+  if (savedExec) Object.defineProperty(document, 'execCommand', savedExec);
+  else Reflect.deleteProperty(document, 'execCommand');
+});
+
+it.each(['pointer', 'keyboard'])('offers only Paste and Select all for a masked %s request', async (method) => {
+  field.setAttribute('aria-label', secret);
+  field.placeholder = secret;
+  field.name = secret;
+  open(method === 'keyboard');
+  expect(getContextMenuRequest()?.sections.flatMap((section) => section.items.map((row) => row.id)))
+    .toEqual(['paste', 'select-all']);
+  expect(fieldLabel(field)).toBe('Protected field');
+  expect(document.querySelector('[role=menu]')!.outerHTML).not.toContain(secret);
+  expect(readFieldSelection(field)).toEqual({ ...range, value: '', text: '' });
+  expect(document.activeElement).toBe(item('paste'));
+  expect(read).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
+  await act(async () => { item('select-all')!.click(); });
+  expect(document.activeElement).toBe(field);
+  expect([field.selectionStart, field.selectionEnd]).toEqual([0, secret.length]);
+  open(method === 'keyboard');
+  await act(async () => { item('paste')!.click(); });
+  expect(read).toHaveBeenCalledOnce();
+  expect(write).not.toHaveBeenCalled();
+  expect(field.value).toBe('pasted');
+  expect(document.activeElement).toBe(field);
+});
+
+it('refuses direct Cut or Copy without ever reading the hidden text or using a fallback', async () => {
+  const getter = vi.spyOn(field, 'value', 'get');
+  field.select();
+  expect(readFieldSelection(field)).toEqual({ ...range, text: '', value: '' });
+  expect(await copyFieldSelection(field, range)).toBe(false);
+  expect(await cutFieldSelection(field, range)).toBe(false);
+  expect(getter).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
+  expect(exec).not.toHaveBeenCalled();
+  expect(field.value).toBe(secret);
+});
+
+it.each(['copy', 'cut', 'paste'])('ignores a stale %s action after text becomes masked', async (id) => {
+  field.type = 'text';
+  open();
+  const command = item(id)!;
+  expect(command.disabled).toBe(false);
+  field.type = 'password';
+  await act(async () => { command.click(); });
+  expect(field.value).toBe(secret);
+  expect(write).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
+  expect(exec).not.toHaveBeenCalled();
+});
+
+it.each(['replacement', 'reveal'])('rejects a right-click selection that crossed a %s', (kind) => {
+  field.focus();
+  field.select();
+  act(() => {
+    field.dispatchEvent(new MouseEvent('pointerdown', { button: 2, bubbles: true }));
+    if (kind === 'replacement') {
+      field.remove();
+      field = document.createElement('input');
+      document.body.append(field);
+    }
+    field.type = 'text';
+    field.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  });
+  expect(getContextMenuRequest()).toBeNull();
+  expect(write).not.toHaveBeenCalled();
+  open();
+  expect(item('paste')).not.toBeNull();
+});
+
+it('does not reinstate clipboard actions when a masked field becomes visible mid-menu', async () => {
+  open();
+  field.type = 'text';
+  expect(item('copy')).toBeNull();
+  expect(item('cut')).toBeNull();
+  await act(async () => { item('paste')!.click(); });
+  expect(read).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
+  open();
+  await act(async () => { item('copy')!.click(); });
+  expect(write).toHaveBeenCalledExactlyOnceWith(secret);
+});
+
+it('does not expose a masked selection through the generic menu', () => {
+  field.focus();
+  const selection = vi.spyOn(window, 'getSelection');
+  act(() => { openGenericContextMenu({ x: 10, y: 12 }, document.body); });
+  expect(item('generic-copy')!.disabled).toBe(true);
+  expect(selection).not.toHaveBeenCalled();
+});
+
+it('discards a generic selection when its focused input becomes masked', async () => {
+  field.type = 'text';
+  field.focus();
+  const selection = document.getSelection()!;
+  vi.spyOn(selection, 'toString').mockReturnValue(secret);
+  act(() => { openGenericContextMenu({ x: 10, y: 12 }, document.body); });
+  expect(item('generic-copy')!.disabled).toBe(false);
+  field.type = 'password';
+  await act(async () => { item('generic-copy')!.click(); });
+  expect(write).not.toHaveBeenCalled();
+  expect(exec).not.toHaveBeenCalled();
+});
+
+it.each(['masked', 'edited', 'detached', 'readonly'])('does not delete a %s field after a delayed Cut', async (kind) => {
+  field.type = 'text';
+  let finish!: () => void;
+  write.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+  const result = cutFieldSelection(field, range);
+  if (kind === 'masked') field.type = 'password';
+  if (kind === 'edited') field.value = 'user edit';
+  if (kind === 'detached') field.remove();
+  if (kind === 'readonly') field.readOnly = true;
+  finish();
+  expect(await result).toBe(false);
+  expect(field.value).toBe(kind === 'edited' ? 'user edit' : secret);
+  expect(exec).not.toHaveBeenCalled();
+});
+
+it('does not fall back to a hidden textarea after the original text input becomes masked', async () => {
+  field.type = 'text';
+  let deny!: () => void;
+  write.mockReturnValueOnce(new Promise<void>((_, reject) => { deny = () => reject(new Error('Denied')); }));
+  const result = copyFieldSelection(field, range);
+  field.type = 'password';
+  deny();
+  expect(await result).toBe(false);
+  expect(exec).not.toHaveBeenCalled();
+});
+
+it.each(['masked', 'revealed', 'detached', 'edited', 'disabled', 'inert'])(
+  'rejects delayed Paste into a %s or replaced private control', async (kind) => {
+    if (kind === 'masked') field.type = 'text';
+    let finish!: (text: string) => void;
+    read.mockReturnValueOnce(new Promise<string>((resolve) => { finish = resolve; }));
+    const result = pasteIntoField(field, range);
+    if (kind === 'masked') field.type = 'password';
+    if (kind === 'revealed') field.type = 'text';
+    if (kind === 'detached') field.remove();
+    if (kind === 'edited') field.value = 'later';
+    if (kind === 'disabled') field.disabled = true;
+    if (kind === 'inert') field.setAttribute('inert', '');
+    finish('unwanted paste');
+    expect(await result).toBe('failed');
+    expect(field.value).toBe(kind === 'edited' ? 'later' : secret);
+    expect(exec).not.toHaveBeenCalled();
+  },
+);

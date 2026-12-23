@@ -6240,3 +6240,88 @@ async fn terminal_question_review_skip_never_sends_a_partial_custom_answer() {
         server.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_question_pointer_clicks_navigate_and_wheel_pages_never_submit() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let prompts = serde_json::json!({"questions":[
+            {"question":"Choose a workflow","options":[{"label":"READ_FILES"},{"label":"DESCRIBE_CHANGES"}]},
+            {"question":"Which destination?","options":[{"label":"SHOULD_NOT_INFER"},{"label":"EXPLICIT_DESTINATION"}]}
+        ]});
+        let cassette = root.path().join("questions.jsonl");
+        fs::write(&cassette, approval_cassette("question", prompts)).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if mini {
+            Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"test options\r");
+        term.wait("Question 1 of 2");
+        term.wait("DESCRIBE_CHANGES");
+        term.wait("\x1b[?25l");
+        // On a 120×30 terminal the tabs are on row 12, and the second
+        // answer is on row 17. Each click includes a buffered Enter.
+        for (column, row, marker) in [
+            (25, 17, "◉"),
+            (24, 12, "SHOULD_NOT_INFER"),
+            (25, 17, "◉"),
+            (31, 12, "Review answers"),
+        ] {
+            term.send(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m\r").as_bytes());
+            term.wait(marker);
+            term.wait("\x1b[?25l");
+            assert_eq!(server.request_count(), 1);
+        }
+        term.resize(10, 41);
+        term.wait("Review answers");
+        term.wait("DESCRIBE_CHANGES");
+        term.wait("PgDn to read");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[<65;11;6M\r");
+        term.wait("EXPLICIT_DESTINATION");
+        term.wait("Enter submit");
+        term.wait("\x1b[?25l");
+        term.resize(32, 112);
+        term.wait("Review answers");
+        term.wait("DESCRIBE_CHANGES");
+        term.wait("EXPLICIT_DESTINATION");
+        term.wait("Enter submit");
+        term.wait("\x1b[?25l");
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\r");
+        wait_for_approval_reply(&mut term, mini);
+        term.shutdown();
+        assert_eq!(server.request_count(), 2);
+        let requests = server.recorded_requests();
+        let body: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+        let answer = &body["messages"].as_array().unwrap().last().unwrap()["content"][0];
+        assert_eq!(answer["type"], "tool_result");
+        let result = answer["content"].as_str().unwrap();
+        assert!(
+            result.contains("\"Choose a workflow\"=\"DESCRIBE_CHANGES\""),
+            "{result}"
+        );
+        assert!(
+            result.contains("\"Which destination?\"=\"EXPLICIT_DESTINATION\""),
+            "{result}"
+        );
+        assert!(!result.contains("READ_FILES") && !result.contains("SHOULD_NOT_INFER"));
+        let primary = Pty::primary(&term.bytes);
+        for marker in [
+            "READ_FILES",
+            "DESCRIBE_CHANGES",
+            "SHOULD_NOT_INFER",
+            "EXPLICIT_DESTINATION",
+            "Review answers",
+        ] {
+            assert!(!primary.contains(marker), "{primary}");
+        }
+        server.shutdown().await;
+    }
+}

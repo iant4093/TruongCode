@@ -68,8 +68,15 @@ pub(super) fn draw(host: &mut Host, width: u16, height: u16) -> String {
 }
 
 async fn open(host: &mut Host) {
+    let start = Instant::now();
     assert_eq!(copy(host, CMD).await, None);
-    assert!(host.state.displayed_directory_copy().is_some());
+    assert!(
+        host.state.displayed_directory_copy().is_some(),
+        "directory review missing after {:?}, overlay installed = {}, draft intact = {}",
+        start.elapsed(),
+        matches!(host.state.overlay, Overlay::DirectoryCopy(_)),
+        host.state.composer.text() == CMD
+    );
     assert_eq!(host.state.composer.text(), CMD);
     assert!(!format!("{:?}", host.state.overlay).contains(NAME));
 }
@@ -435,4 +442,106 @@ async fn rejected_clipboard_write_keeps_the_command_without_echoing_an_error_pat
     private(&host);
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
+}
+
+fn single_worker() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+}
+
+// Hold the sole blocking thread. Virtual time spent here can only be
+// scheduler wait, never work on the directory itself.
+async fn occupy_worker() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let gate = tokio::task::spawn_blocking(move || {
+        started.send(()).unwrap();
+        let _ = blocked.recv();
+    });
+    ready.await.unwrap();
+    (release, gate)
+}
+
+#[test]
+fn temporary_metadata_queue_contention_keeps_directory_review_available() {
+    single_worker().block_on(async {
+        let provider = MockAnthropic::start().await;
+        let (_f, mut host) = fixture(&provider).await;
+        let (release, gate) = occupy_worker().await;
+        tokio::time::pause();
+        {
+            let mut opening = std::pin::pin!(copy(&mut host, CMD));
+            assert!(futures::poll!(opening.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(350)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                futures::poll!(opening.as_mut()).is_pending(),
+                "review expired before the metadata worker could start"
+            );
+            tokio::time::resume();
+            release.send(()).unwrap();
+            assert_eq!(opening.await, None);
+        }
+        gate.await.unwrap();
+        assert!(host.state.displayed_directory_copy().is_some());
+        assert_eq!(host.state.composer.text(), CMD);
+        assert_eq!(press(&mut host, confirm()), None);
+        let frame = draw(&mut host, 236, 24);
+        assert!(frame.contains("Ctrl+Y Copy path") && frame.contains(NAME));
+        let id = press(&mut host, confirm()).unwrap();
+        assert_eq!(
+            commit(&mut host, confirm(), id).await.as_deref(),
+            host.runtime.workspace_root.join(NAME).to_str()
+        );
+        private(&host);
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    });
+}
+
+#[test]
+fn queued_directory_confirmation_expires_or_rechecks_changed_access_before_copy() {
+    single_worker().block_on(async {
+        let provider = MockAnthropic::start().await;
+        for expire in [false, true] {
+            let (f, mut host) = fixture(&provider).await;
+            open(&mut host).await;
+            assert!(draw(&mut host, 236, 24).contains(NAME));
+            let ticket = press(&mut host, confirm()).unwrap();
+            let (release, gate) = occupy_worker().await;
+            tokio::time::pause();
+            {
+                let mut copying = std::pin::pin!(commit(&mut host, confirm(), ticket));
+                assert!(futures::poll!(copying.as_mut()).is_pending());
+                if expire {
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                    tokio::task::yield_now().await;
+                    assert_eq!(
+                        futures::poll!(copying.as_mut()),
+                        std::task::Poll::Ready(None)
+                    );
+                    tokio::time::resume();
+                    release.send(()).unwrap();
+                } else {
+                    f.write_global_config("[permissions]\nglob='deny'\n");
+                    tokio::time::advance(Duration::from_millis(350)).await;
+                    assert!(futures::poll!(copying.as_mut()).is_pending());
+                    tokio::time::resume();
+                    release.send(()).unwrap();
+                    assert_eq!(copying.await, None);
+                }
+            }
+            gate.await.unwrap();
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.state.composer.text(), CMD);
+            assert_eq!(commit(&mut host, confirm(), ticket).await, None);
+            assert!(!draw(&mut host, 236, 24).contains(NAME));
+            private(&host);
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    });
 }

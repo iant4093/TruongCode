@@ -52,6 +52,7 @@ import {
   cutFieldSelection,
   fieldLabel,
   findExternalLink,
+  isMaskedField,
   isOwnMenuSurface,
   isTerminalTarget,
   isTextField,
@@ -630,6 +631,8 @@ function buildEditRequest(
 ): { requestId: number; restoreFocus: () => void } {
   const isMac = isMacPlatform();
   const readOnly = field.readOnly || field.disabled;
+  const type = field.type;
+  const masked = isMaskedField(field);
   const sections = toContextSections(
     editMenuSections({
       hasSelection: range.end > range.start,
@@ -642,6 +645,7 @@ function buildEditRequest(
       cut: {
         restoreFocusOnSelect: false,
         onSelect: async () => {
+          if (masked || field.type !== type) return;
           const ok = await cutFieldSelection(field, range);
           if (!ok) {
             emitToast('error', 'Could not cut the selection.');
@@ -652,6 +656,7 @@ function buildEditRequest(
       copy: {
         restoreFocusOnSelect: true,
         onSelect: async () => {
+          if (masked || field.type !== type) return;
           const ok = await copyFieldSelection(field, range);
           if (!ok) emitToast('error', 'Could not copy the selection.');
         },
@@ -661,6 +666,7 @@ function buildEditRequest(
         onSelect: async () => {
           // Only an explicit Paste click reads the clipboard (Rust host command
           // first, navigator fallback) — never on menu open or app load.
+          if (field.type !== type || !field.isConnected || field.readOnly || field.disabled) return;
           const outcome = await pasteIntoField(field, range);
           if (outcome === 'failed') {
             emitToast('error', 'Could not paste from the clipboard.');
@@ -687,11 +693,14 @@ function buildEditRequest(
     menuId: 'edit-context-menu',
     testId: 'context-menu-edit',
     width: 228,
-    estimatedHeight: 150,
+    estimatedHeight: masked ? 88 : 150,
     anchor: field,
     fallbackFocus,
     restoreFocus: () => focusFieldRangeSafe(field, range),
-    sections,
+    sections: masked ? sections.map((section) => ({
+      ...section,
+      items: section.items.filter((item) => item.id !== 'cut' && item.id !== 'copy'),
+    })) : sections,
   });
   return {
     requestId,
@@ -791,13 +800,19 @@ export function openGenericContextMenu(
   point: ContextMenuPoint, target: Element, selectionAction?: ContextMenuItem,
   focusItem?: ContextMenuRequest['focusItem'],
 ): number {
-  const selectionText = window.getSelection()?.toString() ?? '';
+  // Some WebViews expose a focused input's selection even when the user
+  // opens the page menu elsewhere. Recheck its type again on activation.
+  const focus = document.activeElement;
+  const visible = () => !isMaskedField(focus) && !isMaskedField(target);
+  const selectionText = visible() ? window.getSelection()?.toString() ?? '' : '';
   const specs = genericMenuSections({ selectionText });
   const sections = toContextSections(specs, GENERIC_ICONS, {
     'generic-copy': {
       restoreFocusOnSelect: true,
       onSelect: async () => {
-        const ok = await copyToClipboard(selectionText);
+        if (!selectionText || !visible()) return;
+        const ok = isTextField(focus) || isTextField(target)
+          ? await copyToClipboard(selectionText, visible) : await copyToClipboard(selectionText);
         emitToast(ok ? 'success' : 'error', ok ? 'Copied.' : 'Could not copy the selection.');
       },
     },
@@ -850,7 +865,7 @@ export function ContextMenuHost({ onOpen }: { onOpen?: () => void }) {
   }, [request]);
 
   useEffect(() => {
-    let remembered: { el: EditableField; start: number; end: number } | null = null;
+    let remembered: { el: EditableField; type: string; start: number; end: number } | null = null;
 
     const onPointerDown = (event: PointerEvent) => {
       if (event.button !== 2) {
@@ -861,7 +876,7 @@ export function ContextMenuHost({ onOpen }: { onOpen?: () => void }) {
       const field = target?.closest('input, textarea');
       if (isTextField(field) && document.activeElement === field) {
         const selection = readFieldSelection(field);
-        remembered = { el: field, start: selection.start, end: selection.end };
+        remembered = { el: field, type: field.type, start: selection.start, end: selection.end };
       } else {
         remembered = null;
       }
@@ -884,8 +899,10 @@ export function ContextMenuHost({ onOpen }: { onOpen?: () => void }) {
       if (isTextField(field)) {
         event.preventDefault();
         event.stopPropagation();
-        openEditContextMenu(field, point, remembered);
+        const gesture = remembered;
         remembered = null;
+        if (gesture && (gesture.el !== field || gesture.type !== field.type)) return;
+        openEditContextMenu(field, point, gesture);
         return;
       }
 

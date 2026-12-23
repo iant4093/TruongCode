@@ -37256,6 +37256,7 @@ mod local_features;
 mod markdown_export;
 mod mcp_apps;
 mod model_choice;
+mod model_setup;
 mod move_review;
 mod opencode_settings;
 mod permission_settings;
