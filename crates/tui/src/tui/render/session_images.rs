@@ -13,6 +13,21 @@ use opencode_core::image::MAX_TOOL_RESULT_IMAGES;
 const ROWS: usize = 4;
 const WIDTH: usize = 16;
 
+/// Use the rendered rectangle, not the slot. Centering margins and
+/// transparent padding are inert in both the composer and transcript.
+pub(super) fn painted_cells(frame: &mut Frame, rect: Rect, theme: &Theme) -> Vec<(u16, u16)> {
+    let mut cells = Vec::new();
+    for y in rect.top()..rect.bottom() {
+        for x in rect.left()..rect.right() {
+            let cell = &frame.buffer_mut()[(x, y)];
+            if cell.symbol() == "▀" && (cell.fg != theme.surface || cell.bg != theme.surface) {
+                cells.push((x, y));
+            }
+        }
+    }
+    cells
+}
+
 struct Slot {
     row: usize,
     column: usize,
@@ -95,21 +110,9 @@ impl Layout {
                 visible.push(slot.source);
                 match cache.preview(state, slot.source) {
                     Some(Status::Ready(image)) => {
-                        render_thumbnail(frame, rect, image, theme);
+                        let bounds = render_thumbnail(frame, rect, image, theme);
                         if state.selectable_chat() {
-                            // Inspect at most 15 by 4 cells per ready image.
-                            // Centering margins and transparent padding stay inert.
-                            let mut cells = Vec::new();
-                            for y in rect.top()..rect.bottom() {
-                                for x in rect.left()..rect.right() {
-                                    let cell = &frame.buffer_mut()[(x, y)];
-                                    if cell.symbol() == "▀"
-                                        && (cell.fg != theme.surface || cell.bg != theme.surface)
-                                    {
-                                        cells.push((x, y));
-                                    }
-                                }
-                            }
+                            let cells = painted_cells(frame, bounds, theme);
                             if let Some(hit) = Painted::new(state, slot.source, image, cells) {
                                 hits.push(hit);
                             }

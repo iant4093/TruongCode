@@ -369,9 +369,7 @@ function WorkspaceFiles({
     for (const handler of Object.values(handlers)) {
       const select = handler.onSelect;
       handler.onSelect = () => {
-        if (anchor.isConnected && !anchor.closest('[hidden], [inert], [aria-disabled="true"]')) {
-          select();
-        }
+        if (current()) select();
       };
     }
     showContextMenu({
@@ -406,7 +404,7 @@ function WorkspaceFiles({
       anchor,
       header: { title: workspaceBasename(workspacePath), meta: 'Project folder' },
       sections: toContextSections(terminalOptions, {}, terminalMenuHandlers(editors, (id) => {
-        if (anchor.isConnected && !anchor.closest('[hidden], [inert]')) onOpenInEditor(null, id);
+        if (anchor.isConnected && !anchor.closest('[hidden], [inert]') && (canCopyPath?.() ?? true)) onOpenInEditor(null, id);
       })),
     });
   }

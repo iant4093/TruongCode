@@ -140,7 +140,16 @@ impl Projection {
         starts: &[usize],
         lines: &[Line<'_>],
     ) -> Option<Self> {
-        if !state.selectable_chat() || starts.is_empty() || area.width < 4 {
+        // A new chat can have only a staged preview. Keep its viewport
+        // identity even with no transcript rows to select or copy.
+        if !state.selectable_chat()
+            || area.width < 4
+            || starts.is_empty()
+                && state
+                    .prompt_images
+                    .as_ref()
+                    .is_none_or(|images| images.ready.is_empty())
+        {
             return None;
         }
         let session = state.session_id?;

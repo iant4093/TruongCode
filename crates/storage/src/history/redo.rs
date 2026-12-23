@@ -97,7 +97,7 @@ impl Recovery {
         // Recheck the entire ordered history including snapshot links,
         // original directory markers, agent and worker identity. Also reject
         // a snapshot taken since the undo, independently of message edits.
-        if RewindReview::read(tx, &self.after, self.boundary)?
+        if RewindReview::read(tx, &self.after, self.boundary, 0)?
             .0
             .revision
             != self.before

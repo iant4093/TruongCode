@@ -203,7 +203,7 @@ impl AppRuntime {
             let (new_runtime, bridge) = self.adopt_display_runtime(runtime);
             old = Some((
                 state.bridge.replace(bridge),
-                state.runtime.replace(Arc::clone(&new_runtime)),
+                state.replace_runtime(Arc::clone(&new_runtime)),
             ));
             new_runtime
         } else {

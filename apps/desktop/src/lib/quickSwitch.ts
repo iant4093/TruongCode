@@ -1,6 +1,11 @@
 import type { HomeSession } from '../contract';
 import { quickCandidates } from './homeQuick';
 import type { ReferenceInventory } from './sessionReference';
+import type { SearchTarget } from './search';
+
+export function quickMessageKey(target: SearchTarget): string {
+  return `message:${target.sessionId}:${target.createdAt}:${target.messageId}`;
+}
 
 export const QUICK_SCOPES = ['quick', 'sessions', 'projects', 'commands', 'archived'] as const;
 export type QuickScope = typeof QUICK_SCOPES[number];

@@ -972,53 +972,78 @@ pub(crate) fn load_messages_on(
     connection: &Connection,
     session_id: Uuid,
 ) -> Result<Vec<Message>, StorageError> {
+    let mut messages = Vec::new();
+    visit_messages_on(connection, session_id, |message| {
+        messages.push(message);
+        Ok(())
+    })?;
+    Ok(messages)
+}
+
+/// Visit each complete message in transcript order, including empty messages.
+/// Consumers that only need boundaries or a digest can drop old parts immediately.
+pub(crate) fn visit_messages_on(
+    connection: &Connection,
+    session_id: Uuid,
+    visit: impl FnMut(Message) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
     // One JOIN instead of one parts query per message (the old N+1 shape
     // executed 2,001 statements for a 2,000-message session). `LEFT JOIN`
     // keeps messages without parts as a single row with NULL part columns;
     // `ORDER BY m.seq, p.seq` yields messages in display order with each
-    // message's parts in stored order. Rows are only buffered lazily by
-    // `query_map`, so the join does not materialise the full transcript
-    // twice.
+    // message's parts in stored order. Borrow the current SQLite payload
+    // while decoding so attachments need no second copy of their JSON.
     let mut statement = connection.prepare(
         "SELECT m.id, m.role, m.created_at, p.kind, p.payload_json \
          FROM messages m LEFT JOIN message_parts p ON p.message_id = m.id \
          WHERE m.session_id = ?1 ORDER BY m.seq ASC, p.seq ASC",
     )?;
-    decode_message_rows(session_id, &mut statement, params![session_id.to_string()])
+    visit_message_rows(
+        session_id,
+        &mut statement,
+        params![session_id.to_string()],
+        visit,
+    )
 }
 
-fn decode_message_rows(
+pub(crate) fn decode_message_rows(
     session_id: Uuid,
     statement: &mut rusqlite::Statement<'_>,
     parameters: impl rusqlite::Params,
 ) -> Result<Vec<Message>, StorageError> {
-    let rows = statement.query_map(parameters, |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, Option<String>>(4)?,
-        ))
+    let mut messages = Vec::new();
+    visit_message_rows(session_id, statement, parameters, |message| {
+        messages.push(message);
+        Ok(())
     })?;
-    let mut messages: Vec<Message> = Vec::new();
+    Ok(messages)
+}
+
+fn visit_message_rows(
+    session_id: Uuid,
+    statement: &mut rusqlite::Statement<'_>,
+    parameters: impl rusqlite::Params,
+    mut visit: impl FnMut(Message) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    use rusqlite::types::ValueRef;
+    let mut rows = statement.query(parameters)?;
     let mut current: Option<(String, String, i64, Vec<MessagePart>)> = None;
-    for row in rows {
-        let (raw_id, raw_role, created_at, kind, payload_json) = row?;
+    while let Some(row) = rows.next()? {
+        let raw_id = row.get::<_, String>(0)?;
         let starts_new_message = current
             .as_ref()
             .is_some_and(|(current_id, _, _, _)| *current_id != raw_id);
         if starts_new_message {
             if let Some((id, role, created_at, parts)) = current.take() {
-                messages.push(finish_message(session_id, &id, &role, created_at, parts)?);
+                visit(finish_message(session_id, &id, &role, created_at, parts)?)?;
             }
         }
         if current.is_none() {
-            current = Some((raw_id, raw_role, created_at, Vec::new()));
+            current = Some((raw_id, row.get(1)?, row.get(2)?, Vec::new()));
         }
-        match (kind, payload_json) {
-            (Some(kind), Some(payload_json)) => {
-                let part: MessagePart = serde_json::from_str(&payload_json)?;
+        match (row.get::<_, Option<String>>(3)?, row.get_ref(4)?) {
+            (Some(kind), ValueRef::Text(payload_json)) => {
+                let part: MessagePart = serde_json::from_slice(payload_json)?;
                 if part.kind() != kind {
                     return Err(StorageError::InvalidData {
                         column: "message_parts.kind",
@@ -1029,7 +1054,7 @@ fn decode_message_rows(
                     parts.push(part);
                 }
             }
-            (None, None) => {}
+            (None, ValueRef::Null) => {}
             (kind, _) => {
                 return Err(StorageError::InvalidData {
                     column: "message_parts.kind",
@@ -1039,9 +1064,9 @@ fn decode_message_rows(
         }
     }
     if let Some((id, role, created_at, parts)) = current {
-        messages.push(finish_message(session_id, &id, &role, created_at, parts)?);
+        visit(finish_message(session_id, &id, &role, created_at, parts)?)?;
     }
-    Ok(messages)
+    Ok(())
 }
 
 /// Finish one message assembled from JOIN rows.

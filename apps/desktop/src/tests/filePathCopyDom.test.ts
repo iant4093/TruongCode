@@ -263,6 +263,8 @@ it.each(['hidden', 'workspace', 'watch', 'filter', 'owner'])('ignores a stale Fi
   if (change === 'filter') await filter('β');
   await menu(element(change === 'filter' ? '[role=option]' : '[role=treeitem]'));
   const action = pathAction();
+  const reveal = actions().find(item => item.id === 'file-reveal' || item.id === 'reveal');
+  expect(reveal).toBeDefined();
   act(() => hideContextMenu());
   if (change === 'hidden') { await files(0, workspace, false); await files(); }
   if (change === 'workspace') { await files(0, '/else'); await files(); }
@@ -270,6 +272,7 @@ it.each(['hidden', 'workspace', 'watch', 'filter', 'owner'])('ignores a stale Fi
   if (change === 'filter') { await filter('other'); await filter('β'); }
   if (change === 'owner') current = false;
   await invoke(action);
+  await invoke(reveal!);
   expect(writeText).not.toHaveBeenCalled();
   expect(notify).not.toHaveBeenCalled();
 });

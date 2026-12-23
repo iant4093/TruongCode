@@ -2,7 +2,7 @@
 //! previously admitted bytes. No path, URI or external renderer is involved.
 pub(super) mod session;
 
-use std::{io::Cursor, path::PathBuf};
+use std::{io::Cursor, path::PathBuf, sync::Arc};
 
 use super::state::AppState;
 use uuid::Uuid;
@@ -32,7 +32,7 @@ pub(super) struct PromptImages {
     batch: Uuid,
     pub(super) pending: Option<(Uuid, usize)>,
     pub(super) next: usize,
-    pub(super) ready: Vec<(usize, Thumbnail)>,
+    pub(super) ready: Vec<(usize, Arc<Thumbnail>)>,
 }
 
 impl std::fmt::Debug for PromptImages {
@@ -75,6 +75,18 @@ impl PromptImages {
 }
 
 impl AppState {
+    pub(super) fn staged_thumbnail(&self, index: usize) -> Option<&Arc<Thumbnail>> {
+        let images = self.prompt_images.as_ref()?;
+        if !self.can_preview_images() || !images.matches(self) {
+            return None;
+        }
+        images
+            .ready
+            .iter()
+            .find(|(slot, _)| *slot == index)
+            .map(|(_, image)| image)
+    }
+
     pub(super) fn can_preview_images(&self) -> bool {
         self.view.image_previews
             && self.has_files()

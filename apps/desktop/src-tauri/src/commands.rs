@@ -2388,8 +2388,12 @@ pub async fn open_in_terminal(
 pub async fn reveal_in_file_manager(
     state: State<'_, Arc<AppRuntime>>,
     path: Option<String>,
+    expected_workspace: String,
 ) -> Result<Option<crate::open_in::LaunchNotice>, String> {
-    state.inner().reveal_in_file_manager(path.as_deref()).await
+    state
+        .inner()
+        .reveal_in_file_manager(path, expected_workspace)
+        .await
 }
 
 /// T32: open a workspace-relative file/folder (or the workspace root) in an
@@ -2400,10 +2404,11 @@ pub async fn open_in_editor(
     state: State<'_, Arc<AppRuntime>>,
     path: Option<String>,
     editor: Option<String>,
+    expected_workspace: String,
 ) -> Result<Option<crate::open_in::LaunchNotice>, String> {
     state
         .inner()
-        .open_in_editor(path.as_deref(), editor.as_deref())
+        .open_in_editor(path, editor, expected_workspace)
         .await
 }
 

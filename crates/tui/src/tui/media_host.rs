@@ -48,6 +48,16 @@ impl Host {
         {
             return;
         }
+        if let Source::Staged(index) = source {
+            if !self.primary_route_current()
+                || !self
+                    .state
+                    .staged_thumbnail(index)
+                    .is_some_and(|ready| Arc::ptr_eq(ready, &image))
+            {
+                return;
+            }
+        }
         // Reuse the exact decoded pixels. No file, attachment, history
         // lookup or asynchronous selection may replace the clicked item.
         self.state
@@ -298,7 +308,7 @@ impl Host {
         if let Some(batch) = &mut self.state.prompt_images {
             batch.pending = None;
             if let Some(image) = preview {
-                batch.ready.push((index, image));
+                batch.ready.push((index, Arc::new(image)));
             }
         }
     }

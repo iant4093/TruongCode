@@ -5,7 +5,7 @@
 use super::Thumbnail;
 use crate::tui::{
     media::Source,
-    state::{AppState, ToolStatus, TranscriptEntry},
+    state::{stash::Stamp, AppState, ToolStatus, TranscriptEntry},
 };
 use opencode_core::image::{
     ALLOWED_IMAGE_TYPES, MAX_ENCODED_TOOL_IMAGE_LEN, MAX_TOOL_RESULT_IMAGES,
@@ -222,6 +222,14 @@ impl SessionImages {
 // the same image. Bound retained text and never include it in Debug.
 #[derive(PartialEq)]
 enum Origin {
+    // The stamp includes the pending batch id. It cannot resurrect
+    // matching filenames or capture encoded image data or draft text.
+    Staged {
+        draft: Stamp,
+        mode: opencode_core::AgentMode,
+        agent: Option<String>,
+        model: String,
+    },
     User(String),
     Tool(Option<Uuid>, String, Option<String>),
 }
@@ -252,7 +260,15 @@ fn origin(state: &AppState, source: Source) -> Option<Origin> {
                 name.clone(),
             ))
         }
-        Source::Staged(_) => None,
+        Source::Staged(index) => {
+            state.staged_thumbnail(index)?;
+            Some(Origin::Staged {
+                draft: state.stash_stamp(),
+                mode: state.mode,
+                agent: state.active_agent.clone(),
+                model: state.displayed_model().to_owned(),
+            })
+        }
     }
 }
 
@@ -295,15 +311,20 @@ impl Painted {
     }
 
     pub(in crate::tui) fn current(&self, state: &AppState) -> Option<(Source, Arc<Thumbnail>)> {
-        let cache = state.session_images.as_ref()?;
-        if !cache.current(state)
-            || !cache.visible.contains(&self.source)
-            || self.origin != origin(state, self.source)?
-        {
+        if self.origin != origin(state, self.source)? {
             return None;
         }
-        let Status::Ready(image) = cache.preview(state, self.source)? else {
-            return None;
+        let image = if let Source::Staged(index) = self.source {
+            state.staged_thumbnail(index)?
+        } else {
+            let cache = state.session_images.as_ref()?;
+            if !cache.current(state) || !cache.visible.contains(&self.source) {
+                return None;
+            }
+            let Status::Ready(image) = cache.preview(state, self.source)? else {
+                return None;
+            };
+            image
         };
         self.pixels
             .ptr_eq(&Arc::downgrade(image))

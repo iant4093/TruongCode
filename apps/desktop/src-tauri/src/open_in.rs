@@ -392,9 +392,15 @@ fn outside_error(raw: &str) -> String {
 /// canonical target (including symlink escapes) that is not under the
 /// canonical workspace root. Missing targets are clean errors.
 pub fn resolve_workspace_target(root: &Path, raw: Option<&str>) -> Result<WorkspaceTarget, String> {
+    // Keep the free-form resolver's historic treatment of whitespace. File
+    // rows and launch requests already carry literal, workspace-relative paths.
+    resolve_literal(root, raw.map(str::trim))
+}
+
+fn resolve_literal(root: &Path, raw: Option<&str>) -> Result<WorkspaceTarget, String> {
     let root =
         fs::canonicalize(root).map_err(|_| "The workspace folder is not available.".to_owned())?;
-    let raw = raw.map(str::trim).unwrap_or("");
+    let raw = raw.unwrap_or("");
     let is_root = raw.is_empty() || raw == ".";
     let canonical = if is_root {
         root.clone()
@@ -473,13 +479,75 @@ impl LaunchPlan {
     }
 }
 
+// Launch Services may treat a directory as an application or document.
+// Keep known packages on the selection path even if their metadata is
+// incomplete. NSWorkspace also recognizes registered custom package types.
+fn macos_package(target: &WorkspaceTarget) -> bool {
+    if !target.is_dir {
+        return false;
+    }
+    let path = &target.absolute;
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        if matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "app"
+                | "appex"
+                | "bundle"
+                | "pkg"
+                | "mpkg"
+                | "plugin"
+                | "prefpane"
+                | "workflow"
+                | "action"
+                | "scptd"
+                | "service"
+                | "osax"
+                | "wdgt"
+                | "saver"
+                | "qlgenerator"
+                | "xcodeproj"
+                | "xcworkspace"
+                | "playground"
+                | "framework"
+                | "kext"
+                | "xpc"
+                | "component"
+                | "mdimporter"
+                | "importer"
+                | "vst"
+                | "vst3"
+                | "au"
+                | "rtfd"
+                | "pages"
+                | "numbers"
+                | "key"
+        ) {
+            return true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Some(path) = path.to_str() else {
+            return true;
+        };
+        objc2::rc::autoreleasepool(|_| {
+            objc2_app_kit::NSWorkspace::sharedWorkspace()
+                .isFilePackageAtPath(&objc2_foundation::NSString::from_str(path))
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 fn system_open_plan(platform: Platform, target: &WorkspaceTarget) -> LaunchPlan {
     let absolute = target.absolute.as_os_str().to_os_string();
     match platform {
         Platform::Macos => {
             // `-t` opens a file with its default text editor; folders are
             // opened in Finder with plain `open <folder>`.
-            if target.is_dir {
+            if macos_package(target) {
+                LaunchPlan::new("open", [OsString::from("-R"), absolute])
+            } else if target.is_dir {
                 LaunchPlan::new("open", [absolute])
             } else {
                 LaunchPlan::new("open", [OsString::from("-t"), absolute])
@@ -506,7 +574,7 @@ pub fn reveal_plan(platform: Platform, target: &WorkspaceTarget) -> LaunchPlan {
     let absolute = target.absolute.as_os_str().to_os_string();
     match platform {
         Platform::Macos => {
-            if target.relative.is_empty() {
+            if target.relative.is_empty() && !macos_package(target) {
                 LaunchPlan::new("open", [absolute])
             } else {
                 LaunchPlan::new("open", [OsString::from("-R"), absolute])
@@ -816,50 +884,107 @@ pub(crate) fn select_windows_item(
     selection::outcome(status, || selection::alternative(root, path))
 }
 
-/// Resolve, plan and spawn a reveal for `raw` inside `root` (or the root when
-/// omitted). Blocks while spawning; callers run this on a worker thread.
-pub fn reveal_in_file_manager(
-    root: &Path,
-    raw: Option<&str>,
-) -> Result<Option<LaunchNotice>, String> {
-    let target = resolve_workspace_target(root, raw)?;
-    #[cfg(windows)]
-    {
-        windows_explorer(root, &windows_target(&target)?, true)
-    }
-    #[cfg(not(windows))]
-    spawn_plan(&reveal_plan(current_platform(), &target)).map(|()| None)
+/// Discovery may take long enough for an item to move, be replaced or
+/// become a symlink. Preserve both the literal request and physical target.
+pub(crate) struct Prepared {
+    root: PathBuf,
+    raw: Option<String>,
+    target: WorkspaceTarget,
+    identity: String,
+    editor: Option<(&'static str, Vec<DetectedEditor>)>,
 }
 
-/// Validate the editor id (when given), resolve the workspace target, detect
-/// installed editors, build the argv and spawn it. Blocks while spawning;
-/// callers run this on a worker thread.
-pub fn open_in_editor(
+const ITEM_CHANGED: &str = "The selected item changed. Open the menu again.";
+
+impl Prepared {
+    fn check(&self) -> Result<(), String> {
+        let current = resolve_literal(&self.root, self.raw.as_deref()).map_err(|_| ITEM_CHANGED)?;
+        if current != self.target
+            || crate::file_identity::stamp(&current.absolute, current.is_dir, true).as_deref()
+                != Some(self.identity.as_str())
+        {
+            return Err(ITEM_CHANGED.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn launch(self) -> Result<Option<LaunchNotice>, String> {
+        self.check()?;
+        let target = self.target;
+        #[cfg(windows)]
+        let target = windows_target(&target)?;
+        let Some((editor_id, detected)) = self.editor else {
+            #[cfg(windows)]
+            return windows_explorer(&self.root, &target, true);
+            #[cfg(not(windows))]
+            return spawn_plan(&reveal_plan(current_platform(), &target)).map(|()| None);
+        };
+        #[cfg(windows)]
+        if editor_id == "system" {
+            return windows_explorer(&self.root, &target, false);
+        }
+        let plan = launch_plan(current_platform(), &target, editor_id, &detected)?;
+        #[cfg(windows)]
+        let plan = LaunchPlan::new(
+            verified_windows_program(Path::new(&plan.program), &self.root)?,
+            plan.args,
+        );
+        spawn_plan(&plan).map(|()| None)
+    }
+}
+
+pub(crate) fn prepare_reveal(root: &Path, raw: Option<&str>) -> Result<Prepared, String> {
+    let target = resolve_literal(root, raw)?;
+    let identity =
+        crate::file_identity::stamp(&target.absolute, target.is_dir, true).ok_or(ITEM_CHANGED)?;
+    Ok(Prepared {
+        root: root.to_owned(),
+        raw: raw.map(str::to_owned),
+        target,
+        identity,
+        editor: None,
+    })
+}
+
+pub(crate) fn prepare_editor(
     root: &Path,
     raw: Option<&str>,
     editor: Option<&str>,
-) -> Result<Option<LaunchNotice>, String> {
+) -> Result<Prepared, String> {
     let platform = current_platform();
     let requested = editor.map(str::trim).filter(|id| !id.is_empty());
     if requested.is_some_and(|id| !is_known_editor(id)) {
         return Err(unknown_editor_error());
     }
-    let target = resolve_workspace_target(root, raw)?;
+    let mut plan = prepare_reveal(root, raw)?;
     let detected = detect_for_workspace(platform, &host_probe(platform), Some(root));
-    let editor_id = requested.unwrap_or_else(|| default_editor_id(&detected));
-    #[cfg(windows)]
-    let target = windows_target(&target)?;
-    #[cfg(windows)]
-    if editor_id == "system" {
-        return windows_explorer(root, &target, false);
-    }
-    let plan = launch_plan(platform, &target, editor_id, &detected)?;
-    #[cfg(windows)]
-    let plan = LaunchPlan::new(
-        verified_windows_program(Path::new(&plan.program), root)?,
-        plan.args,
-    );
-    spawn_plan(&plan).map(|()| None)
+    let editor_id = match requested {
+        Some(requested) => detected
+            .iter()
+            .find(|entry| entry.id == requested)
+            .map(|entry| entry.id)
+            .ok_or_else(unknown_editor_error)?,
+        None => default_editor_id(&detected),
+    };
+    plan.editor = Some((editor_id, detected));
+    Ok(plan)
+}
+
+/// Resolve and reveal a verified workspace item without a shell.
+pub fn reveal_in_file_manager(
+    root: &Path,
+    raw: Option<&str>,
+) -> Result<Option<LaunchNotice>, String> {
+    prepare_reveal(root, raw)?.launch()
+}
+
+/// Resolve and open a verified workspace item in an allowlisted editor.
+pub fn open_in_editor(
+    root: &Path,
+    raw: Option<&str>,
+    editor: Option<&str>,
+) -> Result<Option<LaunchNotice>, String> {
+    prepare_editor(root, raw, editor)?.launch()
 }
 
 /// Resolve a workspace target and return a small map of the installed editors
@@ -1278,6 +1403,45 @@ mod tests {
         assert!(!windows_select_item(&folder, false));
         assert!(windows_select_item(&folder, true));
         assert!(!windows_select_item(&target(root.path(), None), true));
+    }
+
+    #[test]
+    fn open_in_plans_preserve_literal_paths_and_reject_replacement() {
+        let root = fixture_root();
+        let path = " README.md";
+        // No fallback to the similarly named file when the exact row is gone.
+        assert!(prepare_editor(root.path(), Some(path), None).is_err());
+        assert!(prepare_reveal(root.path(), Some(path)).is_err());
+        fs::write(root.path().join(path), "selected").unwrap();
+        let reveal = prepare_reveal(root.path(), Some(path)).unwrap();
+        let edit = prepare_editor(root.path(), Some(path), Some("system")).unwrap();
+        assert_eq!(reveal.target.relative, path);
+        assert_eq!(edit.target, reveal.target);
+        reveal.check().unwrap();
+        edit.check().unwrap();
+        fs::rename(root.path().join(path), root.path().join("original")).unwrap();
+        fs::write(root.path().join(path), "replaced").unwrap();
+        assert_eq!(reveal.check().unwrap_err(), ITEM_CHANGED);
+        assert_eq!(edit.check().unwrap_err(), ITEM_CHANGED);
+    }
+
+    #[test]
+    fn open_in_macos_packages_are_always_revealed_including_the_root() {
+        let root = fixture_root();
+        for name in [
+            "Helper.ApP",
+            "Job.WORKFLOW",
+            "Code.xcworkspace",
+            "Data.bundle",
+        ] {
+            let dir = root.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            for item in [target(root.path(), Some(name)), target(&dir, None)] {
+                let expected = vec![OsString::from("-R"), item.absolute.clone().into_os_string()];
+                assert_eq!(reveal_plan(Platform::Macos, &item).args, expected);
+                assert_eq!(system_open_plan(Platform::Macos, &item).args, expected);
+            }
+        }
     }
 
     #[test]

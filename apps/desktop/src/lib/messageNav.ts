@@ -1,10 +1,14 @@
+import { findSnippet } from './find';
 import type { TurnView } from './ledger';
 import { historyContext } from './localContextHistory';
+
+type PromptTurn = Pick<TurnView, 'id' | 'request' | 'steerPending'>;
 
 export interface PromptRow {
   turnId: string;
   number: number;
   label: string;
+  createdAt: number | null;
 }
 
 export interface PromptCursor {
@@ -15,7 +19,7 @@ export interface PromptCursor {
 
 /** Follow visible user turns, including steers and image-only messages.
  * Background results and assistant-only history are not navigation targets. */
-export function promptRows(turns: readonly Pick<TurnView, 'id' | 'request' | 'steerPending'>[]): PromptRow[] {
+export function promptRows(turns: readonly PromptTurn[]): PromptRow[] {
   const rows: PromptRow[] = [];
   for (const turn of turns) {
     const prompt = turn.request;
@@ -25,17 +29,82 @@ export function promptRows(turns: readonly Pick<TurnView, 'id' | 'request' | 'st
     const text = (history?.prompt ?? prompt.text).trim().replace(/\s+/g, ' ');
     const label = text || history?.files[0]?.name || attachments[0]?.name ||
       (attachments.length ? 'Image attachment' : 'User message');
-    rows.push({ turnId: turn.id, number: rows.length + 1, label });
+    rows.push({ turnId: turn.id, number: rows.length + 1, label, createdAt: prompt.createdAt });
   }
   return rows;
 }
 
-/** The newest prompt is first in the picker. The number stays chronological. */
+/** Assistant deltas replace a turn but do not change its immutable request.
+ * Keep the picker rows stable until a prompt or its eligibility changes. */
+export function samePrompts(
+  previous: readonly PromptTurn[], next: readonly PromptTurn[],
+): boolean {
+  return previous === next || (previous.length === next.length && previous.every((turn, i) => {
+    const other = next[i]!;
+    return turn === other || (turn.id === other.id && turn.request === other.request &&
+      turn.steerPending === other.steerPending);
+  }));
+}
+
+/** Lowercasing can expand a letter (İ becomes i + dot). Index only
+ * the extra UTF-16 units so deep matches don't rescan an entire prompt. */
+function expansionOffsets(label: string, extra: number) {
+  if (!extra) return null;
+  const positions = new Uint32Array(extra);
+  let count = 0;
+  for (const match of label.matchAll(/[^\x00-\x7f]/gu)) {
+    const letter = match[0];
+    const width = letter.toLowerCase().length;
+    for (let n = letter.length; n < width; ++n) {
+      positions[count] = match.index + letter.length + count;
+      count++;
+    }
+    if (count === extra) break;
+  }
+  return positions;
+}
+
+function sourceUnit(offsets: Uint32Array, position: number) {
+  let low = 0;
+  let high = offsets.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (offsets[mid]! <= position) low = mid + 1;
+    else high = mid;
+  }
+  return position - low;
+}
+
+/** The newest prompt is first. Index the same visible text once per open
+ * picker, never the raw message or any local attachment bodies. */
+export function preparePromptSearch(rows: readonly PromptRow[]) {
+  const entries = rows.map((row) => {
+    const folded = row.label.toLowerCase();
+    const offsets = expansionOffsets(row.label, folded.length - row.label.length);
+    return { row, folded, offsets, ascii: !/[^\x00-\x7f]/.test(row.label) };
+  }).reverse();
+  return (query: string) => {
+    const needle = query.trim().replace(/\s+/g, ' ').toLowerCase();
+    const matches = [];
+    for (const { row, folded, offsets, ascii } of entries) {
+      const index = needle ? folded.indexOf(needle) : -1;
+      const numbered = `#${row.number}` === needle;
+      if (needle && index < 0 && !numbered) continue;
+      let start = Math.max(index, 0);
+      let end = index < 0 ? 0 : start + needle.length;
+      if (offsets && end) {
+        start = sourceUnit(offsets, start);
+        end = sourceUnit(offsets, end - 1) + 1;
+      }
+      const snippet = findSnippet(row.label, start, end, ascii ? 'ascii' : 'grapheme');
+      matches.push({ row, numbered, snippet });
+    }
+    return matches;
+  };
+}
+
 export function filterPrompts(rows: readonly PromptRow[], query: string): PromptRow[] {
-  const needle = query.trim().toLowerCase();
-  return rows.filter(({ number, label }) =>
-    !needle || label.toLowerCase().includes(needle) || `#${number}` === needle,
-  ).reverse();
+  return preparePromptSearch(rows)(query).map(({ row }) => row);
 }
 
 function visibleTargets(scroller: HTMLElement) {

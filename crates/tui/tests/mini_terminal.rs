@@ -537,6 +537,71 @@ fn session_thumbnails_only_render_inside_the_opted_in_regular_alternate_screen()
 }
 
 #[test]
+fn terminal_staged_thumbnail_click_keeps_the_draft_and_cached_pixels_private_after_file_removal() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            r#"{"image_previews":true}"#,
+        )
+        .unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root, url, &["--quiet", "--no-replay", "--color=always"])
+        } else {
+            Pty::launch_mode(root, url, &["tui", "--color=always"], None, None)
+        };
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        let file = root.join("project/private-staged.png");
+        image::RgbaImage::from_pixel(7, 6, image::Rgba([122, 30, 80, 255]))
+            .save(&file)
+            .unwrap();
+        term.send(b"/attach private-staged.png\r");
+        term.wait_for_draft_frame("1 staged");
+        term.wait_for_draft_frame("▀");
+        fs::remove_file(&file).unwrap();
+        term.send(b"\x1b[200~STILL_EDITING\x1b[201~");
+        term.wait_for_draft_frame("STILL_EDITING");
+        term.resize(35, 122);
+        term.wait("▀");
+        term.wait("private-staged.png");
+        term.wait_for_draft_frame("STILL_EDITING");
+        // The single attachment is centred above its label in both layouts.
+        term.send(b"\x1b[<0;61;30M\x1b[<0;61;30m");
+        term.wait("Attachments · 1 of 1");
+        term.wait("Staged #1 · private-staged.png");
+        term.wait("7×6");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        term.resize(37, 124);
+        term.wait("▀");
+        term.wait("private-staged.png");
+        term.wait_for_draft_frame("STILL_EDITING");
+        assert!(!file.exists());
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "private-staged",
+            "STILL_EDITING",
+            "Attachments · ",
+            "7×6",
+            "▀",
+        ] {
+            assert!(!public.contains(private), "mini={mini}: {private}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("iVBOR"));
+    }
+}
+#[test]
 fn terminal_thumbnail_click_selects_only_painted_pixels_and_mini_keeps_keyboard_fallback() {
     for mode in ["regular", "mini"] {
         let root = tempfile::tempdir().unwrap();

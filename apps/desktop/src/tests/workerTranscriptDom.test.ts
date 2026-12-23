@@ -2791,6 +2791,67 @@ describe('Local shell composer', () => {
   });
 });
 
+describe('Jump to a loaded prompt', () => {
+  async function show() {
+    await mount(true, false, 'build');
+    const scroller = container.querySelector<HTMLElement>('.workbench-scroll')!;
+    await act(async () => {
+      scroller.focus();
+      scroller.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'J', code: 'KeyJ', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    const input = container.querySelector<HTMLInputElement>('.message-nav input')!;
+    expect(document.activeElement).toBe(input);
+    return input;
+  }
+  const emit = (payload: AgentEvent) => act(async () => bridge.agentEvent?.({ payload }));
+  async function pick(input: HTMLInputElement) {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('.message-nav')).toBeNull();
+    return () => act(async () => { for (const frame of frames.splice(0)) frame(performance.now()); });
+  }
+  const marked = () => container.querySelector('[data-prompt-turn][aria-current="true"]');
+
+  it('preserves the selected request during fresh steers and assistant streaming', async () => {
+    const input = await show();
+    await emit({ type: 'steer_injected', session_id: owner.id, message_id: 'steer', text: 'Incoming message' });
+    await emit({ type: 'text_delta', session_id: owner.id, message_id: 'answer', delta: 'Thinking' });
+    expect(container.querySelector('.message-nav [aria-selected="true"]')?.textContent)
+      .toContain('Prompt 1 of 2 loaded');
+    const flush = await pick(input);
+    await flush();
+    expect(marked()?.getAttribute('data-turn-id')).toBe('turn-message');
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')!.value).toBe('My parent draft');
+    expectNoSubmissions();
+  });
+
+  it.each(['focus', 'prompt', 'approval'])('cancels delayed selection after a changed %s', async (change) => {
+    const input = await show();
+    const flush = await pick(input);
+    const draft = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    if (change === 'focus') {
+      await act(async () => { draft.focus(); });
+    } else if (change === 'prompt') {
+      await emit({ type: 'steer_injected', session_id: owner.id, message_id: 'message', text: 'Replaced request' });
+    } else {
+      await emit({ type: 'permission_requested', request: {
+        id: 'interrupt', session_id: owner.id, action: 'read', target: 'input.rs',
+      } });
+      await emit({ type: 'permission_resolved', request_id: 'interrupt', decision: 'deny' });
+    }
+    await flush();
+    expect(marked()).toBeNull();
+    if (change === 'focus') expect(document.activeElement).toBe(draft);
+    expect(draft.value).toBe('My parent draft');
+    expectNoSubmissions();
+  });
+});
+
 describe('Quick switcher and scoped actions', () => {
   const input = () => container.querySelector<HTMLInputElement>('.palette-search-input');
   const row = (label: string) => container.querySelector<HTMLElement>(`.palette-command-row[aria-label="${label}"]`);

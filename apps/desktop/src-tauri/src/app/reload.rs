@@ -176,7 +176,7 @@ impl AppRuntime {
                 .session
                 .as_ref()
                 .map(|row| Arc::new(build_runner(&runtime, row, &state.agent, state.mode)));
-            (state.bridge.replace(bridge), state.runtime.replace(runtime))
+            (state.bridge.replace(bridge), state.replace_runtime(runtime))
         };
         retire_runtime(old_bridge, old_runtime).await;
         Ok(())

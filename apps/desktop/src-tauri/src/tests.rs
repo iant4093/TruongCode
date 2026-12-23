@@ -17758,11 +17758,33 @@ async fn open_in_and_tree_ipc_commands_are_registered_and_guard_paths() {
         assert!(error.to_string().contains(expected), "{error}");
     }
 
+    // A stale request must fail before looking up a file in the new root.
+    for command in ["open_in_editor", "reveal_in_file_manager"] {
+        for request in [
+            json!({"path": "no-such-item"}),
+            json!({"expectedWorkspace": null, "path": "no-such-item"}),
+            json!({"expectedWorkspace": 5, "path": "no-such-item"}),
+        ] {
+            assert!(invoke_ipc(&webview, command, request).is_err());
+        }
+        for stale in ["", "wrong"] {
+            let error = invoke_ipc(
+                &webview,
+                command,
+                json!({"expectedWorkspace":stale,"path":"no-such-item"}),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("project changed"), "{error}");
+            assert!(!error.contains("no-such-item"));
+        }
+    }
+
     // Paths escaping the workspace are rejected over IPC before any spawn.
     let error = invoke_ipc(
         &webview,
         "reveal_in_file_manager",
-        json!({"path": "../outside.txt"}),
+        json!({"path": "../outside.txt", "expectedWorkspace":workspace}),
     )
     .expect_err("traversal rejected over IPC");
     assert!(
@@ -17772,7 +17794,7 @@ async fn open_in_and_tree_ipc_commands_are_registered_and_guard_paths() {
     let error = invoke_ipc(
         &webview,
         "reveal_in_file_manager",
-        json!({"path": "/etc/passwd"}),
+        json!({"path": "/etc/passwd","expectedWorkspace":workspace}),
     )
     .expect_err("absolute path rejected over IPC");
     assert!(
@@ -17783,7 +17805,7 @@ async fn open_in_and_tree_ipc_commands_are_registered_and_guard_paths() {
     let error = invoke_ipc(
         &webview,
         "open_in_editor",
-        json!({"path": "src/missing.ts", "editor": null}),
+        json!({"path": "src/missing.ts", "editor": null,"expectedWorkspace":workspace}),
     )
     .expect_err("missing target rejected over IPC");
     assert!(
@@ -17795,7 +17817,7 @@ async fn open_in_and_tree_ipc_commands_are_registered_and_guard_paths() {
     let error = invoke_ipc(
         &webview,
         "open_in_editor",
-        json!({"path": "README.md", "editor": "rm -rf /"}),
+        json!({"path": "README.md", "editor": "rm -rf /","expectedWorkspace":workspace}),
     )
     .expect_err("unknown editor rejected over IPC");
     let message = error.to_string();
@@ -37309,6 +37331,7 @@ mod mcp_apps;
 mod model_choice;
 mod model_setup;
 mod move_review;
+mod open_in;
 mod opencode_settings;
 mod permission_settings;
 mod project_approvals;

@@ -28,6 +28,8 @@
 use std::collections::HashMap;
 
 pub(crate) mod redo;
+mod replay;
+use replay::Boundary;
 
 use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::now_millis;
@@ -118,6 +120,14 @@ fn history_revision(
     // A message can be rewritten under the same id, even within the same
     // millisecond. Hash the ordered content without allocating another copy.
     serde_json::to_writer(&mut digest, &messages).map_err(StorageError::from)?;
+    Ok((digest_dirs(db, session, digest)?, messages))
+}
+
+fn digest_dirs(
+    db: &rusqlite::Connection,
+    session: Uuid,
+    mut digest: blake3::Hasher,
+) -> Result<blake3::Hash, HistoryError> {
     let mut dirs = db.prepare(
         "SELECT caller,workspace,directory FROM session_cwd WHERE session_id=?1
          UNION ALL
@@ -129,7 +139,7 @@ fn history_revision(
         let directory: [String; 3] = [row.get(0)?, row.get(1)?, row.get(2)?];
         serde_json::to_writer(&mut digest, &directory).map_err(StorageError::from)?;
     }
-    Ok((digest.finalize(), messages))
+    Ok(digest.finalize())
 }
 
 /// Inclusive range of messages that form one turn in a session's transcript.
@@ -214,15 +224,24 @@ pub fn starts_turn(message: &Message) -> bool {
 /// Resolve `message_id` to its inclusive turn range in `messages` (transcript
 /// order). Returns `None` when the message is not part of this transcript.
 pub fn locate_turn(messages: &[Message], message_id: Uuid) -> Option<MessageTurn> {
+    locate_range(messages, message_id, |m| m.id, starts_turn)
+}
+
+fn locate_range<T>(
+    messages: &[T],
+    message_id: Uuid,
+    id: impl Fn(&T) -> Uuid,
+    starts: impl Fn(&T) -> bool,
+) -> Option<MessageTurn> {
     let index = messages
         .iter()
-        .position(|message| message.id == message_id)?;
+        .position(|message| id(message) == message_id)?;
     let start = (0..=index)
         .rev()
-        .find(|&candidate| starts_turn(&messages[candidate]))
+        .find(|&candidate| starts(&messages[candidate]))
         .unwrap_or(0);
     let end = (start + 1..messages.len())
-        .find(|&candidate| starts_turn(&messages[candidate]))
+        .find(|&candidate| starts(&messages[candidate]))
         .map(|next| next - 1)
         .unwrap_or_else(|| messages.len().saturating_sub(1));
     Some(MessageTurn { start, end })
@@ -548,7 +567,7 @@ impl SqliteRepository {
     ) -> Result<RewindReview, HistoryError> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
-        let (review, _) = RewindReview::read(&transaction, expected, message_id)?;
+        let (review, _) = RewindReview::read(&transaction, expected, message_id, 0)?;
         transaction.commit()?;
         Ok(review)
     }
@@ -565,26 +584,23 @@ impl SqliteRepository {
     ) -> Result<(RewindReview, Vec<Message>), HistoryError> {
         let mut connection = self.lock()?;
         let db = connection.transaction()?;
-        let (review, mut messages) = RewindReview::read(&db, expected, message_id)?;
-        let start = messages
-            .len()
-            .checked_sub(window.count)
+        let (review, mut messages) = RewindReview::read(&db, expected, message_id, window.count)?;
+        let turn = window
+            .count
+            .checked_sub(review.removed_messages())
             .ok_or(HistoryError::StalePlan)?;
-        let turn = review.plan.turn.start;
-        let row = &messages[turn];
-        if turn < start
-            || row.id != message_id
+        let row = messages.get(turn).ok_or(HistoryError::StalePlan)?;
+        if row.id != message_id
             || row.session_id != expected.id
             || row.role != Role::User
             || text.trim().is_empty()
             || !matches!(row.parts.as_slice(),[MessagePart::Text{text:stored}] if stored==text)
-            || !window.matches(&messages[start..])
+            || !window.matches(&messages)
         {
             return Err(HistoryError::StalePlan);
         }
         db.commit()?;
         messages.truncate(turn);
-        messages.drain(..start);
         Ok((review, messages))
     }
 
@@ -603,11 +619,17 @@ impl SqliteRepository {
         session_id: Uuid,
         message_id: Uuid,
     ) -> Result<RewindPlan, HistoryError> {
-        let connection = self.lock()?;
-        ensure_session_exists(&connection, session_id)?;
-        let messages = load_messages_on(&connection, session_id)?;
-        let snapshots = load_snapshots_oldest_first_on(&connection, session_id)?;
-        let (plan, _) = rewind_span(session_id, message_id, &messages, snapshots)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        ensure_session_exists(&tx, session_id)?;
+        let mut index = Vec::new();
+        crate::repository::visit_messages_on(&tx, session_id, |m| {
+            index.push(Boundary::from(&m));
+            Ok(())
+        })?;
+        let snapshots = load_snapshots_oldest_first_on(&tx, session_id)?;
+        let (plan, _) = rewind_span(session_id, message_id, &index, snapshots)?;
+        tx.commit()?;
         Ok(plan)
     }
 
@@ -659,6 +681,11 @@ impl std::fmt::Debug for RewindWindow {
 }
 
 impl RewindWindow {
+    /// Number of database rows in the drawn window, including non-chat roles.
+    pub fn message_count(&self) -> usize {
+        self.count
+    }
+
     /// Include the next rows actually replayed, in transcript order.
     pub fn include(&mut self, messages: &[Message]) {
         for message in messages {
@@ -711,21 +738,22 @@ impl RewindReview {
         db: &rusqlite::Connection,
         expected: &SessionRecord,
         message: Uuid,
+        retain: usize,
     ) -> Result<(Self, Vec<Message>), HistoryError> {
         if expected.parent_id.is_some()
             || select_session(db, expected.id)?.as_ref() != Some(expected)
         {
             return Err(HistoryError::StalePlan);
         }
-        let (history, messages) = history_revision(db, expected.id)?;
+        let replay::Scan {
+            history,
+            index,
+            visible,
+        } = replay::scan(db, expected.id, retain)?;
         let snapshots = load_snapshots_oldest_first_on(db, expected.id)?;
         let mut digest = blake3::Hasher::new();
         digest.update(history.as_bytes());
-        let archived: bool = db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM session_archives WHERE session_id=?1 AND archived=1)",
-            [expected.id.to_string()],
-            |row| row.get(0),
-        )?;
+        let archived = replay::archived(db, expected.id)?;
         digest.update(&[u8::from(archived)]);
         serde_json::to_writer(
             &mut digest,
@@ -733,7 +761,7 @@ impl RewindReview {
         )
         .map_err(StorageError::from)?;
         serde_json::to_writer(&mut digest, &snapshots).map_err(StorageError::from)?;
-        let (plan, records) = rewind_span(expected.id, message, &messages, snapshots)?;
+        let (plan, records) = rewind_span(expected.id, message, &index, snapshots)?;
         // A worker can contribute an edit only to its original primary
         // chat. Bind the link and child identity, never its private transcript.
         if !records.is_empty() && db.table_exists(None, "worker_edits")? {
@@ -763,7 +791,7 @@ impl RewindReview {
                 plan,
                 revision: digest.finalize(),
             },
-            messages,
+            visible,
         ))
     }
 
@@ -771,7 +799,7 @@ impl RewindReview {
         &self,
         transaction: &rusqlite::Transaction<'_>,
     ) -> Result<RewindOutcome, HistoryError> {
-        if &Self::read(transaction, &self.source, self.message)?.0 != self {
+        if &Self::read(transaction, &self.source, self.message, 0)?.0 != self {
             return Err(HistoryError::StalePlan);
         }
         remove_span(transaction, &self.plan, self.source.clone())
@@ -781,13 +809,15 @@ impl RewindReview {
 fn rewind_span(
     session_id: Uuid,
     message_id: Uuid,
-    messages: &[Message],
+    messages: &[Boundary],
     snapshots: Vec<SnapshotRecord>,
 ) -> Result<(RewindPlan, Vec<SnapshotRecord>), HistoryError> {
-    let turn = locate_turn(messages, message_id).ok_or(HistoryError::MessageNotInSession {
-        session_id,
-        message_id,
-    })?;
+    let turn = locate_range(messages, message_id, |m| m.id, |m| m.starts).ok_or(
+        HistoryError::MessageNotInSession {
+            session_id,
+            message_id,
+        },
+    )?;
     let removed_message_ids: Vec<Uuid> = messages[turn.start..]
         .iter()
         .map(|message| message.id)

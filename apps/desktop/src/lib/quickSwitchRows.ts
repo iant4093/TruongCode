@@ -6,10 +6,7 @@ import { readSessionState, SESSION_STATE_STORAGE_KEY, type SessionUiState } from
 
 /** Intersect the live inventory with current visibility in shared preferences.
  * Never render stale titles while storage is missing or cannot be read. */
-export function useQuickSwitchRows(
-  enabled: boolean, archived: boolean, rows: readonly HomeSession[] | undefined,
-  inventory?: ReferenceInventory, blocked?: string,
-) {
+export function useQuickVisibility(enabled: boolean, archived = false) {
   const [stored, setStored] = useState<Pick<SessionUiState, 'hidden' | 'archived'> | null>(null);
   useLayoutEffect(() => {
     if (!enabled) {
@@ -29,6 +26,14 @@ export function useQuickSwitchRows(
       window.removeEventListener('focus', refresh);
     };
   }, [enabled, archived]);
+  return stored;
+}
+
+export function useQuickSwitchRows(
+  enabled: boolean, archived: boolean, rows: readonly HomeSession[] | undefined,
+  inventory?: ReferenceInventory, blocked?: string,
+) {
+  const stored = useQuickVisibility(enabled, archived);
   const status = !enabled ? null : blocked || (inventory?.loading ? 'Checking sessions…'
     : !stored || inventory?.error || !inventory?.source ? 'Could not verify these sessions.' : null);
   const filtered = useMemo(() => {

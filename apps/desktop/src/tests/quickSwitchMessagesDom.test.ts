@@ -1,0 +1,341 @@
+// @vitest-environment jsdom
+import { act, createElement, type ComponentProps } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { App } from '../App';
+import { CommandPalette } from '../components/CommandPalette';
+import type { SessionSearchHit } from '../contract';
+import { setFieldValue } from '../lib/fieldEdit';
+import { SEARCH_DEBOUNCE_MS, SEARCH_RESULT_LIMIT } from '../lib/search';
+import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
+import {
+  assistantMessage, MESSAGE_ID, MESSAGE_ID_2, NOW, SESSION_ID_2, session, snapshot, textPart, userMessage,
+} from './fixtures';
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+
+const here = 'C:/work/river';
+const current = session({ title: 'In progress' });
+const saved = { ...session({ id: SESSION_ID_2, title: 'A saved chat' }), workspace_path: here };
+const overview = { workspace_path: here, sessions: [saved],
+  projects: [{ path: here, name: 'river', session_count: 2, updated_at: NOW }] };
+const inventory = {
+  board: { workspacePath: here, sessions: [current, saved], activeSession: current },
+  source: overview, archived: [], hidden: [], pending: [], loading: false, error: false,
+};
+const match: SessionSearchHit & { archived: boolean } = {
+  ...saved, archived: false, match_count: 2, title_matches: 0, message_matches: 2, tool_matches: 0, score: 20,
+  snippets: [
+    { source: 'message', message_id: MESSAGE_ID, text: 'First riverstone', highlights: [{ start: 6, end: 16 }] },
+    { source: 'message', message_id: MESSAGE_ID_2, text: 'Next riverstone', highlights: [{ start: 5, end: 15 }] },
+  ],
+};
+const page = (hits = [match]) => ({ hits, archived_count: 0, hidden_count: 0 });
+const prompt = userMessage(MESSAGE_ID, 'First riverstone', NOW, saved.id);
+const reply = assistantMessage(MESSAGE_ID_2, [textPart('Next **riverstone**')], NOW + 1, saved.id);
+const opened = snapshot({ workspace_path: here, session: saved, sessions: [current, saved], messages: [prompt, reply] });
+const search = vi.fn<() => Promise<unknown>>();
+const load = vi.fn<() => Promise<unknown>>();
+const pick = vi.fn();
+const rows = () => [...host.querySelectorAll<HTMLElement>('.palette-message-row')];
+const active = () => host.querySelector<HTMLElement>('.palette-row.is-active');
+const input = () => host.querySelector<HTMLInputElement>('.palette-search-input')!;
+const status = () => host.querySelector('[data-find-status]')?.textContent;
+const calls = (cmd: string) => invoke.mock.calls.filter(([name]) => name === cmd).map(([, args]) => args);
+const key = (key: string, extra: KeyboardEventInit = {}) => act(async () => {
+  (document.activeElement ?? window).dispatchEvent(new KeyboardEvent('keydown', {
+    key, bubbles: true, cancelable: true, ...extra,
+  }));
+});
+const type = (value: string) => act(async () => setFieldValue(input(), value, value.length));
+const flush = () => act(async () => { await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS + 80); });
+const render = (options: Partial<ComponentProps<typeof CommandPalette>> = {}) => act(async () => {
+  root.render(createElement(CommandPalette, {
+    inventory, mode: 'quick', sessions: [saved], workspacePath: here, commands: [], searchFiles: async () => [],
+    onOpenFile: vi.fn(), onCommand: vi.fn(), onDismiss: vi.fn(), onOpenSession: vi.fn(), onOpenMessage: pick,
+    ...options,
+  }));
+});
+async function open() {
+  await act(async () => root.render(createElement(App)));
+  await key('o', { ctrlKey: true, code: 'KeyO' });
+  await type('riverstone');
+  await flush();
+  expect(rows()).toHaveLength(2);
+}
+
+let host: HTMLDivElement;
+let root: Root;
+const scroll = Element.prototype.scrollIntoView;
+const scrollTo = Element.prototype.scrollTo;
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame'] });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  Element.prototype.scrollIntoView = vi.fn();
+  Element.prototype.scrollTo = vi.fn();
+  localStorage.clear();
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+  pick.mockReset();
+  load.mockReset().mockResolvedValue(opened);
+  search.mockReset().mockResolvedValue(page());
+  invoke.mockReset().mockImplementation(async (name) => {
+    switch (name) {
+      case 'bootstrap': return snapshot({ workspace_path: here, session: current, sessions: [current, saved] });
+      case 'get_home_overview': return overview;
+      case 'list_projects': return overview.projects;
+      case 'get_session_archives': return {};
+      case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+      case 'search_workspace_files': case 'list_empty_sessions': case 'prune_empty_sessions':
+      case 'pending_questions': case 'pending_secret_requests': return [];
+      case 'search_sessions': return search();
+      case 'cancel_session_search': case 'cancel_workspace_file_search': return null;
+      case 'open_session_anywhere': return load();
+      default: throw new Error('Unexpected native command ' + name);
+    }
+  });
+});
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  localStorage.clear();
+  Element.prototype.scrollIntoView = scroll;
+  Element.prototype.scrollTo = scrollTo;
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  expect(invoke.mock.calls.filter(([name]) => ['new_session', 'send_prompt', 'cancel_turn', 'open_workspace',
+    'read_workspace_file', 'load_session', 'reply_permission'].includes(name))).toEqual([]);
+});
+
+it('opens the exact saved reply, ignores held Enter and returns to the same result with fresh checks', async () => {
+  await open();
+  expect(active()).toBe(rows()[0]);
+  expect(rows().map((row) => row.querySelector('mark')?.textContent)).toEqual(['riverstone', 'riverstone']);
+  await key('ArrowDown');
+  expect(active()).toBe(rows()[1]);
+  await key('Enter', { repeat: true });
+  expect(load).not.toHaveBeenCalled();
+  await key('Enter');
+  expect(calls('open_session_anywhere')).toEqual([{
+    sessionId: saved.id, expectedWorkspace: here, expectedCreatedAt: saved.created_at,
+  }]);
+  expect(document.activeElement).toBe(host.querySelector('.find-input'));
+  expect(status()).toBe('2 of 2');
+  await key('Enter', { repeat: true });
+  expect(status()).toBe('2 of 2');
+  const back = host.querySelector<HTMLButtonElement>('[aria-label="Return to Quick switcher"]')!;
+  await key('Tab', { shiftKey: true });
+  expect(document.activeElement).toBe(back);
+  search.mockResolvedValue(page([{ ...match, snippets: [...match.snippets].reverse() }]));
+  await act(async () => back.click());
+  expect(document.activeElement).toBe(input());
+  expect(input().value).toBe('riverstone');
+  expect(rows()).toEqual([]);
+  await flush();
+  expect(search).toHaveBeenCalledTimes(2);
+  expect(active()).toBe(rows()[0]);
+  expect(active()?.textContent).toContain('Next riverstone');
+  await key('Escape');
+  expect(input()).toBeNull();
+  expect(Object.values(localStorage).join('')).not.toContain('riverstone');
+});
+
+it.each(['changed chat', 'missing message', 'hidden during open'])('discards the jump for %s', async (change) => {
+  let resolve!: (v: unknown) => void;
+  load.mockImplementation(() => new Promise((done) => { resolve = done; }));
+  await open();
+  await act(async () => rows()[1]!.click());
+  if (change === 'hidden during open') localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [saved.id] }));
+  await act(async () => resolve(change === 'changed chat' ? { ...opened, session: { ...saved, created_at: NOW } } :
+    change === 'missing message' ? { ...opened, messages: [prompt] } : opened));
+  expect(load).toHaveBeenCalledTimes(1);
+  expect(host.querySelector('.find-bar')).toBeNull();
+});
+
+it('checks live filters and keyboard choice, including silent changes before click and storage events', async () => {
+  const hidden = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const archived = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const pending = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [hidden], archived: [archived] }));
+  await render({ inventory: { ...inventory, hidden: [current.id], pending: [pending] }, pinnedIds: [saved.id] });
+  await type('  riverstone ');
+  expect(search).not.toHaveBeenCalled();
+  await flush();
+  expect(calls('search_sessions')).toEqual([{
+    workspace: here, query: 'riverstone', limit: SEARCH_RESULT_LIMIT,
+    request: { consumer: expect.stringMatching(/^[a-f0-9-]{36}$/), sequence: expect.any(Number) },
+    visibility: { hidden: [hidden], archived: [archived], pinned: [saved.id], omitted: [current.id, pending],
+      showArchived: false, showHidden: false },
+  }]);
+  await key('ArrowDown');
+  await act(async () => {
+    rows()[1]!.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true, cancelable: true }));
+  });
+  expect(pick).not.toHaveBeenCalled();
+  await key('Enter');
+  expect(pick).toHaveBeenCalledExactlyOnceWith({
+    sessionId: saved.id, workspace: here, createdAt: saved.created_at, messageId: MESSAGE_ID_2, query: 'riverstone',
+  }, overview);
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [saved.id] }));
+  await act(async () => rows()[1]!.click());
+  expect(pick).toHaveBeenCalledTimes(1);
+  expect(rows()).toHaveLength(0);
+  await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY })); });
+  expect(rows()).toHaveLength(0);
+  await flush();
+  // Reject even a host response that ignores the new exclusion.
+  expect(rows()).toHaveLength(0);
+  await key('Enter');
+  expect(pick).toHaveBeenCalledTimes(1);
+});
+
+it('runs only for ordinary unprefixed All text in a verified project and suppresses IME', async () => {
+  await render();
+  for (const q of [' ', '🦀', '🦀'.repeat(201), '> riverstone', '@session:' + saved.id, saved.id,
+    'riverstone.ts:4:2', 'riverstone.ts#L20']) {
+    await type(q);
+    await flush();
+  }
+  await act(async () => { input().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  await type('riverstone');
+  await flush();
+  await key('Enter', { isComposing: true });
+  expect(search).not.toHaveBeenCalled();
+  await act(async () => { input().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  await flush();
+  expect(rows()).toHaveLength(2);
+  for (const id of ['sessions', 'projects', 'commands', 'archived']) {
+    await act(async () => host.querySelector<HTMLButtonElement>('#quick-switch-' + id)!.click());
+    await flush();
+    expect(rows()).toHaveLength(0);
+  }
+  expect(search).toHaveBeenCalledTimes(1);
+  expect(pick).not.toHaveBeenCalled();
+});
+
+it('allocates a single consumer only at dispatch when randomUUID is absent', async () => {
+  const fill = vi.fn((bytes: Uint8Array) => bytes.fill(0x42));
+  vi.stubGlobal('crypto', { getRandomValues: fill });
+  await render();
+  await type('never dispatched');
+  await type(' ');
+  await flush();
+  expect(fill).not.toHaveBeenCalled();
+  await type('riverstone');
+  await flush();
+  await type('stone');
+  await flush();
+  expect(fill).toHaveBeenCalledOnce();
+  expect(calls('search_sessions').map(({ request }) => request)).toEqual([1, 2].map((sequence) => ({
+    sequence, consumer: '42424242-4242-4242-8242-424242424242',
+  })));
+});
+
+it('cancels only the current consumer, ignores late hits and preserves a deliberate file selection', async () => {
+  let resume!: (value: unknown) => void;
+  search.mockImplementationOnce(() => new Promise((resolve) => { resume = resolve; }));
+  let fresh!: (value: unknown) => void;
+  search.mockImplementationOnce(() => new Promise((resolve) => { fresh = resolve; }));
+  const file = vi.fn();
+  await render({ onOpenFile: file, searchFiles: async () => ['a', 'b'].map((p) => ({
+    name: p + '.ts', path: p + '.ts', dir: '',
+  })) });
+  await type('old riverstone');
+  await flush();
+  await type('riverstone');
+  await flush();
+  const [first, next] = calls('search_sessions');
+  expect(first.request.consumer).toBe(next.request.consumer);
+  expect(next.request.sequence).toBeGreaterThan(first.request.sequence);
+  expect(calls('cancel_session_search')).toEqual([{ request: first.request }]);
+  await key('ArrowDown');
+  expect(active()?.textContent).toContain('b.ts');
+  await act(async () => fresh(page()));
+  expect(rows()).toHaveLength(2);
+  await act(async () => resume(page([])));
+  expect(rows()).toHaveLength(2);
+  await key('Enter');
+  expect(file).toHaveBeenCalledExactlyOnceWith('b.ts');
+  expect(pick).not.toHaveBeenCalled();
+});
+
+it('withdraws the exact outstanding request when a project is replaced or the menu closes', async () => {
+  let resume!: (value: unknown) => void;
+  search.mockImplementation(() => new Promise((resolve) => { resume = resolve; }));
+  await render();
+  await type('riverstone');
+  await flush();
+  await render({ workspacePath: '/elsewhere' });
+  expect(calls('cancel_session_search')).toEqual([{ request: calls('search_sessions')[0].request }]);
+  await act(async () => resume(page()));
+  await flush();
+  expect(search).toHaveBeenCalledTimes(1);
+  expect(rows()).toHaveLength(0);
+  await render();
+  await flush();
+  await act(async () => root.render(null));
+  expect(calls('cancel_session_search')).toHaveLength(2);
+  await act(async () => resume(page()));
+  expect(rows()).toHaveLength(0);
+});
+
+it('shows neither unfiltered results nor foreign, stale, hidden, malformed, tool or summary text', async () => {
+  await render();
+  const first = match.snippets[0]!;
+  const forbidden = [
+    [match],
+    page([{ ...match, workspace_path: '/other' }]),
+    page([{ ...match, created_at: 1 }]),
+    page([{ ...match, updated_at: 1 }]),
+    page([{ ...match, id: MESSAGE_ID }]),
+    page([{ ...match, parent_id: current.id }]),
+    page([{ ...match, archived: true }]),
+    page([{ ...match, title_matches: 1 }]),
+    page([{ ...match, snippets: [{ ...first, source: 'tool' }] }]),
+    page([{ ...match, snippets: [{ ...first, message_id: undefined }] }]),
+    page([{ ...match, snippets: [{ ...first, text: 'First riverstone'.repeat(16) }] }]),
+    page([match, match]),
+  ];
+  for (const [index, invalid] of forbidden.entries()) {
+    search.mockResolvedValueOnce(invalid);
+    await type('riverstone' + index);
+    await flush();
+    expect(rows()).toEqual([]);
+    expect(host.textContent).not.toContain('First riverstone');
+  }
+  expect(search).toHaveBeenCalledTimes(forbidden.length);
+});
+
+it('bounds live results, renders excerpts as text and never transfers a pick to another owner', async () => {
+  const hits = Array.from({ length: 12 }, (_, i) => ({
+    ...match, id: String(70000000 + i) + '-1111-4111-8111-111111111111', title: 'Saved ' + i,
+    snippets: [{ ...match.snippets[0]!, text: '<b>🦀 riverstone</b>', highlights: [{ start: 6, end: 16 }] }],
+  }));
+  const options = (rows: typeof hits) => ({
+    sessions: rows, inventory: { ...inventory, board: { ...inventory.board, sessions: rows },
+      source: { ...overview, sessions: rows } },
+  });
+  search.mockResolvedValue(page(hits));
+  await render(options(hits));
+  await type('riverstone');
+  await flush();
+  expect(rows()).toHaveLength(8);
+  expect(rows()[0]!.querySelector('b')).toBeNull();
+  expect(rows()[0]!.textContent).toContain('<b>🦀 riverstone</b>');
+  await key('ArrowDown');
+  expect(active()).toBe(rows()[1]);
+  const newer = hits.map((hit) => ({ ...hit, created_at: NOW + 1 }));
+  search.mockResolvedValue(page(newer));
+  await render(options(newer));
+  await flush();
+  expect(rows()).toHaveLength(8);
+  expect(active()).toBeNull();
+  await key('Enter');
+  expect(pick).not.toHaveBeenCalled();
+});

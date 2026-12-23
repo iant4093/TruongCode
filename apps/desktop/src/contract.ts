@@ -4784,8 +4784,8 @@ export type FileLaunchNotice = 'selection_unconfirmed' | null | void;
  * is null) in Finder / File Explorer / the Linux file manager. Path-guarded
  * and argv-only in Rust; never accepts an absolute path from here.
  */
-export function revealInFileManager(path: string | null = null): Promise<FileLaunchNotice> {
-  return invoke<FileLaunchNotice>('reveal_in_file_manager', { path });
+export function revealInFileManager(path: string | null, expectedWorkspace: string): Promise<FileLaunchNotice> {
+  return invoke<FileLaunchNotice>('reveal_in_file_manager', { path, expectedWorkspace });
 }
 
 /**
@@ -4794,10 +4794,11 @@ export function revealInFileManager(path: string | null = null): Promise<FileLau
  * The host re-validates the path and editor id; argv only.
  */
 export function openInEditor(
-  path: string | null = null,
-  editor: string | null = null,
+  path: string | null,
+  editor: string | null,
+  expectedWorkspace: string,
 ): Promise<FileLaunchNotice> {
-  return invoke<FileLaunchNotice>('open_in_editor', { path, editor });
+  return invoke<FileLaunchNotice>('open_in_editor', { path, editor, expectedWorkspace });
 }
 
 // ---------------------------------------------------------------------------

@@ -78,7 +78,9 @@ import { pickerAliases } from '../lib/pickerNavigation';
 import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
 import type { HomeOverview, HomeSession, WorkspaceFileMatch } from '../contract';
 import { useProjectChats, type PaletteInventory, type ProjectDrill } from '../lib/paletteProject';
-import { edgeScope, SCOPE_LABELS, type QuickScope } from '../lib/quickSwitch';
+import { edgeScope, quickMessageKey, SCOPE_LABELS, type QuickScope } from '../lib/quickSwitch';
+import { useQuickMessages } from '../lib/quickSwitchMessages';
+import type { SearchTarget } from '../lib/search';
 import { useQuickSwitchRows } from '../lib/quickSwitchRows';
 import { QUICK_RESULTS, quickScopeId, QuickSwitchTabs } from './QuickSwitchTabs';
 import {
@@ -280,7 +282,11 @@ export function CommandPalette({
   onOpenFile,
   searchFiles,
   workspacePath,
+  restoreMessage,
+  onOpenMessage,
 }: {
+  restoreMessage?: SearchTarget;
+  onOpenMessage?: (target: SearchTarget, source: HomeOverview) => void;
   onOpenWorker?: (choice: WorkerChoice) => void;
   onOpenSetting?: (setting: SettingHit) => void;
   onOpenHistory?: (hit: ClosedHit, query: string) => void;
@@ -310,13 +316,19 @@ export function CommandPalette({
   /** T69: workspace file search (injectable for tests); defaults to the Tauri command. */
   searchFiles?: (query: string, limit: number) => Promise<WorkspaceFileMatch[]>;
 } & PaletteScope) {
-  const [query, changeText] = useState('');
-  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const returning = mode === 'quick' && restoreMessage?.workspace === workspacePath ? restoreMessage : undefined;
+  const [query, changeText] = useState(returning?.query ?? '');
+  const [activeKey, setActiveKey] = useState<string | null>(() => returning ? quickMessageKey(returning) : null);
   const [drill, setDrill] = useState<ProjectDrill | null>(null);
   const [retry, setRetry] = useState(0);
   const [scope, setScope] = useState<QuickScope | null>(null);
   const restore = useRef<ProjectDrill | null>(null);
   const composing = useRef(false);
+  const [composingQuery, setComposingQuery] = useState(false);
+  function setComposing(active: boolean) {
+    composing.current = active;
+    setComposingQuery(active);
+  }
   const returnedWithBackspace = useRef(false);
   function setQuery(text: string) {
     changeText(text);
@@ -384,6 +396,12 @@ export function CommandPalette({
   );
 
   const fileQuery = fileTarget.query;
+  const messages = useQuickMessages(
+    showQuickActions && onOpenMessage && !projectBlocked && !prefix && !composingQuery &&
+      !trimmedQuery.startsWith('@') && !parseSessionReference(trimmedQuery) && fileTarget.line === undefined
+      ? trimmedQuery : '',
+    workspacePath, inventory, pinnedIds,
+  );
 
   // T69: ask the host only when there is a query; debounce typing and ignore
   // responses that arrive after the query changed or the dialog closed.
@@ -425,7 +443,12 @@ export function CommandPalette({
       archived, recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked, showLanguageServers, inventory,
       verifySelection, scoped.filtered, restoreChat, showQuickActions],
   );
-  const entries = results.entries;
+  // Keep every existing row in place as message results arrive. A return
+  // restores just the query and exact key and always requests fresh hits.
+  const entries = useMemo(() => messages.rows.length ? [...results.entries, ...messages.rows] : results.entries,
+    [results.entries, messages.rows]);
+  const order: PaletteGroup[] = messages.pending || messages.failed || messages.rows.length
+    ? [...results.order, 'message'] : results.order;
   const sections = useMemo(() => paletteSectionStarts(entries), [entries]);
   const checkingClosed = currentMode === 'closed' && closedSearch?.checking === true;
 
@@ -443,8 +466,9 @@ export function CommandPalette({
     // Commands appended to All need a deliberate pick. Never let Enter run
     // one while the user is waiting for file results or after a late miss.
     const first = firstSelectableIndex(entries);
+    if (entries[first]?.kind === 'message' && filesLoading) return -1;
     return showQuickActions && entries[first]?.kind === 'command' ? -1 : first;
-  }, [entries, activeKey, checkingClosed, restoreChat, showQuickActions]);
+  }, [entries, activeKey, checkingClosed, restoreChat, showQuickActions, filesLoading]);
   const activeEntry = activeIndex >= 0 ? entries[activeIndex] : undefined;
   const activeOptionId = activeEntry ? optionDomId(paletteEntryKey(activeEntry)) : undefined;
 
@@ -453,7 +477,8 @@ export function CommandPalette({
   // Keep the selected chat's identity even if a refresh removes it. Never
   // transfer Enter to the next row until a fresh selection or query.
   useLayoutEffect(() => {
-    if (!activeKey && activeEntry && (drill || (activeEntry.kind === 'session' && (activeEntry.reference || activeEntry.verified)))) {
+    if (!activeKey && activeEntry && (drill || activeEntry.kind === 'message' ||
+        (activeEntry.kind === 'session' && (activeEntry.reference || activeEntry.verified)))) {
       setActiveKey(selectionKey(activeEntry));
     }
     const origin = restore.current;
@@ -529,6 +554,11 @@ export function CommandPalette({
       onCommand(entry.command.id);
     } else if (entry.kind === 'worker') {
       onOpenWorker?.(entry.choice);
+    } else if (entry.kind === 'message') {
+      const input = inputRef.current;
+      if (inventory?.source && input?.isConnected && input.value.trim() === entry.target.query && messages.current(entry)) {
+        onOpenMessage?.(entry.target, inventory.source);
+      }
     } else if (entry.kind === 'closed' || entry.kind === 'recent') {
       onOpenHistory?.(entry.hit, trimmedQuery);
     } else if (entry.kind === 'setting') {
@@ -632,8 +662,10 @@ export function CommandPalette({
   const filtered = query.trim().length > 0;
   // While the first file search is in flight an empty command/session list is
   // not "no matches" yet — the subtle Files loading row is shown instead.
-  const nothing = entries.length === 0 && !checkingClosed && !(fileQuery && filesLoading);
+  const nothing = entries.length === 0 && !checkingClosed && !(fileQuery && filesLoading) &&
+    !messages.pending && !messages.failed;
   const headings: Record<PaletteGroup, string> = {
+    message: 'Messages in this project',
     worker: 'Chat and workers',
     closed: 'Recently closed',
     recent: 'Recent chats',
@@ -716,6 +748,21 @@ export function CommandPalette({
           <span className="palette-row-label">{file.name}</span>
           <span className="palette-row-meta palette-file-dir">{file.dir || './'}</span>
           {position && <span className="palette-row-meta palette-file-point">{position.label}</span>}
+        </div>
+      );
+    }
+    if (entry.kind === 'message') {
+      return (
+        <div key={key} {...common} onClick={(event) => {
+          if (!event.button && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) execute(entry);
+        }}>
+          <span className="palette-row-icon" aria-hidden="true"><MessageSquare size={15} /></span>
+          <span className="palette-message-body">
+            <span className="palette-row-label" dir="auto">{entry.title}</span>
+            <span className="palette-message-excerpt" dir="auto">
+              {entry.parts.map((part, i) => part.match ? <mark key={i}>{part.text}</mark> : part.text)}
+            </span>
+          </span>
         </div>
       );
     }
@@ -815,6 +862,8 @@ export function CommandPalette({
               switcher && SCOPE_LABELS[selected] + (restoreChat
                 ? '. Choose a session with the arrow keys. Enter restores and opens it.'
                 : '. Use Tab to change search scope.'),
+              switcher && selected === 'quick' && onOpenMessage && !projectBlocked &&
+                'Type two or more characters to search saved messages in this project.',
               sections.length > 1 && (mac ? 'Option' : 'Alt') + ' and Up or Down jump between sections.',
               drill && 'Backspace in an empty search returns to projects.',
             ].filter(Boolean).join(' ') || undefined}
@@ -822,13 +871,14 @@ export function CommandPalette({
             aria-autocomplete="list"
             aria-controls={LISTBOX_ID}
             aria-activedescendant={activeOptionId}
-            placeholder={hint}
+            placeholder={switcher && selected === 'quick' && onOpenMessage && !projectBlocked
+              ? 'Search projects, sessions, messages, files and settings' : hint}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={handleInputKeydown}
-            onCompositionStart={() => { composing.current = true; }}
-            onCompositionEnd={() => { composing.current = false; }}
-            onBlur={() => { composing.current = false; }}
+            onCompositionStart={() => setComposing(true)}
+            onCompositionEnd={() => setComposing(false)}
+            onBlur={() => setComposing(false)}
             autoComplete="off"
             autoCorrect="off"
             autoCapitalize="off"
@@ -912,14 +962,18 @@ export function CommandPalette({
                 Clear search
               </button>}
             </div>
-          ) : results.order.map((kind) => {
+          ) : order.map((kind) => {
             const rows = entries.filter((entry) => entry.kind === kind);
             const searchState = kind === 'file' && fileQuery && (filesLoading || filesError !== null);
-            if (!rows.length && !searchState) return null;
+            if (!rows.length && !searchState && kind !== 'message') return null;
             const headingId = `command-palette-${kind}s-heading`;
             return (
               <div key={kind} className={`palette-section palette-${kind}s`} role="group" aria-labelledby={headingId}>
                 <div className="palette-section-heading" id={headingId}>{headings[kind]}</div>
+                {kind === 'message' && messages.pending &&
+                  <div className="palette-files-status" role="status">Searching messages…</div>}
+                {kind === 'message' && messages.failed &&
+                  <div className="palette-files-status is-error" role="status">Couldn’t verify message results.</div>}
                 {searchState && (filesLoading ? (
                   <div className="palette-files-status" role="status">Searching files…</div>
                 ) : (

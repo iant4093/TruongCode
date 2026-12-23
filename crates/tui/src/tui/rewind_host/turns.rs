@@ -24,7 +24,6 @@ pub(in crate::tui::app) struct Receipt {
     model: ModelSpec,
     provider: Arc<dyn Provider>,
     original: RewindWindow,
-    rows: usize,
     reused: Option<Stamp>,
 }
 
@@ -117,6 +116,9 @@ impl Host {
             .len()
             .checked_add(preview.review().removed_messages())
             .ok_or(STALE)?;
+        if rows != original.message_count() {
+            return Err(STALE);
+        }
         let result = self
             .runtime
             .snapshot_manager
@@ -155,7 +157,6 @@ impl Host {
             model: config.model.clone(),
             provider: config.provider.clone(),
             original,
-            rows,
             reused: reuse.map(|_| self.state.stash_stamp()),
         });
         self.state.turn_redo = Some(id);
@@ -257,20 +258,9 @@ impl Host {
         // Validate the exact old fingerprint before any restored row is drawn.
         let repo = self.runtime.repository.clone();
         let expected = session.clone();
-        let mini = self.state.mini_replay.is_some();
         let restored = tokio::task::spawn_blocking(move || {
-            let mut rows = if mini {
-                repo.load_replay_messages(expected.id, receipt.rows).ok()?
-            } else {
-                repo.load_messages(expected.id).ok()?
-            };
-            let start = rows.len().checked_sub(receipt.rows)?;
-            rows.drain(..start);
-            let mut replay = RewindWindow::default();
-            replay.include(&rows);
-            (replay == receipt.original
-                && repo.get_session(expected.id).ok()?.as_ref() == Some(&expected))
-            .then_some(rows)
+            repo.replay_reviewed_window(&expected, &receipt.original)
+                .ok()
         })
         .await
         .ok()

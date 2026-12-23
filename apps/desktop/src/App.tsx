@@ -378,7 +378,7 @@ import type { QuickOpenScope, TabScope } from './lib/quickOpen';
 import { FindBar } from './components/FindBar';
 import { McpPicker } from './components/McpPicker';
 import { MessageNav } from './components/MessageNav';
-import { adjacentPrompt, promptRows, scrollToPrompt, type PromptCursor } from './lib/messageNav';
+import { adjacentPrompt, promptRows, samePrompts, scrollToPrompt, type PromptCursor, type PromptRow } from './lib/messageNav';
 import { loadedLabel, loadedPromptLabel, moveTranscriptFocus, transcriptShortcuts } from './lib/transcript';
 import { HomeView, type HomeProject } from './components/HomeView';
 import type { PickerSearch } from './lib/modelSetup';
@@ -904,6 +904,7 @@ import type { TerminalLeaderConfig } from './lib/terminalLeader';
 import {
   FALLBACK_OPEN_IN_EDITORS,
   OPEN_IN_INVALID_EDITOR_TOAST,
+  defaultOpenInEditor,
   openInFailureToast,
   isExternalTerminal,
   platformKind,
@@ -1369,7 +1370,7 @@ interface AppState {
   navigation: NavigationHistory;
   navigating: boolean;
   mcpPickerOpen: boolean;
-  messageNavSession: string | null;
+  messageNavSession: { id: string; rows: PromptRow[]; anchor: HTMLElement | null } | null;
   artifactLibrary: ArtifactOwner | null;
   workerActivity: { owner: WorkerOwner; anchor: HTMLElement; revision: number } | null;
   sessionJobs: SessionJobsReview | null;
@@ -1390,6 +1391,8 @@ interface AppState {
   findQuery: string;
   /** One-shot address from a verified full-text search result. */
   findMessage?: string;
+  /** Only the typed query and target. Fresh visibility is required on return. */
+  quickMatch?: SearchTarget;
   findIndex: number;
   findTotal: number;
   findRects: FindOverlayRect[];
@@ -1908,6 +1911,13 @@ function workerReviewBlocked(s: AppState, reviewing = false) {
     s.secretEditor || s.secretReview || s.setupFromComposer || s.sendingTurnId || s.findOpen || s.selection ||
     s.switchingEffort || s.worktreeBusy || s.undoing || s.redoing || s.rewinding || s.compacting || s.enablingEditing ||
     s.forkingMessageId || (s.board.activeSessionId && s.pendingDelete?.hiddenIds.includes(s.board.activeSessionId)));
+}
+
+function messageNavAvailable(s: AppState) {
+  return s.view === 'workbench' && s.phase === 'ready' && !s.setupReconfigure &&
+    !s.workspaceOpen && !s.workspaceBusy && !s.navigating && !s.modelPickerOpen && !s.paletteOpen &&
+    !s.findOpen && !s.quickOpenOpen && !s.fileViewerOpen && !s.resyncing && s.pendingSessionId === null &&
+    !s.secretRequests.pending.length && !s.questions.pending.length && !currentPermission(s.board.permissions);
 }
 
 function jobsTarget(s: AppState) {
@@ -2590,6 +2600,24 @@ export function App() {
         next.view !== 'workbench' || next.pendingSessionId || next.workspaceBusy || next.navigating)) {
       contextRead.current = null;
     }
+    // A duplicated tab or a reused session ID can show different prompts.
+    // Invalidate pending jumps synchronously, even on a round trip before paint.
+    const promptOwnerChanged = changedOwner || previous.preferences.activeTabId !== next.preferences.activeTabId ||
+      previous.board.activeSession?.created_at !== next.board.activeSession?.created_at;
+    if (promptOwnerChanged) {
+      promptCursor.current = null;
+      if (next.messageNavAnnouncement) next = { ...next, messageNavAnnouncement: null };
+    }
+    if (next.messageNavSession || pendingPromptJump.current) {
+      if (promptOwnerChanged || !messageNavAvailable(next)) {
+        pendingPromptJump.current = null;
+        next = { ...next, messageNavSession: null };
+      } else if (next.messageNavSession && next.messageNavSession === previous.messageNavSession &&
+          !samePrompts(previous.board.turns, next.board.turns)) {
+        const rows = promptRows(next.board.turns);
+        next = { ...next, messageNavSession: rows.length ? { ...next.messageNavSession, rows } : null };
+      }
+    }
     const planJump = next.planJump;
     if (planJump && (changedOwner || previous.board.activeSession?.created_at !== next.board.activeSession?.created_at ||
         next.paletteOpen || !workbenchInputAvailable(next) ||
@@ -2648,6 +2676,9 @@ export function App() {
       next = {
         ...next, findOpen: false, findQuery: '', findMessage: undefined, findIndex: 0, findTotal: 0, findRects: [], findPreviewRows: [],
       };
+    }
+    if (next.quickMatch && (changedOwner || (!next.findOpen && !(next.paletteOpen && next.paletteMode === 'quick')))) {
+      next = { ...next, quickMatch: undefined };
     }
     // A display switch can finish while a permission is under review. The
     // dialog owns focus until dismissal, which already restores the composer.
@@ -3325,7 +3356,7 @@ export function App() {
   const lastErrorNotifyAtRef = useRef(0);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const promptCursor = useRef<PromptCursor | null>(null);
-  const messageNavFocus = useRef<HTMLElement | null>(null);
+  const pendingPromptJump = useRef<symbol | null>(null);
   const artifactFocus = useRef<HTMLElement | null>(null);
   const jobsFocus = useRef<HTMLElement | null>(null);
   const jobsTrigger = useRef<HTMLButtonElement | null>(null);
@@ -11592,7 +11623,7 @@ export function App() {
       restoredTab?: ClosedTab;
       backgroundTab?: BackgroundTab;
       homeResult?: HomeSession;
-      searchMatch?: { target: SearchTarget; current: () => boolean };
+      searchMatch?: { target: SearchTarget; current: () => boolean; fromSwitcher?: boolean };
       projectResult?: { row: HomeSession; source: HomeOverview };
     } = {},
   ) {
@@ -11758,7 +11789,11 @@ export function App() {
         sessionMenu: null,
         worktreeMenuAnchor: null,
       }));
-      if (jump && ref.current.board === nextBoard && !ref.current.workspaceDock.expanded) openFind(jump);
+      if (jump && ref.current.board === nextBoard && !ref.current.workspaceDock.expanded) {
+        openFind(jump, search?.fromSwitcher);
+      } else if (search?.fromSwitcher) {
+        pushToast('info', 'The matching message is no longer available.');
+      }
       // Do not unarchive a missing session or a failed workspace switch.
       if (options.restoreArchived && snapshot.session?.id === sessionId) {
         handleUnarchiveSession(sessionId, restoring);
@@ -13483,7 +13518,7 @@ export function App() {
         onSelect: () => {
           // The host reveals the active workspace root only; never send an
           // absolute project path (non-current rows have this item disabled).
-          void handleRevealInFiles(null);
+          if (project.path === state.board.workspacePath) void handleRevealInFiles(null);
         },
       },
     });
@@ -13536,7 +13571,7 @@ export function App() {
       'project-reveal': {
         restoreFocusOnSelect: true,
         onSelect: () => {
-          void handleRevealInFiles(null);
+          if (path === state.board.workspacePath) void handleRevealInFiles(null);
         },
       },
     });
@@ -14071,10 +14106,12 @@ export function App() {
   function openMessageNav(anchor: Element | null) {
     const cur = ref.current;
     const id = cur.board.activeSessionId;
-    if (!id || !canUseWorkbenchOverlay() || cur.findOpen || cur.quickOpenOpen ||
-        cur.fileViewerOpen || !cur.board.turns.some((turn) => turn.request && !turn.steerPending)) return;
-    messageNavFocus.current = anchor instanceof HTMLElement ? anchor : null;
-    update((s) => ({ ...s, messageNavSession: id, projectMenuAnchor: null, sessionMenu: null }));
+    if (!id || cur.messageNavSession || !canUseWorkbenchOverlay() || !messageNavAvailable(cur)) return;
+    const rows = promptRows(cur.board.turns);
+    if (!rows.length) return;
+    pendingPromptJump.current = null;
+    const messageNavSession = { id, rows, anchor: anchor instanceof HTMLElement ? anchor : null };
+    update((s) => ({ ...s, messageNavSession, projectMenuAnchor: null, sessionMenu: null }));
   }
 
   function navigatePrompt(sessionId: string, target: string | -1 | 1) {
@@ -14105,21 +14142,61 @@ export function App() {
   }
 
   function closeMessageNav(turnId?: string) {
-    const id = ref.current.messageNavSession;
-    if (!id) return;
-    const anchor = messageNavFocus.current;
-    messageNavFocus.current = null;
+    const picker = state.messageNavSession;
+    if (!picker || ref.current.messageNavSession !== picker) return;
+    const { id, anchor } = picker;
+    const request = turnId ? state.board.turns.find((turn) => turn.id === turnId)?.request : null;
+    if (turnId && !request) return;
+    const pending = Symbol();
+    pendingPromptJump.current = pending;
     update((s) => ({ ...s, messageNavSession: null }));
     const allowed = shellFocusGuard(anchor);
     requestAnimationFrame(() => {
-      if (ref.current.board.activeSessionId !== id || !canUseWorkbenchOverlay()) return;
-      if (allowed()) (anchor?.isConnected ? anchor : scrollerRef.current)?.focus({ preventScroll: true });
+      if (pendingPromptJump.current !== pending) return;
+      pendingPromptJump.current = null;
+      const board = ref.current.board;
+      if (!allowed() || board.activeSessionId !== id || !canUseWorkbenchOverlay()) return;
+      if (turnId && !board.turns.some((turn) => turn.id === turnId &&
+          turn.request === request && !turn.steerPending)) return;
+      (anchor?.isConnected ? anchor : scrollerRef.current)?.focus({ preventScroll: true });
       if (turnId) navigatePrompt(id, turnId);
     });
   }
 
+  function openQuickMessage(target: SearchTarget, source: HomeOverview) {
+    const { sessionId, workspace, createdAt } = target;
+    const mount = replyMount.current;
+    const current = () => {
+      const cur = ref.current;
+      const stored = readSessionState();
+      return mount === replyMount.current && cur.overview === source && !cur.overviewLoading && !cur.overviewError &&
+        cur.composerOwner === state.composerOwner && cur.preferences.activeTabId === state.preferences.activeTabId &&
+        cur.view === state.view && cur.board.workspacePath === workspace && source.workspace_path === workspace &&
+        cur.board.sessions.some((row) => row.id === sessionId && row.parent_id === null && row.created_at === createdAt) &&
+        !cur.board.busy && !cur.workspaceDock.expanded && !cur.findOpen && !cur.resyncing && !cur.workspaceBusy &&
+        !cur.questions.pending.length && !cur.secretRequests.pending.length && !currentPermission(cur.board.permissions) &&
+        !cur.pendingDelete?.hiddenIds.includes(sessionId) && !previousHidden.current.includes(sessionId) &&
+        !!stored && !searchPreferenceIds([...stored.hidden, ...stored.archived, ...cur.sessionUi.hidden,
+          ...cur.sessionUi.archived]).includes(sessionId);
+    };
+    const cur = ref.current;
+    if (!cur.paletteOpen || cur.paletteMode !== 'quick' || navigationLocked(cur) || !current()) return;
+    closePalette(false);
+    void handleOpenSession(sessionId, { searchMatch: { target, current, fromSwitcher: true } });
+  }
+
+  function returnToQuickMessages() {
+    const cur = ref.current;
+    const match = cur.quickMatch;
+    if (!match || match !== state.quickMatch || !cur.findOpen || !canUseWorkbenchOverlay() ||
+        cur.board.workspacePath !== match.workspace || cur.board.activeSessionId !== match.sessionId ||
+        cur.board.activeSession?.created_at !== match.createdAt || navigationLocked(cur)) return;
+    openPalette('quick');
+    if (ref.current.paletteOpen) closeFind();
+  }
+
   /** Open the in-session find bar (⌘F / palette). */
-  function openFind(target?: SearchTarget) {
+  function openFind(target?: SearchTarget, fromSwitcher = false) {
     const cur = ref.current;
     if (cur.findOpen) {
       focusFindInput();
@@ -14134,6 +14211,7 @@ export function App() {
       findOpen: true,
       findQuery: target?.query ?? '',
       findMessage: target?.messageId,
+      quickMatch: fromSwitcher ? target : undefined,
       followLatest: target ? false : s.followLatest,
       findIndex: 0,
       findTotal: 0,
@@ -17180,28 +17258,35 @@ export function App() {
     }));
   }
 
-  /** T32: Open in editor with a short error toast; never throws. */
+  // A menu may outlive both its project and the editor inventory it displayed.
+  function openInCurrent() {
+    const cur = ref.current;
+    return !!state.board.workspacePath && cur.phase === 'ready' && !cur.setupReconfigure &&
+      !cur.workspaceBusy && !cur.worktreeBusy && !cur.resyncing && !cur.navigating &&
+      cur.pendingSessionId === null && state.board.workspacePath === cur.board.workspacePath &&
+      sameFileOwner(state, cur);
+  }
+
   async function handleOpenInEditor(path: string | null, editorId: string | null) {
-    if (isExternalTerminal(editorId)) {
-      const current = ref.current;
-      const workspace = state.board.workspacePath;
-      if (!workspace || current.board.workspacePath !== workspace || current.workspaceBusy ||
-          current.pendingSessionId || current.resyncing || current.phase !== 'ready' ||
-          current.openInEditors !== state.openInEditors ||
-          !current.openInEditors.some((entry) => entry.id === editorId && entry.available)) return;
+    const workspace = state.board.workspacePath;
+    const current = () => openInCurrent() && ref.current.openInEditors === state.openInEditors;
+    const selected = editorId ?? defaultOpenInEditor(state.openInEditors);
+    if (!current() || !state.openInEditors.some((entry) => entry.id === selected && entry.available)) return;
+    if (isExternalTerminal(selected)) {
       try {
-        await openInTerminal(path, editorId, workspace);
+        await openInTerminal(path, selected, workspace);
       } catch (reason: unknown) {
-        if (ref.current.board.workspacePath === workspace) {
+        if (current()) {
           pushToast('error', describeError(reason) || 'Could not open the terminal.');
         }
       }
       return;
     }
     try {
-      const notice = selectionNotice(await openInEditor(path, editorId));
-      if (notice) pushToast('info', notice);
+      const notice = selectionNotice(await openInEditor(path, selected, workspace));
+      if (notice && current()) pushToast('info', notice);
     } catch (reason: unknown) {
+      if (!current()) return;
       const message = describeError(reason);
       if (message.includes('Unknown editor')) {
         update((s) => ({
@@ -17210,17 +17295,19 @@ export function App() {
         }));
         pushToast('error', OPEN_IN_INVALID_EDITOR_TOAST);
       } else {
-        pushToast('error', `${openInFailureToast(editorId ?? '')} ${message}`.trim());
+        pushToast('error', `${openInFailureToast(selected)} ${message}`.trim());
       }
     }
   }
 
   /** T32: reveal a workspace file/folder (or the root when path is null). */
   async function handleRevealInFiles(path: string | null) {
+    if (!openInCurrent()) return;
     try {
-      const notice = selectionNotice(await revealInFileManager(path));
-      if (notice) pushToast('info', notice);
+      const notice = selectionNotice(await revealInFileManager(path, state.board.workspacePath));
+      if (notice && openInCurrent()) pushToast('info', notice);
     } catch (reason: unknown) {
+      if (!openInCurrent()) return;
       pushToast('error', `${revealFailureToast(PLATFORM)} ${describeError(reason)}`.trim());
     }
   }
@@ -19303,18 +19390,7 @@ export function App() {
     };
   });
   const statusText = streamingLabel(board);
-  const messageNavOpen = state.messageNavSession !== null &&
-    state.messageNavSession === board.activeSessionId && state.view === 'workbench' &&
-    state.phase === 'ready' && !state.setupReconfigure && permissionRequest === null &&
-    state.secretRequests.pending.length === 0 && state.questions.pending.length === 0 &&
-    !state.workspaceOpen && !state.workspaceBusy && !state.modelPickerOpen && !state.paletteOpen &&
-    state.pendingSessionId === null && !state.resyncing;
-  useEffect(() => {
-    if (!messageNavOpen && state.messageNavSession !== null) {
-      messageNavFocus.current = null;
-      update((s) => ({ ...s, messageNavSession: null }));
-    }
-  }, [messageNavOpen, state.messageNavSession, update]);
+  const messageNavOpen = state.messageNavSession !== null;
   const showMcpPicker = state.mcpPickerOpen && state.phase === 'ready' && !state.setupReconfigure &&
     permissionRequest === null && !state.secretRequests.pending.length && !state.questions.pending.length;
   useEffect(() => {
@@ -19796,6 +19872,7 @@ export function App() {
         // The stored text can be a hidden Markdown URL or no longer
         // rendered. Never substitute another message matching the query.
         update((s) => ({ ...s, findOpen: false, findMessage: undefined, findQuery: '', followLatest: true }));
+        if (cur.quickMatch) pushToast('info', 'The matching text is not visible in this chat.');
         return;
       }
       searchArrival.current = cur.findMessage ? scan.rects : null;
@@ -21489,6 +21566,7 @@ export function App() {
               <div className="workbench-scroll-wrap">
                 {state.findOpen && (
                   <FindBar
+                    onBack={state.quickMatch ? returnToQuickMessages : undefined}
                     query={state.findQuery}
                     current={state.findIndex}
                     total={state.findTotal}
@@ -21585,6 +21663,7 @@ export function App() {
           >
             {emptyThread && state.findOpen && (
               <FindBar
+                onBack={state.quickMatch ? returnToQuickMessages : undefined}
                 query={state.findQuery}
                 current={state.findIndex}
                 total={state.findTotal}
@@ -22046,10 +22125,10 @@ export function App() {
                   },
                 }}
               onOpenInEditor={(path, editorId) => {
-                void handleOpenInEditor(path, editorId);
+                if (currentFileLink() && path === state.fileViewerFile?.path) void handleOpenInEditor(path, editorId);
               }}
               onReveal={(path) => {
-                void handleRevealInFiles(path);
+                if (currentFileLink() && path === state.fileViewerFile?.path) void handleRevealInFiles(path);
               }}
               onOpenFile={(next, line, heading, endLine, column) => {
                 if (currentFileLink()) void loadFileViewer(next, line, undefined, { heading, endLine, column });
@@ -22457,11 +22536,11 @@ export function App() {
           }}
         />
       )}
-      {messageNavOpen && (
+      {state.messageNavSession && (
         <MessageNav
-          key={state.messageNavSession}
+          key={state.messageNavSession.id}
           pickerKeymap={currentKeymap}
-          rows={promptRows(turns)}
+          rows={state.messageNavSession.rows}
           onDismiss={() => closeMessageNav()}
           onPick={closeMessageNav}
         />
@@ -22488,6 +22567,9 @@ export function App() {
           projects={paletteProjects}
           projectBlocked={board.busy ? 'Finish the current turn' : navigationLocked(state) ? 'Workspace in use' : undefined}
           inventory={paletteInventory}
+          restoreMessage={state.quickMatch}
+          onOpenMessage={isTauri() && !state.workspaceDock.expanded && !state.findOpen &&
+            !state.questions.pending.length && !state.secretRequests.pending.length ? openQuickMessage : undefined}
           onRefreshProjects={() => void refreshHomeOverview(true)}
           archiveBlocked={state.pendingDelete ? 'Finish or undo the pending deletion first.'
             : state.questions.pending.length || state.secretRequests.pending.length || state.permissionPending

@@ -463,9 +463,10 @@ fn mini_staged_images_stay_on_the_alternate_screen_even_when_previews_are_enable
     .unwrap();
     assert!(!view.eligible(&state, size));
     let mut images = PromptImages::new(&state, state.session_id.unwrap());
-    images
-        .ready
-        .push((0, thumbnail::decode("image/png", &encoded).unwrap()));
+    images.ready.push((
+        0,
+        std::sync::Arc::new(thumbnail::decode("image/png", &encoded).unwrap()),
+    ));
     state.prompt_images = Some(images);
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(size.width, size.height))

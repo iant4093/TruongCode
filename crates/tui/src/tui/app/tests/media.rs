@@ -1051,6 +1051,184 @@ mod thumbnail_click {
         screen
     }
 
+    async fn staged(host: &mut Host, n: usize) -> Buffer {
+        host.state.view.image_previews = true;
+        host.state.colors.choice = Some(crate::tui::theme::ColorMode::Always);
+        for _ in 0..n {
+            prompt_frame(host, 90, 32);
+            let event = next_prompt_image(host).await;
+            host.handle_background(event).await;
+        }
+        frame(host)
+    }
+
+    #[tokio::test]
+    async fn staged_pixels_open_the_chosen_original_from_an_empty_chat_in_both_layouts() {
+        let _permit = MEDIA_TEST.lock().await;
+        let provider = MockAnthropic::start().await;
+        for mini in [None, Some(100)] {
+            let fixture = TuiFixture::new(&provider.base_url);
+            let mut host = test_host(&fixture).await;
+            host.state.mini_replay = mini;
+            host.state.transcript.clear();
+            fixture.write_workspace_file("keep.pdf", "%PDF-1.7\nprivate\n%%EOF");
+            let path = fixture.workspace.join("second.png");
+            std::fs::write(fixture.workspace.join("first.png"), png(4, 3)).unwrap();
+            std::fs::write(&path, png(8, 2)).unwrap();
+            for file in ["first.png", "keep.pdf", "second.png"] {
+                host.state
+                    .pending_files
+                    .append(&fixture.workspace.join(file))
+                    .unwrap();
+            }
+            let batch = host.state.pending_files.batch_id();
+            std::fs::remove_file(&path).unwrap();
+            host.state.composer.set_text("do not send");
+            host.state.composer.move_left();
+            let cursor = host.state.composer.cursor();
+            let frame_before = staged(&mut host, 2).await;
+            let last = frame_before
+                .content()
+                .iter()
+                .rposition(|cell| cell.symbol() == "▀")
+                .unwrap();
+            let pos = ((last % 90) as u16, (last / 90) as u16);
+            let original = host.state.staged_thumbnail(2).unwrap().clone();
+            assert!(host.handle_terminal_event(mouse(Down(Left), pos)).await);
+            assert_eq!(frame(&mut host)[pos].symbol(), "▀");
+            assert!(host.handle_terminal_event(mouse(Up(Left), pos)).await);
+            let Overlay::Media(menu) = &host.state.overlay else {
+                panic!("staged gallery not opened in {mini:?}");
+            };
+            assert!(menu.item().unwrap().source == Source::Staged(2));
+            assert!(
+                matches!(&menu.preview, Preview::Ready(image) if Arc::ptr_eq(image, &original))
+            );
+            assert!(host.active_preview.is_none() && host.bg_rx.try_recv().is_err());
+            let painted = display(&mut host, 90, 32);
+            assert!(painted.contains("Staged #3 · second.png") && painted.contains("8×2"));
+            assert!(!painted.contains("iVBOR") && !painted.contains("private"));
+            host_key_plain(&mut host, KeyCode::Delete).await;
+            assert!(host.awaiting_confirmation_frame());
+            host_key_plain(&mut host, KeyCode::Delete).await;
+            assert_eq!(host.state.pending_files.batch_id(), batch);
+            display(&mut host, 90, 32);
+            assert!(!host.awaiting_confirmation_frame());
+            host.handle_terminal_event(Event::Resize(69, 20)).await;
+            assert!(matches!(&host.state.overlay, Overlay::Media(menu) if !menu.removing()));
+            host_key_plain(&mut host, KeyCode::Esc).await;
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.state.pending_files.batch_id(), batch);
+            assert_eq!(host.state.composer.cursor(), cursor);
+            assert_eq!(host.state.composer.text(), "do not send");
+            assert!(host.state.composer.history().is_empty());
+            assert!(host.state.transcript.is_empty());
+            assert!(!path.exists());
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn staged_click_ignores_padding_drags_moved_previews_new_drafts_and_stale_owners() {
+        let _permit = MEDIA_TEST.lock().await;
+        let provider = MockAnthropic::start().await;
+        for case in [
+            "margin",
+            "transparent",
+            "drag",
+            "modified",
+            "no repaint",
+            "different pixel",
+            "resize",
+            "narrow",
+            "capture",
+            "same name and bytes",
+            "mode",
+            "agent",
+            "draft",
+            "epoch",
+            "session",
+            "policy",
+            "archived",
+            "hidden",
+            "mini",
+            "busy",
+            "job",
+        ] {
+            let fixture = TuiFixture::new(&provider.base_url);
+            let mut host = test_host(&fixture).await;
+            let path = fixture.workspace.join("staged.png");
+            let mut source = image::RgbaImage::from_pixel(6, 6, image::Rgba([253, 61, 89, 255]));
+            for y in 0..6 {
+                source.put_pixel(0, y, image::Rgba([0, 0, 0, 0]));
+            }
+            source.save(&path).unwrap();
+            host.state.pending_files.append(&path).unwrap();
+            let screen = staged(&mut host, 1).await;
+            let mut p = point(&screen);
+            assert_eq!(screen[p].fg, screen[p].bg);
+            if case == "margin" {
+                p.0 -= 1;
+                assert_ne!(screen[p].symbol(), "▀");
+            } else if case != "transparent" {
+                p.0 += 2;
+                assert_eq!(screen[p].symbol(), "▀");
+                assert_eq!(screen[p].fg, ratatui::style::Color::Rgb(253, 61, 89));
+            }
+            host.handle_terminal_event(mouse(Down(Left), p)).await;
+            if case != "no repaint" {
+                frame(&mut host);
+            }
+            let mut up = mouse(Up(Left), p);
+            match case {
+                "margin" | "transparent" | "no repaint" => (),
+                "drag" => {
+                    host.handle_terminal_event(mouse(Drag(Left), p)).await;
+                }
+                "modified" => {
+                    if let Event::Mouse(ev) = &mut up {
+                        ev.modifiers = KeyModifiers::ALT;
+                    }
+                }
+                "different pixel" => up = mouse(Up(Left), (p.0 + 1, p.1)),
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(90, 33)).await;
+                }
+                "narrow" => assert!(!prompt_frame(&mut host, 42, 30).contains('▀')),
+                "capture" => host.state.view.mouse_capture = false,
+                "same name and bytes" => {
+                    assert!(host.state.pending_files.remove(0));
+                    host.state.pending_files.append(&path).unwrap();
+                }
+                "mode" => host.state.mode = opencode_core::AgentMode::Plan,
+                "agent" => host.state.active_agent = Some("other".into()),
+                "draft" => host.state.composer.set_text("changed"),
+                "epoch" => host.state.transcript_epoch += 1,
+                "session" => host.state.session_id = Some(Uuid::new_v4()),
+                "policy" => fixture.write_global_config("[permissions]\nread=\"deny\"\n"),
+                "archived" => host
+                    .runtime
+                    .repository
+                    .set_session_archived(host.session_id, true)
+                    .unwrap(),
+                "hidden" => host.state.view.image_previews = false,
+                "mini" => host.state.mini_replay = Some(100),
+                "busy" => host.state.busy = true,
+                "job" => host.active_job = Some(7),
+                _ => unreachable!(),
+            }
+            host.handle_terminal_event(up).await;
+            assert!(!matches!(host.state.overlay, Overlay::Media(_)), "{case}");
+            assert!(
+                host.active_preview.is_none() && host.bg_rx.try_recv().is_err(),
+                "{case}"
+            );
+            assert_eq!(host.state.pending_files.iter().len(), 1, "{case}");
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
     #[tokio::test]
     async fn opens_the_first_cached_image_with_no_second_decode_or_draft_change() {
         let _permit = MEDIA_TEST.lock().await;

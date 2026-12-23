@@ -6,6 +6,8 @@
 // `CommandPalette.tsx` and `App.tsx`.
 
 import type { HomeSession, WorkspaceFileMatch } from '../contract';
+import { quickMessageKey } from './quickSwitch';
+import type { QuickMessage } from './quickSwitchMessages';
 import type { EffectiveKeymap, KeyEventLike } from './keymap';
 import { pickerStep } from './pickerNavigation';
 import type { WorkerChoice, WorkerFamily } from './workerTranscript';
@@ -833,6 +835,7 @@ export function filterPaletteSessions(
 }
 
 export type PaletteEntry =
+  | QuickMessage
   | { kind: 'worker'; choice: WorkerChoice; disabledReason?: string }
   | { kind: 'closed'; hit: ClosedHit }
   | { kind: 'recent'; hit: ClosedHit }
@@ -844,6 +847,7 @@ export type PaletteEntry =
 
 /** Stable React key / aria option id for an entry. */
 export function paletteEntryKey(entry: PaletteEntry): string {
+  if (entry.kind === 'message') return quickMessageKey(entry.target);
   if (entry.kind === 'worker') return 'worker:' + entry.choice.id;
   if (entry.kind === 'closed') return 'closed:' + entry.hit.tab?.id;
   if (entry.kind === 'recent') return 'recent:' + entry.hit.sessionId;
@@ -985,7 +989,7 @@ export function paletteResults(
     : ['command', 'setting', 'file', 'session'];
   if (reference) order.unshift(...order.splice(order.indexOf('session'), 1));
   const groups = { command: commandEntries, file: fileEntries, project: projects, session: sessionEntries,
-    setting: settingEntries, closed: [], recent: [], worker: [] };
+    setting: settingEntries, closed: [], recent: [], worker: [], message: [] };
   return {
     order,
     commands: matchedCommands,

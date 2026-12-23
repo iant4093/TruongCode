@@ -772,6 +772,7 @@ struct Inner {
     delete_reviews: session_delete::DeleteReviews,
     proposed_move: Option<session_control::CurrentMove>,
     draft_effort: Option<draft_picks::DraftEffort>,
+    open_in_root: Option<String>,
     runtime: Option<Arc<Runtime>>,
     /// Displayed session (may differ from the running turn's session, T56).
     session: Option<SessionRecord>,
@@ -856,6 +857,23 @@ struct Inner {
 }
 
 impl Inner {
+    /// Remember the physical directory at installation, before the first
+    /// menu opens. Replacing a directory need not change its path.
+    fn replace_runtime(&mut self, runtime: Arc<Runtime>) -> Option<Arc<Runtime>> {
+        self.open_in_root = crate::file_identity::stamp(&runtime.workspace_root, true, true);
+        self.runtime.replace(runtime)
+    }
+
+    fn open_in_runtime(&self, expected: &str) -> Option<&Arc<Runtime>> {
+        self.runtime.as_ref().filter(|runtime| {
+            !self.retired
+                && !self.transitioning
+                && !self.display_switching
+                && !expected.is_empty()
+                && runtime.workspace_key == expected
+        })
+    }
+
     fn new(mode: AgentMode) -> Self {
         Self {
             #[cfg(test)]
@@ -886,6 +904,7 @@ impl Inner {
             delete_reviews: session_delete::DeleteReviews::default(),
             proposed_move: None,
             draft_effort: None,
+            open_in_root: None,
             runtime: None,
             session: None,
             runner: None,
@@ -2354,7 +2373,7 @@ impl AppRuntime {
                 // (for example the first `SessionCreated`) cannot be missed.
                 let receiver = runtime.events.subscribe();
                 let bridge = spawn_event_bridge(receiver, Arc::clone(&sink));
-                inner.runtime = Some(Arc::new(runtime));
+                inner.replace_runtime(Arc::new(runtime));
                 inner.bridge = Some(bridge);
             }
             Err(error) => {
@@ -4937,7 +4956,7 @@ impl AppRuntime {
             }
         };
         let agent = persisted_agent(&new_runtime, &prepared.session);
-        let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+        let old_runtime = state.replace_runtime(Arc::clone(&new_runtime));
         let old_bridge = state.bridge.replace(new_bridge);
         let detail = apply_display(&mut state, &new_runtime, prepared, &agent);
         drop(state);
@@ -5002,7 +5021,7 @@ impl AppRuntime {
             }
         };
         let agent = persisted_agent(&new_runtime, &prepared.session);
-        let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+        let old_runtime = state.replace_runtime(Arc::clone(&new_runtime));
         let old_bridge = state.bridge.replace(new_bridge);
         let detail = apply_display(&mut state, &new_runtime, prepared, &agent);
         drop(state);
@@ -5504,7 +5523,7 @@ impl AppRuntime {
                         retire_runtime(Some(new_bridge), Some(new_runtime)).await;
                         return Err("the TruongCode runtime has been shut down".to_owned());
                     }
-                    let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+                    let old_runtime = state.replace_runtime(Arc::clone(&new_runtime));
                     let old_bridge = state.bridge.replace(new_bridge);
                     install_display(&mut state,&new_runtime,&updated,&agent);
                     (old_runtime, old_bridge)
@@ -6309,79 +6328,85 @@ impl AppRuntime {
         .map_err(|error| format!("Could not list editors: {error}"))
     }
 
+    /// Resolve paths and discover applications off the async executor. Keep
+    /// the active display pinned through the final, synchronous dispatch.
+    pub(crate) async fn dispatch_open_in<P: Send + 'static, T: Send + 'static>(
+        &self,
+        workspace: String,
+        prepare: impl FnOnce(&Path) -> Result<P, String> + Send + 'static,
+        launch: impl FnOnce(P) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        const CHANGED: &str = "The project changed. Open the menu again.";
+        let (display, root) = {
+            let state = self.inner.lock().await;
+            let display = state.open_in_runtime(&workspace).ok_or(CHANGED)?;
+            let root = state.open_in_root.clone().ok_or(CHANGED)?;
+            (Arc::clone(display), root)
+        };
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let same_root = || {
+                crate::file_identity::stamp(&display.workspace_root, true, true)
+                    .is_some_and(|id| id == root)
+            };
+            if !same_root() {
+                return Err(CHANGED.to_owned());
+            }
+            let plan = prepare(&display.workspace_root)?;
+            let state = inner.blocking_lock();
+            if !state
+                .open_in_runtime(&workspace)
+                .is_some_and(|current| Arc::ptr_eq(current, &display) && same_root())
+            {
+                return Err(CHANGED.to_owned());
+            }
+            launch(plan)
+        })
+        .await
+        .map_err(|_| "Could not open the selected item.".to_owned())?
+    }
+
     pub(crate) async fn open_in_terminal(
         &self,
         path: Option<String>,
         terminal: String,
         expected_workspace: String,
     ) -> Result<(), String> {
-        const CHANGED: &str = "The project changed. Open the terminal menu again.";
-        let runtime = self.require_runtime().await?;
-        if expected_workspace != runtime.workspace_key {
-            return Err(CHANGED.to_owned());
-        }
-        let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || {
-            let plan = crate::open_in::terminal::prepare(
-                &runtime.workspace_root,
-                path.as_deref(),
-                &terminal,
-            )?;
-            // Inspect the file system outside the state lock. Capture the
-            // exact runtime through launch so a delayed menu cannot cross
-            // a switch, including leaving and reopening the same project.
-            let state = inner.blocking_lock();
-            if state.retired
-                || state.transitioning
-                || state.display_switching
-                || !state
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &runtime))
-            {
-                return Err(CHANGED.to_owned());
-            }
-            plan.spawn()
-        })
+        self.dispatch_open_in(
+            expected_workspace,
+            move |root| crate::open_in::terminal::prepare(root, path.as_deref(), &terminal),
+            crate::open_in::terminal::Launch::spawn,
+        )
         .await
-        .map_err(|error| format!("Could not open the terminal: {error}"))?
     }
 
-    /// T32 open-in: reveal a workspace-relative file/folder (or the workspace
-    /// root when `path` is omitted) in the system file manager. Path-guarded,
-    /// argv-only and spawned on a blocking worker.
+    /// Reveal the selected workspace-relative item, or the project root.
     pub async fn reveal_in_file_manager(
         &self,
-        path: Option<&str>,
+        path: Option<String>,
+        expected_workspace: String,
     ) -> Result<Option<crate::open_in::LaunchNotice>, String> {
-        let runtime = self.require_runtime().await?;
-        let root = runtime.workspace_root.clone();
-        let path = path.map(str::to_owned);
-        tokio::task::spawn_blocking(move || {
-            crate::open_in::reveal_in_file_manager(&root, path.as_deref())
-        })
+        self.dispatch_open_in(
+            expected_workspace,
+            move |root| crate::open_in::prepare_reveal(root, path.as_deref()),
+            crate::open_in::Prepared::launch,
+        )
         .await
-        .map_err(|error| format!("Could not reveal the file: {error}"))?
     }
 
-    /// T32 open-in: open a workspace-relative file/folder (or the workspace
-    /// root) in an allowlisted installed editor, or in the system default
-    /// handler when `editor` is omitted/blank. Path-guarded, argv-only and
-    /// spawned on a blocking worker.
+    /// Open the selected workspace item with an installed, allowlisted editor.
     pub async fn open_in_editor(
         &self,
-        path: Option<&str>,
-        editor: Option<&str>,
+        path: Option<String>,
+        editor: Option<String>,
+        expected_workspace: String,
     ) -> Result<Option<crate::open_in::LaunchNotice>, String> {
-        let runtime = self.require_runtime().await?;
-        let root = runtime.workspace_root.clone();
-        let path = path.map(str::to_owned);
-        let editor = editor.map(str::to_owned);
-        tokio::task::spawn_blocking(move || {
-            crate::open_in::open_in_editor(&root, path.as_deref(), editor.as_deref())
-        })
+        self.dispatch_open_in(
+            expected_workspace,
+            move |root| crate::open_in::prepare_editor(root, path.as_deref(), editor.as_deref()),
+            crate::open_in::Prepared::launch,
+        )
         .await
-        .map_err(|error| format!("Could not open the editor: {error}"))?
     }
 
     /// T67: overlay desktop-only auth states (`pending` while a browser
@@ -6624,7 +6649,7 @@ impl AppRuntime {
                     let _ = commit_preference_change(&paths.global_config,Some(&serialized),previous_text.as_deref());
                     return Err("the TruongCode runtime has been shut down".to_owned());
                 }
-                let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+                let old_runtime = state.replace_runtime(Arc::clone(&new_runtime));
                 let old_bridge = state.bridge.replace(new_bridge);
                 if let Some(session) = state.session.clone() {
                     // T65: preserve the selected primary agent across every
@@ -7059,7 +7084,7 @@ impl AppRuntime {
                 rollback();
                 return Err("the TruongCode runtime has been shut down".to_owned());
             }
-            let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+            let old_runtime = state.replace_runtime(Arc::clone(&new_runtime));
             let old_bridge = state.bridge.replace(new_bridge);
             if let Some(session) = state.session.clone() {
                 // T65: preserve the selected primary agent across every
@@ -7583,7 +7608,7 @@ impl AppRuntime {
                     retire_runtime(Some(new_bridge), Some(new_runtime)).await;
                     return Err("the TruongCode runtime has been shut down".to_owned());
                 }
-                let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+                let old_runtime = state.replace_runtime(Arc::clone(&new_runtime));
                 let old_bridge = state.bridge.replace(new_bridge);
                 if let Some(session) = state.session.clone() {
                     // T85: keep the selected primary agent (and its permission
@@ -7862,7 +7887,7 @@ impl AppRuntime {
                     }
                 }
                 state.draft_effort = None;
-                let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+                let old_runtime = state.replace_runtime(Arc::clone(&new_runtime));
                 let old_bridge = state.bridge.replace(new_bridge);
                 if let Some(session) = state.session.clone() {
                     // T65: preserve the selected primary agent across every
@@ -8243,7 +8268,7 @@ impl AppRuntime {
                     retire_runtime(Some(new_bridge), Some(new_runtime)).await;
                     return Err("the TruongCode runtime has been shut down".to_owned());
                 }
-                let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+                let old_runtime = state.replace_runtime(Arc::clone(&new_runtime));
                 let old_bridge = state.bridge.replace(new_bridge);
                 state.draft_effort = None;
                 state.session = updated_session;
@@ -9838,7 +9863,7 @@ impl AppRuntime {
                 retire_runtime(Some(new_bridge), Some(new_runtime)).await;
                 return Err("the TruongCode runtime has been shut down".to_owned());
             }
-            let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+            let old_runtime = state.replace_runtime(Arc::clone(&new_runtime));
             let old_bridge = state.bridge.replace(new_bridge);
             state.review_export = Default::default();
             state.draft_effort = None;

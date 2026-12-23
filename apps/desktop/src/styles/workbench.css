@@ -5996,6 +5996,24 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
   color: var(--text-secondary);
 }
 
+.palette-message-body {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.palette-message-excerpt {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  white-space: normal;
+  font-size: 12px;
+}
+
+.palette-message-excerpt mark {
+  color: inherit;
+  background: rgb(246 196 70 / 28%);
+}
+
 .palette-project-action,
 .palette-project-drill {
   flex: none;
@@ -32829,6 +32847,50 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
   text-align: right;
+}
+
+.message-nav .message-excerpt {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: baseline;
+}
+
+/* Reserve the hit itself before shrinking its surrounding text. Keep
+   the end of the prefix nearest the hit, even in a narrow window. */
+.message-nav .message-excerpt > * {
+  white-space: pre;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.message-nav .message-before {
+  display: flex;
+  justify-content: flex-end;
+  max-width: 36%;
+}
+
+.message-nav .message-before bdi {
+  flex: none;
+}
+
+.message-nav .message-before.is-clipped {
+  mask-image: linear-gradient(to right, transparent, black 10px);
+}
+
+.message-nav .message-excerpt:dir(rtl) .message-before.is-clipped {
+  mask-image: linear-gradient(to left, transparent, black 10px);
+}
+
+.message-nav mark {
+  color: var(--text-primary);
+  background: rgb(246 196 70 / 28%);
+  border-radius: 2px;
+}
+
+.message-nav .message-excerpt mark {
+  flex: none;
+  max-width: 100%;
 }
 
 .message-nav .palette-row:hover {

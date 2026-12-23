@@ -106,10 +106,15 @@ pub(super) fn render_browser(frame: &mut Frame, area: Rect, menu: &MediaViewer, 
     );
 }
 
-pub(super) fn render_thumbnail(frame: &mut Frame, area: Rect, image: &Thumbnail, theme: &Theme) {
+pub(super) fn render_thumbnail(
+    frame: &mut Frame,
+    area: Rect,
+    image: &Thumbnail,
+    theme: &Theme,
+) -> Rect {
     let (w, h) = image.pixels.dimensions();
     if w == 0 || h == 0 || area.width == 0 || area.height == 0 {
-        return;
+        return Rect::default();
     }
     let ratio =
         (f64::from(area.width) / f64::from(w)).min(f64::from(area.height) * 2.0 / f64::from(h));
@@ -117,7 +122,7 @@ pub(super) fn render_thumbnail(frame: &mut Frame, area: Rect, image: &Thumbnail,
     let height = (f64::from(h) * ratio).round().max(1.0) as u16;
     let rect = centered_rect(area, cols, height.div_ceil(2));
     let Color::Rgb(r, g, b) = theme.surface else {
-        return;
+        return Rect::default();
     };
     let pixel = |x: u16, y: u16| {
         if y >= height {
@@ -149,4 +154,5 @@ pub(super) fn render_thumbnail(frame: &mut Frame, area: Rect, image: &Thumbnail,
         })
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(Text::from(lines)), rect);
+    rect
 }

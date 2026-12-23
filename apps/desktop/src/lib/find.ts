@@ -61,8 +61,8 @@ const graphemes = typeof Intl.Segmenter === 'function'
 
 /** Bound the surrounding context and the match itself. Keep graphemes whole,
  * including a pathological sequence that is larger than the entire excerpt. */
-export function findSnippet(text: string, start: number, end: number) {
-  const parts = graphemes?.segment(text);
+export function findSnippet(text: string, start: number, end: number, alignMatch?: 'ascii' | 'grapheme') {
+  const parts = alignMatch === 'ascii' ? undefined : graphemes?.segment(text);
   function boundary(at: number, right: boolean) {
     if (at <= 0 || at >= text.length) return Math.max(0, Math.min(at, text.length));
     const part = parts?.containing(at);
@@ -72,6 +72,12 @@ export function findSnippet(text: string, start: number, end: number) {
     const unit = text.charCodeAt(at);
     if (unit >= 0xdc00 && unit <= 0xdfff) return right ? at + 1 : at - 1;
     return at;
+  }
+  // Session Find already supplies whole-grapheme ranges. The message
+  // picker matches literal substrings, including inside a composed glyph.
+  if (alignMatch === 'grapheme' && end > start) {
+    start = boundary(start, false);
+    end = boundary(end, true);
   }
   const left = boundary(start - 44, true);
   const right = boundary(end + 52, false);

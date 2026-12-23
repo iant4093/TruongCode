@@ -943,6 +943,7 @@ impl Host {
         match &self.state.overlay {
             Overlay::Fast(review) => !review.visible,
             Overlay::PendingSteers(menu) => menu.screen.is_none(),
+            Overlay::Media(menu) if menu.removing() => !menu.confirmation_visible,
             Overlay::TurnRedo(menu) => menu.screen.is_none(),
             Overlay::Credentials(form) => !form.visible,
             Overlay::Export(menu) => {
@@ -1429,6 +1430,9 @@ impl Host {
             self.state.composer.invalidate_steer();
             self.state.painted_tool = None;
             self.state.painted_delete = None;
+            if let Overlay::Media(menu) = &mut self.state.overlay {
+                menu.cancel_remove();
+            }
             self.state.invalidate_local_scope();
             if let Overlay::Approvals(menu) = &mut self.state.overlay {
                 menu.disarm();

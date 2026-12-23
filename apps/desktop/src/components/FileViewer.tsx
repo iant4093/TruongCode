@@ -988,6 +988,9 @@ export function FileViewer({
     const revision = ++menuRevision.current;
     const restore = bodySelection();
     const current = () => revision === menuRevision.current && copyCurrent();
+    const available = () => revision === menuRevision.current && anchor.isConnected &&
+      !anchor.closest('[hidden], [inert]') && !refreshInFlightRef.current &&
+      activePathRef.current === path && (currentFile?.() ?? true);
     const copy = filePathMenu(paths, current, anchor, file && currentFile ? {
       file, kind: previewKind, preview: mode === 'preview',
       dispatch: () => !getContextMenuRequest() &&
@@ -1002,11 +1005,11 @@ export function FileViewer({
       { onSelect: () => void; restoreFocusOnSelect?: boolean }
     > = {
       ...terminalMenuHandlers(editors, (id) => {
-        if (anchor.isConnected && !anchor.closest('[hidden], [inert]')) onOpenInEditor(displayPath, id);
+        if (available()) onOpenInEditor(displayPath, id);
       }),
       reveal: {
         restoreFocusOnSelect: true,
-        onSelect: () => onReveal(displayPath),
+        onSelect: () => { if (available()) onReveal(displayPath); },
       },
     };
     for (const editor of editors) {
@@ -1016,7 +1019,7 @@ export function FileViewer({
         restoreFocusOnSelect: true,
         onSelect: () => {
           const id = editorIdFromMenuId(editorMenuId(editor.id));
-          if (id !== null) onOpenInEditor(displayPath, id);
+          if (id !== null && available()) onOpenInEditor(displayPath, id);
         },
       };
     }

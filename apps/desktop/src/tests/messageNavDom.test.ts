@@ -179,3 +179,48 @@ it('keeps the requested inset after a long reverse jump with WebKit integer offs
   vi.spyOn(row, 'getBoundingClientRect').mockReturnValue({ top: -11507.5 } as DOMRect);
   expect(scrollToPrompt(scroller, 'chat', 'earlier')?.scrollTop).toBe(2695);
 });
+
+it('shows the hit, verified send time and number without selecting a new arrival', () => {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const hit = 'early '.repeat(100) + '<a>Deep Needle</a>';
+  const fixtures = [
+    { id: 'first', request: { id: 'a', text: hit, createdAt: 1700000000123 } },
+    { id: 'second', request: { id: 'b', text: 'Needle on another row', createdAt: null } },
+    { id: 'last', request: { id: 'c', text: 'Newest needle', createdAt: 9e15 } },
+  ];
+  const onPick = vi.fn();
+  const render = (count: number) => act(() => {
+    root.render(createElement(MessageNav, {
+      rows: promptRows(fixtures.slice(0, count)), onPick, onDismiss: vi.fn(),
+    }));
+  });
+  const selected = () => container.querySelector('[aria-selected="true"]')!;
+  try {
+    render(1);
+    const field = container.querySelector<HTMLInputElement>('input')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, 'needle');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(selected().querySelector('mark')?.textContent).toBe('Needle');
+    expect(selected().querySelector('.message-excerpt')?.textContent).toContain('<a>Deep Needle</a>');
+    expect(selected().querySelector('a')).toBeNull();
+    const time = selected().querySelector('time')!;
+    expect(time.dateTime).toBe('2023-11-14T22:13:20.123Z');
+    expect(time.getAttribute('aria-label')).toContain(time.title);
+    act(() => field.setSelectionRange(1, 5));
+    render(3);
+    expect(container.querySelectorAll('time')).toHaveLength(1);
+    expect(selected().textContent).toContain('Prompt 1 of 3 loaded');
+    expect(field.getAttribute('aria-activedescendant')).toBe(selected().id);
+    expect(document.activeElement).toBe(field);
+    expect([field.selectionStart, field.selectionEnd]).toEqual([1, 5]);
+    act(() => { field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    expect(onPick).toHaveBeenCalledWith('first');
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+  }
+});

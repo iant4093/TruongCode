@@ -1,7 +1,7 @@
 // T17 compact in-session find bar (⌘F). Rendered inside the workbench above
 // the transcript; the transcript marks are drawn by App's overlay (findDom).
 import { useEffect, useId, useRef, useState, type RefObject } from 'react';
-import { ChevronDown, ChevronUp, Search, X } from 'lucide-react';
+import { ArrowLeft, ChevronDown, ChevronUp, Search, X } from 'lucide-react';
 import { findStatusLabel } from '../lib/find';
 import { FIND_HIGHLIGHT_LIMIT, type FindPreview } from '../lib/findDom';
 import { detectMacPlatform, fixedShortcutLabel } from '../lib/keymap';
@@ -17,6 +17,7 @@ export function FindBar({
   onNext,
   onPrevious,
   onClose,
+  onBack,
 }: {
   query: string;
   current: number;
@@ -28,10 +29,12 @@ export function FindBar({
   onNext: () => void;
   onPrevious: () => void;
   onClose: () => void;
+  onBack?: () => void;
 }) {
   const status = findStatusLabel(current, total, query);
   const listId = useId();
   const list = useRef<HTMLDivElement>(null);
+  const back = useRef<HTMLButtonElement>(null);
   const [cursor, setCursor] = useState<number | 'hover' | null>(null);
   const open = cursor !== null && previews.length > 0;
   const selected = previews.find((row) => row.index === cursor) ??
@@ -67,12 +70,18 @@ export function FindBar({
           inputRef.current?.focus({ preventScroll: true });
         }
       }}>
-      <Search size={14} className="find-bar-icon" aria-hidden="true" />
+      {onBack ? (
+        <button type="button" className="find-button" ref={back} onClick={onBack}
+          title="Return to Quick switcher" aria-label="Return to Quick switcher">
+          <ArrowLeft size={15} aria-hidden="true" />
+        </button>
+      ) : <Search size={14} className="find-bar-icon" aria-hidden="true" />}
       <input
         ref={inputRef}
         type="text"
         className="find-input"
         aria-label="Find in session"
+        aria-description={onBack ? 'Shift and Tab focuses Return to Quick switcher.' : undefined}
         role={previews.length ? 'combobox' : undefined}
         aria-expanded={previews.length ? open : undefined}
         aria-controls={open ? listId : undefined}
@@ -87,6 +96,14 @@ export function FindBar({
         }}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          // WebKit can skip buttons when tabbing between text fields.
+          if (event.key === 'Tab' && event.shiftKey && !event.ctrlKey && !event.altKey &&
+              !event.metaKey && back.current) {
+            event.preventDefault();
+            event.stopPropagation();
+            back.current.focus();
+            return;
+          }
           if (selected && (event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
               !event.ctrlKey && !event.metaKey && !event.shiftKey) {
             event.preventDefault();
@@ -98,6 +115,7 @@ export function FindBar({
           if (event.key === 'Enter') {
             event.preventDefault();
             event.stopPropagation();
+            if (onBack && event.repeat) return;
             if (open && selected && typeof cursor === 'number' && !event.shiftKey) select(selected);
             else if (event.shiftKey) onPrevious();
             else onNext();

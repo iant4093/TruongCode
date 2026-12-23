@@ -749,11 +749,18 @@ fn draw_frame(
     let content = transcript_content(transcript_area, state);
     let width = usize::from(content.width).max(1);
     let preview = super::find::Preview::new(state, width);
-    let offset = render_transcript(frame, transcript_area, state, &theme, preview.as_ref());
+    let mut offset = render_transcript(frame, transcript_area, state, &theme, preview.as_ref());
     if let Some(find) = preview.as_ref() {
         render_find(frame, composer_area, find, &theme);
     } else {
-        render_composer(frame, composer_area, state, &theme, images);
+        render_composer(
+            frame,
+            composer_area,
+            state,
+            &theme,
+            images,
+            offset.as_mut().map(|view| &mut view.image_hits),
+        );
     }
     render_footer(frame, footer_area, state, &theme);
     let file_path = render_completion_popups(frame, area, composer_area, state, &theme);
@@ -1851,6 +1858,7 @@ fn render_composer(
     state: &AppState,
     theme: &Theme,
     images: Option<&super::thumbnail::PromptImages>,
+    mut image_hits: Option<&mut Vec<super::thumbnail::session::Painted>>,
 ) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -2018,7 +2026,20 @@ fn render_composer(
                             cell_width.saturating_sub(1) as u16,
                             PREVIEW_HEIGHT,
                         );
-                        media::render_thumbnail(frame, cell, image, theme);
+                        let bounds = media::render_thumbnail(frame, cell, image, theme);
+                        if state.selectable_chat() {
+                            if let Some(hits) = image_hits.as_deref_mut() {
+                                let cells = session_images::painted_cells(frame, bounds, theme);
+                                if let Some(hit) = super::thumbnail::session::Painted::new(
+                                    state,
+                                    super::media::Source::Staged(*index),
+                                    image,
+                                    cells,
+                                ) {
+                                    hits.push(hit);
+                                }
+                            }
+                        }
                     }
                 }
                 inner.height -= PREVIEW_HEIGHT;
